@@ -25,6 +25,9 @@ use crate::{
 };
 
 const PIN: &str = ".roomia-pin.toml";
+const ADOPT_MARKER: &str = ".adopt-origin.toml";
+const ADOPT_MARKER_MAX_BYTES: usize = 16 * 1024;
+const ADOPT_STAGE_PREFIX: &str = ".adopt-stage-";
 pub(crate) const BLOCK: usize = 512;
 pub(crate) const MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_FILES: usize = 1024;
@@ -63,6 +66,243 @@ impl Paths {
     /// Marketplace rollback state and the last verified feeds, next to the grants.
     pub fn market(&self) -> PathBuf {
         self.config.join("market")
+    }
+}
+
+/// Parsed display parts of a plugin origin (`kind` and optional SHA-256 `digest`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginDisplay {
+    pub raw: String,
+    pub kind: String,
+    pub digest: Option<String>,
+}
+
+impl OriginDisplay {
+    pub fn from_origin(origin: &str) -> Self {
+        if let Some((kind, digest)) = manifest::origin_parts(origin) {
+            Self {
+                raw: origin.to_owned(),
+                kind: kind.to_owned(),
+                digest: digest.map(str::to_owned),
+            }
+        } else {
+            Self {
+                raw: origin.to_owned(),
+                kind: origin.to_owned(),
+                digest: None,
+            }
+        }
+    }
+}
+
+/// Summary of the state that will move (or be kept in place) if the user confirms adoption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionMoves {
+    pub has_storage: bool,
+    pub storage_records: usize,
+    pub has_settings: bool,
+    pub has_grants: bool,
+    pub grant_count: usize,
+    pub in_place: bool,
+    pub secrets_not_moved: bool,
+}
+
+/// Details presented to the user before confirming origin adoption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionInfo {
+    pub id: String,
+    pub old_origin: OriginDisplay,
+    pub new_origin: OriginDisplay,
+    pub old_key: String,
+    pub new_key: String,
+    pub old_version: Option<String>,
+    pub new_version: String,
+    pub old_commit: Option<String>,
+    pub new_commit: String,
+    pub old_module_sha256: Option<String>,
+    pub new_module_sha256: Option<String>,
+    pub old_adopted_from: Option<String>,
+    pub is_legacy: bool,
+    pub same_path_local: bool,
+    pub moves: AdoptionMoves,
+}
+
+/// A staged package awaiting explicit user confirmation to adopt existing plugin state.
+/// Dropping this value cancels the adoption without touching disk.
+pub struct Adoption {
+    package: Package,
+    info: AdoptionInfo,
+}
+
+impl Adoption {
+    pub fn info(&self) -> &AdoptionInfo {
+        &self.info
+    }
+
+    pub fn package(&self) -> &Package {
+        &self.package
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.package.manifest
+    }
+
+    /// Confirm adoption with the declared common permissions plus the explicitly re-confirmed
+    /// dangerous permissions.
+    pub fn adopt(self, paths: &Paths, by: By, dangerous: &[String]) -> Result<PathBuf> {
+        let permissions = self.package.collect_permissions(dangerous)?;
+        self.adopt_with_permissions(paths, by, &permissions)
+    }
+
+    /// Confirm adoption with the exact permissions selected by the caller.
+    /// Dangerous permissions from the old origin are always cleared unless re-confirmed here.
+    pub fn adopt_with_permissions(
+        self,
+        paths: &Paths,
+        by: By,
+        permissions: &[String],
+    ) -> Result<PathBuf> {
+        self.adopt_with_permissions_inner(
+            paths,
+            by,
+            permissions,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn adopt_with_permissions_inner(
+        self,
+        paths: &Paths,
+        by: By,
+        permissions: &[String],
+        #[cfg(test)] stop_after: Option<StopAfter>,
+    ) -> Result<PathBuf> {
+        let _lock = install_lock(&paths.plugins)?;
+        recover_adoption_locked(paths)?;
+        let current =
+            match inspect_install_state(paths, &self.package.manifest, &self.package.commit)? {
+                InstallPlan::Adopt(info) => *info,
+                InstallPlan::Fresh | InstallPlan::Upgrade => {
+                    bail!(
+                        "plugin {} no longer needs origin adoption; retry the install",
+                        self.package.manifest.id
+                    );
+                }
+            };
+        ensure!(
+            current.old_key == self.info.old_key
+                && current.new_key == self.info.new_key
+                && current.old_version == self.info.old_version
+                && current.old_commit == self.info.old_commit
+                && current.old_module_sha256 == self.info.old_module_sha256
+                && current.same_path_local == self.info.same_path_local,
+            "installed state of {} changed before adoption was confirmed; retry the install",
+            self.package.manifest.id
+        );
+
+        if current.same_path_local {
+            return self
+                .package
+                .commit_fresh_or_upgrade(paths, by, permissions, true);
+        }
+
+        for permission in permissions {
+            ensure!(
+                grants::declared(&self.package.manifest, permission),
+                "{} does not declare an available {permission} permission",
+                self.package.manifest.id
+            );
+        }
+        ensure!(
+            self.package.manifest.module_sha256.is_some() || permissions.is_empty(),
+            "plugin has no module SHA-256"
+        );
+
+        let version: semver::Version = self.package.manifest.version.parse()?;
+
+        // 1. Stage the new payload without renaming it into place.
+        let stage = tempfile::Builder::new()
+            .prefix(ADOPT_STAGE_PREFIX)
+            .tempdir_in(&paths.plugins)?;
+        let payload = stage.path().join("package");
+        fs::create_dir(&payload)?;
+        copy_tree(
+            self.package.stage.path(),
+            &payload,
+            Path::new(""),
+            &mut Budget::default(),
+        )?;
+        write_pin(
+            &payload,
+            &self.package.manifest,
+            &self.package.commit,
+            Some(&current.old_origin.raw),
+        )?;
+        check_payload(&payload, &self.package.manifest)?;
+        if let Err(error) = freeze_children(&payload) {
+            let _ = make_removable(&payload);
+            return Err(error);
+        }
+
+        // 2. Refuse if the new key already has state.
+        if let Err(error) = ensure_no_state_at(paths, &current.new_key) {
+            let _ = make_removable(&payload);
+            return Err(error);
+        }
+
+        // 3. Write the adoption marker before the first rename.
+        let Some(staged_name) = stage.path().file_name().and_then(OsStr::to_str) else {
+            let _ = make_removable(&payload);
+            bail!("invalid adoption staging directory name");
+        };
+        let marker = AdoptMarker {
+            old_key: current.old_key,
+            new_key: current.new_key,
+            payload: Some(AdoptPayload {
+                id: self.package.manifest.id.clone(),
+                version,
+                staged: staged_name.to_owned(),
+                by,
+                permissions: permissions.to_vec(),
+            }),
+        };
+        let stage_path = stage.keep();
+        if let Err(error) = write_adopt_marker(paths, &marker) {
+            let _ = make_removable(&stage_path);
+            let _ = fs::remove_dir_all(&stage_path);
+            return Err(error);
+        }
+
+        // 4. Execute renames, grants re-key, payload install, and marker removal.
+        let destination = execute_adoption_steps(
+            paths,
+            &marker,
+            #[cfg(test)]
+            stop_after,
+        )?;
+        Ok(destination.unwrap_or_else(|| {
+            paths
+                .plugins
+                .join(&self.package.manifest.id)
+                .join(&self.package.manifest.version)
+        }))
+    }
+}
+
+/// Outcome of a package install attempt.
+#[must_use]
+pub enum InstallOutcome {
+    Installed(PathBuf),
+    NeedsAdoption(Box<Adoption>),
+}
+
+impl InstallOutcome {
+    pub fn installed_path(self) -> Option<PathBuf> {
+        match self {
+            Self::Installed(path) => Some(path),
+            Self::NeedsAdoption(_) => None,
+        }
     }
 }
 
@@ -132,7 +372,7 @@ impl Package {
             .or_else(|| pin.map(|pin| pin.commit))
             .or(local_commit)
             .context("no commit to pin; declare build.rev or install from a Git working tree")?;
-        write_pin(stage.path(), &manifest, &commit)?;
+        write_pin(stage.path(), &manifest, &commit, None)?;
         Ok(Self {
             stage,
             manifest,
@@ -141,8 +381,23 @@ impl Package {
         })
     }
 
-    /// Publish a checked package after the caller obtained consent. Dangerous grants are opt-in.
-    pub fn install(self, paths: &Paths, by: By, dangerous: &[String]) -> Result<PathBuf> {
+    /// Inspect the install directory under lock (when present) to reject incompatible authors or
+    /// state conflicts before prompting and to check whether origin adoption is required.
+    pub fn check_adoption(&self, paths: &Paths) -> Result<Option<AdoptionInfo>> {
+        let _lock = if paths.plugins.try_exists()? {
+            let lock = install_lock(&paths.plugins)?;
+            recover_adoption_locked(paths)?;
+            Some(lock)
+        } else {
+            None
+        };
+        match inspect_install_state(paths, &self.manifest, &self.commit)? {
+            InstallPlan::Adopt(info) => Ok(Some(*info)),
+            InstallPlan::Fresh | InstallPlan::Upgrade => Ok(None),
+        }
+    }
+
+    fn collect_permissions(&self, dangerous: &[String]) -> Result<Vec<String>> {
         let mut permissions: Vec<_> = self
             .manifest
             .permissions
@@ -158,6 +413,12 @@ impl Package {
             );
             permissions.push(permission.clone());
         }
+        Ok(permissions)
+    }
+
+    /// Publish a checked package after the caller obtained consent. Dangerous grants are opt-in.
+    pub fn install(self, paths: &Paths, by: By, dangerous: &[String]) -> Result<InstallOutcome> {
+        let permissions = self.collect_permissions(dangerous)?;
         self.install_with_permissions(paths, by, &permissions)
     }
 
@@ -167,8 +428,29 @@ impl Package {
         paths: &Paths,
         by: By,
         permissions: &[String],
-    ) -> Result<PathBuf> {
+    ) -> Result<InstallOutcome> {
         let _lock = install_lock(&paths.plugins)?;
+        recover_adoption_locked(paths)?;
+        match inspect_install_state(paths, &self.manifest, &self.commit)? {
+            InstallPlan::Adopt(info) => {
+                return Ok(InstallOutcome::NeedsAdoption(Box::new(Adoption {
+                    package: self,
+                    info: *info,
+                })));
+            }
+            InstallPlan::Fresh | InstallPlan::Upgrade => {}
+        }
+        let destination = self.commit_fresh_or_upgrade(paths, by, permissions, false)?;
+        Ok(InstallOutcome::Installed(destination))
+    }
+
+    fn commit_fresh_or_upgrade(
+        self,
+        paths: &Paths,
+        by: By,
+        permissions: &[String],
+        adopt_in_place: bool,
+    ) -> Result<PathBuf> {
         let id_dir = paths.plugins.join(&self.manifest.id);
         match fs::create_dir(&id_dir) {
             Ok(()) => {}
@@ -179,28 +461,6 @@ impl Package {
                 );
             }
             Err(error) => return Err(error.into()),
-        }
-        let version: semver::Version = self.manifest.version.parse()?;
-        let versions = installed_versions(&id_dir)?;
-        for current in &versions {
-            let installed = read_installed(
-                &id_dir.join(current.to_string()),
-                &self.manifest.id,
-                current,
-            )?;
-            ensure!(
-                installed.origin == self.manifest.origin,
-                "plugin {} is already installed from a different origin ({}); this package is from {}. Remove the installed plugin before installing from another origin",
-                installed.id,
-                installed.origin,
-                self.manifest.origin,
-            );
-        }
-        if let Some(current) = versions.into_iter().max() {
-            ensure!(
-                version > current,
-                "installed version {current} is at least as new as {version}"
-            );
         }
         let destination = id_dir.join(&self.manifest.version);
         let stage = tempfile::tempdir_in(&paths.plugins)?;
@@ -220,8 +480,17 @@ impl Package {
 
         let commit_grants = Grants::update(&paths.grants(), |grants| {
             let now = Utc::now();
-            grants.revoke(&self.manifest, None);
-            grants.renew(&self.manifest, now)?;
+            if adopt_in_place {
+                for &permission in manifest::DANGEROUS {
+                    grants.revoke(&self.manifest, Some(permission));
+                }
+                if grants.lease(&self.manifest).is_none() || !permissions.is_empty() {
+                    grants.renew(&self.manifest, now)?;
+                }
+            } else {
+                grants.revoke(&self.manifest, None);
+                grants.renew(&self.manifest, now)?;
+            }
             for permission in permissions {
                 grants.grant(&self.manifest, permission, by, now)?;
             }
@@ -289,6 +558,7 @@ pub fn installed_versions(dir: &Path) -> Result<Vec<semver::Version>> {
 }
 
 pub fn list(paths: &Paths) -> Result<Vec<Manifest>> {
+    recover_adoption(paths)?;
     let entries = match fs::read_dir(&paths.plugins) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -312,6 +582,7 @@ pub fn list(paths: &Paths) -> Result<Vec<Manifest>> {
 pub fn remove(paths: &Paths, id: &str) -> Result<()> {
     manifest::valid_id(id).map_err(anyhow::Error::msg)?;
     let _lock = install_lock(&paths.plugins)?;
+    recover_adoption_locked(paths)?;
     let dir = paths.plugins.join(id);
     ensure!(
         fs::symlink_metadata(&dir)?.is_dir(),
@@ -391,9 +662,10 @@ fn valid_commit(commit: &str) -> bool {
 }
 
 pub(crate) struct Pin {
-    commit: String,
+    pub(crate) commit: String,
     pub(crate) verified: bool,
     pub(crate) origin: String,
+    pub(crate) adopted_from: Option<String>,
 }
 
 pub(crate) fn read_pin(dir: &Path, manifest: &Manifest) -> Result<Option<Pin>> {
@@ -441,14 +713,29 @@ fn read_pin_inner(dir: &Path, manifest: &Manifest, installed: bool) -> Result<Op
             .context("invalid origin in installed plugin pin")?,
         None => manifest::LEGACY_ORIGIN,
     };
+    let adopted_from = match pin.get("adopted_from").filter(|_| installed) {
+        Some(item) => Some(
+            item.as_str()
+                .filter(|origin| manifest::valid_origin(origin))
+                .context("invalid adopted_from origin in installed plugin pin")?
+                .to_owned(),
+        ),
+        None => None,
+    };
     Ok(Some(Pin {
         commit: commit.to_ascii_lowercase(),
         verified: pin.get("verified").and_then(|item| item.as_bool()) == Some(true),
         origin: origin.to_owned(),
+        adopted_from,
     }))
 }
 
-fn write_pin(dir: &Path, manifest: &Manifest, commit: &str) -> Result<()> {
+fn write_pin(
+    dir: &Path,
+    manifest: &Manifest,
+    commit: &str,
+    adopted_from: Option<&str>,
+) -> Result<()> {
     let mut pin = DocumentMut::new();
     pin["commit"] = toml_edit::value(commit);
     if let Some(hash) = &manifest.module_sha256 {
@@ -457,8 +744,532 @@ fn write_pin(dir: &Path, manifest: &Manifest, commit: &str) -> Result<()> {
     // Every currently supported install source is unverified. Discard any package-supplied claim.
     pin["verified"] = toml_edit::value(false);
     pin["origin"] = toml_edit::value(manifest.origin());
+    if let Some(from) = adopted_from {
+        pin["adopted_from"] = toml_edit::value(from);
+    }
     fs::write(dir.join(PIN), pin.to_string())?;
     Ok(())
+}
+
+enum InstallPlan {
+    Fresh,
+    Upgrade,
+    Adopt(Box<AdoptionInfo>),
+}
+
+fn inspect_install_state(paths: &Paths, manifest: &Manifest, commit: &str) -> Result<InstallPlan> {
+    let version: semver::Version = manifest.version.parse()?;
+    let id_dir = paths.plugins.join(&manifest.id);
+    let versions = if id_dir.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(&id_dir)?.is_dir(),
+            "invalid installed plugin directory"
+        );
+        installed_versions(&id_dir)?
+    } else {
+        Vec::new()
+    };
+
+    if !versions.is_empty() {
+        let current_version = versions
+            .iter()
+            .max()
+            .expect("versions is non-empty")
+            .clone();
+        let mut seen_origin: Option<String> = None;
+        let mut current_installed: Option<(Manifest, Option<Pin>)> = None;
+        for ver in &versions {
+            let dir = id_dir.join(ver.to_string());
+            let installed = read_installed(&dir, &manifest.id, ver)?;
+            if let Some(prev) = &seen_origin {
+                ensure!(
+                    prev == &installed.origin,
+                    "installed versions of {} have conflicting origins ({prev} and {})",
+                    manifest.id,
+                    installed.origin,
+                );
+            } else {
+                seen_origin = Some(installed.origin.clone());
+            }
+            let pin = read_pin(&dir, &installed)?;
+            if *ver == current_version {
+                current_installed = Some((installed, pin));
+            }
+        }
+        let (installed, pin) = current_installed.expect("newest installed version exists");
+        ensure!(
+            manifest::authors_compatible(&installed.authors, &manifest.authors),
+            "refusing install of {}: authors {:?} are incompatible with installed authors {:?}",
+            manifest.id,
+            manifest.authors,
+            installed.authors,
+        );
+        if installed.origin == manifest.origin {
+            ensure!(
+                version > current_version,
+                "installed version {current_version} is at least as new as {version}"
+            );
+            return Ok(InstallPlan::Upgrade);
+        }
+        ensure!(
+            manifest.origin != manifest::LEGACY_ORIGIN,
+            "cannot adopt back into legacy origin"
+        );
+        let old_key = installed.state_key().into_owned();
+        let new_key = manifest.state_key().into_owned();
+        ensure_no_state_at(paths, &new_key)?;
+        let moves = inspect_moves(paths, &old_key, false)?;
+        let (old_commit, old_adopted_from) = match pin {
+            Some(pin) => (Some(pin.commit), pin.adopted_from),
+            None => (None, None),
+        };
+        return Ok(InstallPlan::Adopt(Box::new(AdoptionInfo {
+            id: manifest.id.clone(),
+            old_origin: OriginDisplay::from_origin(&installed.origin),
+            new_origin: OriginDisplay::from_origin(&manifest.origin),
+            old_key,
+            new_key,
+            old_version: Some(installed.version),
+            new_version: manifest.version.clone(),
+            old_commit,
+            new_commit: commit.to_owned(),
+            old_module_sha256: installed.module_sha256,
+            new_module_sha256: manifest.module_sha256.clone(),
+            old_adopted_from,
+            is_legacy: installed.origin == manifest::LEGACY_ORIGIN,
+            same_path_local: false,
+            moves,
+        })));
+    }
+
+    let new_key = manifest.state_key().into_owned();
+    if manifest::is_local_origin(&manifest.origin) && has_local_state_at(paths, &new_key)? {
+        let moves = inspect_moves(paths, &new_key, true)?;
+        return Ok(InstallPlan::Adopt(Box::new(AdoptionInfo {
+            id: manifest.id.clone(),
+            old_origin: OriginDisplay::from_origin(&manifest.origin),
+            new_origin: OriginDisplay::from_origin(&manifest.origin),
+            old_key: new_key.clone(),
+            new_key,
+            old_version: None,
+            new_version: manifest.version.clone(),
+            old_commit: None,
+            new_commit: commit.to_owned(),
+            old_module_sha256: None,
+            new_module_sha256: manifest.module_sha256.clone(),
+            old_adopted_from: None,
+            is_legacy: false,
+            same_path_local: true,
+            moves,
+        })));
+    }
+
+    Ok(InstallPlan::Fresh)
+}
+
+fn has_local_state_at(paths: &Paths, key: &str) -> Result<bool> {
+    Ok(paths.storage.join(key).try_exists()?
+        || paths.config.join(format!("{key}.toml")).try_exists()?
+        || Grants::read(&paths.grants())?.has_active_grants(key))
+}
+
+fn ensure_no_state_at(paths: &Paths, key: &str) -> Result<()> {
+    ensure!(
+        !paths.storage.join(key).try_exists()?,
+        "refusing adoption: storage already exists for target key {key}"
+    );
+    ensure!(
+        !paths.config.join(format!("{key}.toml")).try_exists()?,
+        "refusing adoption: settings file already exists for target key {key}"
+    );
+    ensure!(
+        !Grants::read(&paths.grants())?.has_active_grants(key),
+        "refusing adoption: grants already exist for target key {key}"
+    );
+    Ok(())
+}
+
+fn inspect_moves(paths: &Paths, key: &str, in_place: bool) -> Result<AdoptionMoves> {
+    let storage_dir = paths.storage.join(key);
+    let (has_storage, storage_records) = if storage_dir.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(&storage_dir)?.is_dir(),
+            "invalid plugin storage directory {}",
+            storage_dir.display()
+        );
+        (true, count_storage_records(&storage_dir)?)
+    } else {
+        (false, 0)
+    };
+    let has_settings = paths.config.join(format!("{key}.toml")).try_exists()?;
+    let grants = Grants::read(&paths.grants())?;
+    let grant_count = grants.grant_count(key);
+    let has_grants = grant_count > 0 || grants.has_entry(key);
+    Ok(AdoptionMoves {
+        has_storage,
+        storage_records,
+        has_settings,
+        has_grants,
+        grant_count,
+        in_place,
+        secrets_not_moved: true,
+    })
+}
+
+fn count_storage_records(dir: &Path) -> Result<usize> {
+    let mut count = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_record = name.to_str().is_some_and(|name| {
+            name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        if is_record && entry.file_type()?.is_file() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopAfter {
+    StorageRename,
+}
+
+struct AdoptPayload {
+    id: String,
+    version: semver::Version,
+    staged: String,
+    by: By,
+    permissions: Vec<String>,
+}
+
+struct AdoptMarker {
+    old_key: String,
+    new_key: String,
+    payload: Option<AdoptPayload>,
+}
+
+fn write_adopt_marker(paths: &Paths, marker: &AdoptMarker) -> Result<()> {
+    fs::create_dir_all(&paths.plugins)?;
+    let mut doc = DocumentMut::new();
+    doc["schema"] = toml_edit::value(1i64);
+    doc["old_key"] = toml_edit::value(marker.old_key.as_str());
+    doc["new_key"] = toml_edit::value(marker.new_key.as_str());
+    if let Some(payload) = &marker.payload {
+        doc["id"] = toml_edit::value(payload.id.as_str());
+        doc["version"] = toml_edit::value(payload.version.to_string());
+        doc["staged"] = toml_edit::value(payload.staged.as_str());
+        doc["by"] = toml_edit::value(payload.by.as_str());
+        doc["permissions"] = toml_edit::value(toml_edit::Value::Array(
+            payload.permissions.iter().map(String::as_str).collect(),
+        ));
+    }
+    let path = paths.plugins.join(ADOPT_MARKER);
+    let mut temp = NamedTempFile::new_in(&paths.plugins)?;
+    temp.write_all(doc.to_string().as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(&path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    roomia_core::platform::os::fs::sync_dir(&paths.plugins)?;
+    Ok(())
+}
+
+fn read_adopt_marker(path: &Path) -> Result<AdoptMarker> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(metadata.is_file(), "invalid adoption marker file");
+    let mut text = String::new();
+    File::open(path)?
+        .take((ADOPT_MARKER_MAX_BYTES + 1) as u64)
+        .read_to_string(&mut text)?;
+    ensure!(
+        text.len() <= ADOPT_MARKER_MAX_BYTES,
+        "adoption marker exceeds {ADOPT_MARKER_MAX_BYTES} bytes"
+    );
+    let doc = text
+        .parse::<DocumentMut>()
+        .context("invalid adoption marker TOML")?;
+    ensure!(
+        doc.get("schema").and_then(|item| item.as_integer()) == Some(1),
+        "unsupported adoption marker schema"
+    );
+    let old_key = doc
+        .get("old_key")
+        .and_then(|item| item.as_str())
+        .context("adoption marker missing old_key")?
+        .to_owned();
+    let new_key = doc
+        .get("new_key")
+        .and_then(|item| item.as_str())
+        .context("adoption marker missing new_key")?
+        .to_owned();
+    let (old_id, _) = grants::parse_state_key(&old_key)?;
+    let (new_id, new_origin) = grants::parse_state_key(&new_key)?;
+    ensure!(
+        old_id == new_id,
+        "adoption marker keys belong to different plugin IDs ({old_id} vs {new_id})"
+    );
+    ensure!(
+        new_origin.is_some(),
+        "adoption marker new_key cannot be a legacy key"
+    );
+    ensure!(old_key != new_key, "adoption marker keys must differ");
+
+    let has_payload = ["id", "version", "staged", "by", "permissions"]
+        .iter()
+        .any(|key| doc.contains_key(key));
+    let payload = if has_payload {
+        let id = doc
+            .get("id")
+            .and_then(|item| item.as_str())
+            .context("adoption marker missing id")?
+            .to_owned();
+        ensure!(
+            id == old_id,
+            "adoption marker id {id:?} does not match keys for {old_id:?}"
+        );
+        let version: semver::Version = doc
+            .get("version")
+            .and_then(|item| item.as_str())
+            .context("adoption marker missing version")?
+            .parse()
+            .context("invalid version in adoption marker")?;
+        let staged = doc
+            .get("staged")
+            .and_then(|item| item.as_str())
+            .context("adoption marker missing staged path")?
+            .to_owned();
+        ensure!(
+            staged.starts_with(ADOPT_STAGE_PREFIX)
+                && !staged.contains(['/', '\\', '\0'])
+                && staged != "."
+                && staged != "..",
+            "invalid staged path in adoption marker"
+        );
+        let by = doc
+            .get("by")
+            .and_then(|item| item.as_str())
+            .and_then(By::parse)
+            .context("invalid by value in adoption marker")?;
+        let permissions = doc
+            .get("permissions")
+            .and_then(|item| item.as_array())
+            .context("adoption marker missing permissions array")?
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .context("adoption marker permissions must be strings")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Some(AdoptPayload {
+            id,
+            version,
+            staged,
+            by,
+            permissions,
+        })
+    } else {
+        None
+    };
+
+    Ok(AdoptMarker {
+        old_key,
+        new_key,
+        payload,
+    })
+}
+
+fn recover_adoption(paths: &Paths) -> Result<bool> {
+    let marker_path = paths.plugins.join(ADOPT_MARKER);
+    if !marker_path.try_exists()? {
+        return Ok(false);
+    }
+    let _lock = install_lock(&paths.plugins)?;
+    recover_adoption_locked(paths)
+}
+
+fn recover_adoption_locked(paths: &Paths) -> Result<bool> {
+    let marker_path = paths.plugins.join(ADOPT_MARKER);
+    if !marker_path.try_exists()? {
+        return Ok(false);
+    }
+    let marker = read_adopt_marker(&marker_path)?;
+    execute_adoption_steps(
+        paths,
+        &marker,
+        #[cfg(test)]
+        None,
+    )?;
+    Ok(true)
+}
+
+fn execute_adoption_steps(
+    paths: &Paths,
+    marker: &AdoptMarker,
+    #[cfg(test)] stop_after: Option<StopAfter>,
+) -> Result<Option<PathBuf>> {
+    // Step 1: rename plugin-data/<old_key> to <new_key>.
+    let old_storage = paths.storage.join(&marker.old_key);
+    let new_storage = paths.storage.join(&marker.new_key);
+    if old_storage.try_exists()? {
+        ensure!(
+            !new_storage.try_exists()?,
+            "refusing adoption replay: storage already exists at {}",
+            new_storage.display()
+        );
+        fs::rename(&old_storage, &new_storage).with_context(|| {
+            format!(
+                "moving plugin storage {} to {}",
+                old_storage.display(),
+                new_storage.display()
+            )
+        })?;
+        roomia_core::platform::os::fs::sync_dir(&paths.storage)?;
+    }
+    #[cfg(test)]
+    if stop_after == Some(StopAfter::StorageRename) {
+        return Ok(None);
+    }
+
+    // Step 2: rename plugins/<old_key>.toml to <new_key>.toml.
+    let old_settings = paths.config.join(format!("{}.toml", marker.old_key));
+    let new_settings = paths.config.join(format!("{}.toml", marker.new_key));
+    if old_settings.try_exists()? {
+        ensure!(
+            !new_settings.try_exists()?,
+            "refusing adoption replay: settings already exist at {}",
+            new_settings.display()
+        );
+        fs::rename(&old_settings, &new_settings).with_context(|| {
+            format!(
+                "moving plugin settings {} to {}",
+                old_settings.display(),
+                new_settings.display()
+            )
+        })?;
+        roomia_core::platform::os::fs::sync_dir(&paths.config)?;
+    }
+
+    // Step 3: re-key grants table entry inside Grants::update and write grants.toml atomically.
+    let staged_payload = marker.payload.as_ref().map(|p| {
+        (
+            p,
+            paths.plugins.join(&p.staged).join("package"),
+            paths.plugins.join(&p.id).join(p.version.to_string()),
+        )
+    });
+    let current_grants = Grants::read(&paths.grants())?;
+    let needs_grants_write = current_grants.has_entry(&marker.old_key)
+        || match &staged_payload {
+            Some((_, payload, _)) => {
+                payload.try_exists()? || !current_grants.has_entry(&marker.new_key)
+            }
+            None => false,
+        };
+    if needs_grants_write {
+        let new_manifest = match &staged_payload {
+            Some((p, payload, destination)) => {
+                let dir = if payload.try_exists()? {
+                    payload.as_path()
+                } else {
+                    destination.as_path()
+                };
+                let manifest = read_installed(dir, &p.id, &p.version)?;
+                ensure!(
+                    manifest.state_key() == marker.new_key,
+                    "staged package key {} does not match adoption marker {}",
+                    manifest.state_key(),
+                    marker.new_key,
+                );
+                Some((p, manifest))
+            }
+            None => None,
+        };
+        Grants::update(&paths.grants(), |grants| {
+            let now = Utc::now();
+            if grants.has_entry(&marker.old_key) {
+                grants.rekey(&marker.old_key, &marker.new_key)?;
+            }
+            if let Some((p, manifest)) = &new_manifest {
+                for &permission in manifest::DANGEROUS {
+                    grants.revoke(manifest, Some(permission));
+                }
+                if grants.lease(manifest).is_none() || !p.permissions.is_empty() {
+                    grants.renew(manifest, now)?;
+                }
+                for permission in &p.permissions {
+                    grants.grant(manifest, permission, p.by, now)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+
+    // Step 4: install the staged payload into place and clean up old-origin versions.
+    let mut installed_destination = None;
+    if let Some((p, payload, destination)) = &staged_payload {
+        let id_dir = paths.plugins.join(&p.id);
+        match fs::create_dir(&id_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    fs::symlink_metadata(&id_dir)?.is_dir(),
+                    "invalid installed plugin directory"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let staged_dir = paths.plugins.join(&p.staged);
+        if payload.try_exists()? {
+            let existing_versions = installed_versions(&id_dir)?;
+            let trash = tempfile::tempdir_in(&paths.plugins)?;
+            let mut moved_old = Vec::new();
+            for ver in existing_versions {
+                let src = id_dir.join(ver.to_string());
+                let dst = trash.path().join(ver.to_string());
+                fs::rename(&src, &dst)?;
+                moved_old.push((src, dst));
+            }
+            let install_result = (|| -> Result<()> {
+                fs::rename(payload, destination)
+                    .with_context(|| format!("installing {}", destination.display()))?;
+                set_readonly(destination, true)?;
+                roomia_core::platform::os::fs::sync_dir(&id_dir)?;
+                Ok(())
+            })();
+            if let Err(error) = install_result {
+                if !destination.try_exists().unwrap_or(false) {
+                    for (src, dst) in moved_old {
+                        let _ = fs::rename(&dst, &src);
+                    }
+                }
+                return Err(error);
+            }
+            for (_, dst) in moved_old {
+                make_removable(&dst)?;
+            }
+            trash.close()?;
+        } else if destination.try_exists()? {
+            set_readonly(destination, true)?;
+        }
+        if staged_dir.try_exists()? {
+            make_removable(&staged_dir)?;
+            fs::remove_dir_all(&staged_dir)?;
+        }
+        installed_destination = Some(destination.clone());
+    }
+
+    // Step 5: remove the marker file.
+    let marker_path = paths.plugins.join(ADOPT_MARKER);
+    match fs::remove_file(&marker_path) {
+        Ok(()) => roomia_core::platform::os::fs::sync_dir(&paths.plugins)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    Ok(installed_destination)
 }
 
 fn copy_folder(source: &Path, stage: &Path) -> Result<Option<String>> {
@@ -925,7 +1736,10 @@ pub(crate) mod tests {
     pub(crate) fn archive(source: &Path) -> Result<NamedTempFile> {
         let temp = tempfile::tempdir()?;
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
-        Package::open(source.as_os_str())?.install(&paths, By::Terminal, &[])?;
+        Package::open(source.as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
         let path = temp.path().join("hello.tar.gz");
         export::export(&paths, "hello", &path)?;
         let mut copy = NamedTempFile::new()?;
@@ -949,7 +1763,10 @@ pub(crate) mod tests {
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
         let package = Package::open(source.path().as_os_str())?;
         assert_eq!(package.commit(), COMMIT);
-        let destination = package.install(&paths, By::Terminal, &[])?;
+        let destination = package
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
         assert_eq!(destination, paths.plugins.join("hello/0.1.0"));
         assert!(
             fs::metadata(destination.join("plugin.wasm"))?
@@ -994,14 +1811,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn upgrades_keep_the_origin_and_other_sources_are_refused() -> Result<()> {
+    fn upgrades_keep_the_origin_and_other_sources_request_adoption() -> Result<()> {
         let original = folder()?;
         let other = folder()?;
         let temp = tempfile::tempdir()?;
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
         let first = Package::open(original.path().as_os_str())?;
         let first_origin = first.manifest().origin.clone();
-        first.install(&paths, By::Terminal, &[])?;
+        first
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
         let (_, installed) = broker::installed(&paths.plugins, "hello")?;
         assert_eq!(installed.origin(), first_origin);
         let newer = fs::read_to_string(original.path().join(manifest::FILE_NAME))?
@@ -1017,17 +1837,21 @@ pub(crate) mod tests {
         let package = Package::open(other.path().as_os_str())?;
         let second_origin = package.manifest().origin.clone();
         assert_ne!(second_origin, first_origin);
-        let error = package
-            .install_with_permissions(&paths, By::App, &[])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("already installed from a different origin"));
-        assert!(error.contains(&first_origin) && error.contains(&second_origin));
+        let outcome = package.install_with_permissions(&paths, By::App, &[])?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected adoption request for another origin");
+        };
+        assert_eq!(adoption.info().old_origin.raw, first_origin);
+        assert_eq!(adoption.info().new_origin.raw, second_origin);
+        drop(adoption);
         assert!(!paths.plugins.join("hello/0.2.0").exists());
         assert!(Grants::read(&paths.grants())?.is_granted(&installed, "settings", Utc::now()));
 
         fs::write(original.path().join(manifest::FILE_NAME), newer)?;
-        Package::open(original.path().as_os_str())?.install(&paths, By::Terminal, &[])?;
+        Package::open(original.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
         let (_, updated) = broker::installed(&paths.plugins, "hello")?;
         assert_eq!(updated.version, "0.2.0");
         assert_eq!(updated.origin(), first_origin);
@@ -1036,7 +1860,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn url_install_refuses_ip_literals_and_local_hosts() {
+    fn url_install_refuses_non_https_ip_literals_and_local_hosts() {
+        let error = validate_url(&Url::parse("http://example.com/p.tar.gz").unwrap()).unwrap_err();
+        assert!(error.to_string().contains("HTTPS"), "{error}");
         for url in [
             "https://192.0.2.1/p.tar.gz",
             "https://[::1]/p.tar.gz",
@@ -1114,10 +1940,15 @@ pub(crate) mod tests {
             crate::settings::prepare(&paths.config, &installed)?,
             paths.config.join("hello.toml")
         );
-        let error = Package::open(source.path().as_os_str())?
-            .install(&paths, By::Terminal, &[])
-            .unwrap_err();
-        assert!(error.to_string().contains("different origin (legacy)"));
+        let outcome =
+            Package::open(source.path().as_os_str())?.install(&paths, By::Terminal, &[])?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected legacy adoption request");
+        };
+        assert!(adoption.info().is_legacy);
+        assert_eq!(adoption.info().old_origin.kind, manifest::LEGACY_ORIGIN);
+        assert!(adoption.info().old_origin.digest.is_none());
+        drop(adoption);
         remove(&paths, "hello")?;
         Ok(())
     }
@@ -1144,7 +1975,10 @@ pub(crate) mod tests {
         assert_eq!(package.commit(), COMMIT);
         let temp = tempfile::tempdir()?;
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
-        let package = package.install(&paths, By::Terminal, &[])?;
+        let package = package
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
         assert_eq!(fs::read(package.join("assets/greeting.txt"))?, b"hello");
         let mut bytes = Vec::new();
         MultiGzDecoder::new(compressed.as_slice()).read_to_end(&mut bytes)?;
@@ -1194,6 +2028,489 @@ pub(crate) mod tests {
         let mut tar = NamedTempFile::new()?;
         io::copy(&mut decoder, &mut tar)?;
         assert_eq!(Package::open(tar.path().as_os_str())?.commit(), COMMIT);
+        Ok(())
+    }
+
+    pub(crate) fn folder_with(
+        version: &str,
+        module: &[u8],
+        commit: &str,
+        authors: Option<&[&str]>,
+    ) -> Result<TempDir> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("plugin.wasm"), module)?;
+        let mut text = MANIFEST
+            .replace("version = \"0.1.0\"", &format!("version = \"{version}\""))
+            .replace(
+                "common = [\"settings\", \"timer\"]",
+                "common = [\"settings\", \"storage\", \"timer\"]",
+            )
+            .replace(&"a".repeat(64), &sha256_hex(module));
+        if let Some(authors) = authors {
+            let list = authors
+                .iter()
+                .map(|author| format!("{author:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text = text.replace("schema = 1", &format!("schema = 1\nauthors = [{list}]"));
+        }
+        fs::write(
+            dir.path().join(manifest::FILE_NAME),
+            format!(
+                "{text}\n[settings]\ninterval = 60\n[build]\nrev = \"{commit}\"\ntoolchain = '1.93.0'\ntarget = 'wasm32-wasip2'\ncommand = 'cargo build'\noutput = 'plugin.wasm'\n[data]\nfiles = ['assets/greeting.txt']\n"
+            ),
+        )?;
+        fs::create_dir(dir.path().join("assets"))?;
+        fs::write(dir.path().join("assets/greeting.txt"), "hello")?;
+        Ok(dir)
+    }
+
+    fn snapshot_tree(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>> {
+        fn walk(
+            base: &Path,
+            dir: &Path,
+            out: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+        ) -> Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let rel = path.strip_prefix(base)?.to_path_buf();
+                if entry.file_type()?.is_dir() {
+                    out.insert(rel, None);
+                    walk(base, &path, out)?;
+                } else {
+                    out.insert(rel, Some(fs::read(&path)?));
+                }
+            }
+            Ok(())
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn adopt_moves_storage_settings_and_grants_and_plugin_sees_old_data() -> Result<()> {
+        let first_dir = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let second_dir = folder_with("0.2.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+
+        Package::open(first_dir.path().as_os_str())?
+            .install(&paths, By::Terminal, &["net".into()])?
+            .installed_path()
+            .unwrap();
+        let (_, old_manifest) = broker::installed(&paths.plugins, "hello")?;
+        let old_key = old_manifest.state_key().into_owned();
+
+        let old_storage = crate::storage::Storage::new(&paths.storage, &old_manifest).unwrap();
+        old_storage.set("greeting", b"saved-before-adopt").unwrap();
+        let old_settings = crate::settings::prepare(&paths.config, &old_manifest)?;
+        fs::write(&old_settings, "interval = 25\n")?;
+
+        let outcome = Package::open(second_dir.path().as_os_str())?.install(
+            &paths,
+            By::Terminal,
+            &["net".into()],
+        )?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected adoption request");
+        };
+        let info = adoption.info().clone();
+        assert_eq!(info.old_key, old_key);
+        assert_ne!(info.new_key, old_key);
+        assert!(info.moves.has_storage);
+        assert_eq!(info.moves.storage_records, 1);
+        assert!(info.moves.has_settings);
+        assert!(info.moves.has_grants);
+        assert!(info.moves.secrets_not_moved);
+
+        // Adopt WITHOUT re-confirming `net`, even though module_sha256 is unchanged.
+        let destination = adoption.adopt(&paths, By::Terminal, &[])?;
+        assert_eq!(destination, paths.plugins.join("hello/0.2.0"));
+        assert!(!paths.plugins.join("hello/0.1.0").exists());
+        assert!(!paths.storage.join(&old_key).exists());
+        assert!(!paths.config.join(format!("{old_key}.toml")).exists());
+        assert!(!paths.plugins.join(ADOPT_MARKER).exists());
+
+        let (_, new_manifest) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(new_manifest.state_key().as_ref(), info.new_key.as_str());
+        let pin = read_pin(&destination, &new_manifest)?.unwrap();
+        assert_eq!(pin.adopted_from.as_deref(), Some(old_manifest.origin()));
+
+        let new_storage = crate::storage::Storage::new(&paths.storage, &new_manifest).unwrap();
+        assert_eq!(
+            new_storage.get("greeting").unwrap().as_deref(),
+            Some(&b"saved-before-adopt"[..])
+        );
+        let settings_path = crate::settings::prepare(&paths.config, &new_manifest)?;
+        let mut settings = crate::settings::Settings::new(
+            settings_path,
+            crate::settings::defaults(&new_manifest)?,
+        );
+        assert!(settings.refresh()?);
+        assert_eq!(
+            settings.values["interval"],
+            crate::broker::frames::Value::Int(25)
+        );
+
+        let grants = Grants::read(&paths.grants())?;
+        assert!(!grants.has_entry(&old_key));
+        assert!(grants.has_entry(&info.new_key));
+        let now = Utc::now();
+        assert!(grants.is_granted(&new_manifest, "settings", now));
+        assert!(grants.is_granted(&new_manifest, "storage", now));
+        // Dangerous permission was not re-confirmed during adoption, even with unchanged hash.
+        assert!(!grants.is_granted(&new_manifest, "net", now));
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_adoption_leaves_everything_byte_identical() -> Result<()> {
+        let first_dir = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let second_dir = folder_with("0.2.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+
+        Package::open(first_dir.path().as_os_str())?
+            .install(&paths, By::Terminal, &["net".into()])?
+            .installed_path()
+            .unwrap();
+        let (_, old_manifest) = broker::installed(&paths.plugins, "hello")?;
+        crate::storage::Storage::new(&paths.storage, &old_manifest)
+            .unwrap()
+            .set("k", b"v")
+            .unwrap();
+        let old_settings = crate::settings::prepare(&paths.config, &old_manifest)?;
+        fs::write(&old_settings, "interval = 12\n")?;
+
+        let before = snapshot_tree(temp.path())?;
+        let outcome = Package::open(second_dir.path().as_os_str())?.install(
+            &paths,
+            By::Terminal,
+            &["net".into()],
+        )?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected adoption request");
+        };
+        drop(adoption);
+        let after = snapshot_tree(temp.path())?;
+        assert_eq!(before, after);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_install_adopts_records_old_origin_and_is_one_way() -> Result<()> {
+        let source = folder_with("0.1.0", MODULE, COMMIT, None)?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+
+        // Seed a legacy install (no `origin` field in .roomia-pin.toml).
+        let legacy_dir = paths.plugins.join("hello/0.1.0");
+        fs::create_dir_all(&legacy_dir)?;
+        fs::copy(
+            source.path().join(manifest::FILE_NAME),
+            legacy_dir.join(manifest::FILE_NAME),
+        )?;
+        fs::copy(
+            source.path().join("plugin.wasm"),
+            legacy_dir.join("plugin.wasm"),
+        )?;
+        fs::write(
+            legacy_dir.join(PIN),
+            format!(
+                "commit = \"{COMMIT}\"\nmodule_sha256 = \"{}\"\n",
+                sha256_hex(MODULE)
+            ),
+        )?;
+        let (_, legacy_manifest) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(legacy_manifest.origin(), manifest::LEGACY_ORIGIN);
+        assert_eq!(legacy_manifest.state_key().as_ref(), "hello");
+
+        crate::storage::Storage::new(&paths.storage, &legacy_manifest)
+            .unwrap()
+            .set("legacy-key", b"legacy-value")
+            .unwrap();
+        let legacy_settings = crate::settings::prepare(&paths.config, &legacy_manifest)?;
+        assert_eq!(legacy_settings, paths.config.join("hello.toml"));
+        fs::write(&legacy_settings, "interval = 42\n")?;
+        Grants::update(&paths.grants(), |grants| {
+            let now = Utc::now();
+            grants.grant(&legacy_manifest, "settings", By::Terminal, now)?;
+            grants.grant(&legacy_manifest, "storage", By::Terminal, now)?;
+            grants.grant(&legacy_manifest, "net", By::Terminal, now)?;
+            Ok(())
+        })?;
+
+        let outcome =
+            Package::open(source.path().as_os_str())?.install(&paths, By::Terminal, &[])?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected legacy adoption request");
+        };
+        assert!(adoption.info().is_legacy);
+        assert_eq!(adoption.info().old_key, "hello");
+        assert_eq!(adoption.info().old_origin.raw, manifest::LEGACY_ORIGIN);
+        let destination = adoption.adopt(&paths, By::Terminal, &["net".into()])?;
+
+        let (_, adopted) = broker::installed(&paths.plugins, "hello")?;
+        assert_ne!(adopted.origin(), manifest::LEGACY_ORIGIN);
+        let pin = read_pin(&destination, &adopted)?.unwrap();
+        assert_eq!(pin.adopted_from.as_deref(), Some(manifest::LEGACY_ORIGIN));
+        assert!(!paths.storage.join("hello").exists());
+        assert!(!paths.config.join("hello.toml").exists());
+        assert_eq!(
+            crate::storage::Storage::new(&paths.storage, &adopted)
+                .unwrap()
+                .get("legacy-key")
+                .unwrap()
+                .as_deref(),
+            Some(&b"legacy-value"[..])
+        );
+        assert_eq!(
+            fs::read_to_string(crate::settings::file_path(&paths.config, &adopted))?,
+            "interval = 42\n"
+        );
+        let mut grants = Grants::read(&paths.grants())?;
+        assert!(!grants.has_entry("hello"));
+        assert!(grants.is_granted(&adopted, "net", Utc::now()));
+        // One-way: cannot re-key back to legacy.
+        assert!(grants.rekey(adopted.state_key().as_ref(), "hello").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn two_different_local_packages_under_same_path_prompt_and_keep_path_origin() -> Result<()> {
+        let local_dir = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+
+        let first = Package::open(local_dir.path().as_os_str())?;
+        let path_origin = first.manifest().origin().to_owned();
+        first
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        let (_, installed) = broker::installed(&paths.plugins, "hello")?;
+        crate::storage::Storage::new(&paths.storage, &installed)
+            .unwrap()
+            .set("local", b"from-first-package")
+            .unwrap();
+        let settings = crate::settings::prepare(&paths.config, &installed)?;
+        fs::write(&settings, "interval = 15\n")?;
+        remove(&paths, "hello")?;
+
+        // Replace the same folder with a different local package (different module & commit).
+        let other_module = b"different local plugin bytes";
+        let other_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let replacement = folder_with("0.2.0", other_module, other_commit, Some(&["Bob"]))?;
+        fs::copy(
+            replacement.path().join("plugin.wasm"),
+            local_dir.path().join("plugin.wasm"),
+        )?;
+        fs::copy(
+            replacement.path().join(manifest::FILE_NAME),
+            local_dir.path().join(manifest::FILE_NAME),
+        )?;
+
+        let second = Package::open(local_dir.path().as_os_str())?;
+        // Same path keeps the same path-based origin (does not switch to content hash).
+        assert_eq!(second.manifest().origin(), path_origin);
+
+        let before = snapshot_tree(temp.path())?;
+        let outcome = second.install(&paths, By::Terminal, &[])?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected adoption prompt for same-path local reinstall with existing state");
+        };
+        assert!(adoption.info().same_path_local);
+        assert!(adoption.info().moves.in_place);
+        assert_eq!(adoption.info().old_key, adoption.info().new_key);
+        assert_eq!(adoption.info().moves.storage_records, 1);
+        assert!(adoption.info().moves.has_settings);
+        // Cancel leaves disk byte-identical (no empty plugins/hello created).
+        drop(adoption);
+        assert_eq!(before, snapshot_tree(temp.path())?);
+
+        // Confirming adopts the existing state in place.
+        let outcome =
+            Package::open(local_dir.path().as_os_str())?.install(&paths, By::Terminal, &[])?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected adoption prompt");
+        };
+        adoption.adopt(&paths, By::Terminal, &[])?;
+        let (_, adopted) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(adopted.origin(), path_origin);
+        assert_eq!(
+            crate::storage::Storage::new(&paths.storage, &adopted)
+                .unwrap()
+                .get("local")
+                .unwrap()
+                .as_deref(),
+            Some(&b"from-first-package"[..])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn crash_after_first_rename_replays_and_finishes_at_next_list() -> Result<()> {
+        let first_dir = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let second_dir = folder_with("0.2.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+
+        Package::open(first_dir.path().as_os_str())?
+            .install(&paths, By::Terminal, &["net".into()])?
+            .installed_path()
+            .unwrap();
+        let (_, old_manifest) = broker::installed(&paths.plugins, "hello")?;
+        let old_key = old_manifest.state_key().into_owned();
+        crate::storage::Storage::new(&paths.storage, &old_manifest)
+            .unwrap()
+            .set("crash-key", b"survived")
+            .unwrap();
+        let old_settings = crate::settings::prepare(&paths.config, &old_manifest)?;
+        fs::write(&old_settings, "interval = 33\n")?;
+
+        let outcome =
+            Package::open(second_dir.path().as_os_str())?.install(&paths, By::Terminal, &[])?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected adoption request");
+        };
+        let new_key = adoption.info().new_key.clone();
+        let new_origin = adoption.info().new_origin.raw.clone();
+
+        // Simulate a crash right after the first rename (plugin-data/<old_key> -> <new_key>).
+        let perms = vec!["settings".into(), "storage".into()];
+        let _ = adoption.adopt_with_permissions_inner(
+            &paths,
+            By::Terminal,
+            &perms,
+            Some(StopAfter::StorageRename),
+        )?;
+
+        assert!(paths.plugins.join(ADOPT_MARKER).is_file());
+        assert!(!paths.storage.join(&old_key).exists());
+        assert!(paths.storage.join(&new_key).is_dir());
+        assert!(paths.config.join(format!("{old_key}.toml")).is_file());
+        assert!(!paths.config.join(format!("{new_key}.toml")).exists());
+        assert!(Grants::read(&paths.grants())?.has_entry(&old_key));
+        assert!(!Grants::read(&paths.grants())?.has_entry(&new_key));
+
+        // Next install::list finishes all remaining steps idempotently and removes the marker.
+        let listed = list(&paths)?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].version, "0.2.0");
+        assert_eq!(listed[0].origin(), new_origin);
+        assert!(!paths.plugins.join(ADOPT_MARKER).exists());
+        assert!(!paths.config.join(format!("{old_key}.toml")).exists());
+        assert_eq!(
+            fs::read_to_string(paths.config.join(format!("{new_key}.toml")))?,
+            "interval = 33\n"
+        );
+        assert_eq!(
+            crate::storage::Storage::new(&paths.storage, &listed[0])
+                .unwrap()
+                .get("crash-key")
+                .unwrap()
+                .as_deref(),
+            Some(&b"survived"[..])
+        );
+        let grants = Grants::read(&paths.grants())?;
+        assert!(!grants.has_entry(&old_key));
+        assert!(grants.is_granted(&listed[0], "settings", Utc::now()));
+        assert!(grants.is_granted(&listed[0], "storage", Utc::now()));
+        assert!(!grants.is_granted(&listed[0], "net", Utc::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_authors_are_refused_before_adoption_prompt() -> Result<()> {
+        for (installed_authors, incoming_authors, expected_ok) in [
+            (Some(&["Alice"][..]), Some(&["Bob"][..]), false),
+            (None, Some(&["Alice"][..]), false),
+            (Some(&["Alice"][..]), None, false),
+            (None, None, true),
+            (
+                Some(&["Alice", "Bob"][..]),
+                Some(&["Bob", "Carol"][..]),
+                true,
+            ),
+        ] {
+            let first_dir = folder_with("0.1.0", MODULE, COMMIT, installed_authors)?;
+            let second_dir = folder_with("0.2.0", MODULE, COMMIT, incoming_authors)?;
+            let temp = tempfile::tempdir()?;
+            let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+            Package::open(first_dir.path().as_os_str())?
+                .install(&paths, By::Terminal, &[])?
+                .installed_path()
+                .unwrap();
+
+            let package = Package::open(second_dir.path().as_os_str())?;
+            if expected_ok {
+                assert!(package.check_adoption(&paths)?.is_some());
+                assert!(matches!(
+                    package.install(&paths, By::Terminal, &[])?,
+                    InstallOutcome::NeedsAdoption(_)
+                ));
+            } else {
+                let err = package.check_adoption(&paths).unwrap_err();
+                assert!(err.to_string().contains("authors"), "{err}");
+                let err = package
+                    .install(&paths, By::Terminal, &[])
+                    .err()
+                    .expect("expected refusal");
+                assert!(err.to_string().contains("authors"), "{err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_module_hash_makes_adopted_grants_inert_and_target_state_conflict_refuses()
+    -> Result<()> {
+        let first_dir = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let new_module = b"updated component bytes for hash check";
+        let new_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let second_dir = folder_with("0.2.0", new_module, new_commit, Some(&["Alice"]))?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+
+        Package::open(first_dir.path().as_os_str())?
+            .install(&paths, By::Terminal, &["net".into()])?
+            .installed_path()
+            .unwrap();
+        let (_, old_manifest) = broker::installed(&paths.plugins, "hello")?;
+        let old_key = old_manifest.state_key().into_owned();
+
+        // Pre-populate state at target key: adoption must refuse.
+        let target_key = Package::open(second_dir.path().as_os_str())?
+            .manifest()
+            .state_key()
+            .into_owned();
+        fs::create_dir_all(paths.storage.join(&target_key))?;
+        let err = Package::open(second_dir.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])
+            .err()
+            .expect("expected target state refusal");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        fs::remove_dir_all(paths.storage.join(&target_key))?;
+
+        // Adopt with no freshly granted permissions so re-keyed grants keep old module_sha256.
+        let outcome =
+            Package::open(second_dir.path().as_os_str())?.install(&paths, By::Terminal, &[])?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected adoption request");
+        };
+        adoption.adopt_with_permissions(&paths, By::Terminal, &[])?;
+
+        let (_, adopted) = broker::installed(&paths.plugins, "hello")?;
+        let grants = Grants::read(&paths.grants())?;
+        assert!(!grants.has_entry(&old_key));
+        assert!(grants.has_entry(&target_key));
+        let now = Utc::now();
+        // Re-keyed grants still carry the old module_sha256, so they are inert under the new hash.
+        assert!(!grants.is_granted(&adopted, "settings", now));
+        assert!(!grants.is_granted(&adopted, "storage", now));
+        assert!(!grants.is_granted(&adopted, "net", now));
         Ok(())
     }
 }

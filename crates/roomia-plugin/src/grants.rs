@@ -28,10 +28,18 @@ pub enum By {
 }
 
 impl By {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::App => "app",
             Self::Terminal => "terminal",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "app" => Some(Self::App),
+            "terminal" => Some(Self::Terminal),
+            _ => None,
         }
     }
 }
@@ -264,6 +272,48 @@ impl Grants {
         Ok(result)
     }
 
+    pub(crate) fn has_entry(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    pub(crate) fn has_active_grants(&self, key: &str) -> bool {
+        self.0
+            .get(key)
+            .is_some_and(|plugin| !plugin.grants.is_empty())
+    }
+
+    pub(crate) fn grant_count(&self, key: &str) -> usize {
+        self.0.get(key).map_or(0, |plugin| plugin.grants.len())
+    }
+
+    /// Re-key a plugin's grants table entry from `old_key` to `new_key`.
+    /// Preserves the lease and each grant's `module_sha256`, `scope`, `at`, and `by`.
+    /// Returns `Ok(true)` if an entry moved, or `Ok(false)` if `old_key` was absent or equal.
+    pub fn rekey(&mut self, old_key: &str, new_key: &str) -> Result<bool> {
+        let (old_id, _) = parse_state_key(old_key)?;
+        let (new_id, new_origin) = parse_state_key(new_key)?;
+        ensure!(
+            old_id == new_id,
+            "cannot re-key grants across different plugin IDs ({old_id} -> {new_id})"
+        );
+        ensure!(
+            new_origin.is_some(),
+            "cannot re-key grants back to a legacy key ({new_key})"
+        );
+        if old_key == new_key {
+            return Ok(false);
+        }
+        ensure!(
+            !self.has_active_grants(new_key),
+            "grants already exist for {new_key}"
+        );
+        let Some(entry) = self.0.remove(old_key) else {
+            return Ok(false);
+        };
+        self.0.insert(new_key.to_owned(), entry);
+        Ok(true)
+    }
+
     pub fn lease(&self, manifest: &Manifest) -> Option<&Lease> {
         self.0
             .get(manifest.state_key().as_ref())
@@ -394,6 +444,21 @@ impl Grants {
         }
         document.to_string()
     }
+}
+
+pub(crate) fn parse_state_key(key: &str) -> Result<(&str, Option<&str>)> {
+    let (id, origin) = match key.split_once('.') {
+        Some((id, origin)) => {
+            ensure!(
+                origin != LEGACY_ORIGIN && valid_origin(origin),
+                "invalid plugin origin {origin:?}"
+            );
+            (id, Some(origin))
+        }
+        None => (key, None),
+    };
+    valid_id(id).map_err(|err| anyhow::anyhow!("invalid plugin ID {id:?}: {err}"))?;
+    Ok((id, origin))
 }
 
 fn revoke(plugin: &mut PluginGrants, permission: Option<&str>) -> usize {
@@ -782,5 +847,56 @@ megabytes_per_day = 2
                 .unwrap()
                 .is_granted(&manifest(), "timer", time())
         );
+    }
+
+    #[test]
+    fn rekey_moves_grants_changed_hash_makes_them_inert_and_revoke_id_cleans_both() {
+        let legacy = manifest();
+        let mut adopted = manifest();
+        adopted.origin = format!("url-{}", "1".repeat(64));
+        let mut other_origin = manifest();
+        other_origin.origin = format!("folder-{}", "2".repeat(64));
+        let mut grants = Grants::default();
+        let now = time();
+        grants
+            .grant(&legacy, "settings", By::Terminal, now)
+            .unwrap();
+        grants.grant(&legacy, "net", By::Terminal, now).unwrap();
+        let old_key = legacy.state_key().into_owned();
+        let new_key = adopted.state_key().into_owned();
+
+        // One-way: rekeying back to a legacy key is refused.
+        assert!(grants.rekey(&new_key, &old_key).is_err());
+
+        assert!(grants.rekey(&old_key, &new_key).unwrap());
+        assert!(!grants.has_entry(&old_key));
+        assert!(grants.has_entry(&new_key));
+        assert!(grants.is_granted(&adopted, "settings", now));
+        assert!(grants.is_granted(&adopted, "net", now));
+
+        // Changed module hash makes re-keyed grants inert as today.
+        let mut changed = manifest();
+        changed.origin = adopted.origin.clone();
+        changed.module_sha256 = Some("b".repeat(64));
+        assert!(!grants.is_granted(&changed, "settings", now));
+        assert!(!grants.is_granted(&changed, "net", now));
+
+        // Re-keying when target already has active grants is refused.
+        grants
+            .grant(&other_origin, "timer", By::Terminal, now)
+            .unwrap();
+        assert!(
+            grants
+                .rekey(other_origin.state_key().as_ref(), &new_key)
+                .is_err()
+        );
+
+        // revoke_id cleans both old/other and new keys for the plugin ID.
+        grants.grant(&legacy, "timer", By::Terminal, now).unwrap();
+        assert_eq!(grants.revoke_id("hello", None), 4);
+        assert!(!grants.is_granted(&legacy, "timer", now));
+        assert!(!grants.is_granted(&adopted, "settings", now));
+        assert!(!grants.is_granted(&adopted, "net", now));
+        assert!(!grants.is_granted(&other_origin, "timer", now));
     }
 }

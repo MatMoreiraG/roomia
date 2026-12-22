@@ -163,8 +163,58 @@ Changed 2026-12-13
 - Secrets, plugin data (`plugin-data/`), settings and grants use a key formed by joining the ID
   and origin with a dot. An installed package without a recorded origin uses `legacy` and keeps
   its existing ID-only state names and grants.
-- An install whose id already exists under another origin is refused, with both origins in the
-  message. The user removes the installed one first.
+- An install whose id already exists under another origin, a legacy install adopting its first real
+  origin, or a local origin whose state folder already exists without belonging to this id's
+  current pin now returns an adoption request instead of failing outright (see below).
+
+### Origin adoption
+
+Changed 2026-12-21 (issue 153 point 3, slice 1: core move and CLI prompt; slice 2 covers keyring
+secrets and `remove` data cleanup; slice 3 adds the app dialog)
+
+- **Triggers (checked under `.install.lock`)**: `Package::install` and
+  `Package::install_with_permissions` return `InstallOutcome::NeedsAdoption(Box<Adoption>)` when:
+  1. the plugin `id` is already installed under another origin,
+  2. an installed legacy package (`.roomia-pin.toml` has no `origin`) adopts its first real origin,
+     or
+  3. a local origin (`folder-` or `archive-`, still keyed by canonical path rather than a content
+     hash) already has state on disk (`plugin-data/<key>`, `plugins/<key>.toml`, or active grants)
+     that does not belong to `id`'s current pin (for example, reinstalling a different local
+     package at the same path after `remove`).
+- **Pre-prompt refusals**: before any prompt, installation refuses when the installed and incoming
+  manifests declare disjoint non-empty `authors` sets or an empty set versus a non-empty set
+  (`manifest::authors_compatible`), or when the target key already has state during an origin move.
+  URL origins continue to require `https` (`validate_url` and `curl --proto =https --proto-redir =https`).
+- **CLI consent (`cli.rs`)**: the terminal prompt shows the old and new source (kind and digest of
+  each origin), version, commit and module SHA-256 of both, and the list of what moves (storage
+  records, settings file, grants, with keyring secrets explicitly listed as not moved in slice 1).
+  Cancel drops the adoption request and leaves every file byte-identical. Confirming ALWAYS asks to
+  re-confirm every declared dangerous permission, even when `module_sha256` is unchanged; in
+  `adopt_with_permissions`, existing dangerous grants are cleared before applying confirmed grants.
+- **Audit and one-way legacy adoption**: adoption writes `adopted_from = "<old_origin>"` (including
+  `adopted_from = "legacy"`) into the staged `.roomia-pin.toml`. Legacy adoption is one-way;
+  `Grants::rekey` and the installer refuse moving back to a legacy key.
+- **Move order and crash recovery (under `.install.lock`)**:
+  1. Stage the new payload under `$XDG_DATA_HOME/roomia/plugins/.adopt-stage-*` (with the new pin
+     already written) without renaming it into place.
+  2. Refuse if `new_key` already has storage, settings or active grants.
+  3. Atomically write `$XDG_DATA_HOME/roomia/plugins/.adopt-origin.toml` (`schema = 1`, `old_key`,
+     `new_key`, and staged payload fields `id`, `version`, `staged`, `by`, `permissions`) before
+     the first rename.
+  4. Rename `plugin-data/<old_key>` to `plugin-data/<new_key>` if present.
+  5. Rename `plugins/<old_key>.toml` to `plugins/<new_key>.toml` if present.
+  6. Inside `Grants::update`, re-key the `old_key` entry to `new_key` (`Grants::rekey`), clear
+     dangerous grants unless re-confirmed, apply confirmed permissions, and atomically write
+     `grants.toml`. Re-keyed grants keep their original `module_sha256`, so a changed module hash
+     makes them inert as before; `Grants::revoke_id` continues to match both bare legacy and
+     origin-scoped keys.
+  7. Replace old-origin version directories under `plugins/<id>/` with the staged payload, mark it
+     read-only, and remove the staging directory.
+  8. Delete `.adopt-origin.toml`.
+- **Idempotent replay**: at the start of `install::list`, `install`, `adopt` and `remove`, if
+  `.adopt-origin.toml` exists, Roomia acquires `.install.lock`, replays any remaining steps (each
+  step checks existence first), and deletes the marker. For same-path local reinstall
+  (`old_key == new_key`), state stays in place with no rename or marker needed.
 
 Called agents already get the roomia config folder read-only in the Linux role sandbox
 (crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Like

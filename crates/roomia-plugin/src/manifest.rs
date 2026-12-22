@@ -659,6 +659,46 @@ pub(crate) fn valid_origin(origin: &str) -> bool {
         })
 }
 
+pub(crate) fn origin_parts(origin: &str) -> Option<(&str, Option<&str>)> {
+    if origin == LEGACY_ORIGIN {
+        return Some((LEGACY_ORIGIN, None));
+    }
+    valid_origin(origin)
+        .then(|| {
+            origin
+                .split_once('-')
+                .map(|(kind, digest)| (kind, Some(digest)))
+        })
+        .flatten()
+}
+
+pub(crate) fn is_local_origin(origin: &str) -> bool {
+    valid_origin(origin)
+        && origin
+            .split_once('-')
+            .is_some_and(|(kind, _)| matches!(kind, "folder" | "archive"))
+}
+
+pub(crate) fn authors_compatible(installed: &[String], incoming: &[String]) -> bool {
+    let old: HashSet<&str> = installed
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|author| !author.is_empty())
+        .collect();
+    let new: HashSet<&str> = incoming
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|author| !author.is_empty())
+        .collect();
+    match (old.is_empty(), new.is_empty()) {
+        (true, true) => true,
+        (true, false) | (false, true) => false,
+        (false, false) => !old.is_disjoint(&new),
+    }
+}
+
 pub(crate) fn is_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|b| b.is_ascii_hexdigit())
 }

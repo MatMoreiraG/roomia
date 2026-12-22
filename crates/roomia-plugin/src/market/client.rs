@@ -976,6 +976,8 @@ mod tests {
         install::Package::open(hello.path().as_os_str())
             .unwrap()
             .install(&paths, By::Terminal, &[])
+            .unwrap()
+            .installed_path()
             .unwrap();
         let bye = folder().unwrap();
         let manifest_path = bye.path().join(crate::manifest::FILE_NAME);
@@ -986,6 +988,8 @@ mod tests {
         install::Package::open(bye.path().as_os_str())
             .unwrap()
             .install(&paths, By::Terminal, &[])
+            .unwrap()
+            .installed_path()
             .unwrap();
 
         let now = now();
