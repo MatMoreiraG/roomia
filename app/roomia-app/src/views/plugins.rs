@@ -20,6 +20,7 @@ use roomia_plugin::{install::Paths, manifest::Manifest, market::Channel};
 
 use super::{
     RoomiaApp,
+    plugin_adopt,
     plugin_approval::ApprovalDialog,
     plugin_install,
     plugin_log::ActivityPanel,
@@ -30,7 +31,8 @@ use crate::{
         line_input::{self, LineInput, Outcome},
         plugin_approval::{self, Answer, ApprovalSender, Request},
         plugins::{
-            self, InstallReview, Market, MarketRow, PermissionRow, PluginRow, ProblemKind, Status,
+            self, AdoptionReview, InstallReview, InstallStep, Market, MarketRow, PermissionRow,
+            PluginRow, ProblemKind, Status,
         },
     },
     theme::Theme,
@@ -178,6 +180,16 @@ enum Import {
     Downloading,
     Review(Box<InstallReview>),
     Installing,
+    /// The origin changed: the adoption dialog waits for Confirm or Cancel.
+    Adopt(Box<AdoptionReview>),
+}
+
+/// What a background install left for the window to show.
+enum Installed {
+    /// Installed; the rows are read after the install.
+    Rows(Result<Vec<PluginRow>>),
+    /// The origin changed; the user confirms the adoption next.
+    Adopt(Box<AdoptionReview>),
 }
 
 impl RoomiaApp {
@@ -621,35 +633,122 @@ impl PluginsWindow {
         let install = cx.background_executor().spawn(async move {
             plugins::require_person()?;
             let paths = Paths::user()?;
-            review
+            let step = review
                 .install(&paths)
                 .context(words::installing_context())?;
-            Ok::<_, anyhow::Error>(plugins::read_rows(&paths, Utc::now()))
+            Ok::<_, anyhow::Error>(match step {
+                InstallStep::Installed => Installed::Rows(plugins::read_rows(&paths, Utc::now())),
+                InstallStep::Adopt(adoption) => Installed::Adopt(adoption),
+            })
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = install.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(rows) => {
-                        this.import = Import::Idle;
-                        this.import_open = false;
-                        this.import_moved_at = None;
-                        this.url = LineInput::default();
-                        this.tab = Tab::Mine;
-                        let (rows, error) = match rows {
-                            Ok(rows) => (rows, None),
-                            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-                        };
-                        this.rows = rows;
-                        this.error = error;
-                    }
+                    Ok(Installed::Rows(rows)) => this.installed(rows),
+                    Ok(Installed::Adopt(adoption)) => this.show_adoption(adoption, window, cx),
                     Err(error) => this.show_import_error(error, window, cx),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// The plugin is installed: close the import and show the installed plugins.
+    fn installed(&mut self, rows: Result<Vec<PluginRow>>) {
+        self.import = Import::Idle;
+        self.import_open = false;
+        self.import_moved_at = None;
+        self.url = LineInput::default();
+        self.tab = Tab::Mine;
+        let (rows, error) = match rows {
+            Ok(rows) => (rows, None),
+            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+        };
+        self.rows = rows;
+        self.error = error;
+    }
+
+    /// The install stopped at an origin change: the adoption dialog takes over the review.
+    fn show_adoption(
+        &mut self,
+        adoption: Box<AdoptionReview>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import = Import::Adopt(adoption);
+        self.import_error = None;
+        self.install_focus.focus(window, cx);
+    }
+
+    /// Confirm in the adoption dialog: run the core's adoption off the UI thread with the
+    /// permissions the dialog holds. A failure stays in the dialog.
+    pub(super) fn confirm_adoption(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Import::Adopt(review) = &mut self.import else {
+            return;
+        };
+        let Some((adoption, permissions)) = review.take_for_adoption() else {
+            return;
+        };
+        self.busy = true;
+        window.blur(cx);
+        cx.notify();
+        let adopt = cx.background_executor().spawn(async move {
+            plugins::require_person()?;
+            let paths = Paths::user()?;
+            plugins::confirm_adoption(adoption, &paths, &permissions)?;
+            Ok::<_, anyhow::Error>(plugins::read_rows(&paths, Utc::now()))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = adopt.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(rows) => this.installed(rows),
+                    Err(error) => {
+                        if let Import::Adopt(review) = &mut this.import {
+                            review.error = Some(format!("{error:#}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Cancel or Escape in the adoption dialog. Nothing was written, so dropping the adoption
+    /// only removes its temporary copy. Ignored while the adoption runs.
+    pub(super) fn cancel_adoption(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !matches!(self.import, Import::Adopt(_)) {
+            return;
+        }
+        if let Import::Adopt(review) = std::mem::take(&mut self.import) {
+            cx.background_executor()
+                .spawn(async move { drop(review) })
+                .detach();
+            self.tab = Tab::Community;
+            self.url_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// A permission switch in the adoption dialog. Dangerous ones start off and are only
+    /// switched on here, by the user.
+    pub(super) fn toggle_adoption_permission(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Import::Adopt(review) = &mut self.import
+            && review.can_confirm()
+            && let Some(item) = review.permissions.get_mut(index)
+            && item.row.unavailable.is_none()
+        {
+            item.row.granted = !item.row.granted;
+            cx.notify();
+        }
     }
 
     fn tabs(&self, cx: &mut Context<Self>) -> Div {
@@ -1330,6 +1429,13 @@ impl Render for PluginsWindow {
             .child(content)
             .children(match &self.import {
                 Import::Review(review) => Some(plugin_install::dialog(
+                    review,
+                    &self.install_focus,
+                    self.busy,
+                    theme,
+                    cx,
+                )),
+                Import::Adopt(review) => Some(plugin_adopt::dialog(
                     review,
                     &self.install_focus,
                     self.busy,
