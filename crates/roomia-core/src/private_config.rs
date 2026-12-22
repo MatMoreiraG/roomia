@@ -41,7 +41,7 @@ fn layout(agent: &str) -> Option<Layout> {
                 "settings.json",
                 "settings.local.json",
             ],
-            data: &["projects"],
+            data: &["file-history", "plans", "projects", "todos"],
             read: &[
                 "agents",
                 "commands",
@@ -168,11 +168,10 @@ impl PrivateConfig {
                 fs::create_dir(&path)?;
             }
         }
+        // The file the CLI reads with no variable set wins over a stale one in the folder.
         if let Some(global) = global
             && let Some(name) = global.file_name()
-            && !config.dir.join(name).exists()
-            && fs::symlink_metadata(global)
-                .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FILE)
+            && fs::metadata(global).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FILE)
         {
             fs::copy(global, config.dir.join(name))?;
         }
@@ -282,10 +281,24 @@ fn link_dir(target: &Path, link: &Path) -> Result<()> {
     std::os::unix::fs::symlink(target, link)?;
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        // cmd reads its own command line: quote each path, and refuse what quoting can't keep
+        // literal there.
+        for path in [link, target] {
+            let text = path.to_string_lossy();
+            anyhow::ensure!(
+                !text.contains(['"', '%']),
+                "can't link a folder whose path has \" or %: {}",
+                path.display()
+            );
+        }
         let status = roomia_platform::programs::command("cmd")
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            .args(["/d", "/c"])
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()?;
