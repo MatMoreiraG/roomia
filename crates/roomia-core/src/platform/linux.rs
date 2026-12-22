@@ -417,7 +417,7 @@ fn apparmor_hint(content: Option<&str>) -> Option<&'static str> {
     )
 }
 
-fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command> {
+pub(super) fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command> {
     valid_mount(checkout)?;
     let mut wrapper = sandbox_root(false, false, BuildScratch::Disk);
     wrapper.arg("--unshare-net");

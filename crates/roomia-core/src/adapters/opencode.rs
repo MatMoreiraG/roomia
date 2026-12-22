@@ -387,18 +387,12 @@ fn permission_object(config: &mut Map<String, Value>) -> &mut Value {
     permission
 }
 
-fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
+/// The writable state of an OpenCode call, the `local` agent's too. Every other agent's sandbox
+/// hides these folders (`SECRET_PATHS`, `MOVED_STATE`).
+pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     let home =
         roomia_platform::fs::canonicalize(home).context("could not resolve OpenCode home")?;
-    let real_home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|path| roomia_platform::fs::canonicalize(&path).ok());
-    let use_xdg = real_home.as_deref() == Some(home.as_path());
-    state_dirs_with(&home, |var| {
-        use_xdg
-            .then(|| env::var_os(var).map(PathBuf::from))
-            .flatten()
-    })
+    state_dirs_with(&home, |var| crate::platform::user_folder(&home, var))
 }
 
 /// The state folders of an account kept in `dir`, whose XDG folders are its `config`, `data`,

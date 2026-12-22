@@ -159,7 +159,7 @@ impl Claude {
 
 /// Writable state for a sandboxed Claude call: its login and the cache folder where Claude Code
 /// creates the temporary directory its shell commands use (#81).
-fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     state_dirs_with(home, env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
 }
 
@@ -736,9 +736,14 @@ mod tests {
         let wrapper = mounts(&other)?;
         let args: Vec<_> = wrapper.get_args().collect();
         assert!(
+            args.windows(2)
+                .any(|mount| mount == [OsStr::new("--tmpfs"), tmp.as_os_str()]),
+            "{args:?}"
+        );
+        assert!(
             !args
-                .iter()
-                .any(|arg| arg.to_str().is_some_and(|arg| arg.contains("claude-tmp"))),
+                .windows(2)
+                .any(|mount| mount == [OsStr::new("--bind"), tmp.as_os_str()]),
             "{args:?}"
         );
 
