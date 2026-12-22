@@ -294,9 +294,10 @@ mod program_folders {
     }
 
     /// The folders roomia runs programs from outside the sandbox (its own, the sandbox tool's,
-    /// Git's and every install folder searched, see `roomia_platform::programs`) must not be
-    /// writable from inside: a program put there would run outside the sandbox on the next call.
-    /// `args` are the sandbox's options, `sandbox` the tool that takes them.
+    /// Git's and every folder searched for a program or a helper such as `gh`, see
+    /// `roomia_platform::programs`) must not be writable from inside: a program put there would
+    /// run outside the sandbox on the next call. `args` are the sandbox's options, `sandbox` the
+    /// tool that takes them.
     pub(super) fn ensure_stay_read_only<'a>(
         sandbox: &Path,
         args: impl IntoIterator<Item = &'a OsStr>,
@@ -310,7 +311,8 @@ mod program_folders {
         let home = roomia_platform::dirs::home()
             .and_then(|home| roomia_platform::fs::canonicalize(home).ok());
         let rules = mount_rules(args);
-        for dir in beside.chain(roomia_platform::programs::install_dirs()) {
+        // The helper folders include every install folder.
+        for dir in beside.chain(roomia_platform::programs::helper_dirs()) {
             ensure_folder(&dir, home.as_deref(), &rules)?;
         }
         Ok(())
