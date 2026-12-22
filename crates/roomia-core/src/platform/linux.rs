@@ -174,6 +174,7 @@ pub(super) fn prepare_sandbox(
 ) -> Result<impl FnOnce(Command) -> Command> {
     // Probe with identical mounts before handing bwrap any worker arguments.
     let mut mounts = sandbox_command(room, workspace, policy, home, &writable_dirs()?)?;
+    guard_programs(&mounts)?;
     let keyring = match policy.keyring {
         true => super::keyring::Proxy::start(),
         false => None,
@@ -201,11 +202,60 @@ pub(super) fn prepare_test_sandbox(
     home: HomeMounts<'_>,
 ) -> Result<impl Fn(Command) -> Command + use<>> {
     let mounts = test_sandbox_command(checkout, home)?;
+    guard_programs(&mounts)?;
     let sandbox = move |cmd| wrap_test(&mounts, cmd);
     let mut probe = Command::new("/bin/true");
     probe.current_dir(checkout);
     probe_sandbox(sandbox(probe))?;
     Ok(sandbox)
+}
+
+/// [`super::ensure_programs_stay_read_only`] for bwrap's options. A native provider editing the
+/// workspace in place keeps its own sandbox over a writable root, so there is nothing to check.
+fn guard_programs(mounts: &Command) -> Result<()> {
+    let args: Vec<&OsStr> = mounts.get_args().collect();
+    if bwrap_writable(&args, Path::new("/")) {
+        return Ok(());
+    }
+    super::ensure_programs_stay_read_only(Path::new(BWRAP), |dir| bwrap_writable(&args, dir))
+}
+
+/// Whether bwrap's options leave `path` writable on the host: the last mount covering it binds
+/// it read-write. A tmpfs or proc mount is new, so the host never sees what is written there.
+fn bwrap_writable(args: &[&OsStr], path: &Path) -> bool {
+    let mut writable = false;
+    let mut args = args.iter().map(|arg| arg.to_str().unwrap_or(""));
+    while let Some(flag) = args.next() {
+        // How many operands the option takes, and the mount it makes at its last one.
+        let (operands, mount) = match flag {
+            "--" => break,
+            "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" | "--bind-fd" => {
+                (2, Some(true))
+            }
+            "--overlay" => (3, Some(true)),
+            "--ro-bind" | "--ro-bind-try" | "--ro-bind-fd" | "--bind-data" | "--ro-bind-data"
+            | "--file" | "--symlink" => (2, Some(false)),
+            "--setenv" | "--chmod" => (2, None),
+            "--tmpfs" | "--proc" | "--dev" | "--mqueue" | "--remount-ro" | "--tmp-overlay"
+            | "--ro-overlay" => (1, Some(false)),
+            "--dir" | "--chdir" | "--perms" | "--size" | "--unsetenv" | "--uid" | "--gid"
+            | "--hostname" | "--args" | "--sync-fd" | "--info-fd" | "--json-status-fd"
+            | "--block-fd" | "--userns" | "--userns2" | "--pidns" | "--exec-label"
+            | "--file-label" | "--lock-file" | "--cap-add" | "--cap-drop" | "--seccomp"
+            | "--add-seccomp-fd" | "--overlay-src" => (1, None),
+            _ => (0, None),
+        };
+        let Some(dest) = (0..operands).map(|_| args.next()).last() else {
+            continue;
+        };
+        let Some(dest) = dest else { break };
+        if let Some(rw) = mount
+            && path.starts_with(dest)
+        {
+            writable = rw;
+        }
+    }
+    writable
 }
 
 const APPARMOR_USERNS: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
@@ -520,6 +570,7 @@ pub(crate) fn codex_review(
     let mut wrapper = codex_review_mounts(room, workspace, role, hooks, home, account, &binary)?;
     // Keep the launcher as bwrap's direct child for the supervisor's /proc lookup.
     wrapper.arg("--as-pid-1");
+    guard_programs(&wrapper)?;
     let mut probe = Command::new(BWRAP);
     probe.args(wrapper.get_args()).args(["--", "/bin/true"]);
     probe_sandbox(probe)?;
@@ -1144,6 +1195,53 @@ pub fn install_worker_shutdown() -> Result<()> {
 mod tests {
     use super::*;
     use crate::adapter::spawn;
+
+    #[test]
+    fn bwrap_options_say_what_the_host_lets_the_sandbox_write() -> Result<()> {
+        fn args<'a>(list: &[&'a str]) -> Vec<&'a OsStr> {
+            list.iter().map(|arg| OsStr::new(*arg)).collect()
+        }
+        let opts = args(&[
+            "--ro-bind",
+            "/",
+            "/",
+            "--bind",
+            "/home/u",
+            "/home/u",
+            "--setenv",
+            "X",
+            "/home/u/bin",
+            "--tmpfs",
+            "/home/u/.ssh",
+            "--ro-bind",
+            "/home/u/.local",
+            "/home/u/.local",
+            "--dir",
+            "/home/u/.local/x",
+            "--",
+        ]);
+        let writable = |path: &str| bwrap_writable(&opts, Path::new(path));
+        assert!(writable("/home/u/bin"));
+        assert!(!writable("/home/u/.local/bin"));
+        assert!(!writable("/home/u/.ssh"));
+        assert!(!writable("/usr/bin"));
+        // A program folder the sandbox could write is refused, also one not made yet.
+        let temp = tempfile::tempdir()?;
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        let bind = dir.to_str().unwrap();
+        let opts = args(&["--ro-bind", "/", "/", "--bind", bind, bind]);
+        for tool in [dir.join("bwrap"), dir.join("later/bin/bwrap")] {
+            let err = super::super::ensure_programs_stay_read_only(&tool, |path| {
+                bwrap_writable(&opts, path)
+            });
+            assert!(err.is_err());
+        }
+        let opts = args(&["--ro-bind", "/", "/", "--ro-bind", bind, bind]);
+        super::super::ensure_programs_stay_read_only(&dir.join("bwrap"), |path| {
+            bwrap_writable(&opts, path)
+        })?;
+        Ok(())
+    }
 
     #[test]
     fn reads_the_parent_and_resident_pages_of_proc_files() {

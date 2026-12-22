@@ -180,35 +180,8 @@ pub(super) fn prepare_test_sandbox(
     })
 }
 
-/// The folders roomia runs programs from outside the sandbox (its own, roomwrap's, Git's and every
-/// install folder searched, see `roomia_platform::programs`) must not be writable from inside: a
-/// program put there would run outside the sandbox on the next call. A folder that doesn't exist
-/// yet counts by the nearest one above it, where it could be made.
 fn ensure_programs_stay_read_only(roomwrap: &Path, mounts: &Mounts) -> Result<()> {
-    let own = std::env::current_exe()?;
-    let git = roomia_platform::programs::git_path();
-    let beside = [Some(own.as_path()), Some(roomwrap), git.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter_map(|program| program.parent().map(Path::to_path_buf));
-    for dir in roomia_platform::programs::helper_dirs()
-        .into_iter()
-        .chain(beside)
-    {
-        let Some(dir) = dir
-            .ancestors()
-            .find_map(|dir| roomia_platform::fs::canonicalize(dir).ok())
-        else {
-            continue;
-        };
-        ensure!(
-            rule_at(&mounts.args, &dir) != Some("rw"),
-            "{} would be writable inside the sandbox, so a program put there could run outside it \
-             on the next call; run roomia from a folder the call can't write",
-            dir.display()
-        );
-    }
-    Ok(())
+    super::ensure_programs_stay_read_only(roomwrap, |dir| rule_at(&mounts.args, dir) == Some("rw"))
 }
 
 /// Run the sandbox once with the same options before handing it the real command, so a setup
