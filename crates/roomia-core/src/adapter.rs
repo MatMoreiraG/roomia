@@ -3581,17 +3581,17 @@ fn terminate(child: &mut Child) -> bool {
     true
 }
 
-/// Kill the CLI's process group (it leads one, see `spawn`). On macOS roomwrap runs the command
-/// in a session of its own, which killing roomwrap would leave running: bubblewrap's
-/// `--die-with-parent` has no equivalent there for roomwrap's own death. So kill the groups of
-/// the CLI's children that left its group first, then give roomwrap a moment to sweep what the
-/// command started and exit by itself.
+/// Kill the CLI's process group (it leads one, see `spawn`), and on macOS first the groups of
+/// its children that left it for a session of their own: roomwrap runs the command so, and
+/// nothing stops that session when roomwrap dies (bubblewrap's `--die-with-parent` watches the
+/// other way round). Once the command is gone roomwrap sweeps what it started and exits; it is
+/// given the time that sweep can take, since killing it mid-sweep leaves the rest running.
 fn kill_groups(child: &mut Child) {
     #[cfg(unix)]
     {
         use nix::{
             sys::signal::{Signal, killpg},
-            unistd::Pid,
+            unistd::{Pid, getsid},
         };
         let kill = |group: u32| {
             if let Ok(group) = roomia_platform::process::checked_group(i64::from(group)) {
@@ -3601,24 +3601,47 @@ fn kill_groups(child: &mut Child) {
         let own = child.id();
         let mut exited = false;
         if cfg!(target_os = "macos") {
+            // Only groups in a session other than roomia's: one in roomia's session could be
+            // a sibling's that a child joined.
+            let ours = getsid(None).ok();
             let groups: Vec<u32> = roomia_platform::process::list()
                 .into_iter()
-                .filter(|process| process.parent == own)
+                .filter(|process| process.parent == own && !process.exited)
                 .filter_map(|process| process.group)
                 .filter(|group| *group != own)
+                .filter(|group| {
+                    let session = getsid(Some(Pid::from_raw(*group as i32))).ok();
+                    session.is_some() && session != ours
+                })
                 .collect();
             for group in &groups {
                 kill(*group);
             }
-            if !groups.is_empty() {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                while std::time::Instant::now() < until && !exited {
+            let wrapped = roomia_platform::process::command_line(own)
+                .and_then(|argv| argv.into_iter().next())
+                .is_some_and(|program| {
+                    Path::new(&program)
+                        .file_stem()
+                        .is_some_and(|name| name == "roomwrap")
+                });
+            if wrapped && !groups.is_empty() {
+                // roomwrap's sweep is bounded (thousands of passes); a minute covers it.
+                let until = Instant::now() + Duration::from_secs(60);
+                loop {
                     exited = child.try_wait().is_ok_and(|status| status.is_some());
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if exited || Instant::now() >= until {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    jobs::output(
+                        b"\nroomia: roomwrap was still clearing the sandboxed command's processes after a minute; stopped it, so some may still run.\n",
+                    );
                 }
             }
         }
-        // Once roomwrap is reaped its group id may go to another process.
+        // Once the CLI is reaped its group id may go to another process.
         if !exited {
             kill(own);
         }
