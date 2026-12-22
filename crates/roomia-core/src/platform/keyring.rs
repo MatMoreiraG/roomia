@@ -7,13 +7,13 @@
 //! other interface of the keyring daemon.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     io::Read,
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
-            ffi::OsStrExt,
+            ffi::{OsStrExt, OsStringExt},
             fs::{DirBuilderExt, FileTypeExt},
             process::CommandExt,
         },
@@ -168,6 +168,51 @@ fn session_bus() -> Option<String> {
     fs::metadata(&socket)
         .is_ok_and(|meta| meta.file_type().is_socket())
         .then(|| format!("unix:path={}", socket.display()))
+}
+
+/// The host's session bus sockets, by their real paths: each one the bus address names, and the
+/// one in the runtime folder, which clients try without an address. An abstract socket has no
+/// path to list.
+pub(crate) fn bus_sockets() -> Vec<PathBuf> {
+    let address = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(|dir| Path::new(&dir).join("bus"));
+    existing_sockets(address_paths(address.as_bytes()).into_iter().chain(runtime))
+}
+
+fn existing_sockets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter_map(|path| roomia_platform::fs::canonicalize(path).ok())
+        .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket()))
+        .collect()
+}
+
+/// The socket paths in a D-Bus address: `unix:path=PATH,guid=…`, several separated by `;`.
+fn address_paths(address: &[u8]) -> Vec<PathBuf> {
+    address
+        .split(|byte| *byte == b';')
+        .filter_map(|one| one.strip_prefix(b"unix:"))
+        .flat_map(|pairs| pairs.split(|byte| *byte == b','))
+        .filter_map(|pair| unescape(pair.strip_prefix(b"path=")?))
+        .map(|path| PathBuf::from(OsString::from_vec(path)))
+        .collect()
+}
+
+/// A D-Bus address value with its `%XX` bytes decoded, or `None` when one is malformed.
+fn unescape(value: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(value.len());
+    let mut rest = value;
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
+        if byte == b'%' {
+            let (hex, after) = rest.split_at_checked(2)?;
+            decoded.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            rest = after;
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Some(decoded)
 }
 
 /// A running `xdg-dbus-proxy` that lets through only the Secret Service. It stops once every
@@ -388,6 +433,36 @@ mod tests {
             let text = format!("[/x]\nsecret = {secret}\n");
             assert_eq!(pick_token(&text), None, "{secret}");
         }
+    }
+
+    #[test]
+    fn reads_every_socket_path_of_a_bus_address() {
+        let paths = |address: &str| address_paths(address.as_bytes());
+        assert_eq!(
+            paths("unix:path=/tmp/dbus-a,guid=0f;unix:abstract=/tmp/b;unix:guid=1,path=/srv/c%20d"),
+            [Path::new("/tmp/dbus-a"), Path::new("/srv/c d")]
+        );
+        // Escaped separators belong to the path, and a byte need not be UTF-8.
+        assert_eq!(paths("unix:path=/x%2c%3By"), [Path::new("/x,;y")]);
+        assert_eq!(
+            paths("unix:path=/x%ff"),
+            [Path::new(OsStr::from_bytes(b"/x\xff"))]
+        );
+        for none in ["", ";", "unix:abstract=/x", "tcp:path=/x", "unix:path=/x%2"] {
+            assert!(paths(none).is_empty(), "{none}");
+        }
+    }
+
+    #[test]
+    fn lists_only_real_sockets_by_their_real_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        let [bus, link, file, missing] = ["bus", "link", "file", "none"].map(|name| dir.join(name));
+        let _listener = std::os::unix::net::UnixListener::bind(&bus)?;
+        std::os::unix::fs::symlink(&bus, &link)?;
+        fs::write(&file, "")?;
+        assert_eq!(existing_sockets([link, file, missing]), [bus]);
+        Ok(())
     }
 
     #[test]
