@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     state::{
-        Details,
+        Details, DetailsChange,
         agent_icon::{self, ChairGlyph},
         chair_x,
         dropdown::{MenuRow, TopCard, merge_rows},
@@ -510,23 +510,27 @@ impl Center {
         &mut self,
         room: &Path,
         details: Result<RoomDetails, String>,
-    ) -> bool {
+    ) -> DetailsChange {
         if !self
             .layout
             .as_ref()
             .is_some_and(|layout| layout.panes.iter().any(|pane| pane.room == room))
         {
-            return false;
+            return DetailsChange::None;
         }
         let details = match details {
             Ok(details) => Details::Ready(Box::new(details)),
             Err(error) => Details::Failed(error),
         };
-        if self.details.get(room) == Some(&details) {
-            return false;
+        let change = self
+            .details
+            .get(room)
+            .map_or(DetailsChange::Changed, |old| old.change_from(&details));
+        if change == DetailsChange::None {
+            return change;
         }
         self.details.insert(room.to_owned(), details);
-        true
+        change
     }
 }
 

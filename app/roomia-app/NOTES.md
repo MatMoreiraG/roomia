@@ -64,7 +64,10 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 - The rooms registry is read every 3 s, the selected room every 1 s (and at once on a click),
   the theme and settings files are checked every 2 s. These and the other times in this file are
   the defaults of settings.json (`poll.*`, `quota.*`, `jobs.*`, `close.*`); see Settings below.
-  A result that equals the previous one does not redraw.
+  A result that equals the previous one does not redraw. A room read whose only differences are
+  the clock-tick fields (`elapsed_seconds`, `quota_age_seconds`, a quota window's `age`,
+  `RoomDetails::same_state`) stores the fresh values and repaints without a reload: no
+  `room reload` event, no project or merge-diff sync (`DetailsChange::Tick`).
 - `RoomsIndex::read` and `RoomView::build` in `Mode::ReadOnly` are core's read-only paths: no
   writes to rooms or the registry, no child processes. A unit test reads a fixture room with a
   dead runner under a private home and compares the room folder and the home before and after.
