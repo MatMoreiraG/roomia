@@ -333,6 +333,9 @@ const PROVIDER_PREFIX: &str = "opencode-provider-";
 const PROVIDER_DEFAULT_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(60);
 /// How long a busy model is left alone when its error names no delay.
 const MODEL_BUSY_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+/// A limit this soon after a mark expired (or within the mark's own wait, if that is longer)
+/// repeats it, so the wait doubles.
+const PROVIDER_REPEAT_WINDOW: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 
 /// Whether an OpenCode provider (the model name part before the first `/`) can be called.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +358,8 @@ pub struct ProviderStatus {
     pub capacity: Option<u64>,
     pub samples: usize,
     pub zero_cost_models: Vec<String>,
+    /// The last call to the provider hit a limit and none has succeeded since.
+    pub last_try_failed: bool,
     handled: Option<Handled>,
 }
 
@@ -369,6 +374,7 @@ impl ProviderStatus {
             capacity: None,
             samples: 0,
             zero_cost_models: Vec::new(),
+            last_try_failed: false,
             handled: None,
         }
     }
@@ -407,6 +413,10 @@ impl ProviderStatus {
             ProviderState::Unavailable => {
                 (false, format!("Not available · {}", self.capacity_text()))
             }
+            ProviderState::Until(_) | ProviderState::Available if self.last_try_failed => (
+                true,
+                format!("Last try failed · {}", self.capacity_text()),
+            ),
             ProviderState::Until(_) | ProviderState::Available => (true, self.capacity_text()),
         }
     }
@@ -449,6 +459,10 @@ impl ProviderStatus {
 struct ProviderCache {
     limited_at: Option<DateTime<Utc>>,
     until: Option<DateTime<Utc>>,
+    /// The wait the current mark stands for, before the daily reset cap; the next repeat doubles
+    /// it. Absent in older files, where it is `until - limited_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_ms: Option<i64>,
     /// When a successful call last cleared a limit.
     cleared_at: Option<DateTime<Utc>>,
     samples: Vec<CapacitySample>,
@@ -711,8 +725,7 @@ fn record_limit_sample(
         if cache.cleared_at.is_none_or(|at| at <= now)
             && cache.limited_at.is_none_or(|at| at <= now)
         {
-            cache.limited_at = Some(now);
-            cache.until = Some(until.unwrap_or(now + PROVIDER_DEFAULT_WAIT));
+            mark_provider(cache, now, until.unwrap_or(now + PROVIDER_DEFAULT_WAIT));
         }
         cache
             .samples
@@ -722,6 +735,37 @@ fn record_limit_sample(
         cache.samples.drain(..excess);
         Ok(())
     })
+}
+
+/// Marks the provider limited at `now`. `stated` is when the error says it comes back (or the
+/// default), and the mark never ends before it. The provider's real reset can be later than that
+/// guess, so a limit soon after the last mark expired doubles the wait, up to the next daily reset.
+fn mark_provider(cache: &mut ProviderCache, now: DateTime<Utc>, stated: DateTime<Utc>) {
+    let mut until = stated;
+    let mut wait = stated - now;
+    if let Some((limited_at, previous)) = cache.limited_at.zip(cache.until) {
+        let last = cache
+            .wait_ms
+            .and_then(chrono::TimeDelta::try_milliseconds)
+            .unwrap_or(previous - limited_at);
+        if previous > now {
+            // A call made while the mark is in force is not a new repeat.
+            until = stated.max(previous);
+            wait = wait.max(last);
+        } else if now - previous <= last.max(PROVIDER_REPEAT_WINDOW) {
+            let doubled = last
+                .checked_add(&last)
+                .unwrap_or(last)
+                .min(chrono::TimeDelta::days(1));
+            let reset = next_day(now.with_timezone(&Local));
+            let capped = reset.map_or(now + doubled, |reset| reset.min(now + doubled));
+            until = stated.max(capped);
+            wait = wait.max(doubled);
+        }
+    }
+    cache.limited_at = Some(now);
+    cache.until = Some(until);
+    cache.wait_ms = Some(wait.num_milliseconds());
 }
 
 fn record_provider_success(
@@ -736,6 +780,7 @@ fn record_provider_success(
         {
             cache.limited_at = None;
             cache.until = None;
+            cache.wait_ms = None;
             cache.cleared_at = Some(now);
         }
         cache.busy.remove(model);
@@ -953,6 +998,7 @@ fn provider_status(
         capacity: opencode::median(&samples),
         samples: samples.len().min(CAPACITY_SAMPLES),
         zero_cost_models,
+        last_try_failed: cache.limited_at.is_some(),
         handled: cache.handled,
         name,
     }
@@ -1431,6 +1477,112 @@ mod tests {
             ProviderState::Available
         );
         Ok(())
+    }
+
+    /// 01:00 local time, far from the daily reset that caps a doubled wait.
+    fn early_in_the_day() -> DateTime<Utc> {
+        let now = at("2026-12-12T10:00:00Z").with_timezone(&Local);
+        next_day(now).unwrap() + TimeDelta::hours(1)
+    }
+
+    #[test]
+    fn a_second_failure_after_expiry_doubles_the_wait() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = provider_path(dir.path(), "fakeprov");
+        let first = early_in_the_day();
+        let wait = TimeDelta::minutes(5);
+        record_limit_sample(&path, first, Some(first + wait), None)?;
+        let second = first + TimeDelta::minutes(6);
+        record_limit_sample(&path, second, Some(second + wait), None)?;
+        assert_eq!(read_provider(&path).until, Some(second + wait * 2));
+        // While the mark is in force, another failure neither doubles nor shortens it.
+        let forced = second + TimeDelta::minutes(1);
+        record_limit_sample(&path, forced, Some(forced + wait), None)?;
+        assert_eq!(read_provider(&path).until, Some(second + wait * 2));
+        let third = second + TimeDelta::minutes(11);
+        record_limit_sample(&path, third, Some(third + wait), None)?;
+        assert_eq!(read_provider(&path).until, Some(third + wait * 4));
+        // Long after the mark expired, the message's own time is used again.
+        let later = third + TimeDelta::hours(3);
+        record_limit_sample(&path, later, Some(later + wait), None)?;
+        assert_eq!(read_provider(&path).until, Some(later + wait));
+        Ok(())
+    }
+
+    #[test]
+    fn a_doubled_wait_is_capped_at_the_daily_reset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = provider_path(dir.path(), "fakeprov");
+        let now = at("2026-12-12T10:00:00Z").with_timezone(&Local);
+        let reset = next_day(now).unwrap();
+        let wait = TimeDelta::hours(2);
+        let first = reset - TimeDelta::hours(3);
+        record_limit_sample(&path, first, Some(first + wait), None)?;
+        let second = reset - TimeDelta::minutes(50);
+        record_limit_sample(&path, second, Some(second + TimeDelta::minutes(5)), None)?;
+        assert_eq!(read_provider(&path).until, Some(reset));
+
+        // A message that names a later time is never shortened by the cap.
+        let third = reset + TimeDelta::minutes(1);
+        let stated = third + TimeDelta::hours(30);
+        record_limit_sample(&path, third, Some(stated), None)?;
+        assert_eq!(read_provider(&path).until, Some(stated));
+        Ok(())
+    }
+
+    #[test]
+    fn a_success_resets_the_streak_and_the_failed_mark() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = provider_path(dir.path(), "fakeprov");
+        let first = early_in_the_day();
+        let wait = TimeDelta::minutes(5);
+        record_limit_sample(&path, first, Some(first + wait), None)?;
+        let second = first + TimeDelta::minutes(6);
+        record_limit_sample(&path, second, Some(second + wait), None)?;
+        record_provider_success(&path, second + TimeDelta::minutes(11), "fakeprov/m1", 1)?;
+        assert!(read_provider(&path).limited_at.is_none());
+        let third = second + TimeDelta::minutes(12);
+        record_limit_sample(&path, third, Some(third + wait), None)?;
+        assert_eq!(read_provider(&path).until, Some(third + wait));
+        Ok(())
+    }
+
+    #[test]
+    fn a_cache_without_a_stored_wait_loads_and_doubles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = provider_path(dir.path(), "fakeprov");
+        let first = early_in_the_day();
+        let old = serde_json::json!({
+            "limited_at": first,
+            "until": first + TimeDelta::minutes(10),
+            "cleared_at": null,
+            "samples": [],
+            "handled": null,
+        });
+        std::fs::write(&path, serde_json::to_vec(&old)?)?;
+        let second = first + TimeDelta::minutes(15);
+        assert_eq!(
+            provider_state(&read_provider(&path), second),
+            ProviderState::Available
+        );
+        record_limit_sample(&path, second, Some(second + TimeDelta::minutes(10)), None)?;
+        assert_eq!(
+            read_provider(&path).until,
+            Some(second + TimeDelta::minutes(20))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_provider_row_says_the_last_try_failed_after_the_mark_expires() {
+        let now = at("2026-12-13T10:00:00Z");
+        let mut status = ProviderStatus::for_test("groq", ProviderState::Available);
+        assert_eq!(status.availability(now), (true, "unknown".to_owned()));
+        status.last_try_failed = true;
+        assert_eq!(
+            status.availability(now),
+            (true, "Last try failed · unknown".to_owned())
+        );
     }
 
     fn stored_sample() -> Cache {

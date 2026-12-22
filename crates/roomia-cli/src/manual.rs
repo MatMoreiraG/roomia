@@ -280,7 +280,11 @@ fn providers_json(config: &Config, room: &Path, now: chrono::DateTime<Utc>) -> V
                 let (available, text) = provider.availability(now);
                 // Same wording as `roomia quota`, without the capacity estimate.
                 let state = text.split(" · ").next().unwrap_or_default();
-                let state = if available { "Available" } else { state };
+                let state = if available && !provider.last_try_failed {
+                    "Available"
+                } else {
+                    state
+                };
                 json!({
                     "name": provider.name,
                     "class": provider.class.label(),
