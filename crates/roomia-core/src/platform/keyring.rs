@@ -61,7 +61,8 @@ const PROMPT_DONE: &str = "org.freedesktop.Secret.Prompt.Completed@/org/freedesk
 const MISSING_PROXY: &str = "this CLI keeps its login in the desktop keyring, which the sandbox \
     reaches only through xdg-dbus-proxy. Install it (`apt install xdg-dbus-proxy`, \
     `pacman -S xdg-dbus-proxy`, `dnf install xdg-dbus-proxy`).";
-const COPILOT_TOKENS: [&str; 3] = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
+/// Where roomia hands Copilot the token it read from the keyring.
+const COPILOT_TOKEN: &str = "COPILOT_GITHUB_TOKEN";
 
 /// Where the sandbox keeps its own runtime folder and, when the agent gets one, the keyring bus.
 pub(crate) fn runtime_dir() -> PathBuf {
@@ -85,15 +86,16 @@ pub(crate) fn needs_proxy(agent: &str, cmd: &mut Command) -> Result<bool> {
             true
         }
         "copilot" => {
-            // One set on the command is roomia's own handover, never the caller's.
-            if cmd.get_envs().any(|(key, value)| {
-                key == COPILOT_TOKENS[0] && value.is_some_and(|v| !v.is_empty())
-            }) {
+            // One set on the command is roomia's own handover; the caller's never reaches Copilot.
+            if cmd
+                .get_envs()
+                .any(|(key, value)| key == COPILOT_TOKEN && value.is_some_and(|v| !v.is_empty()))
+            {
                 return Ok(false);
             }
             match copilot_token() {
                 Some(token) => {
-                    cmd.env(COPILOT_TOKENS[0], token);
+                    cmd.env(COPILOT_TOKEN, token);
                     false
                 }
                 None => true,
@@ -381,7 +383,7 @@ mod tests {
     #[test]
     fn roomias_own_handover_is_left_alone() {
         let mut cmd = Command::new("copilot");
-        cmd.env(COPILOT_TOKENS[0], "github_pat_x");
+        cmd.env(COPILOT_TOKEN, "github_pat_x");
         assert!(!needs_proxy("copilot", &mut cmd).unwrap());
         assert_eq!(cmd.get_envs().count(), 1);
     }
