@@ -654,8 +654,9 @@ pub(crate) const ROOMIA_VARS: &[&str] = &[
 
 /// What an adapter's own CLI reads besides [`BASE_ENV`]: the prefixes of its provider's own
 /// namespace, and single names where a prefix would reach other services' secrets
-/// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). OpenCode and a local model get no
-/// provider's key: a paid provider set up in OpenCode gets its key from the instance's `env`.
+/// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). None of them passes a login: roomia never
+/// hands a CLI a key or token from the caller's environment ([`names_a_login`]). Each CLI signs in
+/// with its own login; an API key is used through OpenCode, which keeps it itself.
 pub(crate) fn adapter_env_allow(
     adapter: &str,
 ) -> (&'static [&'static str], &'static [&'static str]) {
@@ -665,23 +666,15 @@ pub(crate) fn adapter_env_allow(
         "agy" => (
             &["GEMINI_"],
             &[
-                "GOOGLE_API_KEY",
                 "GOOGLE_CLOUD_PROJECT",
                 "GOOGLE_CLOUD_LOCATION",
                 "GOOGLE_GENAI_USE_VERTEXAI",
-                "GOOGLE_APPLICATION_CREDENTIALS",
             ],
         ),
         // Its login can live in the desktop keyring, reached over the session bus.
         "copilot" => (
             &["COPILOT_"],
-            &[
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "GH_HOST",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "XDG_RUNTIME_DIR",
-            ],
+            &["GH_HOST", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"],
         ),
         "opencode" => (&["OPENCODE_"], &[]),
         "local" => (
@@ -809,9 +802,33 @@ fn same_var(a: &std::ffi::OsStr, b: &std::ffi::OsStr, windows: bool) -> bool {
     }
 }
 
+/// Whether a variable's name says it holds a login: one of its `_`-separated words is `KEY`,
+/// `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIALS`, `AUTH` or `HEADERS` (custom headers carry an
+/// `Authorization`). A whole word only, so `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is a setting and
+/// passes.
+fn names_a_login(key: &str) -> bool {
+    key.to_ascii_uppercase().split('_').any(|word| {
+        matches!(
+            word,
+            "KEY"
+                | "KEYS"
+                | "TOKEN"
+                | "SECRET"
+                | "PASSWORD"
+                | "PASSWD"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "AUTH"
+                | "HEADERS"
+                | "COOKIE"
+                | "PAT"
+        )
+    })
+}
+
 /// Whether the inherited variable `key` may stay: it is on `BASE_ENV`, starts with one of
-/// `prefixes` (an empty one matches nothing), is one of `names` or was set on the command. On
-/// Windows names compare without case.
+/// `prefixes` (an empty one matches nothing) or is one of `names`, and does not hold a login
+/// ([`names_a_login`]), or was set on the command. On Windows names compare without case.
 fn env_allowed(
     key: &std::ffi::OsStr,
     prefixes: &[&str],
@@ -823,21 +840,22 @@ fn env_allowed(
         .iter()
         .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
         || key.to_str().is_some_and(|key| {
-            prefixes
-                .iter()
-                .filter(|prefix| !prefix.is_empty())
-                .any(|prefix| {
-                    if windows {
-                        key.get(..prefix.len())
-                            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-                    } else {
-                        key.starts_with(prefix)
-                    }
-                })
+            !names_a_login(key)
+                && (prefixes
+                    .iter()
+                    .filter(|prefix| !prefix.is_empty())
+                    .any(|prefix| {
+                        if windows {
+                            key.get(..prefix.len())
+                                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                        } else {
+                            key.starts_with(prefix)
+                        }
+                    })
+                    || names
+                        .iter()
+                        .any(|name| same_var(key.as_ref(), std::ffi::OsStr::new(name), windows)))
         })
-        || names
-            .iter()
-            .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
         || explicit.iter().any(|name| same_var(key, name, windows))
 }
 
@@ -3701,6 +3719,41 @@ mod tests {
     }
 
     #[test]
+    fn no_login_passes_from_the_callers_environment() {
+        let allowed = |key: &str, adapter: &str| {
+            let (prefixes, names) = adapter_env_allow(adapter);
+            env_allowed(std::ffi::OsStr::new(key), prefixes, names, &[], false)
+        };
+        for (key, adapter) in [
+            ("ANTHROPIC_API_KEY", "claude"),
+            ("ANTHROPIC_AUTH_TOKEN", "claude"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "claude"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "claude"),
+            ("OPENAI_API_KEY", "codex"),
+            ("CODEX_API_KEY", "codex"),
+            ("GEMINI_API_KEY", "agy"),
+            ("GOOGLE_API_KEY", "agy"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "agy"),
+            ("GH_TOKEN", "copilot"),
+            ("GITHUB_TOKEN", "copilot"),
+            ("COPILOT_GITHUB_TOKEN", "copilot"),
+            ("CURSOR_API_KEY", "cursor"),
+            ("DEVIN_API_KEY", "devin"),
+        ] {
+            assert!(!allowed(key, adapter), "{key} reached {adapter}");
+        }
+        for (key, adapter) in [
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "claude"),
+            ("ANTHROPIC_MODEL", "claude"),
+            ("CODEX_HOME", "codex"),
+            ("GOOGLE_CLOUD_PROJECT", "agy"),
+            ("GH_HOST", "copilot"),
+        ] {
+            assert!(allowed(key, adapter), "{key} was dropped for {adapter}");
+        }
+    }
+
+    #[test]
     fn windows_variable_names_compare_without_case() {
         let os = |name: &str| std::ffi::OsString::from(name);
         let prefixes = ["CLAUDE_"];
@@ -4012,7 +4065,7 @@ mod tests {
                 "{name}:\n{out}"
             );
         }
-        // The primary's own directory keeps the session's sign-in.
+        // The primary's own directory doesn't get the session's sign-in either: no login passes.
         if let Some(dir) = quota::primary_dir("claude") {
             let mut primary = printer();
             Config {
@@ -4020,7 +4073,7 @@ mod tests {
                 ..Config::default()
             }
             .env_args(&mut primary, "claude");
-            assert!(run(&mut primary).contains("secret-oauth"));
+            assert!(!run(&mut primary).contains("secret-oauth"));
         }
     }
 
