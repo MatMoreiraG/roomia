@@ -41,7 +41,9 @@ in `adapters/<program>.rs`; this module stays neutral and dispatches by adapter 
   `quiet_exit_code` run a CLI under `ProcessLimits` (hard timeout, idle timeout, output cap);
   `Output` holds status and streams with `ensure_success` (the CLI's own error text) and
   `check_exit`; `CallTimeout::{Idle, Hard}` is the timeout error with its Display text;
-  `RESULT_EXIT_GRACE` is how long a CLI may keep running after its final event.
+  `RESULT_EXIT_GRACE` is how long a CLI may keep running after its final event. `terminate` stops
+  a call: the CLI's process group on Linux, everything below the child on macOS
+  (`roomia_platform::process::kill_descendants`), then the child.
 - Small helpers: `provider_refusal` finds the provider's own refusal in an error chain;
   `json_lines`, `tokens`, `turn`, `command`, `add_draft_dir`, `sandbox_required`,
   `role_command` / `role_command_with`, `require_sandbox`, `record_shell`, `explain_timeout`,

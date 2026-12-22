@@ -292,6 +292,15 @@ pub mod process {
         imp::kill_group(id.pid, stop)
     }
 
+    /// Kill every process below `root`, whatever process groups they moved to, and leave `root`
+    /// itself stopped (SIGSTOP) for the caller to kill and reap. Refuses a `root` that is not a
+    /// child of this process; the caller must not have reaped it, so its pid is still its own.
+    /// A process that left both the tree (its parent exited) and its groups is not found.
+    #[cfg(unix)]
+    pub fn kill_descendants(root: u32) -> io::Result<()> {
+        imp::kill_descendants(root)
+    }
+
     /// Send a stop signal to a single process on Unix. Returns false on Windows.
     pub fn stop_process(pid: u32, stop: Stop) -> bool {
         imp::stop_process(pid, stop)
