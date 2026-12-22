@@ -480,7 +480,7 @@ meets uncommitted edits to the same paths ends `blocked`, and its checkout stays
 (`roomia worktrees`, `roomia merge retry ID`). Deliverables-only and read-only roles never get a
 checkout.
 
-`[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. The resolver runs in the chair the job still holds, lent for the call and handed back before it ends, so it never waits for a free chair.
+`[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. A merging job holds no chair, so the queue first waits for one (60 minutes at most, and queued jobs leave it the next free one), lends it to the resolver and frees it again. A wait that runs out parks the job with its checkout kept.
 
 `[merge] max_parallel_gates` (`crates/roomia-core/src/call_policy.rs`, `crates/roomia-core/src/merge_queue.rs`) limits how many test gates run at once, counting the integration checkout. It defaults to 2 and refuses 0 (must be at least 1); when that many gates are already running, `hold_gate_slot` waits in phase `waiting for a gate slot`. `[merge] gate_test_threads` (`crates/roomia-core/src/test_runner.rs`) is an optional integer (at least 1, unset by default); when set, gate check commands receive `RUST_TEST_THREADS=N` and `CARGO_BUILD_JOBS=N` unless the command environment already sets them.
 
@@ -1074,8 +1074,10 @@ again as soon as it has picked its session. With `session = "continue"` as the d
 agent therefore run one at a time as before. Calls take the lowest free chair in arrival order among
 eligible jobs. An agent at its cap, or with a continuing call waiting, leaves its next job standing so
 other agents can take free chairs; its later jobs never pass that one. Jobs in their own checkout
-take no workspace lock. A job keeps its chair through checks, fix rounds, and the merge queue until
-it reaches a final result. `roomia jobs`, the Claude Code status line, and MCP `room_status` show
+take no workspace lock. A job keeps its chair through checks and fix rounds. In the merge queue it
+only waits, so it gives the chair to queued jobs (#318; its declared files stay held) and takes it
+back afterwards if no other job used it. A review takes it back too, and a send-back waits for a
+chair before its agent resumes. `roomia jobs`, the Claude Code status line, and MCP `room_status` show
 the current phase. In a room with worktrees off, the workspace lock still applies after admission.
 If a retry changes to a busy agent, the job rejoins the queue.
 
