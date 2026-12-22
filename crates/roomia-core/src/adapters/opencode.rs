@@ -401,6 +401,20 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     })
 }
 
+/// The state folders of an account kept in `dir`, whose XDG folders are its `config`, `data`,
+/// `state` and `cache` subfolders.
+pub(crate) fn account_state(dir: &Path) -> Result<Vec<PathBuf>> {
+    state_dirs_with(dir, |var| {
+        let sub = match var {
+            "XDG_CONFIG_HOME" => "config",
+            "XDG_DATA_HOME" => "data",
+            "XDG_STATE_HOME" => "state",
+            _ => "cache",
+        };
+        Some(dir.join(sub))
+    })
+}
+
 fn state_dirs_with(
     home: &Path,
     mut xdg_var: impl FnMut(&str) -> Option<PathBuf>,
@@ -446,6 +460,16 @@ fn state_dirs_with(
             }
         }
         if path.try_exists()? {
+            // Folders OpenCode loads code from when present (installed packages, and plugin
+            // and tool scripts of its config), made empty so the sandbox binds them read-only
+            // before an agent could make one (see `STATE_CODE`).
+            let loaders: &[&str] = match var {
+                "XDG_CACHE_HOME" => &["bin", "node_modules", "packages"],
+                "XDG_DATA_HOME" => &["bin"],
+                "XDG_CONFIG_HOME" => &["plugin", "plugins", "tool", "tools"],
+                _ => &[],
+            };
+            crate::platform::make_missing(&path, loaders)?;
             dirs.push(roomia_platform::fs::canonicalize(&path)?);
             ensure!(dirs.last() == Some(&path), "OpenCode sandbox path changed");
         }
@@ -1769,6 +1793,29 @@ custom/unknown
             error.contains("Model unavailable: opencode/nope"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_account_keeps_its_state_and_code_folders_below_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let account = roomia_platform::fs::canonicalize(dir.path())?;
+        let dirs = account_state(&account)?;
+        let expected: Vec<_> = ["data", "cache", "state"]
+            .map(|sub| account.join(sub).join("opencode"))
+            .into();
+        assert_eq!(dirs, expected);
+        // The loader folders exist, so the sandbox binds them read-only.
+        for loader in [
+            "cache/opencode/packages",
+            "cache/opencode/bin",
+            "data/opencode/bin",
+        ] {
+            assert!(account.join(loader).is_dir(), "{loader}");
+        }
+        std::fs::create_dir_all(account.join("config/opencode"))?;
+        assert_eq!(account_state(&account)?.len(), 4);
+        assert!(account.join("config/opencode/plugin").is_dir());
+        Ok(())
     }
 
     #[test]

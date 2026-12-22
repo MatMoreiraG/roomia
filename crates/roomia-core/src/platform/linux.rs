@@ -168,18 +168,35 @@ fn plugin_sandbox_mounts(bwrap: &Path, dir: &Path, host: &Path) -> Result<Comman
     Ok(wrapper)
 }
 
-pub(super) fn prepare_sandbox(
+pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     room: &Path,
     workspace: &Path,
     policy: SandboxPolicy<'_>,
     home: HomeMounts<'_>,
-    writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
-) -> Result<impl FnOnce(Command) -> Command> {
-    let mounts = writable_dirs()
-        .and_then(|dirs| sandbox_command(room, workspace, policy, home, &dirs))
-        .map_err(|error| {
+    program: &Command,
+    writable_dirs: W,
+) -> Result<impl FnOnce(Command) -> Command + use<W>> {
+    let writable = writable_dirs().map_err(|error| {
+        let error = super::refused(error);
+        program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
+    })?;
+    let mut mounts =
+        sandbox_command(room, workspace, policy, home, &writable).map_err(|error| {
             program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
         })?;
+    // Last, so no writable bind uncovers them. With the whole root writable, the provider's
+    // own sandbox keeps the CLI in check, and these would only stop its own writes.
+    if !native_workspace(policy) {
+        let state = super::program_mounts(policy.cli, program, &writable)?;
+        for dir in &state.read_only {
+            valid_mount(dir)?;
+            mounts.arg("--ro-bind").arg(dir).arg(dir);
+        }
+        for dir in &state.private {
+            valid_mount(dir)?;
+            mounts.args(["--perms", "0700", "--tmpfs"]).arg(dir);
+        }
+    }
     // The keyring adds only a read-only socket, so this holds with and without it.
     program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     let keyring = match policy.keyring {
@@ -187,7 +204,7 @@ pub(super) fn prepare_sandbox(
         false => None,
     };
     let (mounts, keyring) = probe_mounts(mounts, keyring, probe_sandbox)?;
-    Ok(move |cmd| {
+    Ok(move |cmd: Command| {
         let mut cmd = wrap(mounts, cmd);
         if let Some(proxy) = &keyring {
             proxy.attach(&mut cmd);
@@ -321,11 +338,7 @@ pub(crate) fn sandbox_command(
     let isolated = policy
         .role
         .and_then(|role| role.protection.isolated.as_ref());
-    let native_workspace = policy.native
-        && isolated.is_none()
-        && policy
-            .role
-            .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
+    let native_workspace = native_workspace(policy);
     let scratch = BuildScratch::load(home.home);
     let mut wrapper = sandbox_root(policy.native, native_workspace, scratch);
     let dirs = [room, workspace]
@@ -1018,6 +1031,14 @@ fn export_build_env(wrapper: &mut Command, dir: &str, workspace: &Path) {
     }
 }
 
+/// A native provider editing the workspace in place keeps its own sandbox over a writable root.
+fn native_workspace(policy: SandboxPolicy<'_>) -> bool {
+    policy.native
+        && policy.role.is_some_and(|role| {
+            role.protection.isolated.is_none() && role.capabilities.scope() == EditScope::Workspace
+        })
+}
+
 fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> Command {
     let mut wrapper = Command::new(BWRAP);
     wrapper.arg("--unshare-user");
@@ -1425,6 +1446,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: fixture.path(),
@@ -1622,6 +1644,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             home(),
             &[],
@@ -1700,6 +1723,7 @@ mod tests {
                     hooks: None,
                     native: true,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: fixture.path(),
@@ -2100,6 +2124,7 @@ mod tests {
                 hooks: None,
                 native: false,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: Path::new("/home/test"),
@@ -2130,6 +2155,7 @@ mod tests {
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: Path::new("/home/test"),
@@ -2234,6 +2260,7 @@ mod tests {
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: &base,
@@ -2322,8 +2349,10 @@ mod tests {
                 hooks: None,
                 native: false,
                 keyring: false,
+                cli: None,
             },
             home(),
+            &Command::new("sh"),
             || Ok(Vec::new()),
         );
         let test = prepare_test_sandbox(own, home());
@@ -2377,12 +2406,14 @@ mod tests {
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: &base,
                     mode: SandboxHome::Real,
                     hide: &[],
                 },
+                &Command::new("sh"),
                 || Ok(Vec::new()),
             )
             .err()
@@ -2569,6 +2600,7 @@ mod tests {
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: &home,
@@ -2721,6 +2753,7 @@ mod tests {
                 hooks: None,
                 native: false,
                 keyring: false,
+                cli: None,
             },
             mount(SandboxHome::HideSecrets),
             std::slice::from_ref(&config),
@@ -2772,6 +2805,7 @@ mod tests {
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 mount(mode),
                 std::slice::from_ref(&config),
@@ -2837,6 +2871,7 @@ mod tests {
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 mounts(),
                 dirs,
@@ -2914,6 +2949,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,
@@ -3071,6 +3107,7 @@ mod tests {
                 hooks: None,
                 native: false,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,
@@ -3349,12 +3386,14 @@ exec "$@""#,
                     hooks: None,
                     native: false,
                     keyring,
+                    cli: None,
                 },
                 HomeMounts {
                     home: &home,
                     mode: SandboxHome::Real,
                     hide: &[],
                 },
+                &Command::new("sh"),
                 || Ok(vec![]),
             )?;
             let mut shell = roomia_platform::shell::posix();
@@ -3444,6 +3483,79 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
         Ok(())
     }
 
+    /// A CLI installed inside its own writable state (Cursor's `agent` in `~/.grok/bin`) can't
+    /// replace itself from the sandbox, while its other state stays writable.
+    #[test]
+    fn an_agent_cannot_replace_its_own_cli() -> Result<()> {
+        let userns = Command::new(BWRAP)
+            .args(["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !userns {
+            eprintln!("skipping: bubblewrap cannot create user namespaces here");
+            return Ok(());
+        }
+        let home = crate::sandbox_fixture_dir()?;
+        // Cursor's layout: PATH's ~/.local/bin/agent links to ~/.grok/downloads/agent-host-…,
+        // with its runtime beside it and its sessions in ~/.grok.
+        let grok = home.path().join(".grok");
+        let downloads = grok.join("downloads");
+        let bin = home.path().join(".local/bin");
+        for dir in [&downloads, &grok.join("runtime"), &bin] {
+            fs::create_dir_all(dir)?;
+        }
+        let agent = downloads.join("agent-host-2");
+        fs::write(
+            &agent,
+            "#!/bin/sh\nset -e\nreal=$(readlink -f \"$0\")\n\
+             if (echo pwned >> \"$real\") 2>/dev/null; then exit 1; fi\n\
+             if (: > \"$(dirname \"$real\")/planted\") 2>/dev/null; then exit 2; fi\n\
+             if (: > \"$(dirname \"$real\")/../runtime/planted\") 2>/dev/null; then exit 3; fi\n\
+             echo session > \"$(dirname \"$real\")/../session\"\n",
+        )?;
+        crate::make_test_program(&agent)?;
+        std::os::unix::fs::symlink(&agent, bin.join("agent"))?;
+        let script = fs::read_to_string(&agent)?;
+        let workspace = home.path().join("project");
+        let room = workspace.join(".roomia");
+        fs::create_dir_all(&room)?;
+        let routing = room.join("routing.toml");
+        fs::write(&routing, "")?;
+        let mut cmd = Command::new("agent");
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        let wrap = prepare_sandbox(
+            &room,
+            &workspace,
+            SandboxPolicy {
+                routing: &routing,
+                role: None,
+                hooks: None,
+                native: false,
+                keyring: false,
+                cli: Some("cursor"),
+            },
+            HomeMounts {
+                home: home.path(),
+                mode: SandboxHome::Real,
+                hide: &[],
+            },
+            &cmd,
+            || Ok(vec![roomia_platform::fs::canonicalize(&grok)?]),
+        )?;
+        let output = wrap(cmd).output()?;
+        assert!(
+            output.status.success(),
+            "{:?} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(&agent)?, script);
+        assert!(!downloads.join("planted").exists());
+        assert!(!grok.join("runtime/planted").exists());
+        assert_eq!(fs::read_to_string(grok.join("session"))?, "session\n");
+        Ok(())
+    }
+
     #[test]
     fn sandbox_limits_writes_and_kills_descendants_on_timeout() -> Result<()> {
         let mut probe = Command::new(BWRAP);
@@ -3487,12 +3599,14 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
                     hooks: None,
                     native: false,
                     keyring: false,
+                    cli: None,
                 },
                 HomeMounts {
                     home: home.path(),
                     mode: SandboxHome::Private,
                     hide: &[],
                 },
+                &cmd,
                 || Ok(vec![tool_cache.clone()]),
             )?(cmd))
         };

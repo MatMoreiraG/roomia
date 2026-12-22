@@ -148,19 +148,31 @@ fn roomwrap() -> Result<PathBuf> {
     })
 }
 
-pub(super) fn prepare_sandbox(
+pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     room: &Path,
     workspace: &Path,
     policy: SandboxPolicy<'_>,
     home: HomeMounts<'_>,
-    writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
-) -> Result<impl FnOnce(Command) -> Command> {
+    program: &Command,
+    writable_dirs: W,
+) -> Result<impl FnOnce(Command) -> Command + use<W>> {
     let roomwrap = roomwrap().map_err(|error| {
         program_folders::refusal_or(error, Path::new(os::BINARY), workspace, policy.role)
     })?;
-    let mounts = writable_dirs()
-        .and_then(|dirs| sandbox_args(room, workspace, policy, home, &dirs))
+    let writable = writable_dirs().map_err(|error| {
+        let error = super::refused(error);
+        program_folders::refusal_or(error, &roomwrap, workspace, policy.role)
+    })?;
+    let mut mounts = sandbox_args(room, workspace, policy, home, &writable)
         .map_err(|error| program_folders::refusal_or(error, &roomwrap, workspace, policy.role))?;
+    // Last, so no writable rule uncovers them.
+    let state = super::program_mounts(policy.cli, program, &writable)?;
+    for dir in &state.read_only {
+        mounts.bind("--ro-bind", dir);
+    }
+    for dir in &state.private {
+        mounts.hide(dir);
+    }
     program_folders::ensure_stay_read_only(&roomwrap, mounts.options())?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd| wrap(&roomwrap, &mounts, cmd))
@@ -900,6 +912,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,
@@ -957,6 +970,7 @@ mod tests {
                 hooks: None,
                 native: true,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,
@@ -1019,6 +1033,7 @@ mod tests {
                 hooks: Some(&hooks),
                 native: false,
                 keyring: false,
+                cli: None,
             },
             HomeMounts {
                 home: &home,

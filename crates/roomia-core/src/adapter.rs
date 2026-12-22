@@ -2952,6 +2952,7 @@ pub(crate) fn role_command_with(
             hooks: Some(&hooks),
             native: !matches!(agent, "opencode" | "copilot" | "cursor" | "devin" | "local"),
             keyring,
+            cli: Some(agent),
         },
         sandbox,
         HomeMounts {
@@ -2961,6 +2962,8 @@ pub(crate) fn role_command_with(
         },
         move || {
             let mut dirs = match &config.config_dir {
+                // OpenCode's account keeps its XDG folders below it (see `env_args`).
+                Some(dir) if agent == "opencode" => crate::adapters::opencode::account_state(dir)?,
                 Some(dir) => vec![dir.clone()],
                 None => writable()?,
             };
