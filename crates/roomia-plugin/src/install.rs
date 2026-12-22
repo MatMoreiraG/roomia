@@ -1229,6 +1229,7 @@ fn execute_adoption_steps(
             for ver in existing_versions {
                 let src = id_dir.join(ver.to_string());
                 let dst = trash.path().join(ver.to_string());
+                set_readonly(&src, false)?;
                 fs::rename(&src, &dst)?;
                 moved_old.push((src, dst));
             }
@@ -1242,7 +1243,9 @@ fn execute_adoption_steps(
             if let Err(error) = install_result {
                 if !destination.try_exists().unwrap_or(false) {
                     for (src, dst) in moved_old {
-                        let _ = fs::rename(&dst, &src);
+                        if fs::rename(&dst, &src).is_ok() {
+                            let _ = set_readonly(&src, true);
+                        }
                     }
                 }
                 return Err(error);
@@ -2223,6 +2226,8 @@ pub(crate) mod tests {
                 sha256_hex(MODULE)
             ),
         )?;
+        freeze_children(&legacy_dir)?;
+        set_readonly(&legacy_dir, true)?;
         let (_, legacy_manifest) = broker::installed(&paths.plugins, "hello")?;
         assert_eq!(legacy_manifest.origin(), manifest::LEGACY_ORIGIN);
         assert_eq!(legacy_manifest.state_key().as_ref(), "hello");
