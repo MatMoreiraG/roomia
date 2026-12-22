@@ -919,11 +919,12 @@ Process limits for `roomia-plugin-host`:
 
 - One process per running plugin. Killed and restarted at most 3 times in 10 minutes, then
   quarantined.
-- Linux: `RLIMIT_AS` and `RLIMIT_NOFILE` 16, `not built yet`.
+- Linux: `RLIMIT_AS` is `memory_mib` plus 256 MiB, set by `roomia-plugin-host` on itself in
+  `serve` (`crates/roomia-plugin-host/src/lib.rs`); `RLIMIT_NOFILE` 16, `not built yet`.
   Changed 2026-12-13
   - `RLIMIT_AS` must fit the address space `wasmtime` reserves, not only `memory_mib`. The engine
     sets the linear memory's reservation (`memory_reservation`, already set to `memory_mib` in
-    `crates/roomia-plugin-host/src/lib.rs`) and its guard size (`memory_guard_size`) explicitly,
+    `crates/roomia-plugin-host/src/lib.rs`) and its guard size (`memory_guard_size`, 64 KiB) explicitly,
     so the reserved size is known. `RLIMIT_AS` is then that reservation plus the guard plus the
     runtime's own needs (code, compiled module, stacks, the epoch ticker thread).
   - `RLIMIT_NPROC` is not used. The epoch ticker runs on its own thread in the runtime, and
@@ -931,7 +932,8 @@ Process limits for `roomia-plugin-host`:
     processes of the same user. Process creation is limited instead by the sandbox (`bwrap`
     below) and a seccomp filter that refuses `execve`, `execveat`, `fork`, `vfork` and any
     `clone` that does not create a thread, `not built yet`.
-  - The exact numbers (guard size, runtime overhead, the final `RLIMIT_AS`) are to be measured.
+  - Measured 2026-12-22: loading and calling the test components peaks at about 170 MiB beyond
+    the linear memory reservation (`VmPeak`), inside the 256 MiB headroom.
 - Every frame the runtime sends is parsed with the caps of section 3 before anything else; the
   broker treats the runtime process as hostile.
 

@@ -309,6 +309,8 @@ pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -
         }
         None => return Ok(()),
     };
+    #[cfg(target_os = "linux")]
+    limit_address_space(load.limits.memory_mib)?;
     let pipes = Rc::new(RefCell::new((input, output)));
     let broker = brokered.then(|| {
         let pipes = Rc::clone(&pipes);
@@ -344,6 +346,45 @@ pub fn serve(mut input: impl Read + 'static, mut output: impl Write + 'static) -
         };
         write_frame(&mut pipes.borrow_mut().1, &Response::Called(reply))?;
     }
+}
+
+/// Cap this process's virtual address space at the engine's linear memory
+/// reservation (`memory_mib`, plus its guard regions) and the runtime's own
+/// needs. Only the plugin host process calls `serve`, so the limit never
+/// reaches the app or CLI. Measured with `VmPeak` while loading and calling the
+/// test components: the runtime needs about 170 MiB beyond the reservation, so
+/// the design's 256 MiB headroom covers it.
+#[cfg(all(feature = "runtime", target_os = "linux"))]
+fn limit_address_space(memory_mib: u64) -> io::Result<()> {
+    const RUNTIME_HEADROOM: u64 = 256 * 1024 * 1024;
+    let limit = memory_mib
+        .checked_mul(1024 * 1024)
+        .and_then(|bytes| bytes.checked_add(RUNTIME_HEADROOM))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory_mib is too large"))?;
+    // SAFETY: getrlimit and setrlimit only inspect and change this process's
+    // own resource limits. The new soft limit never exceeds the hard limit.
+    unsafe {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_AS, &mut current) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let soft = if current.rlim_max == libc::RLIM_INFINITY {
+            limit
+        } else {
+            limit.min(current.rlim_max)
+        };
+        let new = libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: current.rlim_max,
+        };
+        if libc::setrlimit(libc::RLIMIT_AS, &new) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "runtime")]
