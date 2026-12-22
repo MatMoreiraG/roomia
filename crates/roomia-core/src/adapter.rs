@@ -3552,16 +3552,7 @@ fn stop_after_result(
     // The CLI itself may have exited while a background child in its group keeps the pipes
     // open; `terminate` skips an exited CLI, so signal the group here as well. The group still
     // has members, so its id cannot have been reused.
-    #[cfg(target_os = "linux")]
-    {
-        use nix::{
-            sys::signal::{Signal, killpg},
-            unistd::Pid,
-        };
-        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-        }
-    }
+    kill_groups(child);
     terminate(child);
     let status = child.wait()?;
     if log {
@@ -3584,19 +3575,56 @@ fn terminate(child: &mut Child) -> bool {
     if child.try_wait().is_ok_and(|status| status.is_some()) {
         return false;
     }
-    #[cfg(target_os = "linux")]
+    kill_groups(child);
+    let _ = child.kill();
+    let _ = child.wait();
+    true
+}
+
+/// Kill the CLI's process group (it leads one, see `spawn`). On macOS roomwrap runs the command
+/// in a session of its own, which killing roomwrap would leave running: bubblewrap's
+/// `--die-with-parent` has no equivalent there for roomwrap's own death. So kill the groups of
+/// the CLI's children that left its group first, then give roomwrap a moment to sweep what the
+/// command started and exit by itself.
+fn kill_groups(child: &mut Child) {
+    #[cfg(unix)]
     {
         use nix::{
             sys::signal::{Signal, killpg},
             unistd::Pid,
         };
-        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        let kill = |group: u32| {
+            if let Ok(group) = roomia_platform::process::checked_group(i64::from(group)) {
+                let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+            }
+        };
+        let own = child.id();
+        let mut exited = false;
+        if cfg!(target_os = "macos") {
+            let groups: Vec<u32> = roomia_platform::process::list()
+                .into_iter()
+                .filter(|process| process.parent == own)
+                .filter_map(|process| process.group)
+                .filter(|group| *group != own)
+                .collect();
+            for group in &groups {
+                kill(*group);
+            }
+            if !groups.is_empty() {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < until && !exited {
+                    exited = child.try_wait().is_ok_and(|status| status.is_some());
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        // Once roomwrap is reaped its group id may go to another process.
+        if !exited {
+            kill(own);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    true
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 #[cfg(test)]
@@ -4676,6 +4704,39 @@ mod tests {
         let mut child = running.spawn()?;
         assert!(terminate(&mut child));
         assert!(!terminate(&mut child));
+        Ok(())
+    }
+
+    /// roomwrap on macOS runs the command in a session of its own: stopping the CLI stops it too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminate_stops_a_child_in_a_session_of_its_own() -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(r#"perl -MPOSIX -e 'POSIX::setsid(); open(F, ">", $ARGV[0]); print F $$; close F; sleep 300' "$0" & wait"#)
+            .arg(&pid_file)
+            .process_group(0);
+        let mut child = cmd.spawn()?;
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = pid.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            anyhow::ensure!(std::time::Instant::now() < until, "the child never started");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(terminate(&mut child));
+        let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(), "the command in its own session outlived the CLI");
         Ok(())
     }
 
