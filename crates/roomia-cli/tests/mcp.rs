@@ -3681,7 +3681,11 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let clipboard = room.path().join("clipboard");
-    let copier = dir.path().join("wl-copy");
+    // roomia runs the clipboard tool from the install folders, never PATH; the fixture HOME's
+    // Nix profile is one of them.
+    let profile = dir.path().join(".nix-profile/bin");
+    fs::create_dir_all(&profile)?;
+    let copier = profile.join("wl-copy");
     fs::write(
         &copier,
         format!("#!/bin/sh\n/bin/cat > '{}'\n", clipboard.display()),
@@ -3742,7 +3746,15 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let message = content(&replies[5]);
     let paste = message.strip_prefix("Open agy and paste: ").unwrap();
     assert!(!paste.contains('\n'));
-    assert_eq!(fs::read_to_string(clipboard)?, paste);
+    // Only where no installed wl-copy comes before the fixture's (and Windows has none).
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let installed = roomia_core::platform::os::programs::helper_dirs()
+        .into_iter()
+        .filter(|dir| home.as_ref().is_none_or(|home| !dir.starts_with(home)))
+        .any(|dir| dir.join("wl-copy").exists());
+    if cfg!(unix) && !installed {
+        assert_eq!(fs::read_to_string(clipboard)?, paste);
+    }
 
     let jobs = data(&replies[6]);
     let jobs = jobs["jobs"].as_array().unwrap();

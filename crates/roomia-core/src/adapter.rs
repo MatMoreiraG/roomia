@@ -654,34 +654,20 @@ pub(crate) const ROOMIA_VARS: &[&str] = &[
 
 /// What an adapter's own CLI reads besides [`BASE_ENV`]: the prefixes of its provider's own
 /// namespace, and single names where a prefix would reach other services' secrets
-/// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). OpenCode and a local model get no
-/// provider's key: a paid provider set up in OpenCode gets its key from the instance's `env`.
+/// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). None of them passes a login: roomia never
+/// hands a CLI a key or token from the caller's environment ([`names_a_login`]). Each CLI signs in
+/// with its own login; an API key is used through OpenCode, which keeps it itself.
 pub(crate) fn adapter_env_allow(
     adapter: &str,
 ) -> (&'static [&'static str], &'static [&'static str]) {
     match adapter {
         "claude" => (&["CLAUDE_", "ANTHROPIC_"], &[]),
         "codex" => (&["CODEX_", "OPENAI_"], &[]),
-        "agy" => (
-            &["GEMINI_"],
-            &[
-                "GOOGLE_API_KEY",
-                "GOOGLE_CLOUD_PROJECT",
-                "GOOGLE_CLOUD_LOCATION",
-                "GOOGLE_GENAI_USE_VERTEXAI",
-                "GOOGLE_APPLICATION_CREDENTIALS",
-            ],
-        ),
+        "agy" => (&["GEMINI_"], &[]),
         // Its login can live in the desktop keyring, reached over the session bus.
         "copilot" => (
             &["COPILOT_"],
-            &[
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "GH_HOST",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "XDG_RUNTIME_DIR",
-            ],
+            &["GH_HOST", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"],
         ),
         "opencode" => (&["OPENCODE_"], &[]),
         "local" => (
@@ -698,33 +684,10 @@ pub(crate) fn adapter_env_allow(
     }
 }
 
-/// The socket `cmd`'s `DBUS_SESSION_BUS_ADDRESS` names, for an adapter whose allow list keeps that
-/// variable. `None` for every other adapter, even when its account sets the variable in `env`.
-fn session_bus(cmd: &Command, adapter: &str) -> Option<PathBuf> {
-    const VAR: &str = "DBUS_SESSION_BUS_ADDRESS";
-    if !adapter_env_allow(adapter).1.contains(&VAR) {
-        return None;
-    }
-    let (_, address) = cmd.get_envs().find(|(key, _)| *key == VAR)?;
-    bus_socket(address?.to_str()?)
-}
-
-/// The path in the first `unix:path=` entry of a D-Bus address, such as
-/// `unix:path=/run/user/1000/bus,guid=0a1b`. An abstract socket has no path, and one with escaped
-/// (`%2f`) characters is left out.
-fn bus_socket(address: &str) -> Option<PathBuf> {
-    address
-        .split(';')
-        .filter_map(|entry| entry.strip_prefix("unix:"))
-        .flat_map(|options| options.split(','))
-        .find_map(|option| option.strip_prefix("path="))
-        .filter(|path| path.starts_with('/') && !path.contains('%'))
-        .map(PathBuf::from)
-}
-
 /// Variables that hold one URL roomia passes on for everyone (proxies, Rust's download mirrors),
-/// which may carry a user name and password. An adapter's own variables are its login and pass
-/// as they are.
+/// which may carry a user name and password. Any other `*_URL` or `*_HOST` that passes, such as
+/// Copilot's `GH_HOST`, is checked the same way, and also dropped when it has a query, which can
+/// carry a key.
 const URL_VARS: &[&str] = &[
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -754,10 +717,15 @@ fn without_userinfo(url: &str) -> Option<String> {
 /// before its host, and is dropped (`None`) when an `@` is still left (a password with an
 /// unencoded `/`, `?` or `#`) or it isn't text. `Some(None)` keeps the value as it is.
 fn passed_value(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> Option<Option<String>> {
-    if !URL_VARS.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+    let upper = key.to_string_lossy().to_ascii_uppercase();
+    let address = upper.ends_with("_URL") || upper.ends_with("_HOST");
+    if !URL_VARS.contains(&upper.as_str()) && !address {
         return Some(None);
     }
     let text = value.to_str()?;
+    if address && !URL_VARS.contains(&upper.as_str()) && text.contains('?') {
+        return None;
+    }
     match without_userinfo(text) {
         Some(clean) if !clean.contains('@') => Some(Some(clean)),
         None if !text.contains('@') => Some(None),
@@ -833,9 +801,57 @@ fn same_var(a: &std::ffi::OsStr, b: &std::ffi::OsStr, windows: bool) -> bool {
     }
 }
 
+/// Whether a variable may hold a login or point a CLI at another way to sign in. Its name holds
+/// one of [`LOGIN_WORDS`] anywhere (`ANTHROPIC_APIKEY` and `OPENAI_BEARER` as much as
+/// `ANTHROPIC_API_KEY`), or it is one of [`LOGIN_SETTINGS`]: a gateway, Bedrock, Vertex or
+/// Foundry setup is an API key's world, which roomia leaves to OpenCode. The few settings in
+/// [`SETTINGS_WITH_LOGIN_WORDS`] pass all the same.
+fn names_a_login(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if SETTINGS_WITH_LOGIN_WORDS.contains(&upper.as_str()) {
+        return false;
+    }
+    // `PATH` is a file's place, never a login (`CLAUDE_CODE_GIT_BASH_PATH`).
+    let words = upper.replace("PATH", "_");
+    LOGIN_WORDS.iter().any(|word| words.contains(word)) || LOGIN_SETTINGS.contains(&upper.as_str())
+}
+
+/// Parts of a variable name that mark a login.
+const LOGIN_WORDS: &[&str] = &[
+    "KEY", "TOKEN", "SECRET", "PASS", "AUTH", "BEARER", "CRED", "COOKIE", "SESSION", "PRIVATE",
+    "HEADER", "PAT",
+];
+
+/// Settings that send a CLI to an API gateway or a cloud account instead of its own login.
+const LOGIN_SETTINGS: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORGANIZATION",
+    "OPENAI_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+];
+
+/// Plain settings whose names happen to hold a login word.
+const SETTINGS_WITH_LOGIN_WORDS: &[&str] = &[
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
+    // Where the desktop keyring's bus is, not a login.
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
 /// Whether the inherited variable `key` may stay: it is on `BASE_ENV`, starts with one of
-/// `prefixes` (an empty one matches nothing), is one of `names` or was set on the command. On
-/// Windows names compare without case.
+/// `prefixes` (an empty one matches nothing) or is one of `names`, and does not hold a login
+/// ([`names_a_login`]), or was set on the command. On Windows names compare without case.
 fn env_allowed(
     key: &std::ffi::OsStr,
     prefixes: &[&str],
@@ -847,21 +863,22 @@ fn env_allowed(
         .iter()
         .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
         || key.to_str().is_some_and(|key| {
-            prefixes
-                .iter()
-                .filter(|prefix| !prefix.is_empty())
-                .any(|prefix| {
-                    if windows {
-                        key.get(..prefix.len())
-                            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-                    } else {
-                        key.starts_with(prefix)
-                    }
-                })
+            !names_a_login(key)
+                && (prefixes
+                    .iter()
+                    .filter(|prefix| !prefix.is_empty())
+                    .any(|prefix| {
+                        if windows {
+                            key.get(..prefix.len())
+                                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                        } else {
+                            key.starts_with(prefix)
+                        }
+                    })
+                    || names
+                        .iter()
+                        .any(|name| same_var(key.as_ref(), std::ffi::OsStr::new(name), windows)))
         })
-        || names
-            .iter()
-            .any(|name| same_var(key, std::ffi::OsStr::new(name), windows))
         || explicit.iter().any(|name| same_var(key, name, windows))
 }
 
@@ -1032,8 +1049,8 @@ impl Config {
         let (prefixes, names) = adapter_env_allow(adapter);
         let names: Vec<&str> = names.iter().chain(ROOMIA_VARS).copied().collect();
         // Another account's directory gets none of the provider variables of the session roomia
-        // runs in (its sign-ins, gateway, Bedrock or Vertex settings), only what the account sets
-        // in `env` below. The primary's own directory keeps them.
+        // runs in, only what the account sets in `env` below. No directory gets a login from
+        // the session ([`names_a_login`]).
         let other_account = self.config_dir.as_deref().is_some_and(|dir| {
             let dir = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
             quota::primary_dir(adapter).as_deref() != Some(dir.as_path())
@@ -1448,7 +1465,6 @@ fn checkout_call_config(
 ) -> Result<(Instance, Config)> {
     let settings = Settings::load(room.path())?;
     let instance = Instance::resolve(room, &settings, agent)?;
-    let adapter = instance.adapter().name();
     let room_policy = RoomPolicy::load(room.path())?;
     (config.timeout, config.hard_timeout, _) = settings.call_limits(instance.name(), &room_policy);
     config.args = settings.args(instance.name()).to_vec();
@@ -1477,30 +1493,17 @@ fn checkout_call_config(
     {
         let account = crate::accounts::find(login)?
             .with_context(|| format!("account {login} no longer exists"))?;
-        let variables: &[&str] = match (adapter, account.auth.as_str()) {
-            ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
-            ("claude", "key") => &["ANTHROPIC_API_KEY"],
-            ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-            _ => &[],
-        };
-        if !variables.is_empty() {
-            let path = account.dir.join(".roomia-secret");
-            let mut file =
-                crate::platform::os::fs::open_nofollow(&path, fs::OpenOptions::new().read(true))
-                    .with_context(|| format!("account {login} has no saved {}", account.auth))?;
-            let metadata = file.metadata()?;
-            anyhow::ensure!(
-                metadata.is_file() && crate::platform::os::fs::is_private(&metadata),
-                "the saved credential for {login} must be a private regular file"
-            );
-            let mut secret = String::new();
-            file.read_to_string(&mut secret)?;
-            config.env.0.extend(
-                variables
-                    .iter()
-                    .map(|name| ((*name).to_owned(), secret.trim().to_owned())),
-            );
+        // roomia reads and keeps no login: an account set up with a saved token or key must
+        // sign in again with its CLI's own login. Its old saved file goes, unread.
+        if account.auth != "login" {
+            let _ = crate::accounts::drop_old_secret(&account.dir);
         }
+        anyhow::ensure!(
+            account.auth == "login",
+            "account {login} was set up with a saved {}; roomia no longer reads or keeps one. \
+             Run `roomia account login {login}` to sign it in with its CLI's own login.",
+            account.auth
+        );
     }
     config.hidden_account_dirs = crate::accounts::all()
         .iter()
@@ -2933,7 +2936,12 @@ pub(crate) fn role_command_with(
         )
         .context("Codex read-only sandbox unavailable");
     }
-    let bus = session_bus(&cmd, agent);
+    // The sandbox hides the session bus; a CLI with its login in the keyring gets it from here.
+    #[cfg(target_os = "linux")]
+    let keyring = platform::effective_sandbox_mode(Some(role), sandbox) != SandboxMode::Off
+        && platform::keyring::needs_proxy(agent, &mut cmd)?;
+    #[cfg(not(target_os = "linux"))]
+    let keyring = false;
     platform::sandbox(
         cmd,
         room.path(),
@@ -2942,8 +2950,8 @@ pub(crate) fn role_command_with(
             routing: &routing,
             role: Some(role),
             hooks: Some(&hooks),
-            bus: bus.as_deref(),
             native: !matches!(agent, "opencode" | "copilot" | "cursor" | "devin" | "local"),
+            keyring,
         },
         sandbox,
         HomeMounts {
@@ -3600,16 +3608,7 @@ fn stop_after_result(
     // The CLI itself may have exited while a background child in its group keeps the pipes
     // open; `terminate` skips an exited CLI, so signal the group here as well. The group still
     // has members, so its id cannot have been reused.
-    #[cfg(target_os = "linux")]
-    {
-        use nix::{
-            sys::signal::{Signal, killpg},
-            unistd::Pid,
-        };
-        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-        }
-    }
+    kill_groups(child);
     terminate(child);
     let status = child.wait()?;
     if log {
@@ -3632,25 +3631,79 @@ fn terminate(child: &mut Child) -> bool {
     if child.try_wait().is_ok_and(|status| status.is_some()) {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    {
-        use nix::{
-            sys::signal::{Signal, killpg},
-            unistd::Pid,
-        };
-        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-        }
-    }
-    // roomwrap runs the command in a process group of its own and cannot catch the SIGKILL below
-    // to stop it, so stop what it started first. It is not reaped yet: its pid is still its own.
-    #[cfg(target_os = "macos")]
-    {
-        let _ = roomia_platform::process::kill_descendants(child.id());
-    }
+    kill_groups(child);
     let _ = child.kill();
     let _ = child.wait();
     true
+}
+
+/// Kill the CLI's process group (it leads one, see `spawn`), and on macOS first the groups of
+/// its children that left it for a session of their own: roomwrap runs the command so, and
+/// nothing stops that session when roomwrap dies (bubblewrap's `--die-with-parent` watches the
+/// other way round). Once the command is gone roomwrap sweeps what it started and exits; it is
+/// given the time that sweep can take, since killing it mid-sweep leaves the rest running.
+fn kill_groups(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use nix::{
+            sys::signal::{Signal, killpg},
+            unistd::{Pid, getsid},
+        };
+        let kill = |group: u32| {
+            if let Ok(group) = roomia_platform::process::checked_group(i64::from(group)) {
+                let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+            }
+        };
+        let own = child.id();
+        let mut exited = false;
+        if cfg!(target_os = "macos") {
+            // Only groups in a session other than roomia's: one in roomia's session could be
+            // a sibling's that a child joined.
+            let ours = getsid(None).ok();
+            let groups: Vec<u32> = roomia_platform::process::list()
+                .into_iter()
+                .filter(|process| process.parent == own && !process.exited)
+                .filter_map(|process| process.group)
+                .filter(|group| *group != own)
+                .filter(|group| {
+                    let session = getsid(Some(Pid::from_raw(*group as i32))).ok();
+                    session.is_some() && session != ours
+                })
+                .collect();
+            for group in &groups {
+                kill(*group);
+            }
+            let wrapped = roomia_platform::process::command_line(own)
+                .and_then(|argv| argv.into_iter().next())
+                .is_some_and(|program| {
+                    Path::new(&program)
+                        .file_stem()
+                        .is_some_and(|name| name == "roomwrap")
+                });
+            if wrapped && !groups.is_empty() {
+                // roomwrap's sweep is bounded (thousands of passes); a minute covers it.
+                let until = Instant::now() + Duration::from_secs(60);
+                loop {
+                    exited = child.try_wait().is_ok_and(|status| status.is_some());
+                    if exited || Instant::now() >= until {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    jobs::output(
+                        b"\nroomia: roomwrap was still clearing the sandboxed command's processes after a minute; stopped it, so some may still run.\n",
+                    );
+                }
+            }
+        }
+        // Once the CLI is reaped its group id may go to another process.
+        if !exited {
+            kill(own);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 #[cfg(test)]
@@ -3752,6 +3805,64 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn no_login_passes_from_the_callers_environment() {
+        let allowed = |key: &str, adapter: &str| {
+            let (prefixes, names) = adapter_env_allow(adapter);
+            env_allowed(std::ffi::OsStr::new(key), prefixes, names, &[], false)
+        };
+        for (key, adapter) in [
+            ("ANTHROPIC_API_KEY", "claude"),
+            ("ANTHROPIC_AUTH_TOKEN", "claude"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "claude"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "claude"),
+            ("OPENAI_API_KEY", "codex"),
+            ("CODEX_API_KEY", "codex"),
+            ("GEMINI_API_KEY", "agy"),
+            ("GOOGLE_API_KEY", "agy"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "agy"),
+            ("GH_TOKEN", "copilot"),
+            ("GITHUB_TOKEN", "copilot"),
+            ("COPILOT_GITHUB_TOKEN", "copilot"),
+            ("CURSOR_API_KEY", "cursor"),
+            ("DEVIN_API_KEY", "devin"),
+            ("ANTHROPIC_APIKEY", "claude"),
+            ("CLAUDE_CODE_OAUTHTOKEN", "claude"),
+            ("ANTHROPIC_BASE_URL", "claude"),
+            ("CLAUDE_CODE_USE_BEDROCK", "claude"),
+            ("OPENAI_BEARER", "codex"),
+            ("OPENAI_ACCESSKEY", "codex"),
+            ("CODEX_KEY2", "codex"),
+            ("OPENAI_BASE_URL", "codex"),
+            ("GEMINI_PRIVATE", "agy"),
+            ("GOOGLE_GENAI_USE_VERTEXAI", "agy"),
+            ("COPILOT_GH_SESSION", "copilot"),
+            ("CURSOR_SESSION", "cursor"),
+            ("DEVIN_PASS", "devin"),
+        ] {
+            assert!(!allowed(key, adapter), "{key} reached {adapter}");
+        }
+        for (key, adapter) in [
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "claude"),
+            ("ANTHROPIC_MODEL", "claude"),
+            ("CODEX_HOME", "codex"),
+            ("GEMINI_MODEL", "agy"),
+            ("CLAUDE_CODE_GIT_BASH_PATH", "claude"),
+            ("GH_HOST", "copilot"),
+        ] {
+            assert!(allowed(key, adapter), "{key} was dropped for {adapter}");
+        }
+        let value = |key: &str, value: &str| {
+            passed_value(std::ffi::OsStr::new(key), std::ffi::OsStr::new(value))
+        };
+        assert_eq!(value("GH_HOST", "github.example"), Some(None));
+        assert_eq!(
+            value("GH_HOST", "https://u:sk@github.example"),
+            Some(Some("https://github.example".into()))
+        );
+        assert_eq!(value("CODEX_PROXY_URL", "https://gw.example/?key=sk"), None);
     }
 
     #[test]
@@ -3884,12 +3995,13 @@ mod tests {
             ("RUSTUP_DIST_SERVER", "https://mirror.invalid", Some(None)),
             // A password holding `://` is no scheme.
             ("https_proxy", "user:pw://x@proxy.invalid:3128", None),
-            // An adapter's own variables are its login and pass as they are, JSON included.
+            // Any address loses its user name and password too, and one with a query is dropped.
             (
                 "ANTHROPIC_BASE_URL",
                 "https://u:p@litellm.invalid/v1",
-                Some(None),
+                Some(Some("https://litellm.invalid/v1")),
             ),
+            ("OPENAI_BASE_URL", "https://gw.invalid/v1?key=secret", None),
             (
                 "OPENCODE_CONFIG_CONTENT",
                 r#"{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:8080"}}"#,
@@ -3933,36 +4045,6 @@ mod tests {
             &[],
             false
         ));
-    }
-
-    #[test]
-    fn only_copilot_gets_the_session_bus_socket() {
-        let mut cmd = Command::new("agent");
-        assert_eq!(session_bus(&cmd, "copilot"), None);
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/7/bus");
-        assert_eq!(
-            session_bus(&cmd, "copilot"),
-            Some(PathBuf::from("/run/user/7/bus"))
-        );
-        for adapter in [
-            "claude", "codex", "agy", "opencode", "local", "cursor", "devin",
-        ] {
-            assert_eq!(session_bus(&cmd, adapter), None, "{adapter}");
-        }
-        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
-        assert_eq!(session_bus(&cmd, "copilot"), None);
-
-        for (address, path) in [
-            ("unix:path=/run/7/bus,guid=0a", Some("/run/7/bus")),
-            ("unix:guid=0a,path=/run/bus", Some("/run/bus")),
-            ("tcp:host=localhost;unix:path=/run/bus", Some("/run/bus")),
-            ("unix:abstract=/tmp/dbus-x", None),
-            ("unix:path=bus", None),
-            ("unix:path=/run/a%20b", None),
-            ("", None),
-        ] {
-            assert_eq!(bus_socket(address), path.map(PathBuf::from), "{address}");
-        }
     }
 
     /// The whole path through a real child process: this test runs itself again with secrets in
@@ -4100,7 +4182,7 @@ mod tests {
                 "{name}:\n{out}"
             );
         }
-        // The primary's own directory keeps the session's sign-in.
+        // The primary's own directory doesn't get the session's sign-in either: no login passes.
         if let Some(dir) = quota::primary_dir("claude") {
             let mut primary = printer();
             Config {
@@ -4108,7 +4190,7 @@ mod tests {
                 ..Config::default()
             }
             .env_args(&mut primary, "claude");
-            assert!(run(&mut primary).contains("secret-oauth"));
+            assert!(!run(&mut primary).contains("secret-oauth"));
         }
     }
 
@@ -4767,38 +4849,36 @@ mod tests {
         Ok(())
     }
 
-    /// The shell stands in for roomwrap, which starts the command in a process group of its own.
+    /// roomwrap on macOS runs the command in a session of its own: stopping the CLI stops it too.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_timeout_stops_a_command_in_another_process_group() -> Result<()> {
-        use roomia_platform::process::{Identity, is_running};
-
+    fn terminate_stops_a_child_in_a_session_of_its_own() -> Result<()> {
+        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir()?;
-        let file = dir.path().join("pid");
-        let mut wrapper = roomia_platform::shell::posix();
-        wrapper.args([
-            "-c",
-            &format!(
-                "/usr/bin/perl -e 'setpgrp(0, 0); exec qw(/bin/sleep 30)' & echo $! > '{}'; wait",
-                file.display()
-            ),
-        ]);
-        let error = spawn(wrapper, Duration::from_secs(2), |_| Ok(()))
-            .err()
-            .unwrap();
-        assert!(matches!(
-            error.downcast_ref::<CallTimeout>(),
-            Some(CallTimeout::Hard(_))
-        ));
-        let command = Identity {
-            pid: fs::read_to_string(&file)?.trim().parse()?,
-            birth: None,
+        let pid_file = dir.path().join("pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(r#"perl -MPOSIX -e 'POSIX::setsid(); open(F, ">", $ARGV[0]); print F $$; close F; sleep 300' "$0" & wait"#)
+            .arg(&pid_file)
+            .process_group(0);
+        let mut child = cmd.spawn()?;
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = pid.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            anyhow::ensure!(std::time::Instant::now() < until, "the child never started");
+            std::thread::sleep(Duration::from_millis(50));
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while is_running(command) {
-            assert!(Instant::now() < deadline, "the command is still running");
-            thread::sleep(Duration::from_millis(20));
+        assert!(terminate(&mut child));
+        let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
         }
+        assert!(!alive(), "the command in its own session outlived the CLI");
         Ok(())
     }
 

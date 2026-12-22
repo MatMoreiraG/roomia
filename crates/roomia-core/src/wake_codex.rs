@@ -257,7 +257,7 @@ mod tests {
         dir
     }
 
-    fn write_script(dir: &PathBuf, name: &str, body: &str) -> PathBuf {
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, body).unwrap();
         let mut perms = fs::metadata(&path).unwrap().permissions();

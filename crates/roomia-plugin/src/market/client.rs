@@ -17,7 +17,7 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use anyhow::Context as _;
@@ -163,7 +163,7 @@ impl Fetch for Curl {
                 && url.password().is_none(),
             "marketplace URLs must use HTTPS without credentials"
         );
-        let mut child = Command::new("curl")
+        let mut child = roomia_core::platform::os::programs::command("curl")
             .args([
                 "--disable",
                 "--fail",

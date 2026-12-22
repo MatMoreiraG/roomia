@@ -80,9 +80,12 @@ jobs:
       - name: Install system packages (Arch)
         if: matrix.name == 'arch'
         run: pacman -Syu --noconfirm git bubblewrap curl gcc make
-      - name: Install bubblewrap (Ubuntu)
+      # A real keyring on a private bus proves the sandbox hands an agent only the keyring.
+      - name: Install bubblewrap and a keyring (Ubuntu)
         if: matrix.name == 'ubuntu'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap dbus gnome-keyring libsecret-tools xdg-dbus-proxy
       - name: Allow unprivileged user namespaces (Ubuntu)
         if: matrix.name == 'ubuntu'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -108,6 +111,8 @@ jobs:
       # Tests that need unprivileged user namespaces probe bwrap and skip when blocked
       # (Ubuntu 24.04 AppArmor, containers without the needed capabilities).
       - run: cargo test --all
+        env:
+          ROOMIA_REQUIRE_KEYRING_TEST: ${{ matrix.name == 'ubuntu' && '1' || '' }}
 
   # The GUI app is its own workspace, so the root commands above never build it.
   app:
@@ -153,6 +158,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows
+          workspaces: |
+            . -> target
+            app -> target
       - name: Installer script parses
         shell: powershell
         run: |
@@ -195,6 +203,13 @@ jobs:
           if ($missing) { Write-Error "not exempted: $missing`n$listed"; exit 1 }
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
+      # The desktop app is its own workspace; build, lint and test it here too.
+      - name: app clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path app/Cargo.toml --locked --all-targets -- -D warnings
+      - name: app tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path app/Cargo.toml --locked --no-fail-fast
 
   macos:
     needs: changes
@@ -210,8 +225,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos
+          workspaces: |
+            . -> target
+            app -> target
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
+      # The desktop app is its own workspace; build, lint and test it here too.
+      - name: app clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path app/Cargo.toml --locked --all-targets -- -D warnings
+      - name: app tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path app/Cargo.toml --locked --no-fail-fast
 
   # One check that is green when Windows and macOS passed or were not needed, and red when
   # either failed, was cancelled or the decision itself failed.

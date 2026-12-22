@@ -53,13 +53,13 @@ What you are setting up:
 - The core and the CLI (`roomia`). This is all you need to use roomia from a terminal.
 - The desktop app (`roomia-app`). Optional, and still early. It is a separate workspace in `app/` that builds GPUI (Zed's UI framework).
 - At least one agent CLI, such as Claude Code, to lead a room. See "The agent CLIs" below.
-- Git, from your system's packages. roomia runs Git outside the sandbox, so it takes it only from the system's program folders (`/usr/bin`, Homebrew, Nix profiles; Git for Windows' own folders), never from PATH, where an agent's writable folder could hold another `git`. `ROOMIA_GIT` set to Git's full path picks another one.
+- Git, from your system's packages. roomia runs Git outside the sandbox, so it takes it only from the system's program folders (`/usr/bin`, Homebrew, Nix profiles; Git for Windows' own folders), never from PATH, where an agent's writable folder could hold another `git`. `ROOMIA_GIT` set to Git's full path picks another one. The other helpers roomia runs itself (`gh` for the Copilot quota, `curl`, `secret-tool`, `wl-copy`/`xclip`, `xdg-open`, `ps`, `stty`) come from the same folders plus `/snap/bin` and `~/.local/bin`; on Windows also `System32` and the folders winget, the GitHub CLI installer, Scoop and Chocolatey use.
 
 Requirements in short:
 
 - Rust 1.89 or newer (stable). The workspace uses edition 2024.
 - git. Job checkouts are Git worktrees.
-- On Linux, bubblewrap, installed at `/usr/bin/bwrap`. It is required, not optional. Headless calls run inside it by default: it unshares user and PID namespaces, mounts the workspace and room with the right read/write split, and hides credential folders (`~/.ssh`, `~/.gnupg`, cloud and CLI credential dirs) from called agents. roomia calls the fixed path `/usr/bin/bwrap`, so it must be there.
+- On Linux, bubblewrap, installed at `/usr/bin/bwrap`. It is required, not optional. Headless calls run inside it by default: it unshares user and PID namespaces, mounts the workspace and room with the right read/write split, and hides credential folders (`~/.ssh`, `~/.gnupg`, cloud and CLI credential dirs) from called agents. roomia calls the fixed path `/usr/bin/bwrap`, so it must be there. The sandbox hides `/run` and the session bus. For Copilot, roomia reads its token from the keyring with `secret-tool` (package `libsecret-tools` on Debian and Ubuntu, `libsecret` elsewhere); agy, and Copilot when roomia finds no single token, reach the keyring through `xdg-dbus-proxy`. Install both if you use those CLIs. README's "Your logins" says what they can reach.
 - A C toolchain (`gcc` and `make`) to build the dependencies.
 - Network access. Cargo downloads the crates, and the app build also fetches GPUI from a git revision (`app/Cargo.toml`), so the first app build needs network too.
 

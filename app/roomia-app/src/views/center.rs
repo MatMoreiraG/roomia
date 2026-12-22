@@ -1948,15 +1948,17 @@ impl RoomiaApp {
             .child(leader_control)
             .map(|el| {
                 if let Some(pane) = terminal.filter(|pane| pane.live()) {
-                    el.child(leader_status(&theme, pane.status.as_ref()))
-                        .when(pane.wake_pending, |el| {
+                    el.child(leader_status(&theme, pane.status.as_ref())).when(
+                        pane.wake_pending,
+                        |el| {
                             el.child(pill(
                                 &theme,
                                 words::wake_pending(),
                                 c.muted,
                                 c.muted.alpha(theme.opacity.pill_soft),
                             ))
-                        })
+                        },
+                    )
                 } else if elsewhere {
                     el.child(pill(
                         &theme,

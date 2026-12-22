@@ -23,9 +23,11 @@ pub(super) fn dialog(
     let s = &theme.sizes;
     let c = &theme.colors;
     let can_confirm = review.can_confirm() && !busy;
-    let (dangerous, common) = review
-        .permissions
-        .split_at(review.permissions.partition_point(|item| item.row.dangerous));
+    let (dangerous, common) = review.permissions.split_at(
+        review
+            .permissions
+            .partition_point(|item| item.row.dangerous),
+    );
     let facts = div()
         .flex()
         .flex_col()
@@ -84,13 +86,7 @@ pub(super) fn dialog(
                 .when(!common.is_empty(), |el| {
                     el.child(div().child(text::common_permissions())).children(
                         common.iter().enumerate().map(|(index, item)| {
-                            permission(
-                                item,
-                                index + dangerous.len(),
-                                can_confirm,
-                                theme,
-                                cx,
-                            )
+                            permission(item, index + dangerous.len(), can_confirm, theme, cx)
                         }),
                     )
                 })
@@ -102,27 +98,24 @@ pub(super) fn dialog(
                     )
                 }),
         );
-    let footer = div()
-        .flex()
-        .flex_none()
-        .justify_end()
-        .gap(px(s.pad_small));
+    let footer = div().flex().flex_none().justify_end().gap(px(s.pad_small));
     let footer = if review.error.is_some() {
         // The adoption is spent after a failed Confirm, so the only step left is to close.
         footer.child(
-            button(theme, "close-plugin-adopt", text::close(), false).on_click(cx.listener(
-                |this, _, window, cx| this.cancel_adoption(window, cx),
-            )),
+            button(theme, "close-plugin-adopt", text::close(), false)
+                .on_click(cx.listener(|this, _, window, cx| this.cancel_adoption(window, cx))),
         )
     } else {
         footer
             .child(
                 button(theme, "cancel-plugin-adopt", text::cancel(), false)
-                    .when(busy, |el| el.cursor_default().opacity(theme.opacity.stopped))
+                    .when(busy, |el| {
+                        el.cursor_default().opacity(theme.opacity.stopped)
+                    })
                     .when(!busy, |el| {
-                        el.on_click(cx.listener(|this, _, window, cx| {
-                            this.cancel_adoption(window, cx)
-                        }))
+                        el.on_click(
+                            cx.listener(|this, _, window, cx| this.cancel_adoption(window, cx)),
+                        )
                     }),
             )
             .child(
@@ -131,9 +124,9 @@ pub(super) fn dialog(
                         el.cursor_default().opacity(theme.opacity.stopped)
                     })
                     .when(can_confirm, |el| {
-                        el.on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_adoption(window, cx)
-                        }))
+                        el.on_click(
+                            cx.listener(|this, _, window, cx| this.confirm_adoption(window, cx)),
+                        )
                     }),
             )
     };
@@ -222,9 +215,11 @@ fn permission(
                         .hover(|style| style.border_color(hsla(c.line)))
                 })
                 .when(switchable, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_adoption_permission(index, cx)
-                    }))
+                    el.on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_adoption_permission(index, cx)
+                        }),
+                    )
                 }),
         )
 }

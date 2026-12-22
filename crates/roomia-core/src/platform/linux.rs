@@ -125,7 +125,6 @@ fn signal_group(pid: u32, signal: Signal) -> Result<()> {
 
 const BWRAP: &str = "/usr/bin/bwrap";
 const RUN: &str = "/run";
-const RESOLV_CONF: &str = "/etc/resolv.conf";
 const PLUGIN_SANDBOX_HOST: &str = "/run/roomia-plugin-host";
 pub const PLUGIN_SANDBOX_DIR: &str = "/plugin";
 
@@ -175,17 +174,34 @@ pub(super) fn prepare_sandbox(
     home: HomeMounts<'_>,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
-    let mounts = writable_dirs()
+    let mut mounts = writable_dirs()
         .and_then(|dirs| sandbox_command(room, workspace, policy, home, &dirs))
         .map_err(|error| {
             program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
         })?;
+    let keyring = match policy.keyring {
+        true => super::keyring::Proxy::start(),
+        false => None,
+    };
+    if let Some(proxy) = &keyring {
+        proxy.mount(&mut mounts);
+    }
     program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     // Probe with identical mounts before handing bwrap any worker arguments.
     let mut probe = Command::new(BWRAP);
     probe.args(mounts.get_args()).args(["--", "/bin/true"]);
+    roomia_platform::process::close_extra_fds_on_exec(&mut probe);
+    if let Some(proxy) = &keyring {
+        proxy.attach(&mut probe);
+    }
     probe_sandbox(probe)?;
-    Ok(move |cmd| wrap(mounts, cmd))
+    Ok(move |cmd| {
+        let mut cmd = wrap(mounts, cmd);
+        if let Some(proxy) = &keyring {
+            proxy.attach(&mut cmd);
+        }
+        cmd
+    })
 }
 
 pub(super) fn prepare_test_sandbox(
@@ -203,8 +219,7 @@ pub(super) fn prepare_test_sandbox(
 
 const APPARMOR_USERNS: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 
-fn probe_sandbox(mut probe: Command) -> Result<()> {
-    roomia_platform::process::close_extra_fds_on_exec(&mut probe);
+fn probe_sandbox(probe: Command) -> Result<()> {
     crate::adapter::spawn(probe, Duration::from_secs(5), |_| Ok(()))
         .and_then(|output| output.ensure_success("bubblewrap"))
         .map_err(
@@ -279,9 +294,6 @@ pub(crate) fn sandbox_command(
             .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
     let scratch = BuildScratch::load(home.home);
     let mut wrapper = sandbox_root(policy.native, native_workspace, scratch);
-    if let Some(bus) = policy.bus {
-        mount_session_bus(&mut wrapper, Path::new(RUN), bus);
-    }
     let dirs = [room, workspace]
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
@@ -550,14 +562,17 @@ pub(crate) fn codex_review(
     let mut wrapper = codex_review_mounts(room, workspace, role, hooks, home, account, &binary)?;
     // Keep the launcher as bwrap's direct child for the supervisor's /proc lookup.
     wrapper.arg("--as-pid-1");
+    program_folders::ensure_stay_read_only(Path::new(BWRAP), wrapper.get_args())?;
     let mut probe = Command::new(BWRAP);
     probe.args(wrapper.get_args()).args(["--", "/bin/true"]);
+    roomia_platform::process::close_extra_fds_on_exec(&mut probe);
     probe_sandbox(probe)?;
 
     roomia_platform::process::close_extra_fds_on_exec(&mut wrapper);
     if let Some(name) = codex_login_file(&wrapper, &binary, account)? {
         bind_codex_login(&mut wrapper, account, &name)?;
     }
+    bind_codex_config(&mut wrapper, account)?;
     copy_env(&mut wrapper, &cmd);
     wrapper
         .arg("--chdir")
@@ -703,7 +718,7 @@ fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Resu
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.nlink() == 1 && meta.len() <= 1024 * 1024,
-        "unsafe or oversized Codex login file"
+        "unsafe or oversized Codex account file"
     );
     wrapper
         .arg("--ro-bind-fd")
@@ -720,6 +735,19 @@ fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Resu
         });
     }
     Ok(())
+}
+
+/// The CLI's settings are pinned read-only the same way, when present, and never read or copied
+/// by roomia: the file can hold the user's own keys. A link or a hard-linked file is refused.
+fn bind_codex_config(wrapper: &mut Command, account: &Path) -> Result<()> {
+    let config = OsStr::new("config.toml");
+    match roomia_platform::fs::canonicalize(account)
+        .and_then(|dir| fs::symlink_metadata(dir.join(config)))
+    {
+        Ok(_) => bind_codex_login(wrapper, account, config),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -828,7 +856,11 @@ fn codex_review_mounts(
     for dir in scratch {
         wrapper.args(["--perms", "0700", "--size", "67108864", "--tmpfs", dir]);
     }
-    mounts.extend(dns_in_run(Path::new(RUN), Path::new(RESOLV_CONF)));
+    if let Ok(dns) = roomia_platform::fs::canonicalize("/etc/resolv.conf")
+        && dns.starts_with("/run")
+    {
+        mounts.insert(dns);
+    }
     ensure!(
         !overlaps(&real_home, private)
             && !overlaps(&account, private)
@@ -943,34 +975,6 @@ fn export_build_env(wrapper: &mut Command, dir: &str, workspace: &Path) {
     }
 }
 
-/// The file `resolv` (`/etc/resolv.conf`) links to when it is under `run`, as some distributions
-/// set it up: a private `run` needs it bound back.
-fn dns_in_run(run: &Path, resolv: &Path) -> Option<PathBuf> {
-    let dns = roomia_platform::fs::canonicalize(resolv).ok()?;
-    dns.starts_with(run).then_some(dns)
-}
-
-/// Hide the host's sockets under `run` (session bus, containers): the read-only root does not
-/// stop a connection to one by path. Later binds put back what a call needs from there.
-fn mount_private_run(wrapper: &mut Command, run: &Path, resolv: &Path) {
-    wrapper.args(["--perms", "0700", "--tmpfs"]).arg(run);
-    if let Some(dns) = dns_in_run(run, resolv) {
-        wrapper.arg("--ro-bind").arg(&dns).arg(&dns);
-    }
-}
-
-/// Bind the session bus socket back into a private `run`. One elsewhere is not hidden by it, and
-/// a path that is missing or no socket is left out.
-fn mount_session_bus(wrapper: &mut Command, run: &Path, bus: &Path) {
-    use std::os::unix::fs::FileTypeExt;
-    if let Ok(bus) = roomia_platform::fs::canonicalize(bus)
-        && bus.starts_with(run)
-        && fs::metadata(&bus).is_ok_and(|meta| meta.file_type().is_socket())
-    {
-        wrapper.arg("--ro-bind").arg(&bus).arg(&bus);
-    }
-}
-
 fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> Command {
     let mut wrapper = Command::new(BWRAP);
     wrapper.arg("--unshare-user");
@@ -990,8 +994,7 @@ fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> 
         wrapper.args(["--ro-bind", "/", "/", "--dev", "/dev"]);
     }
     wrapper.args(["--proc", "/proc"]);
-    // Before every bind of the callers, which may have a source under /run.
-    mount_private_run(&mut wrapper, Path::new(RUN), Path::new(RESOLV_CONF));
+    private_run(&mut wrapper);
     if !native {
         wrapper.args(["--perms", "0700"]);
         size_tmpfs(&mut wrapper, scratch);
@@ -1015,6 +1018,48 @@ fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> 
             .arg(scratch_dir(native, native_workspace));
     }
     wrapper
+}
+
+/// Hide the host's /run: its sockets reach the session bus (and through it systemd, which runs
+/// programs outside the sandbox), Docker and the rest of the desktop. Keep what programs only
+/// read there: the files /etc links into it (resolv.conf) and NixOS's links and wrappers. The
+/// agent gets an empty runtime folder of its own and no session bus.
+fn private_run(wrapper: &mut Command) {
+    wrapper.args(["--perms", "0700", "--tmpfs", "/run", "--dir", "/run/lock"]);
+    for entry in fs::read_dir("/run").into_iter().flatten().flatten() {
+        let path = entry.path();
+        if let Ok(target) = fs::read_link(&path) {
+            wrapper.arg("--symlink").arg(target).arg(&path);
+        } else if path == Path::new("/run/wrappers") {
+            wrapper.arg("--ro-bind").arg(&path).arg(&path);
+        }
+    }
+    for path in run_files_in_etc() {
+        wrapper.arg("--ro-bind").arg(&path).arg(&path);
+    }
+    // Where /var/run is a folder of its own (or /run mounted again) and not a link to /run.
+    if fs::symlink_metadata("/var/run").is_ok_and(|meta| meta.is_dir()) {
+        wrapper.args(["--tmpfs", "/var/run"]);
+    }
+    let runtime = super::keyring::runtime_dir();
+    wrapper
+        .args(["--perms", "0700", "--dir"])
+        .arg(&runtime)
+        .args(["--setenv", "XDG_RUNTIME_DIR"])
+        .arg(&runtime)
+        .args(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]);
+}
+
+/// The files in /run that links in /etc point to, such as resolv.conf.
+fn run_files_in_etc() -> std::collections::BTreeSet<PathBuf> {
+    fs::read_dir("/etc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .filter_map(|entry| roomia_platform::fs::canonicalize(entry.path()).ok())
+        .filter(|target| target.starts_with("/run") && target.is_file())
+        .collect()
 }
 
 /// Keep fixture scratch space outside a checkout without opening the host cache for writes.
@@ -1325,8 +1370,8 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
-                bus: None,
                 native: true,
+                keyring: false,
             },
             HomeMounts {
                 home: fixture.path(),
@@ -1522,8 +1567,8 @@ mod tests {
                 routing: &room_dir.join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
-                bus: None,
                 native: true,
+                keyring: false,
             },
             home(),
             &[],
@@ -1600,8 +1645,8 @@ mod tests {
                     routing: &room.path().join("routing.toml"),
                     role: Some(role),
                     hooks: None,
-                    bus: None,
                     native: true,
+                    keyring: false,
                 },
                 HomeMounts {
                     home: fixture.path(),
@@ -1746,6 +1791,30 @@ mod tests {
             command
                 .get_envs()
                 .any(|(key, value)| key == "CI" && value == Some(os("1")))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_config_is_pinned_read_only_or_refused() -> Result<()> {
+        let account = tempfile::tempdir()?;
+        let mut wrapper = Command::new(BWRAP);
+        bind_codex_config(&mut wrapper, account.path())?;
+        assert_eq!(wrapper.get_args().count(), 0, "no file, no mount");
+        let outside = account.path().join("elsewhere.toml");
+        fs::write(&outside, "fixture")?;
+        std::os::unix::fs::symlink(&outside, account.path().join("config.toml"))?;
+        assert!(bind_codex_config(&mut wrapper, account.path()).is_err());
+        fs::remove_file(account.path().join("config.toml"))?;
+        fs::rename(&outside, account.path().join("config.toml"))?;
+        bind_codex_config(&mut wrapper, account.path())?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        assert_eq!(args[0], "--ro-bind-fd");
+        assert_eq!(
+            args[2],
+            Path::new(REVIEW_HOME)
+                .join(".codex/config.toml")
+                .as_os_str()
         );
         Ok(())
     }
@@ -1976,8 +2045,8 @@ mod tests {
                 routing: &room.join("routing.toml"),
                 role: None,
                 hooks: None,
-                bus: None,
                 native: false,
+                keyring: false,
             },
             HomeMounts {
                 home: Path::new("/home/test"),
@@ -1989,142 +2058,6 @@ mod tests {
         for dir in [&room, &workspace, &state] {
             let bind = [OsStr::new("--bind"), dir.as_os_str(), dir.as_os_str()];
             assert!(position(&wrapper, &tmpfs) < position(&wrapper, &bind));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_private_run_keeps_linked_dns_and_only_the_named_bus_socket() -> Result<()> {
-        use std::{
-            ffi::OsString,
-            os::unix::{fs::symlink, net::UnixListener},
-        };
-
-        let fixture = tempfile::tempdir()?;
-        let base = roomia_platform::fs::canonicalize(fixture.path())?;
-        let run = base.join("run");
-        fs::create_dir(&run)?;
-        let dns = run.join("stub-resolv.conf");
-        fs::write(&dns, "")?;
-        let linked = base.join("linked.conf");
-        symlink(&dns, &linked)?;
-        let plain = base.join("plain.conf");
-        fs::write(&plain, "")?;
-        let bus = run.join("bus");
-        let outside = base.join("bus");
-        let _sockets = [UnixListener::bind(&bus)?, UnixListener::bind(&outside)?];
-        // As /var/run links to /run.
-        let alias = base.join("var-run");
-        symlink(&run, &alias)?;
-
-        let mounts = |resolv: &Path, socket: &Path| -> Vec<OsString> {
-            let mut wrapper = Command::new(BWRAP);
-            mount_private_run(&mut wrapper, &run, resolv);
-            mount_session_bus(&mut wrapper, &run, socket);
-            wrapper.get_args().map(OsStr::to_owned).collect()
-        };
-        let expected = |binds: &[&Path]| -> Vec<OsString> {
-            let mut wrapper = Command::new(BWRAP);
-            wrapper.args(["--perms", "0700", "--tmpfs"]).arg(&run);
-            for path in binds {
-                wrapper.arg("--ro-bind").arg(path).arg(path);
-            }
-            wrapper.get_args().map(OsStr::to_owned).collect()
-        };
-        assert_eq!(mounts(&linked, &bus), expected(&[&dns, &bus]));
-        assert_eq!(mounts(&plain, &alias.join("bus")), expected(&[&bus]));
-        // A socket elsewhere is not hidden, and a plain file is not a bus.
-        assert_eq!(mounts(&plain, &outside), expected(&[]));
-        assert_eq!(mounts(&linked, &dns), expected(&[&dns]));
-        let missing = run.join("missing");
-        assert_eq!(mounts(&missing, &missing), expected(&[]));
-        Ok(())
-    }
-
-    #[test]
-    fn sandbox_hides_host_sockets_except_the_session_bus() -> Result<()> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-        let mut probe = Command::new(BWRAP);
-        probe.args([
-            "--unshare-user",
-            "--disable-userns",
-            "--unshare-pid",
-            "--ro-bind",
-            "/",
-            "/",
-            "--",
-            "/bin/true",
-        ]);
-        if !spawn(probe, Duration::from_secs(5), |_| Ok(()))
-            .is_ok_and(|output| output.status.success())
-        {
-            eprintln!("skipping /run sandbox check: bubblewrap is unavailable");
-            return Ok(());
-        }
-
-        let fixture = crate::sandbox_fixture_dir()?;
-        let base = roomia_platform::fs::canonicalize(fixture.path())?;
-        let workspace = base.join("project");
-        let room = base.join("room");
-        for dir in [&workspace, &room] {
-            fs::create_dir(dir)?;
-        }
-        let routing = room.join("routing.toml");
-        fs::write(&routing, "")?;
-        let uid = fs::metadata("/proc/self")?.uid();
-        let bus = PathBuf::from(format!("/run/user/{uid}/bus"));
-        // Without a session bus on this host, only the hiding is checked.
-        let has_bus = fs::metadata(&bus).is_ok_and(|meta| meta.file_type().is_socket());
-        let dns = fs::read(RESOLV_CONF).is_ok();
-        for named in [None, Some(bus.as_path())] {
-            let wrapper = sandbox_command(
-                &room,
-                &workspace,
-                SandboxPolicy {
-                    routing: &routing,
-                    role: None,
-                    hooks: None,
-                    bus: named,
-                    native: false,
-                },
-                HomeMounts {
-                    home: &base,
-                    mode: SandboxHome::Real,
-                    hide: &[],
-                },
-                &[],
-            )?;
-            let bound = has_bus && named.is_some();
-            assert_eq!(
-                mount_of(&wrapper, &bus),
-                bound.then_some(OsStr::new("--ro-bind"))
-            );
-            let mut shell = roomia_platform::shell::posix();
-            // `find -type s` trusts the directory listing, which shows a bound socket as the
-            // plain file bwrap mounts it on. `test -S` looks at what is really there.
-            shell.args([
-                "-euc",
-                r#"
-                /usr/bin/find /run -exec /usr/bin/test -S {} ';' -print
-                if "$1"; then /bin/cat "$2" >/dev/null; fi
-                "#,
-                "sh",
-                if dns { "true" } else { "false" },
-                RESOLV_CONF,
-            ]);
-            let output = wrap(wrapper, shell).output()?;
-            assert!(output.status.success(), "{output:?}");
-            let sockets = if bound {
-                format!("{}\n", bus.display())
-            } else {
-                String::new()
-            };
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                sockets,
-                "{output:?}"
-            );
         }
         Ok(())
     }
@@ -2142,8 +2075,8 @@ mod tests {
                     routing: Path::new("/tmp/room/routing.toml"),
                     role: None,
                     hooks: None,
-                    bus: None,
                     native: false,
+                    keyring: false,
                 },
                 HomeMounts {
                     home: Path::new("/home/test"),
@@ -2155,16 +2088,14 @@ mod tests {
             cmd,
         );
         assert_eq!(cmd.get_program(), BWRAP);
+        // The private /run keeps what the host links there; see `private_run`.
         let mut args: Vec<_> = cmd.get_args().collect();
-        // Whether /etc/resolv.conf links into /run depends on the host.
-        if let Some(dns) = dns_in_run(Path::new(RUN), Path::new(RESOLV_CONF)) {
-            let at = args.iter().position(|arg| *arg == RUN).unwrap() + 1;
-            let bind: Vec<_> = args.drain(at..at + 3).collect();
-            assert_eq!(
-                bind,
-                [OsStr::new("--ro-bind"), dns.as_os_str(), dns.as_os_str()]
-            );
-        }
+        let run = args.iter().position(|arg| *arg == "/run").unwrap() - 3;
+        let end = args
+            .windows(2)
+            .position(|pair| pair == ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"])
+            .unwrap();
+        args.drain(run..end + 2);
         assert_eq!(
             args,
             [
@@ -2181,10 +2112,6 @@ mod tests {
                 "/dev",
                 "--proc",
                 "/proc",
-                "--perms",
-                "0700",
-                "--tmpfs",
-                "/run",
                 "--perms",
                 "0700",
                 "--tmpfs",
@@ -2252,8 +2179,8 @@ mod tests {
                     routing: &room.join("routing.toml"),
                     role: None,
                     hooks: None,
-                    bus: None,
                     native: false,
+                    keyring: false,
                 },
                 HomeMounts {
                     home: &base,
@@ -2340,8 +2267,8 @@ mod tests {
                 routing: &routing,
                 role: None,
                 hooks: None,
-                bus: None,
                 native: false,
+                keyring: false,
             },
             home(),
             || Ok(Vec::new()),
@@ -2439,8 +2366,8 @@ mod tests {
                     routing: &room.path().join("routing.toml"),
                     role: None,
                     hooks: None,
-                    bus: None,
                     native: false,
+                    keyring: false,
                 },
                 HomeMounts {
                     home: &home,
@@ -2591,8 +2518,8 @@ mod tests {
                 routing: &policy,
                 role: None,
                 hooks: None,
-                bus: None,
                 native: false,
+                keyring: false,
             },
             mount(SandboxHome::HideSecrets),
             std::slice::from_ref(&config),
@@ -2642,8 +2569,8 @@ mod tests {
                     routing: &policy,
                     role: None,
                     hooks: None,
-                    bus: None,
                     native: false,
+                    keyring: false,
                 },
                 mount(mode),
                 std::slice::from_ref(&config),
@@ -2707,8 +2634,8 @@ mod tests {
                     routing: &policy,
                     role: None,
                     hooks: None,
-                    bus: None,
                     native: false,
+                    keyring: false,
                 },
                 mounts(),
                 dirs,
@@ -2784,8 +2711,8 @@ mod tests {
                 routing: &routing,
                 role: None,
                 hooks: None,
-                bus: None,
                 native: true,
+                keyring: false,
             },
             HomeMounts {
                 home: &home,
@@ -2941,8 +2868,8 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
-                bus: None,
                 native: false,
+                keyring: false,
             },
             HomeMounts {
                 home: &home,
@@ -3109,6 +3036,213 @@ mod tests {
     }
 
     // Exercise the wrapper and the production timeout together.
+    /// The sandbox hides /run and the session bus; a CLI with its login in the keyring gets only
+    /// the Secret Service, through a real gnome-keyring on a private bus. CI sets
+    /// ROOMIA_REQUIRE_KEYRING_TEST so a missing tool fails instead of skipping.
+    #[test]
+    fn the_sandbox_hides_run_and_the_bus_and_hands_over_only_the_keyring() -> Result<()> {
+        const CHILD: &str = "ROOMIA_KEYRING_TEST_CHILD";
+        const NAME: &str = "platform::linux::tests::the_sandbox_hides_run_and_the_bus_and_hands_over_only_the_keyring";
+        if std::env::var_os(CHILD).is_none() {
+            let required = std::env::var_os("ROOMIA_REQUIRE_KEYRING_TEST")
+                .is_some_and(|value| !value.is_empty());
+            let dirs = roomia_platform::programs::install_dirs();
+            let missing: Vec<_> = [
+                "dbus-run-session",
+                "dbus-send",
+                "gnome-keyring-daemon",
+                "secret-tool",
+                "xdg-dbus-proxy",
+            ]
+            .into_iter()
+            .filter(|name| roomia_platform::programs::find(name, &dirs).is_none())
+            .collect();
+            let userns = Command::new(BWRAP)
+                .args(["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"])
+                .output()
+                .is_ok_and(|output| output.status.success());
+            if !missing.is_empty() || !userns {
+                assert!(
+                    !required,
+                    "keyring test cannot run: {missing:?}, userns {userns}"
+                );
+                eprintln!("skipping keyring test: missing {missing:?}, userns {userns}");
+                return Ok(());
+            }
+            let home = crate::sandbox_fixture_dir()?;
+            let runtime = home.path().join("run");
+            fs::create_dir(&runtime)?;
+            fs::set_permissions(
+                &runtime,
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )?;
+            let output = Command::new("dbus-run-session")
+                .args(["--", "sh", "-c"])
+                .arg(
+                    r#"set -e
+echo -n pw | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+printf gho_testtoken1 | secret-tool store --label=c service copilot-cli account https://github.com:me
+printf other-secret | secret-tool store --label=o service roomia-test account me
+exec "$@""#,
+                )
+                .arg("sh")
+                .arg(std::env::current_exe()?)
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env_remove("COPILOT_GITHUB_TOKEN")
+                .env_remove("GH_TOKEN")
+                .env_remove("GITHUB_TOKEN")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // The child must have run this test, not matched nothing and passed.
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        // Copilot's token comes from the keyring, outside the sandbox, even with a classic
+        // token for `gh` in GH_TOKEN, which Copilot rejects.
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let mut copilot = Command::new("copilot");
+        copilot.env("GH_TOKEN", "ghp_classic");
+        assert!(!super::super::keyring::needs_proxy(
+            "copilot",
+            &mut copilot
+        )?);
+        assert!(
+            copilot
+                .get_envs()
+                .any(|(key, value)| key == "COPILOT_GITHUB_TOKEN"
+                    && value == Some(OsStr::new("gho_testtoken1")))
+        );
+
+        let host = |args: &[&str]| -> String {
+            let output = Command::new("dbus-send")
+                .args(["--session", "--print-reply", "--dest=org.freedesktop.DBus"])
+                .args(["/org/freedesktop/DBus", "org.freedesktop.DBus.ListNames"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        assert!(host(&[]).contains("org.gnome.keyring"));
+        let docker = Path::new("/run/docker.sock").exists();
+
+        let workspace = crate::sandbox_fixture_dir()?;
+        let room = workspace.path().join(".roomia");
+        fs::create_dir_all(&room)?;
+        let routing = room.join("routing.toml");
+        fs::write(&routing, "")?;
+        let run = |keyring: bool, script: &str| -> Result<String> {
+            let wrap = prepare_sandbox(
+                &room,
+                workspace.path(),
+                SandboxPolicy {
+                    routing: &routing,
+                    role: None,
+                    hooks: None,
+                    native: false,
+                    keyring,
+                },
+                HomeMounts {
+                    home: &home,
+                    mode: SandboxHome::Real,
+                    hide: &[],
+                },
+                || Ok(vec![]),
+            )?;
+            let mut shell = roomia_platform::shell::posix();
+            shell
+                .args(["-c", script])
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").unwrap(),
+                )
+                .env(
+                    "XDG_RUNTIME_DIR",
+                    std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
+                );
+            let output = wrap(shell).output()?;
+            ensure!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let list = "dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+                    /org/freedesktop/DBus org.freedesktop.DBus.ListNames";
+
+        // Without the keyring: no bus at all, an empty runtime folder, no Docker socket.
+        let plain = run(
+            false,
+            &format!(
+                r#"set -e
+test -z "$DBUS_SESSION_BUS_ADDRESS"
+test "$XDG_RUNTIME_DIR" = /run/user/$(id -u)
+test -z "$(ls -A "$XDG_RUNTIME_DIR")"
+test ! -e /run/docker.sock
+test ! -e /var/run/docker.sock
+if secret-tool lookup service roomia-test 2>/dev/null; then exit 1; fi
+if {list} 2>/dev/null; then exit 1; fi
+ls -A /run"#
+            ),
+        )?;
+        let host_run: std::collections::BTreeSet<_> = fs::read_dir("/run")?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        for name in plain.lines() {
+            let path = Path::new("/run").join(name);
+            assert!(
+                ["user", "lock", "wrappers"].contains(&name)
+                    || fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink())
+                    || run_files_in_etc()
+                        .iter()
+                        .any(|file| file.starts_with(&path)),
+                "host /run entry {name} reached the sandbox"
+            );
+        }
+        assert!(host_run.len() > plain.lines().count() || !docker);
+
+        // With it: the keyring works and the bus shows nothing else.
+        let names = run(
+            true,
+            &format!(
+                r#"set -e
+test "$(ls -A "$XDG_RUNTIME_DIR")" = bus
+test "$(secret-tool lookup service roomia-test)" = other-secret
+printf saved | secret-tool store --label=n service roomia-saved account me
+test "$(secret-tool lookup service roomia-saved)" = saved
+if secret-tool clear service roomia-test 2>/dev/null; then exit 1; fi
+for call in org.freedesktop.Secret.Service.LockService org.gnome.keyring.Daemon.GetEnvironment; do
+  if dbus-send --session --print-reply --dest=org.freedesktop.secrets /org/freedesktop/secrets $call 2>/dev/null; then exit 1; fi
+done
+if dbus-send --session --print-reply --dest=org.freedesktop.secrets \
+  /org/freedesktop/secrets/collection/login org.freedesktop.Secret.Collection.Delete 2>/dev/null; then exit 1; fi
+test "$(secret-tool lookup service roomia-test)" = other-secret
+{list}"#
+            ),
+        )?;
+        let names: Vec<_> = names
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("string "))
+            .collect();
+        assert!(names.contains(&"\"org.freedesktop.secrets\""), "{names:?}");
+        assert!(
+            names.iter().all(|name| name.starts_with("\":")
+                || ["\"org.freedesktop.DBus\"", "\"org.freedesktop.secrets\""].contains(name)),
+            "{names:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn sandbox_limits_writes_and_kills_descendants_on_timeout() -> Result<()> {
         let mut probe = Command::new(BWRAP);
@@ -3150,8 +3284,8 @@ mod tests {
                     routing: &policy,
                     role: None,
                     hooks: None,
-                    bus: None,
                     native: false,
+                    keyring: false,
                 },
                 HomeMounts {
                     home: home.path(),

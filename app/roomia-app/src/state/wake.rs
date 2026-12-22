@@ -322,11 +322,14 @@ impl WakeHost {
                 && let Some(watcher) = self.watchers.get_mut(room)
             {
                 watcher.reload()?;
-                let bound = watcher.registry().active(LEADER_RECIPIENT).is_some_and(|active| {
-                    active.generation == generation
-                        && active.program == record.program
-                        && active.session_id.is_some()
-                });
+                let bound = watcher
+                    .registry()
+                    .active(LEADER_RECIPIENT)
+                    .is_some_and(|active| {
+                        active.generation == generation
+                            && active.program == record.program
+                            && active.session_id.is_some()
+                    });
                 if bound {
                     return Ok(BindState::Bound(generation));
                 }
@@ -906,7 +909,10 @@ mod tests {
             let dir = sessions.join("2026/12/21");
             std::fs::create_dir_all(&dir)?;
             std::fs::write(
-                dir.join(format!("rollout-{}-{id}.jsonl", started.format("%Y-%m-%dT%H-%M-%S"))),
+                dir.join(format!(
+                    "rollout-{}-{id}.jsonl",
+                    started.format("%Y-%m-%dT%H-%M-%S")
+                )),
                 format!(
                     "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"timestamp\":\"{}\",\"cwd\":\"{}\"}}}}\n",
                     started.to_rfc3339(),

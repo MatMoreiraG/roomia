@@ -958,7 +958,12 @@ impl RoomiaApp {
                         .iter()
                         .filter(|(_, pane)| pane.live())
                         .map(|(room, pane)| {
-                            (room.clone(), pane.pid, pane.wake_generation, pane.wake_pending)
+                            (
+                                room.clone(),
+                                pane.pid,
+                                pane.wake_generation,
+                                pane.wake_pending,
+                            )
                         })
                         .collect::<Vec<_>>()
                 }) else {
@@ -1003,8 +1008,7 @@ impl RoomiaApp {
                                         Ok(crate::state::wake::BindState::Bound(generation)) => {
                                             // Re-apply when the pane was pending so the marker
                                             // clears even if the generation did not change.
-                                            if current_generation != Some(generation)
-                                                || was_pending
+                                            if current_generation != Some(generation) || was_pending
                                             {
                                                 newly_registered.push((
                                                     room.clone(),
@@ -1039,7 +1043,12 @@ impl RoomiaApp {
                                 eprintln!("wake tick {}: {error:#}", room.display());
                             }
                         }
-                        (current_stamp, checked_panes, newly_registered, pending_panes)
+                        (
+                            current_stamp,
+                            checked_panes,
+                            newly_registered,
+                            pending_panes,
+                        )
                     })
                     .await;
                 last_leaders_stamp = next_stamp;

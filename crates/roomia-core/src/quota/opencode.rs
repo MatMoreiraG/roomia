@@ -448,10 +448,9 @@ impl ProviderStatus {
             ProviderState::Unavailable => {
                 (false, format!("Not available · {}", self.capacity_text()))
             }
-            ProviderState::Until(_) | ProviderState::Available if self.last_try_failed => (
-                true,
-                format!("Last try failed · {}", self.capacity_text()),
-            ),
+            ProviderState::Until(_) | ProviderState::Available if self.last_try_failed => {
+                (true, format!("Last try failed · {}", self.capacity_text()))
+            }
             ProviderState::Until(_) | ProviderState::Available => (true, self.capacity_text()),
         }
     }

@@ -546,21 +546,7 @@ mod review {
             let codex = home.join(".codex");
             let sessions = codex.join("sessions");
             fs::create_dir(&sessions)?;
-            // The CLI's login is mounted separately by bubblewrap. Only the
-            // non-credential configuration gets a disposable writable copy.
-            if self.missing.is_none() {
-                match open_nofollow(
-                    &path(&self.account).join("config.toml"),
-                    OpenOptions::new().read(true),
-                ) {
-                    Ok(file) => roomia_platform::fs::write_private(
-                        &codex.join("config.toml"),
-                        &regular(&file, 1024 * 1024)?,
-                    )?,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            // bubblewrap mounts the CLI's login and settings read-only; roomia reads neither.
             if let Some((relative, len)) = &self.resume {
                 ensure!(self.missing.is_none(), "missing Codex account for resume");
                 let mut dir = open_dir_nofollow(&path(&self.account).join("sessions"))?;
@@ -713,9 +699,9 @@ mod review {
                 let mut review = Supervisor::new(&config, resume, before.as_ref())?;
                 review.seed(home.path())?;
                 assert!(!codex.join("auth.json").exists());
-                assert!(codex.join("config.toml").is_file());
+                // The settings are mounted read-only by bubblewrap, never copied.
+                assert!(!codex.join("config.toml").exists());
                 assert!(!codex.join("history.jsonl").exists());
-                fs::write(codex.join("config.toml"), "private")?;
                 fs::write(codex.join("unrelated"), "private")?;
                 let current = codex.join(ROLLOUT);
                 if round == 0 {
@@ -745,7 +731,7 @@ mod review {
         }
 
         #[test]
-        fn account_symlinks_cannot_supply_config_or_redirect_rollouts() -> Result<()> {
+        fn account_symlinks_cannot_redirect_rollouts() -> Result<()> {
             use std::os::unix::fs::symlink;
             let account = tempfile::tempdir()?;
             let outside = tempfile::tempdir()?;
@@ -764,18 +750,6 @@ mod review {
             fs::write(current, META)?;
             assert!(review.finish("review-id").is_err());
             assert_eq!(fs::read_dir(outside.path())?.count(), 0);
-
-            symlink(
-                outside.path().join("credential"),
-                account.path().join("config.toml"),
-            )?;
-            let next = tempfile::tempdir()?;
-            fs::create_dir(next.path().join(".codex"))?;
-            assert!(
-                Supervisor::new(&config, None, None)?
-                    .seed(next.path())
-                    .is_err()
-            );
             Ok(())
         }
     }

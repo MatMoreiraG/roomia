@@ -339,10 +339,10 @@ mod backend {
     use super::*;
     use std::collections::BTreeSet;
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     pub(super) fn set(service: &str, name: &str, value: &str) -> Result<()> {
-        let mut child = Command::new("secret-tool")
+        let mut child = roomia_core::platform::os::programs::command("secret-tool")
             .args([
                 "store", "--label", service, "service", service, "name", name,
             ])
@@ -365,7 +365,7 @@ mod backend {
     }
 
     pub(super) fn get(service: &str, name: &str) -> Result<Secret> {
-        let mut child = Command::new("secret-tool")
+        let mut child = roomia_core::platform::os::programs::command("secret-tool")
             .args(["lookup", "service", service, "name", name])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -398,8 +398,9 @@ mod backend {
         Ok(Secret(Zeroizing::new(text.to_owned())))
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn list(service: &str) -> Result<Vec<String>> {
-        let child = match Command::new("secret-tool")
+        let child = match roomia_core::platform::os::programs::command("secret-tool")
             .args(["search", "--all", "service", service])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -465,8 +466,9 @@ mod backend {
         names.into_iter().collect()
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn delete(service: &str, name: &str) -> Result<()> {
-        let status = Command::new("secret-tool")
+        let status = roomia_core::platform::os::programs::command("secret-tool")
             .args(["clear", "service", service, "name", name])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

@@ -200,19 +200,12 @@ mod words {
         .replace("{id}", id)
     }
     pub fn origin_with_digest(kind: &str, digest: &str) -> String {
-        t(
-            "plugin_adopt.origin_digest",
-            "kind={kind} digest={digest}",
-        )
-        .replace("{kind}", kind)
-        .replace("{digest}", digest)
+        t("plugin_adopt.origin_digest", "kind={kind} digest={digest}")
+            .replace("{kind}", kind)
+            .replace("{digest}", digest)
     }
     pub fn origin_without_digest(kind: &str) -> String {
-        t(
-            "plugin_adopt.origin_no_digest",
-            "kind={kind} (no digest)",
-        )
-        .replace("{kind}", kind)
+        t("plugin_adopt.origin_no_digest", "kind={kind} (no digest)").replace("{kind}", kind)
     }
     pub fn none() -> &'static str {
         t("plugin_adopt.none", "(none)")
@@ -520,9 +513,7 @@ pub fn adoption_facts(info: &AdoptionInfo) -> Vec<String> {
     facts.push(match (moves.has_storage, moves.in_place) {
         (false, _) => words::storage_none(),
         (true, true) => words::storage_in_place(moves.storage_records, &info.new_key),
-        (true, false) => {
-            words::storage_moved(moves.storage_records, &info.old_key, &info.new_key)
-        }
+        (true, false) => words::storage_moved(moves.storage_records, &info.old_key, &info.new_key),
     });
     facts.push(match (moves.has_settings, moves.in_place) {
         (false, _) => words::settings_none(),
@@ -1745,11 +1736,18 @@ folders = ["docs"]
             "Existing local state for hello does not belong to an installed pin."
         );
         assert!(facts.contains(&"What is adopted in place:".to_owned()));
-        assert!(facts.contains(&"Storage records: 1 record(s) (kept in plugin-data/hello-new)".to_owned()));
+        assert!(
+            facts.contains(
+                &"Storage records: 1 record(s) (kept in plugin-data/hello-new)".to_owned()
+            )
+        );
         assert!(facts.contains(&"Settings file: kept at plugins/hello-new.toml".to_owned()));
-        assert!(facts.contains(
-            &"Grants: 2 existing grant(s) (dangerous permissions require re-confirmation)".to_owned()
-        ));
+        assert!(
+            facts.contains(
+                &"Grants: 2 existing grant(s) (dangerous permissions require re-confirmation)"
+                    .to_owned()
+            )
+        );
         assert!(facts.contains(&"Keyring secrets: none".to_owned()));
     }
 

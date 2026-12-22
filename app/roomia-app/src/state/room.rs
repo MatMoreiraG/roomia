@@ -309,16 +309,13 @@ fn assign_chairs(chairs_total: usize, live: &[JobLine], finished: &[JobLine]) ->
             .find(|job| job.state.seated())
             .or_else(|| live.iter().find(on))
             .or_else(|| {
-                finished
-                    .iter()
-                    .filter(on)
-                    .max_by(|a, b| {
-                        a.conversation
-                            .is_some()
-                            .cmp(&b.conversation.is_some())
-                            .then_with(|| a.finished.cmp(&b.finished))
-                            .then_with(|| a.id.cmp(&b.id))
-                    })
+                finished.iter().filter(on).max_by(|a, b| {
+                    a.conversation
+                        .is_some()
+                        .cmp(&b.conversation.is_some())
+                        .then_with(|| a.finished.cmp(&b.finished))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
             })
     };
     // A freed result does not bring back an older one, as core's `chair_results` does for a

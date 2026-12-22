@@ -401,6 +401,7 @@ mod gpu {
 
     /// What `/sys/class/power_supply` says about the mains.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub enum Power {
         /// A mains supply is online.
         Mains,
@@ -836,6 +837,8 @@ mod gpu {
         }
     }
 
+    // Read from sysfs, which only Linux has.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn read_trim(path: &Path) -> Option<String> {
         fs::read_to_string(path)
             .ok()
@@ -843,6 +846,8 @@ mod gpu {
     }
 
     /// Reads mains status and laptop (battery presence) from `/sys/class/power_supply`.
+    // Read from sysfs, which only Linux has.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn power_info(root: &Path) -> PowerInfo {
         let Ok(entries) = fs::read_dir(root) else {
             return PowerInfo {
@@ -1310,6 +1315,8 @@ mod gpu {
             );
         }
 
+        /// sysfs names such as `0000:01:00.0` can't be file names on Windows.
+        #[cfg(unix)]
         #[test]
         fn reads_display_cards_from_sysfs() {
             let root = tempfile::tempdir().unwrap();

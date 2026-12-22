@@ -37,7 +37,7 @@ per-account value (home, config dir, model, effort, extra args) lives in `Config
 3. `headless_cmd` builds the command (see the refusals below).
 4. `adapter::role_command` wraps it for the sandbox.
 5. On Linux, a read-only senior with no extra capabilities is a private review: a
-   `review::Supervisor` is built for it; it seeds a disposable `$HOME/.codex` from the chosen account on the first output line (step 6).
+   `review::Supervisor` is built for it; on the first output line (step 6) it gives the sandbox a disposable `$HOME/.codex` with only the resumed session copied in. bubblewrap mounts the account's login and `config.toml` read-only, and roomia never reads either.
 6. `adapter::spawn_checked_observed` runs the child. In a private review every output line feeds the supervisor, and the line that
    starts it is consumed. The other lines are parsed as JSON: `session.observe(&event, "thread_id")`, `requests.observe(&event)`, and
    `role.check_usage` on each measured batch.

@@ -1123,11 +1123,10 @@ mod wake_tests {
     fn each_program_has_its_waiting_instruction() {
         assert!(wake_instruction("claude").contains("channel"));
         assert!(wake_instruction("claude").contains("background shell"));
-        for program in ["codex"] {
-            let text = wake_instruction(program);
-            assert!(text.contains("foreground"), "{program}: {text}");
-            assert!(text.contains("app will deliver"), "{program}: {text}");
-        }
+        let program = "codex";
+        let text = wake_instruction(program);
+        assert!(text.contains("foreground"), "{program}: {text}");
+        assert!(text.contains("app will deliver"), "{program}: {text}");
         for program in ["agy", "copilot", "opencode"] {
             let text = wake_instruction(program);
             assert!(text.contains("background shell"), "{program}: {text}");

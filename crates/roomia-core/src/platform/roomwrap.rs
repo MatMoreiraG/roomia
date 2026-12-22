@@ -898,8 +898,8 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
-                bus: None,
                 native: true,
+                keyring: false,
             },
             HomeMounts {
                 home: &home,
@@ -955,8 +955,8 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: None,
-                bus: None,
                 native: true,
+                keyring: false,
             },
             HomeMounts {
                 home: &home,
@@ -1017,8 +1017,8 @@ mod tests {
                 routing: &room.path().join("routing.toml"),
                 role: Some(&role),
                 hooks: Some(&hooks),
-                bus: None,
                 native: false,
+                keyring: false,
             },
             HomeMounts {
                 home: &home,

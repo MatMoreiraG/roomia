@@ -11,7 +11,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -454,7 +454,7 @@ pub fn gpu_cause_line(log: &str) -> Option<String> {
 
 /// Runs a command with a timeout and returns its stdout, or one line saying what went wrong.
 fn run_capped(program: &str, args: &[String], timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new(program)
+    let mut child = roomia_platform::programs::named(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1522,6 +1522,8 @@ mod tests {
         );
     }
 
+    /// sysfs names such as `0000:01:00.0` can't be file names on Windows.
+    #[cfg(unix)]
     #[test]
     fn sensors_find_power_supplies_and_nvidia_devices() {
         let dir = tempfile::tempdir().unwrap();

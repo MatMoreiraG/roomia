@@ -1,6 +1,6 @@
 use std::{
     io::Write,
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ pub fn gemini(room: &Room, task: &str) -> Result<String> {
 }
 
 fn copy(program: &str, args: &[&str], text: &str) -> bool {
-    let Ok(mut child) = Command::new(program)
+    let Ok(mut child) = roomia_core::platform::os::programs::named(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

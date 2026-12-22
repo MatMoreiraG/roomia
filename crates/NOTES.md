@@ -1103,11 +1103,10 @@ Set `mode`, `timeout`, and `hard_timeout` under `[calls]` in `room.toml` or unde
 For Claude the `result` event ends the job (C1, T45 job `eytp1`): `adapter::spawn_until_final` gives the CLI `RESULT_EXIT_GRACE` (30 s) to exit after it, then kills its process group (a background task it left keeps `claude -p` or its pipes alive) and the job finishes from that result: `done` with its text, or `failed` with "Claude reported a failed turn: TEXT" when `is_error`. The idle and hard limits no longer give `timeout` once the result is seen. The job log gets one line, "roomia: the CLI was still running N s after its result event; stopped its process group and kept the result." Cost, session and the vault note are recorded as for a normal exit. A call with no `result` times out as before. Other adapters still wait for the process.
 
 On macOS, roomwrap runs the command in a process group of its own and cannot catch the SIGKILL that
-stops a call. `adapter::terminate` therefore calls `roomia_platform::process::kill_descendants` before
-it kills roomwrap: it stops (SIGSTOP) the tree level by level, so no parent in it reaps a child and
-frees its pid, then kills every process and the groups they lead. A process whose parent exited after it moved to another
-group is not found, and nothing is left to walk once roomwrap itself has exited; bubblewrap's
-`--die-with-parent` has neither gap.
+stops a call. `adapter::kill_groups` therefore kills the groups of the CLI's children that left for a session
+of their own first, waits for roomwrap to sweep what the command started (at most a minute), and
+then kills the CLI's group (#305). A sweep that takes longer can leave processes running;
+bubblewrap's `--die-with-parent` does not have that gap.
 
 Every 2 s, the idle poller compares paths and their modification times in the workspace and the
 room's deliverables. A changed timestamp, added file or removed file resets the idle timer. The
@@ -1291,7 +1290,7 @@ Set `sandbox` in an agent routing table in a trusted room to `"off"`, `"best-eff
 Linux bubblewrap sandboxes (`crates/roomia-core/src/platform/linux.rs`, #248) mark inherited descriptors `>= 3` close-on-exec in the child before exec via `roomia_platform::process::close_extra_fds_on_exec`, leaving only stdin, stdout, stderr and `bind_codex_login`'s pinned `O_PATH` `--ro-bind-fd` (which `bwrap` consumes during mount setup). Every private `--tmpfs` mount repeats its own `--perms 0700` immediately before `--tmpfs` (or before `--size`).
 In `sandbox_command`, `hidden_paths` canonicalizes `required` and `agent_dirs` and omits masks at or under provider `writable_dirs` on purpose; masks on ancestors of `writable_dirs` run before those `--bind` mounts so only the deliberate provider exception is bound inside the empty `tmpfs`.
 All remaining hide mounts run last, after role draft, `deliverables` and read-only protection binds, so later binds cannot re-expose hidden paths beneath them.
-`sandbox_root` mounts a private `tmpfs` over `/run` right after the root, `/dev` and `/proc`, before every other bind, for agent calls and test commands alike, because a read-only root does not stop a connection to a host Unix socket (session bus, containers, databases) by path. Two things are bound back read-only: the target of `/etc/resolv.conf` when it is under `/run` (`dns_in_run`, shared with the Codex review wrapper), and for copilot only, the socket `DBUS_SESSION_BUS_ADDRESS` names (`adapter::session_bus`), since its login can live in the desktop keyring. That bus is not filtered: a copilot call can reach every service on it.
+`sandbox_root` hides the host's `/run` (`private_run`) before every other bind, because a read-only root does not stop a connection to a host Unix socket by path. A CLI that keeps its login in the desktop keyring reaches only the Secret Service, through a filtered bus proxy (`platform::keyring`).
 Agent calls and test commands are refused when a folder roomia runs programs from outside the sandbox (its own, the sandbox tool's, Git's, `programs::install_dirs`) would be writable inside, holds a writable folder, or could be made or relinked there (#307). `platform::program_folders` reads this from the final mount options for bwrap and roomwrap alike, so a later read-only or hiding mount over the folder is accepted. The writable `/` of a native workspace call outside a worktree is not counted: there the provider's own sandbox is what limits writes. The refusal is its own error (`program_folders::Refused`): `sandbox = "best-effort"` stops on it instead of running the call without the sandbox, also when another setup failure comes first and the writable workspace alone calls for the refusal (`refusal_or`). Every other setup failure still falls back. Test commands never fall back: without their sandbox they do not run. `sandbox = "off"` skips the check.
 
 Headless configuration preserves permission objects and converts a string `permission` into a

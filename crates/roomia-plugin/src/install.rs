@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -1687,7 +1687,7 @@ fn validate_url(url: &Url) -> Result<()> {
 // Redirect targets are not re-checked here, so a redirect to an IP literal or local host stays a known gap.
 fn download(url: &Url) -> Result<NamedTempFile> {
     let mut temp = NamedTempFile::new()?;
-    let mut child = Command::new("curl")
+    let mut child = roomia_core::platform::os::programs::command("curl")
         .args([
             "--disable",
             "--fail",

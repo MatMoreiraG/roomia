@@ -3019,7 +3019,9 @@ fn budget_percent(key: &str, value: Option<i64>) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::super::settings_roles::{SeniorWithoutSandbox, Step};
-    use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::{env, fs, process::Command};
 
     use super::*;
     use crate::state::model_rows::RowEdit;
@@ -4507,6 +4509,8 @@ mod tests {
         Ok(())
     }
 
+    /// The fake agent CLIs are shell scripts.
+    #[cfg(unix)]
     #[test]
     fn applying_a_profile_checks_agents_without_writing_status_cache() -> anyhow::Result<()> {
         if isolated_profile_test(

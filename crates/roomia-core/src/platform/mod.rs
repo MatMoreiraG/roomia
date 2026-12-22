@@ -9,6 +9,8 @@ use anyhow::Result;
 pub use roomia_platform as os;
 
 #[cfg(target_os = "linux")]
+pub(crate) mod keyring;
+#[cfg(target_os = "linux")]
 pub mod linux;
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -222,11 +224,10 @@ pub(crate) struct SandboxPolicy<'a> {
     pub routing: &'a Path,
     pub role: Option<&'a crate::roles::Resolved>,
     pub hooks: Option<&'a Path>,
-    /// The session bus socket the agent's login needs, see `adapter::session_bus`. Only the
-    /// Linux sandbox hides it otherwise.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub bus: Option<&'a Path>,
     pub native: bool,
+    /// The agent reaches the desktop keyring over a filtered session bus (Linux only).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub keyring: bool,
 }
 
 /// The check that no sandbox can write where roomia runs programs from outside it, shared by
@@ -621,8 +622,8 @@ mod tests {
                     routing: &routing,
                     role: None,
                     hooks: None,
-                    bus: None,
                     native: false,
+                    keyring: false,
                 },
                 mode,
                 HomeMounts {
@@ -660,8 +661,8 @@ mod tests {
                 routing: &policy,
                 role: None,
                 hooks: None,
-                bus: None,
                 native: false,
+                keyring: false,
             },
             SandboxMode::Required,
             HomeMounts {
@@ -685,8 +686,8 @@ mod tests {
                 routing: &policy,
                 role: None,
                 hooks: None,
-                bus: None,
                 native: false,
+                keyring: false,
             },
             SandboxMode::BestEffort,
             HomeMounts {
@@ -705,8 +706,8 @@ mod tests {
                 routing: &policy,
                 role: None,
                 hooks: None,
-                bus: None,
                 native: false,
+                keyring: false,
             },
             SandboxMode::Off,
             HomeMounts {

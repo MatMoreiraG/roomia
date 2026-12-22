@@ -268,6 +268,7 @@ fn locked_directory(room: &Path, lock: &UnlockOnDrop) -> Result<DirectoryId> {
     }
 }
 
+#[cfg(test)]
 fn enroll_in(room: &Path, dir: &Path) -> Result<RoomId> {
     enroll_locked(room, dir).map(|(id, _)| id)
 }

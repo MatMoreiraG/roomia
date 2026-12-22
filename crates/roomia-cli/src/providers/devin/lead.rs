@@ -83,7 +83,7 @@ pub(crate) fn write_back(dir: &Path) -> Result<()> {
     };
     let manifest: Manifest = serde_json::from_str(&text)
         .with_context(|| format!("{} is not valid JSON", manifest_path.display()))?;
-    let source = PathBuf::from(manifest.source);
+    let source = manifest.source;
     for entry in fs::read_dir(dir)?.flatten() {
         if entry.file_name() == MANIFEST {
             continue;

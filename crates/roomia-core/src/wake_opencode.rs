@@ -85,9 +85,7 @@ fn is_loopback_http(endpoint: &str) -> bool {
     let Some(rest) = endpoint.strip_prefix("http://") else {
         return false;
     };
-    let host_end = rest
-        .find(|c| matches!(c, '/' | ':' | '?'))
-        .unwrap_or(rest.len());
+    let host_end = rest.find(['/', ':', '?']).unwrap_or(rest.len());
     let host = &rest[..host_end];
     !host.contains('@') && matches!(host, "127.0.0.1" | "localhost")
 }
@@ -259,7 +257,7 @@ fn first_line(bytes: &[u8]) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, sync::Mutex};
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Mutex};
 
     /// Serialises tests that mutate the process-wide `OPENCODE_SERVER_PASSWORD`.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -277,7 +275,7 @@ mod tests {
         dir
     }
 
-    fn write_script(dir: &PathBuf, name: &str, body: &str) -> PathBuf {
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, body).unwrap();
         let mut perms = fs::metadata(&path).unwrap().permissions();
@@ -318,7 +316,7 @@ mod tests {
 
     /// Fake curl that consumes the `--config -` stdin, records argv and the `--data` body to
     /// files, and prints `body\n<status>` the way `-w "\n%{http_code}"` would.
-    fn status_script(dir: &PathBuf, status: u16) -> (PathBuf, PathBuf, PathBuf) {
+    fn status_script(dir: &Path, status: u16) -> (PathBuf, PathBuf, PathBuf) {
         let argv_file = dir.join("argv.txt");
         let data_file = dir.join("data.json");
         let script = write_script(

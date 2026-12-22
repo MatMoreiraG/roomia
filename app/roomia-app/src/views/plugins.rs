@@ -19,8 +19,7 @@ use gpui::{
 use roomia_plugin::{install::Paths, manifest::Manifest, market::Channel};
 
 use super::{
-    RoomiaApp,
-    plugin_adopt,
+    RoomiaApp, plugin_adopt,
     plugin_approval::ApprovalDialog,
     plugin_install,
     plugin_log::ActivityPanel,

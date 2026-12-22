@@ -204,7 +204,7 @@ Linux first, and early. On Windows, use the installer script instead ([INSTALL.m
 2. Install the system packages. These are the names CI installs on Linux:
 
    ```bash
-   sudo apt-get install -y git bubblewrap curl build-essential
+   sudo apt-get install -y git bubblewrap curl build-essential libsecret-tools xdg-dbus-proxy
    ```
 
    For the desktop app, also install its development libraries, the list CI uses:
@@ -392,13 +392,15 @@ What enforces this, and how strongly:
 
 ## Your logins
 
-roomia never reads or copies the logins your agents' CLIs manage. Your logins stay wherever each CLI keeps them. To use a saved CLI login, roomia only stores the path to the account's folder.
+roomia never stores or copies the logins your agents' CLIs manage. Your logins stay wherever each CLI keeps them. To use a saved CLI login, roomia only stores the path to the account's folder.
+
+On Linux the sandbox hides `/run` and your session bus, which would let an agent start programs outside it (`systemd-run --user`) or reach Docker. Two CLIs keep their login in the desktop keyring, which sits on that bus. For Copilot, roomia reads its token from the keyring (service `copilot-cli`, with `secret-tool`) just before the call and hands it over as `COPILOT_GITHUB_TOKEN`, so every program Copilot runs in that call can see it. agy has no other way to log in with your plan, so it gets a bus that reaches only the keyring, through `xdg-dbus-proxy`. Copilot falls back to it when roomia finds no single token (several logins, or a locked keyring). On that bus the agent can read, add and overwrite any item in your keyring, not only its own login (overwriting can break the app that owns the item, or plant the token roomia hands Copilot next), and can make your desktop ask for the keyring password. It can't delete items, lock the keyring or reach any other service on the bus. Your keyring may hold other logins, such as the key Chrome uses for its saved passwords. Saving needs a default keyring collection: with none, agy can't save a refreshed login.
 
 By default, `[sandbox] home` in `room.toml` is `hide-secrets`. It hides common secret paths and every configured account folder except the one the job uses, so a job sees only its own account's folder. See "Safety" for the sandbox settings.
 
 ## More than one account
 
-If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, asks how to sign in and registers the name. Prefer the browser login, the CLI's own. The subscription token option (`claude setup-token`) keeps the token you paste in a private file of the account folder, so roomia first shows a notice about Anthropic's Claude Code legal terms and asks for a yes (`--yes` when there is no terminal). It shows when the account is added or the token saved again, not on each call. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
+If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, runs the CLI's own login with your subscription and registers the name. roomia never asks for, reads or keeps a token or API key. An account added earlier with a pasted token or key stops working until you run `roomia account login NAME`, which signs it in with the CLI's own login and deletes the old saved file without reading it. To use Anthropic's API with a key, use it through OpenCode. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
 
 If an account hits its limit, roomia does not retry on another account of the same service. Set `failover = true` under `[accounts]` in `room.toml` to allow it; roomia then shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Sharing accounts is against the terms of most providers. Extra accounts work for Claude and Codex. Antigravity has one account for now. The CLI keeps a single login per system user, in `~/.gemini/antigravity-cli` and the system keyring, with no profile flag or config folder variable. To use two Gemini accounts today, run the second under another Linux user or inside a container (distrobox or Docker) with its own login, and use it by hand; roomia has no setting to start the CLI that way yet.
 

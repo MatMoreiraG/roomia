@@ -2303,6 +2303,7 @@ struct ReasonedCard<'a> {
 
 /// Asks the user about a call's reasoned override (`role_reason`, `effort_reason`, `caps_reason`,
 /// `conversation_reason`): the card is filed and waited for, and a denial refuses the call.
+#[allow(clippy::too_many_arguments)]
 fn approve_reasoned_card(
     room: &Room,
     agent: &str,

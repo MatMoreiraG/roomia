@@ -5,8 +5,6 @@
 //! room or user data, only the User-Agent `roomia-app`. [`check`] takes the fetch as an argument
 //! so tests feed it fixed JSON text.
 
-use std::process::Command;
-
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 
@@ -148,7 +146,7 @@ pub struct Curl;
 
 impl Fetch for Curl {
     fn get(&self, url: &str) -> Result<String, String> {
-        let output = Command::new("curl")
+        let output = roomia_platform::programs::command("curl")
             .args([
                 "-q",
                 "--silent",

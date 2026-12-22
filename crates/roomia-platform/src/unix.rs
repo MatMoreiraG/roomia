@@ -55,7 +55,7 @@ pub(crate) fn is_running(pid: u32, birth_time: Option<u64>) -> bool {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Command::new("ps")
+        crate::programs::command("ps")
             .args(["-p", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -173,46 +173,6 @@ fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
 
 pub(crate) fn kill_group(pid: u32, stop: Stop) -> io::Result<()> {
     signal_group(pid, stop.number())
-}
-
-/// See [`crate::process::kill_descendants`].
-pub(crate) fn kill_descendants(root: u32) -> io::Result<()> {
-    let own = std::process::id();
-    let is_child = |info: &ProcInfo| info.pid == root && info.parent == own;
-    if root <= 1 || !list().iter().any(is_child) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("process {root} is not a child of this process"),
-        ));
-    }
-    // Stop each level before listing the next. A stopped process starts nothing more and reaps
-    // no child, so the ids found under it stay taken until the signals below (unless it ignores
-    // SIGCHLD, which lets the kernel free them as soon as the child exits).
-    signal_process(root, libc::SIGSTOP);
-    let mut tree = vec![root];
-    loop {
-        let below = |info: &ProcInfo| tree.contains(&info.parent) && !tree.contains(&info.pid);
-        let found: Vec<u32> = list()
-            .into_iter()
-            .filter(below)
-            .map(|info| info.pid)
-            .collect();
-        if found.is_empty() {
-            break;
-        }
-        for &pid in &found {
-            signal_process(pid, libc::SIGSTOP);
-        }
-        tree.extend(found);
-    }
-    // The deepest first, while each one's parent is still there to hold its id.
-    for &pid in tree[1..].iter().rev() {
-        // A group is named after the process that made it, so this one, if it exists, is the
-        // tree's own. It also holds children whose parent exited, which the tree does not show.
-        let _ = signal_group(pid, libc::SIGKILL);
-        signal_process(pid, libc::SIGKILL);
-    }
-    Ok(())
 }
 
 pub(crate) fn stop_process(pid: u32, stop: Stop) -> bool {
@@ -656,7 +616,7 @@ pub(crate) fn open(target: &OsStr) -> io::Result<()> {
 }
 
 pub(crate) fn open_with(program: &str, target: &OsStr) -> io::Result<()> {
-    let status = Command::new(program)
+    let status = crate::programs::named(program)
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -968,97 +928,6 @@ mod tests {
         assert_ne!(child.child().id(), own);
         child.stop(Stop::Kill).unwrap();
         child.child().wait().unwrap();
-    }
-
-    /// This test binary again, as one level of the process tree of the test below.
-    fn tree_level(pids: &Path, depth: u32) -> Command {
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
-            "unix::tests::kill_descendants_crosses_groups_and_spares_the_rest",
-        ])
-        .env("ROOMIA_PLATFORM_TREE_PIDS", pids)
-        .env("ROOMIA_PLATFORM_TREE_DEPTH", depth.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        cmd
-    }
-
-    /// Starts a `sleep` in this process's group and, above depth 0, the next level in a session
-    /// of its own, as roomwrap and the CLIs it runs do. Notes their pids and waits for them.
-    fn run_tree_level(pids: &Path, depth: u32) {
-        let mut sleep = Command::new("sleep");
-        sleep.arg("30");
-        let mut cmds = vec![sleep];
-        if depth > 0 {
-            let mut next = tree_level(pids, depth - 1);
-            process::detach(&mut next);
-            cmds.push(next);
-        }
-        let mut children = Vec::new();
-        for cmd in &mut cmds {
-            children.push(cmd.spawn().unwrap());
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(pids)
-            .unwrap();
-        for child in &children {
-            // One write per line, so the reader never sees half a pid.
-            file.write_all(format!("{}\n", child.id()).as_bytes())
-                .unwrap();
-        }
-        for child in &mut children {
-            child.wait().unwrap();
-        }
-    }
-
-    #[test]
-    fn kill_descendants_crosses_groups_and_spares_the_rest() {
-        if let Some(pids) = std::env::var_os("ROOMIA_PLATFORM_TREE_PIDS") {
-            let depth = std::env::var("ROOMIA_PLATFORM_TREE_DEPTH").unwrap();
-            return run_tree_level(Path::new(&pids), depth.parse().unwrap());
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let pids = temp.path().join("pids");
-        let mut bystander = Command::new("sleep").arg("30").spawn().unwrap();
-        // In this process's own group, as roomia starts roomwrap on macOS.
-        let mut root = tree_level(&pids, 2).spawn().unwrap();
-        let mut tree: Vec<Identity> = Vec::new();
-        wait_for("the tree", || {
-            tree = fs::read_to_string(&pids)
-                .unwrap_or_default()
-                .lines()
-                .map(|pid| Identity::of(pid.parse().unwrap()))
-                .collect();
-            tree.len() == 5
-        });
-        let running = |id: &Identity| process::is_running(*id);
-        assert!(tree.iter().all(running));
-
-        process::kill_descendants(root.id()).unwrap();
-        wait_for("the end", || !tree.iter().any(running));
-        // The root is left for the caller, and its sibling in the same group is untouched.
-        assert!(root.try_wait().unwrap().is_none());
-        assert!(bystander.try_wait().unwrap().is_none());
-        root.kill().unwrap();
-        root.wait().unwrap();
-        bystander.kill().unwrap();
-        bystander.wait().unwrap();
-    }
-
-    #[test]
-    fn kill_descendants_refuses_what_is_not_a_child() {
-        let parent = std::os::unix::process::parent_id();
-        for pid in [0, 1, std::process::id(), parent, u32::MAX] {
-            let error = process::kill_descendants(pid).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{pid}");
-        }
-        let mut child = Command::new("true").spawn().unwrap();
-        child.wait().unwrap();
-        // Reaped: the pid is no longer ours to signal.
-        assert!(process::kill_descendants(child.id()).is_err());
     }
 
     #[test]
