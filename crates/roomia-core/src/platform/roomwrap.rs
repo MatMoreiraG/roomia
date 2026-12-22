@@ -19,7 +19,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use super::{HomeMounts, SandboxHome, SandboxPolicy, program_folders};
+use super::{
+    HomeMounts, SandboxHome, SandboxPolicy,
+    git_config::{self, Cover},
+    program_folders,
+};
 use crate::roles::{Action, EditScope};
 
 /// roomwrap's own name for the grants roomia's runs share.
@@ -163,6 +167,7 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
         let error = super::refused(error);
         program_folders::refusal_or(error, &roomwrap, workspace, policy.role)
     })?;
+    let (home_dir, home_mode) = (home.home, home.mode);
     let mut mounts = sandbox_args(room, workspace, policy, home, &writable)
         .map_err(|error| program_folders::refusal_or(error, &roomwrap, workspace, policy.role))?;
     // Last, so no writable rule uncovers them.
@@ -172,6 +177,14 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     }
     for dir in &state.private {
         mounts.hide(dir);
+    }
+    if home_mode != SandboxHome::Real {
+        // `git_hooks` makes git ignore these files for a role without an unrestricted shell.
+        let cover = match policy.role {
+            Some(role) if !role.capabilities.unrestricted_shell() => Cover::Always,
+            _ => Cover::Never,
+        };
+        hide_git_config(&mut mounts, home_dir, cover);
     }
     program_folders::ensure_stay_read_only(&roomwrap, mounts.options())?;
     probe(&roomwrap, &mounts)?;
@@ -183,7 +196,11 @@ pub(super) fn prepare_test_sandbox(
     home: HomeMounts<'_>,
 ) -> Result<impl Fn(Command) -> Command + use<>> {
     let roomwrap = roomwrap()?;
-    let mounts = test_sandbox_args(checkout, home)?;
+    let (home_dir, home_mode) = (home.home, home.mode);
+    let mut mounts = test_sandbox_args(checkout, home)?;
+    if home_mode != SandboxHome::Real {
+        hide_git_config(&mut mounts, home_dir, Cover::Always);
+    }
     program_folders::ensure_stay_read_only(&roomwrap, mounts.options())?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd: Command| {
@@ -194,6 +211,22 @@ pub(super) fn prepare_test_sandbox(
         }
         wrap(&roomwrap, &mounts, cmd)
     })
+}
+
+/// Hides the user's git config files that hold a secret. roomwrap can't show another file in a
+/// path's place, so there is no cleaned copy as on Linux: the whole file is hidden, and git is
+/// told to skip the user's config, since it stops at an included file it can't read.
+fn hide_git_config(mounts: &mut Mounts, home: &Path, cover: Cover) {
+    let files = git_config::to_cover(home, cover, |path| {
+        git_config::shows(mounts.options(), path)
+    });
+    for file in &files {
+        mounts.hide(&file.path);
+    }
+    if !files.is_empty() {
+        let none = roomia_platform::dirs::null_device();
+        mounts.env.push(("GIT_CONFIG_GLOBAL".into(), none.into()));
+    }
 }
 
 /// Run the sandbox once with the same options before handing it the real command, so a setup
@@ -728,6 +761,23 @@ mod tests {
             let path = roomia_platform::fs::canonicalize(base.join(secret))?;
             assert_eq!(rule_at(args, &path), Some("hidden"), "{secret}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_git_config_with_a_secret_is_hidden_whole() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let base = roomia_platform::fs::canonicalize(home.path())?;
+        let config = base.join(".gitconfig");
+        fs::write(&config, "[http]\nextraHeader = X: FAKE\n")?;
+        let hidden = |cover| {
+            let mut mounts = Mounts::new();
+            mounts.bind("--ro-bind", &base);
+            hide_git_config(&mut mounts, &base, cover);
+            (rule_at(&mounts.args, &config), mounts.env.len())
+        };
+        assert_eq!(hidden(Cover::Always), (Some("hidden"), 1));
+        assert_eq!(hidden(Cover::Never), (Some("ro"), 0));
         Ok(())
     }
 

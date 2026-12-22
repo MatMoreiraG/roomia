@@ -1,8 +1,9 @@
 use std::{
-    ffi::OsStr,
+    ffi::{CString, OsStr},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 
@@ -13,7 +14,12 @@ use nix::{
     unistd::Pid,
 };
 
-use super::{HomeMounts, Platform, SandboxHome, SandboxPolicy, keyring::Proxy, program_folders};
+use super::{
+    HomeMounts, Platform, SandboxHome, SandboxPolicy,
+    git_config::{self, Cover},
+    keyring::Proxy,
+    program_folders,
+};
 use crate::{
     roles::{Action, EditScope},
     settings::BuildScratch,
@@ -180,21 +186,35 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
         let error = super::refused(error);
         program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
     })?;
+    let (home_dir, home_mode) = (home.home, home.mode);
     let mut mounts =
         sandbox_command(room, workspace, policy, home, &writable).map_err(|error| {
             program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
         })?;
     let sockets = super::keyring::bus_sockets();
     last_mounts(&mut mounts, policy, program, &writable, sockets)?;
+    // `git_hooks` makes git ignore the user's config for a role without an unrestricted shell.
+    let cover = match policy.role {
+        Some(role) if !role.capabilities.unrestricted_shell() => Cover::Always,
+        _ => Cover::UnlessNetwork,
+    };
+    let copies = match home_mode {
+        SandboxHome::Real => Copies::default(),
+        _ => clean_git_config(&mut mounts, home_dir, cover)?,
+    };
     // The keyring adds only a read-only socket, so this holds with and without it.
     program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     let keyring = match policy.keyring {
         true => Proxy::start(),
         false => None,
     };
-    let (mounts, keyring) = probe_mounts(mounts, keyring, probe_sandbox)?;
+    let (mounts, keyring) = probe_mounts(mounts, keyring, |mut probe| {
+        copies.attach(&mut probe);
+        probe_sandbox(probe)
+    })?;
     Ok(move |cmd: Command| {
         let mut cmd = wrap(mounts, cmd);
+        copies.attach(&mut cmd);
         if let Some(proxy) = &keyring {
             proxy.attach(&mut cmd);
         }
@@ -226,6 +246,71 @@ fn last_mounts(
     }
     mount_hidden(mounts, &bus_masks(sockets));
     Ok(())
+}
+
+/// Mounts a copy without secrets over each of the user's git config files that shows in the
+/// sandbox, after every other mount, so none uncovers the file. Every command run with `mounts`
+/// needs the copies attached.
+fn clean_git_config(mounts: &mut Command, home: &Path, cover: Cover) -> Result<Copies> {
+    let files = git_config::to_cover(home, cover, |path| {
+        git_config::shows(mounts.get_args(), path)
+    });
+    Copies::mount(mounts, &files)
+}
+
+/// The cleaned git config files, in memory: they have no path an agent could write, and are gone
+/// with the last process that holds them, however it ends.
+#[derive(Default)]
+struct Copies(Vec<Arc<fs::File>>);
+
+impl Copies {
+    /// Mounts a cleaned copy over each of `files`, read-only. Every command started with these
+    /// mounts needs [`Copies::attach`].
+    fn mount(mounts: &mut Command, files: &[git_config::Found]) -> Result<Self> {
+        use std::{io::Write, os::fd::FromRawFd};
+
+        let mut copies = Self::default();
+        for file in files {
+            // SAFETY: the name is a C string.
+            let fd = unsafe { libc::memfd_create(c"git-config".as_ptr(), libc::MFD_CLOEXEC) };
+            if fd == -1 {
+                return Err(io::Error::last_os_error())
+                    .context("could not make a cleaned copy of the git config");
+            }
+            // SAFETY: the descriptor is new, so nothing else owns it.
+            let mut copy = unsafe { fs::File::from_raw_fd(fd) };
+            copy.write_all(&file.text)?;
+            mounts
+                .arg("--ro-bind-data")
+                .arg(fd.to_string())
+                .arg(&file.path);
+            copies.0.push(Arc::new(copy));
+        }
+        Ok(copies)
+    }
+
+    /// Hands the copies to `cmd`'s child, after roomia's own descriptor cleanup. bwrap reads a
+    /// descriptor to its end, so each child opens the file again, at its start.
+    fn attach(&self, cmd: &mut Command) {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+
+        for copy in &self.0 {
+            let copy = Arc::clone(copy);
+            let path = CString::new(format!("/proc/self/fd/{}", copy.as_raw_fd()))
+                .expect("a number holds no NUL");
+            // SAFETY: only open and dup2 run after fork, on a descriptor the closure keeps open
+            // and a string made before.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let own = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                    if own == -1 || libc::dup2(own, copy.as_raw_fd()) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
 }
 
 /// The files to mask among the session bus `sockets`: a private /run hides those in it, and a
@@ -289,11 +374,20 @@ pub(super) fn prepare_test_sandbox(
     checkout: &Path,
     home: HomeMounts<'_>,
 ) -> Result<impl Fn(Command) -> Command + use<>> {
+    let (home_dir, home_mode) = (home.home, home.mode);
     let mut mounts = test_sandbox_command(checkout, home)?;
     // Its private network stops only abstract sockets, not one with a path.
     mount_hidden(&mut mounts, &bus_masks(super::keyring::bus_sockets()));
+    let copies = match home_mode {
+        SandboxHome::Real => Copies::default(),
+        _ => clean_git_config(&mut mounts, home_dir, Cover::Always)?,
+    };
     program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
-    let sandbox = move |cmd| wrap_test(&mounts, cmd);
+    let sandbox = move |cmd| {
+        let mut cmd = wrap_test(&mounts, cmd);
+        copies.attach(&mut cmd);
+        cmd
+    };
     let mut probe = Command::new("/bin/true");
     probe.current_dir(checkout);
     probe_sandbox(sandbox(probe))?;
@@ -633,17 +727,21 @@ pub(crate) fn codex_review(
         .find_map(|dir| roomia_platform::fs::program_in(&dir, cmd.get_program()))
         .context("codex is not installed on an absolute PATH")?;
     let binary = roomia_platform::fs::canonicalize(binary)?;
+    let home_dir = home.home;
     let mut wrapper = codex_review_mounts(room, workspace, role, hooks, home, account, &binary)?;
+    let copies = clean_git_config(&mut wrapper, home_dir, Cover::Always)?;
     // Keep the launcher as bwrap's direct child for the supervisor's /proc lookup.
     wrapper.arg("--as-pid-1");
     program_folders::ensure_stay_read_only(Path::new(BWRAP), wrapper.get_args())?;
     let mut probe = Command::new(BWRAP);
     probe.args(wrapper.get_args()).args(["--", "/bin/true"]);
     roomia_platform::process::close_extra_fds_on_exec(&mut probe);
+    copies.attach(&mut probe);
     probe_sandbox(probe)?;
 
     roomia_platform::process::close_extra_fds_on_exec(&mut wrapper);
-    if let Some(name) = codex_login_file(&wrapper, &binary, account)? {
+    copies.attach(&mut wrapper);
+    if let Some(name) = codex_login_file(&wrapper, &copies, &binary, account)? {
         bind_codex_login(&mut wrapper, account, &name)?;
     }
     bind_codex_config(&mut wrapper, account)?;
@@ -680,6 +778,7 @@ pub(crate) fn review_home(pid: u32, line: &[u8]) -> Result<fs::File> {
 /// private directory, so activity from other calls cannot select a file.
 fn codex_login_file(
     wrapper: &Command,
+    copies: &Copies,
     binary: &Path,
     account: &Path,
 ) -> Result<Option<std::ffi::OsString>> {
@@ -706,6 +805,7 @@ fn codex_login_file(
     }
     let mut probe = Command::new(BWRAP);
     roomia_platform::process::close_extra_fds_on_exec(&mut probe);
+    copies.attach(&mut probe);
     probe
         .env_clear()
         .args(wrapper.get_args())
@@ -1927,6 +2027,49 @@ mod tests {
                 .get_envs()
                 .any(|(key, value)| key == "CI" && value == Some(os("1")))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_test_sandbox_shows_the_git_config_without_its_secrets() -> Result<()> {
+        let mut probe = Command::new(BWRAP);
+        probe
+            .args(["--unshare-user", "--unshare-pid", "--ro-bind", "/", "/"])
+            .args(["--", "/bin/true"]);
+        if !spawn(probe, Duration::from_secs(5), |_| Ok(())).is_ok_and(|out| out.status.success()) {
+            eprintln!("skipping: bubblewrap can't start here");
+            return Ok(());
+        }
+        let fixture = crate::sandbox_fixture_dir()?;
+        let home = roomia_platform::fs::canonicalize(fixture.path())?;
+        let checkout = home.join("checkout");
+        fs::create_dir(&checkout)?;
+        let real = home.join("dotfile");
+        let secret = "[http]\n\textraHeader = \"Authorization: Basic FAKE\"\n";
+        fs::write(&real, format!("[user]\n\tname = Ada\n{secret}"))?;
+        std::os::unix::fs::symlink(&real, home.join(".gitconfig"))?;
+        let sandbox = prepare_test_sandbox(
+            &checkout,
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: &[],
+            },
+        )?;
+        // Each command gets the whole copy, not what the one before left of it.
+        for _ in 0..2 {
+            for name in [".gitconfig", "dotfile"] {
+                let mut cat = Command::new("/bin/cat");
+                cat.arg(home.join(name)).current_dir(&checkout);
+                let output = sandbox(cat).output()?;
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(
+                    String::from_utf8(output.stdout)?,
+                    "[user]\n\tname = \"Ada\"\n"
+                );
+            }
+        }
+        assert!(fs::read_to_string(&real)?.contains("FAKE"));
         Ok(())
     }
 
