@@ -956,7 +956,9 @@ impl RoomiaApp {
                     app.leaders
                         .iter()
                         .filter(|(_, pane)| pane.live())
-                        .map(|(room, pane)| (room.clone(), pane.pid, pane.wake_generation))
+                        .map(|(room, pane)| {
+                            (room.clone(), pane.pid, pane.wake_generation, pane.wake_pending)
+                        })
                         .collect::<Vec<_>>()
                 }) else {
                     break;
@@ -966,7 +968,7 @@ impl RoomiaApp {
                     continue;
                 }
                 let wake_bg = wake.clone();
-                let (next_stamp, next_checked, registered) = cx
+                let (next_stamp, next_checked, registered, pending) = cx
                     .background_executor()
                     .spawn(async move {
                         let leaders_dir = leaders::directory().ok();
@@ -977,25 +979,32 @@ impl RoomiaApp {
                             current_stamp.is_some() && current_stamp != last_leaders_stamp;
                         let live_keys: std::collections::HashSet<(PathBuf, u32)> = panes
                             .iter()
-                            .filter_map(|(room, pid, _)| Some((room.clone(), (*pid)?)))
+                            .filter_map(|(room, pid, _, _)| Some((room.clone(), (*pid)?)))
                             .collect();
                         checked_panes.retain(|key| live_keys.contains(key));
 
                         let mut newly_registered = Vec::new();
+                        let mut pending_panes = Vec::new();
                         let mut tick_rooms = Vec::new();
-                        for (room, pid, current_generation) in panes {
+                        for (room, pid, current_generation, was_pending) in panes {
                             let mut effective_generation = current_generation;
                             if let (Some(dir), Some(pid)) = (leaders_dir.as_deref(), pid) {
                                 let first_check = checked_panes.insert((room.clone(), pid));
-                                if first_check || dir_changed {
+                                // A pane whose session id is still unbound (a Codex launch
+                                // before its first turn) retries every poll until it binds.
+                                if first_check || dir_changed || was_pending {
                                     match wake_bg.register_for_pane(
                                         &room,
                                         dir,
                                         pid,
                                         current_generation,
                                     ) {
-                                        Ok(Some(generation)) => {
-                                            if current_generation != Some(generation) {
+                                        Ok(crate::state::wake::BindState::Bound(generation)) => {
+                                            // Re-apply when the pane was pending so the marker
+                                            // clears even if the generation did not change.
+                                            if current_generation != Some(generation)
+                                                || was_pending
+                                            {
                                                 newly_registered.push((
                                                     room.clone(),
                                                     pid,
@@ -1004,7 +1013,12 @@ impl RoomiaApp {
                                             }
                                             effective_generation = Some(generation);
                                         }
-                                        Ok(None) => {}
+                                        Ok(crate::state::wake::BindState::Pending) => {
+                                            if !was_pending {
+                                                pending_panes.push((room.clone(), pid));
+                                            }
+                                        }
+                                        Ok(crate::state::wake::BindState::Keep) => {}
                                         Err(error) => {
                                             eprintln!(
                                                 "wake register {}: {error:#}",
@@ -1024,16 +1038,20 @@ impl RoomiaApp {
                                 eprintln!("wake tick {}: {error:#}", room.display());
                             }
                         }
-                        (current_stamp, checked_panes, newly_registered)
+                        (current_stamp, checked_panes, newly_registered, pending_panes)
                     })
                     .await;
                 last_leaders_stamp = next_stamp;
                 checked_panes = next_checked;
-                if !registered.is_empty() {
+                if !registered.is_empty() || !pending.is_empty() {
                     let alive = this.update(cx, |app, cx| {
                         for (room, pid, generation) in registered {
                             app.apply_wake_generation(&room, pid, generation, cx);
                         }
+                        for (room, pid) in pending {
+                            app.mark_wake_pending(&room, pid, cx);
+                        }
+                        cx.notify();
                     });
                     if alive.is_err() {
                         break;
