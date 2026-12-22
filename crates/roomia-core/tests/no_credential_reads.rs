@@ -14,9 +14,23 @@ use anyhow::{Context, Result};
 /// Legitimate mentions, as (path suffix, fragment) pairs. `platform/mod.rs`
 /// (roomia-core) lists `.netrc` in `SECRET_PATHS`, the set of paths the sandbox
 /// refuses to expose to a job; naming the file there is protection, not a read.
-const ALLOWED: &[(&str, &str)] = &[("platform/mod.rs", ".netrc")];
+/// `roomia-cli/src/account.rs` names `.roomia-secret`, where older versions kept a pasted token or
+/// key, only to delete that file unread when the account signs in again.
+const ALLOWED: &[(&str, &str)] = &[
+    ("platform/mod.rs", ".netrc"),
+    ("roomia-cli/src/account.rs", ".roomia-secret"),
+];
 
-const FRAGMENTS: &[&str] = &[".credentials.json", "auth.json", ".netrc", ".ssh/id_"];
+/// roomia keeps no pasted token or key either: `claude setup-token` and the file it was saved in
+/// are gone.
+const FRAGMENTS: &[&str] = &[
+    ".credentials.json",
+    "auth.json",
+    ".netrc",
+    ".ssh/id_",
+    ".roomia-secret",
+    "setup-token",
+];
 
 #[test]
 fn no_source_reads_known_credential_files() -> Result<()> {

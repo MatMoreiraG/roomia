@@ -15,7 +15,8 @@ pub struct Account {
     pub name: String,
     pub service: String,
     pub dir: PathBuf,
-    /// "login" (the CLI's own login), "token" (subscription token) or "key" (API key).
+    /// "login" (the CLI's own login). Older entries may say "token" or "key": those accounts
+    /// must sign in again, since roomia no longer reads or keeps a pasted token or key.
     pub auth: String,
     pub scoped: bool,
     /// Other config directories signed in to the same subscription, such as the one an
@@ -31,7 +32,7 @@ pub const LEAD_SERVICES: [&str; 5] = ["claude", "codex", "opencode", "copilot", 
 
 /// Provider sign-in variables (subscription tokens, API keys, and the gateway and headers they go
 /// to) that roomia removes where a session of another account must not hand on its sign-in: the
-/// leader it starts and `claude setup-token`.
+/// leader it starts and an account's login.
 pub const AUTH_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",

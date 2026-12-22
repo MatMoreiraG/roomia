@@ -1395,7 +1395,6 @@ fn checkout_call_config(
 ) -> Result<(Instance, Config)> {
     let settings = Settings::load(room.path())?;
     let instance = Instance::resolve(room, &settings, agent)?;
-    let adapter = instance.adapter().name();
     let room_policy = RoomPolicy::load(room.path())?;
     (config.timeout, config.hard_timeout, _) = settings.call_limits(instance.name(), &room_policy);
     config.args = settings.args(instance.name()).to_vec();
@@ -1424,30 +1423,14 @@ fn checkout_call_config(
     {
         let account = crate::accounts::find(login)?
             .with_context(|| format!("account {login} no longer exists"))?;
-        let variables: &[&str] = match (adapter, account.auth.as_str()) {
-            ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
-            ("claude", "key") => &["ANTHROPIC_API_KEY"],
-            ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-            _ => &[],
-        };
-        if !variables.is_empty() {
-            let path = account.dir.join(".roomia-secret");
-            let mut file =
-                crate::platform::os::fs::open_nofollow(&path, fs::OpenOptions::new().read(true))
-                    .with_context(|| format!("account {login} has no saved {}", account.auth))?;
-            let metadata = file.metadata()?;
-            anyhow::ensure!(
-                metadata.is_file() && crate::platform::os::fs::is_private(&metadata),
-                "the saved credential for {login} must be a private regular file"
-            );
-            let mut secret = String::new();
-            file.read_to_string(&mut secret)?;
-            config.env.0.extend(
-                variables
-                    .iter()
-                    .map(|name| ((*name).to_owned(), secret.trim().to_owned())),
-            );
-        }
+        // roomia reads and keeps no login: an account set up with a saved token or key must
+        // sign in again with its CLI's own login.
+        anyhow::ensure!(
+            account.auth == "login",
+            "account {login} was set up with a saved {}; roomia no longer reads or keeps one. \
+             Run `roomia account login {login}` to sign it in with its CLI's own login.",
+            account.auth
+        );
     }
     config.hidden_account_dirs = crate::accounts::all()
         .iter()
