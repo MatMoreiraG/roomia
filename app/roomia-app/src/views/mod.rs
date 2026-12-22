@@ -16,6 +16,7 @@ mod memory;
 mod memory_graph;
 mod motion;
 mod new_room_dialog;
+mod plugin_adopt;
 mod plugin_approval;
 mod plugin_install;
 mod plugin_log;

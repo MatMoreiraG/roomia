@@ -7,14 +7,14 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use roomia_core::room::Room;
 use roomia_platform::fs as platform_fs;
 use roomia_plugin::{
     broker,
     grants::{self, By, Grants},
-    install::{self, InstallOutcome, Package, Paths},
+    install::{self, Adoption, AdoptionInfo, InstallOutcome, OriginDisplay, Package, Paths},
     manifest::Manifest,
     market::{
         Channel, Entry, Index,
@@ -161,6 +161,167 @@ mod words {
             "Unavailable in this version",
         )
     }
+    pub fn scope_net(hosts: &str, rpm: u64, mb: u64) -> String {
+        t(
+            "plugin_install.scope_net",
+            "HTTPS to {hosts} · {rpm} requests/min · {mb} MiB/day",
+        )
+        .replace("{hosts}", hosts)
+        .replace("{rpm}", &rpm.to_string())
+        .replace("{mb}", &mb.to_string())
+    }
+    pub fn scope_jobs(agents: &str, max_per_day: u64) -> String {
+        t(
+            "plugin_install.scope_jobs",
+            "{agents} · {max_per_day} jobs/day",
+        )
+        .replace("{agents}", agents)
+        .replace("{max_per_day}", &max_per_day.to_string())
+    }
+    pub fn adoption_heading_local(id: &str) -> String {
+        t(
+            "plugin_adopt.heading_local",
+            "Existing local state for {id} does not belong to an installed pin.",
+        )
+        .replace("{id}", id)
+    }
+    pub fn adoption_heading_legacy(id: &str) -> String {
+        t(
+            "plugin_adopt.heading_legacy",
+            "Legacy install of {id} will adopt its first origin (one-way).",
+        )
+        .replace("{id}", id)
+    }
+    pub fn adoption_heading_other(id: &str) -> String {
+        t(
+            "plugin_adopt.heading_other",
+            "{id} is already installed from a different origin.",
+        )
+        .replace("{id}", id)
+    }
+    pub fn origin_with_digest(kind: &str, digest: &str) -> String {
+        t(
+            "plugin_adopt.origin_digest",
+            "kind={kind} digest={digest}",
+        )
+        .replace("{kind}", kind)
+        .replace("{digest}", digest)
+    }
+    pub fn origin_without_digest(kind: &str) -> String {
+        t(
+            "plugin_adopt.origin_no_digest",
+            "kind={kind} (no digest)",
+        )
+        .replace("{kind}", kind)
+    }
+    pub fn none() -> &'static str {
+        t("plugin_adopt.none", "(none)")
+    }
+    pub fn old_source(origin: &str) -> String {
+        t("plugin_adopt.old_source", "Old source: {origin}").replace("{origin}", origin)
+    }
+    pub fn old_version(version: &str) -> String {
+        t("plugin_adopt.old_version", "Old version: {version}").replace("{version}", version)
+    }
+    pub fn old_commit(commit: &str) -> String {
+        t("plugin_adopt.old_commit", "Old commit: {commit}").replace("{commit}", commit)
+    }
+    pub fn old_module_sha256(hash: &str) -> String {
+        t(
+            "plugin_adopt.old_module_sha256",
+            "Old module SHA-256: {hash}",
+        )
+        .replace("{hash}", hash)
+    }
+    pub fn new_source(origin: &str) -> String {
+        t("plugin_adopt.new_source", "New source: {origin}").replace("{origin}", origin)
+    }
+    pub fn new_version(version: &str) -> String {
+        t("plugin_adopt.new_version", "New version: {version}").replace("{version}", version)
+    }
+    pub fn new_commit(commit: &str) -> String {
+        t("plugin_adopt.new_commit", "New commit: {commit}").replace("{commit}", commit)
+    }
+    pub fn new_module_sha256(hash: &str) -> String {
+        t(
+            "plugin_adopt.new_module_sha256",
+            "New module SHA-256: {hash}",
+        )
+        .replace("{hash}", hash)
+    }
+    pub fn moves() -> String {
+        t("plugin_adopt.moves", "What moves:").to_owned()
+    }
+    pub fn moves_in_place() -> String {
+        t("plugin_adopt.moves_in_place", "What is adopted in place:").to_owned()
+    }
+    pub fn storage_moved(count: usize, old: &str, new: &str) -> String {
+        t(
+            "plugin_adopt.storage_moved",
+            "Storage records: {count} record(s) (plugin-data/{old} -> plugin-data/{new})",
+        )
+        .replace("{count}", &count.to_string())
+        .replace("{old}", old)
+        .replace("{new}", new)
+    }
+    pub fn storage_in_place(count: usize, key: &str) -> String {
+        t(
+            "plugin_adopt.storage_in_place",
+            "Storage records: {count} record(s) (kept in plugin-data/{key})",
+        )
+        .replace("{count}", &count.to_string())
+        .replace("{key}", key)
+    }
+    pub fn storage_none() -> String {
+        t("plugin_adopt.storage_none", "Storage records: none").to_owned()
+    }
+    pub fn settings_moved(old: &str, new: &str) -> String {
+        t(
+            "plugin_adopt.settings_moved",
+            "Settings file: plugins/{old}.toml -> plugins/{new}.toml",
+        )
+        .replace("{old}", old)
+        .replace("{new}", new)
+    }
+    pub fn settings_in_place(key: &str) -> String {
+        t(
+            "plugin_adopt.settings_in_place",
+            "Settings file: kept at plugins/{key}.toml",
+        )
+        .replace("{key}", key)
+    }
+    pub fn settings_none() -> String {
+        t("plugin_adopt.settings_none", "Settings file: none").to_owned()
+    }
+    pub fn grants_moved(count: usize) -> String {
+        t(
+            "plugin_adopt.grants_moved",
+            "Grants: {count} grant(s) re-keyed in grants.toml (dangerous permissions require re-confirmation)",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn grants_in_place(count: usize) -> String {
+        t(
+            "plugin_adopt.grants_in_place",
+            "Grants: {count} existing grant(s) (dangerous permissions require re-confirmation)",
+        )
+        .replace("{count}", &count.to_string())
+    }
+    pub fn grants_none() -> String {
+        t("plugin_adopt.grants_none", "Grants: none").to_owned()
+    }
+    pub fn secrets_moved(count: usize, old: &str, new: &str) -> String {
+        t(
+            "plugin_adopt.secrets_moved",
+            "Keyring secrets: {count} entry(ies) of {old} moved to {new}, each old entry deleted only after its copy is stored",
+        )
+        .replace("{count}", &count.to_string())
+        .replace("{old}", old)
+        .replace("{new}", new)
+    }
+    pub fn secrets_none() -> String {
+        t("plugin_adopt.secrets_none", "Keyring secrets: none").to_owned()
+    }
 }
 
 pub struct PluginRow {
@@ -216,28 +377,206 @@ impl InstallReview {
         self.package.commit()
     }
 
-    pub fn install(self, paths: &Paths) -> Result<()> {
+    /// Installs with the switched-on permissions. An origin change stops before anything is
+    /// written: the result holds the adoption for the user to confirm.
+    pub fn install(self, paths: &Paths) -> Result<InstallStep> {
+        // Common permissions the user switched on carry over to the adoption; dangerous ones
+        // never do, because adoption clears them until they are ticked again.
+        let carried = self
+            .permissions
+            .iter()
+            .filter(|row| row.granted && !row.dangerous)
+            .map(|row| row.name.clone())
+            .collect::<Vec<_>>();
         let permissions = self
             .permissions
-            .into_iter()
+            .iter()
             .filter(|row| row.granted)
-            .map(|row| row.name)
+            .map(|row| row.name.clone())
             .collect::<Vec<_>>();
         match self
             .package
             .install_with_permissions(paths, By::App, &permissions)?
         {
-            InstallOutcome::Installed(_) => Ok(()),
-            InstallOutcome::NeedsAdoption(adoption) => {
-                let info = adoption.info();
-                bail!(
-                    "plugin {} requires origin adoption ({} -> {}); run `roomia plugin install` in a terminal",
-                    info.id,
-                    info.old_origin.raw,
-                    info.new_origin.raw,
-                )
-            }
+            InstallOutcome::Installed(_) => Ok(InstallStep::Installed),
+            InstallOutcome::NeedsAdoption(adoption) => Ok(InstallStep::Adopt(Box::new(
+                AdoptionReview::new(*adoption, &carried),
+            ))),
         }
+    }
+}
+
+/// What an install attempt led to.
+pub enum InstallStep {
+    /// The plugin is installed and its grants are written.
+    Installed,
+    /// The plugin is installed under another origin: the user must confirm the adoption first.
+    Adopt(Box<AdoptionReview>),
+}
+
+/// The origin adoption the Plugins window asks the user to confirm. Nothing is written until
+/// [`confirm_adoption`] runs; dropping this value cancels it and leaves disk untouched.
+pub struct AdoptionReview {
+    /// Held until Confirm takes it. `None` once the adoption has run or is running.
+    adoption: Option<Adoption>,
+    pub name: String,
+    pub id: String,
+    pub version: String,
+    /// The lines above the permissions, from [`adoption_facts`].
+    pub facts: Vec<String>,
+    /// Dangerous permissions first, then common ones, as in the install review.
+    pub permissions: Vec<AdoptionPermission>,
+    /// Why the last Confirm failed. Shown in the dialog.
+    pub error: Option<String>,
+}
+
+/// One permission switch of the adoption dialog.
+pub struct AdoptionPermission {
+    pub row: PermissionRow,
+    /// The scope the permission requests, shown under its name.
+    pub scope: Option<String>,
+}
+
+impl AdoptionReview {
+    /// `carried` names the common permissions the install review had switched on.
+    fn new(adoption: Adoption, carried: &[String]) -> Self {
+        let manifest = adoption.manifest();
+        let info = adoption.info();
+        let facts = adoption_facts(info);
+        let permissions = permission_rows(manifest, |name| carried.iter().any(|c| c == name))
+            .into_iter()
+            .map(|row| AdoptionPermission {
+                scope: scope_text(manifest, &row.name),
+                row,
+            })
+            .collect();
+        Self {
+            name: manifest.name.clone(),
+            id: info.id.clone(),
+            version: info.new_version.clone(),
+            facts,
+            permissions,
+            error: None,
+            adoption: Some(adoption),
+        }
+    }
+
+    /// Whether Confirm can run: the adoption is still held here.
+    pub fn can_confirm(&self) -> bool {
+        self.adoption.is_some()
+    }
+
+    /// Takes the adoption and the permissions to grant: every switched-on permission, the
+    /// dangerous ones included only if ticked here. `None` once taken.
+    pub fn take_for_adoption(&mut self) -> Option<(Adoption, Vec<String>)> {
+        let adoption = self.adoption.take()?;
+        let permissions = self
+            .permissions
+            .iter()
+            .filter(|item| item.row.granted && item.row.unavailable.is_none())
+            .map(|item| item.row.name.clone())
+            .collect();
+        Some((adoption, permissions))
+    }
+}
+
+/// Confirms an adoption with the permissions the dialog holds. The core writes the move and
+/// the new grants; on error the caller shows the text.
+pub fn confirm_adoption(adoption: Adoption, paths: &Paths, permissions: &[String]) -> Result<()> {
+    adoption.adopt_with_permissions(paths, By::App, permissions)?;
+    Ok(())
+}
+
+/// The facts the adoption dialog shows, in the order the CLI prints them before its prompt:
+/// the old and new source, version, commit and module SHA-256, what moves, and the keyring
+/// count. Keyring entries are named by state key here, because the core's service name is
+/// crate-private.
+pub fn adoption_facts(info: &AdoptionInfo) -> Vec<String> {
+    let none = words::none();
+    let heading = if info.same_path_local {
+        words::adoption_heading_local(&info.id)
+    } else if info.is_legacy {
+        words::adoption_heading_legacy(&info.id)
+    } else {
+        words::adoption_heading_other(&info.id)
+    };
+    let moves = &info.moves;
+    let mut facts = vec![
+        heading,
+        words::old_source(&origin_text(&info.old_origin)),
+        words::old_version(info.old_version.as_deref().unwrap_or(none)),
+        words::old_commit(info.old_commit.as_deref().unwrap_or(none)),
+        words::old_module_sha256(info.old_module_sha256.as_deref().unwrap_or(none)),
+        words::new_source(&origin_text(&info.new_origin)),
+        words::new_version(&info.new_version),
+        words::new_commit(&info.new_commit),
+        words::new_module_sha256(info.new_module_sha256.as_deref().unwrap_or(none)),
+        if moves.in_place {
+            words::moves_in_place()
+        } else {
+            words::moves()
+        },
+    ];
+    facts.push(match (moves.has_storage, moves.in_place) {
+        (false, _) => words::storage_none(),
+        (true, true) => words::storage_in_place(moves.storage_records, &info.new_key),
+        (true, false) => {
+            words::storage_moved(moves.storage_records, &info.old_key, &info.new_key)
+        }
+    });
+    facts.push(match (moves.has_settings, moves.in_place) {
+        (false, _) => words::settings_none(),
+        (true, true) => words::settings_in_place(&info.new_key),
+        (true, false) => words::settings_moved(&info.old_key, &info.new_key),
+    });
+    facts.push(match (moves.has_grants, moves.in_place) {
+        (false, _) => words::grants_none(),
+        (true, true) => words::grants_in_place(moves.grant_count),
+        (true, false) => words::grants_moved(moves.grant_count),
+    });
+    facts.push(if moves.secrets_count > 0 {
+        words::secrets_moved(moves.secrets_count, &info.old_key, &info.new_key)
+    } else {
+        words::secrets_none()
+    });
+    facts
+}
+
+fn origin_text(origin: &OriginDisplay) -> String {
+    match &origin.digest {
+        Some(digest) => words::origin_with_digest(&origin.kind, digest),
+        None => words::origin_without_digest(&origin.kind),
+    }
+}
+
+/// The scope a permission requests, shown under its name in the install and adoption dialogs.
+pub fn scope_text(manifest: &Manifest, name: &str) -> Option<String> {
+    let permissions = &manifest.permissions;
+    match name {
+        "net" => permissions.net.as_ref().map(|net| {
+            words::scope_net(
+                &net.hosts.join(", "),
+                net.requests_per_minute,
+                net.megabytes_per_day,
+            )
+        }),
+        "notes" => permissions
+            .notes
+            .as_ref()
+            .map(|notes| notes.folders.join(", ")),
+        "jobs" => permissions
+            .jobs
+            .as_ref()
+            .map(|jobs| words::scope_jobs(&jobs.agents.join(", "), jobs.max_per_day)),
+        "files" => permissions
+            .files
+            .as_ref()
+            .map(|files| files.paths.join(", ")),
+        "secrets" => manifest
+            .secrets
+            .as_ref()
+            .map(|secrets| secrets.names.keys().cloned().collect::<Vec<_>>().join(", ")),
+        _ => None,
     }
 }
 
@@ -778,6 +1117,7 @@ fn change_permission(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use roomia_plugin::install::AdoptionMoves;
     use std::{
         cell::{Cell, RefCell},
         collections::BTreeMap,
@@ -1324,5 +1664,124 @@ folders = ["docs"]
         let short = source_text(&long);
         assert_eq!(short.chars().count(), SOURCE_TEXT_CHARS);
         assert!(short.starts_with("example.test/xxx") && short.ends_with('…'));
+    }
+
+    fn moving_info() -> AdoptionInfo {
+        AdoptionInfo {
+            id: "hello".into(),
+            old_origin: OriginDisplay {
+                raw: "https://example.test/a".into(),
+                kind: "git".into(),
+                digest: Some("abc123".into()),
+            },
+            new_origin: OriginDisplay {
+                raw: "https://example.test/b".into(),
+                kind: "git".into(),
+                digest: None,
+            },
+            old_key: "hello".into(),
+            new_key: "hello-new".into(),
+            old_version: Some("1.0.0".into()),
+            new_version: "1.1.0".into(),
+            old_commit: Some("aaaa".into()),
+            new_commit: "bbbb".into(),
+            old_module_sha256: None,
+            new_module_sha256: Some("cccc".into()),
+            old_adopted_from: None,
+            is_legacy: false,
+            same_path_local: false,
+            moves: AdoptionMoves {
+                has_storage: true,
+                storage_records: 2,
+                has_settings: false,
+                has_grants: true,
+                grant_count: 3,
+                in_place: false,
+                secrets_count: 2,
+            },
+        }
+    }
+
+    #[test]
+    fn adoption_facts_show_both_origins_and_what_moves() {
+        assert_eq!(
+            adoption_facts(&moving_info()),
+            [
+                "hello is already installed from a different origin.",
+                "Old source: kind=git digest=abc123",
+                "Old version: 1.0.0",
+                "Old commit: aaaa",
+                "Old module SHA-256: (none)",
+                "New source: kind=git (no digest)",
+                "New version: 1.1.0",
+                "New commit: bbbb",
+                "New module SHA-256: cccc",
+                "What moves:",
+                "Storage records: 2 record(s) (plugin-data/hello -> plugin-data/hello-new)",
+                "Settings file: none",
+                "Grants: 3 grant(s) re-keyed in grants.toml (dangerous permissions require re-confirmation)",
+                "Keyring secrets: 2 entry(ies) of hello moved to hello-new, each old entry deleted only after its copy is stored",
+            ]
+        );
+    }
+
+    #[test]
+    fn adoption_facts_say_what_stays_in_place_for_a_local_folder() {
+        let mut info = moving_info();
+        info.same_path_local = true;
+        info.old_key = info.new_key.clone();
+        info.moves = AdoptionMoves {
+            has_storage: true,
+            storage_records: 1,
+            has_settings: true,
+            has_grants: true,
+            grant_count: 2,
+            in_place: true,
+            secrets_count: 0,
+        };
+        let facts = adoption_facts(&info);
+        assert_eq!(
+            facts[0],
+            "Existing local state for hello does not belong to an installed pin."
+        );
+        assert!(facts.contains(&"What is adopted in place:".to_owned()));
+        assert!(facts.contains(&"Storage records: 1 record(s) (kept in plugin-data/hello-new)".to_owned()));
+        assert!(facts.contains(&"Settings file: kept at plugins/hello-new.toml".to_owned()));
+        assert!(facts.contains(
+            &"Grants: 2 existing grant(s) (dangerous permissions require re-confirmation)".to_owned()
+        ));
+        assert!(facts.contains(&"Keyring secrets: none".to_owned()));
+    }
+
+    #[test]
+    fn a_legacy_install_says_its_first_origin_is_adopted_one_way() {
+        let mut info = moving_info();
+        info.is_legacy = true;
+        info.old_origin = OriginDisplay {
+            raw: "legacy".into(),
+            kind: "legacy".into(),
+            digest: None,
+        };
+        info.old_version = None;
+        info.moves = AdoptionMoves {
+            has_storage: false,
+            storage_records: 0,
+            has_settings: false,
+            has_grants: false,
+            grant_count: 0,
+            in_place: false,
+            secrets_count: 0,
+        };
+        let facts = adoption_facts(&info);
+        assert_eq!(
+            facts[0],
+            "Legacy install of hello will adopt its first origin (one-way)."
+        );
+        assert_eq!(facts[1], "Old source: kind=legacy (no digest)");
+        assert_eq!(facts[2], "Old version: (none)");
+        assert!(facts.contains(&"Storage records: none".to_owned()));
+        assert!(facts.contains(&"Settings file: none".to_owned()));
+        assert!(facts.contains(&"Grants: none".to_owned()));
+        assert!(facts.contains(&"Keyring secrets: none".to_owned()));
     }
 }

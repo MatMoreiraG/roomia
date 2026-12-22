@@ -8,7 +8,7 @@ use super::{
     widgets::{button, hsla, toggle},
 };
 use crate::{
-    state::plugins::{InstallReview, PermissionRow},
+    state::plugins::{InstallReview, PermissionRow, scope_text},
     theme::Theme,
 };
 
@@ -187,7 +187,7 @@ fn permission(
                 .text_color(hsla(if row.dangerous { c.warn } else { c.text }))
                 .child(row.name.clone())
                 .children(
-                    scope(manifest, &row.name)
+                    scope_text(manifest, &row.name)
                         .into_iter()
                         .chain(row.unavailable.map(str::to_owned))
                         .map(|detail| {
@@ -213,36 +213,6 @@ fn permission(
                     )
                 }),
         )
-}
-
-fn scope(manifest: &Manifest, name: &str) -> Option<String> {
-    let permissions = &manifest.permissions;
-    match name {
-        "net" => permissions.net.as_ref().map(|net| {
-            text::scope_net(
-                &net.hosts.join(", "),
-                net.requests_per_minute,
-                net.megabytes_per_day,
-            )
-        }),
-        "notes" => permissions
-            .notes
-            .as_ref()
-            .map(|notes| notes.folders.join(", ")),
-        "jobs" => permissions
-            .jobs
-            .as_ref()
-            .map(|jobs| text::scope_jobs(&jobs.agents.join(", "), jobs.max_per_day)),
-        "files" => permissions
-            .files
-            .as_ref()
-            .map(|files| files.paths.join(", ")),
-        "secrets" => manifest
-            .secrets
-            .as_ref()
-            .map(|secrets| secrets.names.keys().cloned().collect::<Vec<_>>().join(", ")),
-        _ => None,
-    }
 }
 
 mod text {
@@ -297,24 +267,5 @@ mod text {
 
     pub fn install() -> &'static str {
         t("plugin_install.install", "Install")
-    }
-
-    pub fn scope_net(hosts: &str, rpm: u64, mb: u64) -> String {
-        t(
-            "plugin_install.scope_net",
-            "HTTPS to {hosts} · {rpm} requests/min · {mb} MiB/day",
-        )
-        .replace("{hosts}", hosts)
-        .replace("{rpm}", &rpm.to_string())
-        .replace("{mb}", &mb.to_string())
-    }
-
-    pub fn scope_jobs(agents: &str, max_per_day: u64) -> String {
-        t(
-            "plugin_install.scope_jobs",
-            "{agents} · {max_per_day} jobs/day",
-        )
-        .replace("{agents}", agents)
-        .replace("{max_per_day}", &max_per_day.to_string())
     }
 }
