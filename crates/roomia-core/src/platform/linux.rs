@@ -159,9 +159,10 @@ fn plugin_sandbox_mounts(bwrap: &Path, dir: &Path, host: &Path) -> Result<Comman
         .arg("--ro-bind")
         .arg(dir)
         .arg(PLUGIN_SANDBOX_DIR)
-        .args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
+        .args([
+            "--proc", "/proc", "--dev", "/dev", "--perms", "0700", "--tmpfs", "/tmp",
+        ])
         .args(["--clearenv", "--cap-drop", "ALL"]);
-    roomia_platform::process::close_extra_fds_on_exec(&mut wrapper);
     Ok(wrapper)
 }
 
@@ -194,7 +195,8 @@ pub(super) fn prepare_test_sandbox(
 
 const APPARMOR_USERNS: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 
-fn probe_sandbox(probe: Command) -> Result<()> {
+fn probe_sandbox(mut probe: Command) -> Result<()> {
+    roomia_platform::process::close_extra_fds_on_exec(&mut probe);
     crate::adapter::spawn(probe, Duration::from_secs(5), |_| Ok(()))
         .and_then(|output| output.ensure_success("bubblewrap"))
         .map_err(
@@ -226,7 +228,10 @@ fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command
             !home.starts_with(checkout),
             "private home cannot be inside the integration checkout"
         );
-        wrapper.args(["--tmpfs"]).arg(&home).env("HOME", home);
+        wrapper
+            .args(["--perms", "0700", "--tmpfs"])
+            .arg(&home)
+            .env("HOME", home);
     }
     wrapper.arg("--bind").arg(checkout).arg(checkout);
     mount_test_fixture_cache(&mut wrapper, &home, &[checkout]);
@@ -306,7 +311,10 @@ pub(crate) fn sandbox_command(
             valid_mount(dir)?;
             wrapper.arg(mount(dir)).arg(dir).arg(dir);
         }
-        wrapper.arg("--tmpfs").arg(home).env("HOME", home);
+        wrapper
+            .args(["--perms", "0700", "--tmpfs"])
+            .arg(home)
+            .env("HOME", home);
     }
     if isolated.is_some() {
         mount_test_fixture_cache(&mut wrapper, &home, &[room, workspace]);
@@ -780,7 +788,7 @@ fn codex_review_mounts(
     let private = Path::new(REVIEW_HOME);
     let scratch = ["/tmp", "/var/tmp", "/dev/shm", "/run"];
     for dir in scratch {
-        wrapper.args(["--size", "67108864", "--tmpfs", dir]);
+        wrapper.args(["--perms", "0700", "--size", "67108864", "--tmpfs", dir]);
     }
     // Some distributions link /etc/resolv.conf into /run.
     if let Ok(dns) = roomia_platform::fs::canonicalize("/etc/resolv.conf")
@@ -808,7 +816,7 @@ fn codex_review_mounts(
     let mask_home = !scratch.iter().any(|dir| real_home.starts_with(dir));
     if mask_home {
         wrapper
-            .args(["--size", "1048576", "--tmpfs"])
+            .args(["--perms", "0700", "--size", "1048576", "--tmpfs"])
             .arg(&real_home);
     }
     for dir in &mounts {
@@ -838,7 +846,7 @@ fn codex_review_mounts(
         }
         if directory {
             wrapper
-                .args(["--size", "4096", "--tmpfs"])
+                .args(["--perms", "0700", "--size", "4096", "--tmpfs"])
                 .arg(&path)
                 .arg("--remount-ro")
                 .arg(&path);
@@ -922,19 +930,22 @@ fn sandbox_root(native: bool, native_workspace: bool, scratch: BuildScratch) -> 
     }
     wrapper.args(["--proc", "/proc"]);
     if !native {
+        wrapper.args(["--perms", "0700"]);
         size_tmpfs(&mut wrapper, scratch);
         wrapper.args(["--tmpfs", "/tmp"]);
     } else if !native_workspace {
         // Codex's own bubblewrap treats /tmp as a writable root and creates /tmp/.git as a
         // protected mount point there. Under the read-only root that fails with
         // "Can't create file /tmp/.git: Read-only file system", so give it a private /tmp.
-        wrapper.args(["--tmpfs", "/tmp"]);
+        wrapper.args(["--perms", "0700", "--tmpfs", "/tmp"]);
+        wrapper.args(["--perms", "0700"]);
         size_tmpfs(&mut wrapper, scratch);
         wrapper
             .args(["--tmpfs", "/var/tmp"])
             .env("TMPDIR", "/var/tmp");
     } else if scratch != BuildScratch::Disk {
         // The root is the host's: give the build scratch its own capped RAM folder.
+        wrapper.args(["--perms", "0700"]);
         size_tmpfs(&mut wrapper, scratch);
         wrapper
             .arg("--tmpfs")
@@ -1039,7 +1050,7 @@ fn hidden_paths(
 fn mount_hidden(wrapper: &mut Command, hidden: &std::collections::BTreeMap<PathBuf, bool>) {
     for (path, directory) in hidden {
         if *directory {
-            wrapper.arg("--tmpfs").arg(path);
+            wrapper.args(["--perms", "0700", "--tmpfs"]).arg(path);
         } else {
             wrapper.args(["--ro-bind", "/dev/null"]).arg(path);
         }
@@ -1060,6 +1071,7 @@ fn copy_env(wrapper: &mut Command, cmd: &Command) {
 }
 
 fn wrap(mut wrapper: Command, cmd: Command) -> Command {
+    roomia_platform::process::close_extra_fds_on_exec(&mut wrapper);
     copy_env(&mut wrapper, &cmd);
     wrapper
         .arg("--")
@@ -1904,6 +1916,8 @@ mod tests {
                 "/dev",
                 "--proc",
                 "/proc",
+                "--perms",
+                "0700",
                 "--tmpfs",
                 "/tmp",
                 "--bind",
@@ -1933,6 +1947,207 @@ mod tests {
         assert!(cmd.get_envs().any(
             |(key, value)| key == "OPENCODE_CONFIG_CONTENT" && value.is_some_and(|v| v == "{}")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn repeats_0700_perms_before_every_private_tmpfs() -> Result<()> {
+        use crate::{roles::Policy, room::Room, route::Settings};
+
+        let assert_private_tmpfs = |cmd: &Command| {
+            let args: Vec<_> = cmd.get_args().collect();
+            let mut count = 0;
+            for (index, &arg) in args.iter().enumerate() {
+                if arg != "--tmpfs" {
+                    continue;
+                }
+                count += 1;
+                let unsized_ok =
+                    index >= 2 && args[index - 2] == "--perms" && args[index - 1] == "0700";
+                let sized_ok = index >= 4
+                    && args[index - 4] == "--perms"
+                    && args[index - 3] == "0700"
+                    && args[index - 2] == "--size";
+                assert!(
+                    unsized_ok || sized_ok,
+                    "--tmpfs at {index} lacks its own --perms 0700: {args:?}"
+                );
+            }
+            assert!(count > 0, "expected at least one --tmpfs in {args:?}");
+            count
+        };
+
+        for (native, native_workspace, scratch, expected) in [
+            (false, false, BuildScratch::Disk, 1),
+            (false, false, BuildScratch::Ram(2), 1),
+            (true, false, BuildScratch::Disk, 2),
+            (true, false, BuildScratch::Ram(2), 2),
+            (true, true, BuildScratch::Ram(2), 1),
+        ] {
+            let root = sandbox_root(native, native_workspace, scratch);
+            assert_eq!(assert_private_tmpfs(&root), expected);
+        }
+
+        let fixture = crate::sandbox_fixture_dir()?;
+        let base = roomia_platform::fs::canonicalize(fixture.path())?;
+        let _state = crate::state::test_state::StateHome::set(base.join("state"));
+        let plugin = base.join("plugin");
+        let host = base.join("host");
+        let home = base.join("home");
+        let workspace = home.join("project");
+        let git = workspace.join(".git");
+        let checkout = base.join("checkout");
+        let hooks = base.join("hooks");
+        let account = base.join("account");
+        let binary = home.join("codex");
+        let secret_dir = workspace.join("secrets");
+        for dir in [
+            &plugin,
+            &home,
+            &workspace,
+            &git,
+            &checkout,
+            &hooks,
+            &account,
+            &secret_dir,
+            &home.join(".ssh"),
+            &home.join(".gnupg"),
+        ] {
+            fs::create_dir_all(dir)?;
+        }
+        for file in [&host, &binary] {
+            fs::write(file, "")?;
+        }
+        let room = Room::init_with_workspace(workspace.join(".roomia"), Some(&workspace))?;
+
+        let plugin_cmd = plugin_sandbox_mounts(Path::new(BWRAP), &plugin, &host)?;
+        assert_eq!(assert_private_tmpfs(&plugin_cmd), 1);
+
+        for mode in [SandboxHome::Private, SandboxHome::HideSecrets] {
+            let general = sandbox_command(
+                room.path(),
+                &workspace,
+                SandboxPolicy {
+                    routing: &room.path().join("routing.toml"),
+                    role: None,
+                    hooks: None,
+                    native: false,
+                },
+                HomeMounts {
+                    home: &home,
+                    mode,
+                    hide: &[],
+                },
+                &[],
+            )?;
+            assert!(assert_private_tmpfs(&general) >= 2);
+
+            let test_cmd = test_sandbox_command(
+                &checkout,
+                HomeMounts {
+                    home: &home,
+                    mode,
+                    hide: &[],
+                },
+            )?;
+            assert!(assert_private_tmpfs(&test_cmd) >= 2);
+        }
+
+        let settings = Settings::load(room.path())?;
+        let policy = Policy::load(&room)?;
+        let mut role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "codex",
+            "codex",
+            Some("intern"),
+            true,
+        )?;
+        role.capabilities.restrict_to_read_only();
+        let review = codex_review_mounts(
+            room.path(),
+            &workspace,
+            &role,
+            &hooks,
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: std::slice::from_ref(&secret_dir),
+            },
+            &account,
+            &binary,
+        )?;
+        assert!(assert_private_tmpfs(&review) >= 7);
+        Ok(())
+    }
+
+    #[test]
+    fn closes_inherited_fds_on_exec_without_launching_bwrap() -> Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let null = fs::File::open("/dev/null")?;
+        // SAFETY: F_DUPFD duplicates an open descriptor to >= 64 with FD_CLOEXEC cleared.
+        let raw = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 64) };
+        ensure!(raw >= 64, "expected duplicate descriptor >= 64, got {raw}");
+        // SAFETY: `raw` is a fresh descriptor owned solely by `leaked`.
+        let leaked = unsafe { OwnedFd::from_raw_fd(raw) };
+        let fd_arg = leaked.as_raw_fd().to_string();
+        let cloexec_set = || {
+            // SAFETY: F_GETFD only reads the descriptor flags of `leaked`.
+            unsafe { libc::fcntl(leaked.as_raw_fd(), libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
+        };
+        assert!(!cloexec_set());
+
+        // Without the sandbox wrapper, a child process inherits the non-CLOEXEC descriptor.
+        let mut unsanitized = roomia_platform::shell::posix();
+        unsanitized
+            .args(["-eu", "-c", r#"test -L "/proc/self/fd/$1""#, "sh"])
+            .arg(&fd_arg);
+        spawn(unsanitized, Duration::from_secs(5), |_| Ok(()))?
+            .ensure_success("unsanitized child inherits descriptor")?;
+
+        // `wrap` marks descriptors >= 3 close-on-exec in the child without altering the parent.
+        let mut fake_wrapper = roomia_platform::shell::posix();
+        fake_wrapper.args([
+            "-eu",
+            "-c",
+            r#"test "$1" = "--" && shift && exec "$@""#,
+            "sh",
+        ]);
+        let mut check = roomia_platform::shell::posix();
+        check
+            .args([
+                "-eu",
+                "-c",
+                r#"test -e /proc/self/fd/0 && test -e /proc/self/fd/1 && test -e /proc/self/fd/2 && test ! -L "/proc/self/fd/$1""#,
+                "sh",
+            ])
+            .arg(&fd_arg);
+        spawn(
+            wrap(fake_wrapper, check),
+            Duration::from_secs(5),
+            |_| Ok(()),
+        )?
+        .ensure_success("wrapped child closes extra descriptors on exec")?;
+        assert!(!cloexec_set());
+
+        // `bind_codex_login` after `close_extra_fds_on_exec` keeps only its intentional --ro-bind-fd.
+        let account = tempfile::tempdir()?;
+        fs::write(account.path().join("auth.json"), "fixture")?;
+        let mut review_like = roomia_platform::shell::posix();
+        review_like
+            .args([
+                "-eu",
+                "-c",
+                r#"test ! -L "/proc/self/fd/$1" && test "$2" = "--ro-bind-fd" && test -L "/proc/self/fd/$3""#,
+                "sh",
+            ])
+            .arg(&fd_arg);
+        roomia_platform::process::close_extra_fds_on_exec(&mut review_like);
+        bind_codex_login(&mut review_like, account.path(), OsStr::new("auth.json"))?;
+        spawn(review_like, Duration::from_secs(5), |_| Ok(()))?
+            .ensure_success("codex login fd stays open across exec while leaked fds close")?;
+        assert!(!cloexec_set());
         Ok(())
     }
 

@@ -2888,7 +2888,10 @@ pub(crate) mod tests {
     }
 
     fn others_untouched() {
-        for service in [secrets::service("hello-world"), secrets::service("hello.url-bb")] {
+        for service in [
+            secrets::service("hello-world"),
+            secrets::service("hello.url-bb"),
+        ] {
             assert_eq!(keyring_names(&service), ["api_key"], "{service}");
         }
     }

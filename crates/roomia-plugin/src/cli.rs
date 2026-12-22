@@ -385,7 +385,11 @@ fn write_removal_warning(plan: &install::RemovalPlan, output: &mut impl Write) -
             None => {}
         }
     }
-    writeln!(output, "  Grants: {} grant(s) in grants.toml", plan.grant_count)?;
+    writeln!(
+        output,
+        "  Grants: {} grant(s) in grants.toml",
+        plan.grant_count
+    )?;
     if plan.secrets_unsupported {
         writeln!(
             output,
@@ -941,7 +945,10 @@ mod tests {
             .unwrap()
             .set("item", b"value")
             .unwrap();
-        std::fs::write(settings::prepare(&paths.config, &manifest)?, "interval = 18\n")?;
+        std::fs::write(
+            settings::prepare(&paths.config, &manifest)?,
+            "interval = 18\n",
+        )?;
         Ok((temp, paths, manifest.state_key().into_owned()))
     }
 
@@ -1054,8 +1061,8 @@ mod tests {
             keyring.fail_delete(&own, "token");
         });
         let mut output = Vec::new();
-        let error = remove_interactive(&paths, "hello", true, &mut &b""[..], &mut output)
-            .unwrap_err();
+        let error =
+            remove_interactive(&paths, "hello", true, &mut &b""[..], &mut output).unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("token") && text.contains("keyring"), "{text}");
         assert!(!text.contains("value-"), "{text}");
@@ -1084,10 +1091,13 @@ mod tests {
             keyring.without_listing();
         });
         let mut output = Vec::new();
-        let error = remove_interactive(&paths, "hello", true, &mut &b""[..], &mut output)
-            .unwrap_err();
+        let error =
+            remove_interactive(&paths, "hello", true, &mut &b""[..], &mut output).unwrap_err();
         let shown = String::from_utf8(output)?;
-        assert!(shown.contains("cannot be listed on this platform"), "{shown}");
+        assert!(
+            shown.contains("cannot be listed on this platform"),
+            "{shown}"
+        );
         assert!(shown.contains("WARNING"), "{shown}");
         let text = format!("{error:#}");
         assert!(

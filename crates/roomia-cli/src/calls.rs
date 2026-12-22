@@ -820,10 +820,14 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             if let Some(limited) = cx.jobs.conversation_limit_reached(&selector)?
                 && limited.conversation.on_limit == ConversationOnLimit::Ask
             {
-                let timeout = cx.settings_file.as_ref().map_or(
-                    ApprovalTimeout::Deny,
-                    |file| file.settings().approvals.timeout(call_approval::Kind::ConversationLimit),
-                );
+                let timeout = cx
+                    .settings_file
+                    .as_ref()
+                    .map_or(ApprovalTimeout::Deny, |file| {
+                        file.settings()
+                            .approvals
+                            .timeout(call_approval::Kind::ConversationLimit)
+                    });
                 approve_conversation_limit(room, &limited, task, &options, timeout)?;
                 // The original limit is the agent's `conversation_round_trips`.
                 let by = cx.settings.conversation_round_trips(&limited.agent);
