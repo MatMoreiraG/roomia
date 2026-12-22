@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+
 use anyhow::{Context, Result, bail};
 use roomia_core::{
     adapter::{Config, Effort},
@@ -8,6 +10,9 @@ use roomia_core::{
 
 use crate::Agent;
 use roomia_core::instances::Instance;
+
+/// Most model names put in a text the leader reads; some catalogs have thousands.
+const MAX_LISTED: usize = 20;
 
 pub struct Choices<'a> {
     adapter: Agent,
@@ -81,6 +86,19 @@ impl<'a> Choices<'a> {
             .map(|models| models.iter().map(|model| model.slug.as_str()).collect())
     }
 
+    /// At most [`MAX_LISTED`] of [`Self::models`], in catalog order, with `keep` among them
+    /// when it is in the list: what a leader reads. Checks use the full list.
+    pub fn listed_models(&self, keep: Option<&str>) -> Option<Vec<&str>> {
+        let mut models = self.models()?;
+        let late = keep
+            .and_then(|keep| models.iter().position(|&model| model == keep))
+            .filter(|&at| at >= MAX_LISTED)
+            .map(|at| models[at]);
+        models.truncate(MAX_LISTED - usize::from(late.is_some()));
+        models.extend(late);
+        Some(models)
+    }
+
     pub fn model_warning(
         &self,
         agent: &str,
@@ -91,7 +109,7 @@ impl<'a> Choices<'a> {
         if self.configured.is_none() && self.reported.reported_efforts(model).is_some() {
             return Ok(None);
         }
-        let Some(models) = self.models() else {
+        let Some(mut models) = self.models() else {
             return Ok(Some(format!(
                 "{agent}: no model list available to verify {model:?}."
             )));
@@ -109,10 +127,24 @@ impl<'a> Choices<'a> {
         } else {
             ""
         };
-        bail!(
-            "{agent}: unsupported model {model:?} (allowed: {}).{hint}",
-            models.join(", ")
-        );
+        let more = models.len().saturating_sub(MAX_LISTED);
+        if more > 0 {
+            // Stable: names sharing as long a prefix keep their catalog order.
+            models.sort_by_key(|name| {
+                Reverse(
+                    name.chars()
+                        .zip(model.chars())
+                        .take_while(|(a, b)| a == b)
+                        .count(),
+                )
+            });
+            models.truncate(MAX_LISTED);
+        }
+        let mut allowed = models.join(", ");
+        if more > 0 {
+            allowed = format!("{allowed}, and {more} more");
+        }
+        bail!("{agent}: unsupported model {model:?} (allowed: {allowed}).{hint}");
     }
 
     pub fn efforts(&self, model: Option<&str>, max: Effort) -> Vec<Effort> {
@@ -178,6 +210,57 @@ impl<'a> Choices<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn catalog_of(count: usize) -> Choices<'static> {
+        Choices {
+            adapter: Agent::Devin,
+            configured: None,
+            reported: Catalog::default(),
+            catalog: Some(
+                (0..count)
+                    .map(|n| codex::Model {
+                        slug: format!("m-{n:04}"),
+                        supported_reasoning_levels: Vec::new(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn a_list_of_twenty_stays_whole() {
+        let choices = catalog_of(20);
+        assert_eq!(choices.listed_models(Some("m-0019")), choices.models());
+        let error = choices.model_warning("devin", Some("m-0019x"), false);
+        let error = error.unwrap_err().to_string();
+        assert!(
+            error.contains(&choices.models().unwrap().join(", ")),
+            "{error}"
+        );
+        assert!(!error.contains(" more"), "{error}");
+    }
+
+    #[test]
+    fn a_long_list_is_shortened_but_still_checked_whole() {
+        let choices = catalog_of(1000);
+        let listed = choices.listed_models(Some("m-0700")).unwrap();
+        assert_eq!(listed.len(), 20);
+        assert_eq!(listed[0], "m-0000");
+        assert_eq!(listed[18..], ["m-0018", "m-0700"]);
+        assert_eq!(choices.listed_models(None).unwrap()[19], "m-0019");
+
+        let error = choices.model_warning("devin", Some("m-0700x"), false);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("(allowed: m-0700, "), "{error}");
+        assert!(error.contains(", and 980 more)."), "{error}");
+        assert!(error.len() < 500, "{error}");
+        assert_eq!(
+            choices
+                .model_warning("devin", Some("m-0999"), false)
+                .unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn manual_omits_efforts_the_call_would_drop() {
