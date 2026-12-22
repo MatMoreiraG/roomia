@@ -367,19 +367,28 @@ pub(crate) fn installed_program_mounts(
     };
     for (index, dir) in writable.iter().enumerate() {
         let real = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        // A private copy of the CLI's folder (`private_config`) stands for the real folder,
+        // whose code and shared runtime folders are what matter.
+        let own = (index == 0)
+            .then(|| crate::private_config::owner(&real))
+            .flatten()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| real.clone());
         let named = |table: &[(&str, &str, &'static [&'static str])]| {
             table
                 .iter()
                 .filter(|(of, state, _)| {
                     cli == Some(*of)
                         && match *state {
-                            "" => index == 0 && real.is_dir(),
+                            "" => index == 0 && own.is_dir(),
                             "*" => true,
                             name => real.file_name() == Some(OsStr::new(name)),
                         }
                 })
-                .flat_map(|(_, _, names)| names.iter())
-                .map(|sub| real.join(sub))
+                .flat_map(|(_, state, names)| {
+                    let base = if state.is_empty() { &own } else { &real };
+                    names.iter().map(|sub| base.join(sub))
+                })
                 .collect::<Vec<_>>()
         };
         for folder in named(STATE_CODE) {
@@ -745,6 +754,22 @@ mod tests {
                 .private
                 .iter()
                 .all(|dir| dir.starts_with(&claude) && dir.is_dir())
+        );
+        // A private copy of the folder stands for it: the real one's runtime folders stay hidden.
+        let copy = claude.join(".roomia-private/1-2");
+        fs::create_dir_all(&copy)?;
+        let state = installed_program_mounts(
+            Some("claude"),
+            OsStr::new("claude"),
+            Some(bin.as_os_str()),
+            std::slice::from_ref(&copy),
+        )?;
+        assert_eq!(state.read_only, [claude.join("plugins")]);
+        assert!(
+            state
+                .private
+                .iter()
+                .all(|dir| dir.parent() == Some(claude.as_path()))
         );
         // Another CLI's names, or no CLI: only what PATH and the program need.
         for cli in [None, Some("copilot")] {

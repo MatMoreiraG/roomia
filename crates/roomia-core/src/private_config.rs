@@ -135,6 +135,8 @@ impl PrivateConfig {
             if layout.data.contains(name) && !target.exists() {
                 fs::create_dir(&target)?;
             }
+            // Through a link (stow, home-manager), to where it leads.
+            let target = roomia_platform::fs::canonicalize(&target).unwrap_or(target);
             if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
                 link_dir(&target, &config.dir.join(name))?;
                 if layout.data.contains(name) {
@@ -149,11 +151,13 @@ impl PrivateConfig {
             if name == OsStr::new(ROOT) || known(layout.data) || known(layout.read) {
                 continue;
             }
-            // A link in the folder is left out: it could lead anywhere.
             let meta = fs::symlink_metadata(entry.path())?;
             let path = config.dir.join(&name);
-            if meta.is_file() && known(layout.config) {
-                if meta.len() <= MAX_FILE {
+            if known(layout.config) {
+                // Copied through a link too (stow, home-manager keep config as links).
+                if fs::metadata(entry.path())
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FILE)
+                {
                     fs::copy(entry.path(), &path)?;
                 }
             } else if meta.is_file() {

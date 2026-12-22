@@ -2937,8 +2937,7 @@ pub(crate) fn role_command_with(
             hooks: Some(&hooks),
             native: !matches!(agent, "opencode" | "copilot" | "cursor" | "devin" | "local"),
             keyring,
-            // The copy has its own layout; the real folder stays read-only.
-            cli: private.is_none().then_some(agent),
+            cli: Some(agent),
         },
         sandbox,
         HomeMounts {
