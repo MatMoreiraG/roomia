@@ -884,9 +884,7 @@ impl Job {
 
     pub(crate) fn has_seat(&self) -> bool {
         self.chair.is_some()
-            && (self.status.seated()
-                || self.holds_merge_chair()
-                || self.holds_conversation_chair())
+            && (self.status.seated() || self.holds_merge_chair() || self.holds_conversation_chair())
     }
 
     fn phase(&self) -> Option<&str> {
@@ -1536,6 +1534,9 @@ pub struct Submission {
     pub decision: Option<Value>,
     /// What a senior call declared about its shell use (#247).
     pub shell: crate::expected_shell::ShellDeclaration,
+    /// A read-only call that keeps its chair for follow-up turns (#249): the conversation the
+    /// job opens when its first turn finishes `done`.
+    pub conversation: Option<Conversation>,
 }
 
 struct PlanLink {
@@ -2628,11 +2629,7 @@ impl Jobs {
             Some('M') => job.holds_merge_chair(),
             Some('F') => !job.status.pending(),
             Some('X') => !job.status.pending() && job.status != Status::Done,
-            _ => {
-                job.status.seated()
-                    || job.holds_merge_chair()
-                    || job.holds_conversation_chair()
-            }
+            _ => job.status.seated() || job.holds_merge_chair() || job.holds_conversation_chair(),
         });
         if let Some(job) = selected {
             let competing: Vec<_> = jobs
@@ -3107,6 +3104,7 @@ impl Jobs {
         job.warnings = submission.warnings;
         job.expected_shell = submission.shell.expected_shell;
         job.shell_free = submission.shell.shell_free;
+        job.conversation = submission.conversation;
         job.role_downgraded = submission.shell.role_downgraded;
         job.shell_undeclared = submission.shell.shell_undeclared;
         if let Some(link) = link {
@@ -3531,6 +3529,11 @@ impl Jobs {
                     );
                 }
             }
+        }
+        // Only a turn that finishes `done` keeps its conversation chair (#249); any other
+        // outcome ends the conversation and frees the chair.
+        if job.status != Status::Done {
+            job.end_conversation();
         }
         self.note_overrun(&mut job);
         self.save(&job)?;
@@ -5946,8 +5949,9 @@ impl Jobs {
         ))
     }
 
-    /// Opens a conversation chair hold on an existing finished read-only job record (#249). Not
-    /// reachable from the CLI or MCP yet; used by tests until the turn runner lands.
+    /// Opens a conversation chair hold on an existing finished read-only job record (#249).
+    /// New calls open theirs through [`Submission::conversation`] instead; this stays for
+    /// records finished before the flag existed and for tests.
     pub fn hold_conversation(
         &self,
         id: &str,
@@ -5978,6 +5982,19 @@ impl Jobs {
             "job {} cannot hold a conversation",
             job.id
         );
+        Self::ensure_read_only(&job)?;
+        job.conversation = Some(Conversation {
+            round_trips: 1,
+            limit,
+            on_limit,
+        });
+        self.save(&job)
+    }
+
+    /// The job must be a plain read-only record: no merge, kept changes or work, reviews or
+    /// declared writes. Shared by [`Jobs::hold_conversation`] and the conversation turn checks
+    /// (#249).
+    fn ensure_read_only(job: &Job) -> Result<()> {
         let declared_writes = job.access.as_ref().is_some_and(|access| {
             !access.edit.is_empty() || !access.moved.is_empty() || !access.shared.is_empty()
         });
@@ -5990,12 +6007,98 @@ impl Jobs {
             "job {} is not a read-only job",
             job.id
         );
-        job.conversation = Some(Conversation {
-            round_trips: 1,
-            limit,
-            on_limit,
-        });
-        self.save(&job)
+        Ok(())
+    }
+
+    /// The turn checks a conversation turn meets (#249), on an already-read job: a finished
+    /// read-only job holding an open conversation under its round-trip limit, with a session
+    /// to resume. Returns the conversation as recorded.
+    fn check_conversation_turn(job: &Job) -> Result<Conversation> {
+        ensure!(
+            job.status == Status::Done,
+            "{} is {:?}: a conversation turn continues a finished turn",
+            job.label(),
+            job.status
+        );
+        let conversation = job
+            .conversation
+            .with_context(|| format!("{} holds no conversation", job.label()))?;
+        ensure!(
+            job.holds_conversation_chair(),
+            "{} holds no open conversation",
+            job.label()
+        );
+        Self::ensure_read_only(job)?;
+        ensure!(
+            job.session.is_some(),
+            "{} has no session to resume",
+            job.label()
+        );
+        ensure!(
+            conversation.round_trips < conversation.limit,
+            "{} reached its conversation limit of {} round trips",
+            job.label(),
+            conversation.limit
+        );
+        Ok(conversation)
+    }
+
+    /// The checks a conversation turn meets, without running it (#249): the job and its
+    /// conversation state, or the refusal. For `dry_run` callers.
+    pub fn conversation_turn_check(&self, selector: &str) -> Result<Value> {
+        let _lock = self.lock()?;
+        let id = self
+            .resolve_id(selector)
+            .or_else(|_| self.resolve(selector))?;
+        let mut job = self.read(&id)?;
+        self.refresh(&mut job)?;
+        let conversation = Self::check_conversation_turn(&job)?;
+        Ok(json!({
+            "id": job.id,
+            "agent": job.agent,
+            "status": job.status,
+            "conversation": conversation,
+            "dry_run": true,
+        }))
+    }
+
+    /// A follow-up turn of an open conversation (#249): re-run the agent on the same job record
+    /// with the job's session, the way [`Jobs::run_review_revision`] does, and keep the chair.
+    /// `round_trips` grows by one; a turn that does not finish `done` ends the conversation in
+    /// `finish_run`.
+    pub(crate) fn run_conversation_turn(
+        &self,
+        selector: &str,
+        run: impl FnOnce(&str) -> Result<Value>,
+    ) -> Result<Value> {
+        let (id, log) = {
+            let _lock = self.lock()?;
+            let id = self
+                .resolve_id(selector)
+                .or_else(|_| self.resolve(selector))?;
+            let mut job = self.read(&id)?;
+            self.refresh(&mut job)?;
+            let conversation = Self::check_conversation_turn(&job)?;
+            job.conversation = Some(Conversation {
+                round_trips: conversation.round_trips + 1,
+                ..conversation
+            });
+            job.status = Status::Running;
+            job.finished = None;
+            job.plan = None;
+            job.phase = None;
+            job.pid = process::id();
+            job.birth = process_birth(job.pid);
+            job.seen_at = None;
+            job.error = None;
+            self.save(&job)?;
+            // The first turn's log exists in practice; create it for records that predate it.
+            let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, true)?;
+            (job.id, log)
+        };
+        let result = with_output(&id, log, false, || run(&id));
+        self.finish(&id, result.as_ref().map(Value::clone))?;
+        result
     }
 
     /// Clear a finished job from unread results and hide its job line in leader dismiss mode.
@@ -10478,6 +10581,156 @@ mod tests {
         let lender = jobs.read("holder")?;
         assert_eq!(lender.chair, Some(2));
         assert_eq!(lender.status, Status::Running);
+        Ok(())
+    }
+
+    /// A finished read-only job holding chair 1 and a session: the record a conversation opens
+    /// on and its follow-up turns run against (#249).
+    fn conversation_job(jobs: &Jobs, id: &str) -> Result<()> {
+        let mut job = Job::running(id.into(), "claude", &Config::default(), "task", u32::MAX);
+        job.status = Status::Done;
+        job.chair = Some(1);
+        job.session = Some("session-1".into());
+        job.finished = Some(Utc::now());
+        jobs.save(&job)
+    }
+
+    fn conversation_reply() -> Value {
+        json!({"text": "next reply", "agent": "claude", "session_id": "session-1"})
+    }
+
+    #[test]
+    fn a_conversation_opens_and_a_second_turn_keeps_the_chair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        conversation_job(&jobs, "cv0001")?;
+
+        jobs.hold_conversation("cv0001", 3, ConversationOnLimit::Cancel)?;
+        let job = jobs.read("cv0001")?;
+        assert_eq!(
+            job.conversation,
+            Some(Conversation {
+                round_trips: 1,
+                limit: 3,
+                on_limit: ConversationOnLimit::Cancel,
+            })
+        );
+        assert!(job.holds_conversation_chair());
+        assert!(job.occupies_chair());
+
+        jobs.run_conversation_turn("cv0001", |_| Ok(conversation_reply()))?;
+        let job = jobs.read("cv0001")?;
+        assert_eq!(job.status, Status::Done);
+        assert_eq!(job.chair, Some(1));
+        assert!(job.holds_conversation_chair());
+        assert_eq!(job.conversation.map(|c| c.round_trips), Some(2));
+        assert!(job.seen_at.is_none());
+        assert_eq!(
+            fs::read_to_string(jobs.path("cv0001", "md")?)?,
+            "next reply"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_conversation_turn_refuses_a_job_without_one() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        conversation_job(&jobs, "cv0002")?;
+
+        let error = jobs
+            .run_conversation_turn("cv0002", |_| Ok(conversation_reply()))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("holds no conversation"),
+            "{error:#}"
+        );
+        assert_eq!(jobs.read("cv0002")?.status, Status::Done);
+        Ok(())
+    }
+
+    #[test]
+    fn a_conversation_turn_refuses_a_write_job() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        conversation_job(&jobs, "cv0003")?;
+        // Declared writes make the record a write job, which cannot hold a conversation.
+        let access = JobAccess::declare(
+            room.workspace().as_path(),
+            vec!["src/main.rs".into()],
+            vec![],
+            vec![],
+        )?
+        .unwrap();
+        let mut job = jobs.read("cv0003")?;
+        job.access = Some(access);
+        job.conversation = Some(Conversation {
+            round_trips: 1,
+            limit: 3,
+            on_limit: ConversationOnLimit::Cancel,
+        });
+        jobs.save(&job)?;
+
+        // `hold_conversation` refuses the write job outright; a turn on a record that somehow
+        // holds both is refused the same way.
+        let held = jobs
+            .hold_conversation("cv0003", 3, ConversationOnLimit::Cancel)
+            .unwrap_err();
+        assert!(held.to_string().contains("not a read-only job"), "{held:#}");
+        let error = jobs
+            .run_conversation_turn("cv0003", |_| Ok(conversation_reply()))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not a read-only job"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_conversation_turn_refuses_at_the_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        conversation_job(&jobs, "cv0004")?;
+
+        jobs.hold_conversation("cv0004", 1, ConversationOnLimit::Cancel)?;
+        let error = jobs
+            .run_conversation_turn("cv0004", |_| Ok(conversation_reply()))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("limit of 1 round trips"), "{message}");
+        // The refused turn changed nothing: the conversation stays open at its limit.
+        let job = jobs.read("cv0004")?;
+        assert_eq!(job.status, Status::Done);
+        assert_eq!(job.conversation.map(|c| c.round_trips), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_conversation_turn_ends_the_conversation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        conversation_job(&jobs, "cv0005")?;
+        jobs.hold_conversation("cv0005", 3, ConversationOnLimit::Cancel)?;
+
+        let error = jobs
+            .run_conversation_turn("cv0005", |_| anyhow::bail!("the agent errored"))
+            .unwrap_err();
+        assert!(error.to_string().contains("the agent errored"), "{error:#}");
+        let job = jobs.read("cv0005")?;
+        assert_eq!(job.status, Status::Failed);
+        assert!(job.conversation.is_none());
+        assert!(!job.holds_conversation_chair());
         Ok(())
     }
 }

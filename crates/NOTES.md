@@ -1113,6 +1113,18 @@ from the workspace tracking report and deliverables modified since the job start
 
 In `"auto"` mode, a hard timeout above `[calls].sync_limit` (default `"5m"`) runs in the background. MCP `call_agent` and `job_continue` default to background when no `calls.mode` or routing `mode` is set; `background: false` opts back into the foreground wait. Set `[mcp].max_block` in `room.toml` to move calls above that budget to the background even in sync mode. The budget uses hard timeouts and includes potential retries. Leave time for setup and session lock waits when setting the client’s tool timeout.
 
+### Conversation mode (#249)
+
+`call_agent` `conversation: true` / `roomia call --conversation` makes a read-only call whose job
+keeps its chair after the turn finishes `done` (`Submission::conversation` → `Job.conversation`,
+limit and `on_limit` from the agent's `conversation_round_trips`/`conversation_on_limit` routing
+settings; the agent needs `conversation = true`). A turn that ends any other way clears the
+conversation in `finish_run`. A follow-up is the same call with `continue` naming the job: it
+re-runs the agent on the same record with the job's session (`adapter::conversation_turn` →
+`Jobs::run_conversation_turn`, like `run_review_revision`), refuses a job holding no conversation,
+a write job or one at its limit, and increments `round_trips`. The `on_limit = "ask"` approval card
+is not built yet; at the limit the turn is refused.
+
 ### One door: `[calls] runner` (comms revamp C11)
 
 Where calls start (map before C11):

@@ -1340,6 +1340,35 @@ pub fn send_back_for_review(room: &Room, selector: &str, note: &str) -> Result<V
     })
 }
 
+/// `call_agent`/`roomia call` `conversation` turn (#249): a follow-up on a job holding an open
+/// conversation re-runs the agent on the same job record with the job's session, the way a
+/// review revision does. The record keeps its chair and the turn's reply becomes its new
+/// result. `task` is the leader's next message; the session carries the earlier turns.
+pub fn conversation_turn(room: &Room, selector: &str, task: &str) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    jobs.run_conversation_turn(selector, |job| {
+        let (agent, mut config) = jobs.conflict_author(job)?;
+        config.read_only = true;
+        let (instance, config) =
+            checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+        let adapter = instance.adapter().name();
+        let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
+        anyhow::ensure!(
+            config.matches_account(adapter, &previous),
+            "the original account for job {job} changed"
+        );
+        instance
+            .adapter()
+            .adapter(config.clone())
+            .call(room, task)
+            .map(|turn| {
+                let mut result = turn.result(adapter, &config);
+                result["id"] = job.into();
+                result
+            })
+    })
+}
+
 pub(crate) fn resolve_merge_conflict(
     room: &Room,
     job: &str,

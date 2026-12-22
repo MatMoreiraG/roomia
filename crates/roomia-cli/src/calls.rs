@@ -13,7 +13,7 @@ use roomia_core::{
         model_verdict, timeout_above_role_limit,
     },
     instances::{self, Instance},
-    jobs::{self, Jobs, Submission},
+    jobs::{self, Conversation, Jobs, Submission},
     merge_queue,
     prompt_checks::asks_to_run_tests,
     quota::{Budgets, LimitReached, Quota},
@@ -268,6 +268,9 @@ pub struct Options {
     /// The call comes from `call_agent` or `roomia call`, which take `expected_shell`: a senior
     /// call that declares neither a list nor `shell_free` runs as junior when the agent can.
     pub shell_rule: bool,
+    /// Read-only call that keeps its chair for follow-up turns (#249): with `continue` naming
+    /// a job it is one turn of that job's open conversation, without it the call opens one.
+    pub conversation: bool,
     /// Additional warnings from the caller (such as calling the leader's own account) attached to
     /// the job and its receipt.
     pub extra_warnings: Vec<String>,
@@ -755,7 +758,9 @@ pub fn config(
         estimate: options.estimate,
         override_quota_prediction: options.override_quota_prediction,
         worktree: options.worktree,
-        read_only: options.read_only || options.kind.as_deref() == Some("review"),
+        read_only: options.read_only
+            || options.kind.as_deref() == Some("review")
+            || options.conversation,
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
         sessions,
@@ -793,6 +798,24 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         options.expected_shell.is_empty() || options.shell_free.is_none(),
         "Pass expected_shell or shell_free, not both: shell_free means open investigation with no list."
     );
+    if options.conversation {
+        // A conversation is read-only (#249): declared writes would make it a write job.
+        ensure!(
+            options.access.as_ref().is_none_or(|access| {
+                access.edit.is_empty() && access.moved.is_empty() && access.shared.is_empty()
+            }),
+            "a conversation call is read-only; drop the edit, move and shared access entries"
+        );
+        // With `continue` naming a job this is a follow-up turn on its open conversation: the
+        // agent re-runs on the same job record, so no new attempts, role or model choice.
+        if let Some(Continue::Job(selector)) = options.continuation.clone() {
+            return if options.dry_run {
+                cx.jobs.conversation_turn_check(&selector)
+            } else {
+                roomia_core::adapter::conversation_turn(room, &selector, task)
+            };
+        }
+    }
     let mut dry = options.dry_run.then(DryRun::default);
     // An invalid continuation still leaves a named target whose policy we can preview.
     let agents = match choose_agents(&cx, name, &mut options) {
@@ -805,6 +828,16 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         }
         result => result?,
     };
+    if options.conversation
+        && let Some(primary) = agents.first()
+    {
+        // `conversation = true` in the agent's routing table allows the back-and-forth (#249).
+        ensure!(
+            cx.settings.conversation(primary.name()),
+            "{} does not allow conversations; set conversation = true in its routing table",
+            primary.name()
+        );
+    }
     let read_cards = check_card_reads(&cx, &agents, &options)?;
     let budgets = Budgets::load(Some(room.path()));
     // A dry run reads only cached quota: a refresh may run a provider CLI.
@@ -1972,6 +2005,23 @@ fn start_job(
     // The list (or the shell_free reason) is kept only for a call that runs senior; an intern
     // or junior call ignores it.
     let senior = first.config.role.as_deref() == Some(Role::Operator.name());
+    // The conversation the job opens when this first turn finishes `done` (#249); the limit
+    // and the on-limit behaviour come from the agent's routing table.
+    let conversation = options
+        .conversation
+        .then(|| {
+            let name = first.instance_name();
+            anyhow::ensure!(
+                cx.settings.conversation(name),
+                "{name} does not allow conversations; set conversation = true in its routing table"
+            );
+            Ok::<_, anyhow::Error>(Conversation {
+                round_trips: 1,
+                limit: cx.settings.conversation_round_trips(name),
+                on_limit: cx.settings.conversation_on_limit(name),
+            })
+        })
+        .transpose()?;
     let submission = Submission {
         plan_task,
         outside_plan_reason,
@@ -1991,6 +2041,7 @@ fn start_job(
             role_downgraded: shell.role_downgraded.clone(),
             shell_undeclared: shell.shell_undeclared.clone(),
         },
+        conversation,
     };
     let result = if background || detached {
         // A sync call through the door is submit + wait: the job outlives a caller that dies
