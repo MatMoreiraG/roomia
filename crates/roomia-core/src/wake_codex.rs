@@ -345,7 +345,7 @@ mod tests {
     #[test]
     fn slow_child_is_ambiguous() {
         let dir = temp_dir("slow");
-        let script = write_script(&dir, "codex", "#!/bin/sh\nsleep 30\n");
+        let script = write_script(&dir, "codex", "#!/bin/sh\nwhile :; do :; done\n");
         let mut transport = CodexTransport::with_program(&script);
         transport.timeout = Duration::from_millis(300);
         let reg = registration("codex", Some(THREAD));
