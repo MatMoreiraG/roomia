@@ -3,9 +3,15 @@
 //! Owns one `Watcher` per room that has a live leader pane in this window, loads persisted state
 //! with `Watcher::load`, registers a leader only once its `leaders::Record` carries an exact
 //! provider session id (using `Registry::highest_generation + 1` as the monotonic launch
-//! generation and an empty endpoint in slice A), revokes by generation on every exit/close path,
-//! ticks with `EmptyTransports` (no client process started), and reconciles persisted
-//! registrations against `leaders::running_for` on app start.
+//! generation and an empty endpoint), revokes by generation on every exit/close path, ticks with
+//! the app's transport set (`CodexTransport` wired; other programs still unanswered), and
+//! reconciles persisted registrations against `leaders::running_for` on app start.
+//!
+//! A Codex leader has no session id at launch: `roomia lead` cannot pick one for a new session.
+//! Its thread UUID appears in the `session_meta` line of its rollout under the account's Codex
+//! sessions folder only after the first turn, so the pane stays [`BindState::Pending`] until
+//! [`wake_codex::find_thread`] binds the rollout whose working directory and start time match
+//! this launch — never the newest rollout on disk.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -23,18 +29,36 @@ use roomia_core::{
         self, DeliveryRecord, DeliveryState, LEADER_RECIPIENT, Registration, RegistrationError,
         Registry, Transport, Transports, Watcher,
     },
+    wake_codex::CodexTransport,
 };
 
 use super::existing;
 
-/// Empty wake transport table for slice A: no client adapter is wired yet, so `Watcher::tick`
-/// never starts a client process.
+/// Empty wake transport table kept for tests: no client process is started.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmptyTransports;
 
+#[cfg(test)]
 impl Transports for EmptyTransports {
     fn transport_for(&self, _program: &str) -> Option<&dyn Transport> {
         None
+    }
+}
+
+/// The app's wake transport set: Codex deliveries run `codex queue` through
+/// [`CodexTransport`]; programs without a wired adapter stay unanswered until their slice lands.
+#[derive(Default)]
+pub struct AppTransports {
+    codex: CodexTransport,
+}
+
+impl Transports for AppTransports {
+    fn transport_for(&self, program: &str) -> Option<&dyn Transport> {
+        match program {
+            "codex" => Some(&self.codex),
+            _ => None,
+        }
     }
 }
 
@@ -111,6 +135,39 @@ pub fn decide_registration(
     }
 }
 
+/// Outcome of one leader-pane registration attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindState {
+    /// Keep the pane's current generation: nothing registered and nothing pending (no matching
+    /// record, a superseded generation, or a program whose session id is simply absent).
+    Keep,
+    /// The provider session id is not bound yet; keep polling. A Codex leader learns its thread
+    /// id only after its first turn, so this is a visible pending state, not a silent skip.
+    Pending,
+    /// The pane is registered at this launch generation (newly or already present).
+    Bound(u64),
+}
+
+/// The exact provider session id `record` is bound to: its recorded `session`, or for Codex —
+/// whose record never learns the id of a new session — the thread id found in this launch's
+/// rollout (`wake_codex::find_thread` under the account's sessions folder, matched by the
+/// leader's working directory and a start not before the launch).
+fn bound_session_id(record: &leaders::Record) -> Option<String> {
+    if let Some(session) = record
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(session.to_owned());
+    }
+    if record.program != "codex" {
+        return None;
+    }
+    let sessions = roomia_core::wake_codex::sessions_dir(&record.account)?;
+    roomia_core::wake_codex::find_thread(&sessions, &record.workspace, record.started)
+}
+
 /// Returns the live leader record belonging to a terminal whose session owns `own_pids`.
 pub fn match_pane_record<'a>(
     running: &'a [leaders::Found],
@@ -131,8 +188,13 @@ pub fn match_pane_record<'a>(
 }
 
 /// Launch generations of active registrations in `registry` that have no matching live leader
-/// in `running` (same program and exact session id).
+/// in `running` (same program and exact session id; a Codex record matches through the thread
+/// id bound from its rollout, resolved once per record).
 pub fn dead_generations(registry: &Registry, running: &[leaders::Found]) -> Vec<u64> {
+    let sessions: Vec<Option<String>> = running
+        .iter()
+        .map(|found| bound_session_id(&found.record))
+        .collect();
     let mut dead = BTreeSet::new();
     for entry in registry.entries() {
         if entry.revoked {
@@ -143,10 +205,10 @@ pub fn dead_generations(registry: &Registry, running: &[leaders::Found]) -> Vec<
             .session_id
             .as_deref()
             .is_some_and(|session_id| {
-                running.iter().any(|found| {
+                running.iter().zip(&sessions).any(|(found, session)| {
                     found.liveness != Liveness::Gone
                         && found.record.program == entry.registration.program
-                        && found.record.session.as_deref() == Some(session_id)
+                        && session.as_deref() == Some(session_id)
                 })
             });
         if !alive {
@@ -157,21 +219,16 @@ pub fn dead_generations(registry: &Registry, running: &[leaders::Found]) -> Vec<
 }
 
 /// Launch generations of active registrations in `registry` matching `record` (same program and
-/// exact session id).
+/// exact session id, resolved through [`bound_session_id`] for Codex).
 pub fn matching_generations(registry: &Registry, record: &leaders::Record) -> Vec<u64> {
-    let Some(session_id) = record
-        .session
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    else {
+    let Some(session_id) = bound_session_id(record) else {
         return Vec::new();
     };
     let mut matched = BTreeSet::new();
     for entry in registry.entries() {
         if !entry.revoked
             && entry.registration.program == record.program
-            && entry.registration.session_id.as_deref() == Some(session_id)
+            && entry.registration.session_id.as_deref() == Some(session_id.as_str())
         {
             matched.insert(entry.registration.generation);
         }
@@ -211,9 +268,19 @@ pub fn should_run_tick(watcher: &Watcher, watermark: Watermark) -> bool {
 }
 
 /// Owns one `wake::Watcher` per room that has a live leader pane.
-#[derive(Default)]
 pub struct WakeHost {
     watchers: HashMap<PathBuf, Watcher>,
+    /// Transport set used by `tick_room`; tests swap in [`EmptyTransports`].
+    transports: Box<dyn Transports + Send>,
+}
+
+impl Default for WakeHost {
+    fn default() -> Self {
+        Self {
+            watchers: HashMap::new(),
+            transports: Box::new(AppTransports::default()),
+        }
+    }
 }
 
 impl WakeHost {
@@ -230,54 +297,84 @@ impl WakeHost {
         Ok(self.watchers.get_mut(room).expect("watcher just inserted"))
     }
 
-    /// Registers `record` for `room` once `record.session` carries an exact provider session id.
-    /// Does not load or touch `<room>/wake/` while `record.session` is absent.
+    /// Registers `record` for `room` once its exact provider session id is known: recorded on
+    /// the record, or bound for Codex from this launch's rollout. Returns [`BindState::Pending`]
+    /// while a Codex launch has no rollout yet (nothing is registered and nothing is delivered),
+    /// and does not load or touch `<room>/wake/` in that case.
     pub fn register_from_record(
         &mut self,
         room: &Path,
         record: &leaders::Record,
         current_generation: Option<u64>,
-    ) -> Result<Option<u64>> {
-        if record
+    ) -> Result<BindState> {
+        let has_session = record
             .session
             .as_deref()
             .map(str::trim)
-            .is_none_or(str::is_empty)
-        {
-            return Ok(current_generation);
-        }
+            .is_some_and(|id| !id.is_empty());
+        let bound;
+        let record = if has_session {
+            record
+        } else if record.program == "codex" {
+            // A launch already bound keeps its generation without rescanning the sessions
+            // folder: the rollout binding never changes for one launch.
+            if let Some(generation) = current_generation
+                && let Some(watcher) = self.watchers.get_mut(room)
+            {
+                watcher.reload()?;
+                let bound = watcher.registry().active(LEADER_RECIPIENT).is_some_and(|active| {
+                    active.generation == generation
+                        && active.program == record.program
+                        && active.session_id.is_some()
+                });
+                if bound {
+                    return Ok(BindState::Bound(generation));
+                }
+            }
+            let Some(thread) = bound_session_id(record) else {
+                return Ok(BindState::Pending);
+            };
+            bound = leaders::Record {
+                session: Some(thread),
+                ..record.clone()
+            };
+            &bound
+        } else {
+            return Ok(BindState::Keep);
+        };
         let watcher = self.ensure_watcher(room)?;
         watcher.reload()?;
         match decide_registration(room, record, current_generation, watcher.registry()) {
-            RegisterAction::WaitForSession | RegisterAction::Superseded => Ok(current_generation),
-            RegisterAction::AlreadyRegistered { generation } => Ok(Some(generation)),
+            RegisterAction::WaitForSession | RegisterAction::Superseded => Ok(BindState::Keep),
+            RegisterAction::AlreadyRegistered { generation } => Ok(BindState::Bound(generation)),
             RegisterAction::Register(registration) => {
                 let generation = registration.generation;
                 match watcher.register(registration) {
-                    Ok(()) => Ok(Some(generation)),
+                    Ok(()) => Ok(BindState::Bound(generation)),
                     Err(
                         RegistrationError::StaleGeneration { .. }
                         | RegistrationError::RevokedGeneration { .. },
-                    ) => Ok(current_generation),
+                    ) => Ok(BindState::Keep),
                     Err(error) => Err(error.into()),
                 }
             }
         }
     }
 
-    /// Looks up the live `leaders::Record` belonging to `pane_pid` in `room` and registers it if
-    /// its exact provider session id is present.
+    /// Looks up the live `leaders::Record` belonging to `pane_pid` in `room` and registers it.
+    /// A Codex record without a session id binds its thread id from this launch's rollout and
+    /// reports [`BindState::Pending`] until the first turn creates it.
     pub fn register_for_pane(
         &mut self,
         room: &Path,
         leaders_dir: &Path,
         pane_pid: u32,
         current_generation: Option<u64>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<BindState> {
         let own = existing::own_processes(&[pane_pid]);
         let running = leaders::running_for(leaders_dir, room);
         let Some(record) = match_pane_record(&running, &own) else {
-            return Ok(current_generation);
+            return Ok(BindState::Keep);
         };
         self.register_from_record(room, record, current_generation)
     }
@@ -316,9 +413,9 @@ impl WakeHost {
         self.watchers.clear();
     }
 
-    /// Runs one wake tick for `room` using `EmptyTransports`. Returns early before touching disk
-    /// when `room` has no watchable registration or open delivery, and skips `Watcher::tick`
-    /// when there is no unread mail and no open delivery.
+    /// Runs one wake tick for `room` with the host's transport set. Returns early before
+    /// touching disk when `room` has no watchable registration or open delivery, and skips
+    /// `Watcher::tick` when there is no unread mail and no open delivery.
     pub fn tick_room(&mut self, room: &Path, now: DateTime<Utc>) -> Result<Vec<DeliveryRecord>> {
         let Some(watcher) = self.watchers.get_mut(room) else {
             return Ok(Vec::new());
@@ -330,7 +427,7 @@ impl WakeHost {
         if !should_run_tick(watcher, watermark) {
             return Ok(Vec::new());
         }
-        watcher.tick(now, watermark, &EmptyTransports)
+        watcher.tick(now, watermark, self.transports.as_ref())
     }
 
     /// Ticks each room in `rooms`, returning any per-room errors without stopping the others.
@@ -406,7 +503,7 @@ impl WakeHostHandle {
         leaders_dir: &Path,
         pane_pid: u32,
         current_generation: Option<u64>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<BindState> {
         self.with_host(|host| {
             host.register_for_pane(room, leaders_dir, pane_pid, current_generation)
         })
@@ -721,6 +818,7 @@ mod tests {
         let room = tempfile::tempdir()?;
         let leaders_dir = tempfile::tempdir()?;
         let mut host = WakeHost::default();
+        host.transports = Box::new(EmptyTransports);
 
         // Reconciling a room with no wake/registry.json creates nothing on disk.
         assert!(
@@ -729,21 +827,27 @@ mod tests {
         );
         assert!(!wake::dir(room.path()).exists());
 
-        // A record without a session id does not create wake/ or register.
+        // A record without a session id does not create wake/ or register. A Codex record
+        // reports Pending (its thread id is still undiscovered); other programs keep waiting.
         let no_session = sample_record(room.path(), "codex", 10, 9, None);
         assert_eq!(
             host.register_from_record(room.path(), &no_session, None)?,
-            None
+            BindState::Pending
         );
         assert!(!wake::dir(room.path()).exists());
         assert!(host.tick_room(room.path(), sample_time())?.is_empty());
+        let other_pending = sample_record(room.path(), "opencode", 10, 9, None);
+        assert_eq!(
+            host.register_from_record(room.path(), &other_pending, None)?,
+            BindState::Keep
+        );
 
         // Claude registers when its record has a session id, yet has_watchable_work is false so
         // idle ticks do not touch mail/leader/ or create delivery records.
         let claude = sample_record(room.path(), "claude", 11, 9, Some("cl-1"));
         assert_eq!(
             host.register_from_record(room.path(), &claude, None)?,
-            Some(1)
+            BindState::Bound(1)
         );
         assert!(!has_watchable_work(host.watcher(room.path()).unwrap()));
         assert!(host.tick_room(room.path(), sample_time())?.is_empty());
@@ -757,7 +861,7 @@ mod tests {
         let codex = sample_record(room.path(), "codex", 12, 9, Some("cx-1"));
         assert_eq!(
             host.register_from_record(room.path(), &codex, None)?,
-            Some(2)
+            BindState::Bound(2)
         );
         assert!(has_watchable_work(host.watcher(room.path()).unwrap()));
 
@@ -765,8 +869,8 @@ mod tests {
         assert!(host.tick_room(room.path(), sample_time())?.is_empty());
         assert!(!wake::records_path(room.path()).exists());
 
-        // With unread mail, tick_room runs Watcher::tick with EmptyTransports (no client process
-        // started) and records the attempt in deliveries.json.
+        // With unread mail, tick_room runs Watcher::tick with the host's transports (here
+        // EmptyTransports, so no client process is started) and records the attempt.
         leader_mail::open(room.path())?.deliver(Envelope::new("1 job finished"))?;
         let attempted = host.tick_room(room.path(), sample_time())?;
         assert_eq!(attempted.len(), 1);
@@ -782,6 +886,84 @@ mod tests {
         let persisted = Registry::load(room.path())?;
         assert!(persisted.active(LEADER_RECIPIENT).is_none());
         assert_eq!(persisted.highest_generation(), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn codex_leader_stays_pending_until_its_rollout_binds_the_thread() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let codex_home = tempfile::tempdir()?;
+        let sessions = codex_home.path().join("sessions");
+        // The built-in codex account's sessions folder, pointed at the fake home.
+        unsafe { std::env::set_var("ROOMIA_PRIMARY_CODEX_DIR", codex_home.path()) };
+
+        let mut host = WakeHost::default();
+        host.transports = Box::new(EmptyTransports);
+        let mut record = sample_record(room.path(), "codex", 10, 9, None);
+        record.started = Utc::now() - chrono::Duration::minutes(10);
+
+        let write_rollout = |id: &str, cwd: &Path, started: DateTime<Utc>| {
+            let dir = sessions.join("2026/12/21");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join(format!("rollout-{}-{id}.jsonl", started.format("%Y-%m-%dT%H-%M-%S"))),
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"timestamp\":\"{}\",\"cwd\":\"{}\"}}}}\n",
+                    started.to_rfc3339(),
+                    cwd.display()
+                ),
+            )?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        // Rollouts that cannot be this launch: another working directory, and one started
+        // before the launch. The pane stays pending and wake/ is never touched.
+        write_rollout("other-cwd", &room.path().join("elsewhere"), Utc::now())?;
+        write_rollout(
+            "too-early",
+            room.path(),
+            record.started - chrono::Duration::hours(1),
+        )?;
+        assert_eq!(
+            host.register_from_record(room.path(), &record, None)?,
+            BindState::Pending
+        );
+        assert!(!wake::dir(room.path()).exists());
+        assert_eq!(
+            host.register_from_record(room.path(), &record, None)?,
+            BindState::Pending
+        );
+
+        // The first turn's rollout binds this launch's thread id, matched by working directory
+        // and start time — not merely the newest rollout.
+        write_rollout(
+            "11111111-2222-3333-4444-555555555555",
+            room.path(),
+            Utc::now(),
+        )?;
+        assert_eq!(
+            host.register_from_record(room.path(), &record, None)?,
+            BindState::Bound(1)
+        );
+        let watcher = host.watcher(room.path()).expect("watcher registered");
+        let active = watcher.registry().active(LEADER_RECIPIENT).unwrap();
+        assert_eq!(
+            active.session_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+
+        // The record still has no session id, yet generation matching and liveness resolve
+        // through the bound thread id: the live leader keeps its registration and the end
+        // paths can revoke it.
+        assert_eq!(matching_generations(watcher.registry(), &record), vec![1]);
+        let live = found(record.clone(), Liveness::Running);
+        assert!(dead_generations(watcher.registry(), &[live]).is_empty());
+        assert_eq!(
+            host.register_from_record(room.path(), &record, Some(1))?,
+            BindState::Bound(1)
+        );
+
+        unsafe { std::env::remove_var("ROOMIA_PRIMARY_CODEX_DIR") };
         Ok(())
     }
 }

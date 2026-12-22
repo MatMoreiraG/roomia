@@ -7,12 +7,16 @@
 //! or printed; error reasons carry only the child's first stderr line.
 
 use std::{
-    io::Read,
-    path::PathBuf,
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde_json::Value;
 
 use crate::wake::{Accepted, Error, Registration, Transport};
 
@@ -132,6 +136,91 @@ impl Transport for CodexTransport {
             ))
         }
     }
+}
+
+/// The `sessions` folder of the Codex account `account` leads as (`roomia lead ACCOUNT`).
+///
+/// A registered account runs with `CODEX_HOME` at its interactive directory
+/// (`accounts::Account::interactive_dir`, the same choice `roomia lead` makes), so its
+/// rollouts live under `<dir>/sessions`; the built-in `codex` lead runs on the primary login
+/// and reads `quota::codex_sessions`. `None` when `account` is not a Codex lead account.
+pub fn sessions_dir(account: &str) -> Option<PathBuf> {
+    if let Ok(Some(found)) = crate::accounts::find(account) {
+        return (found.service == "codex")
+            .then(|| found.interactive_dir())
+            .flatten()
+            .map(|dir| dir.join("sessions"));
+    }
+    (account == "codex")
+        .then(|| roomia_platform::dirs::home().map(|home| crate::quota::codex_sessions(&home)))
+        .flatten()
+}
+
+/// The Codex thread id of the session this launch started, read from the `session_meta` line
+/// of its rollout under `sessions` (the account's sessions folder, see [`sessions_dir`]).
+///
+/// A rollout binds only when its `payload.cwd` is `cwd` (the leader's working directory) and
+/// its start time is not before `since` (the leader record's `started`); the start comes from
+/// `payload.timestamp`, the line's own `timestamp`, or the `rollout-<stamp>-*.jsonl` name, in
+/// that order. When several rollouts qualify the earliest start wins: it is the first turn of
+/// this launch. `None` while no rollout proves the binding; never falls back to the newest
+/// rollout.
+pub fn find_thread(sessions: &Path, cwd: &Path, since: DateTime<Utc>) -> Option<String> {
+    let mut files = Vec::new();
+    crate::quota::rollouts(sessions, &mut files);
+    let cwd = canonical_dir(cwd);
+    let mut found: Option<(DateTime<Utc>, String)> = None;
+    for (modified, path) in files {
+        // A rollout untouched since before the launch cannot hold this launch's session.
+        if DateTime::<Utc>::from(modified) < since {
+            continue;
+        }
+        let Some((id, started, meta_cwd)) = session_meta(&path) else {
+            continue;
+        };
+        if started < since || canonical_dir(&meta_cwd) != cwd {
+            continue;
+        }
+        if found.as_ref().is_none_or(|(best, _)| started < *best) {
+            found = Some((started, id));
+        }
+    }
+    found.map(|(_, id)| id)
+}
+
+/// The `(thread id, start, cwd)` of a rollout's first `session_meta` line.
+fn session_meta(path: &Path) -> Option<(String, DateTime<Utc>, PathBuf)> {
+    let file = File::open(path).ok()?;
+    let mut line = String::new();
+    BufReader::new(file).read_line(&mut line).ok()?;
+    let meta: Value = serde_json::from_str(line.trim()).ok()?;
+    if meta["type"] != "session_meta" {
+        return None;
+    }
+    let payload = &meta["payload"];
+    let id = payload["id"].as_str()?.to_owned();
+    let started = crate::quota::timestamp(&payload["timestamp"])
+        .or_else(|| crate::quota::timestamp(&meta["timestamp"]))
+        .or_else(|| file_name_start(path))?;
+    let cwd = payload["cwd"].as_str().map(PathBuf::from)?;
+    Some((id, started, cwd))
+}
+
+/// The creation stamp in a `rollout-YYYY-MM-DDTHH-MM-SS-*.jsonl` file name (UTC), used when the
+/// `session_meta` line carries no timestamp.
+fn file_name_start(path: &Path) -> Option<DateTime<Utc>> {
+    let name = path.file_name()?.to_str()?;
+    let stamp = name
+        .strip_prefix("rollout-")?
+        .strip_suffix(".jsonl")?
+        .get(..19)?;
+    NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S")
+        .ok()
+        .map(|time| time.and_utc())
+}
+
+fn canonical_dir(path: &Path) -> PathBuf {
+    roomia_platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// Reads a piped child stream to EOF on a helper thread so a chatty child cannot deadlock
@@ -277,5 +366,95 @@ mod tests {
             transport.deliver(&reg, "d", TEXT),
             Err(Error::Permanent(_))
         ));
+    }
+
+    fn rollout(dir: &Path, stamp: &str, id: &str, meta: &str) -> PathBuf {
+        let path = dir.join(format!("sessions/2026/12/21/rollout-{stamp}-{id}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("{meta}\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn find_thread_binds_this_launch_and_never_the_newest_rollout() {
+        let dir = temp_dir("find");
+        let sessions = dir.join("sessions");
+        let cwd = dir.join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        // `since` is the launch time; rollout starts and file names are placed around it.
+        let since = Utc::now() - chrono::Duration::hours(1);
+        let at = |offset: chrono::Duration| (since + offset).to_rfc3339();
+        let stamp =
+            |offset: chrono::Duration| (since + offset).format("%Y-%m-%dT%H-%M-%S").to_string();
+        let meta = |id: &str, cwd: &Path, at: &str| {
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"timestamp\":\"{at}\",\"cwd\":\"{}\"}}}}",
+                cwd.display()
+            )
+        };
+
+        // Two rollouts that cannot be this launch: one in another working directory, one
+        // started before the launch. Neither may be picked even though they are newest.
+        rollout(
+            &dir,
+            &stamp(chrono::Duration::minutes(30)),
+            "other-cwd",
+            &meta(
+                "11111111-0000-0000-0000-000000000001",
+                &dir.join("elsewhere"),
+                &at(chrono::Duration::minutes(30)),
+            ),
+        );
+        rollout(
+            &dir,
+            &stamp(chrono::Duration::minutes(-30)),
+            "too-early",
+            &meta(
+                "11111111-0000-0000-0000-000000000002",
+                &cwd,
+                &at(chrono::Duration::minutes(-30)),
+            ),
+        );
+        assert_eq!(find_thread(&sessions, &cwd, since), None);
+
+        // This launch's first turn writes its rollout after `since`; an older same-cwd
+        // rollout does not shadow it.
+        rollout(
+            &dir,
+            &stamp(chrono::Duration::minutes(-60)),
+            "old-same-cwd",
+            &meta(
+                "11111111-0000-0000-0000-000000000003",
+                &cwd,
+                &at(chrono::Duration::minutes(-60)),
+            ),
+        );
+        assert_eq!(find_thread(&sessions, &cwd, since), None);
+        rollout(
+            &dir,
+            &stamp(chrono::Duration::minutes(30)),
+            THREAD,
+            &meta(THREAD, &cwd, &at(chrono::Duration::minutes(30))),
+        );
+        assert_eq!(find_thread(&sessions, &cwd, since), Some(THREAD.to_owned()));
+
+        // Without payload timestamps the rollout file name still proves the start.
+        let stamped = dir.join(format!(
+            "sessions-nostamp/2026/12/21/rollout-{}-no-stamp.jsonl",
+            stamp(chrono::Duration::minutes(45))
+        ));
+        fs::create_dir_all(stamped.parent().unwrap()).unwrap();
+        fs::write(
+            &stamped,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"no-stamp\",\"cwd\":\"{}\"}}}}\n",
+                cwd.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            find_thread(&dir.join("sessions-nostamp"), &cwd, since),
+            Some("no-stamp".to_owned())
+        );
     }
 }

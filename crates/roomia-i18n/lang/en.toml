@@ -89,6 +89,7 @@
 "center.unread_suffix" = " · {count} unread"
 "center.waiting_for_data" = "waiting for data"
 "center.waiting_handoff" = "Waiting for {account}'s handoff..."
+"center.wake_pending" = "wake pending"
 "center.yes" = "yes"
 "chat.activity.denied" = "Denied: {command}"
 "chat.activity.failed" = "Failed: {verb} {text}"

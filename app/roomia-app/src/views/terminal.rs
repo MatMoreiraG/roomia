@@ -36,6 +36,7 @@ use crate::{
         leader_status::LeaderStatus,
         room::{Leader, RoomDetails},
         settings::ms,
+        wake::BindState,
     },
     theme::{Color, CursorShape, Theme},
 };
@@ -187,6 +188,9 @@ pub struct LeaderPane {
     pub exit: Option<Exit>,
     /// Monotonic wake launch generation assigned when this pane registered.
     pub wake_generation: Option<u64>,
+    /// The leader's provider session id is not bound yet (a Codex launch before its first
+    /// turn); the pane keeps polling and shows a pending marker until it binds.
+    pub wake_pending: bool,
     pub status_record: Option<StatusRecord>,
     pub status: Option<LeaderStatus>,
     _events: Subscription,
@@ -471,6 +475,7 @@ impl RoomiaApp {
                 }
                 if let Some(pane) = this.leaders.get_mut(&path) {
                     pane.wake_generation = None;
+                    pane.wake_pending = false;
                 }
                 if let Some(switch) = this.switching.remove(&path) {
                     let args = leader::handoff_args(&switch.to.program);
@@ -530,6 +535,7 @@ impl RoomiaApp {
                 && let Some(pane) = this.leaders.get_mut(&key)
             {
                 let generation = pane.wake_generation.take();
+                pane.wake_pending = false;
                 pane.exit = Some(exit.clone());
                 pane.status_record = None;
                 pane.status = None;
@@ -550,6 +556,7 @@ impl RoomiaApp {
                 program,
                 exit: None,
                 wake_generation: None,
+                wake_pending: false,
                 status_record: Some(status_record),
                 status: None,
                 _events: events,
@@ -573,14 +580,14 @@ impl RoomiaApp {
         let room = room.to_owned();
         let wake = self.wake.clone();
         cx.spawn(async move |this, cx| {
-            let registered = cx
+            let synced = cx
                 .background_executor()
                 .spawn(async move {
                     let Ok(dir) = roomia_core::leaders::directory() else {
                         return None;
                     };
                     match wake.register_for_pane(&room, &dir, pid, current_generation) {
-                        Ok(generation) => generation.map(|generation| (room, generation)),
+                        Ok(state) => Some((room, pid, state)),
                         Err(error) => {
                             eprintln!("wake register {}: {error:#}", room.display());
                             None
@@ -588,13 +595,42 @@ impl RoomiaApp {
                     }
                 })
                 .await;
-            if let Some((room, generation)) = registered {
+            if let Some((room, pid, state)) = synced {
                 let _ = this.update(cx, |app, cx| {
-                    app.apply_wake_generation(&room, pid, generation, cx);
+                    app.apply_wake_bind(&room, pid, state, cx);
                 });
             }
         })
         .detach();
+    }
+
+    /// Applies one registration attempt's outcome to the pane: a bound generation, or the
+    /// visible pending marker while a Codex launch waits for its rollout.
+    pub(super) fn apply_wake_bind(
+        &mut self,
+        room: &Path,
+        pid: u32,
+        state: BindState,
+        cx: &mut Context<Self>,
+    ) {
+        match state {
+            BindState::Bound(generation) => {
+                self.apply_wake_generation(room, pid, generation, cx);
+            }
+            BindState::Pending => self.mark_wake_pending(room, pid, cx),
+            BindState::Keep => {}
+        }
+    }
+
+    pub(super) fn mark_wake_pending(&mut self, room: &Path, pid: u32, cx: &mut Context<Self>) {
+        if let Some(pane) = self.leaders.get_mut(room)
+            && pane.live()
+            && pane.pid == Some(pid)
+            && !pane.wake_pending
+        {
+            pane.wake_pending = true;
+            cx.notify();
+        }
     }
 
     pub(super) fn apply_wake_generation(
@@ -610,6 +646,7 @@ impl RoomiaApp {
             && pane.pid == Some(pid)
         {
             pane.wake_generation = Some(generation);
+            pane.wake_pending = false;
         } else {
             // The pane exited, closed or was replaced while registration ran off-thread.
             self.revoke_wake_async(room, generation, cx);

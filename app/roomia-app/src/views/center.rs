@@ -163,6 +163,9 @@ mod words {
             "leader running elsewhere",
         )
     }
+    pub fn wake_pending() -> &'static str {
+        t("center.wake_pending", "wake pending")
+    }
     pub fn leader_exit(exit: &str) -> String {
         t("center.leader_exit", "leader {exit}").replace("{exit}", exit)
     }
@@ -816,6 +819,7 @@ impl RoomiaApp {
                         Ok(()) => {
                             if let Some(pane) = this.leaders.get_mut(&room) {
                                 pane.wake_generation = None;
+                                pane.wake_pending = false;
                             }
                             this.center.close_prompt = None;
                             this.close_pane(&room, window, cx);
@@ -1945,6 +1949,14 @@ impl RoomiaApp {
             .map(|el| {
                 if let Some(pane) = terminal.filter(|pane| pane.live()) {
                     el.child(leader_status(&theme, pane.status.as_ref()))
+                        .when(pane.wake_pending, |el| {
+                            el.child(pill(
+                                &theme,
+                                words::wake_pending(),
+                                c.muted,
+                                c.muted.alpha(theme.opacity.pill_soft),
+                            ))
+                        })
                 } else if elsewhere {
                     el.child(pill(
                         &theme,
