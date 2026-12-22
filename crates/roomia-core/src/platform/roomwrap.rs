@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use super::{HomeMounts, SandboxHome, SandboxPolicy};
+use super::{HomeMounts, SandboxHome, SandboxPolicy, program_folders};
 use crate::roles::{Action, EditScope};
 
 /// roomwrap's own name for the grants roomia's runs share.
@@ -157,7 +157,7 @@ pub(super) fn prepare_sandbox(
 ) -> Result<impl FnOnce(Command) -> Command> {
     let roomwrap = roomwrap()?;
     let mounts = sandbox_args(room, workspace, policy, home, &writable_dirs()?)?;
-    ensure_programs_stay_read_only(&roomwrap, &mounts)?;
+    program_folders::ensure_stay_read_only(&roomwrap, mounts.options())?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd| wrap(&roomwrap, &mounts, cmd))
 }
@@ -168,7 +168,7 @@ pub(super) fn prepare_test_sandbox(
 ) -> Result<impl Fn(Command) -> Command + use<>> {
     let roomwrap = roomwrap()?;
     let mounts = test_sandbox_args(checkout, home)?;
-    ensure_programs_stay_read_only(&roomwrap, &mounts)?;
+    program_folders::ensure_stay_read_only(&roomwrap, mounts.options())?;
     probe(&roomwrap, &mounts)?;
     Ok(move |cmd: Command| {
         let mut mounts = mounts.clone();
@@ -178,37 +178,6 @@ pub(super) fn prepare_test_sandbox(
         }
         wrap(&roomwrap, &mounts, cmd)
     })
-}
-
-/// The folders roomia runs programs from outside the sandbox (its own, roomwrap's, Git's and every
-/// install folder searched, see `roomia_platform::programs`) must not be writable from inside: a
-/// program put there would run outside the sandbox on the next call. A folder that doesn't exist
-/// yet counts by the nearest one above it, where it could be made.
-fn ensure_programs_stay_read_only(roomwrap: &Path, mounts: &Mounts) -> Result<()> {
-    let own = std::env::current_exe()?;
-    let git = roomia_platform::programs::git_path();
-    let beside = [Some(own.as_path()), Some(roomwrap), git.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter_map(|program| program.parent().map(Path::to_path_buf));
-    for dir in roomia_platform::programs::install_dirs()
-        .into_iter()
-        .chain(beside)
-    {
-        let Some(dir) = dir
-            .ancestors()
-            .find_map(|dir| roomia_platform::fs::canonicalize(dir).ok())
-        else {
-            continue;
-        };
-        ensure!(
-            rule_at(&mounts.args, &dir) != Some("rw"),
-            "{} would be writable inside the sandbox, so a program put there could run outside it \
-             on the next call; run roomia from a folder the call can't write",
-            dir.display()
-        );
-    }
-    Ok(())
 }
 
 /// Run the sandbox once with the same options before handing it the real command, so a setup
@@ -251,6 +220,10 @@ impl Mounts {
     fn hide(&mut self, path: &Path) {
         self.args.push("--tmpfs".into());
         self.args.push(path.into());
+    }
+
+    fn options(&self) -> impl Iterator<Item = &OsStr> {
+        self.args.iter().map(OsString::as_os_str)
     }
 }
 
@@ -662,28 +635,12 @@ pub(crate) fn sandbox_args(
 
 /// The rule roomwrap applies at `path`, by the options in `args`: the last bind or hide that
 /// covers it, as in bwrap.
+#[cfg(test)]
 fn rule_at(args: &[OsString], path: &Path) -> Option<&'static str> {
-    let mut rule: Option<&'static str> = None;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let (flag, target): (&'static str, Option<&OsString>) = match arg.to_str() {
-            Some("--bind") => ("rw", iter.nth(1)),
-            Some("--ro-bind") => ("ro", iter.nth(1)),
-            Some("--tmpfs") => ("hidden", iter.next()),
-            Some("--profile" | "--chdir") => {
-                iter.next();
-                continue;
-            }
-            _ => continue,
-        };
-        let Some(target) = target else {
-            break;
-        };
-        if path.starts_with(Path::new(target)) {
-            rule = Some(flag);
-        }
-    }
-    rule
+    program_folders::mount_rules(args.iter().map(OsString::as_os_str))
+        .into_iter()
+        .rfind(|(_, target)| path.starts_with(target))
+        .map(|(rule, _)| rule)
 }
 
 #[cfg(test)]
@@ -700,10 +657,10 @@ mod tests {
         for roomwrap in [dir.join(os::BINARY), dir.join("later/bin").join(os::BINARY)] {
             let mut mounts = Mounts::new();
             mounts.bind("--bind", &dir);
-            assert!(ensure_programs_stay_read_only(&roomwrap, &mounts).is_err());
+            assert!(program_folders::ensure_stay_read_only(&roomwrap, mounts.options()).is_err());
             let mut mounts = Mounts::new();
             mounts.bind("--ro-bind", &dir);
-            ensure_programs_stay_read_only(&roomwrap, &mounts)?;
+            program_folders::ensure_stay_read_only(&roomwrap, mounts.options())?;
         }
         Ok(())
     }
