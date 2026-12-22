@@ -13,7 +13,7 @@ use nix::{
     unistd::Pid,
 };
 
-use super::{HomeMounts, Platform, SandboxHome, SandboxPolicy};
+use super::{HomeMounts, Platform, SandboxHome, SandboxPolicy, program_folders};
 use crate::{
     roles::{Action, EditScope},
     settings::BuildScratch,
@@ -175,8 +175,13 @@ pub(super) fn prepare_sandbox(
     home: HomeMounts<'_>,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
+    let mounts = writable_dirs()
+        .and_then(|dirs| sandbox_command(room, workspace, policy, home, &dirs))
+        .map_err(|error| {
+            program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
+        })?;
+    program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     // Probe with identical mounts before handing bwrap any worker arguments.
-    let mounts = sandbox_command(room, workspace, policy, home, &writable_dirs()?)?;
     let mut probe = Command::new(BWRAP);
     probe.args(mounts.get_args()).args(["--", "/bin/true"]);
     probe_sandbox(probe)?;
@@ -188,6 +193,7 @@ pub(super) fn prepare_test_sandbox(
     home: HomeMounts<'_>,
 ) -> Result<impl Fn(Command) -> Command + use<>> {
     let mounts = test_sandbox_command(checkout, home)?;
+    program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     let sandbox = move |cmd| wrap_test(&mounts, cmd);
     let mut probe = Command::new("/bin/true");
     probe.current_dir(checkout);
@@ -2210,6 +2216,144 @@ mod tests {
         assert!(cmd.get_envs().any(
             |(key, value)| key == "OPENCODE_CONFIG_CONTENT" && value.is_some_and(|v| v == "{}")
         ));
+        Ok(())
+    }
+
+    /// Issue #307: a program folder the sandbox could write is refused, as roomwrap does. The
+    /// tests put `bwrap` in the folder they check; the real program folders are checked too.
+    #[test]
+    fn a_writable_program_folder_is_refused() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = crate::sandbox_fixture_dir()?;
+        let base = roomia_platform::fs::canonicalize(fixture.path())?;
+        let home = base.join("home");
+        let tools = home.join(".local/bin");
+        let inside = tools.join("project");
+        let sibling = home.join(".local/bin-old");
+        let project = home.join("project");
+        let outside = base.join("outside");
+        for dir in [&inside, &sibling, &project, &outside] {
+            fs::create_dir_all(dir)?;
+        }
+        let home_link = base.join("home-link");
+        symlink(&home, &home_link)?;
+        let tools_link = base.join("tools-link");
+        symlink(&tools, &tools_link)?;
+        let profile = home.join("profile");
+        symlink(&outside, &profile)?;
+
+        let room = base.join("room");
+        let check = |tools: &Path, workspace: &Path, writable: &[PathBuf]| {
+            let mounts = sandbox_command(
+                &room,
+                workspace,
+                SandboxPolicy {
+                    routing: &room.join("routing.toml"),
+                    role: None,
+                    hooks: None,
+                    bus: None,
+                    native: false,
+                },
+                HomeMounts {
+                    home: &base,
+                    mode: SandboxHome::Real,
+                    hide: &[],
+                },
+                writable,
+            )?;
+            program_folders::ensure_stay_read_only(&tools.join("bwrap"), mounts.get_args())
+        };
+
+        for (tools, workspace) in [
+            // The workspace holds the folder, is the folder, or is in it.
+            (&tools, &home),
+            (&tools, &tools),
+            (&tools, &inside),
+            // The folder doesn't exist yet and could be made.
+            (&home.join("later/bin"), &home),
+            // Either one is named by a link.
+            (&tools, &home_link),
+            (&tools_link, &home),
+            // The folder is elsewhere, but the link to it could be replaced.
+            (&profile, &home),
+        ] {
+            let error = check(tools, workspace, &[])
+                .expect_err("a writable program folder")
+                .to_string();
+            assert!(error.contains(&tools.display().to_string()), "{error}");
+            assert!(error.contains("outside the sandbox"), "{error}");
+        }
+        // A provider's own writable folder counts like the workspace.
+        assert!(check(&tools, &project, std::slice::from_ref(&home)).is_err());
+
+        for workspace in [&project, &sibling] {
+            check(&tools, workspace, &[])?;
+            check(&tools_link, workspace, &[])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_mount_over_a_program_folder_decides() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let base = roomia_platform::fs::canonicalize(fixture.path())?;
+        let tools = base.join("bin");
+        fs::create_dir(&tools)?;
+        let check = |mounts: &[(&str, &Path)]| {
+            // The provider's own sandbox: its writable root alone refuses nothing.
+            let mut wrapper = sandbox_root(true, true, BuildScratch::Disk);
+            for (flag, path) in mounts {
+                wrapper.arg(flag).arg(path);
+                if *flag != "--tmpfs" {
+                    wrapper.arg(path);
+                }
+            }
+            program_folders::ensure_stay_read_only(&tools.join("bwrap"), wrapper.get_args())
+        };
+        check(&[])?;
+        check(&[("--bind", &base), ("--ro-bind", &tools)])?;
+        check(&[("--bind", &base), ("--tmpfs", &tools)])?;
+        assert!(check(&[("--ro-bind", &tools), ("--bind", &base)]).is_err());
+        Ok(())
+    }
+
+    /// Both ways to a sandbox check the folder roomia itself (here, the test) runs from, before
+    /// they start bubblewrap.
+    #[test]
+    fn sandboxes_that_could_replace_roomia_are_refused() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let base = roomia_platform::fs::canonicalize(fixture.path())?;
+        let exe = roomia_platform::fs::canonicalize(std::env::current_exe()?)?;
+        let own = exe.parent().context("the test's folder")?;
+        let home = || HomeMounts {
+            home: &base,
+            mode: SandboxHome::Real,
+            hide: &[],
+        };
+        let room = base.join("room");
+        let routing = room.join("routing.toml");
+        let call = prepare_sandbox(
+            &room,
+            own,
+            SandboxPolicy {
+                routing: &routing,
+                role: None,
+                hooks: None,
+                bus: None,
+                native: false,
+            },
+            home(),
+            || Ok(Vec::new()),
+        );
+        let test = prepare_test_sandbox(own, home());
+        for error in [call.err(), test.err()] {
+            let error = error.context("the sandbox was not refused")?;
+            assert!(error.is::<program_folders::Refused>(), "{error:#}");
+            let error = error.to_string();
+            assert!(error.contains(&own.display().to_string()), "{error}");
+            assert!(error.contains("outside the sandbox"), "{error}");
+        }
         Ok(())
     }
 
