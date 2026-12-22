@@ -2163,6 +2163,7 @@ fn submit(
 
 /// The backlog worker's call through the door: a sync, unattended call (no ask card, no unread
 /// lock) that returns the agent and the turn the worker records, as its inline loop does.
+#[cfg(target_os = "linux")]
 pub fn worker_call(
     room: &Room,
     agent: &str,

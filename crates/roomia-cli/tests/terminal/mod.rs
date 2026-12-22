@@ -1,9 +1,11 @@
+#[cfg(unix)]
 use std::{
     fs,
     io::Write,
     process::{Command, Stdio},
 };
 
+#[cfg(unix)]
 use anyhow::{Context, Result};
 
 #[cfg(unix)]

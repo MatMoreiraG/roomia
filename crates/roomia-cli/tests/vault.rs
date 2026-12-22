@@ -5,12 +5,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use roomia_core::{
-    TestStateHome,
-    jobs::Jobs,
-    room::Room,
-    vault::{garden, note::Note},
-};
+#[cfg(target_os = "linux")]
+use roomia_core::vault::garden;
+use roomia_core::{TestStateHome, jobs::Jobs, room::Room, vault::note::Note};
 use serde_json::Value;
 
 /// A fixture project with `src/lib.rs` and a room at `.roomia`.

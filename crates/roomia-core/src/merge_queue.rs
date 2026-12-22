@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use serde_json::json;
 
 use crate::{

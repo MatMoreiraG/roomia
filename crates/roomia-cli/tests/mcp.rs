@@ -11,9 +11,9 @@ mod job_channel;
 mod terminal;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use roomia_core::{
-    TestStateHome, call_approval, roles::SENIOR_DEFAULT, room::Room, test_fixture_dir,
-};
+#[cfg(unix)]
+use roomia_core::roles::SENIOR_DEFAULT;
+use roomia_core::{TestStateHome, call_approval, room::Room, test_fixture_dir};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use terminal::terminal_output;
@@ -350,6 +350,7 @@ fn transcript(room: &Room, path: &Path, lines: &[Value], malformed: bool) -> Res
 
 /// Replaces the room.toml of a room made by `Room::init_with_workspace` with one that keeps its
 /// workspace and sets `[workspace] worktrees = false`.
+#[cfg(unix)]
 fn share_the_checkout(room: &Room) -> Result<()> {
     fs::write(
         room.path().join("room.toml"),
@@ -6952,6 +6953,7 @@ fn read_only_jobs_run_while_a_writer_holds_the_workspace() -> Result<()> {
 
 /// Answers the first role request a leader's call files in `room`, as the user does in the app.
 /// Returns the request that was answered.
+#[cfg(unix)]
 fn answer_role_request(
     room: &Path,
     answer: call_approval::Answer,

@@ -1325,6 +1325,7 @@ mod tests {
         Ok((result, log, elapsed))
     }
 
+    #[cfg(target_os = "linux")]
     const STOPPED: &str = "stopped its process group and kept the result";
 
     #[cfg(target_os = "linux")]

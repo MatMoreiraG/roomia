@@ -38,7 +38,7 @@ pub(crate) use opencode::{
 
 pub(crate) use cursor::record_cursor_limit;
 pub use cursor::{read_cursor, refresh_cursor, refresh_cursor_forced};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use cursor::{read_cursor_in, record_cursor_limit_in};
 pub use devin::{read_devin, refresh_devin, refresh_devin_forced};
 
