@@ -4005,7 +4005,10 @@ mod tests {
             graph.show();
             let deadline = Instant::now() + Duration::from_secs(120);
             while graph.advance(Instant::now()) || graph.positions().is_empty() {
-                assert!(Instant::now() < deadline, "{profile}: physics never settled");
+                assert!(
+                    Instant::now() < deadline,
+                    "{profile}: physics never settled"
+                );
                 std::thread::sleep(Duration::from_millis(15));
             }
             graph.hide();
