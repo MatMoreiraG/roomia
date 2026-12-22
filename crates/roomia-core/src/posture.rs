@@ -694,7 +694,14 @@ where
 
 /// Window usage, configured thresholds, and reset times.
 fn windows(account: &Account, now: DateTime<Utc>) -> String {
+    // An OpenCode `Free` window with no reading says unknown (`?`): its provider may still be
+    // out of credits, so it is not collapsed to `free`.
     if account.free
+        && !account
+            .quota
+            .windows
+            .iter()
+            .any(|w| w.name == "Free" || w.name.starts_with("Free ("))
         && account
             .quota
             .windows
@@ -905,6 +912,9 @@ mod tests {
             windows(&account, now()),
             "free (nvidia) 1.2M today, free (groq) ?"
         );
+        // With no reading at all, a provider is unknown, never just `free`.
+        account.quota.windows = vec![window("Free (groq)")];
+        assert_eq!(windows(&account, now()), "free (groq) ?");
     }
 
     fn window(name: &str, used: f32, resets_in: TimeDelta) -> Window {
