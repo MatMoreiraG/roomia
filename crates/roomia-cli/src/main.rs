@@ -233,6 +233,11 @@ enum Action {
         /// without it.
         #[arg(long)]
         effort_reason: Option<String>,
+        /// One or two lines explaining why a timeout longer than the role's default time limit
+        /// (15m for intern, 60m for junior and senior) is needed. Opens a 60 s approval card in
+        /// the Roomia app; refused without it.
+        #[arg(long)]
+        caps_reason: Option<String>,
         /// Use a model missing from the provider cache. Room-configured model lists still apply.
         #[arg(long)]
         allow_unknown_model: bool,
@@ -262,7 +267,8 @@ enum Action {
         /// reply footer and the job's session note is filed with `report: off`.
         #[arg(long)]
         no_report: bool,
-        /// Stop the call after this long without CLI output.
+        /// Stop the call after this long without CLI output. Longer than the role's default
+        /// time limit (15m for intern, 60m for junior and senior) needs --caps-reason.
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
         timeout: Option<Duration>,
         /// File or folder the job is to write. Repeatable. New files in a job checkout are
@@ -1818,6 +1824,7 @@ fn run(
             model_reason,
             role_reason,
             effort_reason,
+            caps_reason,
             allow_unknown_model,
             role,
             effort,
@@ -1848,6 +1855,7 @@ fn run(
             model_reason,
             role_reason,
             effort_reason,
+            caps_reason,
             allow_unknown_model,
             role,
             effort,
@@ -3116,6 +3124,7 @@ fn call_command(
     model_reason: Option<String>,
     role_reason: Option<String>,
     effort_reason: Option<String>,
+    caps_reason: Option<String>,
     allow_unknown_model: bool,
     role: Option<String>,
     effort: Option<String>,
@@ -3176,6 +3185,7 @@ fn call_command(
             model_reason,
             role_reason,
             effort_reason,
+            caps_reason,
             allow_unknown_model,
             role,
             effort,

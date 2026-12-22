@@ -4,9 +4,9 @@
 //! and writes the user's answer into the same file. Nothing else answers: no terminal prompt, no
 //! flag. With the app closed the request expires; what that means is the card kind's
 //! `approvals.*` setting in settings.json ([`crate::settings::ApprovalTimeout`]), `deny` for the
-//! quota ask and role cards and `allow` for the model and effort cards (the effort card follows
-//! `approvals.call_default`). The cap is never asked about; it stays a hard stop checked before
-//! any request is filed.
+//! quota ask and role cards and `allow` for the model, effort and caps cards (the effort and
+//! caps cards follow `approvals.call_default`). The cap is never asked about; it stays a hard stop
+//! checked before any request is filed.
 //!
 //! One JSON file per request. Its state moves once, from pending to approved, denied or expired,
 //! under the folder lock, so an answer and the expiry cannot both win. A pending request past its
@@ -15,9 +15,9 @@
 //!
 //! `kind` says what is asked: a call past the quota ask level, or a call that asks for a role
 //! above the agent's highest one (#98), a call that asks for an effort above the account's
-//! default effort, or a call that overrides `call_defaults`. All use the
-//! same files, dialog and wait. A kind written by a newer roomia reads as [`Kind::Other`], so an
-//! older app still shows and answers it.
+//! default effort, a call that asks for a timeout above the role's default time limit (#218), or
+//! a call that overrides `call_defaults`. All use the same files, dialog and wait. A kind written
+//! by a newer roomia reads as [`Kind::Other`], so an older app still shows and answers it.
 
 use roomia_platform::fs::FileLock as _;
 use std::{
@@ -56,6 +56,10 @@ pub enum Kind {
     /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default), the
     /// same as for the model card; explicit deny cancels the call.
     Effort,
+    /// The call asks for a timeout above the role's default time limit (`caps_reason`).
+    /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default), the
+    /// same as for the model and effort cards; explicit deny cancels the call.
+    Caps,
     /// The call overrides the account's default model or effort (`call_defaults`).
     /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default);
     /// explicit deny cancels the call.
@@ -94,8 +98,8 @@ pub struct New<'a> {
     pub percent: Option<f32>,
     /// The role the call asks for, for [`Kind::Role`].
     pub role: Option<&'a str>,
-    /// Why the leader needs this override, for [`Kind::CallDefault`], [`Kind::Effort`] and
-    /// [`Kind::Role`].
+    /// Why the leader needs this override, for [`Kind::CallDefault`], [`Kind::Effort`],
+    /// [`Kind::Caps`] and [`Kind::Role`].
     pub reason: Option<&'a str>,
     pub task: &'a str,
 }
@@ -257,6 +261,13 @@ pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Opt
                 request.account, request.detail
             ),
             "Call again with the account's default effort, or choose another account.",
+        ),
+        Kind::Caps => (
+            format!(
+                "it asked for a time limit above the role's default ({})",
+                request.detail
+            ),
+            "Call again within the role's time limit, or choose a role with a higher limit.",
         ),
         Kind::CallDefault => (
             format!(
@@ -480,6 +491,48 @@ mod tests {
             reason: Some("Needs deeper architectural reasoning."),
             task: "Review the concurrency design",
         }
+    }
+
+    fn caps_request() -> New<'static> {
+        New {
+            kind: Kind::Caps,
+            agent: "codex",
+            account: "codex",
+            detail: "timeout 20m (intern limit 15m)".into(),
+            percent: None,
+            role: Some("intern"),
+            reason: Some("The file is large and needs extra read time."),
+            task: "Inspect the state machine",
+        }
+    }
+
+    #[test]
+    fn a_caps_request_says_the_role_limit_and_follows_call_default_timeout() -> Result<()> {
+        let request = Request::new(caps_request(), Utc::now(), WAIT);
+        let value = serde_json::to_value(&request)?;
+        assert_eq!(value["kind"], "caps");
+        assert_eq!(value["role"], "intern");
+        let read: Request = serde_json::from_value(value)?;
+        assert_eq!(read.kind, Kind::Caps);
+        assert!(refusal(&request, State::Expired, ApprovalTimeout::Allow).is_none());
+        let silent = refusal(&request, State::Expired, ApprovalTimeout::Deny)
+            .unwrap()
+            .to_string();
+        assert!(silent.contains("NOBODY ANSWERED"), "{silent}");
+        let denied = refusal(&request, State::Denied, ApprovalTimeout::Allow)
+            .unwrap()
+            .to_string();
+        assert!(denied.contains("DENIED"), "{denied}");
+        assert!(
+            denied.contains("time limit above the role's default"),
+            "{denied}"
+        );
+        assert!(
+            denied.contains("timeout 20m (intern limit 15m)"),
+            "{denied}"
+        );
+        assert!(denied.contains("Do not repeat the same call"), "{denied}");
+        Ok(())
     }
 
     #[test]

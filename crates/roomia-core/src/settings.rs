@@ -437,7 +437,8 @@ pub enum ApprovalTimeout {
 #[serde(default)]
 pub struct Approvals {
     /// The card a call opens for a model off `call_defaults` or an effort below it
-    /// (`model_reason`), and for an effort above it (`effort_reason`).
+    /// (`model_reason`), for an effort above it (`effort_reason`), and for a timeout above the
+    /// role's default (`caps_reason`).
     pub call_default: ApprovalTimeout,
     /// The card a leader's call at a quota ask level opens.
     pub quota_ask: ApprovalTimeout,
@@ -466,8 +467,8 @@ impl Approvals {
             Kind::CallDefault => self.call_default,
             Kind::QuotaAsk => self.quota_ask,
             Kind::Role => self.role,
-            // The effort card has no setting of its own: it follows the model card.
-            Kind::Effort => self.call_default,
+            // The effort and caps cards have no setting of their own: they follow the model card.
+            Kind::Effort | Kind::Caps => self.call_default,
             Kind::Other => ApprovalTimeout::Deny,
         }
     }
@@ -3518,6 +3519,7 @@ report = false
             (Kind::QuotaAsk, ApprovalTimeout::Deny),
             (Kind::Role, ApprovalTimeout::Deny),
             (Kind::Effort, ApprovalTimeout::Allow),
+            (Kind::Caps, ApprovalTimeout::Allow),
             (Kind::Other, ApprovalTimeout::Deny),
         ] {
             assert_eq!(approvals.timeout(kind), want);
@@ -3550,16 +3552,18 @@ report = false
                 .approvals
                 .clone();
             assert_eq!(approvals.timeout(kind), flipped, "{key}");
-            // The effort card has no key of its own and follows the model card.
-            assert_eq!(
-                approvals.timeout(Kind::Effort),
-                if kind == Kind::CallDefault {
-                    flipped
-                } else {
-                    ApprovalTimeout::Allow
-                },
-                "{key}"
-            );
+            // The effort and caps cards have no key of their own and follow the model card.
+            for derived in [Kind::Effort, Kind::Caps] {
+                assert_eq!(
+                    approvals.timeout(derived),
+                    if kind == Kind::CallDefault {
+                        flipped
+                    } else {
+                        ApprovalTimeout::Allow
+                    },
+                    "{key} ({derived:?})"
+                );
+            }
             for other in [Kind::CallDefault, Kind::QuotaAsk, Kind::Role] {
                 if other != kind {
                     assert_eq!(

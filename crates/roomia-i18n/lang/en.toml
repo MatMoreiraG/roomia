@@ -11,6 +11,7 @@
 "approvals.unknown_role" = "unknown"
 "approvals.who" = "The leader in {room} wants to launch agent {agent}."
 "approvals.why_call_default" = "This overrides account {account}'s default model or effort."
+"approvals.why_caps" = "This asks for a time limit above the {role} role's default."
 "approvals.why_effort" = "This asks for an effort above account {account}'s default effort."
 "approvals.why_other" = "This uses account {account}."
 "approvals.why_quota_ask" = "This uses account {account} past its quota ask level."

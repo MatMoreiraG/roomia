@@ -611,6 +611,27 @@ fn answer_effort_request(
     })
 }
 
+fn answer_caps_request(
+    room: &Path,
+    answer: call_approval::Answer,
+) -> std::thread::JoinHandle<Result<call_approval::Request>> {
+    let room = room.to_owned();
+    std::thread::spawn(move || {
+        for _ in 0..3000 {
+            let pending = call_approval::pending(&room, Utc::now());
+            if let Some(request) = pending
+                .into_iter()
+                .find(|request| request.kind == call_approval::Kind::Caps)
+            {
+                call_approval::answer(&room, &request.id, answer, "test")?;
+                return Ok(request);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        anyhow::bail!("no caps request was filed")
+    })
+}
+
 #[test]
 fn leader_model_override_needs_model_reason_and_approval_from_call_defaults() -> Result<()> {
     let dir = fixture_dir()?;
@@ -814,6 +835,140 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     // An account with no default effort accepts any effort.
     write_call_defaults(dir.path(), json!({"codex": {"model": "default-model"}}))?;
     args["effort"] = "high".into();
+    data(&mcp("call_agent", args)?);
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    Ok(())
+}
+
+#[test]
+fn leader_timeout_above_the_role_limit_needs_caps_reason_and_approval() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 10\n")?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\nmodels = ['default-model']\n",
+    )?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"fixture"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )?;
+    roomia_core::make_test_program(&fake)?;
+    let mcp = |name, args| -> Result<Value> {
+        Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    let no_jobs =
+        || -> Result<bool> { Ok(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty()) };
+    let missing_intern = "codex asks for timeout 20m, above the intern role's default time limit 15m. Add a caps_reason with one or two lines explaining why this time limit is needed.";
+    let mut args = json!({
+        "plan": "none", "reason": OUTSIDE_REASON, "agent": "codex",
+        "role": "intern", "task": "Review the patch", "timeout": "20m",
+    });
+
+    // Without a caps_reason the call is refused before any spend and no card opens. Other
+    // reason fields do not stand in for it.
+    for extra in [
+        json!({}),
+        json!({"model_reason": "Needs a longer run."}),
+        json!({"effort_reason": "Needs a longer run."}),
+    ] {
+        let mut refused = args.clone();
+        refused
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let refusal = mcp("call_agent", refused)?;
+        assert_eq!(refusal["result"]["isError"], true);
+        assert!(
+            content(&refusal).contains(missing_intern),
+            "{}",
+            content(&refusal)
+        );
+    }
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    assert!(no_jobs()?);
+
+    // A dry run lists the same refusal, and with the reason the approval it would wait for,
+    // without filing a card or starting a job. At or below the role limit asks for nothing.
+    let mut dry = args.clone();
+    dry["dry_run"] = true.into();
+    let preview = data(&mcp("call_agent", dry.clone())?);
+    assert!(
+        preview["refusals"].to_string().contains(missing_intern),
+        "{preview}"
+    );
+    dry["caps_reason"] = "The log is large.".into();
+    let preview = data(&mcp("call_agent", dry.clone())?);
+    assert_eq!(preview["refusals"], json!([]), "{preview}");
+    assert!(
+        preview["asks"]
+            .to_string()
+            .contains("timeout 20m is above the intern role's default time limit 15m"),
+        "{preview}"
+    );
+    dry.as_object_mut().unwrap().remove("caps_reason");
+    dry["timeout"] = "15m".into();
+    let at_limit_preview = data(&mcp("call_agent", dry)?);
+    assert_eq!(
+        at_limit_preview["refusals"],
+        json!([]),
+        "{at_limit_preview}"
+    );
+    assert_eq!(at_limit_preview["asks"], json!([]), "{at_limit_preview}");
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    assert!(no_jobs()?);
+
+    // With the reason, an explicit Deny cancels the call without creating a job.
+    let caps_reason = "The log is large.\nInspection takes longer than 15m.";
+    args["caps_reason"] = caps_reason.into();
+    let user = answer_caps_request(room.path(), call_approval::Answer::Deny);
+    let denied = mcp("call_agent", args.clone())?;
+    let asked = user.join().unwrap()?;
+    assert_eq!(asked.account, "codex");
+    assert_eq!(asked.role.as_deref(), Some("intern"));
+    assert_eq!(asked.detail, "timeout 20m (intern limit 15m)");
+    assert_eq!(asked.reason.as_deref(), Some(caps_reason));
+    assert_eq!(denied["result"]["isError"], true);
+    let text = content(&denied);
+    assert!(
+        text.contains("DENIED") && text.contains("Do not repeat"),
+        "{text}"
+    );
+    assert!(no_jobs()?);
+
+    // Junior/senior have a 60m default limit: above it needs caps_reason and Approve starts it.
+    args["role"] = "junior".into();
+    args["timeout"] = "90m".into();
+    args.as_object_mut().unwrap().remove("caps_reason");
+    let missing_junior = "codex asks for timeout 90m, above the junior role's default time limit 60m. Add a caps_reason with one or two lines explaining why this time limit is needed.";
+    let refusal = mcp("call_agent", args.clone())?;
+    assert_eq!(refusal["result"]["isError"], true);
+    assert!(
+        content(&refusal).contains(missing_junior),
+        "{}",
+        content(&refusal)
+    );
+
+    args["caps_reason"] = caps_reason.into();
+    let user = answer_caps_request(room.path(), call_approval::Answer::Approve);
+    let started = data(&mcp("call_agent", args.clone())?);
+    let asked = user.join().unwrap()?;
+    assert_eq!(asked.role.as_deref(), Some("junior"));
+    assert_eq!(asked.detail, "timeout 90m (junior limit 60m)");
+    assert!(started["id"].is_string(), "{started}");
+
+    // At the role limit (60m) or with no timeout asks for nothing.
+    args.as_object_mut().unwrap().remove("caps_reason");
+    args["timeout"] = "60m".into();
+    data(&mcp("call_agent", args.clone())?);
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    args.as_object_mut().unwrap().remove("timeout");
     data(&mcp("call_agent", args)?);
     assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
     Ok(())

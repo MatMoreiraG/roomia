@@ -144,6 +144,69 @@ pub fn effort_above_default(
     })
 }
 
+/// Format a positive duration concisely for approval cards and refusal messages.
+pub fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if duration.subsec_nanos() == 0 && secs > 0 {
+        if secs.is_multiple_of(60) {
+            format!("{}m", secs / 60)
+        } else if secs >= 60 {
+            format!("{}m{}s", secs / 60, secs % 60)
+        } else {
+            format!("{secs}s")
+        }
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+
+/// A call timeout longer than the time limit of the role it runs under, which needs a
+/// `caps_reason` and an approval card of its own (#218).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapsAbove {
+    /// The role the call runs under (`intern`, `junior`, `senior`).
+    pub role: String,
+    /// The role's default time limit (`max_time`).
+    pub limit: Duration,
+    /// The longer timeout the call asks for.
+    pub requested: Duration,
+}
+
+impl CapsAbove {
+    /// Human-readable summary for the approval card and the dry-run preview.
+    pub fn detail(&self) -> String {
+        format!(
+            "timeout {} ({} limit {})",
+            format_duration(self.requested),
+            self.role,
+            format_duration(self.limit),
+        )
+    }
+
+    pub fn limit_text(&self) -> String {
+        format_duration(self.limit)
+    }
+
+    pub fn requested_text(&self) -> String {
+        format_duration(self.requested)
+    }
+}
+
+/// Whether `timeout` is longer than `limit`, the time limit of `role`. A call with no timeout,
+/// or one at or below the role's limit, asks for nothing.
+pub fn timeout_above_role_limit(
+    role: &str,
+    limit: Duration,
+    timeout: Option<Duration>,
+) -> Option<CapsAbove> {
+    let requested = timeout?;
+    (requested > limit).then(|| CapsAbove {
+        role: role.to_owned(),
+        limit,
+        requested,
+    })
+}
+
 /// What the model and effort marks of an account say about one call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallVerdict {
@@ -1282,6 +1345,43 @@ mod tests {
         assert_eq!(effort_above_default(Some(&model_only), Some("max")), None);
         // A level that is not an effort name stays with the model_reason rule.
         assert_eq!(effort_above_default(Some(&medium), Some("turbo")), None);
+    }
+
+    #[test]
+    fn timeout_above_role_limit_checks_role_limit() {
+        let intern_limit = Duration::from_secs(900);
+        let senior_limit = Duration::from_secs(3600);
+        // No timeout, or one at or below the role limit, asks for nothing.
+        assert_eq!(timeout_above_role_limit("intern", intern_limit, None), None);
+        assert_eq!(
+            timeout_above_role_limit("intern", intern_limit, Some(Duration::from_secs(600))),
+            None
+        );
+        assert_eq!(
+            timeout_above_role_limit("intern", intern_limit, Some(intern_limit)),
+            None
+        );
+        assert_eq!(
+            timeout_above_role_limit("senior", senior_limit, Some(senior_limit)),
+            None
+        );
+
+        let above =
+            timeout_above_role_limit("intern", intern_limit, Some(Duration::from_secs(1200)))
+                .unwrap();
+        assert_eq!(above.detail(), "timeout 20m (intern limit 15m)");
+        assert_eq!(above.requested_text(), "20m");
+        assert_eq!(above.limit_text(), "15m");
+
+        let exact_sec =
+            timeout_above_role_limit("intern", intern_limit, Some(Duration::from_secs(901)))
+                .unwrap();
+        assert_eq!(exact_sec.detail(), "timeout 15m1s (intern limit 15m)");
+
+        let senior =
+            timeout_above_role_limit("senior", senior_limit, Some(Duration::from_secs(5400)))
+                .unwrap();
+        assert_eq!(senior.detail(), "timeout 90m (senior limit 60m)");
     }
 
     #[test]

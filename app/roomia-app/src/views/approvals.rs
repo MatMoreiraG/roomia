@@ -70,6 +70,13 @@ mod text {
         )
         .replace("{account}", account)
     }
+    pub fn why_caps(role: &str) -> String {
+        t(
+            "approvals.why_caps",
+            "This asks for a time limit above the {role} role's default.",
+        )
+        .replace("{role}", role)
+    }
     pub fn why_other(account: &str) -> String {
         t("approvals.why_other", "This uses account {account}.").replace("{account}", account)
     }
@@ -185,6 +192,12 @@ impl RoomiaApp {
                     .unwrap_or_else(|| text::unknown_role()),
             ),
             (Kind::Effort, _) => text::why_effort(&pending.account),
+            (Kind::Caps, _) => text::why_caps(
+                request
+                    .role
+                    .as_deref()
+                    .unwrap_or_else(|| text::unknown_role()),
+            ),
             (Kind::CallDefault, _) => text::why_call_default(&pending.account),
             (Kind::Other, _) => text::why_other(&pending.account),
         };

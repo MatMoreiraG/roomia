@@ -8,8 +8,9 @@ use roomia_core::{
     adapters::opencode,
     call_approval,
     call_policy::{
-        CallDefaultDiff, CallPreset, CallVerdict, Continue, EffortAbove, Mode, PresetOverrides,
-        RoomPolicy, Runner, check_call_default, effort_above_default, model_verdict,
+        CallDefaultDiff, CallPreset, CallVerdict, CapsAbove, Continue, EffortAbove, Mode,
+        PresetOverrides, RoomPolicy, Runner, check_call_default, effort_above_default,
+        model_verdict, timeout_above_role_limit,
     },
     instances::{self, Instance},
     jobs::{self, Jobs, Submission},
@@ -211,6 +212,8 @@ pub struct Options {
     pub role_reason: Option<String>,
     /// Why an effort above the account's default effort is needed; required for that approval.
     pub effort_reason: Option<String>,
+    /// Why a timeout above the role's default time limit is needed; required for that approval.
+    pub caps_reason: Option<String>,
     pub allow_unknown_model: bool,
     /// Roomia's own callers (backlog worker, gardener, plan dispatch) leave this and `preset`
     /// unset, so they take the account's `call_defaults` effort and never need an
@@ -225,6 +228,8 @@ pub struct Options {
     /// The reply is for a program to parse (`call_agent` `report: false`, `--no-report`): the
     /// prompt keeps the reply footer instead of asking for the report.
     pub no_report: bool,
+    /// Roomia's own callers (plan dispatch, garden, backlog worker) leave this unset (`None`),
+    /// so they never hit `caps_reason` (#218).
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
     pub tier: Option<Tier>,
@@ -1251,6 +1256,18 @@ fn plan_attempts(
         else {
             continue;
         };
+        let caps_above = grant.as_ref().and_then(|grant| {
+            timeout_above_role_limit(
+                grant.role.name(),
+                cx.roles.of(grant.role).max_time,
+                options.timeout,
+            )
+        });
+        // A fallback has no card of its own, so one that would need a caps approval is left out,
+        // as a fallback that fails the model or effort check is.
+        if index != 0 && caps_above.is_some() {
+            continue;
+        }
         let fallback_quota = (index != 0 && read_ahead(instance)).then(|| {
             instance.quota_for_call(
                 room.path(),
@@ -1328,6 +1345,17 @@ fn plan_attempts(
                 options,
                 dry.as_mut(),
                 general.approvals.timeout(call_approval::Kind::Effort),
+            )?;
+        }
+        if let Some(above) = &caps_above {
+            approve_caps(
+                room,
+                instance,
+                above,
+                task,
+                options,
+                dry.as_mut(),
+                general.approvals.timeout(call_approval::Kind::Caps),
             )?;
         }
         if index == 0
@@ -2187,6 +2215,66 @@ fn approve_at_ask(
     }
 }
 
+struct ReasonedCard<'a> {
+    kind: call_approval::Kind,
+    detail: String,
+    role: Option<&'a str>,
+    raw_reason: Option<&'a str>,
+    missing_reason: String,
+    unattended: String,
+    dry_ask: String,
+    waiting_note: String,
+}
+
+fn approve_reasoned_card(
+    room: &Room,
+    instance: &Instance,
+    task: &str,
+    options: &Options,
+    dry: Option<&mut DryRun>,
+    timeout: ApprovalTimeout,
+    card: ReasonedCard<'_>,
+) -> Result<()> {
+    let reason = card.raw_reason.and_then(clean_model_reason);
+    if let Some(dry) = dry {
+        if options.interactive && reason.is_none() {
+            dry.refuse(&anyhow::anyhow!("{}", card.missing_reason));
+        } else if options.interactive {
+            dry.asks.push(card.dry_ask);
+        } else {
+            dry.refuse(&anyhow::anyhow!("{}", card.unattended));
+        }
+        return Ok(());
+    }
+    if !options.interactive {
+        anyhow::bail!("{}", card.unattended);
+    }
+    let Some(reason) = reason else {
+        anyhow::bail!("{}", card.missing_reason);
+    };
+    let request = call_approval::file(
+        room.path(),
+        call_approval::New {
+            kind: card.kind,
+            agent: instance.name(),
+            account: instance.account_name(),
+            detail: card.detail,
+            percent: None,
+            role: card.role,
+            reason: Some(&reason),
+            task,
+        },
+    )?;
+    if !options.mcp {
+        eprintln!("{}", card.waiting_note);
+    }
+    let state = call_approval::wait(room.path(), &request)?;
+    match call_approval::refusal(&request, state, timeout) {
+        Some(refused) => Err(refused.into()),
+        None => Ok(()),
+    }
+}
+
 /// A role above the agent's highest role starts only after the user approved it in the app
 /// (#98): the leader's call files a request and waits up to 60 s, as at a quota ask level. A
 /// denial refuses the call and no answer follows the `approvals.role` setting (`timeout`);
@@ -2202,68 +2290,38 @@ fn approve_role(
     dry: Option<&mut DryRun>,
     timeout: ApprovalTimeout,
 ) -> Result<()> {
-    let detail = format!("above {}'s highest role, {ceiling}", instance.name());
-    let unattended = || {
-        anyhow::anyhow!(
-            "{}: role {role} is {detail}. Not started: approval is asked in the Roomia app only \
-             while a leader's call waits for it.",
-            instance.name()
-        )
-    };
-    let role_reason = options.role_reason.as_deref().and_then(clean_model_reason);
-    let missing_reason = || {
-        anyhow::anyhow!(
-            "{} asks for role {role}, above its highest role {ceiling}. Add a role_reason with one or two lines explaining why this role is needed.",
-            instance.name()
-        )
-    };
-    if let Some(dry) = dry {
-        if options.interactive && role_reason.is_none() {
-            dry.refuse(&missing_reason());
-        } else if options.interactive {
-            dry.asks.push(format!(
-                "{}: role {role} is {detail}; the call would wait up to {} s for approval in the \
-                 Roomia app",
-                instance.name(),
-                call_approval::WAIT.num_seconds()
-            ));
-        } else {
-            dry.refuse(&unattended());
-        }
-        return Ok(());
-    }
-    if !options.interactive {
-        return Err(unattended());
-    }
-    let Some(role_reason) = role_reason else {
-        return Err(missing_reason());
-    };
-    let request = call_approval::file(
-        room.path(),
-        call_approval::New {
+    let agent = instance.name();
+    let detail = format!("above {agent}'s highest role, {ceiling}");
+    let wait_secs = call_approval::WAIT.num_seconds();
+    approve_reasoned_card(
+        room,
+        instance,
+        task,
+        options,
+        dry,
+        timeout,
+        ReasonedCard {
             kind: call_approval::Kind::Role,
-            agent: instance.name(),
-            account: instance.account_name(),
-            detail,
-            percent: None,
             role: Some(role.name()),
-            reason: Some(&role_reason),
-            task,
+            raw_reason: options.role_reason.as_deref(),
+            missing_reason: format!(
+                "{agent} asks for role {role}, above its highest role {ceiling}. Add a role_reason with one or two lines explaining why this role is needed."
+            ),
+            unattended: format!(
+                "{agent}: role {role} is {detail}. Not started: approval is asked in the Roomia app only \
+                 while a leader's call waits for it."
+            ),
+            dry_ask: format!(
+                "{agent}: role {role} is {detail}; the call would wait up to {wait_secs} s for approval in the \
+                 Roomia app"
+            ),
+            waiting_note: format!(
+                "{agent} asks for role {role}, above its highest role {ceiling}. Waiting up to {wait_secs} s for \
+                 approval in the Roomia app."
+            ),
+            detail,
         },
-    )?;
-    if !options.mcp {
-        eprintln!(
-            "{} asks for role {role}, above its highest role {ceiling}. Waiting up to {} s for \
-             approval in the Roomia app.",
-            instance.name(),
-            call_approval::WAIT.num_seconds()
-        );
-    }
-    let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state, timeout) {
-        Some(refused) => Err(refused.into()),
-        None => Ok(()),
-    }
+    )
 }
 
 /// An effort above the account's default effort starts only after the user approved it in the
@@ -2281,72 +2339,88 @@ fn approve_effort(
     dry: Option<&mut DryRun>,
     timeout: ApprovalTimeout,
 ) -> Result<()> {
+    let agent = instance.name();
     let EffortAbove { default, requested } = above;
-    let detail = above.detail();
-    let unattended = || {
-        anyhow::anyhow!(
-            "{}: effort {requested} is above its default effort {default}. Not started: approval \
-             is asked in the Roomia app only while a leader's call waits for it.",
-            instance.name()
-        )
-    };
-    let effort_reason = options
-        .effort_reason
-        .as_deref()
-        .and_then(clean_model_reason);
-    let missing_reason = || {
-        anyhow::anyhow!(
-            "{} asks for effort {requested}, above its default effort {default}. Add an effort_reason with one or two lines explaining why this effort is needed.",
-            instance.name()
-        )
-    };
-    if let Some(dry) = dry {
-        if options.interactive && effort_reason.is_none() {
-            dry.refuse(&missing_reason());
-        } else if options.interactive {
-            dry.asks.push(format!(
-                "{}: effort {requested} is above its default effort {default}; the call would \
-                 wait up to {} s for approval in the Roomia app",
-                instance.name(),
-                call_approval::WAIT.num_seconds()
-            ));
-        } else {
-            dry.refuse(&unattended());
-        }
-        return Ok(());
-    }
-    if !options.interactive {
-        return Err(unattended());
-    }
-    let Some(effort_reason) = effort_reason else {
-        return Err(missing_reason());
-    };
-    let request = call_approval::file(
-        room.path(),
-        call_approval::New {
+    let wait_secs = call_approval::WAIT.num_seconds();
+    approve_reasoned_card(
+        room,
+        instance,
+        task,
+        options,
+        dry,
+        timeout,
+        ReasonedCard {
             kind: call_approval::Kind::Effort,
-            agent: instance.name(),
-            account: instance.account_name(),
-            detail,
-            percent: None,
+            detail: above.detail(),
             role: None,
-            reason: Some(&effort_reason),
-            task,
+            raw_reason: options.effort_reason.as_deref(),
+            missing_reason: format!(
+                "{agent} asks for effort {requested}, above its default effort {default}. Add an effort_reason with one or two lines explaining why this effort is needed."
+            ),
+            unattended: format!(
+                "{agent}: effort {requested} is above its default effort {default}. Not started: approval \
+                 is asked in the Roomia app only while a leader's call waits for it."
+            ),
+            dry_ask: format!(
+                "{agent}: effort {requested} is above its default effort {default}; the call would \
+                 wait up to {wait_secs} s for approval in the Roomia app"
+            ),
+            waiting_note: format!(
+                "{agent} asks for effort {requested}, above its default effort {default}. Waiting up to \
+                 {wait_secs} s for approval in the Roomia app."
+            ),
         },
-    )?;
-    if !options.mcp {
-        eprintln!(
-            "{} asks for effort {requested}, above its default effort {default}. Waiting up to \
-             {} s for approval in the Roomia app.",
-            instance.name(),
-            call_approval::WAIT.num_seconds()
-        );
-    }
-    let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state, timeout) {
-        Some(refused) => Err(refused.into()),
-        None => Ok(()),
-    }
+    )
+}
+
+/// A timeout longer than the role's default time limit starts only after the user approved it in
+/// the app (#218), the same way `effort_reason` works: the leader's call files a `Kind::Caps`
+/// request and waits up to 60 s. A denial refuses the call and no answer follows
+/// `approvals.call_default` (`timeout`, `allow` by default). Without a `caps_reason`, or with no
+/// one waiting on the call, it is refused before any spend, dry runs included.
+fn approve_caps(
+    room: &Room,
+    instance: &Instance,
+    above: &CapsAbove,
+    task: &str,
+    options: &Options,
+    dry: Option<&mut DryRun>,
+    timeout: ApprovalTimeout,
+) -> Result<()> {
+    let agent = instance.name();
+    let role = &above.role;
+    let requested = above.requested_text();
+    let limit = above.limit_text();
+    let wait_secs = call_approval::WAIT.num_seconds();
+    approve_reasoned_card(
+        room,
+        instance,
+        task,
+        options,
+        dry,
+        timeout,
+        ReasonedCard {
+            kind: call_approval::Kind::Caps,
+            detail: above.detail(),
+            role: Some(role),
+            raw_reason: options.caps_reason.as_deref(),
+            missing_reason: format!(
+                "{agent} asks for timeout {requested}, above the {role} role's default time limit {limit}. Add a caps_reason with one or two lines explaining why this time limit is needed."
+            ),
+            unattended: format!(
+                "{agent}: timeout {requested} is above the {role} role's default time limit {limit}. Not started: approval \
+                 is asked in the Roomia app only while a leader's call waits for it."
+            ),
+            dry_ask: format!(
+                "{agent}: timeout {requested} is above the {role} role's default time limit {limit}; the call would \
+                 wait up to {wait_secs} s for approval in the Roomia app"
+            ),
+            waiting_note: format!(
+                "{agent} asks for timeout {requested}, above the {role} role's default time limit {limit}. Waiting up to \
+                 {wait_secs} s for approval in the Roomia app."
+            ),
+        },
+    )
 }
 
 /// An Ask override of an account's `call_defaults` with a `model_reason` opens an approval card in the
@@ -3588,6 +3662,67 @@ reply_lines = 6
                 options,
                 dry,
                 ApprovalTimeout::Deny,
+            )
+        };
+
+        // A real call without a reason is refused and no card is filed.
+        let error = approve(&attended, None).unwrap_err();
+        assert_eq!(error.to_string(), missing);
+        // So is a call nobody waits on, reason or not.
+        let error = approve(&unattended, None).unwrap_err();
+        assert!(error.to_string().contains("Not started"), "{error}");
+        assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+
+        // A dry run lists the same refusals and, with a reason, the approval it would ask.
+        let mut dry = DryRun::default();
+        approve(&attended, Some(&mut dry))?;
+        assert_eq!(dry.refusals, [missing]);
+        let mut dry = DryRun::default();
+        approve(&unattended, Some(&mut dry))?;
+        assert!(
+            dry.refusals[0].contains("Not started"),
+            "{:?}",
+            dry.refusals
+        );
+        let mut dry = DryRun::default();
+        approve(&reasoned, Some(&mut dry))?;
+        assert!(dry.refusals.is_empty(), "{:?}", dry.refusals);
+        assert!(dry.asks[0].contains("up to 60 s"), "{:?}", dry.asks);
+        assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_timeout_above_the_role_limit_is_refused_without_a_reason_and_never_asks_unattended()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "codex")?;
+        let above = CapsAbove {
+            role: "intern".into(),
+            limit: Duration::from_secs(900),
+            requested: Duration::from_secs(1200),
+        };
+        let missing = "codex asks for timeout 20m, above the intern role's default time limit 15m. Add a caps_reason with one or two lines explaining why this time limit is needed.";
+        let options = |interactive: bool, reason: Option<&str>| Options {
+            interactive,
+            caps_reason: reason.map(str::to_owned),
+            ..Options::default()
+        };
+        let reason = Some("The log file is large and takes longer to inspect.");
+        let attended = options(true, None);
+        let reasoned = options(true, reason);
+        let unattended = options(false, reason);
+        let approve = |options: &Options, dry: Option<&mut DryRun>| {
+            approve_caps(
+                &room,
+                &instance,
+                &above,
+                "Inspect the state log",
+                options,
+                dry,
+                ApprovalTimeout::Allow,
             )
         };
 
