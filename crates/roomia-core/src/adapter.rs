@@ -3552,16 +3552,7 @@ fn stop_after_result(
     // The CLI itself may have exited while a background child in its group keeps the pipes
     // open; `terminate` skips an exited CLI, so signal the group here as well. The group still
     // has members, so its id cannot have been reused.
-    #[cfg(target_os = "linux")]
-    {
-        use nix::{
-            sys::signal::{Signal, killpg},
-            unistd::Pid,
-        };
-        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-        }
-    }
+    kill_groups(child);
     terminate(child);
     let status = child.wait()?;
     if log {
@@ -3584,19 +3575,79 @@ fn terminate(child: &mut Child) -> bool {
     if child.try_wait().is_ok_and(|status| status.is_some()) {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    {
-        use nix::{
-            sys::signal::{Signal, killpg},
-            unistd::Pid,
-        };
-        if let Ok(group) = roomia_platform::process::checked_group(i64::from(child.id())) {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-        }
-    }
+    kill_groups(child);
     let _ = child.kill();
     let _ = child.wait();
     true
+}
+
+/// Kill the CLI's process group (it leads one, see `spawn`), and on macOS first the groups of
+/// its children that left it for a session of their own: roomwrap runs the command so, and
+/// nothing stops that session when roomwrap dies (bubblewrap's `--die-with-parent` watches the
+/// other way round). Once the command is gone roomwrap sweeps what it started and exits; it is
+/// given the time that sweep can take, since killing it mid-sweep leaves the rest running.
+fn kill_groups(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use nix::{
+            sys::signal::{Signal, killpg},
+            unistd::{Pid, getsid},
+        };
+        let kill = |group: u32| {
+            if let Ok(group) = roomia_platform::process::checked_group(i64::from(group)) {
+                let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+            }
+        };
+        let own = child.id();
+        let mut exited = false;
+        if cfg!(target_os = "macos") {
+            // Only groups in a session other than roomia's: one in roomia's session could be
+            // a sibling's that a child joined.
+            let ours = getsid(None).ok();
+            let groups: Vec<u32> = roomia_platform::process::list()
+                .into_iter()
+                .filter(|process| process.parent == own && !process.exited)
+                .filter_map(|process| process.group)
+                .filter(|group| *group != own)
+                .filter(|group| {
+                    let session = getsid(Some(Pid::from_raw(*group as i32))).ok();
+                    session.is_some() && session != ours
+                })
+                .collect();
+            for group in &groups {
+                kill(*group);
+            }
+            let wrapped = roomia_platform::process::command_line(own)
+                .and_then(|argv| argv.into_iter().next())
+                .is_some_and(|program| {
+                    Path::new(&program)
+                        .file_stem()
+                        .is_some_and(|name| name == "roomwrap")
+                });
+            if wrapped && !groups.is_empty() {
+                // roomwrap's sweep is bounded (thousands of passes); a minute covers it.
+                let until = Instant::now() + Duration::from_secs(60);
+                loop {
+                    exited = child.try_wait().is_ok_and(|status| status.is_some());
+                    if exited || Instant::now() >= until {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    jobs::output(
+                        b"\nroomia: roomwrap was still clearing the sandboxed command's processes after a minute; stopped it, so some may still run.\n",
+                    );
+                }
+            }
+        }
+        // Once the CLI is reaped its group id may go to another process.
+        if !exited {
+            kill(own);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 #[cfg(test)]
@@ -4676,6 +4727,39 @@ mod tests {
         let mut child = running.spawn()?;
         assert!(terminate(&mut child));
         assert!(!terminate(&mut child));
+        Ok(())
+    }
+
+    /// roomwrap on macOS runs the command in a session of its own: stopping the CLI stops it too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminate_stops_a_child_in_a_session_of_its_own() -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(r#"perl -MPOSIX -e 'POSIX::setsid(); open(F, ">", $ARGV[0]); print F $$; close F; sleep 300' "$0" & wait"#)
+            .arg(&pid_file)
+            .process_group(0);
+        let mut child = cmd.spawn()?;
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = pid.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            anyhow::ensure!(std::time::Instant::now() < until, "the child never started");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(terminate(&mut child));
+        let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(), "the command in its own session outlived the CLI");
         Ok(())
     }
 
