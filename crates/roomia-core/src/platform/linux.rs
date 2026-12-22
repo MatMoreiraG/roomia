@@ -184,19 +184,8 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
         sandbox_command(room, workspace, policy, home, &writable).map_err(|error| {
             program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
         })?;
-    // Last, so no writable bind uncovers them. With the whole root writable, the provider's
-    // own sandbox keeps the CLI in check, and these would only stop its own writes.
-    if !native_workspace(policy) {
-        let state = super::program_mounts(policy.cli, program, &writable)?;
-        for dir in &state.read_only {
-            valid_mount(dir)?;
-            mounts.arg("--ro-bind").arg(dir).arg(dir);
-        }
-        for dir in &state.private {
-            valid_mount(dir)?;
-            mounts.args(["--perms", "0700", "--tmpfs"]).arg(dir);
-        }
-    }
+    let sockets = super::keyring::bus_sockets();
+    last_mounts(&mut mounts, policy, program, &writable, sockets)?;
     // The keyring adds only a read-only socket, so this holds with and without it.
     program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     let keyring = match policy.keyring {
@@ -211,6 +200,42 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
         }
         cmd
     })
+}
+
+/// The mounts that come last, so no writable bind uncovers what they protect: the CLI's own code
+/// and, after it, the session bus `sockets`.
+fn last_mounts(
+    mounts: &mut Command,
+    policy: SandboxPolicy<'_>,
+    program: &Command,
+    writable: &[PathBuf],
+    sockets: Vec<PathBuf>,
+) -> Result<()> {
+    // With the whole root writable, the provider's own sandbox keeps the CLI in check, and
+    // these would only stop its own writes.
+    if !native_workspace(policy) {
+        let state = super::program_mounts(policy.cli, program, writable)?;
+        for dir in &state.read_only {
+            valid_mount(dir)?;
+            mounts.arg("--ro-bind").arg(dir).arg(dir);
+        }
+        for dir in &state.private {
+            valid_mount(dir)?;
+            mounts.args(["--perms", "0700", "--tmpfs"]).arg(dir);
+        }
+    }
+    mount_hidden(mounts, &bus_masks(sockets));
+    Ok(())
+}
+
+/// The files to mask among the session bus `sockets`: a private /run hides those in it, and a
+/// read-only bind does not stop a connection to the others.
+fn bus_masks(sockets: Vec<PathBuf>) -> std::collections::BTreeMap<PathBuf, bool> {
+    sockets
+        .into_iter()
+        .filter(|socket| !socket.starts_with(RUN) && !socket.starts_with(VAR_RUN))
+        .map(|socket| (socket, false))
+        .collect()
 }
 
 /// Probe with identical mounts before handing bwrap any worker arguments. A sandbox that doesn't
@@ -264,7 +289,9 @@ pub(super) fn prepare_test_sandbox(
     checkout: &Path,
     home: HomeMounts<'_>,
 ) -> Result<impl Fn(Command) -> Command + use<>> {
-    let mounts = test_sandbox_command(checkout, home)?;
+    let mut mounts = test_sandbox_command(checkout, home)?;
+    // Its private network stops only abstract sockets, not one with a path.
+    mount_hidden(&mut mounts, &bus_masks(super::keyring::bus_sockets()));
     program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     let sandbox = move |cmd| wrap_test(&mounts, cmd);
     let mut probe = Command::new("/bin/true");
@@ -862,6 +889,12 @@ fn codex_review_mounts(
         room.join("routing.toml"),
     ]);
     let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[])?;
+    // Masked below only where the review could see it, such as in the workspace.
+    for (socket, directory) in bus_masks(super::keyring::bus_sockets()) {
+        if !hidden.keys().any(|mask| socket.starts_with(mask)) {
+            hidden.insert(socket, directory);
+        }
+    }
     // A hidden path needs no read-only bind. Keep checking account overlaps.
     for path in role.protection.mounts(false, false)? {
         if overlaps(&path, &account) || !hidden.keys().any(|mask| path.starts_with(mask)) {
@@ -1167,7 +1200,32 @@ fn mount_test_fixture_cache(wrapper: &mut Command, home: &HomeMounts<'_>, checko
     wrapper.args(["--perms", "0700", "--tmpfs"]).arg(cache);
 }
 
+/// Whether the sandbox may bind `path` from the host. The runtime folders hold the raw session
+/// bus, so binding one would undo the private /run, and the call must not run unsandboxed over
+/// it either. The rest of /run stays allowed: desktops mount external disks in /run/media.
 fn valid_mount(path: &Path) -> Result<()> {
+    valid_mask(path)?;
+    let real = canonical_or_self(path);
+    let is_runtime = |path: &Path| {
+        [RUN, VAR_RUN]
+            .into_iter()
+            .map(Path::new)
+            .any(|run| path == run || path.starts_with(run.join("user")))
+    };
+    if is_runtime(path) || is_runtime(&real) {
+        return Err(super::Refused(format!(
+            "the sandbox can't use {}: /run and /run/user hold the desktop's session bus, which \
+             runs programs outside the sandbox; move the room, workspace or writable folder \
+             somewhere else, such as your home folder (an external disk in /run/media is fine)",
+            path.display()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Whether the sandbox may hide `path` with an empty mount.
+fn valid_mask(path: &Path) -> Result<()> {
     anyhow::ensure!(
         path.is_absolute()
             && path != Path::new("/")
@@ -1215,7 +1273,7 @@ fn hidden_paths(
         if super::is_device(&resolved) {
             continue;
         }
-        valid_mount(&resolved)?;
+        valid_mask(&resolved)?;
         if agent_dirs.iter().any(|dir| resolved.starts_with(dir)) {
             continue;
         }
@@ -2136,6 +2194,94 @@ mod tests {
         for dir in [&room, &workspace, &state] {
             let bind = [OsStr::new("--bind"), dir.as_os_str(), dir.as_os_str()];
             assert!(position(&wrapper, &tmpfs) < position(&wrapper, &bind));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_bus_outside_run_is_masked_after_every_other_mount() -> Result<()> {
+        let fixture = crate::sandbox_fixture_dir()?;
+        let base = roomia_platform::fs::canonicalize(fixture.path())?;
+        let workspace = base.join("project");
+        let state = base.join("state");
+        let bin = state.join("bin");
+        for dir in [&workspace, &bin] {
+            fs::create_dir_all(dir)?;
+        }
+        let program = bin.join("agent");
+        fs::write(&program, "")?;
+        let routing = workspace.join("routing.toml");
+        let policy = SandboxPolicy {
+            routing: &routing,
+            role: None,
+            hooks: None,
+            native: false,
+            keyring: false,
+            cli: None,
+        };
+        let home = HomeMounts {
+            home: &base,
+            mode: SandboxHome::Real,
+            hide: &[],
+        };
+        let writable = [state];
+        let mut wrapper = sandbox_command(&workspace, &workspace, policy, home, &writable)?;
+        let bus = workspace.join("bus");
+        let in_run = [RUN, VAR_RUN].map(|run| Path::new(run).join("user/1000/bus"));
+        let sockets = in_run.iter().chain([&bus]).cloned().collect();
+        last_mounts(
+            &mut wrapper,
+            policy,
+            &Command::new(&program),
+            &writable,
+            sockets,
+        )?;
+
+        assert_eq!(mount_of(&wrapper, &bin), Some(OsStr::new("--ro-bind")));
+        let args: Vec<_> = wrapper.get_args().collect();
+        assert!(
+            args.ends_with(&[
+                OsStr::new("--ro-bind"),
+                OsStr::new("/dev/null"),
+                bus.as_os_str()
+            ]),
+            "{args:?}"
+        );
+        for socket in &in_run {
+            assert!(!args.contains(&socket.as_os_str()), "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_folders_are_refused_and_external_disks_are_not() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(RUN, &link)?;
+        for path in [
+            Path::new("/run"),
+            Path::new("/run/"),
+            Path::new("/run/user"),
+            Path::new("/run/user/1000"),
+            Path::new("/run/user/1000/project"),
+            Path::new("/var/run"),
+            Path::new("/var/run/user/1000"),
+            &link,
+        ] {
+            let error = valid_mount(path).expect_err("a runtime folder");
+            // A best-effort call stops on it too, instead of running without the sandbox.
+            assert!(error.is::<super::super::Refused>(), "{error:#}");
+            let error = error.to_string();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(error.contains("move the room, workspace"), "{error}");
+        }
+        for path in [
+            "/run/media/x/disk",
+            "/var/run/media/x/disk",
+            "/run/username",
+            "/run/systemd/resolve/stub-resolv.conf",
+        ] {
+            valid_mount(Path::new(path))?;
         }
         Ok(())
     }
