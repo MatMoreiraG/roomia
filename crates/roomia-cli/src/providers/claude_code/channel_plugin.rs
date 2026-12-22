@@ -227,24 +227,20 @@ fn same_path(a: &Path, b: &Path) -> bool {
         )
 }
 
-/// The project-local settings and install records for one Claude Code account.
+/// roomia's own local install records for one Claude Code account. The project's
+/// `.claude/settings.local.json` moves with the folder and is never opened: it can hold the
+/// user's own keys. A journal from an older version may still carry a copy of it, which is
+/// ignored.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PluginSnapshot {
     pub folder: PathBuf,
     registry: PathBuf,
-    prior_bytes: Option<Vec<u8>>,
     installs: std::collections::BTreeMap<String, Vec<Value>>,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
-fn settings_path(folder: &Path) -> PathBuf {
-    folder.join(".claude/settings.local.json")
-}
-
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn snapshot(folder: &Path, registry: &Path) -> Result<PluginSnapshot, String> {
-    let prior_bytes = read_optional(&settings_path(folder))?;
     let mut installs = std::collections::BTreeMap::new();
     if let Some(file) = read_registry(registry)? {
         for id in [ID, LEGACY_ID] {
@@ -257,10 +253,8 @@ pub(crate) fn snapshot(folder: &Path, registry: &Path) -> Result<PluginSnapshot,
     let snapshot = PluginSnapshot {
         folder: folder.to_owned(),
         registry: registry.to_owned(),
-        prior_bytes,
         installs,
     };
-    snapshot.cleared_settings()?;
     Ok(snapshot)
 }
 
@@ -276,46 +270,6 @@ impl PluginSnapshot {
             }
         }
         moved
-    }
-
-    fn cleared_settings(&self) -> Result<Option<Vec<u8>>, String> {
-        let Some(bytes) = &self.prior_bytes else {
-            return Ok(None);
-        };
-        let path = settings_path(&self.folder);
-        let mut settings: serde_json::Map<String, Value> = serde_json::from_slice(bytes)
-            .map_err(|error| format!("reading {}: {error}", path.display()))?;
-        let Some(enabled) = settings
-            .get_mut("enabledPlugins")
-            .and_then(Value::as_object_mut)
-        else {
-            return Ok(Some(bytes.clone()));
-        };
-        let removed = [ID, LEGACY_ID].map(|id| enabled.remove(id).is_some());
-        if !removed.contains(&true) {
-            return Ok(Some(bytes.clone()));
-        }
-        let mut text = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;
-        text.push(b'\n');
-        Ok(Some(text))
-    }
-
-    fn change_settings(&self, restore: bool) -> Result<(), String> {
-        let cleared = self.cleared_settings()?;
-        let path = settings_path(&self.folder);
-        let current = read_optional(&path)?;
-        let desired = if restore { &self.prior_bytes } else { &cleared };
-        if &current == desired || self.prior_bytes == cleared {
-            return Ok(());
-        }
-        let expected = if restore { &cleared } else { &self.prior_bytes };
-        if &current != expected {
-            return Err(format!("plugin settings changed at {}", path.display()));
-        }
-        if let Some(bytes) = desired {
-            write_replacing(&path, bytes)?;
-        }
-        Ok(())
     }
 
     fn change_installations(&self, restore: bool) -> Result<(), String> {
@@ -415,11 +369,10 @@ fn for_project(row: &Value, folder: &Path) -> bool {
             .is_some_and(|path| same_path(Path::new(path), folder))
 }
 
-/// Clear the Roomia install and enablement before the workspace moves.
+/// Clear the Roomia install records before the workspace moves.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn clear_for_move(snapshot: &PluginSnapshot) -> Result<(), String> {
-    snapshot.change_installations(false)?;
-    snapshot.change_settings(false)
+    snapshot.change_installations(false)
 }
 
 /// Restore the snapshot at its original or remapped folder.
@@ -431,8 +384,7 @@ pub(crate) fn restore(snapshot: &PluginSnapshot) -> Result<(), String> {
             snapshot.folder.display()
         ));
     }
-    snapshot.change_installations(true)?;
-    snapshot.change_settings(true)
+    snapshot.change_installations(true)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
@@ -568,33 +520,25 @@ mod tests {
     }
 
     #[test]
-    fn clearing_for_a_move_keeps_unrelated_settings_and_restore_puts_back_the_bytes() {
+    fn a_move_never_opens_the_project_settings() {
         let dir = tempfile::tempdir().unwrap();
         let registry = dir.path().join("installed_plugins.json");
-        let empty = snapshot(dir.path(), &registry).unwrap();
-        assert_eq!(empty.prior_bytes, None);
-
         let settings = dir.path().join(".claude/settings.local.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        let original = "{\n  \"permissions\": {\"allow\": [\"Bash(ls)\"]},\n  \
-                        \"enabledPlugins\": {\"roomia@roomia-local\": true, \"other@market\": true},\n  \
-                        \"theme\": \"dark\"\n}\n";
+        let original = "{\"enabledPlugins\": {\"roomia@roomia-local\": true},\n \
+                        \"env\": {\"ANTHROPIC_API_KEY\": \"sk-never-kept\"}}";
         fs::write(&settings, original).unwrap();
         let before = snapshot(dir.path(), &registry).unwrap();
+        let kept = serde_json::to_string(&before).unwrap();
+        assert!(!kept.contains("sk-never-kept"), "{kept}");
         clear_for_move(&before).unwrap();
-        assert_eq!(before.prior_bytes.as_deref(), Some(original.as_bytes()));
-        let cleared: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
-        assert_eq!(
-            cleared,
-            json!({
-                "permissions": {"allow": ["Bash(ls)"]},
-                "enabledPlugins": {"other@market": true},
-                "theme": "dark",
-            })
-        );
-
         restore(&before).unwrap();
         assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+        // A journal written by an older version carries the settings' bytes; they are ignored.
+        let mut old = serde_json::to_value(&before).unwrap();
+        old["prior_bytes"] = serde_json::json!([123, 125]);
+        let old: PluginSnapshot = serde_json::from_value(old).unwrap();
+        assert!(!serde_json::to_string(&old).unwrap().contains("prior_bytes"));
         let gone = before.at(&dir.path().join("moved-away"), registry);
         assert!(restore(&gone).is_err());
         assert!(!dir.path().join("moved-away").exists());
