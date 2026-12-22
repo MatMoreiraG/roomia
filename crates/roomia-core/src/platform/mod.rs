@@ -9,6 +9,8 @@ use anyhow::Result;
 /// The neutral OS layer, re-exported for crates that do not depend on it directly.
 pub use roomia_platform as os;
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
+mod git_config;
 #[cfg(target_os = "linux")]
 pub(crate) mod keyring;
 #[cfg(target_os = "linux")]
@@ -51,6 +53,9 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".netrc",
     ".git-credentials",
     ".config/git/credentials",
+    // The socket of git-credential-cache hands out the logins it holds.
+    ".git-credential-cache",
+    ".cache/git/credential",
     ".password-store",
     // Package registry logins.
     ".cargo/credentials.toml",
@@ -85,14 +90,18 @@ pub(crate) fn is_device(path: &Path) -> bool {
     }
 }
 
-/// Secrets outside the home's usual places: Cargo's login under a custom `CARGO_HOME`.
+/// Secrets outside the home's usual places: Cargo's login under a custom `CARGO_HOME`, and
+/// git-credential-cache's socket under a custom `XDG_CACHE_HOME`.
 pub(crate) fn extra_secret_paths() -> Vec<PathBuf> {
-    std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .into_iter()
-        .flat_map(|dir| [dir.join("credentials.toml"), dir.join("credentials")])
-        .collect()
+    [
+        ("CARGO_HOME", "credentials.toml"),
+        ("CARGO_HOME", "credentials"),
+        ("XDG_CACHE_HOME", "git/credential"),
+    ]
+    .into_iter()
+    .filter_map(|(var, name)| Some(PathBuf::from(std::env::var_os(var)?).join(name)))
+    .filter(|path| path.is_absolute())
+    .collect()
 }
 
 /// Bytes of memory the system can give new work without swapping (`MemAvailable`), or `None`
