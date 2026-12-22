@@ -2089,22 +2089,36 @@ mod tests {
                 },
                 &[],
             )?;
+            let bound = has_bus && named.is_some();
+            assert_eq!(
+                mount_of(&wrapper, &bus),
+                bound.then_some(OsStr::new("--ro-bind"))
+            );
             let mut shell = roomia_platform::shell::posix();
+            // `find -type s` trusts the directory listing, which shows a bound socket as the
+            // plain file bwrap mounts it on. `test -S` looks at what is really there.
             shell.args([
                 "-euc",
-                r#"/usr/bin/find /run -type s; if "$1"; then /bin/cat "$2" >/dev/null; fi"#,
+                r#"
+                /usr/bin/find /run -exec /usr/bin/test -S {} ';' -print
+                if "$1"; then /bin/cat "$2" >/dev/null; fi
+                "#,
                 "sh",
                 if dns { "true" } else { "false" },
                 RESOLV_CONF,
             ]);
             let output = wrap(wrapper, shell).output()?;
             assert!(output.status.success(), "{output:?}");
-            let sockets = if has_bus && named.is_some() {
+            let sockets = if bound {
                 format!("{}\n", bus.display())
             } else {
                 String::new()
             };
-            assert_eq!(String::from_utf8_lossy(&output.stdout), sockets);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                sockets,
+                "{output:?}"
+            );
         }
         Ok(())
     }
