@@ -137,7 +137,7 @@ fn base(lead: &Lead) -> Command {
 }
 
 /// `run` is this leader run's id; `None` for an entry that outlives the run (Claude's channel
-/// entry, agy's config file).
+/// entry).
 fn mcp_server(lead: &Lead, room: &Path, exe: &Path, run: Option<&str>) -> McpServer {
     let mut env = json!({LEADER_VAR: lead.name});
     if let Some(run) = run {
@@ -267,7 +267,7 @@ fn configure(
         "codex" => providers::codex::lead::configure(&mut cmd, &server, lead),
         "opencode" => providers::opencode::lead::configure(&mut cmd, &server)?,
         "copilot" => providers::copilot::lead::configure(&mut cmd, &server),
-        "agy" => providers::agy::lead::setup(home, &server)?,
+        "agy" => providers::agy::lead::register(base(lead), &server)?,
         other => bail!("roomia lead cannot start {other}"),
     }
     cmd.args(extra);

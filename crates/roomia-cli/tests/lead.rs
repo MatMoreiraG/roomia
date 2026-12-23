@@ -823,44 +823,59 @@ fn copilot_leads_with_an_additional_mcp_config() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn agy_registers_roomia_before_starting_and_preserves_other_servers() -> Result<()> {
+fn agy_registers_roomia_through_its_own_command_and_never_opens_its_config() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.fake_with(
         "agy",
-        r#"/bin/cat "$2"/.agents/rules/*.md > "$HOME/startup.md""#,
+        r#"if [ "$1" = mcp ]; then
+  /bin/cp "$HOME/agy.args" "$HOME/agy-mcp.args"
+  [ -e "$HOME/mcp-fails" ] && { echo 'no permission' >&2; exit 1; }
+  exit 0
+fi
+/bin/cat "$2"/.agents/rules/*.md > "$HOME/startup.md""#,
     )?;
+    // Not JSON at all: roomia must neither read nor rewrite it.
     let file = fixture.home().join(".gemini/config/mcp_config.json");
     fs::create_dir_all(file.parent().unwrap())?;
-    fs::write(&file, b"")?;
+    fs::write(&file, b"{ other server keys")?;
+
+    let registered = |fixture: &Fixture| -> Result<String> {
+        let args = fixture.args("agy-mcp");
+        let run = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("ROOMIA_LEADER_RUN="))
+            .context("missing ROOMIA_LEADER_RUN")?
+            .to_owned();
+        assert_eq!(run.len(), 32);
+        let room = fixture.room_path();
+        assert_eq!(
+            args,
+            [
+                "mcp",
+                "add",
+                "-e",
+                "ROOMIA_LEADER=agy",
+                "-e",
+                &format!("ROOMIA_LEADER_RUN={run}"),
+                "-e",
+                "ROOMIA_CLIENT_CALL_SECONDS=180",
+                "roomia",
+                "--",
+                env!("CARGO_BIN_EXE_roomia"),
+                "--room",
+                room.as_str(),
+                "mcp",
+            ]
+        );
+        Ok(run)
+    };
 
     run(&mut fixture.lead("agy", &[]))?;
-    assert!(
-        fixture.home().join("agy.args").exists(),
-        "agy did not start"
-    );
-    let first_config_text = fs::read_to_string(&file)?;
-    assert!(first_config_text.ends_with('\n'));
-    let mut config: Value = serde_json::from_str(&first_config_text)?;
-    let server = &config["mcpServers"]["roomia"];
-    assert_eq!(server["command"], env!("CARGO_BIN_EXE_roomia"));
-    assert_eq!(
-        server["args"],
-        json!(["--room", fixture.room_path(), "mcp"])
-    );
-    assert_eq!(server["timeoutSeconds"], 660);
-    assert_eq!(server["env"]["ROOMIA_LEADER"], "agy");
-    let first_run = server["env"]["ROOMIA_LEADER_RUN"]
-        .as_str()
-        .context("missing ROOMIA_LEADER_RUN")?
-        .to_owned();
-    assert_eq!(first_run.len(), 32);
+    let first_run = registered(&fixture)?;
+    assert_eq!(fixture.args("agy")[0], "--add-dir");
 
-    config["mcpServers"]["other"] = json!({"command": "other-server"});
-    config["mcpServers"]["roomia"]["args"] = json!(["--room", "/different/room", "mcp"]);
-    fs::write(&file, serde_json::to_vec_pretty(&config)?)?;
-    let output = run(&mut fixture.lead("agy", &["--conversation", "c1"]))?;
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("different room"), "{stderr}");
+    run(&mut fixture.lead("agy", &["--conversation", "c1"]))?;
+    assert_ne!(registered(&fixture)?, first_run);
     let args = fixture.args("agy");
     assert_eq!(args[0], "--add-dir");
     assert!(!Path::new(&args[1]).exists());
@@ -871,28 +886,17 @@ fn agy_registers_roomia_before_starting_and_preserves_other_servers() -> Result<
     assert!(startup.contains("<roomia-agent-card name=\"codex\">"));
     assert_eq!(fixture.var("agy", "ROOMIA_LEADER").as_deref(), Some("agy"));
     assert_eq!(fixture.var("agy", "CLAUDE_CONFIG_DIR"), None);
-    let config: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
-    let servers = config["mcpServers"].as_object().unwrap();
-    assert_eq!(servers.len(), 2);
-    assert_eq!(servers["other"], json!({"command": "other-server"}));
-    let server = &servers["roomia"];
-    assert_eq!(
-        server["args"],
-        json!(["--room", fixture.room_path(), "mcp"])
-    );
-    let second_run = server["env"]["ROOMIA_LEADER_RUN"].as_str().unwrap();
-    assert_eq!(second_run.len(), 32);
-    assert_ne!(second_run, first_run);
+    assert_eq!(fs::read(&file)?, b"{ other server keys");
 
-    fs::write(&file, b"{")?;
-    let previous_args = fs::read(fixture.home().join("agy.args"))?;
+    fs::write(fixture.home().join("mcp-fails"), b"")?;
     let output = terminal_output(&mut fixture.lead("agy", &[]))?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("is not valid JSON"), "{stderr}");
-    assert!(stderr.contains(&file.display().to_string()), "{stderr}");
-    assert_eq!(fs::read(&file)?, b"{");
-    assert_eq!(fs::read(fixture.home().join("agy.args"))?, previous_args);
+    assert!(
+        stderr.contains("agy mcp add failed: no permission"),
+        "{stderr}"
+    );
+    assert_eq!(fixture.args("agy")[..2], ["mcp", "add"], "agy started");
     Ok(())
 }
 
