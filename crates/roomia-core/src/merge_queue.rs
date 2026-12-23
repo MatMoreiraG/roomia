@@ -645,7 +645,11 @@ fn process_with(
     };
     match queue_and_run(room, jobs, id, &mut pending, &log, &cancel, resolve) {
         Ok(outcome) => outcome,
-        Err(error) => finish(jobs, &log, &pending, &cancel, Err(error), false),
+        // The recovery of this job's dead process can land the work and remove the checkout
+        // before a retry is queued. The landing stands; the missing checkout is no failure.
+        Err(error) => jobs
+            .finished_landing(id)
+            .unwrap_or_else(|| finish(jobs, &log, &pending, &cancel, Err(error), false)),
     }
 }
 
@@ -1023,9 +1027,10 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
 
     // Run it again once, now owned by this process.
     let pid = process::id();
+    let birth = jobs::process_birth(pid);
     entry.room = EntryRoom::for_room(&room)?;
     entry.pid = pid;
-    entry.birth = jobs::process_birth(pid);
+    entry.birth = birth;
     entry.recovered += 1;
     entry.state = EntryState::Queued;
     entry.candidate = None;
@@ -1049,6 +1054,23 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         entry,
         resolve: &adapter::resolve_merge_conflict,
     });
+    // A retry can start while this run is under way and waits behind it. Recording a failure
+    // here would close the job as blocked, and it would stay so after the retry lands it.
+    let landed = outcome.as_ref().is_ok_and(|done| done.state.landed());
+    if !landed && jobs.merge_taken_over(&id, pid, birth) {
+        let why = match &outcome {
+            Ok(outcome) => format!(
+                "{}: {}",
+                outcome.state.as_str(),
+                outcome.reason.as_deref().unwrap_or("no reason given")
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        log.line(format!(
+            "the recovery did not land ({why}); a retry merges this job"
+        ));
+        return Ok(());
+    }
     finish(&jobs, &log, &pending, &cancel, outcome, true);
     drop(guard);
     Ok(())
@@ -3469,6 +3491,173 @@ mod tests {
         assert!(log.contains("died again"), "{log}");
         assert!(Worktree::load(&fx.room, "a").is_ok());
         assert!(queue.entries()?.is_empty());
+        Ok(())
+    }
+
+    /// The job of the #337 tests.
+    const INTERRUPTED: &str = "r1abc";
+
+    /// A job whose merging process died while testing: its record still says `merging`, its
+    /// checkout is kept and its entry waits in the queue.
+    fn interrupted_merge(fx: &Fixture) -> Result<()> {
+        let pending = fx.pending(INTERRUPTED, "feature", "job work\n")?;
+        let entry = fx.dead_entry(INTERRUPTED, EntryState::Testing, &pending.head, 0);
+        fx.queue()?.append(&fx.room, &entry)?;
+        let jobs = fx.room.path().join("jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::write(
+            jobs.join(format!("{INTERRUPTED}.json")),
+            serde_json::to_vec(&json!({
+                "id": INTERRUPTED, "status": "merging", "agent": "codex", "task": "Add feature",
+                "started": Utc::now(), "pid": entry.pid, "birth": entry.birth,
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    /// What `roomia merge retry` does once it has claimed the job.
+    fn finish_retry(fx: &Fixture, jobs: &Jobs, pending: PendingMerge) -> Result<MergeOutcome> {
+        let outcome = fx.process(INTERRUPTED, pending);
+        jobs.finish_merge(INTERRUPTED, outcome.state.landed(), outcome.reason.clone())?;
+        Ok(outcome)
+    }
+
+    fn assert_landed_and_done(fx: &Fixture, jobs: &Jobs, head: &str) -> Result<()> {
+        assert!(fx.landed(head)?);
+        let job = jobs.status(Some(&format!("id {INTERRUPTED}")))?;
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(job["merge"]["state"], "accepted", "{job}");
+        let log = fx.log(INTERRUPTED)?;
+        assert!(!log.contains("outcome: blocked"), "{log}");
+        assert!(fx.queue()?.entries()?.is_empty());
+        Ok(())
+    }
+
+    /// Starts the retry while another process, merging job `b`, already tests the dead entry.
+    /// Every test run waits until the retry is queued too, adds a line to the returned file and
+    /// then runs `check`.
+    fn retry_during_recovery(fx: &Fixture, check: &str) -> Result<(MergeOutcome, String, PathBuf)> {
+        let (go, runs) = (fx.dir.join("go"), fx.dir.join("runs"));
+        // The loop also ends once a failed test has removed its directory.
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\nretry_failed_test = false\n[tests]\n\
+             command = 'while [ -d {dir} ] && [ ! -e {go} ]; do sleep 0.05; done; \
+             echo run >> {runs}; {check}'\n",
+            dir = fx.dir.display(),
+            go = go.display(),
+            runs = runs.display(),
+        ))?;
+        interrupted_merge(fx)?;
+        let b = fx.pending("b", "b", "b\n")?;
+        let queue = fx.queue()?;
+        let child = fork_merge(fx, "b", b)?;
+        wait_until("the recovery to test the dead entry", || {
+            entry_of(&queue, INTERRUPTED)
+                .is_some_and(|entry| entry.recovered == 1 && entry.state == EntryState::Testing)
+        })?;
+
+        let jobs = Jobs::new(&fx.room);
+        let (_, pending) = jobs.begin_merge_retry(&fx.room, INTERRUPTED)?;
+        let head = pending.head.clone();
+        // Another thread has another state root, so give it the paths it needs.
+        let dir = queue.dir.clone();
+        let release = thread::spawn(move || -> Result<()> {
+            let suffix = format!("-{INTERRUPTED}.json");
+            wait_until("the entry of the retry", || {
+                fs::read_dir(&dir).is_ok_and(|items| {
+                    items
+                        .flatten()
+                        .filter(|item| item.file_name().to_string_lossy().ends_with(&suffix))
+                        .count()
+                        == 2
+                })
+            })?;
+            Ok(fs::write(&go, "")?)
+        });
+        let outcome = finish_retry(fx, &jobs, pending)?;
+        release.join().expect("release thread")?;
+        assert_eq!(exit_code(child)?, 0, "job b lands");
+        Ok((outcome, head, runs))
+    }
+
+    #[test]
+    fn a_retry_before_the_recovery_replaces_the_dead_entry() -> Result<()> {
+        let fx = Fixture::new()?;
+        let runs = fx.dir.join("runs");
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\n[tests]\ncommand = 'echo run >> {}'\n",
+            runs.display()
+        ))?;
+        interrupted_merge(&fx)?;
+
+        let jobs = Jobs::new(&fx.room);
+        let (_, pending) = jobs.begin_merge_retry(&fx.room, INTERRUPTED)?;
+        let head = pending.head.clone();
+        let outcome = finish_retry(&fx, &jobs, pending)?;
+
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(fs::read_to_string(&runs)?, "run\n", "tested once");
+        let log = fx.log(INTERRUPTED)?;
+        assert!(log.contains("dropped the dead entry"), "{log}");
+        assert_landed_and_done(&fx, &jobs, &head)
+    }
+
+    #[test]
+    fn a_retry_behind_a_recovery_that_lands_does_not_test_again() -> Result<()> {
+        let fx = Fixture::new()?;
+        let (outcome, head, runs) = retry_during_recovery(&fx, "true")?;
+
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert!(outcome.recovered, "{outcome:?}");
+        // One run for the interrupted job and one for job b.
+        assert_eq!(fs::read_to_string(&runs)?, "run\nrun\n");
+        assert_landed_and_done(&fx, &Jobs::new(&fx.room), &head)
+    }
+
+    #[test]
+    fn a_retry_behind_a_recovery_that_fails_lands_and_ends_done() -> Result<()> {
+        let fx = Fixture::new()?;
+        let failed = fx.dir.join("failed");
+        let check = format!("[ -e {0} ] || {{ touch {0}; exit 1; }}", failed.display());
+        let (outcome, head, runs) = retry_during_recovery(&fx, &check)?;
+
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert!(!outcome.recovered, "{outcome:?}");
+        // The failed recovery, job b, and the retry's own run: nothing lands untested.
+        assert_eq!(fs::read_to_string(&runs)?, "run\nrun\nrun\n");
+        let log = fx.log(INTERRUPTED)?;
+        assert!(log.contains("the recovery did not land"), "{log}");
+        assert_landed_and_done(&fx, &Jobs::new(&fx.room), &head)
+    }
+
+    #[test]
+    fn a_job_landed_before_its_retry_is_queued_is_not_blocked() -> Result<()> {
+        let fx = Fixture::new()?;
+        interrupted_merge(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        let (_, pending) = jobs.begin_merge_retry(&fx.room, INTERRUPTED)?;
+        let head = pending.head.clone();
+
+        // What another process's recovery leaves behind once it has landed the job.
+        let candidate = pending.worktree.candidate(&fx.base)?;
+        pending.worktree.land(&fx.room, &candidate)?;
+        assert_eq!(pending.worktree.cleanup(), None);
+        let mut landed = MergeOutcome::new(MergeState::Accepted, "tests passed; landed");
+        landed.recovered = true;
+        jobs.record_merge(INTERRUPTED, landed.to_value())?;
+        let queue = fx.queue()?;
+        for path in queue.entries()? {
+            queue.remove(&path)?;
+        }
+
+        // The review check reads the checkout before the retry has an entry.
+        fx.config("[merge]\nreview = 'leader'\n")?;
+        let outcome = finish_retry(&fx, &jobs, pending)?;
+        assert_eq!(outcome, landed);
+        assert!(fx.landed(&head)?);
+        let job = jobs.status(Some(&format!("id {INTERRUPTED}")))?;
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(job["merge"]["state"], "accepted", "{job}");
         Ok(())
     }
 
