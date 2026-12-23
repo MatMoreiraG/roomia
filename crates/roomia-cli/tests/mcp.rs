@@ -6692,6 +6692,9 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
         "{}",
         String::from_utf8_lossy(&other_approved.stderr)
     );
+    // The CLI reply, unlike the MCP one, still carries the diff.
+    let printed: Value = serde_json::from_slice(&other_approved.stdout)?;
+    assert_eq!(printed["diff"], other_diff["diff"]);
     assert!(room.workspace().join("probe").is_file());
     assert!(!room.workspace().join("saved").exists());
 
@@ -6722,12 +6725,8 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
     assert_ne!(receipt, old_receipt);
     let approved = data(&approve(receipt)?);
     assert_ne!(approved["approved_commit"], diff["commit"]);
-    assert!(
-        approved["diff"]
-            .as_str()
-            .unwrap()
-            .contains("+changed after review")
-    );
+    assert_eq!(approved["id"], id);
+    assert!(approved.get("diff").is_none(), "{approved}");
     assert_eq!(approved["status"], "merging");
     let status = wait_for_job_status(room, id, "done")?;
     assert_eq!(status["merge"]["state"], "accepted_unverified");

@@ -1554,7 +1554,11 @@ impl Worktree {
     }
 
     pub(crate) fn review_diff(&self, base: &str, head: &str) -> Result<String> {
-        let output = self.review_patch(base, head)?;
+        // A UTF-8 patch, the usual case, keeps git's buffer instead of being copied.
+        let output = match String::from_utf8(self.review_patch(base, head)?) {
+            Ok(diff) => return Ok(diff),
+            Err(error) => error.into_bytes(),
+        };
         let mut diff = String::new();
         for chunk in output.utf8_chunks() {
             diff.push_str(chunk.valid());
