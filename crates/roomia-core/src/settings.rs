@@ -94,6 +94,8 @@ pub struct Settings {
     /// Per account: the model and effort its calls are expected to use. See
     /// [`CALL_DEFAULTS_HELP`].
     pub call_defaults: BTreeMap<String, CallDefault>,
+    /// Per agent and kind: what a call above a default does, `above_default.<agent>.<kind>`.
+    pub above_default: BTreeMap<String, AboveModes>,
     /// Per account id: the permission marks of models and efforts. Stored as
     /// `{"model_permissions": {"accounts": {...}}}`; nothing reads it for decisions yet.
     #[serde(with = "accounts_wrapper")]
@@ -126,12 +128,51 @@ impl Default for Settings {
             posture: PostureSettings::default(),
             chairs: BTreeMap::new(),
             call_defaults: BTreeMap::new(),
+            above_default: BTreeMap::new(),
             model_permissions: BTreeMap::new(),
             statusline: StatuslineSettings::default(),
             on_finish: OnFinishSettings::default(),
             approvals: Approvals::default(),
             garden: Garden::default(),
         }
+    }
+}
+
+/// What a call that goes above a default does. A missing entry is `Ask`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AboveDefault {
+    /// The default is fixed: the call is refused and no card opens.
+    Deny,
+    /// An approval card; with no answer the card's `approvals.*` setting decides.
+    #[default]
+    Ask,
+    /// A written reason authorizes the call with no card; the reason is kept with the job.
+    Reason,
+}
+
+/// The [`AboveDefault`] mode of one agent for each kind of default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AboveModes {
+    pub model: AboveDefault,
+    pub effort: AboveDefault,
+    pub role: AboveDefault,
+    pub caps: AboveDefault,
+}
+
+const ABOVE_KINDS: [&str; 4] = ["model", "effort", "role", "caps"];
+const ABOVE_WORDS: &[&str] = &["ask", "deny", "reason"];
+
+fn parse_above_key(key: &str) -> Option<(&str, &str)> {
+    let (agent, kind) = key.strip_prefix("above_default.")?.split_once('.')?;
+    (!agent.trim().is_empty() && ABOVE_KINDS.contains(&kind)).then_some((agent, kind))
+}
+
+fn check_above_value(key: &str, value: &Value) -> Result<(), String> {
+    match value.as_str() {
+        Some(word) if ABOVE_WORDS.contains(&word) => Ok(()),
+        _ => Err(format!("{key} must be one of {}", ABOVE_WORDS.join(", "))),
     }
 }
 
@@ -1641,6 +1682,34 @@ pub const CALL_DEFAULT_FIELDS: &[Row] = &[
     ).advanced(),
 ];
 
+const fn above_row(key: &'static str, label: &'static str, help: &'static str) -> Row {
+    row(key, label, RowKind::Choice(ABOVE_WORDS), help, "ask")
+}
+
+/// The per-agent `above_default` rows, shown with the call default rows.
+pub const ABOVE_DEFAULT_FIELDS: &[Row] = &[
+    above_row(
+        "above_default.model",
+        "Model off the default",
+        "A model other than the default: `ask` opens an approval card (the default mode), `deny` refuses it, `reason` lets it run when model_reason is written.",
+    ),
+    above_row(
+        "above_default.effort",
+        "Effort above the default",
+        "An effort above the default effort: `ask` opens an approval card (the default mode), `deny` refuses it, `reason` lets it run when effort_reason is written.",
+    ),
+    above_row(
+        "above_default.role",
+        "Role above the highest",
+        "A role above the agent's highest role: `ask` opens an approval card (the default mode), `deny` refuses it, `reason` lets it run when role_reason is written.",
+    ),
+    above_row(
+        "above_default.caps",
+        "Time limit above the role's",
+        "A timeout above the role's time limit: `ask` opens an approval card (the default mode), `deny` refuses it, `reason` lets it run when caps_reason is written.",
+    ),
+];
+
 pub const ROUTING_FIELDS: &[Row] = &[
     row(
         "tiers",
@@ -2002,6 +2071,7 @@ pub fn listing(all: bool) -> Vec<Listed> {
     rows.extend(
         [
             (FILE_NAME, CALL_DEFAULT_FIELDS),
+            (FILE_NAME, ABOVE_DEFAULT_FIELDS),
             (THEME_FILE, APPEARANCE),
             (THEME_FILE, DEBUG_FIELDS),
             (HARDWARE_FILE, PERFORMANCE),
@@ -2018,7 +2088,8 @@ pub fn listing(all: bool) -> Vec<Listed> {
                     key: match file {
                         FILE_NAME => field
                             .key
-                            .replace("call_defaults.", "call_defaults.ACCOUNT."),
+                            .replace("call_defaults.", "call_defaults.ACCOUNT.")
+                            .replace("above_default.", "above_default.AGENT."),
                         THEME_FILE if field.key == ICONS_KEY => "icons.AGENT".to_owned(),
                         "budgets.toml" => format!("ACCOUNT.{}", field.key),
                         _ => field.key.to_owned(),
@@ -2084,6 +2155,15 @@ pub fn builtin_model_mark(account: &str, model: &str) -> Option<ModelPermission>
 }
 
 impl Settings {
+    /// The `above_default` modes of an agent: its own entry, else its account's, else all `Ask`.
+    pub fn above_modes(&self, agent: &str, account: &str) -> AboveModes {
+        self.above_default
+            .get(agent)
+            .or_else(|| self.above_default.get(account))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// The mark of `model` (exact id) for `account`. A mark in the file wins, an explicit `Ask`
     /// included; otherwise the built-in mark, else `Ask`.
     pub fn model_mark(&self, account: &str, model: &str) -> ModelPermission {
@@ -2299,6 +2379,8 @@ impl SettingsFile {
             if !valid_call_default(field, &value) {
                 return Err(SaveError::Invalid(call_default_problem(key, field)));
             }
+        } else if parse_above_key(key).is_some() {
+            check_above_value(key, &value).map_err(SaveError::Invalid)?;
         } else if key == HIDDEN_ROOMS_KEY {
             check_hidden_rooms(&value).map_err(SaveError::Invalid)?;
         } else {
@@ -2314,6 +2396,7 @@ impl SettingsFile {
         if field(key).is_none()
             && float_field(key).is_none()
             && parse_call_default_key(key).is_none()
+            && parse_above_key(key).is_none()
             && key != HIDDEN_ROOMS_KEY
         {
             return Err(SaveError::Invalid(format!("no setting {key}")));
@@ -2584,6 +2667,22 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
             }
         }
     }
+    if let Some(above) = root.get("above_default") {
+        let Some(table) = above.as_object() else {
+            return Err("above_default must be an object ({ ... })".into());
+        };
+        for (agent, value) in table {
+            let Some(entry) = value.as_object() else {
+                return Err(format!("above_default.{agent} must be an object"));
+            };
+            for (kind, value) in entry {
+                if !ABOVE_KINDS.contains(&kind.as_str()) {
+                    return Err(format!("above_default.{agent}.{kind} is not a setting"));
+                }
+                check_above_value(&format!("above_default.{agent}.{kind}"), value)?;
+            }
+        }
+    }
     if let Some(permissions) = root.get("model_permissions") {
         check_model_permissions(permissions)?;
     }
@@ -2606,6 +2705,7 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
     for (key, value) in root {
         if key == "chairs"
             || key == "call_defaults"
+            || key == "above_default"
             || key == "model_permissions"
             || FIELDS.iter().any(|field| field.key == key)
         {
@@ -3056,6 +3156,47 @@ mod tests {
         assert!(
             all.iter()
                 .any(|row| row.key == "layout.tabs" && !row.advanced)
+        );
+    }
+
+    #[test]
+    fn above_default_modes_default_to_ask_and_are_checked() {
+        let (_dir, path) = file(r#"{"above_default": {"claude": {"effort": "deny"}}}"#);
+        let mut loaded = SettingsFile::load(&path).unwrap();
+        assert!(loaded.unknown().is_empty());
+        let modes = loaded.settings().above_modes("claude", "claude");
+        assert_eq!(modes.effort, AboveDefault::Deny);
+        assert_eq!(modes.model, AboveDefault::Ask);
+        // An agent without an entry takes its account's; with neither, every kind asks.
+        assert_eq!(loaded.settings().above_modes("review", "claude"), modes);
+        assert_eq!(
+            loaded.settings().above_modes("codex", "codex"),
+            AboveModes::default()
+        );
+        loaded
+            .set("above_default.codex.caps", json!("reason"))
+            .unwrap();
+        assert_eq!(
+            loaded.settings().above_modes("codex", "codex").caps,
+            AboveDefault::Reason
+        );
+        assert!(
+            loaded
+                .set("above_default.codex.caps", json!("allow"))
+                .is_err()
+        );
+        assert!(
+            loaded
+                .set("above_default.codex.tokens", json!("ask"))
+                .is_err()
+        );
+        loaded.unset("above_default.codex.caps").unwrap();
+        assert!(!loaded.settings().above_default.contains_key("codex"));
+        let (_dir, path) = file(r#"{"above_default": {"claude": {"role": "never"}}}"#);
+        let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
+        assert!(
+            error.contains("above_default.claude.role must be one of"),
+            "{error}"
         );
     }
 
@@ -3521,7 +3662,9 @@ report = false
         assert_eq!(parsed, Settings::default());
         assert!(unknown.is_empty(), "{unknown:?}");
         for (key, value) in root {
-            if key == "chairs" || key == "call_defaults" || key == "model_permissions" {
+            if ["chairs", "call_defaults", "above_default", "model_permissions"]
+                .contains(&key.as_str())
+            {
                 continue;
             }
             match value {
