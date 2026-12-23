@@ -60,10 +60,13 @@ pub(super) fn to_gate(
     let mut files = read(home, roots(home));
     files.retain(|path, _| shown(path));
     let with = |plans: &[Replaced]| {
-        let found = files.iter().enumerate().filter_map(|(index, (path, config))| {
-            let none = Replaced::new();
-            found(path, config.as_ref(), plans.get(index).unwrap_or(&none))
-        });
+        let found = files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (path, config))| {
+                let none = Replaced::new();
+                found(path, config.as_ref(), plans.get(index).unwrap_or(&none))
+            });
         choose(found.collect(), Cover::UnlessNetwork, |_| true)
     };
     let gated = || -> io::Result<Option<(Vec<Replaced>, io::PipeWriter)>> {

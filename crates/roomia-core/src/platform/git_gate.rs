@@ -371,12 +371,7 @@ impl Gate {
 
     /// An included file may not apply everywhere, so what the gate adds for one file never
     /// depends on `others`: where they would matter, the file is left alone.
-    fn plan_file(
-        &mut self,
-        entries: &[Entry],
-        others: &[&Entry],
-        plain: bool,
-    ) -> Option<Replaced> {
+    fn plan_file(&mut self, entries: &[Entry], others: &[&Entry], plain: bool) -> Option<Replaced> {
         let needed = |entry: &Entry| entry.is_secret() && entry.is_network();
         if !entries.iter().any(needed) {
             return None;
@@ -902,9 +897,9 @@ impl Shared {
             client.write_all(b"\r\n")?;
         }
         // Without its last chunk git sees that the answer was cut short.
-        let done = child.lock().is_ok_and(|mut child| {
-            child.wait().is_ok_and(|status| status.success())
-        });
+        let done = child
+            .lock()
+            .is_ok_and(|mut child| child.wait().is_ok_and(|status| status.success()));
         if done {
             client.write_all(b"0\r\n\r\n")?;
         }
@@ -1011,7 +1006,11 @@ fn connect(proxy: &Proxy) -> Option<TcpStream> {
 
 /// Compares in a time that doesn't tell where the two differ.
 fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
 }
 
 /// Answers without a body, with `headers` as whole lines.
@@ -1124,7 +1123,10 @@ mod tests {
         let new = &plans[0][&0][0];
         let base = format!("http://{}/0/team/", gate.shared.address);
         assert_eq!(new.sub, Some(base.into_bytes()));
-        assert_eq!((new.key.as_str(), value_of(new).as_str()), ("insteadof", "ex:"));
+        assert_eq!(
+            (new.key.as_str(), value_of(new).as_str()),
+            ("insteadof", "ex:")
+        );
         assert_eq!(plans[0][&1][0].key, "pushinsteadof");
         let sent = options(&gate, "/0/team/a").unwrap();
         assert!(sent.contains("\nuser = \"ada:FAKE!\"\n"), "{sent}");
@@ -1223,7 +1225,12 @@ mod tests {
         assert_eq!(to("/b/"), Some(back));
         let away = "https://evil.invalid/b/";
         assert_eq!(to(away), Some(format!("{away}{query}")));
-        for place in ["http://git.example.invalid/b/", "//evil.invalid/", "/b/../", "b/"] {
+        for place in [
+            "http://git.example.invalid/b/",
+            "//evil.invalid/",
+            "/b/../",
+            "b/",
+        ] {
             assert_eq!(to(place), None, "{place}");
         }
     }
@@ -1292,15 +1299,17 @@ mod tests {
             let answer = ask(address, &format!("{connect}{login}\r\n"))?;
             assert!(answer.starts_with("HTTP/1.1 407 "), "{answer}");
         }
-        let answer = ask(address, "GET /0/a/info/refs?service=git-upload-pack HTTP/1.1\r\n\r\n")?;
+        let answer = ask(
+            address,
+            "GET /0/a/info/refs?service=git-upload-pack HTTP/1.1\r\n\r\n",
+        )?;
         assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
 
         let login = base64(login.as_bytes());
         let request = format!("{connect}Proxy-Authorization: Basic {login}\r\n\r\n");
         let answer = ask(address, &request)?;
         assert_eq!(
-            answer,
-            "HTTP/1.1 200 Connection established\r\n\r\nhello",
+            answer, "HTTP/1.1 200 Connection established\r\n\r\nhello",
             "the proxy's own headers stay outside"
         );
         let expected = format!("Basic {}", base64(b"ada:FAKE"));
