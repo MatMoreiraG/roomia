@@ -2504,6 +2504,8 @@ fn login_command(agent: String, yes: bool, room_path: &Path) -> Result<()> {
     human_command()?;
     if account::find(&agent)?.is_some() {
         account::login(&agent)?;
+    } else if matches!(agent.as_str(), "claude" | "codex") {
+        account::login_primary_agents(&agent, yes)?;
     } else {
         let room = Room::open(room_path)?;
         let instance =

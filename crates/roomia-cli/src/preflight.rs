@@ -81,9 +81,16 @@ pub fn checks(
         true,
     )];
     let home = Config::default().home;
+    // The primary Claude and Codex agents' own folder exists once `roomia login` signed it in.
+    let agents = instance
+        .dir()
+        .is_none()
+        .then(|| roomia_core::quota::primary_job_dir(instance.adapter().name()))
+        .flatten();
     let login = match instance.adapter() {
         Agent::Cursor => cursor::logged_in_cached(&home),
         Agent::Devin => devin::logged_in_cached(&home),
+        _ if agents.as_ref().is_some_and(|dir| !dir.is_dir()) => Some(false),
         _ => None,
     };
     checks.push(Check::new(
@@ -91,6 +98,11 @@ pub fn checks(
         login,
         match login {
             Some(true) => "the CLI's last status check says logged in".into(),
+            Some(false) if agents.is_some() => format!(
+                "{name}: called agents sign in on their own, apart from your {name} login, so \
+                 nothing they write reaches your own folder; run `roomia login {name}` once",
+                name = instance.adapter().name()
+            ),
             Some(false) => format!(
                 "{}: the CLI's last status check says logged out; log in with its own command",
                 instance.name()

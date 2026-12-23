@@ -53,6 +53,9 @@ pub struct Count {
 pub struct Provider {
     pub agent: Agent,
     pub count: Count,
+    /// The default account's called agents are not signed in (Claude and Codex keep their own
+    /// login for them), so a click signs them in before it adds another account.
+    pub primary_out: bool,
 }
 
 /// What a click on a provider runs.
@@ -100,6 +103,7 @@ pub fn providers(states: &[(Agent, LoginState)]) -> Vec<Provider> {
         .map(|agent| Provider {
             agent,
             count: count(agent, states),
+            primary_out: false,
         })
         .collect()
 }
@@ -149,7 +153,7 @@ impl Provider {
     /// The first account runs the provider's own login; once one is signed in, a click adds
     /// another account, except for agy (see [`can_add_another`]).
     pub fn flow(&self) -> Flow {
-        if self.count.signed_in == 0 {
+        if self.count.signed_in == 0 || self.primary_out {
             Flow::Primary
         } else {
             Flow::Additional
@@ -220,6 +224,25 @@ pub struct LoginLaunch {
 /// argument, never into the script.
 pub fn launch(agent: Agent, flow: Flow, roomia: &Path, taken: &[String]) -> LoginLaunch {
     match flow {
+        // Called Claude and Codex agents sign in on their own (`roomia login claude`), apart
+        // from the user's login.
+        Flow::Primary if matches!(agent, Agent::Claude | Agent::Codex) => {
+            let service = agent.name();
+            LoginLaunch {
+                agent,
+                target: Target::Primary,
+                program: Program::Exec {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        Program::shell_script(r#""$0" login "$1""#).into(),
+                        roomia.as_os_str().to_owned(),
+                        service.into(),
+                    ],
+                },
+                display: format!("roomia login {service}"),
+            }
+        }
         Flow::Primary => {
             let (program, args) = primary_login(agent);
             let mut display = program.to_owned();
@@ -328,6 +351,19 @@ impl Scope {
                     instance.login_state(&self.workspace, check),
                 )
             })
+            .collect()
+    }
+
+    /// The providers whose default account is signed out: for Claude and Codex, their called
+    /// agents' own login.
+    pub fn primary_signed_out(&self, check: LoginCheck) -> Vec<Agent> {
+        self.instances()
+            .iter()
+            .filter(|instance| instance.dir().is_none())
+            .filter(|instance| {
+                instance.login_state(&self.workspace, check) == LoginState::LoggedOut
+            })
+            .map(Instance::adapter)
             .collect()
     }
 
@@ -507,16 +543,27 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_out_primary_signs_in_before_adding_an_account() {
+        let mut claude = providers(&[(Agent::Claude, LoggedIn)])[0];
+        assert_eq!(claude.flow(), Flow::Additional);
+        claude.primary_out = true;
+        assert_eq!(claude.flow(), Flow::Primary);
+        assert_eq!(claude.action(), Some("Sign in"));
+    }
+
+    #[test]
     fn launches_run_the_provider_login_or_create_an_account_first() {
         let roomia = Path::new("/opt/roomia");
         let first = launch(Agent::Claude, Flow::Primary, roomia, &[]);
         assert_eq!(first.target, Target::Primary);
-        assert_eq!(first.display, "claude auth login");
+        assert_eq!(first.display, "roomia login claude");
         let Program::Exec { program, args } = &first.program else {
             panic!("an exec launch");
         };
         assert_eq!(program, "/bin/sh");
-        assert_eq!(&args[2..], ["claude", "auth", "login"]);
+        assert_eq!(&args[2..], ["/opt/roomia", "claude"]);
+        let cursor = launch(Agent::Cursor, Flow::Primary, roomia, &[]);
+        assert_eq!(cursor.display, format!("{} login", cursor::CLI));
 
         let extra = launch(Agent::Codex, Flow::Additional, roomia, &["codex2".into()]);
         assert_eq!(extra.target, Target::Account("codex3".into()));

@@ -369,7 +369,11 @@ impl Instance {
     /// Fills a call configuration with this instance's name, directory and account.
     pub fn configure(&self, config: &mut Config) {
         config.instance = (self.name != self.adapter.name()).then(|| self.name.clone());
-        config.config_dir.clone_from(&self.dir);
+        // The primary Claude and Codex run in their agents' own folder, never the user's.
+        config.config_dir = self
+            .dir
+            .clone()
+            .or_else(|| quota::primary_job_dir(self.adapter.name()));
         config.account = (config.instance.is_some() || self.login.is_some())
             .then(|| self.account_name().to_owned());
     }
@@ -413,6 +417,15 @@ impl Instance {
         if self.dir.as_ref().is_some_and(|dir| !dir.is_dir()) {
             return LoginState::Unknown;
         }
+        // The primary Claude or Codex agents' own folder: never signed in until it exists.
+        let agents = self
+            .dir
+            .is_none()
+            .then(|| quota::primary_job_dir(self.adapter.name()))
+            .flatten();
+        if agents.as_ref().is_some_and(|dir| !dir.is_dir()) {
+            return LoginState::LoggedOut;
+        }
 
         let status = self.adapter.status_command();
         let program = match (status, self.adapter) {
@@ -438,7 +451,7 @@ impl Instance {
                 .filter(|dir| !dir.is_empty())
                 .and_then(|dir| std::path::absolute(workspace.join(dir)).ok())
         } else {
-            quota::account_dir(self.adapter.name(), self.dir.as_deref())
+            agents.or_else(|| quota::account_dir(self.adapter.name(), self.dir.as_deref()))
         };
         let path = login_cache(&Config::default().home, self.adapter, dir.as_deref());
         check_login(&path, check, || {
@@ -715,7 +728,8 @@ fn session_instance(
     dir: Option<PathBuf>,
 ) -> Result<Instance> {
     let service = adapter.name();
-    let Some(dir) = dir.filter(|dir| Some(dir) != quota::primary_dir(service).as_ref()) else {
+    let primary = quota::primary_dir(service);
+    let Some(dir) = dir.filter(|dir| quota::account_dir(service, Some(dir)) != primary) else {
         return Ok(Instance::primary(adapter));
     };
     if let Some(account) = accounts::owner(service, &dir) {
@@ -757,8 +771,8 @@ pub fn session_account(adapter: &str) -> (Option<String>, Option<PathBuf>) {
     let Some(dir) = quota::session_dir(adapter) else {
         return (None, None);
     };
-    if Some(&dir) == quota::primary_dir(adapter).as_ref() {
-        return (Some(adapter.to_owned()), Some(dir));
+    if quota::account_dir(adapter, Some(&dir)) == quota::primary_dir(adapter) {
+        return (Some(adapter.to_owned()), quota::primary_dir(adapter));
     }
     match accounts::owner(adapter, &dir) {
         Some(account) => (

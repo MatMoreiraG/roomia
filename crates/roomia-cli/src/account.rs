@@ -296,7 +296,7 @@ fn sign_in(account: &Account) -> Result<()> {
         .with_context(|| format!("could not start the {} CLI", account.service))?;
     ensure!(
         status.success(),
-        "login did not finish; run `roomia account login {name}` to retry"
+        "login did not finish; run `roomia login {name}` to retry"
     );
     Ok(())
 }
@@ -310,6 +310,39 @@ pub fn login_manual(account: &Account, yes: bool) -> Result<()> {
         fs::write(path, identity)?;
     }
     sign_in(account)
+}
+
+/// Sign in the folder the primary Claude or Codex account's called agents use
+/// ([`roomia_core::quota::primary_job_dir`]) with the CLI's own login.
+pub fn login_primary_agents(service: &str, yes: bool) -> Result<()> {
+    let dir = roomia_core::quota::primary_job_dir(service)
+        .with_context(|| format!("{service} has no agents folder"))?;
+    let new = !dir.exists();
+    os::fs::create_private_dir(&dir)?;
+    if service == "claude" {
+        claude_code::account::write_settings(&dir)?;
+    }
+    println!(
+        "Called {service} agents sign in on their own, apart from your {service} login, so \
+         nothing they write in their folder reaches your own."
+    );
+    let result = login_manual(
+        &Account {
+            name: service.to_owned(),
+            service: service.to_owned(),
+            dir: dir.clone(),
+            auth: "login".into(),
+            scoped: false,
+            aliases: Vec::new(),
+            order: None,
+        },
+        yes,
+    );
+    // A folder made for a login that did not finish goes, so calls still ask for the login.
+    if result.is_err() && new {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    result
 }
 
 pub fn scope(name: &str) -> Result<()> {
