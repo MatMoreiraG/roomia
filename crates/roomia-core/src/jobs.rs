@@ -8745,9 +8745,10 @@ mod tests {
                     assert_eq!(projected.finished, Some(now));
                     assert_eq!(projected.stages.ended, Some(now));
                     assert!(projected.waiting_on.is_none());
+                    // Neither a lock wait nor a queue wait is runtime.
                     assert_eq!(
                         projected.started,
-                        if status == Status::Waiting {
+                        if matches!(status, Status::Waiting | Status::Queued) {
                             now
                         } else {
                             job.started
@@ -8769,7 +8770,7 @@ mod tests {
                 for projected in visible.iter_mut().chain(&mut unread) {
                     projected.finished = Some(finished);
                     projected.stages.ended = Some(finished);
-                    if status == Status::Waiting {
+                    if matches!(status, Status::Waiting | Status::Queued) {
                         projected.started = finished;
                     }
                 }
