@@ -88,7 +88,7 @@ Boundaries, from the inside out:
 2. Linker. The runtime process links only the interfaces the manifest declares. A declared but
    ungranted capability is linked as a stub that returns `denied` and is logged.
 3. Process. `roomia-plugin-host` is a child process. A crash or a `wasmtime` escape lands in a
-   process that holds no files, no network and no secrets. It can only send frames to the broker,
+   process that holds no files and no network. It can only send frames to the broker,
    and the broker checks every frame against the grants again. The runtime process is not
    trusted.
 4. Linux only: `bwrap` around the runtime process (section 9).
@@ -160,7 +160,7 @@ Changed 2026-12-13
   URL, or a local folder or archive.
 - The installer records the origin in `.roomia-pin.toml`. It uses the source kind and a SHA-256
   digest of the canonical local path or the requested HTTPS URL without its fragment.
-- Secrets, plugin data (`plugin-data/`), settings and grants use a key formed by joining the ID
+- Plugin data (`plugin-data/`), settings and grants use a key formed by joining the ID
   and origin with a dot. An installed package without a recorded origin uses `legacy` and keeps
   its existing ID-only state names and grants.
 - An install whose id already exists under another origin is refused, with both origins in the
@@ -209,7 +209,7 @@ Denied calls and traps:
 Changed 2026-12-13
 
 - Every function of `settings`, `storage`, `timer` and `room-status` returns a `result` with
-  `error`, as `secrets` and `net` already do. A call that is denied, or whose grant was revoked,
+  `error`, as `net` already does. A call that is denied, or whose grant was revoked,
   returns `denied` and never traps; the plugin keeps running.
 - Traps stay for faults the plugin cannot handle in its own code: fuel, deadline, memory, call
   depth, and protocol faults (a frame the broker or runtime cannot decode or does not expect).
@@ -217,7 +217,8 @@ Changed 2026-12-13
   the `Reply` type and `capability_error`). `wit/roomia-plugin/plugin.wit` already has the result
   types shown below.
 - Milestones 1 to 8 of section 11 have landed: manifest, WIT and SDK, runtime process, broker and
-  grants, activity log, install with storage and secrets, `net.fetch`, and the `bwrap` sandbox.
+  grants, activity log, install with storage, `net.fetch`, and the `bwrap` sandbox. Plugin
+  secrets were removed on 2026-12-23 (see below).
 
 ### Core, always linked, not a permission
 
@@ -287,19 +288,15 @@ interface room-status {   // permission: room-status. Read only, no task text, n
   quotas: func() -> result<list<quota>, error>;
 }
 
-interface secrets {    // permission: secrets. The plugin's own secrets, declared by name.
-  use types.{error};
-  get: func(name: string) -> result<string, error>;
-}
 ```
 
-Changed 2026-12-13
+Changed 2026-12-23
 
-`secrets` reads values the user typed into the app for this plugin. They live in the OS keyring
-through the `keyring` crate, service `roomia-plugin-ID` where `ID` is the origin plus id key
-(section 3), one entry per declared name. Values are
-never written to the activity log; the record holds the name only. This is not access to agent
-logins, which have no API at all.
+There is no `secrets` interface. roomia reads and keeps no login, key or token, a plugin's
+included, so `secrets` is a never permission: a manifest that asks for it is refused with that
+reason, and an older grant of it is dropped. Values an earlier version saved in the OS keyring
+(service `roomia-plugin-ID`) are left there, unread; the user can delete them. Agent logins have
+no API at all either.
 
 `storage` is a host-managed store under `plugin-data/ID/`, not file access. The plugin chooses
 keys, the broker chooses file names (hex of the key's SHA-256).
@@ -417,7 +414,6 @@ interface ui {   // permissions: ui.tab, ui.command, ui.status
 | `storage` | private key-value store, 10 MiB | common | none | 0 |
 | `timer` | periodic events, 1 s minimum | common | none | 0 |
 | `room-status` | job ids, agents, states, quota percents, chair counts | common | none | 0 |
-| `secrets` | read its own named secrets | common | `names` | 0 |
 | `data` | ship themes, icons, planet and continents | common | `[provides]` | 1 |
 | `surface` | draw on a surface | common | `[surface]` | 2 |
 | `ui.tab` | add a tab with a surface | common | none | 3 |
@@ -465,9 +461,8 @@ automatically; the update waits in the app until the user answers.
 
 Changed 2026-12-13
 
-For an unverified plugin, a changed origin or a new module hash resets its dangerous grants and
-its access to its secrets. The stored secret values are not handed to the new module until the
-user grants `secrets` again. Grants are keyed by origin plus id (section 3), so a grant never
+For an unverified plugin, a changed origin or a new module hash resets its dangerous grants. Grants
+are keyed by origin plus id (section 3), so a grant never
 carries over to the same id from another origin.
 
 `grants.toml` example:
@@ -512,7 +507,6 @@ The file may be at most 64 KiB.
 | `[permissions.notes]` | with `notes` | `folders` |
 | `[permissions.jobs]` | with `jobs` | `agents`, `max_per_day` |
 | `[permissions.files]` | with `files` | `paths`, folders relative to the workspace |
-| `[secrets]` | with `secrets` | `names`, each with a label shown in the app |
 | `[limits]` | no | `memory_mib` (default 64, max 256), `call_ms` (default 50, max 1000) |
 | `[settings]` | no | every key with its default value; this is the settings schema |
 | `[data]` | no | `files`, list of data files shipped in the folder |
@@ -605,7 +599,7 @@ Record fields, in this order (the order is part of the hash input):
 | `kind` | `call`, `export`, `grant`, `revoke`, `load`, `refuse`, `limit`, `quarantine`, `anchor` |
 | `call` | `interface.function`, such as `net.fetch` |
 | `decision` | `allowed`, `denied`, `asked-yes`, `asked-no`, `unavailable` |
-| `args` | short summary: for `net.fetch` method, host, path, request bytes; for `files.write` path and bytes; secrets by name only |
+| `args` | short summary: for `net.fetch` method, host, path, request bytes; for `files.write` path and bytes |
 | `args_sha256` | SHA-256 of the full argument bytes |
 | `result` | `ok` or the error variant; `started` on the `call` record the broker writes and flushes before a `net.fetch` runs, followed by the final record |
 | `bytes_in`, `bytes_out` | bytes across the boundary |
@@ -881,7 +875,7 @@ broker the prompt is a terminal question.
 Step 0: the system, end to end.
 
 - Ships: manifest and `roomia plugin check`, the runtime process, the broker, core and common
-  capabilities (`host`, `settings`, `storage`, `timer`, `room-status`, `secrets`), the `net`
+  capabilities (`host`, `settings`, `storage`, `timer`, `room-status`), the `net`
   capability with its limits, the consent dialog, grants and revocation, ask-each-time mode, the
   activity log and `log verify`, install from folder, archive and URL, export, quarantine, the
   revocation list, the verified index client (empty index), the build service, `bwrap` on Linux,
@@ -944,9 +938,9 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 5. Activity log (M). Records, chain, head, anchors, rotation, `log show`, `log verify`,
    `log export`. Done: editing, deleting, reordering or truncating any record makes `verify`
    exit 1 naming the first bad `seq`; a clean log exits 0.
-6. Install, export, settings, storage, secrets, room-status (M). Folder, archive and URL installs,
+6. Install, export, settings, storage, room-status (M). Folder, archive and URL installs,
    hash pinning, archive limits, `export`, settings file with defaults and `--print-defaults`,
-   storage quota, keyring secrets. Done: a URL install shows the warning and permission list and
+   storage quota. Done: a URL install shows the warning and permission list and
    pins the commit; a tampered archive is refused; a settings typo is reported with line and
    suggestion.
 7. Network (M). `net.fetch` in the broker with host list, address checks after DNS, redirects,
@@ -1002,9 +996,7 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 7. The brief says "Plugins are version front p4". I read this as: the plugin system is the p4
    milestone of the app (front end) roadmap. I am not sure. Recommended: confirm, and keep the
    `roomia:plugin` API version separate from that label.
-8. Plugin secrets (`secrets`) are classed as common, because they are values the user typed for
-   that plugin and can only leave through granted hosts. Recommended: keep them common, but show
-   in the install dialog which secrets a plugin with `net` can send out.
+8. Resolved 2026-12-23: plugin secrets are removed; roomia keeps no logins, keys or tokens.
 9. Resolved. Grants carry a lease of about 3 days, and a reinstall of the same version is
    refused (`install.rs`), so install alone could not renew it. Now an explicit grant (`Grants::grant`,
    used by `roomia plugin grant` and the app switch) renews the lease from the time of the grant, by
@@ -1029,5 +1021,5 @@ Answers to section 12 and changes that follow from them.
 - Q5: the signing key is kept outside the build service. The build service publishes static files and never holds the key.
 - Q6: grants for dangerous permissions are leases. At boot the app fetches the revocation list. With a fresh list, a plugin that is not on it has its lease renewed without a prompt. Without internet the app counts from the date of the last good check. When `lease_days` (default 3, the user can lower it) have passed, a window opens at boot: it says the user is at their own risk, names the plugins with dangerous permissions and what they touch (network, and later notes, jobs, files), and says how many days have passed since the last check. If the user authorizes, everything runs as normal until the next check. Nothing pauses on its own. The same test runs while the app stays open, when a lease runs out. Verified and unverified plugins follow the same rule. Common permissions are not affected.
 - Q7: confirmed. Plugins are a product front: versions p4.x.y. The `roomia:plugin` API version stays separate.
-- Q8: secrets stay common. The install dialog shows which secrets a plugin with `net` could send out.
+- Q8: superseded 2026-12-23: `secrets` is a never permission; roomia keeps no plugin logins.
 - Q6, scope in step 0: only `net` is live, and a plugin with `net` can fetch the list, so the window would almost never open. Build the data in step 0: `last_check`, `lease_days` and the lease expiry in `grants.toml`, the renewal on a fresh list, and the boot check. Build the window itself (and its test) in the same change that turns on the first dangerous capability that works offline (`notes`, `files` or `jobs`).

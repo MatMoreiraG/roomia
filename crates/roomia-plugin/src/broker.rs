@@ -25,7 +25,7 @@ use crate::{
     manifest::{self, Manifest},
     net,
     revocation::Revocations,
-    room_status, secrets,
+    room_status,
     settings::{self, Settings},
     storage::{self, Storage},
 };
@@ -35,12 +35,11 @@ use frames::{
 };
 use roomia_core::room::Room;
 
-const CAPABILITIES: [Capability; 6] = [
+const CAPABILITIES: [Capability; 5] = [
     Capability::Settings,
     Capability::Timer,
     Capability::Net,
     Capability::Storage,
-    Capability::Secrets,
     Capability::RoomStatus,
 ];
 const LATEST_SEEN_FILE: &str = "latest-seen";
@@ -152,7 +151,6 @@ pub enum CommonCall {
     StorageSet(String, Vec<u8>),
     StorageDelete(String),
     StorageList(String),
-    SecretGet(String),
     Room,
     Jobs(u16),
     Quotas,
@@ -167,7 +165,6 @@ impl CommonCall {
             Import::StorageSet(key, bytes) => Self::StorageSet(key, bytes),
             Import::StorageDelete(key) => Self::StorageDelete(key),
             Import::StorageList(prefix) => Self::StorageList(prefix),
-            Import::SecretGet(name) => Self::SecretGet(name),
             Import::Room => Self::Room,
             Import::Jobs(limit) => Self::Jobs(limit),
             Import::Quotas => Self::Quotas,
@@ -185,7 +182,6 @@ impl CommonCall {
             | Self::StorageSet(..)
             | Self::StorageDelete(_)
             | Self::StorageList(_) => "storage",
-            Self::SecretGet(_) => "secrets",
             Self::Room | Self::Jobs(_) | Self::Quotas => "room-status",
         }
     }
@@ -196,7 +192,6 @@ pub enum CommonValue {
     Setting(Option<Value>),
     Keys(Vec<String>),
     Bytes(Option<Vec<u8>>),
-    Secret(secrets::Secret),
     Room(room_status::Room),
     Jobs(Vec<room_status::Job>),
     Quotas(Vec<room_status::Quota>),
@@ -209,7 +204,6 @@ impl From<CommonValue> for ImportValue {
             CommonValue::Setting(value) => Self::Setting(value),
             CommonValue::Keys(keys) => Self::Keys(keys),
             CommonValue::Bytes(bytes) => Self::Bytes(bytes),
-            CommonValue::Secret(secret) => Self::Secret(frames::Secret(secret.as_str().to_owned())),
             CommonValue::Room(room) => Self::Room(room),
             CommonValue::Jobs(jobs) => Self::Jobs(jobs),
             CommonValue::Quotas(quotas) => Self::Quotas(quotas),
@@ -259,8 +253,6 @@ pub struct CommonCapabilities {
     latest_seen: Cell<Option<chrono::DateTime<Utc>>>,
     /// The latest verified revocation index, when the host has one. None means no check.
     revocations: Option<Revocations>,
-    #[cfg(test)]
-    test_secret: Option<fn() -> secrets::Secret>,
 }
 
 impl CommonCapabilities {
@@ -287,8 +279,6 @@ impl CommonCapabilities {
             room,
             latest_seen: Cell::new(None),
             revocations,
-            #[cfg(test)]
-            test_secret: None,
         })
     }
 
@@ -397,17 +387,6 @@ impl CommonCapabilities {
                     return Err(CommonError::Limit("storage.list matches over 16384 keys"));
                 }
                 CommonValue::Keys(keys)
-            }
-            CommonCall::SecretGet(name) => {
-                let entry = secrets::Entry::new(&self.manifest, &name)
-                    .map_err(|_| CommonError::Invalid("secret name is not declared"))?;
-                #[cfg(test)]
-                if let Some(read_secret) = self.test_secret {
-                    return Ok(CommonValue::Secret(read_secret()));
-                }
-                CommonValue::Secret(entry.get().map_err(|_| {
-                    CommonError::Failed("secret is missing or the keyring is unavailable")
-                })?)
             }
             CommonCall::Room => CommonValue::Room(room(0)?.room),
             CommonCall::Jobs(limit) => CommonValue::Jobs(room(limit)?.jobs),
@@ -757,8 +736,6 @@ pub fn run(
         room: None,
         latest_seen: Cell::new(None),
         revocations: crate::market::client::revocations_for(&paths)?,
-        #[cfg(test)]
-        test_secret: None,
     };
     run_session(host, dir, common, log_dir, |_| {}, None)
 }
@@ -1076,7 +1053,6 @@ mod tests {
                 room: None,
                 latest_seen: Cell::new(None),
                 revocations: None,
-                test_secret: None,
             },
             approvals: Approvals::new(true, None),
             settings_error: None,
@@ -1507,19 +1483,13 @@ mod tests {
         let path = dir.path().join(grants::FILE_NAME);
         let text = MANIFEST.replace(
             "common = [\"settings\", \"timer\"]",
-            "common = [\"storage\", \"secrets\", \"room-status\"]",
+            "common = [\"storage\", \"room-status\"]",
         );
-        broker.common.manifest = Manifest::parse(
-            Path::new("manifest.toml"),
-            &format!("{text}\n[secrets.names]\ntoken = 'Token'\n"),
-        )
-        .unwrap();
+        broker.common.manifest = Manifest::parse(Path::new("manifest.toml"), &text).unwrap();
         broker.common.room = Some(Room::init(dir.path().join("room"))?);
-        broker.common.test_secret = Some(|| secrets::Secret::for_test("test credential"));
 
         for import in [
             Import::StorageSet("key".into(), b"value".to_vec()),
-            Import::SecretGet("token".into()),
             Import::Room,
         ] {
             let capability = import.capability();
@@ -1530,7 +1500,7 @@ mod tests {
         }
         assert!(!broker.common.storage.exists());
         Grants::update(&path, |grants| {
-            for permission in ["storage", "secrets", "room-status"] {
+            for permission in ["storage", "room-status"] {
                 grants.grant(
                     &broker.common.manifest,
                     permission,
@@ -1555,10 +1525,6 @@ mod tests {
             ),
             (Import::StorageDelete("key".into()), ImportValue::Unit),
             (Import::StorageGet("key".into()), ImportValue::Bytes(None)),
-            (
-                Import::SecretGet("token".into()),
-                ImportValue::Secret(frames::Secret("test credential".into())),
-            ),
             (Import::Jobs(5), ImportValue::Jobs(vec![])),
         ] {
             assert_eq!(call(&mut broker, import), Request::ImportResult(Ok(value)));
@@ -1571,12 +1537,6 @@ mod tests {
             call(&mut broker, Import::Quotas),
             Request::ImportResult(Ok(ImportValue::Quotas(_)))
         ));
-        assert_eq!(
-            call(&mut broker, Import::SecretGet("other".into())),
-            Request::ImportResult(Err(HostError::Invalid(
-                "secret name is not declared".into()
-            )))
-        );
 
         // A grant remains on disk for the same ID and module hash.
         broker.common.manifest = manifest();
@@ -1592,7 +1552,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (Kind::Refuse, "storage.set", Some(Decision::Denied)),
-                (Kind::Refuse, "secrets.get", Some(Decision::Denied)),
                 (Kind::Refuse, "room-status.room", Some(Decision::Denied)),
                 (Kind::Refuse, "storage.get", Some(Decision::Denied)),
             ]
@@ -1689,11 +1648,11 @@ mod tests {
         let paths = Paths::from_roots(&dir.path().join("data"), &dir.path().join("config"));
         let text = MANIFEST.replace(
             "common = [\"settings\", \"timer\"]",
-            "common = [\"settings\", \"storage\", \"room-status\", \"secrets\"]",
+            "common = [\"settings\", \"storage\", \"room-status\"]",
         );
         let manifest = Manifest::parse(
             Path::new("manifest.toml"),
-            &format!("{text}\n[secrets.names]\ntoken = 'Token'\n[settings]\nsize = 2\n"),
+            &format!("{text}\n[settings]\nsize = 2\n"),
         )
         .unwrap();
         let room = Room::init(dir.path().join("room"))?;
@@ -1701,14 +1660,13 @@ mod tests {
         for call in [
             CommonCall::SettingsKeys,
             CommonCall::StorageSet("key".into(), b"value".to_vec()),
-            CommonCall::SecretGet("token".into()),
             CommonCall::Room,
         ] {
             assert!(matches!(common.import(call), Err(CommonError::Denied)));
         }
         assert!(!paths.storage.exists());
         Grants::update(&paths.grants(), |grants| {
-            for permission in ["settings", "storage", "secrets", "room-status"] {
+            for permission in ["settings", "storage", "room-status"] {
                 grants.grant(&common.manifest, permission, By::Terminal, Utc::now())?;
             }
             Ok(())
@@ -1724,10 +1682,6 @@ mod tests {
         assert!(matches!(
             common.import(CommonCall::StorageGet("key".into())),
             Ok(CommonValue::Bytes(Some(bytes))) if bytes == b"value"
-        ));
-        assert!(matches!(
-            common.import(CommonCall::SecretGet("other".into())),
-            Err(CommonError::Invalid(_))
         ));
         assert!(matches!(
             common.import(CommonCall::Room),

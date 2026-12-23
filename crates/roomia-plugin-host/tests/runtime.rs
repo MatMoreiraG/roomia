@@ -9,7 +9,7 @@ use roomia_plugin_host::Runtime;
 use roomia_plugin_host::frames::{
     API_VERSION, BrokerWait, Call, Capability, Event, HostError, Import, ImportValue, Limit,
     Limits, Load, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, NetResponse, Request,
-    Response, RoomInfo, Secret, Value, read_frame, write_frame,
+    Response, RoomInfo, Value, read_frame, write_frame,
 };
 
 const COMPONENT: &str = r#"
@@ -501,7 +501,7 @@ fn brokered_host_checks_again_after_a_grant_is_revoked() {
 }
 
 #[test]
-fn brokered_guest_calls_storage_secrets_and_room_status() {
+fn brokered_guest_calls_storage_and_room_status() {
     let wat = abi_component(
         r#"
         (import "roomia:plugin/storage@0.1.0" (instance $storage
@@ -511,11 +511,6 @@ fn brokered_guest_calls_storage_secrets_and_room_status() {
             (type $value (option $bytes))
             (type $result (result $value (error $exported-error)))
             (export "get" (func (param "key" string) (result $result)))))
-        (import "roomia:plugin/secrets@0.1.0" (instance $secrets
-            (alias outer 1 $shared-error (type $error))
-            (export "error" (type $exported-error (eq $error)))
-            (type $value (result string (error $exported-error)))
-            (export "get" (func (param "name" string) (result $value)))))
         (import "roomia:plugin/room-status@0.1.0" (instance $room
             (alias outer 1 $shared-error (type $error))
             (export "error" (type $exported-error (eq $error)))
@@ -528,26 +523,20 @@ fn brokered_guest_calls_storage_secrets_and_room_status() {
         r#"
         (core func $storage-get (canon lower (func $storage "get")
             (memory $abi-memory) (realloc $abi-realloc)))
-        (core func $secret-get (canon lower (func $secrets "get")
-            (memory $abi-memory) (realloc $abi-realloc)))
         (core func $room-get (canon lower (func $room "room")
             (memory $abi-memory) (realloc $abi-realloc)))
         (core instance $imports
             (export "memory" (memory $abi-memory))
             (export "storage-get" (func $storage-get))
-            (export "secret-get" (func $secret-get))
             (export "room-get" (func $room-get)))
         "#,
         r#"
         (import "common" "storage-get" (func $storage-get (param i32 i32 i32)))
-        (import "common" "secret-get" (func $secret-get (param i32 i32 i32)))
         (import "common" "room-get" (func $room-get (param i32)))
         "#,
         // Each result is written at offset 32 and must be `ok`.
         r#"
         (call $storage-get (i32.const 16) (i32.const 3) (i32.const 32))
-        (if (i32.ne (i32.load8_u (i32.const 32)) (i32.const 0)) (then unreachable))
-        (call $secret-get (i32.const 19) (i32.const 5) (i32.const 32))
         (if (i32.ne (i32.load8_u (i32.const 32)) (i32.const 0)) (then unreachable))
         (call $room-get (i32.const 32))
         (if (i32.ne (i32.load8_u (i32.const 32)) (i32.const 0)) (then unreachable))
@@ -558,11 +547,7 @@ fn brokered_guest_calls_storage_secrets_and_room_status() {
     let path = dir.path().join("plugin.wasm");
     write_component(&path, &wat);
     let mut load = load_request(path);
-    load.declared = BTreeSet::from([
-        Capability::Storage,
-        Capability::Secrets,
-        Capability::RoomStatus,
-    ]);
+    load.declared = BTreeSet::from([Capability::Storage, Capability::RoomStatus]);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_roomia-plugin-host"))
         .stdin(Stdio::piped())
@@ -582,10 +567,6 @@ fn brokered_guest_calls_storage_secrets_and_room_status() {
         (
             Import::StorageGet("key".into()),
             ImportValue::Bytes(Some(vec![42])),
-        ),
-        (
-            Import::SecretGet("token".into()),
-            ImportValue::Secret(Secret("sample".into())),
         ),
         (
             Import::Room,

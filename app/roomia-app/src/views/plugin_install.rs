@@ -237,10 +237,6 @@ fn scope(manifest: &Manifest, name: &str) -> Option<String> {
             .files
             .as_ref()
             .map(|files| files.paths.join(", ")),
-        "secrets" => manifest
-            .secrets
-            .as_ref()
-            .map(|secrets| secrets.names.keys().cloned().collect::<Vec<_>>().join(", ")),
         _ => None,
     }
 }

@@ -330,7 +330,13 @@ pub fn remove(paths: &Paths, id: &str) -> Result<()> {
 }
 
 pub(crate) fn read_installed(dir: &Path, id: &str, version: &semver::Version) -> Result<Manifest> {
-    let mut manifest = read_manifest(dir)?;
+    let mut manifest = match read_manifest(dir) {
+        Ok(manifest) => manifest,
+        // Installed before plugin secrets were removed: it runs without them, so one such plugin
+        // doesn't stop the others from being listed, renewed or quarantined. A new install is
+        // still refused.
+        Err(error) => without_secrets(dir).ok_or(error)?,
+    };
     ensure!(
         manifest.id == id && manifest.version == version.to_string(),
         "manifest ID/version does not match {}",
@@ -340,6 +346,33 @@ pub(crate) fn read_installed(dir: &Path, id: &str, version: &semver::Version) ->
         manifest.origin = pin.origin;
     }
     Ok(manifest)
+}
+
+/// The installed manifest with its `secrets` permission and `[secrets]` table dropped, when that
+/// is what makes it parse. roomia keeps no plugin secrets; the plugin's own module, if it still
+/// imports them, is refused when it loads.
+fn without_secrets(dir: &Path) -> Option<Manifest> {
+    let path = dir.join(manifest::FILE_NAME);
+    let mut document = fs::read_to_string(&path)
+        .ok()?
+        .parse::<DocumentMut>()
+        .ok()?;
+    let common = document
+        .get_mut("permissions")?
+        .get_mut("common")?
+        .as_array_mut()?;
+    let before = common.len();
+    common.retain(|value| value.as_str() != Some("secrets"));
+    if common.len() == before {
+        return None;
+    }
+    document.remove("secrets");
+    let manifest = Manifest::parse(&path, &document.to_string()).ok()?;
+    eprintln!(
+        "roomia: plugin {} asks for secrets, which roomia no longer keeps; it runs without them",
+        manifest.id
+    );
+    Some(manifest)
 }
 
 pub(crate) fn read_manifest(dir: &Path) -> Result<Manifest> {
@@ -951,6 +984,24 @@ pub(crate) mod tests {
         assert!(!grants.is_granted(&manifest, "net", Utc::now()));
         let settings = crate::settings::prepare(&paths.config, &manifest)?;
         assert_eq!(list(&paths)?.len(), 1);
+        // A plugin installed while it could ask for secrets still lists, without them.
+        let installed = destination.join(manifest::FILE_NAME);
+        let mut writable = fs::metadata(&installed)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        fs::set_permissions(&installed, writable)?;
+        let text = fs::read_to_string(&installed)?;
+        let common = text
+            .lines()
+            .find(|line| line.starts_with("common = ["))
+            .unwrap()
+            .to_owned();
+        let old = text.replace(&common, &common.replace("[", "[\"secrets\", "))
+            + "\n[secrets.names]\ntoken = \"Token\"\n";
+        fs::write(&installed, old)?;
+        let listed = list(&paths)?;
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].permissions.common.iter().any(|p| p == "secrets"));
         remove(&paths, "hello")?;
         assert!(list(&paths)?.is_empty());
         assert!(settings.is_file());
