@@ -935,11 +935,9 @@ impl RoomiaApp {
             if let Some(pid) = wake_sync_pid {
                 app.sync_wake_registration(&path, pid, cx);
             }
-            if changed {
-                if selected {
-                    app.sync_project(cx);
-                    app.read_merge_diffs(cx);
-                }
+            if changed && selected {
+                app.sync_project(cx);
+                app.read_merge_diffs(cx);
             }
             if changed || repaint {
                 cx.notify();
