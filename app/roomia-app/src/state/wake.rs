@@ -959,11 +959,33 @@ mod tests {
 
     #[test]
     fn codex_leader_stays_pending_until_its_rollout_binds_the_thread() -> Result<()> {
+        // Core reads `ROOMIA_PRIMARY_CODEX_DIR` from the process environment, so the body runs
+        // in a child of this test binary: tests running in parallel never see the variable.
+        const CHILD: &str = "ROOMIA_WAKE_CODEX_TEST";
+        const HOME: &str = "ROOMIA_PRIMARY_CODEX_DIR";
+        if std::env::var_os(CHILD).is_none() {
+            let codex_home = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "state::wake::tests::codex_leader_stays_pending_until_its_rollout_binds_the_thread",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(HOME, codex_home.path())
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
         let room = tempfile::tempdir()?;
-        let codex_home = tempfile::tempdir()?;
-        let sessions = codex_home.path().join("sessions");
         // The built-in codex account's sessions folder, pointed at the fake home.
-        unsafe { std::env::set_var("ROOMIA_PRIMARY_CODEX_DIR", codex_home.path()) };
+        let codex_home = PathBuf::from(std::env::var_os(HOME).expect("set by the parent test"));
+        let sessions = codex_home.join("sessions");
 
         let mut host = WakeHost {
             transports: Box::new(EmptyTransports),
@@ -1049,7 +1071,7 @@ mod tests {
             Some("11111111-2222-3333-4444-555555555555")
         );
         // Deliveries run in the main login's moved folder, where that thread exists.
-        assert_eq!(active.codex_home.as_deref(), Some(codex_home.path()));
+        assert_eq!(active.codex_home.as_deref(), Some(codex_home.as_path()));
 
         // The record still has no session id, yet generation matching and liveness resolve
         // through the bound thread id: the live leader keeps its registration and the end
@@ -1061,8 +1083,6 @@ mod tests {
             host.register_from_record(room.path(), &record, Some(1))?,
             BindState::Bound(1)
         );
-
-        unsafe { std::env::remove_var("ROOMIA_PRIMARY_CODEX_DIR") };
         Ok(())
     }
 }

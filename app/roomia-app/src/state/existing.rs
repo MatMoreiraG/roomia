@@ -357,7 +357,6 @@ fn tree(
 mod tests {
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
         process::{Command, Stdio},
         thread,
         time::Instant,
@@ -457,8 +456,7 @@ mod tests {
     fn fake_roomia(dir: &Path) -> PathBuf {
         let roomia = dir.join("bin/roomia");
         fs::create_dir_all(roomia.parent().unwrap()).unwrap();
-        fs::write(&roomia, FAKE_ROOMIA).unwrap();
-        fs::set_permissions(&roomia, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::state::write_test_script(&roomia, FAKE_ROOMIA);
         find_roomia(Some(&roomia)).unwrap()
     }
 
