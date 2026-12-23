@@ -2249,7 +2249,6 @@ impl GraphState {
         );
     }
 
-    #[cfg(test)]
     pub fn awake(&self) -> bool {
         self.runner.as_ref().is_some_and(SimRunner::awake)
     }
