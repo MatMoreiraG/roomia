@@ -95,7 +95,7 @@ pub struct Settings {
     /// [`CALL_DEFAULTS_HELP`].
     pub call_defaults: BTreeMap<String, CallDefault>,
     /// Per agent and kind: what a call above a default does, `above_default.<agent>.<kind>`.
-    pub above_default: BTreeMap<String, AboveModes>,
+    pub above_default: BTreeMap<String, BTreeMap<String, AboveDefault>>,
     /// Per account id: the permission marks of models and efforts. Stored as
     /// `{"model_permissions": {"accounts": {...}}}`; nothing reads it for decisions yet.
     #[serde(with = "accounts_wrapper")]
@@ -152,8 +152,7 @@ pub enum AboveDefault {
 }
 
 /// The [`AboveDefault`] mode of one agent for each kind of default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AboveModes {
     pub model: AboveDefault,
     pub effort: AboveDefault,
@@ -2155,13 +2154,21 @@ pub fn builtin_model_mark(account: &str, model: &str) -> Option<ModelPermission>
 }
 
 impl Settings {
-    /// The `above_default` modes of an agent: its own entry, else its account's, else all `Ask`.
+    /// The `above_default` modes of an agent. Each kind takes the agent's own entry, else its
+    /// account's, else `Ask`.
     pub fn above_modes(&self, agent: &str, account: &str) -> AboveModes {
-        self.above_default
-            .get(agent)
-            .or_else(|| self.above_default.get(account))
-            .copied()
-            .unwrap_or_default()
+        let mode = |kind: &str| {
+            [agent, account]
+                .iter()
+                .find_map(|name| self.above_default.get(*name)?.get(kind).copied())
+                .unwrap_or_default()
+        };
+        AboveModes {
+            model: mode("model"),
+            effort: mode("effort"),
+            role: mode("role"),
+            caps: mode("caps"),
+        }
     }
 
     /// The mark of `model` (exact id) for `account`. A mark in the file wins, an explicit `Ask`
@@ -3192,6 +3199,13 @@ mod tests {
         );
         loaded.unset("above_default.codex.caps").unwrap();
         assert!(!loaded.settings().above_default.contains_key("codex"));
+        // An agent entry for one kind keeps the account's other kinds.
+        loaded
+            .set("above_default.review.caps", json!("reason"))
+            .unwrap();
+        let review = loaded.settings().above_modes("review", "claude");
+        assert_eq!(review.caps, AboveDefault::Reason);
+        assert_eq!(review.effort, AboveDefault::Deny);
         let (_dir, path) = file(r#"{"above_default": {"claude": {"role": "never"}}}"#);
         let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
         assert!(
@@ -3662,8 +3676,13 @@ report = false
         assert_eq!(parsed, Settings::default());
         assert!(unknown.is_empty(), "{unknown:?}");
         for (key, value) in root {
-            if ["chairs", "call_defaults", "above_default", "model_permissions"]
-                .contains(&key.as_str())
+            if [
+                "chairs",
+                "call_defaults",
+                "above_default",
+                "model_permissions",
+            ]
+            .contains(&key.as_str())
             {
                 continue;
             }

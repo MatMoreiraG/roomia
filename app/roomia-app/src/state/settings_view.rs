@@ -2903,8 +2903,7 @@ impl MiscAction {
                 if self.key == settings::OPENCODE_MODELS_KEY {
                     return self.save_model_rows(settings_file.as_deref(), keep_mine);
                 }
-                if self.key.starts_with("call_defaults.")
-                    || self.key.starts_with("above_default.")
+                if self.key.starts_with("call_defaults.") || self.key.starts_with("above_default.")
                 {
                     if let Some(menu) = page.row(&self.key).and_then(|row| row.effort.as_ref())
                         && menu.model.is_some()
