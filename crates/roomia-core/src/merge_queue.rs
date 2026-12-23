@@ -2557,7 +2557,7 @@ mod tests {
     use nix::{
         sys::{
             signal::{Signal, kill, killpg},
-            wait::{WaitStatus, waitpid},
+            wait::{WaitPidFlag, WaitStatus, waitpid},
         },
         unistd::{ForkResult, Pid, fork},
     };
@@ -2702,6 +2702,13 @@ mod tests {
             merge
                 .entry("review")
                 .or_insert_with(|| toml::Value::String("none".into()));
+            // Every test command here ends in seconds. The 600 s production default equals the
+            // gate's per-test timeout, so a command whose output pipe never reaches end of file
+            // (see `bound_forked_child`) would outlive the gate and leave no message. A test that
+            // sets its own `test_timeout` keeps it.
+            merge
+                .entry("test_timeout")
+                .or_insert_with(|| toml::Value::String("120s".into()));
             fs::write(self.room.path().join("room.toml"), toml::to_string(&table)?)?;
             Ok(())
         }
@@ -2804,12 +2811,49 @@ mod tests {
         Ok(())
     }
 
+    /// The longest a forked merge child may live. Its jobs end in seconds; this is far above
+    /// that and far below the gate's 600 s test timeout, so a hung child fails its test with a
+    /// message instead of holding the whole test binary until the gate kills it.
+    const CHILD_LIMIT: Duration = Duration::from_secs(240);
+
+    /// The first thing a forked merge child does, using only plain system calls (the other
+    /// test threads' locks may be held for good in the child).
+    ///
+    /// - `alarm` ends a child that hangs, for example on a lock another thread held at the fork,
+    ///   or in `wait_turn`, which has no limit of its own.
+    /// - `PR_SET_PDEATHSIG` ends it when the test thread that forked it ends, however the test
+    ///   ends, so a failed test leaves no orphan behind. Linux tracks the forking thread.
+    /// - Descriptors above stderr are closed. A fork copies every descriptor, including the write
+    ///   end of stdout/stderr pipes another test thread has just created for `git`, `bwrap` or a
+    ///   test command (`spawn_watched` and `Command::output` read them until end of file) and
+    ///   file/directory locks (`flock`) held by concurrent tests. The child never execs, so it
+    ///   would hold those descriptors open until it exits. `Fixture` and `PendingMerge` hold no
+    ///   open descriptors, and the child has opened none yet.
+    fn bound_forked_child() {
+        // SAFETY: `alarm`, `prctl` and `close` are plain async-signal-safe system calls.
+        unsafe {
+            nix::libc::alarm(CHILD_LIMIT.as_secs() as u32);
+            #[cfg(target_os = "linux")]
+            nix::libc::prctl(
+                nix::libc::PR_SET_PDEATHSIG,
+                nix::libc::SIGKILL as nix::libc::c_ulong,
+                0 as nix::libc::c_ulong,
+                0 as nix::libc::c_ulong,
+                0 as nix::libc::c_ulong,
+            );
+            for fd in 3..4096 {
+                nix::libc::close(fd);
+            }
+        }
+    }
+
     /// Runs `process` for the job in a forked child, which shares this thread's state root
     /// (the test state directory is per thread). Exit code 0 means accepted.
     fn fork_merge(fixture: &Fixture, id: &str, pending: PendingMerge) -> Result<Pid> {
         // SAFETY: the child never returns into the test harness; it leaves with `_exit`.
         match unsafe { fork() }? {
             ForkResult::Child => {
+                bound_forked_child();
                 let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match fixture
                     .process(id, pending)
                     .state
@@ -2825,9 +2869,28 @@ mod tests {
     }
 
     fn exit_code(child: Pid) -> Result<i32> {
-        match waitpid(child, None)? {
-            WaitStatus::Exited(_, code) => Ok(code),
-            other => bail!("merge child ended with {other:?}"),
+        // The child stops itself after `CHILD_LIMIT`; this is the backstop.
+        let deadline = Instant::now() + CHILD_LIMIT + Duration::from_secs(30);
+        loop {
+            match waitpid(child, Some(WaitPidFlag::WNOHANG))? {
+                WaitStatus::StillAlive => {}
+                WaitStatus::Exited(_, code) => return Ok(code),
+                WaitStatus::Signaled(_, Signal::SIGALRM, _) => bail!(
+                    "the merge child hung: it was still running after {} s and its alarm \
+                     stopped it (inferred: a lock or a queue turn it waited on was never freed)",
+                    CHILD_LIMIT.as_secs()
+                ),
+                other => bail!("merge child ended with {other:?}"),
+            }
+            if Instant::now() >= deadline {
+                let _ = kill(child, Signal::SIGKILL);
+                let _ = waitpid(child, None);
+                bail!(
+                    "the merge child was still running {} s after the fork and was killed",
+                    (CHILD_LIMIT + Duration::from_secs(30)).as_secs()
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
