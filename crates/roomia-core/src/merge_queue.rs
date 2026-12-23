@@ -2823,28 +2823,26 @@ mod tests {
     ///   or in `wait_turn`, which has no limit of its own.
     /// - `PR_SET_PDEATHSIG` ends it when the test thread that forked it ends, however the test
     ///   ends, so a failed test leaves no orphan behind. Linux tracks the forking thread.
-    /// - Pipes are closed. A fork copies every descriptor, including the write end of the
-    ///   stdout and stderr pipes another test thread has just created to run its test command
-    ///   and not yet closed in this process (`spawn_watched` reads them until end of file). The
-    ///   child never execs, so it would hold those ends open until it exits, and that test's
-    ///   command would wait for the whole `test_timeout`. The child has opened no pipe yet.
+    /// - Descriptors above stderr are closed. A fork copies every descriptor, including the write
+    ///   end of stdout/stderr pipes another test thread has just created for `git`, `bwrap` or a
+    ///   test command (`spawn_watched` and `Command::output` read them until end of file) and
+    ///   file/directory locks (`flock`) held by concurrent tests. The child never execs, so it
+    ///   would hold those descriptors open until it exits. `Fixture` and `PendingMerge` hold no
+    ///   open descriptors, and the child has opened none yet.
     fn bound_forked_child() {
-        // SAFETY: `alarm`, `prctl`, `fstat` and `close` are plain system calls, and the stat
-        // buffer is plain old data.
+        // SAFETY: `alarm`, `prctl` and `close` are plain async-signal-safe system calls.
         unsafe {
             nix::libc::alarm(CHILD_LIMIT.as_secs() as u32);
             #[cfg(target_os = "linux")]
             nix::libc::prctl(
                 nix::libc::PR_SET_PDEATHSIG,
                 nix::libc::SIGKILL as nix::libc::c_ulong,
+                0 as nix::libc::c_ulong,
+                0 as nix::libc::c_ulong,
+                0 as nix::libc::c_ulong,
             );
-            let mut stat: nix::libc::stat = std::mem::zeroed();
             for fd in 3..4096 {
-                if nix::libc::fstat(fd, &mut stat) == 0
-                    && stat.st_mode as u32 & nix::libc::S_IFMT as u32 == nix::libc::S_IFIFO as u32
-                {
-                    nix::libc::close(fd);
-                }
+                nix::libc::close(fd);
             }
         }
     }
