@@ -286,19 +286,25 @@ impl Adoption {
 
         // 4. Keyring secrets: store a verified copy of every entry under the new key before
         // anything on disk moves. A secret that cannot be read or stored refuses the adoption
-        // here, with the old entries untouched and the marker taken back.
-        if marker.secrets {
-            secrets::copy_entries(
+        // here, with the old entries untouched and the marker taken back. If removing the
+        // copies already made also fails, keep the marker and stage so a later command
+        // finishes the adoption instead of orphaning those copies.
+        if marker.secrets
+            && let Err(error) = secrets::copy_entries(
                 &secrets::service(&marker.old_key),
                 &secrets::service(&marker.new_key),
             )
-            .with_context(|| {
-                format!(
-                    "adoption refused: cannot copy the keyring secrets of {} to {}; nothing was changed",
+        {
+            if secrets::has_leftover_copies(&error) {
+                return Err(error.context(format!(
+                    "cannot copy all keyring secrets of {} to {}; the adoption marker was kept so the next plugin command retries and finishes it",
                     marker.old_key, marker.new_key
-                )
-            })
-            .map_err(cancel)?;
+                )));
+            }
+            return Err(cancel(error.context(format!(
+                "adoption refused: cannot copy the keyring secrets of {} to {}; nothing was changed",
+                marker.old_key, marker.new_key
+            ))));
         }
         #[cfg(test)]
         if stop_after == Some(StopAfter::SecretsCopy) {
@@ -1118,7 +1124,7 @@ fn inspect_install_state(paths: &Paths, manifest: &Manifest, commit: &str) -> Re
     // same path could read the ones already stored, so they need the same consent as the files.
     let secrets_count = if secrets::declared(manifest) {
         secrets::count_stored(&secrets::service(&new_key), manifest)
-            .with_context(|| format!("cannot list the keyring secrets of {new_key}"))?
+            .with_context(|| format!("cannot check the keyring secrets of {new_key}"))?
     } else {
         0
     };
@@ -3196,6 +3202,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_copy_whose_undo_also_fails_keeps_the_marker_and_finishes_later() -> Result<()> {
+        let fixture = secrets_fixture()?;
+        let adoption = adoption_of(&fixture)?;
+        let new_key = adoption.info().new_key.clone();
+        let old_service = secrets::service(&fixture.old_key);
+        let new_service = secrets::service(&new_key);
+        secrets::fake::current(|keyring| {
+            keyring.fail_store(&new_service, "token");
+            keyring.fail_delete(&new_service, "api_key");
+        });
+
+        let error = format!(
+            "{:#}",
+            adoption
+                .adopt(&fixture.paths, By::Terminal, &[])
+                .unwrap_err()
+        );
+        assert!(error.contains("token"), "{error}");
+        assert!(error.contains("api_key"), "{error}");
+        assert!(!error.contains("value-"), "{error}");
+        assert!(!error.contains("nothing was changed"), "{error}");
+        assert!(error.contains("marker"), "{error}");
+        assert!(fixture.paths.plugins.join(ADOPT_MARKER).is_file());
+        assert!(
+            leftovers(&fixture.paths)?
+                .iter()
+                .any(|name| name.starts_with(ADOPT_STAGE_PREFIX))
+        );
+        assert!(fixture.paths.storage.join(&fixture.old_key).is_dir());
+        assert!(!fixture.paths.storage.join(&new_key).exists());
+        assert_eq!(keyring_names(&old_service), ["api_key", "token"]);
+        assert_eq!(keyring_names(&new_service), ["api_key"]);
+        assert!(list(&fixture.paths).is_err());
+        assert!(fixture.paths.plugins.join(ADOPT_MARKER).is_file());
+
+        secrets::fake::current(|keyring| keyring.heal());
+        let listed = list(&fixture.paths)?.plugins;
+        assert_eq!(listed[0].version, "0.2.0");
+        assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
+        assert!(leftovers(&fixture.paths)?.is_empty());
+        assert!(keyring_names(&old_service).is_empty());
+        assert_eq!(keyring_names(&new_service), ["api_key", "token"]);
+        assert!(fixture.paths.storage.join(&new_key).is_dir());
+        assert!(!fixture.paths.storage.join(&fixture.old_key).exists());
+        others_untouched();
+        Ok(())
+    }
+
+    #[test]
     fn a_secret_that_cannot_be_read_refuses_the_adoption_and_changes_nothing() -> Result<()> {
         let fixture = secrets_fixture()?;
         let adoption = adoption_of(&fixture)?;
@@ -3309,6 +3364,49 @@ pub(crate) mod tests {
         assert!(open()?.check_adoption(&paths)?.is_none());
         secrets::fake::current(|keyring| keyring.without_listing());
         assert!(open()?.check_adoption(&paths)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_same_path_reinstall_refuses_when_a_non_listing_keyring_cannot_read_secrets() -> Result<()>
+    {
+        secrets::fake::current(|keyring| keyring.reset());
+        let source = folder_with_secrets("0.1.0")?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        let open = || Package::open(source.path().as_os_str());
+        let service = secrets::service(&open()?.manifest().state_key());
+
+        // With a stored secret that cannot be read on a non-listing keyring, reinstall must refuse
+        // rather than treating the error as "no secret" and planning a Fresh install.
+        secrets::fake::current(|keyring| {
+            keyring.put(&service, "api_key", "value-one");
+            keyring.without_listing();
+            keyring.fail_read(&service, "api_key");
+        });
+        let error = format!("{:#}", open()?.check_adoption(&paths).unwrap_err());
+        assert!(error.contains("api_key"), "{error}");
+        assert!(!error.contains("value-"), "{error}");
+        let error = format!(
+            "{:#}",
+            open()?
+                .install(&paths, By::Terminal, &[])
+                .err()
+                .expect("expected refusal")
+        );
+        assert!(error.contains("api_key"), "{error}");
+        assert!(!paths.plugins.join("hello").exists());
+
+        // Even when no secret is stored, a read error must still refuse.
+        secrets::fake::current(|keyring| {
+            keyring.reset();
+            keyring.without_listing();
+            keyring.fail_read(&service, "token");
+        });
+        let error = format!("{:#}", open()?.check_adoption(&paths).unwrap_err());
+        assert!(error.contains("token"), "{error}");
+        assert!(open()?.install(&paths, By::Terminal, &[]).is_err());
+        assert!(!paths.plugins.join("hello").exists());
         Ok(())
     }
 
