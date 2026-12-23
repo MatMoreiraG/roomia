@@ -382,6 +382,11 @@ const STATE_PRIVATE: &[(&str, &str, &[&str])] = &[(
     &["daemon", "ide", "jobs", "session-env", "shell-snapshots"],
 )];
 
+/// Folders right below a state folder that hold both the CLI's program and state it writes: (CLI,
+/// state folder, name). Devin runs `cli/_versions/current/bin/devin` and keeps its logs in
+/// `cli/logs`, so only the entry of `cli` on the way to the program is read-only (#341).
+const STATE_MIXED: &[(&str, &str, &str)] = &[("devin", "devin", "cli")];
+
 /// Create each of `names` in `dir` that doesn't exist, as an empty folder: a CLI loads code from
 /// it once present, so it must exist for the sandbox to bind it read-only. A link is left for the
 /// sandbox to refuse.
@@ -420,6 +425,10 @@ fn is_refusal(error: &anyhow::Error) -> bool {
 /// What a sandbox binds over the CLI's writable state, see [`installed_program_mounts`].
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct StateMounts {
+    /// Writable folders holding a `read_only` one ([`STATE_MIXED`]). Each needs a writable mount of
+    /// its own, before the read-only ones: a mount point can't be renamed, while a plain folder
+    /// could be moved away with the program in it and another put in its place.
+    pub pinned: Vec<PathBuf>,
     pub read_only: Vec<PathBuf>,
     pub private: Vec<PathBuf>,
 }
@@ -428,8 +437,9 @@ pub(crate) struct StateMounts {
 /// in a writable folder: the [`STATE_CODE`] folders, the folder right below a writable folder
 /// holding a PATH folder (created empty when missing, so no program of any name can be planted
 /// there), and the one holding a file on the way from `program` (looked up in `path`, else this
-/// process's PATH) to the file that runs, or that file itself. A link at that level is refused:
-/// the agent could point it elsewhere.
+/// process's PATH) to the file that runs, or that file itself. In a [`STATE_MIXED`] folder it is
+/// the entry one level further down. A link at that level is refused: the agent could point it
+/// elsewhere.
 pub(crate) fn installed_program_mounts(
     cli: Option<&str>,
     program: &OsStr,
@@ -469,6 +479,7 @@ pub(crate) fn installed_program_mounts(
     }
     let mut mounts = StateMounts::default();
     let mut read_only = std::collections::BTreeSet::new();
+    let mut pinned = std::collections::BTreeSet::new();
     let link_refused = |entry: &Path, why: &str| -> Result<()> {
         if std::fs::symlink_metadata(entry).is_ok_and(|meta| meta.is_symlink()) {
             return Err(Refused(format!(
@@ -526,42 +537,63 @@ pub(crate) fn installed_program_mounts(
                 .flatten()
                 .collect::<Vec<_>>()
         };
-        let first_level = |candidate: &Path| {
+        let below = |candidate: &Path| {
             [&real, dir].into_iter().find_map(|base| {
-                let first = candidate.strip_prefix(base).ok()?.components().next();
-                match first {
-                    None => Some((base.clone(), None)),
-                    Some(std::path::Component::Normal(first)) => {
-                        Some((base.clone(), Some(first.to_owned())))
+                let rest = candidate.strip_prefix(base).ok()?;
+                match rest.components().next() {
+                    None | Some(std::path::Component::Normal(_)) => {
+                        Some((base.clone(), rest.to_owned()))
                     }
                     // `..` names no folder below this one.
                     Some(_) => None,
                 }
             })
         };
+        let mixed = |first: &Path| {
+            STATE_MIXED.iter().any(|(of, state, name)| {
+                cli == Some(*of)
+                    && real.file_name() == Some(OsStr::new(state))
+                    && first == Path::new(name)
+                    && real.join(first).is_dir()
+            })
+        };
         for (names, is_path) in [(&path_dirs, true), (&chain, false)] {
             for name in names {
+                let writable_in_path = || {
+                    Refused(format!(
+                        "{} is in PATH but the sandboxed agent may write it, so it could plant \
+                         a program there; take it out of PATH",
+                        name.display()
+                    ))
+                };
+                let why = format!("on the way to {}", name.display());
                 for candidate in candidates(name) {
-                    let Some((base, first)) = first_level(&candidate) else {
+                    let Some((base, rest)) = below(&candidate) else {
                         continue;
                     };
-                    let Some(first) = first else {
+                    let mut parts = rest.components();
+                    let Some(first) = parts.next() else {
                         // The writable folder itself: only a CLI's own file may sit there.
                         if is_path {
-                            return Err(Refused(format!(
-                                "{} is in PATH but the sandboxed agent may write it, so it \
-                                 could plant a program there; take it out of PATH",
-                                name.display()
-                            ))
-                            .into());
+                            return Err(writable_in_path().into());
                         }
                         continue;
                     };
-                    link_refused(
-                        &base.join(&first),
-                        &format!("on the way to {}", name.display()),
-                    )?;
-                    let entry = real.join(&first);
+                    let mut entry = PathBuf::from(first.as_os_str());
+                    link_refused(&base.join(&entry), &why)?;
+                    if mixed(&entry) {
+                        pinned.insert(real.join(&entry));
+                        match parts.next() {
+                            Some(second @ std::path::Component::Normal(_)) => {
+                                entry.push(second);
+                                link_refused(&base.join(&entry), &why)?;
+                            }
+                            None if is_path => return Err(writable_in_path().into()),
+                            // The folder itself, or `..` out of it: nothing further down.
+                            _ => continue,
+                        }
+                    }
+                    let entry = real.join(entry);
                     if is_path && !entry.exists() {
                         std::fs::create_dir(&entry)?;
                     }
@@ -572,6 +604,7 @@ pub(crate) fn installed_program_mounts(
             }
         }
     }
+    mounts.pinned = pinned.into_iter().collect();
     mounts.read_only = read_only.into_iter().collect();
     Ok(mounts)
 }
@@ -1029,6 +1062,51 @@ mod tests {
             )?;
             assert_eq!(other, StateMounts::default());
         }
+        Ok(())
+    }
+
+    /// #341: Devin's program sits in `cli`, beside the logs it writes there.
+    #[cfg(unix)]
+    #[test]
+    fn devins_program_is_read_only_and_its_state_beside_it_is_not() -> Result<()> {
+        use std::{fs, os::unix::fs::symlink};
+        let root = tempfile::tempdir()?;
+        let root = roomia_platform::fs::canonicalize(root.path())?;
+        let (bin, devin) = (root.join("bin"), root.join("devin"));
+        let cli = devin.join("cli");
+        let versions = cli.join("_versions");
+        for dir in [&bin, &versions.join("1/bin"), &cli.join("logs")] {
+            fs::create_dir_all(dir)?;
+        }
+        let real = versions.join("1/bin/devin");
+        fs::write(&real, "")?;
+        crate::make_test_program(&real)?;
+        symlink("1", versions.join("current"))?;
+        symlink(versions.join("current/bin/devin"), bin.join("devin"))?;
+        let mounts = |path: &OsStr| {
+            installed_program_mounts(
+                Some("devin"),
+                OsStr::new("devin"),
+                Some(path),
+                std::slice::from_ref(&devin),
+            )
+        };
+        let expected = StateMounts {
+            pinned: vec![cli.clone()],
+            read_only: vec![versions.clone()],
+            private: Vec::new(),
+        };
+        assert_eq!(mounts(bin.as_os_str())?, expected);
+        // The program's own folder in PATH adds nothing; `cli` itself there can't be protected.
+        let path = std::env::join_paths([&bin, &versions.join("current/bin")])?;
+        assert_eq!(mounts(&path)?, expected);
+        let path = std::env::join_paths([&bin, &cli])?;
+        assert!(mounts(&path).is_err_and(|error| error.is::<Refused>()));
+        // A link in the writable `cli` on the way to the program could be pointed elsewhere.
+        symlink("_versions/1", cli.join("current"))?;
+        fs::remove_file(bin.join("devin"))?;
+        symlink(cli.join("current/bin/devin"), bin.join("devin"))?;
+        assert!(mounts(bin.as_os_str()).is_err_and(|error| error.is::<Refused>()));
         Ok(())
     }
 
