@@ -200,7 +200,7 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
         (_, Some(role))
             if !role.capabilities.unrestricted_shell() || !role.capabilities.network =>
         {
-            let copies = clean_git_config(&mut mounts, home_dir, Cover::Always)?;
+            let copies = clean_git_config(&mut mounts, home_dir, workspace, Cover::Always)?;
             (copies, None, false)
         }
         (_, role) => {
@@ -275,10 +275,16 @@ fn last_mounts(
 }
 
 /// Mounts a copy without secrets over each of the user's git config files that shows in the
-/// sandbox, after every other mount, so none uncovers the file. Every command run with `mounts`
-/// needs the copies attached.
-fn clean_git_config(mounts: &mut Command, home: &Path, cover: Cover) -> Result<Copies> {
-    let files = git_config::to_cover(home, cover, |path| {
+/// sandbox, after every other mount, so none uncovers the file. One inside a writable `workspace`
+/// stays as it is. Every command run with `mounts` needs the copies attached.
+fn clean_git_config(
+    mounts: &mut Command,
+    home: &Path,
+    workspace: &Path,
+    cover: Cover,
+) -> Result<Copies> {
+    let kept = git_config::writable(mounts.get_args(), workspace);
+    let files = git_config::to_cover(home, kept.as_deref(), cover, |path| {
         git_config::shows(mounts.get_args(), path)
     });
     Copies::mount(mounts, &files)
@@ -294,7 +300,8 @@ fn gate_git_config(
     push: bool,
     urls: bool,
 ) -> Result<(Copies, Option<Arc<std::os::fd::OwnedFd>>, bool)> {
-    let gated = git_config::to_gate(home, workspace, push, urls, |path| {
+    let kept = git_config::writable(mounts.get_args(), workspace);
+    let gated = git_config::to_gate(home, workspace, kept.as_deref(), push, urls, |path| {
         git_config::shows(mounts.get_args(), path)
     });
     let copies = Copies::mount(mounts, &gated.files)?;
@@ -484,7 +491,7 @@ pub(super) fn prepare_test_sandbox(
     mount_hidden(&mut mounts, &bus_masks(super::keyring::bus_sockets()));
     let copies = match home_mode {
         SandboxHome::Real => Copies::default(),
-        _ => clean_git_config(&mut mounts, home_dir, Cover::Always)?,
+        _ => clean_git_config(&mut mounts, home_dir, checkout, Cover::Always)?,
     };
     program_folders::ensure_stay_read_only(Path::new(BWRAP), mounts.get_args())?;
     let sandbox = move |cmd| {
@@ -833,7 +840,7 @@ pub(crate) fn codex_review(
     let binary = roomia_platform::fs::canonicalize(binary)?;
     let home_dir = home.home;
     let mut wrapper = codex_review_mounts(room, workspace, role, hooks, home, account, &binary)?;
-    let copies = clean_git_config(&mut wrapper, home_dir, Cover::Always)?;
+    let copies = clean_git_config(&mut wrapper, home_dir, workspace, Cover::Always)?;
     // Keep the launcher as bwrap's direct child for the supervisor's /proc lookup.
     wrapper.arg("--as-pid-1");
     program_folders::ensure_stay_read_only(Path::new(BWRAP), wrapper.get_args())?;

@@ -184,7 +184,7 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
             Some(role) if !role.capabilities.unrestricted_shell() => Cover::Always,
             _ => Cover::Never,
         };
-        hide_git_config(&mut mounts, home_dir, cover);
+        hide_git_config(&mut mounts, home_dir, workspace, cover);
     }
     program_folders::ensure_stay_read_only(&roomwrap, mounts.options())?;
     probe(&roomwrap, &mounts)?;
@@ -199,7 +199,7 @@ pub(super) fn prepare_test_sandbox(
     let (home_dir, home_mode) = (home.home, home.mode);
     let mut mounts = test_sandbox_args(checkout, home)?;
     if home_mode != SandboxHome::Real {
-        hide_git_config(&mut mounts, home_dir, Cover::Always);
+        hide_git_config(&mut mounts, home_dir, checkout, Cover::Always);
     }
     program_folders::ensure_stay_read_only(&roomwrap, mounts.options())?;
     probe(&roomwrap, &mounts)?;
@@ -215,9 +215,11 @@ pub(super) fn prepare_test_sandbox(
 
 /// Hides the user's git config files that hold a secret. roomwrap can't show another file in a
 /// path's place, so there is no cleaned copy as on Linux: the whole file is hidden, and git is
-/// told to skip the user's config, since it stops at an included file it can't read.
-fn hide_git_config(mounts: &mut Mounts, home: &Path, cover: Cover) {
-    let files = git_config::to_cover(home, cover, |path| {
+/// told to skip the user's config, since it stops at an included file it can't read. A file inside
+/// a writable `workspace` stays as it is.
+fn hide_git_config(mounts: &mut Mounts, home: &Path, workspace: &Path, cover: Cover) {
+    let kept = git_config::writable(mounts.options(), workspace);
+    let files = git_config::to_cover(home, kept.as_deref(), cover, |path| {
         git_config::shows(mounts.options(), path)
     });
     for file in &files {
@@ -778,7 +780,7 @@ mod tests {
         let hidden = |cover| {
             let mut mounts = Mounts::new();
             mounts.bind("--ro-bind", &base);
-            hide_git_config(&mut mounts, &base, cover);
+            hide_git_config(&mut mounts, &base, &base, cover);
             (rule_at(&mounts.args, &config), mounts.env.len())
         };
         assert_eq!(hidden(Cover::Always), (Some("hidden"), 1));

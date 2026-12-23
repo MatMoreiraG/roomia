@@ -42,9 +42,15 @@ pub(super) struct Found {
     network: bool,
 }
 
-/// The files to cover among those the sandbox shows (`shown`). One left as it is gets a notice.
-pub(super) fn to_cover(home: &Path, cover: Cover, shown: impl Fn(&Path) -> bool) -> Vec<Found> {
-    choose(find(home, roots(home)), cover, shown)
+/// The files to cover among those the sandbox shows (`shown`), but none in the folder `kept` (see
+/// [`writable`]). One left as it is gets a notice.
+pub(super) fn to_cover(
+    home: &Path,
+    kept: Option<&Path>,
+    cover: Cover,
+    shown: impl Fn(&Path) -> bool,
+) -> Vec<Found> {
+    choose(find(home, roots(home)), kept, cover, shown)
 }
 
 /// The files to cover beside the gate, and the gate.
@@ -60,11 +66,12 @@ pub(super) struct Gated {
 
 /// As [`to_cover`] with [`Cover::UnlessNetwork`], but a file whose secrets the gate can add to
 /// git's requests from outside the sandbox is covered too. Without `urls` the gate adds only
-/// proxy logins.
+/// proxy logins. For the gate a file in `kept` counts as the repository's own config.
 #[cfg(target_os = "linux")]
 pub(super) fn to_gate(
     home: &Path,
     workspace: &Path,
+    kept: Option<&Path>,
     push: bool,
     urls: bool,
     shown: impl Fn(&Path) -> bool,
@@ -84,25 +91,35 @@ pub(super) fn to_gate(
                 let none = Replaced::new();
                 found(path, config.as_ref(), plans.get(index).unwrap_or(&none))
             });
-        choose(found.collect(), Cover::UnlessNetwork, |_| true)
+        choose(found.collect(), kept, Cover::UnlessNetwork, |_| true)
     };
+    let stays = |path: &Path| kept.is_some_and(|dir| path.starts_with(dir));
     let gated = || -> io::Result<Option<(Vec<Replaced>, bool, io::PipeWriter)>> {
         let needed = |entry: &Entry| entry.is_secret() && entry.is_network();
+        // One for each file, so a plan is found by its file's index.
         let entries: Vec<&[Entry]> = files
-            .values()
-            .map(|config| {
-                let entries = config.as_ref().map(|config| config.entries.as_slice());
+            .iter()
+            .map(|(path, config)| {
+                let config = config.as_ref().filter(|_| !stays(path));
+                let entries = config.map(|config| config.entries.as_slice());
                 entries.unwrap_or_default()
             })
             .collect();
         if !entries.iter().copied().flatten().any(needed) {
             return Ok(None);
         }
-        let repo: Vec<Entry> = read_shown(repo_roots(workspace))
+        let mut repo: Vec<Entry> = read_shown(repo_roots(workspace))
             .into_values()
             .flatten()
             .flat_map(|config: Config| config.entries)
             .collect();
+        for (path, config) in &files {
+            if let Some(config) = config
+                && stays(path)
+            {
+                repo.extend_from_slice(&config.entries);
+            }
+        }
         let mut gate = super::git_gate::Gate::open(push, urls)?;
         let plans = gate.plan(&entries, &repo);
         if gate.is_empty() {
@@ -156,12 +173,20 @@ fn repo_roots(workspace: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
 
-fn choose(files: Vec<Found>, cover: Cover, shown: impl Fn(&Path) -> bool) -> Vec<Found> {
+fn choose(
+    files: Vec<Found>,
+    kept: Option<&Path>,
+    cover: Cover,
+    shown: impl Fn(&Path) -> bool,
+) -> Vec<Found> {
     files
         .into_iter()
         .filter(|file| shown(&file.path))
         .filter(|file| {
             let why = match cover {
+                _ if kept.is_some_and(|dir| file.path.starts_with(dir)) => {
+                    "it is in the workspace, where a cleaned copy could be committed"
+                }
                 Cover::Always => return true,
                 Cover::UnlessNetwork if !file.network => return true,
                 Cover::UnlessNetwork => "git needs it to reach a remote",
@@ -178,19 +203,47 @@ fn choose(files: Vec<Found>, cover: Cover, shown: impl Fn(&Path) -> bool) -> Vec
         .collect()
 }
 
-/// Whether the sandbox options `args` leave the host's own file visible at the real `path`: the
-/// last mount that covers it decides.
+/// How a sandbox shows a path of the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Hidden,
+    ReadOnly,
+    Writable,
+}
+
+/// Whether the sandbox options `args` leave the host's own file visible at the real `path`.
 pub(super) fn shows<'a>(args: impl IntoIterator<Item = &'a OsStr>, path: &Path) -> bool {
-    let mut shown = false;
+    last_mount(args, path) != Shown::Hidden
+}
+
+/// The real path of `workspace` when the sandbox options `args` let the agent write there. A
+/// config file inside it, such as one of a dotfiles repository, must stay as it is: a cleaned
+/// copy would show as a change to the file, and could be committed.
+pub(super) fn writable<'a>(
+    args: impl IntoIterator<Item = &'a OsStr>,
+    workspace: &Path,
+) -> Option<PathBuf> {
+    let real = roomia_platform::fs::canonicalize(workspace).ok()?;
+    (last_mount(args, &real) == Shown::Writable).then_some(real)
+}
+
+/// What the options `args` make of the real `path`: the last mount that covers it decides.
+fn last_mount<'a>(args: impl IntoIterator<Item = &'a OsStr>, path: &Path) -> Shown {
+    let mut shown = Shown::Hidden;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let (host, target) = match arg.to_str() {
-            Some("--bind" | "--dev-bind" | "--ro-bind") => {
+            Some(flag @ ("--bind" | "--dev-bind" | "--ro-bind")) => {
                 let source = args.next();
                 let target = args.next();
-                (source == target, target)
+                let host = match flag {
+                    _ if source != target => Shown::Hidden,
+                    "--ro-bind" => Shown::ReadOnly,
+                    _ => Shown::Writable,
+                };
+                (host, target)
             }
-            Some("--tmpfs" | "--dev" | "--proc") => (false, args.next()),
+            Some("--tmpfs" | "--dev" | "--proc") => (Shown::Hidden, args.next()),
             Some("--perms" | "--size" | "--chdir" | "--dir" | "--remount-ro" | "--profile") => {
                 args.next();
                 continue;
@@ -868,7 +921,7 @@ Lovelace ; the author
         write("inc/bad", "FAKE")?;
 
         let covered = |cover, shown: &dyn Fn(&Path) -> bool| -> Vec<_> {
-            to_cover(&home, cover, shown)
+            to_cover(&home, None, cover, shown)
                 .into_iter()
                 .inspect(|file| assert!(!String::from_utf8_lossy(&file.text).contains("FAKE")))
                 .map(|file| file.path.strip_prefix(home.join("inc")).unwrap().to_owned())
@@ -912,14 +965,14 @@ Lovelace ; the author
             eprintln!("skipping: the gate needs curl to serve a URL");
             return Ok(());
         }
-        let gated = to_gate(&home, &job, true, true, |_| true);
+        let gated = to_gate(&home, &job, None, true, true, |_| true);
         assert!(gated.urls && gated.alive.is_some());
         let text = String::from_utf8(gated.files[0].text.clone())?;
         let rewrite = "insteadof = \"https://org@h.invalid/\"";
         assert!(text.contains(rewrite), "{text}");
         assert!(!text.contains("FAKE"), "{text}");
         // Where cargo must keep its own git, the file stays as it is.
-        let gated = to_gate(&home, &job, true, false, |_| true);
+        let gated = to_gate(&home, &job, None, true, false, |_| true);
         assert!(!gated.urls && gated.alive.is_none() && gated.files.is_empty());
         Ok(())
     }
@@ -935,9 +988,71 @@ Lovelace ; the author
         fs::write(&real, "[imap]\npass = FAKE\n[include]\npath = more\n")?;
         fs::write(home.join("more"), "[imap]\npass = FAKE\n")?;
         std::os::unix::fs::symlink(&real, home.join(".gitconfig"))?;
-        let files = to_cover(&home, Cover::Always, |_| true);
+        let files = to_cover(&home, None, Cover::Always, |_| true);
         let paths: Vec<_> = files.into_iter().map(|file| file.path).collect();
         assert_eq!(paths, [real, home.join("more")]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_of_a_writable_workspace_stays_as_it_is() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = roomia_platform::fs::canonicalize(temp.path())?;
+        let dotfiles = home.join("dotfiles");
+        fs::create_dir(&dotfiles)?;
+        let real = dotfiles.join("gitconfig");
+        fs::write(&real, "[imap]\npass = FAKE\n[include]\npath = ~/more\n")?;
+        std::os::unix::fs::symlink(&real, home.join(".gitconfig"))?;
+        let more = home.join("more");
+        fs::write(&more, "[imap]\npass = FAKE\n")?;
+
+        let covered = |flag: &str| -> Vec<PathBuf> {
+            let (root, dir) = (OsStr::new("/"), dotfiles.as_os_str());
+            let args: [&OsStr; 6] = [
+                OsStr::new("--ro-bind"),
+                root,
+                root,
+                OsStr::new(flag),
+                dir,
+                dir,
+            ];
+            let kept = writable(args, &dotfiles);
+            let files = to_cover(&home, kept.as_deref(), Cover::Always, |path| {
+                shows(args, path)
+            });
+            files.into_iter().map(|file| file.path).collect()
+        };
+        assert_eq!(covered("--bind"), [more.clone()]);
+        assert_eq!(covered("--ro-bind"), [real, more]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_gate_leaves_a_config_file_of_a_writable_workspace() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = roomia_platform::fs::canonicalize(temp.path())?;
+        let dotfiles = home.join("dotfiles");
+        fs::create_dir(&dotfiles)?;
+        let real = dotfiles.join("gitconfig");
+        let proxy = "[http]\nproxy = ada:FAKE@proxy.invalid:8080\n";
+        fs::write(&real, proxy)?;
+        std::os::unix::fs::symlink(&real, home.join(".gitconfig"))?;
+        let gated = |kept: Option<&Path>| to_gate(&home, &dotfiles, kept, true, true, |_| true);
+        let outside = gated(None);
+        assert!(outside.alive.is_some());
+        assert_eq!(outside.files[0].path, real);
+        let inside = gated(Some(&dotfiles));
+        assert!(inside.alive.is_none() && inside.files.is_empty());
+
+        // Its settings still count for the other files.
+        fs::write(&real, "[http]\nproxyAuthMethod = ntlm\n")?;
+        fs::create_dir_all(home.join(".config/git"))?;
+        fs::write(home.join(".config/git/config"), proxy)?;
+        assert!(gated(Some(&dotfiles)).alive.is_none());
+        fs::write(&real, "[user]\nname = Ada\n")?;
+        assert!(gated(Some(&dotfiles)).alive.is_some());
         Ok(())
     }
 
