@@ -215,6 +215,8 @@
 "jobs_state.quota_no_reading" = "no reading"
 "jobs_state.quota_weekly" = "weekly"
 "jobs_state.shell_deviations" = "Shell commands outside the list ({count})"
+"jobs_state.stage_landed" = "landed"
+"jobs_state.stage_provisional" = "provisional"
 "jobs_state.status_blocked" = "blocked"
 "jobs_state.status_done" = "done"
 "jobs_state.status_failed" = "failed"

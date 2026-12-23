@@ -840,6 +840,8 @@
 "jobs_state.quota_no_reading" = "sem leitura"
 "jobs_state.quota_weekly" = "semanal"
 "jobs_state.shell_deviations" = "Comandos shell fora da lista ({count})"
+"jobs_state.stage_landed" = "integrada"
+"jobs_state.stage_provisional" = "provisória"
 "jobs_state.status_blocked" = "bloqueada"
 "jobs_state.status_done" = "concluída"
 "jobs_state.status_failed" = "falhou"

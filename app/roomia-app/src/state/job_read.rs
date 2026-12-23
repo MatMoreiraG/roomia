@@ -13,7 +13,7 @@ use std::{
 use chrono::Utc;
 use roomia_core::{adapter::capture, registry::RoomPaths, room::Room, view};
 
-use super::jobs::{JobDetail, JobRow};
+use super::jobs::{JobDetail, JobRow, Stage};
 
 mod chat_tail;
 #[allow(unused_imports)]
@@ -27,7 +27,18 @@ fn open(path: &Path) -> Result<Room, String> {
 pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
     let room = open(path)?;
     let jobs = view::job_history(&room, Utc::now()).map_err(|error| format!("{error:#}"))?;
-    Ok(jobs.iter().map(JobRow::from_view).collect())
+    Ok(jobs
+        .iter()
+        .map(|job| JobRow {
+            stage: stage(&room, job),
+            ..JobRow::from_view(job)
+        })
+        .collect())
+}
+
+fn stage(room: &Room, job: &view::JobView) -> Option<Stage> {
+    let record = view::job_file(room, &job.id, "json").ok()?;
+    Stage::of(job.status, &std::fs::read(record).ok()?)
 }
 
 /// One job's record, its final reply when there is one, and its raw log's path. At most
@@ -181,6 +192,15 @@ mod tests {
             )
             .unwrap();
         }
+        assert_eq!(history(&room).unwrap()[0].stage, None);
+        let new_record = jobs.join("new.json");
+        let merged = fs::read_to_string(&new_record).unwrap().replacen(
+            '{',
+            r#"{"merge":{"state":"accepted"},"#,
+            1,
+        );
+        fs::write(new_record, merged).unwrap();
+        assert_eq!(history(&room).unwrap()[0].stage, Some(Stage::Landed));
         fs::write(jobs.join("old.md"), "Reply text").unwrap();
         fs::write(jobs.join("old.log"), "{}").unwrap();
 

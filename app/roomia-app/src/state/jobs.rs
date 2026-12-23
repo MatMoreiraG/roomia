@@ -2,6 +2,7 @@
 //! panel with its cache of loaded details. Reads live in `job_read`.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
     time::Instant,
@@ -34,6 +35,12 @@ mod words {
     }
     pub fn no_estimate(real: &str) -> String {
         t("jobs_state.no_estimate", "{real}, no estimate").replace("{real}", real)
+    }
+    pub fn stage_provisional() -> &'static str {
+        t("jobs_state.stage_provisional", "provisional")
+    }
+    pub fn stage_landed() -> &'static str {
+        t("jobs_state.stage_landed", "landed")
     }
     pub fn status_done() -> &'static str {
         t("jobs_state.status_done", "done")
@@ -94,6 +101,43 @@ mod words {
     }
 }
 
+/// Where a job's work is, when the status word does not say it (#350).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The agent stopped: reply and diff readable, not tested, not on the room branch.
+    Provisional,
+    /// A finished job whose work is on the room branch.
+    Landed,
+}
+
+impl Stage {
+    /// From the job record (`jobs/ID.json`), as the job view does not carry it. `status` is the
+    /// view's, so a job whose process died is not provisional any more.
+    pub fn of(status: Status, record: &[u8]) -> Option<Self> {
+        let record: serde_json::Value = serde_json::from_slice(record).ok()?;
+        match status {
+            // The statuses in which core lets a provisional result be read.
+            Status::Running | Status::Waiting | Status::Merging => {
+                (record["provisional"].is_object() && record["stopping"] != true)
+                    .then_some(Self::Provisional)
+            }
+            Status::Done => matches!(
+                record["merge"]["state"].as_str(),
+                Some("accepted" | "accepted_unverified" | "landed_outside")
+            )
+            .then_some(Self::Landed),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Provisional => words::stage_provisional(),
+            Self::Landed => words::stage_landed(),
+        }
+    }
+}
+
 /// One line of the history list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobRow {
@@ -110,6 +154,8 @@ pub struct JobRow {
     /// Core's phase text of a running or merging job: `queued behind JOBID`, `testing
     /// crates/x`, `fixing round 2 (120k tokens)`, `merging`.
     pub phase: Option<String>,
+    /// Set by `job_read::history` from the job record.
+    pub stage: Option<Stage>,
 }
 
 impl JobRow {
@@ -125,6 +171,7 @@ impl JobRow {
             finished: job.finished,
             merge_started: job.merge_started,
             phase: job.phase.clone(),
+            stage: None,
         }
     }
 
@@ -138,12 +185,22 @@ impl JobRow {
         )
     }
 
-    /// What the row shows as the job's state: the phase text of a merging job, else
-    /// the status's word.
-    pub fn state_text(&self) -> &str {
-        match (&self.status, &self.phase) {
-            (Status::Merging, Some(phase)) if !phase.trim().is_empty() => phase,
-            _ => result_label(self.status),
+    /// What the row shows as the job's state: `provisional`, with the phase text of a merging
+    /// job; `landed`; else the phase text of a merging job or the status's word.
+    pub fn state_text(&self) -> Cow<'_, str> {
+        let merge_phase = self
+            .phase
+            .as_deref()
+            .filter(|phase| self.status == Status::Merging && !phase.trim().is_empty());
+        match (self.stage, merge_phase) {
+            (Some(stage @ Stage::Provisional), Some(phase)) => {
+                format!("{} · {phase}", stage.label()).into()
+            }
+            (Some(stage @ Stage::Provisional), None) => stage.label().into(),
+            // A landing outside the queue has its own mark on the row.
+            (Some(stage @ Stage::Landed), _) if !self.landed_outside => stage.label().into(),
+            (_, Some(phase)) => phase.into(),
+            _ => result_label(self.status).into(),
         }
     }
 }
@@ -620,6 +677,36 @@ mod tests {
         job.phase = None;
         let row = JobRow::from_view(&job);
         assert_eq!(row.state_text(), "merging");
+    }
+
+    #[test]
+    fn provisional_and_landed_rows_read_apart() {
+        let waiting = br#"{"provisional":{"at":"2026-12-01T10:00:00Z"}}"#;
+        let landed = br#"{"merge":{"state":"accepted"}}"#;
+        for status in [Status::Running, Status::Waiting, Status::Merging] {
+            assert_eq!(Stage::of(status, waiting), Some(Stage::Provisional));
+        }
+        for status in [Status::Queued, Status::Review, Status::Done, Status::Blocked] {
+            assert_eq!(Stage::of(status, waiting), None, "status: {status:?}");
+        }
+        let stopping = br#"{"provisional":{},"stopping":true}"#;
+        assert_eq!(Stage::of(Status::Running, stopping), None);
+        assert_eq!(Stage::of(Status::Done, landed), Some(Stage::Landed));
+        let cancelled = br#"{"merge":{"state":"cancelled"}}"#;
+        assert_eq!(Stage::of(Status::Done, cancelled), None);
+
+        let mut job = view("a1", Status::Merging, None);
+        job.phase = Some("queued behind JOB123".into());
+        let mut row = JobRow::from_view(&job);
+        row.stage = Some(Stage::Provisional);
+        assert_eq!(row.state_text(), "provisional · queued behind JOB123");
+        row.status = Status::Running;
+        assert_eq!(row.state_text(), "provisional");
+        row.status = Status::Done;
+        row.stage = Some(Stage::Landed);
+        assert_eq!(row.state_text(), "landed");
+        row.landed_outside = true;
+        assert_eq!(row.state_text(), "done");
     }
 
     #[test]

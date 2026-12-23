@@ -294,6 +294,47 @@ fn conversation_text(conversation: Option<&Conversation>) -> Option<String> {
     })
 }
 
+/// Where a job's work is, when the status word does not say it (#350).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// The agent stopped: reply and diff readable, not tested, not on the room branch.
+    Provisional,
+    /// A finished job whose work is on the room branch.
+    Landed,
+}
+
+impl Stage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Provisional => "provisional",
+            Self::Landed => "landed",
+        }
+    }
+}
+
+/// The colour of a job with a provisional result, apart from running (75) and queued (243).
+const PROVISIONAL: u16 = 80;
+
+/// Read from the job record, as the job summary does not carry it. `status` is the summary's,
+/// so a job whose process died is not provisional any more.
+fn stage(room: &Path, id: &str, status: Status) -> Option<Stage> {
+    let bytes = std::fs::read(room.join("jobs").join(format!("{id}.json"))).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    match status {
+        // The statuses in which core lets a provisional result be read.
+        Status::Running | Status::Waiting | Status::Merging => {
+            (record["provisional"].is_object() && record["stopping"] != true)
+                .then_some(Stage::Provisional)
+        }
+        Status::Done => matches!(
+            record["merge"]["state"].as_str(),
+            Some("accepted" | "accepted_unverified" | "landed_outside")
+        )
+        .then_some(Stage::Landed),
+        _ => None,
+    }
+}
+
 fn render(
     rooms: Vec<Room>,
     settings: &Settings,
@@ -323,6 +364,7 @@ fn render(
         visible_jobs(&mut room.jobs, history, now, room.config);
         let settings = room.settings.as_ref().unwrap_or(settings);
         entries.extend(room.jobs.iter().map(|job| {
+            let stage = stage(&room.path, &job.id, job.status);
             let color = match job.status {
                 Status::Queued | Status::Waiting | Status::Review => 243,
                 Status::Running | Status::Handoff | Status::Merging => {
@@ -338,6 +380,12 @@ fn render(
                 // C13: roomia stopped the job at a limit, saved its work and waits for the
                 // leader's answer; neither a failure nor a refusal before work.
                 Status::StoppedAtLimit => STOPPED_AT_LIMIT,
+            };
+            // An overdue job keeps its warning colour.
+            let color = if stage == Some(Stage::Provisional) && color != 214 {
+                PROVISIONAL
+            } else {
+                color
             };
             // A failure keeps its run time and adds how long ago it failed: `41s (5s)`.
             let failed_for = job
@@ -386,6 +434,9 @@ fn render(
                 && let Some(role) = job.role.as_deref()
             {
                 text.push_str(&format!(" ({role})"));
+            }
+            if let Some(stage) = stage {
+                text.push_str(&format!(" ({})", stage.label()));
             }
             if let Some(phase) = job.phase() {
                 text.push_str(&format!(" ({phase})"));
@@ -452,6 +503,67 @@ mod tests {
             Some(&project),
         )?;
         assert_eq!(room_name(room.path()), "room");
+        Ok(())
+    }
+
+    #[test]
+    fn provisional_and_landed_jobs_read_apart() -> anyhow::Result<()> {
+        let room = tempfile::tempdir()?;
+        let jobs = room.path().join("jobs");
+        fs::create_dir(&jobs)?;
+        let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
+        let provisional = json!({"at": now, "base": "a", "commit": "b"});
+        let write = |id: &str, chair: usize, status: &str, extra: Value| -> anyhow::Result<()> {
+            let mut job = json!({
+                "id": id, "chair": chair, "agent": "codex", "status": status,
+                "started": now - TimeDelta::seconds(30),
+                "finished": (status == "done").then_some(now - TimeDelta::seconds(10)),
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                job[key] = value.clone();
+            }
+            fs::write(jobs.join(format!("{id}.json")), serde_json::to_vec(&job)?)?;
+            Ok(())
+        };
+        // The merge queue stops the clock at 5s, so the job is not overdue.
+        write(
+            "waits",
+            1,
+            "merging",
+            json!({"provisional": provisional, "merge_started": now - TimeDelta::seconds(25)}),
+        )?;
+        write(
+            "lands",
+            2,
+            "done",
+            json!({"provisional": provisional, "merge": {"state": "accepted"}}),
+        )?;
+        let config = Config {
+            text_icons: true,
+            ..Config::default()
+        };
+        let line = |no_color| {
+            render(
+                vec![own_room(room.path())],
+                &Settings::default(),
+                None,
+                now,
+                config.clone(),
+                no_color,
+            )
+        };
+        assert_eq!(line(true), "cx #1M 5s (provisional) · cx #2F 20s (landed)");
+        assert!(line(false).contains(&format!("\x1b[38;5;{PROVISIONAL}mcx\x1b[0m")));
+        assert_eq!(
+            stage(room.path(), "waits", Status::Running),
+            Some(Stage::Provisional)
+        );
+        assert_eq!(stage(room.path(), "waits", Status::Blocked), None);
+        assert_eq!(stage(room.path(), "waits", Status::Queued), None);
+        write("waits", 1, "running", json!({}))?;
+        assert_eq!(stage(room.path(), "waits", Status::Running), None);
+        write("lands", 2, "done", json!({"merge": {"state": "cancelled"}}))?;
+        assert_eq!(stage(room.path(), "lands", Status::Done), None);
         Ok(())
     }
 
