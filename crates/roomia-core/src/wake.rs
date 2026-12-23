@@ -17,16 +17,25 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, PoisonError, mpsc},
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
-use roomia_platform::fs::FileLock as _;
+use roomia_platform::{
+    fs::FileLock as _,
+    process::{GroupChild, Stop, spawn_group},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    leader_mail,
     leaders::{WakeClass, wake_class},
     mailbox::Watermark,
     room::atomic_write_private,
@@ -46,6 +55,23 @@ pub const MAX_RETRIES: u32 = 3;
 pub const BACKOFF_SECONDS: [u64; 3] = [5, 30, 120];
 
 const FINAL_ACK_WAIT_SECONDS: u64 = BACKOFF_SECONDS[BACKOFF_SECONDS.len() - 1];
+
+/// How long an accepted wake that is never re-sent ([`accepted_is_final`]) may stay
+/// unacknowledged before it stops holding back the wake for newer mail. Long, because the
+/// accepted notice only runs after the client's current turn.
+pub const ACCEPTED_ONCE_WAIT_SECONDS: u64 = 30 * 60;
+
+/// How long a wake stays held after the leader was last seen listening for mail: the listener
+/// drops its lock when mail arrives, a moment before the leader reads that mail.
+pub const LISTENING_GRACE_SECONDS: u64 = 30;
+
+/// How often [`run_bounded`] polls its child.
+const CHILD_POLL: Duration = Duration::from_millis(20);
+
+/// How long [`run_bounded`] waits for a killed child to be reaped, and for the pipes of an ended
+/// child to reach EOF.
+const CHILD_DRAIN_WAIT: Duration = Duration::from_secs(1);
+
 const SCHEMA_VERSION: u32 = 1;
 const REGISTRY_FILE: &str = "registry.json";
 const DELIVERIES_FILE: &str = "deliveries.json";
@@ -84,6 +110,10 @@ pub struct Registration {
     pub endpoint: String,
     /// Wake delivery class of `program`.
     pub class: WakeClass,
+    /// The `CODEX_HOME` a Codex leader was started with. `None` for other programs, for a leader
+    /// on the CLI's default folder, and in files written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_home: Option<PathBuf>,
 }
 
 impl Registration {
@@ -106,6 +136,7 @@ impl Registration {
             generation,
             endpoint: endpoint.into(),
             class,
+            codex_home: None,
         }
     }
 }
@@ -491,6 +522,13 @@ pub fn is_channel_owned(program: &str) -> bool {
     matches!(program, "claude" | "claude-code")
 }
 
+/// True for programs where every accepted notice starts a turn of its own, so an accepted
+/// delivery is never sent again. Codex queues each notice durably and runs them all, one paid turn
+/// each; OpenCode replays the same message id without a second turn, so it may be re-sent.
+pub fn accepted_is_final(program: &str) -> bool {
+    program == "codex"
+}
+
 fn backoff_for_attempts(attempts: u32) -> Option<TimeDelta> {
     let index = usize::try_from(attempts.checked_sub(1)?).ok()?;
     let secs = *BACKOFF_SECONDS.get(index)?;
@@ -524,7 +562,10 @@ fn elapsed_since(
 /// - re-sends an `Accepted` watermark only when `watermark.acknowledged` has not moved since
 ///   acceptance and the retry backoff (`5, 30, 120` seconds, max 3 retries) is due, marking the
 ///   record [`DeliveryState::Failed`] with a visible reason once retries are exhausted without
-///   acknowledgement.
+///   acknowledgement;
+/// - never re-sends an `Accepted` watermark of a program whose accepted notices each start a turn
+///   ([`accepted_is_final`]); it is marked `Failed` after [`ACCEPTED_ONCE_WAIT_SECONDS`] without
+///   acknowledgement, which only lets newer mail send its own wake.
 pub fn plan(
     now: DateTime<Utc>,
     watermark: Watermark,
@@ -558,8 +599,10 @@ pub fn plan(
             continue;
         }
         let registration = &entry.registration;
+        let send_once = accepted_is_final(&registration.program);
 
-        // Expire any Accepted record that already sent all 3 retries and still saw no movement in
+        // Expire any Accepted record that will not be sent again (all 3 retries used, or a
+        // program that takes each notice once) and still saw no movement in
         // `watermark.acknowledged` within the final wait window.
         let matching_keys: Vec<DeliveryKey> = next_records
             .keys()
@@ -580,6 +623,18 @@ pub fn plan(
                             // below this record's watermark still times out cleanly.
                             record.accepted_acknowledged = Some(watermark.acknowledged);
                             record.last_attempt_at = Some(now);
+                        } else if send_once {
+                            if elapsed_since(
+                                now,
+                                record.last_attempt_at,
+                                TimeDelta::seconds(ACCEPTED_ONCE_WAIT_SECONDS as i64),
+                            ) {
+                                record.state = DeliveryState::Failed;
+                                record.last_error = Some(format!(
+                                    "wake was accepted but not acknowledged within \
+                                     {ACCEPTED_ONCE_WAIT_SECONDS} s; it is not sent again"
+                                ));
+                            }
                         } else if record.attempts > MAX_RETRIES
                             && elapsed_since(
                                 now,
@@ -671,7 +726,8 @@ pub fn plan(
                     let ack_moved = record
                         .accepted_acknowledged
                         .is_some_and(|base| watermark.acknowledged > base);
-                    if !ack_moved
+                    if !send_once
+                        && !ack_moved
                         && let Some(backoff) = backoff_for_attempts(record.attempts)
                         && elapsed_since(now, record.last_attempt_at, backoff)
                     {
@@ -795,6 +851,126 @@ impl Transports for [(&str, &dyn Transport)] {
     }
 }
 
+/// How a [`run_bounded`] child ended.
+pub(crate) enum ChildEnd {
+    Exited(ExitStatus),
+    /// Still running at the timeout; its process group was killed.
+    TimedOut,
+    /// Its state could not be read; its process group was killed.
+    Lost(io::Error),
+}
+
+/// What a [`run_bounded`] child did: how it ended and what it wrote until then.
+pub(crate) struct ChildOutput {
+    pub end: ChildEnd,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs a client command for a [`Transport`] in its own process group, with `input` on its stdin.
+/// Returns within `timeout` plus a short drain wait, even when a process the command started
+/// keeps the output pipes open: at the timeout the whole group is killed, and the pipe readers are
+/// only waited for that long. A command that exits by itself leaves its group running, since a
+/// client may start its own background service. Fails only when the command cannot be started.
+pub(crate) fn run_bounded(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> io::Result<ChildOutput> {
+    let deadline = Instant::now() + timeout;
+    cmd.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped()));
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut group = spawn_group(cmd)?;
+    let stdout = group.child().stdout.take().map(PipeReader::start);
+    let stderr = group.child().stderr.take().map(PipeReader::start);
+    if let (Some(mut stdin), Some(input)) = (group.child().stdin.take(), input) {
+        let _ = stdin.write_all(input);
+    }
+
+    let end = loop {
+        let polled = group.child().try_wait();
+        match polled {
+            Ok(Some(status)) => break ChildEnd::Exited(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(CHILD_POLL),
+            Ok(None) => {
+                kill_group(&mut group);
+                break ChildEnd::TimedOut;
+            }
+            Err(error) => {
+                kill_group(&mut group);
+                break ChildEnd::Lost(error);
+            }
+        }
+    };
+
+    let drained_by = Instant::now() + CHILD_DRAIN_WAIT;
+    let finish = |reader: Option<PipeReader>| {
+        reader
+            .map(|reader| reader.finish(drained_by))
+            .unwrap_or_default()
+    };
+    Ok(ChildOutput {
+        end,
+        stdout: finish(stdout),
+        stderr: finish(stderr),
+    })
+}
+
+/// Kills the child's whole group and reaps the child, waiting at most [`CHILD_DRAIN_WAIT`].
+fn kill_group(group: &mut GroupChild) {
+    let _ = group.stop(Stop::Kill);
+    let _ = group.child().kill();
+    let reaped_by = Instant::now() + CHILD_DRAIN_WAIT;
+    while matches!(group.child().try_wait(), Ok(None)) && Instant::now() < reaped_by {
+        thread::sleep(CHILD_POLL);
+    }
+}
+
+/// Reads a child's pipe on a helper thread, so a chatty child cannot fill it, and keeps what was
+/// read so far available when the pipe never reaches EOF.
+struct PipeReader {
+    data: Arc<Mutex<Vec<u8>>>,
+    /// Never receives a value; disconnects when the reader thread is done.
+    done: mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn start(mut pipe: impl Read + Send + 'static) -> Self {
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::downgrade(&data);
+        let (running, done) = mpsc::channel();
+        thread::spawn(move || {
+            let _running: mpsc::Sender<()> = running;
+            let mut chunk = [0; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    // Once nobody waits for the output, keep emptying the pipe without storing it.
+                    Ok(read) => {
+                        if let Some(data) = shared.upgrade() {
+                            data.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .extend_from_slice(&chunk[..read]);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { data, done }
+    }
+
+    /// What was read by EOF or by `deadline`, whichever comes first.
+    fn finish(self, deadline: Instant) -> Vec<u8> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = self.done.recv_timeout(left);
+        let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *data)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct PersistedDeliveries {
     #[serde(default = "default_version")]
@@ -809,6 +985,8 @@ pub struct Watcher {
     persisted: bool,
     registry: Registry,
     records: BTreeMap<DeliveryKey, DeliveryRecord>,
+    /// When the leader was last seen listening for mail; not persisted.
+    listening_at: Option<DateTime<Utc>>,
 }
 
 impl Watcher {
@@ -820,6 +998,7 @@ impl Watcher {
             room,
             persisted: false,
             records: BTreeMap::new(),
+            listening_at: None,
         }
     }
 
@@ -834,6 +1013,7 @@ impl Watcher {
             persisted: true,
             registry,
             records,
+            listening_at: None,
         })
     }
 
@@ -879,10 +1059,25 @@ impl Watcher {
         self.registry.revoke(generation)
     }
 
+    /// Whether wakes are held at `now` because the leader is listening for mail
+    /// ([`leader_mail::listening`]) or was within [`LISTENING_GRACE_SECONDS`]: that wait already
+    /// reports the mail. A host calls this on every poll, also without unread mail, so a listener
+    /// that ends as the mail arrives has been seen.
+    pub fn held_by_listener(&mut self, now: DateTime<Utc>) -> bool {
+        if leader_mail::listening(&self.room) {
+            self.listening_at = Some(now);
+        }
+        self.listening_at.is_some_and(|at| {
+            now.signed_duration_since(at) < TimeDelta::seconds(LISTENING_GRACE_SECONDS as i64)
+        })
+    }
+
     /// Runs one wake cycle at `now`: reloads any external registry updates, runs [`plan`],
     /// persists updated/new [`DeliveryState::Pending`] records before dispatch, invokes the
     /// matching transport for each planned delivery with [`WAKE_TEXT`], and persists the resulting
-    /// record states. Returns the records attempted during this tick.
+    /// record states. Sends nothing while [`Self::held_by_listener`]. An attempt is timed when the
+    /// transport returns (`now` plus the whole seconds spent delivering), so a slow delivery does
+    /// not use up its own backoff. Returns the records attempted during this tick.
     pub fn tick<T: Transports + ?Sized>(
         &mut self,
         now: DateTime<Utc>,
@@ -899,12 +1094,14 @@ impl Watcher {
             self.persist_records()?;
         }
 
-        if planned.deliveries.is_empty() {
+        if planned.deliveries.is_empty() || self.held_by_listener(now) {
             return Ok(Vec::new());
         }
 
         let mut attempted = Vec::with_capacity(planned.deliveries.len());
+        let mut delivering = Duration::ZERO;
         for delivery in planned.deliveries {
+            let started = Instant::now();
             let outcome = match transports.transport_for(&delivery.registration.program) {
                 Some(transport) => {
                     transport.deliver(&delivery.registration, &delivery.delivery_id, WAKE_TEXT)
@@ -914,9 +1111,11 @@ impl Watcher {
                     delivery.registration.program
                 ))),
             };
+            delivering += started.elapsed();
+            let returned_at = now + TimeDelta::seconds(delivering.as_secs() as i64);
 
             if let Some(record) = self.records.get_mut(&delivery.key) {
-                apply_delivery_outcome(record, now, watermark.acknowledged, outcome);
+                apply_delivery_outcome(record, returned_at, watermark.acknowledged, outcome);
                 let snapshot = record.clone();
                 self.persist_records()?;
                 attempted.push(snapshot);
@@ -1398,7 +1597,7 @@ mod tests {
             Ok(Accepted),
         ]);
         let mut watcher = Watcher::load(room.path())?;
-        let registration = reg(room.path(), "codex", Some("sess-ack"), 1);
+        let registration = reg(room.path(), "opencode", Some("sess-ack"), 1);
         watcher.register(registration.clone())?;
         let wm = Watermark {
             unread: Some(2),
@@ -1455,6 +1654,129 @@ mod tests {
                 .as_deref()
                 .is_some_and(|msg| msg.contains("not acknowledged after 3 retries")),
             "{failed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_codex_wake_is_sent_once_and_only_newer_mail_wakes_again() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let t0 = base_time();
+        let transport = FakeTransport::accepting();
+        let mut watcher = Watcher::load(room.path())?;
+        let registration = reg(room.path(), "codex", Some("sess-once"), 1);
+        watcher.register(registration.clone())?;
+        let wm = |unread| Watermark {
+            unread: Some(unread),
+            acknowledged: 0,
+        };
+        let key1 = DeliveryKey::for_registration(&registration, 1);
+        let key2 = DeliveryKey::for_registration(&registration, 2);
+
+        // The leader is mid-turn and reads nothing: none of the 5, 30 and 120 s retries fire.
+        watcher.tick(t0, wm(1), &transport)?;
+        for offset in [5, 35, 155, 275, 1000] {
+            watcher.tick(t0 + TimeDelta::seconds(offset), wm(1), &transport)?;
+        }
+        assert_eq!(transport.len(), 1);
+        assert_eq!(
+            watcher.record(&key1).unwrap().state,
+            DeliveryState::Accepted
+        );
+
+        // Newer mail waits for the accepted notice, which will read it too.
+        let wait = ACCEPTED_ONCE_WAIT_SECONDS as i64;
+        watcher.tick(t0 + TimeDelta::seconds(wait - 1), wm(2), &transport)?;
+        assert_eq!(transport.len(), 1);
+        assert_eq!(watcher.record(&key2).unwrap().state, DeliveryState::Pending);
+
+        // An accepted notice that was never acted on does not block newer mail for ever.
+        watcher.tick(t0 + TimeDelta::seconds(wait), wm(2), &transport)?;
+        assert_eq!(transport.len(), 2);
+        let expired = watcher.record(&key1).unwrap();
+        assert_eq!(expired.state, DeliveryState::Failed);
+        assert!(
+            expired
+                .last_error
+                .as_deref()
+                .is_some_and(|reason| reason.contains("not sent again")),
+            "{expired:?}"
+        );
+
+        // Without newer mail, expiry sends nothing.
+        watcher.tick(t0 + TimeDelta::seconds(3 * wait), wm(2), &transport)?;
+        assert_eq!(watcher.record(&key2).unwrap().state, DeliveryState::Failed);
+        assert_eq!(transport.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn attempt_time_is_taken_after_the_delivery_returns() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let t0 = base_time();
+        let transport =
+            FakeTransport::with_hook(|_, _, _| thread::sleep(Duration::from_millis(1100)));
+        let mut watcher = Watcher::load(room.path())?;
+        watcher.register(reg(room.path(), "codex", Some("sess-slow"), 1))?;
+        let attempted = watcher.tick(
+            t0,
+            Watermark {
+                unread: Some(1),
+                acknowledged: 0,
+            },
+            &transport,
+        )?;
+        assert!(attempted[0].last_attempt_at.unwrap() >= t0 + TimeDelta::seconds(1));
+        Ok(())
+    }
+
+    #[test]
+    fn wake_is_held_while_the_leader_listens_and_shortly_after() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let t0 = base_time();
+        let transport = FakeTransport::accepting();
+        let mut watcher = Watcher::load(room.path())?;
+        watcher.register(reg(room.path(), "codex", Some("sess-listen"), 1))?;
+        let wm = Watermark {
+            unread: Some(1),
+            acknowledged: 0,
+        };
+
+        // Hold the listener's lock, as `leader_mail::listen` does while it waits.
+        fs::create_dir_all(leader_mail::dir(room.path()))?;
+        let lock = fs::File::create(leader_mail::dir(room.path()).join("listening.lock"))?;
+        lock.lock_file()?;
+        assert!(leader_mail::listening(room.path()));
+        assert!(watcher.held_by_listener(t0));
+        lock.unlock_file()?;
+
+        // The listener ended with the mail; the leader gets time to read it.
+        let grace = LISTENING_GRACE_SECONDS as i64;
+        watcher.tick(t0 + TimeDelta::seconds(grace - 1), wm, &transport)?;
+        assert_eq!(transport.len(), 0);
+        assert_eq!(watcher.records().len(), 1, "the delivery stays recorded");
+
+        // Still unread after that: the wake goes out.
+        watcher.tick(t0 + TimeDelta::seconds(grace), wm, &transport)?;
+        assert_eq!(transport.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn registry_files_without_a_codex_home_still_load() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let mut registration = reg(room.path(), "codex", Some("sess-home"), 1);
+        Registry::load(room.path())?.register(registration.clone())?;
+        // Without a home the file has the shape older versions wrote.
+        assert!(!fs::read_to_string(registry_path(room.path()))?.contains("codex_home"));
+        let mut registry = Registry::load(room.path())?;
+        assert_eq!(registry.active(LEADER_RECIPIENT), Some(&registration));
+
+        registration.codex_home = Some(PathBuf::from("/homes/codex2"));
+        registry.register(registration.clone())?;
+        assert_eq!(
+            Registry::load(room.path())?.active(LEADER_RECIPIENT),
+            Some(&registration)
         );
         Ok(())
     }

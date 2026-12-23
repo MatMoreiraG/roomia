@@ -4,34 +4,39 @@
 //! `codex queue --resume --thread <uuid> --message <text>` for the registration's exact
 //! provider session id. `--resume` is mandatory: without it codex only records the message
 //! and no turn runs. The message text is passed as a single argv element and is never logged
-//! or printed; error reasons carry only the child's first stderr line.
+//! or printed; error reasons carry only the child's first stderr line. The command runs with the
+//! `CODEX_HOME` the leader was started with ([`codex_home`]), since a thread exists only there.
 
 use std::{
+    ffi::OsString,
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
 
+use anyhow::Context as _;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
 
-use crate::wake::{Accepted, Error, Registration, Transport};
-
-/// How often the deliver loop polls the child before the timeout fires.
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+use crate::{
+    accounts, leaders, quota,
+    wake::{Accepted, ChildEnd, Error, Registration, Transport, run_bounded},
+};
 
 /// Default wall-clock limit for one `codex queue` call.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The variable Codex reads its folder (login, threads) from.
+const HOME_VAR: &str = "CODEX_HOME";
 
 /// [`Transport`] that wakes a Codex session by queueing the wake line on its exact thread.
 pub struct CodexTransport {
     /// Path to the codex executable; tests point this at a fake script.
     pub program: PathBuf,
-    /// Wall-clock limit for one delivery. On expiry the child is killed and the outcome is
-    /// reported [`Error::Ambiguous`] because the message may already be queued.
+    /// Wall-clock limit for one delivery. On expiry the child's process group is killed and the
+    /// outcome is reported [`Error::Ambiguous`] because the message may already be queued.
     pub timeout: Duration,
 }
 
@@ -78,47 +83,35 @@ impl Transport for CodexTransport {
             ));
         };
 
-        let mut child = Command::new(&self.program)
-            .args([
-                "queue",
-                "--resume",
-                "--thread",
-                thread_id,
-                "--message",
-                text,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let mut cmd = Command::new(&self.program);
+        cmd.args([
+            "queue",
+            "--resume",
+            "--thread",
+            thread_id,
+            "--message",
+            text,
+        ]);
+        set_home(
+            &mut cmd,
+            registration.codex_home.as_deref(),
+            quota::primary_override("codex"),
+        );
+        let output = run_bounded(&mut cmd, None, self.timeout)
             .map_err(|e| Error::Permanent(format!("failed to spawn {:?}: {e}", self.program)))?;
-
-        let stdout = child.stdout.take().map(drain);
-        let stderr = child.stderr.take().map(drain);
-
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        join(stdout);
-                        join(stderr);
-                        return Err(Error::Ambiguous(format!(
-                            "codex queue did not finish within {:?}",
-                            self.timeout
-                        )));
-                    }
-                    thread::sleep(POLL_INTERVAL);
-                }
-                Err(e) => return Err(Error::Transient(format!("failed to wait for codex: {e}"))),
+        let (stdout, stderr) = (output.stdout, output.stderr);
+        let status = match output.end {
+            ChildEnd::Exited(status) => status,
+            ChildEnd::TimedOut => {
+                return Err(Error::Ambiguous(format!(
+                    "codex queue did not finish within {:?}",
+                    self.timeout
+                )));
+            }
+            ChildEnd::Lost(e) => {
+                return Err(Error::Ambiguous(format!("failed to wait for codex: {e}")));
             }
         };
-
-        let stdout = join(stdout);
-        let stderr = join(stderr);
 
         if !status.success() {
             if status.code().is_none() {
@@ -143,26 +136,75 @@ impl Transport for CodexTransport {
     }
 }
 
-/// The `sessions` folder of the Codex account `account` leads as (`roomia lead ACCOUNT`).
-///
-/// A registered account runs with `CODEX_HOME` at its interactive directory
-/// (`accounts::Account::interactive_dir`, the same choice `roomia lead` makes), so its
-/// rollouts live under `<dir>/sessions`; the built-in `codex` lead runs on the primary login
-/// and reads `quota::codex_sessions`. `None` when `account` is not a Codex lead account.
-pub fn sessions_dir(account: &str) -> Option<PathBuf> {
-    if let Ok(Some(found)) = crate::accounts::find(account) {
-        return (found.service == "codex")
-            .then(|| found.interactive_dir())
-            .flatten()
-            .map(|dir| dir.join("sessions"));
+/// Points `cmd` at the leader's Codex login the way `roomia lead` does: no inherited sign-in
+/// variables, and `CODEX_HOME` at `home`, else at the moved main login `primary`, else unset so
+/// the CLI uses its default folder.
+fn set_home(cmd: &mut Command, home: Option<&Path>, primary: Option<PathBuf>) {
+    for variable in accounts::AUTH_VARS {
+        cmd.env_remove(variable);
     }
-    (account == "codex")
-        .then(|| roomia_platform::dirs::home().map(|home| crate::quota::codex_sessions(&home)))
-        .flatten()
+    match home.map(Path::to_owned).or(primary) {
+        Some(home) => cmd.env(HOME_VAR, home),
+        None => cmd.env_remove(HOME_VAR),
+    };
+}
+
+/// The `CODEX_HOME` the Codex leader in `record` was started with; `None` for the CLI's default
+/// folder.
+///
+/// Read from the running CLI's own environment where the platform allows it. Otherwise it is the
+/// choice `roomia lead` makes for the account: a registered account's interactive directory
+/// (`accounts::Account::interactive_dir`), or for the built-in `codex` the main login's folder
+/// when `ROOMIA_PRIMARY_CODEX_DIR` moved it. Fails when the account is not a Codex account.
+pub fn codex_home(record: &leaders::Record) -> anyhow::Result<Option<PathBuf>> {
+    let started = roomia_platform::process::environment(record.pid)
+        .ok()
+        .and_then(|entries| home_in(&entries, &record.run));
+    let home = match started {
+        Some(home) => home,
+        None => account_home(&record.account)?,
+    };
+    // A relative folder is relative to where the leader runs.
+    Ok(home.map(|home| record.workspace.join(home)))
+}
+
+/// The `CODEX_HOME` among a process's environment `entries`, `Some(None)` when it is unset.
+/// `None` when the entries are not those of leader run `run`.
+fn home_in(entries: &[OsString], run: &str) -> Option<Option<PathBuf>> {
+    let value = |name: &str| {
+        entries.iter().find_map(|entry| {
+            let (key, value) = entry.to_str()?.split_once('=')?;
+            (key == name).then_some(value)
+        })
+    };
+    (value(leaders::RUN_VAR)? == run).then(|| {
+        value(HOME_VAR)
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn account_home(account: &str) -> anyhow::Result<Option<PathBuf>> {
+    if account == "codex" {
+        return Ok(quota::primary_override("codex"));
+    }
+    let found = accounts::find(account)?
+        .filter(|found| found.service == "codex")
+        .with_context(|| format!("no Codex account named {account}"))?;
+    let dir = found.interactive_dir().context("HOME is not set")?;
+    Ok(Some(dir))
+}
+
+/// The `sessions` folder under the Codex home `home` (see [`codex_home`]), `None` being the CLI's
+/// default folder.
+pub fn sessions_dir(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(Path::to_owned)
+        .or_else(|| quota::default_dir("codex"))
+        .map(|dir| dir.join("sessions"))
 }
 
 /// The Codex thread id of the session this launch started, read from the `session_meta` line
-/// of its rollout under `sessions` (the account's sessions folder, see [`sessions_dir`]).
+/// of its rollout under `sessions` (the leader's sessions folder, see [`sessions_dir`]).
 ///
 /// A rollout binds only when its `payload.cwd` is `cwd` (the leader's working directory) and
 /// its start time is not before `since` (the leader record's `started`); the start comes from
@@ -228,21 +270,6 @@ fn canonical_dir(path: &Path) -> PathBuf {
     roomia_platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// Reads a piped child stream to EOF on a helper thread so a chatty child cannot deadlock
-/// the `try_wait` loop on a full pipe.
-fn drain(pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut pipe = pipe;
-        let _ = pipe.read_to_end(&mut buf);
-        buf
-    })
-}
-
-fn join(handle: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    handle.and_then(|h| h.join().ok()).unwrap_or_default()
-}
-
 /// First non-empty trimmed line of a captured stream, as a string slice.
 fn first_line(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;
@@ -252,7 +279,7 @@ fn first_line(bytes: &[u8]) -> Option<&str> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{ffi::OsStr, fs, os::unix::fs::PermissionsExt, thread, time::Instant};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
@@ -359,6 +386,123 @@ mod tests {
             transport.deliver(&reg, "d", TEXT),
             Err(Error::Ambiguous(_))
         ));
+    }
+
+    #[test]
+    fn timeout_kills_grandchildren_and_does_not_wait_for_their_pipes() {
+        let dir = temp_dir("slow-tree");
+        let pid_file = dir.join("pid");
+        let script = write_script(
+            &dir,
+            "codex",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > {}\nwait\n",
+                pid_file.display()
+            ),
+        );
+        let mut transport = CodexTransport::with_program(&script);
+        transport.timeout = Duration::from_secs(1);
+        let reg = registration("codex", Some(THREAD));
+
+        let started = Instant::now();
+        let outcome = transport.deliver(&reg, "d", TEXT);
+        assert!(matches!(outcome, Err(Error::Ambiguous(_))), "{outcome:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let pid = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while roomia_platform::process::birth(pid).is_some() {
+            assert!(Instant::now() < gone_by, "the grandchild was not killed");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn exited_child_is_judged_by_its_output_while_a_grandchild_holds_the_pipes() {
+        let dir = temp_dir("held-pipes");
+        let reg = registration("codex", Some(THREAD));
+        for (name, line, accepted) in [
+            ("confirmed", "echo 'Queued message 42'", true),
+            ("silent", "true", false),
+        ] {
+            let body = format!("#!/bin/sh\nsleep 15 &\n{line}\n");
+            let transport = CodexTransport::with_program(write_script(&dir, name, &body));
+
+            let started = Instant::now();
+            let outcome = transport.deliver(&reg, "d", TEXT);
+            assert!(started.elapsed() < Duration::from_secs(10));
+            if accepted {
+                assert_eq!(outcome, Ok(Accepted));
+            } else {
+                assert!(matches!(outcome, Err(Error::Ambiguous(_))), "{outcome:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_runs_in_the_registered_codex_home() {
+        let dir = temp_dir("home");
+        let home_file = dir.join("home.txt");
+        let script = write_script(
+            &dir,
+            "codex",
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > {}\necho 'Queued message 42'\n",
+                home_file.display()
+            ),
+        );
+        let mut reg = registration("codex", Some(THREAD));
+        reg.codex_home = Some(dir.join("codex2"));
+
+        let transport = CodexTransport::with_program(&script);
+        assert_eq!(transport.deliver(&reg, "d", TEXT), Ok(Accepted));
+        assert_eq!(
+            fs::read_to_string(&home_file).unwrap(),
+            dir.join("codex2").display().to_string()
+        );
+    }
+
+    #[test]
+    fn home_falls_back_to_the_moved_main_login_then_to_the_default() {
+        let home_of = |home: Option<&Path>, primary: Option<PathBuf>| {
+            let mut cmd = Command::new("codex");
+            set_home(&mut cmd, home, primary);
+            assert!(
+                cmd.get_envs()
+                    .any(|(key, value)| key == "OPENAI_API_KEY" && value.is_none())
+            );
+            cmd.get_envs()
+                .find(|(key, _)| *key == HOME_VAR)
+                .map(|(_, value)| value.map(OsStr::to_owned))
+        };
+        let own = Path::new("/homes/codex2");
+        let moved = PathBuf::from("/homes/main");
+        assert_eq!(
+            home_of(Some(own), Some(moved.clone())),
+            Some(Some(own.into()))
+        );
+        assert_eq!(home_of(None, Some(moved.clone())), Some(Some(moved.into())));
+        assert_eq!(home_of(None, None), Some(None), "CODEX_HOME is removed");
+    }
+
+    #[test]
+    fn leader_home_is_read_only_from_its_own_run() {
+        let entries = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        let started = entries(&["ROOMIA_LEADER_RUN=r1", "CODEX_HOME=/homes/codex2"]);
+        assert_eq!(
+            home_in(&started, "r1"),
+            Some(Some(PathBuf::from("/homes/codex2")))
+        );
+        assert_eq!(home_in(&started, "r2"), None);
+        assert_eq!(
+            home_in(&entries(&["ROOMIA_LEADER_RUN=r1"]), "r1"),
+            Some(None)
+        );
+        assert_eq!(home_in(&[], "r1"), None);
     }
 
     #[test]

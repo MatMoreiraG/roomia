@@ -3,7 +3,7 @@
 //! Owns one `Watcher` per room that has a live leader pane in this window, loads persisted state
 //! with `Watcher::load`, registers a leader only once its `leaders::Record` carries an exact
 //! provider session id (using `Registry::highest_generation + 1` as the monotonic launch
-//! generation and an empty endpoint), revokes by generation on every exit/close path, ticks with
+//! generation, an empty endpoint and a Codex leader's `CODEX_HOME`), revokes by generation on every exit/close path, ticks with
 //! the app's transport set (`CodexTransport` wired; other programs still unanswered), and
 //! reconciles persisted registrations against `leaders::running_for` on app start.
 //!
@@ -17,6 +17,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use anyhow::Result;
@@ -29,7 +30,7 @@ use roomia_core::{
         self, DeliveryRecord, DeliveryState, LEADER_RECIPIENT, Registration, RegistrationError,
         Registry, Transport, Transports, Watcher,
     },
-    wake_codex::CodexTransport,
+    wake_codex::{self, CodexTransport},
 };
 
 use super::existing;
@@ -150,7 +151,7 @@ pub enum BindState {
 
 /// The exact provider session id `record` is bound to: its recorded `session`, or for Codex —
 /// whose record never learns the id of a new session — the thread id found in this launch's
-/// rollout (`wake_codex::find_thread` under the account's sessions folder, matched by the
+/// rollout (`wake_codex::find_thread` under the leader's sessions folder, matched by the
 /// leader's working directory and a start not before the launch).
 fn bound_session_id(record: &leaders::Record) -> Option<String> {
     if let Some(session) = record
@@ -164,8 +165,9 @@ fn bound_session_id(record: &leaders::Record) -> Option<String> {
     if record.program != "codex" {
         return None;
     }
-    let sessions = roomia_core::wake_codex::sessions_dir(&record.account)?;
-    roomia_core::wake_codex::find_thread(&sessions, &record.workspace, record.started)
+    let home = wake_codex::codex_home(record).ok()?;
+    let sessions = wake_codex::sessions_dir(home.as_deref())?;
+    wake_codex::find_thread(&sessions, &record.workspace, record.started)
 }
 
 /// Returns the live leader record belonging to a terminal whose session owns `own_pids`.
@@ -350,7 +352,10 @@ impl WakeHost {
         match decide_registration(room, record, current_generation, watcher.registry()) {
             RegisterAction::WaitForSession | RegisterAction::Superseded => Ok(BindState::Keep),
             RegisterAction::AlreadyRegistered { generation } => Ok(BindState::Bound(generation)),
-            RegisterAction::Register(registration) => {
+            RegisterAction::Register(mut registration) => {
+                if registration.program == "codex" {
+                    registration.codex_home = wake_codex::codex_home(record)?;
+                }
                 let generation = registration.generation;
                 match watcher.register(registration) {
                     Ok(()) => Ok(BindState::Bound(generation)),
@@ -426,6 +431,8 @@ impl WakeHost {
         if !has_watchable_work(watcher) {
             return Ok(Vec::new());
         }
+        // Seen on every poll, also without unread mail: a listener ends as the mail arrives.
+        watcher.held_by_listener(now);
         let watermark = leader_mail::watermark(room)?;
         if !should_run_tick(watcher, watermark) {
             return Ok(Vec::new());
@@ -440,7 +447,10 @@ impl WakeHost {
         now: DateTime<Utc>,
     ) -> Vec<(PathBuf, anyhow::Error)> {
         let mut errors = Vec::new();
+        let started = Instant::now();
         for room in rooms {
+            // A slow delivery in one room must not date the next room's attempt too early.
+            let now = now + started.elapsed();
             if let Err(error) = self.tick_room(room, now) {
                 errors.push((room.clone(), error));
             }
@@ -961,6 +971,8 @@ mod tests {
             active.session_id.as_deref(),
             Some("11111111-2222-3333-4444-555555555555")
         );
+        // Deliveries run in the main login's moved folder, where that thread exists.
+        assert_eq!(active.codex_home.as_deref(), Some(codex_home.path()));
 
         // The record still has no session id, yet generation matching and liveness resolve
         // through the bound thread id: the live leader keeps its registration and the end
