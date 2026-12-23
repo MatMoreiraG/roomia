@@ -558,6 +558,10 @@ fn elapsed_since(
 /// Pure wake delivery planner.
 ///
 /// Reconciles `records` against `watermark` and `registry` without performing any I/O:
+/// - drops `Consumed` and `Failed` records whose watermark is `<= watermark.acknowledged`: their
+///   mail is read, so they can neither cause nor hold back a notice, and
+///   [`Watcher::failure`] does not report them (a record consumed by this call is dropped by the
+///   next one);
 /// - marks `Pending` and `Accepted` records whose watermark is `<= watermark.acknowledged` as
 ///   [`DeliveryState::Consumed`];
 /// - considers only non-revoked [`WakeClass::Persistent`] registrations not owned by Claude's
@@ -586,6 +590,15 @@ pub fn plan(
 ) -> Plan {
     let mut next_records = records.clone();
     let mut deliveries = Vec::new();
+
+    // Drop finished records of mail already read, so `deliveries.json` does not grow for ever.
+    next_records.retain(|key, record| {
+        key.watermark > watermark.acknowledged
+            || !matches!(
+                record.state,
+                DeliveryState::Consumed | DeliveryState::Failed
+            )
+    });
 
     // 1. Any non-terminal record covered by the acknowledged watermark becomes Consumed.
     for record in next_records.values_mut() {
@@ -2039,6 +2052,43 @@ mod tests {
         );
         assert!(!watcher.record(&key3).unwrap().ambiguous);
         assert_eq!(transport.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn prunes_finished_records_of_read_mail_and_keeps_an_unread_failure() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let t0 = base_time();
+        let transport =
+            FakeTransport::with_outcomes([Ok(Accepted), Err(Error::Permanent("refused".into()))]);
+        let mut watcher = Watcher::load(room.path())?;
+        let registration = reg(room.path(), "codex", Some("sess-prune"), 1);
+        watcher.register(registration.clone())?;
+        let key = |watermark| DeliveryKey::for_registration(&registration, watermark);
+        let mail = |unread, acknowledged| Watermark {
+            unread,
+            acknowledged,
+        };
+
+        watcher.tick(t0, mail(Some(1), 0), &transport)?;
+        watcher.tick(t0 + TimeDelta::seconds(1), mail(None, 1), &transport)?;
+        watcher.tick(t0 + TimeDelta::seconds(2), mail(Some(2), 1), &transport)?;
+        let on_disk = read_records(room.path())?;
+        assert!(!on_disk.contains_key(&key(1)), "read mail is pruned");
+        assert_eq!(on_disk[&key(2)].state, DeliveryState::Failed);
+        assert!(watcher.failure(mail(Some(2), 1)).is_some());
+
+        // A failure whose mail is still unread stays when newer mail is tried.
+        watcher.tick(t0 + TimeDelta::seconds(3), mail(Some(3), 1), &transport)?;
+        assert!(watcher.record(&key(2)).is_some());
+        assert_eq!(transport.len(), 3);
+
+        // Once read, the next tick consumes the open record and drops the failed one.
+        watcher.tick(t0 + TimeDelta::seconds(4), mail(None, 3), &transport)?;
+        let on_disk = read_records(room.path())?;
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk[&key(3)].state, DeliveryState::Consumed);
+        assert_eq!(transport.len(), 3);
         Ok(())
     }
 

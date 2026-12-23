@@ -86,6 +86,9 @@
 "plugin_install.scope_net" = "HTTPS para {hosts} · {rpm} requisições/min · {mb} MiB/dia"
 "plugin_install.scope_jobs" = "{agents} · {max_per_day} tarefas/dia"
 
+# Plugin origin adoption dialog
+"plugin_adopt.secrets_in_place" = "Segredos do chaveiro: {count} item(ns) (mantidos em {key}); este plugin pode ler os que declarar"
+
 # Plugin approval dialog
 "plugin_approval.allow_once" = "Permitir uma vez"
 "plugin_approval.deny" = "Negar"
@@ -455,6 +458,8 @@
 "center.unread_suffix" = " · {count} não lidas"
 "center.waiting_for_data" = "aguardando dados"
 "center.waiting_handoff" = "Aguardando a passagem de {account}..."
+"center.wake_failed" = "falha ao acordar"
+"center.wake_failed_tip" = "Há mensagens aguardando e não foi possível acordar o líder: {reason}"
 "center.yes" = "sim"
 
 # Room actions
