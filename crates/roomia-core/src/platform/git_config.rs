@@ -44,7 +44,59 @@ pub(super) struct Found {
 
 /// The files to cover among those the sandbox shows (`shown`). One left as it is gets a notice.
 pub(super) fn to_cover(home: &Path, cover: Cover, shown: impl Fn(&Path) -> bool) -> Vec<Found> {
-    find(home, roots(home))
+    choose(find(home, roots(home)), cover, shown)
+}
+
+/// As [`to_cover`] with [`Cover::UnlessNetwork`], but a file whose secrets the gate can add to
+/// git's requests from outside the sandbox is covered too. The gate runs until every copy of the
+/// returned pipe end is closed.
+#[cfg(target_os = "linux")]
+pub(super) fn to_gate(
+    home: &Path,
+    push: bool,
+    shown: impl Fn(&Path) -> bool,
+) -> (Vec<Found>, Option<io::PipeWriter>) {
+    // The gate must not add a secret from a file this sandbox hides.
+    let mut files = read(home, roots(home));
+    files.retain(|path, _| shown(path));
+    let with = |plans: &[Replaced]| {
+        let found = files.iter().enumerate().filter_map(|(index, (path, config))| {
+            let none = Replaced::new();
+            found(path, config.as_ref(), plans.get(index).unwrap_or(&none))
+        });
+        choose(found.collect(), Cover::UnlessNetwork, |_| true)
+    };
+    let gated = || -> io::Result<Option<(Vec<Replaced>, io::PipeWriter)>> {
+        let needed = |entry: &Entry| entry.is_secret() && entry.is_network();
+        let entries: Vec<&[Entry]> = files
+            .values()
+            .map(|config| {
+                let entries = config.as_ref().map(|config| config.entries.as_slice());
+                entries.unwrap_or_default()
+            })
+            .collect();
+        if !entries.iter().copied().flatten().any(needed) {
+            return Ok(None);
+        }
+        let mut gate = super::git_gate::Gate::open(push)?;
+        let plans = gate.plan(&entries);
+        if gate.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((plans, gate.start()?)))
+    };
+    match gated() {
+        Ok(Some((plans, alive))) => (with(&plans), Some(alive)),
+        Ok(None) => (with(&[]), None),
+        Err(error) => {
+            eprintln!("roomia: the git gate did not start: {error}");
+            (with(&[]), None)
+        }
+    }
+}
+
+fn choose(files: Vec<Found>, cover: Cover, shown: impl Fn(&Path) -> bool) -> Vec<Found> {
+    files
         .into_iter()
         .filter(|file| shown(&file.path))
         .filter(|file| {
@@ -113,10 +165,38 @@ fn roots(home: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// The files with secrets among `roots` and all they include, whether or not the condition of an
-/// `includeIf` holds now: the agent can read the file either way.
+/// The files with secrets among `roots` and all they include.
 fn find(home: &Path, roots: Vec<PathBuf>) -> Vec<Found> {
-    let mut found = BTreeMap::new();
+    let none = Replaced::new();
+    read(home, roots)
+        .iter()
+        .filter_map(|(path, config)| found(path, config.as_ref(), &none))
+        .collect()
+}
+
+/// What to show of a file in place of its secrets, if it has any. `config` is `None` for a file
+/// that can't be parsed.
+fn found(path: &Path, config: Option<&Config>, replaced: &Replaced) -> Option<Found> {
+    let (text, keys, network) = match config {
+        Some(config) => clean(config, replaced),
+        None => {
+            let whole = "the whole file: it can't be parsed".to_owned();
+            (Vec::new(), BTreeSet::from([whole]), false)
+        }
+    };
+    (!keys.is_empty()).then(|| Found {
+        path: path.to_owned(),
+        text,
+        keys,
+        network,
+    })
+}
+
+/// The files of `roots` and all they include, by real path and `None` for one that can't be
+/// parsed, whether or not the condition of an `includeIf` holds now: the agent can read the file
+/// either way.
+fn read(home: &Path, roots: Vec<PathBuf>) -> BTreeMap<PathBuf, Option<Config>> {
+    let mut files = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut queue = VecDeque::from(roots);
     while let Some(path) = queue.pop_front() {
@@ -146,12 +226,7 @@ fn find(home: &Path, roots: Vec<PathBuf>) -> Vec<Found> {
             }
         };
         let Some(config) = bytes.as_deref().and_then(parse) else {
-            found.entry(real.clone()).or_insert(Found {
-                path: real,
-                text: Vec::new(),
-                keys: BTreeSet::from(["the whole file: it can't be parsed".to_owned()]),
-                network: false,
-            });
+            files.entry(real).or_insert(None);
             continue;
         };
         for value in config.entries.iter().filter_map(Entry::include) {
@@ -164,17 +239,9 @@ fn find(home: &Path, roots: Vec<PathBuf>) -> Vec<Found> {
                 ),
             }
         }
-        let (text, keys, network) = clean(&config);
-        if !keys.is_empty() {
-            found.entry(real.clone()).or_insert(Found {
-                path: real,
-                text,
-                keys,
-                network,
-            });
-        }
+        files.entry(real).or_insert(Some(config));
     }
-    found.into_values().collect()
+    files
 }
 
 /// The file an include names, or `None` for the forms only git can resolve.
@@ -187,13 +254,19 @@ fn include_path(home: &Path, dir: &Path, value: &[u8]) -> Option<PathBuf> {
 }
 
 /// The config without its secrets, the keys left out, and whether git uses one of those to reach
-/// a remote. Comments are dropped too: a key that was commented out can still hold a token.
-fn clean(config: &Config) -> (Vec<u8>, BTreeSet<String>, bool) {
+/// a remote. Comments are dropped too: a key that was commented out can still hold a token. The
+/// entries in `replaced` stand in for those at their index, so git doesn't miss the secret.
+fn clean(config: &Config, replaced: &Replaced) -> (Vec<u8>, BTreeSet<String>, bool) {
     let mut keys = BTreeSet::new();
     let mut network = false;
-    let mut kept = Vec::new();
-    for entry in &config.entries {
-        if entry.is_secret() {
+    let mut kept: Vec<&Entry> = Vec::new();
+    for (index, entry) in config.entries.iter().enumerate() {
+        if let Some(new) = replaced.get(&index) {
+            if entry.is_secret() {
+                keys.insert(entry.label());
+            }
+            kept.extend(new);
+        } else if entry.is_secret() {
             keys.insert(entry.label());
             network |= entry.is_network();
         } else {
@@ -280,14 +353,17 @@ fn listed_in(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|item| item == name)
 }
 
+/// Entries to write in place of the one at each index of a file.
+pub(super) type Replaced = BTreeMap<usize, Vec<Entry>>;
+
 /// One `key = value`, its section and key in lower case and its value unescaped.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    section: String,
-    sub: Option<Vec<u8>>,
-    key: String,
+pub(super) struct Entry {
+    pub section: String,
+    pub sub: Option<Vec<u8>>,
+    pub key: String,
     /// `None` for a key alone, which means true.
-    value: Option<Vec<u8>>,
+    pub value: Option<Vec<u8>>,
 }
 
 impl Entry {
@@ -307,12 +383,12 @@ impl Entry {
         format!("{}{sub}.{}", self.section, self.key)
     }
 
-    fn is_network(&self) -> bool {
+    pub(super) fn is_network(&self) -> bool {
         listed_in(NETWORK_SECTIONS, &self.section)
             || (self.section == "core" && matches!(self.key.as_str(), "sshcommand" | "gitproxy"))
     }
 
-    fn is_secret(&self) -> bool {
+    pub(super) fn is_secret(&self) -> bool {
         let lossy = |bytes: &Option<Vec<u8>>| {
             String::from_utf8_lossy(bytes.as_deref().unwrap_or_default()).into_owned()
         };
@@ -350,13 +426,13 @@ impl Entry {
 }
 
 #[derive(Debug, Default)]
-struct Config {
-    entries: Vec<Entry>,
+pub(super) struct Config {
+    pub entries: Vec<Entry>,
     comments: Vec<Vec<u8>>,
 }
 
 /// Reads a config as git does, or `None` where git would report a bad line.
-fn parse(bytes: &[u8]) -> Option<Config> {
+pub(super) fn parse(bytes: &[u8]) -> Option<Config> {
     if bytes.contains(&0) {
         return None;
     }
@@ -631,7 +707,7 @@ Lovelace ; the author
         let all = listed(&config);
         assert_eq!(all, git_lists(CONFIG.as_bytes())?);
 
-        let (text, keys, network) = clean(&config);
+        let (text, keys, network) = clean(&config, &Replaced::new());
         let kept: Vec<_> = all.into_iter().filter(|e| !e.contains("FAKE")).collect();
         assert_eq!(git_lists(&text)?, kept);
         assert_eq!(listed(&parse(&text).unwrap()), kept);

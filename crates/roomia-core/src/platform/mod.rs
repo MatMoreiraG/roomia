@@ -12,6 +12,8 @@ pub use roomia_platform as os;
 #[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
 mod git_config;
 #[cfg(target_os = "linux")]
+mod git_gate;
+#[cfg(target_os = "linux")]
 pub(crate) mod keyring;
 #[cfg(target_os = "linux")]
 pub mod linux;
