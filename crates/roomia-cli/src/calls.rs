@@ -1,4 +1,4 @@
-use std::{io::Write, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, io::Write, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -20,7 +20,10 @@ use roomia_core::{
     roles::{self, EditScope, Role},
     room::Room,
     route::{ConversationOnLimit, Settings, Tier, infer_tier},
-    settings::{ApprovalTimeout, CallDefault, Settings as GeneralSettings, SettingsFile},
+    settings::{
+        AboveDefault, AboveModes, ApprovalTimeout, CallDefault, Settings as GeneralSettings,
+        SettingsFile,
+    },
     workspace::{self, LeftoverState},
 };
 use serde_json::{Value, json};
@@ -877,6 +880,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         total,
         primary_quota: _,
         shell,
+        above_reasons,
     } = planned;
     if let Some(dry) = &mut dry
         && (options.mcp || (cx.detached && options.interactive))
@@ -924,6 +928,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         &first_name,
         options,
         shell,
+        above_reasons,
         background,
         warnings,
         &displayed_warnings,
@@ -1178,6 +1183,8 @@ struct PlannedAttempts {
     primary_quota: Option<Quota>,
     /// What the expected_shell rule did to the primary attempt.
     shell: ShellNote,
+    /// The primary's reasons for going above a default, by kind.
+    above_reasons: BTreeMap<String, String>,
 }
 
 /// Only an Ask override needs a model_reason and an approval card. An effort above the
@@ -1202,6 +1209,87 @@ fn check_model_permissions(
             check_call_default(account, default, model, effort, model_reason)
         }
     }
+}
+
+/// Whether a call above a default still needs the approval card: not when the default is fixed
+/// (refused before this is asked) or when its mode takes the written reason.
+fn needs_card(mode: AboveDefault, reason: Option<&str>) -> bool {
+    match mode {
+        AboveDefault::Deny => false,
+        AboveDefault::Ask => true,
+        AboveDefault::Reason => reason.and_then(clean_model_reason).is_none(),
+    }
+}
+
+/// The refusal of a call above a default whose mode is `deny`.
+fn fixed_refusal(agent: &str, kind: &str, what: String) -> String {
+    format!(
+        "{agent}: {what}, and above_default {kind} is deny for it in settings.json: the default is \
+         fixed, so no reason or approval changes it. Call it within the default."
+    )
+}
+
+/// Refuses a model off the account's default when the model kind is `deny`. A model the user
+/// marked Direct or listed in `approved_models` is already allowed.
+fn refuse_fixed_model(
+    settings: &GeneralSettings,
+    modes: AboveModes,
+    agent: &str,
+    account: &str,
+    default: Option<&CallDefault>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<()> {
+    if modes.model == AboveDefault::Deny
+        && matches!(
+            model_verdict(settings, account, default, model, effort),
+            CallVerdict::Ask { .. }
+        )
+        && let Some(diff) = check_call_default(account, default, model, None, Some("deny"))?
+        && let (Some(want), Some(got)) = (diff.default_model, diff.requested_model)
+    {
+        anyhow::bail!(fixed_refusal(
+            agent,
+            "model",
+            format!("model {got} is not the default model {want}")
+        ));
+    }
+    Ok(())
+}
+
+/// The first of the role, effort and time limit the call goes above whose mode is `deny`.
+fn refused_above(
+    agent: &str,
+    modes: AboveModes,
+    grant: Option<&roles::Grant>,
+    effort: Option<&EffortAbove>,
+    caps: Option<&CapsAbove>,
+) -> Option<String> {
+    if modes.role == AboveDefault::Deny
+        && let Some(grant) = grant
+        && let Some(ceiling) = grant.above
+    {
+        let what = format!("role {} is above its highest role {ceiling}", grant.role);
+        return Some(fixed_refusal(agent, "role", what));
+    }
+    if modes.effort == AboveDefault::Deny
+        && let Some(EffortAbove { default, requested }) = effort
+    {
+        let what = format!("effort {requested} is above its default effort {default}");
+        return Some(fixed_refusal(agent, "effort", what));
+    }
+    if modes.caps == AboveDefault::Deny
+        && let Some(above) = caps
+    {
+        let what = format!(
+            "timeout {} is above the {} role's default time limit {}",
+            above.requested_text(),
+            above.role,
+            above.limit_text()
+        );
+        return Some(fixed_refusal(agent, "caps", what));
+    }
+    None
 }
 
 /// Build one attempt per agent that may take the call. The primary's refusals are the call's;
@@ -1246,6 +1334,7 @@ fn plan_attempts(
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
     let mut primary_shell = ShellNote::default();
+    let mut above_reasons = BTreeMap::new();
     let mut ordinary = 0;
     let model_reason = options.model_reason.as_deref().and_then(clean_model_reason);
     let fallback;
@@ -1291,19 +1380,35 @@ fn plan_attempts(
             .filter(|level| !ignores_effort(adapter, config.model.as_deref(), level))
             .or_else(|| preset_effort.map(Effort::name));
         let effort_above = effort_above_default(default.as_ref(), requested_effort);
+        let modes = general.above_modes(instance.name(), instance.account_name());
         // A fallback has no card of its own, so one that would need an effort approval is left
         // out, as a fallback that fails the model check is.
-        if index != 0 && effort_above.is_some() {
+        if index != 0
+            && effort_above.is_some()
+            && (modes.effort == AboveDefault::Deny
+                || needs_card(modes.effort, options.effort_reason.as_deref()))
+        {
             continue;
         }
-        let call_default_diff = match check_model_permissions(
+        let call_default_diff = match refuse_fixed_model(
             general,
+            modes,
+            instance.name(),
             instance.account_name(),
             default.as_ref(),
             options.model.as_deref(),
             requested_effort,
-            model_reason.as_deref(),
-        ) {
+        )
+        .and_then(|()| {
+            check_model_permissions(
+                general,
+                instance.account_name(),
+                default.as_ref(),
+                options.model.as_deref(),
+                requested_effort,
+                model_reason.as_deref(),
+            )
+        }) {
             Ok(diff) => diff,
             Err(error) => {
                 if index != 0 {
@@ -1348,8 +1453,28 @@ fn plan_attempts(
         });
         // A fallback has no card of its own, so one that would need a caps approval is left out,
         // as a fallback that fails the model or effort check is.
-        if index != 0 && caps_above.is_some() {
+        if index != 0
+            && caps_above.is_some()
+            && (modes.caps == AboveDefault::Deny
+                || needs_card(modes.caps, options.caps_reason.as_deref()))
+        {
             continue;
+        }
+        // Refused before the quota card, so the user is not asked about a call that cannot run.
+        if let Some(refusal) = refused_above(
+            instance.name(),
+            modes,
+            grant.as_ref(),
+            effort_above.as_ref(),
+            caps_above.as_ref(),
+        ) {
+            if index != 0 {
+                continue;
+            }
+            match dry.as_mut() {
+                Some(dry) => dry.refuse(&anyhow::anyhow!(refusal)),
+                None => anyhow::bail!(refusal),
+            }
         }
         let fallback_quota = (index != 0 && read_ahead(instance)).then(|| {
             instance.quota_for_call(
@@ -1407,19 +1532,23 @@ fn plan_attempts(
         };
         // Asked last, so the user is not asked about a call that something else refuses.
         if let Some(ceiling) = grant.above {
-            approve_role(
-                room,
-                instance,
-                grant.role,
-                ceiling,
-                task,
-                options,
-                dry.as_mut(),
-                general.approvals.timeout(call_approval::Kind::Role),
-            )?;
+            if needs_card(modes.role, options.role_reason.as_deref()) {
+                approve_role(
+                    room,
+                    instance,
+                    grant.role,
+                    ceiling,
+                    task,
+                    options,
+                    dry.as_mut(),
+                    general.approvals.timeout(call_approval::Kind::Role),
+                )?;
+            }
             config.role_approved = true;
         }
-        if let Some(above) = &effort_above {
+        if let Some(above) = &effort_above
+            && needs_card(modes.effort, options.effort_reason.as_deref())
+        {
             approve_effort(
                 room,
                 instance,
@@ -1430,7 +1559,9 @@ fn plan_attempts(
                 general.approvals.timeout(call_approval::Kind::Effort),
             )?;
         }
-        if let Some(above) = &caps_above {
+        if let Some(above) = &caps_above
+            && needs_card(modes.caps, options.caps_reason.as_deref())
+        {
             approve_caps(
                 room,
                 instance,
@@ -1441,9 +1572,22 @@ fn plan_attempts(
                 general.approvals.timeout(call_approval::Kind::Caps),
             )?;
         }
+        // The reasons that took the call above a default are kept with the job.
+        if index == 0 {
+            for (kind, above, reason) in [
+                ("role", grant.above.is_some(), &options.role_reason),
+                ("effort", effort_above.is_some(), &options.effort_reason),
+                ("caps", caps_above.is_some(), &options.caps_reason),
+            ] {
+                if above && let Some(reason) = reason.as_deref().and_then(clean_model_reason) {
+                    above_reasons.insert(kind.to_owned(), reason);
+                }
+            }
+        }
         if index == 0
             && let Some(diff) = &call_default_diff
             && let Some(reason) = model_reason.as_deref()
+            && !(modes.model == AboveDefault::Reason && diff.default_model.is_some())
         {
             approve_call_default(
                 room,
@@ -1484,6 +1628,7 @@ fn plan_attempts(
         total,
         primary_quota,
         shell: primary_shell,
+        above_reasons,
     })
 }
 
@@ -2033,6 +2178,7 @@ fn start_job(
     first_name: &str,
     options: Options,
     shell: ShellNote,
+    above_reasons: BTreeMap<String, String>,
     background: bool,
     warnings: Vec<String>,
     displayed_warnings: &[String],
@@ -2089,6 +2235,7 @@ fn start_job(
         plan_task,
         outside_plan_reason,
         model_reason,
+        above_default_reasons: above_reasons,
         warnings,
         paths: options.paths,
         access: options.access.clone(),

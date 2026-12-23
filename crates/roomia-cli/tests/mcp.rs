@@ -1133,6 +1133,126 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     Ok(())
 }
 
+/// `above_default` in settings.json: `deny` refuses and `reason` runs on the written reason,
+/// both without a card. `ask`, the default, is covered by the tests of each card above.
+#[test]
+fn above_default_modes_deny_or_take_the_written_reason() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 10\n")?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\nrole = 'intern'\nmodels = ['default-model', 'other-model']\n",
+    )?;
+    let settings = |mode: Value| -> Result<()> {
+        let config = dir.path().join(".config/roomia");
+        fs::create_dir_all(&config)?;
+        fs::write(
+            config.join("settings.json"),
+            json!({
+                "call_defaults": {"codex": {"model": "default-model", "effort": "low"}},
+                "above_default": {"codex": mode},
+            })
+            .to_string(),
+        )?;
+        Ok(())
+    };
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"fixture"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )?;
+    roomia_core::make_test_program(&fake)?;
+    let mcp = |name, args| -> Result<Value> {
+        Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    let base = json!({
+        "plan": "none", "reason": OUTSIDE_REASON, "agent": "codex",
+        "role": "intern", "task": "Review the patch",
+    });
+    let with = |extra: &Value| {
+        let mut args = base.clone();
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+    let above = [
+        (
+            "model",
+            json!({"model": "other-model", "model_reason": "Needs it."}),
+        ),
+        (
+            "effort",
+            json!({"effort": "medium", "effort_reason": "Needs depth."}),
+        ),
+        (
+            "role",
+            json!({"role": "junior", "role_reason": "Needs to edit."}),
+        ),
+        // Above both the intern and the junior limit.
+        (
+            "caps",
+            json!({"timeout": "90m", "caps_reason": "The log is large."}),
+        ),
+    ];
+
+    settings(json!({"model": "deny", "effort": "deny", "role": "deny", "caps": "deny"}))?;
+    for (kind, extra) in &above {
+        let refusal = mcp("call_agent", with(extra))?;
+        assert_eq!(refusal["result"]["isError"], true, "{kind}");
+        let expected = format!("above_default {kind} is deny");
+        assert!(
+            content(&refusal).contains(&expected),
+            "{}",
+            content(&refusal)
+        );
+        let mut dry = with(extra);
+        dry["dry_run"] = true.into();
+        let preview = data(&mcp("call_agent", dry)?);
+        assert!(
+            preview["refusals"].to_string().contains(&expected),
+            "{preview}"
+        );
+        assert_eq!(preview["asks"], json!([]), "{preview}");
+    }
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
+    // The defaults themselves are never refused.
+    data(&mcp("call_agent", base.clone())?);
+
+    settings(json!({"model": "reason", "effort": "reason", "role": "reason", "caps": "reason"}))?;
+    let mut missing = base.clone();
+    missing["effort"] = "medium".into();
+    let refusal = mcp("call_agent", missing)?;
+    assert!(
+        content(&refusal).contains("Add an effort_reason"),
+        "{}",
+        content(&refusal)
+    );
+    let mut all = base.clone();
+    for (_, extra) in &above {
+        all.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+    }
+    let started = data(&mcp("call_agent", all)?);
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    let status = data(&mcp("job_status", json!({"id": started["id"]}))?);
+    assert_eq!(status["model_reason"], "Needs it.", "{status}");
+    assert_eq!(
+        status["above_default_reasons"],
+        json!({"effort": "Needs depth.", "role": "Needs to edit.", "caps": "The log is large."}),
+        "{status}"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 #[cfg_attr(

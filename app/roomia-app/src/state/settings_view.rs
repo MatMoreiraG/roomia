@@ -36,9 +36,9 @@ use roomia_core::{
     room::Room,
     route, sandbox_ack,
     settings::{
-        self, APPEARANCE, Applies, CALL_DEFAULT_FIELDS, DEBUG_FIELDS, ICON_AGENTS, ICON_STYLES,
-        ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row, RowKind, SaveError, Settings,
-        SettingsFile, THEME_FILE_KEY, TomlFile,
+        self, ABOVE_DEFAULT_FIELDS, APPEARANCE, Applies, CALL_DEFAULT_FIELDS, DEBUG_FIELDS,
+        ICON_AGENTS, ICON_STYLES, ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row, RowKind,
+        SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
     },
     trust,
 };
@@ -2490,6 +2490,18 @@ fn read_routing_with(
                 })
                 .collect();
 
+            rows.extend(ABOVE_DEFAULT_FIELDS.iter().map(|field| {
+                let kind = field.key.strip_prefix("above_default.").unwrap_or_default();
+                let key = format!("above_default.{name}.{kind}");
+                let saved = settings_file
+                    .as_ref()
+                    .and_then(|file| file.explicit(&key))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(field.default)
+                    .to_owned();
+                MiscRow::plain(*field, key, saved, settings_file.is_some())
+            }));
+
             if let Some(settings) = &routing_settings {
                 let adapter = settings.adapter(&name);
                 let fields = table
@@ -2891,7 +2903,9 @@ impl MiscAction {
                 if self.key == settings::OPENCODE_MODELS_KEY {
                     return self.save_model_rows(settings_file.as_deref(), keep_mine);
                 }
-                if self.key.starts_with("call_defaults.") {
+                if self.key.starts_with("call_defaults.")
+                    || self.key.starts_with("above_default.")
+                {
                     if let Some(menu) = page.row(&self.key).and_then(|row| row.effort.as_ref())
                         && menu.model.is_some()
                     {
@@ -3810,6 +3824,18 @@ mod tests {
             }
         );
 
+        // The mode above a default shows `ask` until the file says otherwise, and saves.
+        let page = read_routing_with(None, Some(&settings_path), &registered, &no_models)?;
+        let mode = routing_row(&page, "above_default.claude2.effort").unwrap();
+        assert_eq!(mode.value, "ask");
+        MiscAction::from_text(MiscTab::Routing, &mode.key, mode.field, "deny")?
+            .run(&page, false)?;
+        let saved = settings::SettingsFile::load(&settings_path)?;
+        assert_eq!(
+            saved.settings().above_modes("claude2", "claude2").effort,
+            settings::AboveDefault::Deny
+        );
+
         // Clearing a field with empty text unsets it.
         let page = read_routing_with(None, Some(&settings_path), &registered, &no_models)?;
         let clear_model = MiscAction::from_text(
@@ -4377,18 +4403,23 @@ mod tests {
         let before: usize = page
             .groups
             .iter()
-            .map(|group| CALL_DEFAULT_FIELDS.len() + routing_fields(&group.name).count())
+            .map(|group| {
+                CALL_DEFAULT_FIELDS.len()
+                    + ABOVE_DEFAULT_FIELDS.len()
+                    + routing_fields(&group.name).count()
+            })
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
         assert_eq!(room.rows.len(), 55);
         // 151 before the effort dropdown, which claude and codex now show without the key.
-        // 284 = 8 accounts * (3 call_defaults rows + routing rows); approved_models is advanced.
-        assert_eq!((before, after), (284, 153));
+        // 316 = 8 accounts * (3 call_defaults rows + 4 above_default rows + routing rows);
+        // approved_models is advanced.
+        assert_eq!((before, after), (316, 185));
         // Claude and Codex each previously had 33 routing rows and two call-default rows.
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
             assert_eq!(2 + routing_fields(name).count(), 35);
-            assert_eq!(group.rows.len(), 19, "{name}");
+            assert_eq!(group.rows.len(), 23, "{name}");
         }
         Ok(())
     }

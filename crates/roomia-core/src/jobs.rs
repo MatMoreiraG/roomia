@@ -329,6 +329,9 @@ pub(crate) struct Job {
     outside_ack: Option<crate::landed_outside::Acknowledgement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_reason: Option<String>,
+    /// The reasons that took the call above a default, by kind (`role`, `effort`, `caps`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    above_default_reasons: BTreeMap<String, String>,
     /// The row of the account's default model list this call took, naming no model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_row: Option<ModelRow>,
@@ -822,6 +825,7 @@ impl Job {
             outside_plan_reason: None,
             outside_ack: None,
             model_reason: None,
+            above_default_reasons: BTreeMap::new(),
             model_row: config.model_row,
             parent_session: None,
             paths: Vec::new(),
@@ -1577,6 +1581,8 @@ pub struct Submission {
     pub plan_task: Option<TaskRef>,
     pub outside_plan_reason: Option<String>,
     pub model_reason: Option<String>,
+    /// The reasons that took the call above a default, by kind.
+    pub above_default_reasons: BTreeMap<String, String>,
     pub warnings: Vec<String>,
     pub paths: Vec<String>,
     /// The file access the call declared (#227), already validated against the workspace.
@@ -3187,6 +3193,7 @@ impl Jobs {
             outside_plan_reason: None,
             outside_ack: None,
             model_reason: None,
+            above_default_reasons: BTreeMap::new(),
             model_row: None,
             parent_session: None,
             paths: Vec::new(),
@@ -3306,6 +3313,7 @@ impl Jobs {
         job.decision = submission.decision;
         job.outside_plan_reason = submission.outside_plan_reason;
         job.model_reason = submission.model_reason;
+        job.above_default_reasons = submission.above_default_reasons;
         job.warnings = submission.warnings;
         job.expected_shell = submission.shell.expected_shell;
         job.shell_free = submission.shell.shell_free;
@@ -6474,6 +6482,7 @@ impl Jobs {
             "reason": job.outside_plan_reason,
             "outside_plan_reason": job.outside_plan_reason,
             "model_reason": job.model_reason,
+            "above_default_reasons": job.above_default_reasons,
             "parent_session": job.parent_session,
             "merge": job.merge, "merge_seconds": job.merge_seconds,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
