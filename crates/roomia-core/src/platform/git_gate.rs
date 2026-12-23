@@ -6,7 +6,7 @@
 //! Nothing here prints a value.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     process::{Child, Stdio},
@@ -234,6 +234,89 @@ fn headers_for<'a>(rules: &'a [HeaderRule], origin: &str, repo: &str) -> Vec<&'a
     headers
 }
 
+/// The starts of the URLs with a user name that a header for `origin` applies to, each with its
+/// path on the server. Git compares `insteadOf` with a URL as it is written, so the rewrite for
+/// `https://host/` misses `https://org@host/…`. The user name isn't sent on: git itself uses it
+/// only to ask for a password. Outside the headers' paths git still does that, without the gate.
+///
+/// `None` when a remote would lose its header or its login: one with a password, which is never
+/// rewritten, one the gate can't read, or one at the very path of a header, where a rewrite would
+/// also catch the repositories whose names only start the same.
+fn named_urls(
+    rules: &[HeaderRule],
+    origin: &str,
+    own: &[Entry],
+    others: &[&Entry],
+) -> Option<BTreeMap<String, String>> {
+    let scopes: BTreeSet<&str> = rules
+        .iter()
+        .filter(|rule| rule.value.is_some())
+        .filter_map(|rule| rule.scope.as_ref())
+        .filter(|scope| scope.origin == origin)
+        .map(|scope| scope.path.strip_suffix('/').unwrap_or(&scope.path))
+        .collect();
+    let applies = |rule: &Entry, text: &str| {
+        rule.section == "url" && rule.key == "insteadof" && text.starts_with(&value_of(rule))
+    };
+    let mut urls: BTreeMap<String, String> = BTreeMap::new();
+    for entry in own.iter().chain(others.iter().copied()) {
+        let is_remote = matches!(entry.section.as_str(), "remote" | "submodule" | "branch");
+        for (text, is_remote) in [(&entry.sub, false), (&entry.value, is_remote)] {
+            let text = String::from_utf8_lossy(text.as_deref().unwrap_or_default());
+            let Some(rest) = text.strip_prefix("https://") else {
+                continue;
+            };
+            let authority = rest.split('/').next().unwrap_or_default();
+            let Some((_, host)) = authority.rsplit_once('@') else {
+                continue;
+            };
+            let host = host.to_ascii_lowercase();
+            let host = host.strip_suffix(":443").unwrap_or(&host);
+            // A rule of the user's for the URL already says where it goes.
+            if origin.strip_prefix("https://") != Some(host)
+                || own.iter().any(|rule| applies(rule, &text))
+            {
+                continue;
+            }
+            let Some(url) = Url::parse(text.as_bytes()) else {
+                if is_remote {
+                    return None;
+                }
+                continue;
+            };
+            let has_header = !headers_for(rules, origin, &url.path).is_empty();
+            if url.password.is_some() {
+                if is_remote && has_header {
+                    return None;
+                }
+                continue;
+            }
+            let is_below = |scope: &&str| {
+                let rest = url.path.strip_prefix(*scope);
+                rest.is_some_and(|rest| rest.starts_with('/'))
+            };
+            if is_remote && has_header != scopes.iter().any(is_below) {
+                return None;
+            }
+            for scope in &scopes {
+                let start = format!("https://{authority}{scope}/");
+                if own.iter().any(|rule| applies(rule, &start)) {
+                    continue;
+                }
+                // In another file, which may not apply where this one does.
+                if others.iter().any(|rule| applies(rule, &start)) {
+                    if is_remote {
+                        return None;
+                    }
+                    continue;
+                }
+                urls.insert(start, format!("{scope}/"));
+            }
+        }
+    }
+    Some(urls)
+}
+
 fn is_header(entry: &Entry) -> bool {
     entry.section == "http" && entry.key == "extraheader"
 }
@@ -316,7 +399,7 @@ fn base64(bytes: &[u8]) -> String {
 /// A gate that listens but does not answer yet.
 pub(super) struct Gate {
     listener: TcpListener,
-    /// Whether the host has the curl the routes need.
+    /// Whether routes are wanted and the host has the curl they need.
     curl: bool,
     shared: Shared,
 }
@@ -331,12 +414,14 @@ struct Shared {
 }
 
 impl Gate {
-    pub(super) fn open(push: bool) -> io::Result<Self> {
+    /// Without `urls` it serves only proxies.
+    pub(super) fn open(push: bool, urls: bool) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let mut random = [0; 32];
         roomia_platform::random::fill(&mut random)?;
+        let curl = programs::command("curl");
         Ok(Self {
-            curl: std::path::Path::new(programs::command("curl").get_program()).is_file(),
+            curl: urls && std::path::Path::new(curl.get_program()).is_file(),
             shared: Shared {
                 address: listener.local_addr()?,
                 token: random.iter().map(|byte| format!("{byte:02x}")).collect(),
@@ -352,9 +437,14 @@ impl Gate {
         self.shared.routes.is_empty() && self.shared.proxies.is_empty()
     }
 
+    pub(super) fn has_routes(&self) -> bool {
+        !self.shared.routes.is_empty()
+    }
+
     /// For each config file, the entries that send git to the gate in place of those with a
     /// secret. A file gets none when it holds a secret for the network that the gate can't add.
-    pub(super) fn plan(&mut self, files: &[&[Entry]]) -> Vec<Replaced> {
+    /// `repo` is the workspace's own config: only its URLs and rewrites count.
+    pub(super) fn plan(&mut self, files: &[&[Entry]], repo: &[Entry]) -> Vec<Replaced> {
         let plain = self.curl && files.iter().copied().flatten().all(is_plain);
         let mut plans = Vec::new();
         for (index, entries) in files.iter().enumerate() {
@@ -364,14 +454,21 @@ impl Gate {
                 .filter(|(other, _)| *other != index)
                 .flat_map(|(_, entries)| entries.iter())
                 .collect();
-            plans.push(self.plan_file(entries, &others, plain).unwrap_or_default());
+            let plan = self.plan_file(entries, &others, repo, plain);
+            plans.push(plan.unwrap_or_default());
         }
         plans
     }
 
     /// An included file may not apply everywhere, so what the gate adds for one file never
     /// depends on `others`: where they would matter, the file is left alone.
-    fn plan_file(&mut self, entries: &[Entry], others: &[&Entry], plain: bool) -> Option<Replaced> {
+    fn plan_file(
+        &mut self,
+        entries: &[Entry],
+        others: &[&Entry],
+        repo: &[Entry],
+        plain: bool,
+    ) -> Option<Replaced> {
         let needed = |entry: &Entry| entry.is_secret() && entry.is_network();
         if !entries.iter().any(needed) {
             return None;
@@ -440,6 +537,7 @@ impl Gate {
         }
 
         let every = || entries.iter().chain(others.iter().copied());
+        let elsewhere: Vec<&Entry> = others.iter().copied().chain(repo).collect();
         for origin in &origins {
             // With the slash, so `https://host.evil` is not taken for `https://host`.
             let prefix = format!("{origin}/");
@@ -449,8 +547,10 @@ impl Gate {
             };
             // Git applies one rewrite, the longest: a rule of the user's for the same URLs would
             // win over the gate's, or lose to it.
-            if every().any(|entry| is_rewrite(entry) && prefix.starts_with(&value_of(entry)))
-                || others.iter().any(|entry| leads_here(entry))
+            if every()
+                .chain(repo)
+                .any(|entry| is_rewrite(entry) && prefix.starts_with(&value_of(entry)))
+                || elsewhere.iter().any(|entry| leads_here(entry))
             {
                 return None;
             }
@@ -458,8 +558,16 @@ impl Gate {
                 rule.value.is_some() && rule.scope.as_ref().is_some_and(|s| s.origin == **origin)
             })?;
             let number = shared.routes.len() + routes.len();
-            let new = rewrite(number, "/", "insteadof", prefix.into_bytes());
-            replaced.entry(first.index).or_default().push(new);
+            let mut new = vec![rewrite(number, "/", "insteadof", prefix.into_bytes())];
+            for (start, path) in named_urls(&headers, origin, entries, &elsewhere)? {
+                let named = rewrite(number, &path, "insteadof", start.into_bytes());
+                // Some hosts take a token as the user name.
+                if named.is_secret() {
+                    return None;
+                }
+                new.push(named);
+            }
+            replaced.entry(first.index).or_default().extend(new);
             routes.push(Route {
                 origin: (*origin).to_owned(),
                 prefix: String::new(),
@@ -1036,12 +1144,25 @@ mod tests {
     /// The gate for config files with these texts (every secret in them is made up), and whether
     /// it serves each.
     fn plan(push: bool, texts: &[&str]) -> (Gate, Vec<Replaced>) {
+        plan_in("", push, texts)
+    }
+
+    /// As [`plan`], in a workspace whose own config is `repo`.
+    fn plan_in(repo: &str, push: bool, texts: &[&str]) -> (Gate, Vec<Replaced>) {
         let files: Vec<_> = texts.iter().map(|text| entries(text)).collect();
         let files: Vec<&[Entry]> = files.iter().map(Vec::as_slice).collect();
-        let mut gate = Gate::open(push).unwrap();
+        let mut gate = Gate::open(push, true).unwrap();
         gate.curl = true;
-        let plans = gate.plan(&files);
+        let plans = gate.plan(&files, &entries(repo));
         (gate, plans)
+    }
+
+    /// The URLs a file's plan sends to the gate.
+    fn rewritten(plan: &Replaced) -> Vec<String> {
+        let new = plan.values().flatten();
+        new.filter(|entry| is_rewrite(entry))
+            .map(value_of)
+            .collect()
     }
 
     fn served(texts: &[&str]) -> Vec<bool> {
@@ -1140,6 +1261,95 @@ mod tests {
         let base = format!("http://{}/0/", gate.shared.address);
         assert_eq!(plans[0][&1][0].sub, Some(base.into_bytes()));
         assert!(options(&gate, "/0/team/a").unwrap().contains("FAKE"));
+    }
+
+    #[test]
+    fn a_url_with_a_user_name_goes_through_the_gate_too() {
+        const HOST: &str = "https://git.example.invalid/";
+        let repo = "[remote \"o\"]\nurl = https://Org@Git.example.invalid:443/team/a.git\n";
+        let (gate, plans) = plan_in(repo, true, &[TEAM]);
+        // As the remote writes it, and only where the header applies.
+        let named = "https://Org@Git.example.invalid:443/team/";
+        assert_eq!(rewritten(&plans[0]), [HOST, named]);
+        let base = format!("http://{}/0/team/", gate.shared.address);
+        assert_eq!(plans[0][&0][1].sub, Some(base.into_bytes()));
+        let sent = options(&gate, "/0/team/a.git").unwrap();
+        assert!(sent.contains("X-Token: FAKE"), "{sent}");
+        assert!(!sent.contains("Org"), "{sent}");
+
+        // A name in the user's own files, the one with the header or another.
+        let ada = "[remote \"o\"]\npushurl = https://ada@git.example.invalid/team/b\n";
+        let named = "https://ada@git.example.invalid/team/";
+        let (_, plans) = plan(true, &[&format!("{TEAM}{ada}")]);
+        assert_eq!(rewritten(&plans[0]), [HOST, named]);
+        let (_, plans) = plan(true, &[TEAM, ada]);
+        assert_eq!(rewritten(&plans[0]), [HOST, named]);
+
+        // A header for the whole host.
+        let whole = "[http \"https://h.invalid\"]\nextraHeader = X: FAKE\n";
+        let repo = "[remote \"o\"]\nurl = https://ada@h.invalid/a\n";
+        let (_, plans) = plan_in(repo, true, &[whole]);
+        let expected = ["https://h.invalid/", "https://ada@h.invalid/"];
+        assert_eq!(rewritten(&plans[0]), expected);
+
+        // The user's own rule for the name stays the only one.
+        let rule = "[url \"https://git.example.invalid/\"]\n\
+                    insteadOf = https://ada@git.example.invalid/\n";
+        let (_, plans) = plan_in(ada, true, &[&format!("{TEAM}{rule}")]);
+        let expected = [HOST, "https://ada@git.example.invalid/"];
+        assert_eq!(rewritten(&plans[0]), expected);
+
+        // Another host's name is no concern of the gate's.
+        let repo = "[remote \"o\"]\nurl = https://ada@other.invalid/team/a\n";
+        let (_, plans) = plan_in(repo, true, &[TEAM]);
+        assert_eq!(rewritten(&plans[0]), [HOST]);
+    }
+
+    #[test]
+    fn a_url_with_a_password_is_never_rewritten_or_stored() {
+        let remote = |url: &str| format!("[remote \"o\"]\nurl = {url}\n");
+        // It needs the header as well, so the file stays as it was.
+        let repo = remote("https://ada:PASS@git.example.invalid/team/a");
+        let (gate, plans) = plan_in(&repo, true, &[TEAM]);
+        assert!(plans[0].is_empty() && gate.is_empty());
+        // Without a header git reaches it as before.
+        let repo = remote("https://ada:PASS@git.example.invalid/other/a");
+        let (gate, plans) = plan_in(&repo, true, &[TEAM]);
+        assert_eq!(rewritten(&plans[0]), ["https://git.example.invalid/"]);
+        let mut texts = vec![
+            format!("{:?}", gate.shared.routes),
+            options(&gate, "/0/team/a").unwrap(),
+        ];
+        for entry in plans[0].values().flatten() {
+            let sub = entry.sub.as_deref().unwrap_or_default();
+            texts.push(String::from_utf8_lossy(sub).into_owned());
+            texts.push(value_of(entry));
+        }
+        for text in texts {
+            assert!(!text.contains("PASS") && !text.contains("ada"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_remote_the_gate_would_break_leaves_the_file_as_it_is() {
+        for repo in [
+            // A token as the user name.
+            "[remote \"o\"]\nurl = https://FAKE0123456789abcdef@git.example.invalid/team/a",
+            // A rewrite for it would also catch `/team-b`, which has no header.
+            "[remote \"o\"]\nurl = https://ada@git.example.invalid/team",
+            "[remote \"o\"]\nurl = https://ada@git.example.invalid/team/../a",
+            // Git applies one rewrite, so what this one makes would miss the gate.
+            "[url \"https://ada@git.example.invalid/\"]\ninsteadOf = \"ex:\"",
+        ] {
+            let (gate, plans) = plan_in(repo, true, &[TEAM]);
+            assert!(plans[0].is_empty() && gate.is_empty(), "{repo}");
+        }
+        // Outside the header's path git asks for this login itself, so it doesn't go to the gate.
+        let repo = "[remote \"o\"]\nurl = https://ada@git.example.invalid/teamwork/a";
+        let (_, plans) = plan_in(repo, true, &[TEAM]);
+        let urls = rewritten(&plans[0]);
+        let remote = "https://ada@git.example.invalid/teamwork/a";
+        assert!(!urls.is_empty() && !urls.iter().any(|url| remote.starts_with(url)));
     }
 
     #[test]
@@ -1283,9 +1493,10 @@ mod tests {
         let home = tempfile::tempdir()?;
         let config = format!("[http]\nproxy = ada:FAKE@127.0.0.1:{port}\n");
         std::fs::write(home.path().join(".gitconfig"), config)?;
-        let (files, alive) = git_config::to_gate(home.path(), true, |_| true);
-        let alive = alive.context("the gate runs")?;
-        let text = String::from_utf8(files[0].text.clone())?;
+        let gated = git_config::to_gate(home.path(), home.path(), true, true, |_| true);
+        assert!(!gated.urls);
+        let alive = gated.alive.context("the gate runs")?;
+        let text = String::from_utf8(gated.files[0].text.clone())?;
         assert!(!text.contains("FAKE"), "{text}");
         let url = text.split('"').nth(1).context("the proxy's value")?;
         let (login, address) = url
