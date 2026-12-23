@@ -268,6 +268,8 @@ struct Strength {
     tiers: Vec<Tier>,
     routes: Vec<String>,
     enabled: bool,
+    /// Named by routing.toml, or a built-in when the file has no tables.
+    listed: bool,
     weight: i64,
     /// The user reserved this agent for this room (issue #178), recorded here and in the
     /// user-wide pin registry. The flag is the owner's record; other rooms read the registry.
@@ -323,6 +325,7 @@ impl Default for Settings {
                         tiers,
                         routes: Vec::new(),
                         enabled: true,
+                        listed: true,
                         weight,
                         pinned: false,
                         allow_connected_apps: false,
@@ -370,6 +373,13 @@ impl Settings {
     pub fn ranking(&self, agent: &str) -> Option<(&[Tier], bool, i64)> {
         let entry = self.0.get(agent)?;
         Some((&entry.tiers, entry.enabled, entry.weight))
+    }
+
+    /// Whether the room lists the agent and has it enabled.
+    pub fn lists(&self, agent: &str) -> bool {
+        self.0
+            .get(agent)
+            .is_some_and(|entry| entry.listed && entry.enabled)
     }
 
     /// Kinds of work the agent was picked for (`routes` in routing.toml); empty means none.
@@ -735,6 +745,12 @@ impl Settings {
         let defaults = Self::default();
         let mut settings = Self::default();
         let root: toml::Table = toml::from_str(text)?;
+        if !root.is_empty() {
+            // Each table below is cloned from `defaults`, so it is listed again.
+            for strength in settings.0.values_mut() {
+                strength.listed = false;
+            }
+        }
         for (name, value) in root {
             let apply = || -> Result<()> {
                 let mut table: toml::Table = value.try_into()?;

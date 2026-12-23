@@ -8736,6 +8736,36 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
 
 #[cfg(unix)]
 #[test]
+fn opencode_catalog_is_read_only_when_listed_or_named() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    fs::write(room.path().join("routing.toml"), "[codex]\n")?;
+    write_fixture_script(
+        &home.join("opencode"),
+        r#"#!/bin/sh
+if test "$1" = models; then : > "$HOME/catalog-read"; fi
+"#,
+    )?;
+    let marker = home.join("catalog-read");
+    let quota = |args: &[&str]| -> Result<()> {
+        let output = cli(&room, home).arg("quota").args(args).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    quota(&[])?;
+    assert!(!marker.exists());
+    quota(&["opencode"])?;
+    assert!(marker.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
