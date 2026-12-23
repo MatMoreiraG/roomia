@@ -239,6 +239,8 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
             "high",
             "--shell-free",
             "vault fixture work",
+            "--read",
+            ".",
         ];
         if !options.contains(&"--plan") {
             args.extend_from_slice(&[

@@ -31,8 +31,8 @@ Run from the repo root. Set `CARGO_TARGET_DIR=crates/roomia-core/target` to keep
 cargo run -- init
 cargo run -- quota
 cargo run -- route "Review the architecture" --tier heavy
-cargo run -- call auto "Format the board" --plan none --reason "standalone: board housekeeping"
-cargo run -- call codex "Review the board" --model MODEL --timeout 600 --plan none --reason "standalone: Review the board"
+cargo run -- call auto "Format the board" --edit board.md --plan none --reason "standalone: board housekeeping"
+cargo run -- call codex "Review the board" --read . --model MODEL --timeout 600 --plan none --reason "standalone: Review the board"
 cargo run -- open codex
 ```
 
@@ -567,8 +567,17 @@ paths (relative inside the workspace, a trailing `/` marks a folder, at most 200
 in both `move` and `edit` counts as a move. The job record keeps `access: {edit, move, read,
 shared}`; a declared edit of `Cargo.lock`, `crates/NOTES.md`, `docs/themes.md` or any `mod.rs`
 lands in `shared` (`SHARED_FILES`), the hot-file class the merge resolves without holding other
-jobs back. The receipt and each `room_status` job entry show `access` when one was declared. Only
-the declaration is recorded so far; scheduling reads it in a later slice.
+jobs back. The receipt and each `room_status` job entry show `access` when one was declared, and
+the scheduler holds back conflicting queued jobs.
+
+A junior or senior call with no entry is refused before any spend (`access::require`, checked in
+`calls.rs` `authorize_attempt` on the role after every default and downgrade; a dry run lists it;
+intern is exempt; an unqualified fallback is left out). `--continue JOB` and `from_saved` inherit
+that job's declaration (as reads for a read-only call); `continue: true` does not. Plan dispatch
+declares the task's paths (edits, or reads for a read-only task), garden and review jobs read `.`,
+and backlog tasks take `edit:`, `move:` and `read:` headers (`backlog add --edit/--move/--read`;
+`add-doc` fills them). The merge queue's resolver, check fix rounds, review revisions and
+conversation follow-up turns reuse their job and are never checked.
 
 ## Goal plans
 

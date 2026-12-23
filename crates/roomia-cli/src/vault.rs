@@ -436,6 +436,11 @@ fn call_garden_job(
             }),
             kind: kind.map(str::to_owned),
             read_only: true,
+            // Garden and review jobs only read, anywhere the packet points (#227).
+            access: Some(roomia_core::access::JobAccess {
+                read: vec![".".to_owned()],
+                ..Default::default()
+            }),
             no_report: true,
             background: Some(true),
             interactive: false,

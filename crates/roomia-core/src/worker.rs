@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 
 use crate::{
+    access::JobAccess,
     adapter::{Turn, spawn},
     adapters::local::LocalPowerUnavailable,
     room::{Room, atomic_write},
@@ -38,6 +39,10 @@ struct Task<'a> {
     agent: &'a str,
     verify: Option<&'a str>,
     repeat: bool,
+    /// `edit:`, `move:` and `read:` headers, one path each (#227).
+    edit: Vec<&'a str>,
+    moved: Vec<&'a str>,
+    read: Vec<&'a str>,
     prompt: &'a str,
 }
 
@@ -47,6 +52,9 @@ impl<'a> Task<'a> {
             agent: "local",
             verify: None,
             repeat: false,
+            edit: Vec::new(),
+            moved: Vec::new(),
+            read: Vec::new(),
             prompt: contents.trim(),
         };
         let mut rest = contents;
@@ -65,7 +73,10 @@ impl<'a> Task<'a> {
                 "agent" if !value.is_empty() => task.agent = value,
                 "verify" if !value.is_empty() => task.verify = Some(value),
                 "repeat" => task.repeat = value.parse().context("repeat must be true or false")?,
-                "agent" | "verify" => bail!("{key} must have a value"),
+                "edit" if !value.is_empty() => task.edit.push(value),
+                "move" if !value.is_empty() => task.moved.push(value),
+                "read" if !value.is_empty() => task.read.push(value),
+                "agent" | "verify" | "edit" | "move" | "read" => bail!("{key} must have a value"),
                 _ => break,
             }
             rest = next;
@@ -84,6 +95,18 @@ pub fn add(
     agent: Option<&str>,
     verify: Option<&str>,
     repeat: bool,
+) -> Result<PathBuf> {
+    add_declared(room, prompt, agent, verify, repeat, &JobAccess::default())
+}
+
+/// [`add`] with the file access the task declares (#227), which a junior or senior agent needs.
+pub fn add_declared(
+    room: &Room,
+    prompt: &str,
+    agent: Option<&str>,
+    verify: Option<&str>,
+    repeat: bool,
+    access: &JobAccess,
 ) -> Result<PathBuf> {
     ensure!(!prompt.trim().is_empty(), "task must have a prompt");
     let agent = agent.unwrap_or("local");
@@ -105,6 +128,16 @@ pub fn add(
     }
     if repeat {
         contents.push_str("repeat: true\n");
+    }
+    // A declared edit of a shared file is written back as an edit: parsing sorts it again.
+    let edit = access.edit.iter().chain(&access.shared);
+    for (key, path) in edit
+        .map(|path| ("edit", path))
+        .chain(access.moved.iter().map(|path| ("move", path)))
+        .chain(access.read.iter().map(|path| ("read", path)))
+    {
+        ensure!(!path.contains(['\n', '\r']), "invalid {key} header");
+        contents.push_str(&format!("{key}: {path}\n"));
     }
     contents.push_str(&format!("\n{}\n", prompt.trim()));
     let path = loop {
@@ -167,12 +200,18 @@ pub fn add_doc(room: &Room, module: &str) -> Result<PathBuf> {
          Write the result to {output} in the workspace root and nowhere else. After you finish, \
          {DOC_CHECK} fails the task if a backticked identifier does not exist in the sources."
     );
-    add(
+    let access = JobAccess {
+        edit: vec![output.clone()],
+        read: vec![module.to_owned()],
+        ..JobAccess::default()
+    };
+    add_declared(
         room,
         &prompt,
         Some("local"),
         Some(&format!("sh {DOC_CHECK} {output}")),
         false,
+        &access,
     )
 }
 
@@ -481,7 +520,7 @@ pub fn run(
     once: bool,
     max_duration: Option<Duration>,
     stop: impl Fn() -> bool,
-    call: impl Fn(&str, &str) -> Result<(String, Result<Turn>)>,
+    call: impl Fn(&str, &str, Option<JobAccess>) -> Result<(String, Result<Turn>)>,
 ) -> Result<()> {
     run_capped(room, once, max_duration, stop, call, LOCAL_WAIT_CAP)
 }
@@ -491,7 +530,7 @@ fn run_capped(
     once: bool,
     max_duration: Option<Duration>,
     stop: impl Fn() -> bool,
-    call: impl Fn(&str, &str) -> Result<(String, Result<Turn>)>,
+    call: impl Fn(&str, &str, Option<JobAccess>) -> Result<(String, Result<Turn>)>,
     local_wait_cap: Duration,
 ) -> Result<()> {
     let backlog = room.path().join("backlog");
@@ -609,7 +648,7 @@ fn run_task(
     approval_file: &Path,
     path: &Path,
     contents: &[u8],
-    call: &impl Fn(&str, &str) -> Result<(String, Result<Turn>)>,
+    call: &impl Fn(&str, &str, Option<JobAccess>) -> Result<(String, Result<Turn>)>,
     local_wait_cap: Duration,
 ) -> Result<bool> {
     let started = Instant::now();
@@ -627,7 +666,16 @@ fn run_task(
             let mut merge_blocked = false;
             let mut reply = (|| {
                 ensure!(!task.prompt.is_empty(), "task must have a prompt");
-                let (resolved, result) = call(task.agent, task.prompt)?;
+                let owned = |paths: &[&str]| -> Vec<String> {
+                    paths.iter().map(|path| (*path).to_owned()).collect()
+                };
+                let access = JobAccess::declare(
+                    room.workspace().as_path(),
+                    owned(&task.edit),
+                    owned(&task.moved),
+                    owned(&task.read),
+                )?;
+                let (resolved, result) = call(task.agent, task.prompt, access)?;
                 agent = resolved;
                 let turn = result?;
                 merge_blocked = turn.worktree_merge_blocked;
@@ -838,7 +886,7 @@ mod tests {
             true,
             None,
             || false,
-            |agent, prompt| {
+            |agent, prompt, _| {
                 assert_eq!(agent, "fake");
                 Ok((agent.into(), Fake.call(room, prompt)))
             },
@@ -853,6 +901,9 @@ mod tests {
                 agent: "auto",
                 verify: Some("echo a:b"),
                 repeat: true,
+                edit: Vec::new(),
+                moved: Vec::new(),
+                read: Vec::new(),
                 prompt: "# Task"
             }
         );
@@ -862,9 +913,17 @@ mod tests {
                 agent: "local",
                 verify: None,
                 repeat: false,
+                edit: Vec::new(),
+                moved: Vec::new(),
+                read: Vec::new(),
                 prompt: "# Task\n\nDo work."
             }
         );
+        let declared = Task::parse("agent: codex\nedit: a.rs\nedit: b/\nread: c\n\nDo work.")?;
+        assert_eq!(declared.edit, ["a.rs", "b/"]);
+        assert_eq!(declared.read, ["c"]);
+        assert!(declared.moved.is_empty());
+        assert!(Task::parse("edit:\n\nDo work.").is_err());
         assert!(Task::parse("repeat: yes\n\nDo work.").is_err());
         assert!(Task::parse("agent: local\nDo work.").is_err());
         Ok(())
@@ -1014,7 +1073,7 @@ mod tests {
             true,
             None,
             || false,
-            |agent, prompt| {
+            |agent, prompt, _| {
                 assert_eq!(agent, "local");
                 Ok((
                     agent.into(),

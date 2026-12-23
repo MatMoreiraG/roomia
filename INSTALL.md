@@ -363,8 +363,10 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
 4. Make a first call. From your shell:
 
    ```sh
-   roomia call auto "summarize the README in one paragraph" --plan none --reason "standalone: first smoke test"
+   roomia call auto "summarize the README in one paragraph" --read README.md --plan none --reason "standalone: first smoke test"
    ```
+
+   A junior or senior call must declare the files it may edit, move or only read (`--edit`, `--move`, `--read`; MCP `access`). An intern call needs none.
 
    or from inside the leader session, ask it to use the roomia tools. `call_agent` takes an optional `plan`; a standalone job leaves it out.
 

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use roomia_core::{
+    access::{JobAccess, MAX_ENTRIES},
     call_policy::RoomPolicy,
     events,
     jobs::{Jobs, statusline_jobs},
@@ -241,25 +242,30 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
             .or(task.agent.as_ref())
             .map_or("auto", String::as_str)
             .to_owned();
-        let result = calls::call(
-            room,
-            &agent,
-            &task.prompt,
-            calls::Options {
-                background: Some(true),
-                worktree: Some(true),
-                tier,
-                kind: plan.kind.clone(),
-                plan: Some(calls::PlanMembership::Task(TaskRef {
-                    id: plan.id.clone(),
-                    task: task.n,
-                })),
-                mcp: request.mcp,
-                // The leader waits on a dispatch it asked for; a task at an ask level asks in the app.
-                interactive: !request.unattended,
-                ..Default::default()
-            },
-        );
+        let read_only = task.read_only || plan.kind.as_deref() == Some("review");
+        let result = task_access(room, &task.paths, read_only).and_then(|access| {
+            calls::call(
+                room,
+                &agent,
+                &task.prompt,
+                calls::Options {
+                    access,
+                    background: Some(true),
+                    worktree: Some(true),
+                    tier,
+                    kind: plan.kind.clone(),
+                    plan: Some(calls::PlanMembership::Task(TaskRef {
+                        id: plan.id.clone(),
+                        task: task.n,
+                    })),
+                    mcp: request.mcp,
+                    // The leader waits on a dispatch it asked for; a task at an ask level asks
+                    // in the app.
+                    interactive: !request.unattended,
+                    ..Default::default()
+                },
+            )
+        });
         match result {
             Ok(result) => {
                 let mut line = json!({"n": task.n, "job": result["id"], "agent": result["agent"], "chair": result["chair"]});
@@ -306,6 +312,31 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
             .into();
     }
     Ok(reply)
+}
+
+/// A plan task declares its own paths (#227): reads for a read-only task, else edits.
+fn task_access(room: &Room, paths: &[String], read_only: bool) -> Result<Option<JobAccess>> {
+    let workspace = room.workspace();
+    let paths = if paths.len() > MAX_ENTRIES {
+        vec![".".to_owned()]
+    } else {
+        paths
+            .iter()
+            .map(|path| {
+                if path != "." && workspace.join(path).is_dir() {
+                    format!("{}/", path.trim_end_matches('/'))
+                } else {
+                    path.clone()
+                }
+            })
+            .collect()
+    };
+    let (edit, read) = if read_only {
+        (Vec::new(), paths)
+    } else {
+        (paths, Vec::new())
+    };
+    JobAccess::declare(workspace.as_path(), edit, Vec::new(), read)
 }
 
 fn dispatch_error(agent: &str, error: &anyhow::Error) -> String {

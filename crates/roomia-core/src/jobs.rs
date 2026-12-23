@@ -3996,6 +3996,13 @@ impl Jobs {
             .collect()
     }
 
+    /// The file access the job `prefix` declared, for a call that continues it or starts from
+    /// its saved work (#227). `None` when there is no such job or it declared nothing.
+    pub fn declared_access(&self, prefix: &str) -> Option<JobAccess> {
+        let id = self.resolve_id(prefix).ok()?;
+        self.read(&id).ok()?.access
+    }
+
     pub(crate) fn conflict_author(&self, id: &str) -> Result<(String, Config)> {
         let job = self.read(id)?;
         Ok((
