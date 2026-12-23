@@ -35,16 +35,11 @@ The terminal path is `roomia lead ACCOUNT`, which starts the agent CLI with the 
 
 ## 3. What replaces the approval card when no app is open
 
-The approval card lives in the Roomia app, which reads each registered room's approval requests. When no app is open, nobody answers the card, so the ask level is the fallback.
+The terminal does. `roomia approvals list` shows every waiting request in the registered rooms and in the room of the current folder: its id, room, what it asks, the reason, the task, the seconds left and what happens with no answer. `roomia approvals approve ID` prints the request and asks `Approve this call? [y/N]`, and `roomia approvals deny ID` refuses it. Both work only from the user's own terminal, not from a leader session or a called job, and they do not work on Windows yet.
 
-The code in crates/roomia-cli/src/calls.rs splits calls into interactive and non-interactive. A leader's call (`roomia call`, MCP `call_agent`, plan dispatch) is interactive; unattended work such as the backlog worker is not.
+While a call waits, it prints the command to run. A request nobody answers within 60 s expires, and the `approvals.*` settings say whether the call is then approved or refused. The app reads the same request files, so either one can answer.
 
-For a non-interactive call the code files nothing.
-- At the quota ask level, approve_at_ask returns the unattended refusal through `ensure!(options.interactive, ...)` and starts no job. The text says the agent is at its quota ask level, then "Not started: approval is asked in the Roomia app only while a leader's call waits for it, and no call is waiting on this job". The dry run reports the same refusal through dry_ask.
-- A role above the agent's highest role returns the same kind of refusal from approve_role, with "Not started: approval is asked in the Roomia app only while a leader's call waits for it."
-- An override of an account's call_defaults returns Ok with no card and no wait for a non-interactive call.
-
-So for a non-interactive call the ask level fallback is a refusal, not an approval. The job does not start, nothing spends quota, and no other agent is tried in its place.
+Unattended work, such as the backlog worker or a scheduled job, files no request. At the quota ask level, or for a role above the agent's highest role, the call is refused and no job starts.
 
 ## 4. Still unchecked
 
