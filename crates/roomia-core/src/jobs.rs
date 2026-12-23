@@ -8596,6 +8596,7 @@ mod tests {
                 assert!(!projected.stopping);
                 if stale && !reply {
                     assert_eq!(projected.finished, Some(now));
+                    assert_eq!(projected.stages.ended, Some(now));
                     assert!(projected.waiting_on.is_none());
                     assert_eq!(
                         projected.started,
@@ -8616,9 +8617,11 @@ mod tests {
             if stale && !reply {
                 let finished = persisted.finished.context("missing stale finish time")?;
                 assert!((before_reconcile..=Utc::now()).contains(&finished));
+                assert_eq!(persisted.stages.ended, Some(finished));
                 // Each path uses its own clock reading for the same transition.
                 for projected in visible.iter_mut().chain(&mut unread) {
                     projected.finished = Some(finished);
+                    projected.stages.ended = Some(finished);
                     if status == Status::Waiting {
                         projected.started = finished;
                     }
