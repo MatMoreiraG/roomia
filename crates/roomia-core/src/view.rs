@@ -391,7 +391,7 @@ impl RoomView {
         let merge_queue =
             merge_queue::snapshot_with_records(room, merges).map_err(|error| format!("{error:#}"));
         if mode == Mode::Refresh {
-            instances::learn_opencode_providers(&quota_agents);
+            instances::learn_opencode_providers(Some(&settings), &quota_agents);
         }
         let quotas = instances::quotas_at(path, &settings, &quota_agents, mode, now)
             .into_iter()

@@ -925,7 +925,7 @@ pub fn quotas(
     settings: &Settings,
     instances: &[Instance],
 ) -> Result<Vec<AccountQuota>> {
-    learn_opencode_providers(instances);
+    learn_opencode_providers(Some(settings), instances);
     let budgets = Budgets::load(Some(path));
     let mut groups = group_quotas(instances, |instance| {
         instance.quota(path, settings, &budgets)
@@ -934,11 +934,15 @@ pub fn quotas(
     Ok(groups)
 }
 
-/// Refreshes the OpenCode catalog for each selected account.
-pub fn learn_opencode_providers(instances: &[Instance]) {
+/// Refreshes the OpenCode catalog for each selected account. With `settings`, agents the room
+/// does not list are skipped; `None` is for an account the user named.
+pub fn learn_opencode_providers(settings: Option<&Settings>, instances: &[Instance]) {
     let mut seen = Vec::new();
     for instance in instances {
-        if instance.adapter != Agent::Opencode || seen.contains(&instance.quota_key()) {
+        if instance.adapter != Agent::Opencode
+            || settings.is_some_and(|settings| !settings.lists(&instance.name))
+            || seen.contains(&instance.quota_key())
+        {
             continue;
         }
         seen.push(instance.quota_key());
