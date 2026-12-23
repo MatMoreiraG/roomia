@@ -6728,17 +6728,104 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
             .unwrap()
             .contains("+changed after review")
     );
-    assert_eq!(approved["merge"]["state"], "accepted_unverified");
+    assert_eq!(approved["status"], "merging");
+    let status = wait_for_job_status(room, id, "done")?;
+    assert_eq!(status["merge"]["state"], "accepted_unverified");
     assert_eq!(
         fs::read_to_string(room.workspace().join("saved"))?,
         "changed after review\n"
     );
-    let status = roomia_core::jobs::Jobs::new(room).status(Some(id))?;
-    assert_eq!(status["status"], "done");
     assert_eq!(
         status["review"]["verdict"]["reason"],
         "Matches the requested change"
     );
+    Ok(())
+}
+
+#[test]
+fn leader_approval_returns_before_the_gate_ends_and_lands_afterwards() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "off")?;
+    let room = &fixture.room;
+    let (testing, release) = fixture.gate_tests()?;
+    let path = room.path().join("room.toml");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    fs::write(&path, text)?;
+    let started = fixture.call(&["chair-a", "dirty", "--background"])?;
+    let id = started["id"].as_str().context("missing job ID")?;
+    wait_for_job_status(room, id, "review")?;
+    let diff = roomia_core::jobs::Jobs::new(room).review_diff(room, id)?;
+    // Each call has a server of its own, which exits as soon as the reply is read.
+    let approve = || -> Result<Value> {
+        let arguments = json!({"id": id, "receipt": diff["receipt"], "reason": "Looks right"});
+        let lines = [tool(1, "job_review_approve", arguments)];
+        Ok(transcript(room, fixture.root.path(), &lines, false)?.remove(0))
+    };
+
+    // The gate runs until `release` exists, so only a call that does not wait for it returns.
+    let approved = data(&approve()?);
+    assert_eq!(approved["id"], id);
+    assert_eq!(approved["status"], "merging");
+    assert_eq!(approved["approved_commit"], diff["commit"]);
+    fixture.wait_for_test_gate(&started, &testing)?;
+    assert!(!room.workspace().join("saved").exists());
+
+    let again = approve()?;
+    assert_eq!(again["result"]["isError"], true);
+    assert!(content(&again).contains("is not waiting for leader review"));
+
+    fs::write(&release, "")?;
+    let landed = wait_for_job_status(room, id, "done")?;
+    assert_eq!(landed["merge"]["state"], "accepted", "{landed}");
+    assert_eq!(
+        fs::read_to_string(room.workspace().join("saved"))?,
+        "job change\n"
+    );
+    assert_eq!(approve()?["result"]["isError"], true);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_approval_runner_leaves_the_merge_for_a_retry() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "off")?;
+    let room = &fixture.room;
+    let (testing, release) = fixture.gate_tests()?;
+    let path = room.path().join("room.toml");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    fs::write(&path, text)?;
+    let started = fixture.call(&["chair-a", "dirty", "--background"])?;
+    let id = started["id"].as_str().context("missing job ID")?;
+    wait_for_job_status(room, id, "review")?;
+    let jobs = roomia_core::jobs::Jobs::new(room);
+    let receipt = jobs.review_diff(room, id)?["receipt"].clone();
+    let arguments = json!({"id": id, "receipt": receipt, "reason": "Looks right"});
+    let approve = [tool(1, "job_review_approve", arguments)];
+    transcript(room, fixture.root.path(), &approve, false)?;
+    fixture.wait_for_test_gate(&started, &testing)?;
+
+    let runner = jobs.status(Some(id))?["pid"].to_string();
+    let killed = Command::new("/bin/kill").args(["-9", &runner]).status()?;
+    assert!(killed.success());
+    let blocked = wait_for_job_status(room, id, "blocked")?;
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap()
+            .contains("roomia merge retry")
+    );
+    assert!(!room.workspace().join("saved").exists());
+    let again = transcript(room, fixture.root.path(), &approve, false)?;
+    assert_eq!(again[0]["result"]["isError"], true);
+
+    fs::write(&release, "")?;
+    let retried = fixture.command().args(["merge", "retry", id]).output()?;
+    assert!(
+        retried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    assert_eq!(jobs.status(Some(id))?["status"], "done");
+    assert!(room.workspace().join("saved").is_file());
     Ok(())
 }
 
@@ -6768,9 +6855,12 @@ fn leader_review_send_back_reuses_the_job_and_rejection_keeps_saved_work() -> Re
     )?;
     let result = data(&sent_back[0]);
     assert_eq!(result["id"], id);
-    assert_eq!(result["session_id"], parked["session"]);
+    assert_eq!(result["session"], parked["session"]);
+    assert_eq!(result["status"], "running");
+    assert_eq!(result["chair"], parked["chair"]);
+    let revised = wait_for_job_status(room, id, "review")?;
     assert_eq!(fixture.cwd("chair-a")?, checkout);
-    let revised = jobs.status(Some(id))?;
+    assert_eq!(revised["session"], parked["session"]);
     assert_eq!(revised["chair"], parked["chair"]);
     assert_eq!(revised["agent"], parked["agent"]);
     assert_eq!(revised["status"], "review");

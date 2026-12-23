@@ -1087,7 +1087,12 @@ other agents can take free chairs; its later jobs never pass that one. Jobs in t
 take no workspace lock. A job keeps its chair through checks and fix rounds. In the merge queue it
 only waits, so it gives the chair to queued jobs (#318; its declared files stay held) and takes it
 back afterwards if no other job used it. A review takes it back too, and a send-back waits for a
-chair before its agent resumes. `roomia jobs`, the Claude Code status line, and MCP `room_status` show
+chair before its agent resumes. MCP `job_review_approve` and `job_review_send_back` record the
+decision and return at once (#326): a detached `roomia job-run ID` of their own, named by `pid` in
+the record, runs the merge or the revision, and a sent-back job with no free chair waits `queued`.
+The CLI commands `roomia merge approve` and `roomia merge send-back` still wait. If that process
+dies, the job is `blocked` and `roomia merge retry ID` lands the approved commit or, after a
+send-back, asks for a new review. `roomia jobs`, the Claude Code status line, and MCP `room_status` show
 the current phase. In a room with worktrees off, the workspace lock still applies after admission.
 If a retry changes to a busy agent, the job rejoins the queue.
 
@@ -1160,6 +1165,7 @@ Where calls start (map before C11):
 | `roomia worker` (backlog) | `main.rs` `Action::Worker` closure → `adapter.call` per routed name | no `calls::call`: `adapter::run_call` makes its own `run_sync` job in the worker process | no | no (the adapter's dispatch checks only) |
 | `vault garden` | `vault.rs` `call_garden_job` → `calls::call` (`background: Some(true)`) + `Jobs::wait` | `start_with` (C4) | no | no |
 | detached runner | `roomia job-run ID` → `calls::run_job` → `execute` | runs the attempts a `start_with` stored | – | per the stored `mcp` flag |
+| review decision (MCP) | `Jobs::hand_off_approval`, `adapter::hand_off_send_back` → `roomia job-run ID` → `Jobs::review_work` | added by #326; runs the approved merge or the send-back | – | no (the adapter's dispatch checks only) |
 
 Other `run_sync` users are not leader calls: the Claude quota probe (`adapters/claude.rs`) and tests.
 

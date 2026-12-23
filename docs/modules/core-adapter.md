@@ -34,7 +34,8 @@ in `adapters/<program>.rs`; this module stays neutral and dispatches by adapter 
   (`PendingMerge::new(worktree, head).checked(checked)`, `park_unfinished` when the agent
   declared its work unfinished, else `merge_queue::process`) and sets `worktree_merge_blocked`.
 - Review and conflict rounds: `send_back_for_review` sends the leader's note back to the job's
-  author in its checkout; `resolve_merge_conflict` / `resolve_merge_conflict_with` call the
+  author in its checkout and waits; `hand_off_send_back` leaves that to a detached runner
+  (`run_handed_off_send_back`) and returns at once; `resolve_merge_conflict` / `resolve_merge_conflict_with` call the
   same agent (`OnConflict::SameAgent`) or the resolver agent to fix conflict markers.
 - Spawning: `spawn`, `spawn_checked`, `spawn_checked_observed`, `spawn_checked_stderr`,
   `spawn_until_final`, `capture`, `capture_model_catalog`, `login_check_command`,

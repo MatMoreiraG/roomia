@@ -13,7 +13,7 @@ use roomia_core::{
         model_verdict, timeout_above_role_limit,
     },
     instances::{self, Instance},
-    jobs::{self, Conversation, Jobs, Submission},
+    jobs::{self, Conversation, Jobs, ReviewWork, Submission},
     merge_queue,
     prompt_checks::asks_to_run_tests,
     quota::{Budgets, LimitReached, Quota},
@@ -3014,9 +3014,16 @@ pub fn salvage(room: &Room, id: &str) -> Result<Value> {
     Ok(json!({"id": id, "salvaged": true, "merge": outcome}))
 }
 
-/// Runs the job, then lets its plan start the task ordered after it, if the job landed.
+/// Runs the job, or the review decision its record holds, then lets its plan start the task
+/// ordered after it, if the job landed.
 pub fn run_job(room: &Room, id: &str) -> Result<()> {
-    let result = run_recorded(room, id);
+    let result = match Jobs::new(room).review_work(id)? {
+        Some(ReviewWork::Merge) => merge_queue::run_handed_off_approval(room, id),
+        Some(ReviewWork::Revision(note)) => {
+            roomia_core::adapter::run_handed_off_send_back(room, id, &note)
+        }
+        None => run_recorded(room, id),
+    };
     crate::plan::advance(room, id);
     result
 }

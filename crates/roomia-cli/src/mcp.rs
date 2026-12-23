@@ -1116,13 +1116,13 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_review_approve",
-            "Leader only. Approve the commit from job_review_diff with its receipt and your reason. The approved job enters the merge queue.",
+            "Leader only. Approve the commit from job_review_diff with its receipt and your reason. The approved job enters the merge queue and the call returns at once; a notice follows when it lands or stops.",
             json!({"id": job, "receipt": string, "reason": string}),
             &["id", "receipt", "reason"],
         ),
         tool(
             "job_review_send_back",
-            "Leader only. Resume a job waiting for review in the same chair, checkout and session with your note.",
+            "Leader only. Resume a job waiting for review in the same checkout and session with your note, in its chair if that is free. The call returns at once; a notice follows when the job is back in review or stops.",
             json!({"id": job, "note": string}),
             &["id", "note"],
         ),
@@ -1446,7 +1446,9 @@ fn call_tool(
         }
         "job_review_approve" => {
             human_command()?;
-            calls::approve_review(
+            // The merge runs in a process of its own, so neither a client timeout nor a server
+            // restart touches it (#326).
+            Jobs::new(room).hand_off_approval(
                 room,
                 &cx.job()?,
                 cx.string("receipt")?,
@@ -1455,7 +1457,7 @@ fn call_tool(
         }
         "job_review_send_back" => {
             human_command()?;
-            calls::send_back_review(room, &cx.job()?, cx.string("note")?)
+            roomia_core::adapter::hand_off_send_back(room, &cx.job()?, cx.string("note")?)
         }
         "job_review_reject" => {
             human_command()?;

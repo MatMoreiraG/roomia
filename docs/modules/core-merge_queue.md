@@ -30,7 +30,8 @@ atomically before each step, so a later process can tell how far a dead holder g
 - `process` queues, waits, tests, lands and records; it **never fails** — every problem is a
   `MergeOutcome`, and an outcome that did not land keeps the worktree and carries its recovery
   text. `approve_review` runs the merge of an approved review and returns the id, commit, diff
-  and outcome. `park_unfinished` parks a job whose agent declared its work unfinished.
+  and outcome. `run_handed_off_approval` is the same merge in the detached runner that
+  `Jobs::hand_off_approval` starts for the MCP tool. `park_unfinished` parks a job whose agent declared its work unfinished.
 - `MergeOutcome` is what the queue did with one job; `jobs.rs` stores it as an opaque JSON
   value (`Jobs::record_merge`). `MergeState` is its verdict: `WaitingForReview`, `Accepted`,
   `AcceptedUnverified` (landed without running tests, with the reason), `Conflict`,
@@ -58,7 +59,8 @@ misbehaves.
 `[merge] review` mode is `Leader` with sealed changes, and returns `WaitingForReview` while it
 waits. Otherwise it appends the entry (`Queue::append` hands out `seq`), then `wait_turn`
 polls until this job is entry zero — recovering dead holders in front of it (`recover`, at most
-`MAX_RECOVERIES` reruns per entry) — and reports `queued behind <id>` as the job phase. Then
+`MAX_RECOVERIES` reruns per entry; a dead entry whose job a retry already took over is dropped
+instead of rerun) — and reports `queued behind <id>` as the job phase. Then
 `run_entry` loops: detect a landing outside the queue first, refuse a fixture-only change,
 build the candidate on the room head (`Candidate::UpToDate` short-circuits), handle conflicts
 by policy (`OnConflict::AskLeader` stops, `SameAgent`/`Resolver` call the agent through

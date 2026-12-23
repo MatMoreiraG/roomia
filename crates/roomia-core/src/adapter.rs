@@ -1355,6 +1355,25 @@ thread_local! {
 }
 
 pub fn send_back_for_review(room: &Room, selector: &str, note: &str) -> Result<Value> {
+    check_send_back_note(room, note)?;
+    let jobs = Jobs::new(room);
+    jobs.run_review_revision(selector, note, |job| revise(room, &jobs, job, note))
+}
+
+/// Like [`send_back_for_review`], but a detached runner calls the agent (#326) and this returns
+/// the job's state at once.
+pub fn hand_off_send_back(room: &Room, selector: &str, note: &str) -> Result<Value> {
+    check_send_back_note(room, note)?;
+    Jobs::new(room).hand_off_revision(room, selector, note)
+}
+
+/// The runner's part of [`hand_off_send_back`].
+pub fn run_handed_off_send_back(room: &Room, id: &str, note: &str) -> Result<()> {
+    let jobs = Jobs::new(room);
+    jobs.run_handed_off_revision(id, |job| revise(room, &jobs, job, note))
+}
+
+fn check_send_back_note(room: &Room, note: &str) -> Result<()> {
     if RoomPolicy::load(room.path())?.check.enabled
         && let Some(request) = crate::prompt_checks::asks_to_run_tests(note)
     {
@@ -1362,22 +1381,34 @@ pub fn send_back_for_review(room: &Room, selector: &str, note: &str) -> Result<V
             "The send-back note asks the agent to run tests ({request}). The check gate runs them."
         );
     }
-    let jobs = Jobs::new(room);
-    jobs.run_review_revision(selector, note, |job| {
-        let (agent, config) = jobs.conflict_author(job)?;
-        let (instance, config) = checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
-        let adapter = instance.adapter().name();
-        let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
-        anyhow::ensure!(config.matches_account(adapter, &previous), "the original account for job {job} changed");
-        let prompt = format!("The leader sent your work back for revision. Continue in this checkout and address their note.\n\n{}", note.trim());
-        let previous = REVIEW_REVISION.replace(Some(job.into()));
-        let result = instance.adapter().adapter(config.clone()).call(room, &prompt);
-        REVIEW_REVISION.replace(previous);
-        result.map(|turn| {
-            let mut result = turn.result(adapter, &config);
-            result["id"] = job.into();
-            result
-        })
+    Ok(())
+}
+
+/// Resumes the author of `job` in its checkout and session with the leader's note.
+fn revise(room: &Room, jobs: &Jobs, job: &str, note: &str) -> Result<Value> {
+    let (agent, config) = jobs.conflict_author(job)?;
+    let (instance, config) = checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+    let adapter = instance.adapter().name();
+    let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
+    anyhow::ensure!(
+        config.matches_account(adapter, &previous),
+        "the original account for job {job} changed"
+    );
+    let prompt = format!(
+        "The leader sent your work back for revision. Continue in this checkout and address their \
+         note.\n\n{}",
+        note.trim()
+    );
+    let previous = REVIEW_REVISION.replace(Some(job.into()));
+    let result = instance
+        .adapter()
+        .adapter(config.clone())
+        .call(room, &prompt);
+    REVIEW_REVISION.replace(previous);
+    result.map(|turn| {
+        let mut result = turn.result(adapter, &config);
+        result["id"] = job.into();
+        result
     })
 }
 

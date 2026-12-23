@@ -561,11 +561,39 @@ pub fn approve_review(room: &Room, selector: &str, receipt: &str, reason: &str) 
     let jobs = Jobs::new(room);
     let (id, pending, diff) = jobs.approve_review(room, selector, receipt, reason)?;
     let commit = pending.head.clone();
-    let outcome = process(room, &jobs, &id, pending);
-    if outcome.state != MergeState::WaitingForReview {
-        jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
-    }
+    let outcome = merge_approved(room, &jobs, &id, pending)?;
     Ok(serde_json::json!({"id": id, "approved_commit": commit, "diff": diff, "merge": outcome}))
+}
+
+fn merge_approved(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    pending: PendingMerge,
+) -> Result<MergeOutcome> {
+    let outcome = process(room, jobs, id, pending);
+    if outcome.state != MergeState::WaitingForReview {
+        jobs.finish_merge(id, outcome.state.landed(), outcome.reason.clone())?;
+    }
+    Ok(outcome)
+}
+
+/// Merges a job whose approval [`Jobs::hand_off_approval`] recorded, in the runner it started
+/// (#326). The checkout is sealed again: a commit other than the approved one goes back to
+/// leader review instead of landing.
+pub fn run_handed_off_approval(room: &Room, id: &str) -> Result<()> {
+    let jobs = Jobs::new(room);
+    // This runner does not hold the job's `.run` lock: the queue reads that lock as the sign
+    // that every entry of the job is alive, an earlier runner's dead one included.
+    let pending = match PendingMerge::load(room, id) {
+        Ok(pending) => pending,
+        Err(error) => {
+            let reason = format!("could not open the approved checkout: {error:#}");
+            jobs.finish_merge(id, false, Some(reason))?;
+            return Err(error);
+        }
+    };
+    merge_approved(room, &jobs, id, pending).map(|_| ())
 }
 
 fn review_outcome(pending: &PendingMerge) -> MergeOutcome {
@@ -680,6 +708,10 @@ fn queue_and_run(
         return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
     };
     log.line("first in the queue");
+    // Recovering the entry of this job's dead process can show that its work had landed.
+    if let Some(outcome) = jobs.finished_landing(id) {
+        return Ok(outcome);
+    }
     let outcome = run_entry(Step {
         room,
         pending: &mut *pending,
@@ -872,6 +904,9 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         }
         crate::workspace::build_cache::release(&room, &id);
     };
+    // `roomia merge retry` has an entry of its own behind this one. Running both would test the
+    // job twice, and the second would find its checkout gone.
+    let taken_over = jobs.merge_taken_over(&id, entry.pid, entry.birth);
 
     if entry.state == EntryState::Resolving {
         let mut reason =
@@ -884,6 +919,10 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
                 .and_then(|()| abort_conflict(&worktree.path, &entry.head, parent))
         {
             reason.push_str(&format!("; could not abort the conflict merge: {error:#}"));
+        }
+        if taken_over {
+            log.line(reason);
+            return Ok(());
         }
         let mut outcome = MergeOutcome::new(MergeState::Conflict, reason);
         outcome.recovery = worktree.as_ref().map(Worktree::recovery);
@@ -933,6 +972,10 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         return Ok(());
     }
 
+    if taken_over {
+        log.line("dropped the dead entry; a retry merges this job");
+        return Ok(());
+    }
     let previous = previous_outcome(&jobs, &id, entry.state.as_str());
     if let Some(landing) = landed_outside::detect(
         &room,
@@ -3088,6 +3131,49 @@ mod tests {
         assert_eq!(
             fs::read_to_string(fx.project.join("seed"))?,
             "resolved change\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_handed_off_approval_lands_only_the_approved_commit() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[room]\nchairs = 1\n[merge]\nreview = 'leader'\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit seed",
+            |id| {
+                let pending = fx.pending(id, "seed", "job change\n")?;
+                jobs.enter_merge(id)?;
+                assert_eq!(fx.process(id, pending).state, MergeState::WaitingForReview);
+                Ok(id.to_owned())
+            },
+            |_| serde_json::json!({"text": "agent reply"}),
+        )?;
+        let before = fx.head()?;
+        let first = jobs.review_diff(&fx.room, &id)?;
+        let receipt = first["receipt"].as_str().unwrap();
+        let (_, pending, _) = jobs.approve_review(&fx.room, &id, receipt, "Looks good")?;
+        // The checkout changes before the runner opens it.
+        fs::write(
+            pending.worktree.path.join("seed"),
+            "changed after approval\n",
+        )?;
+        drop(pending);
+        run_handed_off_approval(&fx.room, &id)?;
+        assert!(jobs.waiting_for_review(&id));
+        assert_eq!(fx.head()?, before);
+
+        let second = jobs.review_diff(&fx.room, &id)?;
+        assert_ne!(first["commit"], second["commit"]);
+        let receipt = second["receipt"].as_str().unwrap();
+        jobs.approve_review(&fx.room, &id, receipt, "Change checked")?;
+        run_handed_off_approval(&fx.room, &id)?;
+        assert_eq!(
+            fs::read_to_string(fx.project.join("seed"))?,
+            "changed after approval\n"
         );
         Ok(())
     }

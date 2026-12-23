@@ -60,7 +60,10 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 - Approval helpers `approve_at_ask`, `approve_role`, `approve_call_default` file a
   `call_approval` request and wait up to `call_approval::WAIT`.
 - Merge helpers after the job: `retry_merge`, `salvage`, `close_merge`, `approve_review`,
-  `send_back_review`, `run_job`, plus `worktrees` / `remove_worktree`.
+  `send_back_review`, plus `worktrees` / `remove_worktree`. The two review helpers wait in the
+  foreground for the CLI; the MCP tools hand the work to a detached runner instead.
+- `run_job` is what `roomia job-run ID` does: `Jobs::review_work` says whether the process was
+  started for an approved merge or a send-back, otherwise it runs the stored attempts.
 
 ## What it refuses and why
 
