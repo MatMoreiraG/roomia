@@ -1,9 +1,10 @@
 //! Call approval requests (#94). A leader's call that needs the user's yes, such as one that
 //! takes an account past its quota ask level, files a request under `call-approvals/` in the
 //! room and waits up to [`WAIT`] for the answer. The app lists the pending requests of every room
-//! and writes the user's answer into the same file. Nothing else answers: no terminal prompt, no
-//! flag. With the app closed the request expires; what that means is the card kind's
-//! `approvals.*` setting in settings.json ([`crate::settings::ApprovalTimeout`]), `deny` for the
+//! and writes the user's answer into the same file; `roomia approvals` does the same from the
+//! user's own terminal (#348) and refuses a called job or a leader session ([`ensure_user`]). No
+//! flag of the call answers it. With no answer the request expires; what that means is the card
+//! kind's `approvals.*` setting in settings.json ([`crate::settings::ApprovalTimeout`]), `deny` for the
 //! quota ask and role cards and `allow` for the model, effort and caps cards (the effort and
 //! caps cards follow `approvals.call_default`). The conversation card (#249) denies by default,
 //! like the quota ask and role cards. The cap is never asked about; it stays a hard stop
@@ -34,7 +35,12 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    leaders::new_run_id, room::atomic_write, settings::ApprovalTimeout, state::UnlockOnDrop,
+    instances::LEADER_VAR,
+    leaders::{RUN_VAR, new_run_id},
+    names::Names,
+    room::atomic_write,
+    settings::ApprovalTimeout,
+    state::UnlockOnDrop,
 };
 
 /// The folder under the room that holds the requests.
@@ -133,7 +139,7 @@ pub struct Request {
     pub created: DateTime<Utc>,
     pub expires: DateTime<Utc>,
     pub state: State,
-    /// Who answered (`app`), when someone did.
+    /// Who answered (`app` or `cli`), when someone did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +217,56 @@ impl Request {
     pub fn seconds_left(&self, now: DateTime<Utc>) -> i64 {
         (self.expires - now).num_seconds().max(0)
     }
+
+    /// What the user is asked, in the words of the app's card, with accounts shown by `names`.
+    pub fn question(&self, names: &Names) -> String {
+        let account = names.show(&self.account);
+        let role = self.role.as_deref().unwrap_or("unknown");
+        let why = match (self.kind, self.percent) {
+            (Kind::QuotaAsk, Some(percent)) => format!(
+                "This uses account {account} at {percent:.0}%, past its quota ask level."
+            ),
+            (Kind::QuotaAsk, None) => {
+                format!("This uses account {account} past its quota ask level.")
+            }
+            (Kind::Role, _) => {
+                format!("It asks for the {role} role, above this agent's highest role.")
+            }
+            (Kind::Effort, _) => {
+                format!("This asks for an effort above account {account}'s default effort.")
+            }
+            (Kind::Caps, _) => {
+                format!("This asks for a time limit above the {role} role's default.")
+            }
+            (Kind::CallDefault, _) => {
+                format!("This overrides account {account}'s default model or effort.")
+            }
+            (Kind::ConversationLimit, _) => {
+                "This sends another turn past the round-trip limit of an open conversation."
+                    .to_owned()
+            }
+            (Kind::Other, _) => format!("This uses account {account}."),
+        };
+        format!(
+            "The leader wants to launch agent {}. {why}",
+            names.show(&self.agent)
+        )
+    }
+}
+
+/// Refuses to answer a request from a called job or a leader session, which carry one of these
+/// variables. `present` says whether a variable is set. A caller can unset its own variables, so
+/// `roomia approvals` also checks the terminal and its ancestry
+/// ([`crate::platform::user_terminal`]).
+pub fn ensure_user(present: impl Fn(&str) -> bool) -> Result<()> {
+    for key in [LEADER_VAR, RUN_VAR, "ROOMIA_ROLE", "ROOMIA_JOB"] {
+        anyhow::ensure!(
+            !present(key),
+            "Only the user can answer an approval request. {key} is set, so this command runs \
+             inside a called job or a leader session."
+        );
+    }
+    Ok(())
 }
 
 /// A call the user did not approve. The text says whether the user denied it or nobody answered,
@@ -237,10 +293,10 @@ pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Opt
     }
     let outcome = match state {
         State::Approved => return None,
-        State::Denied => "the user DENIED it in the Roomia app".to_owned(),
+        State::Denied => "the user DENIED it".to_owned(),
         State::Expired | State::Pending => format!(
-            "NOBODY ANSWERED the approval request in the Roomia app within {} s (the app may be \
-             closed), so it counts as denied",
+            "NOBODY ANSWERED the approval request within {} s (the user answers in the Roomia app \
+             or with `roomia approvals` in their own terminal), so it counts as denied",
             WAIT.num_seconds()
         ),
     };
@@ -418,7 +474,7 @@ fn update(room: &Path, id: &str, change: impl FnOnce(&mut Request) -> State) -> 
     Ok(state)
 }
 
-/// Writes the user's answer (`by` is who answered, such as `app`). Returns the request's state
+/// Writes the user's answer (`by` is who answered, `app` or `cli`). Returns the request's state
 /// after it: an answer to a request already answered or expired changes nothing.
 pub fn answer(room: &Path, id: &str, answer: Answer, by: &str) -> Result<State> {
     update(room, id, |request| request.answer(answer, by, Utc::now()))
@@ -529,6 +585,41 @@ mod tests {
             role: None,
             reason: Some("The review needs one more round trip."),
             task: "Check the second file",
+        }
+    }
+
+    #[test]
+    fn a_called_job_or_a_leader_session_cannot_answer() {
+        for marker in [
+            "ROOMIA_LEADER",
+            "ROOMIA_LEADER_RUN",
+            "ROOMIA_ROLE",
+            "ROOMIA_JOB",
+        ] {
+            let error = ensure_user(|key| key == marker).unwrap_err().to_string();
+            assert!(error.contains("Only the user"), "{error}");
+            assert!(error.contains(marker), "{error}");
+        }
+        assert!(ensure_user(|_| false).is_ok());
+    }
+
+    #[test]
+    fn the_question_says_what_each_kind_asks() {
+        let names = Names::from_pairs([("claude2", "work")]);
+        let question = |new: New| Request::new(new, Utc::now(), WAIT).question(&names);
+        assert_eq!(
+            question(new()),
+            "The leader wants to launch agent work. This uses account work at 72%, past its \
+             quota ask level."
+        );
+        for (request, part) in [
+            (role_request(), "the senior role"),
+            (caps_request(), "above the intern role's default"),
+            (call_default_request(), "account work's default model"),
+            (conversation_request(), "round-trip limit"),
+        ] {
+            let text = question(request);
+            assert!(text.contains(part), "{text}");
         }
     }
 

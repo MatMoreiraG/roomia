@@ -2470,10 +2470,11 @@ fn approve_at_ask(
     )?;
     if !options.mcp {
         eprintln!(
-            "{} is at its quota ask level ({}). Waiting up to {} s for approval in the Roomia app.",
+            "{} is at its quota ask level ({}). Waiting up to {} s for approval. {}",
             instance.name(),
             ask.details,
-            call_approval::WAIT.num_seconds()
+            call_approval::WAIT.num_seconds(),
+            answer_hint(room, &request)
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
@@ -2481,6 +2482,17 @@ fn approve_at_ask(
         Some(refused) => Err(refused.into()),
         None => Ok(true),
     }
+}
+
+/// Where the user answers a filed request, printed while its call waits. The command names the
+/// room, because a room without jobs yet is not in the registry `roomia approvals` reads.
+fn answer_hint(room: &Room, request: &call_approval::Request) -> String {
+    format!(
+        "The user answers in the Roomia app, or in another terminal with `roomia --room {} \
+         approvals approve {id}` (or `deny {id}`).",
+        crate::shell_quote(&room.path().to_string_lossy()),
+        id = request.id
+    )
 }
 
 struct ReasonedCard<'a> {
@@ -2538,7 +2550,7 @@ fn approve_reasoned_card(
         },
     )?;
     if !options.mcp {
-        eprintln!("{}", card.waiting_note);
+        eprintln!("{} {}", card.waiting_note, answer_hint(room, &request));
     }
     let state = call_approval::wait(room.path(), &request)?;
     match call_approval::refusal(&request, state, timeout) {
@@ -2590,7 +2602,7 @@ fn approve_role(
             ),
             waiting_note: format!(
                 "{agent} asks for role {role}, above its highest role {ceiling}. Waiting up to {wait_secs} s for \
-                 approval in the Roomia app."
+                 approval."
             ),
             detail,
         },
@@ -2641,7 +2653,7 @@ fn approve_effort(
             ),
             waiting_note: format!(
                 "{agent} asks for effort {requested}, above its default effort {default}. Waiting up to \
-                 {wait_secs} s for approval in the Roomia app."
+                 {wait_secs} s for approval."
             ),
         },
     )
@@ -2692,7 +2704,7 @@ fn approve_caps(
             ),
             waiting_note: format!(
                 "{agent} asks for timeout {requested}, above the {role} role's default time limit {limit}. Waiting up to \
-                 {wait_secs} s for approval in the Roomia app."
+                 {wait_secs} s for approval."
             ),
         },
     )
@@ -2741,7 +2753,7 @@ fn approve_conversation_limit(
             ),
             waiting_note: format!(
                 "{agent} asks for turn {turn}, past its conversation limit of {limit} round trips. Waiting up to \
-                 {wait_secs} s for approval in the Roomia app."
+                 {wait_secs} s for approval."
             ),
         },
     )
@@ -2796,11 +2808,12 @@ fn approve_call_default(
     )?;
     if !options.mcp {
         eprintln!(
-            "{} overrides {}'s call_defaults ({detail}). Waiting up to {} s for approval in the \
-             Roomia app ({unanswered}).",
+            "{} overrides {}'s call_defaults ({detail}). Waiting up to {} s for approval \
+             ({unanswered}). {}",
             instance.name(),
             instance.account_name(),
-            wait.num_seconds()
+            wait.num_seconds(),
+            answer_hint(room, &request)
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
