@@ -72,7 +72,7 @@ mod tests {
             name: "codex2".into(),
             service: "codex".into(),
             dir: Some(home.path().join(".codex-codex2")),
-            env: Vec::new(),
+            env: roomia_core::adapter::SecretEnv::default(),
         };
         let cmd = started(command(
             &lead,

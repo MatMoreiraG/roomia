@@ -3096,28 +3096,19 @@ fn skip_failed_services(
 
 /// A job can wait for a chair longer than a quota reading stays usable. When a cap cannot be
 /// verified, refresh the account as `roomia quota --refresh` does. An account already at its cap
-/// is left alone. This only refreshes: the cap check that follows reads the quota again and still
-/// refuses a reading that stayed stale.
+/// is left alone. Returns whether a refresh ran so the caller re-reads the quota; the cap check
+/// that follows still refuses a reading that stayed stale.
 fn refresh_unverified_quota(
     room: &Room,
     settings: &Settings,
     instance: &Instance,
-    config: &Config,
-) {
-    let quota = instance
-        .quota_for_call(
-            room.path(),
-            settings,
-            &Budgets::load(Some(room.path())),
-            roomia_core::view::Mode::Refresh,
-            config.model.as_deref(),
-        )
-        .for_model(config.model.as_deref());
+    quota: &Quota,
+) -> bool {
     let now = Utc::now();
     if quota.check_reported_caps(Default::default(), now).is_err()
         || quota.check_caps(Default::default(), now).is_ok()
     {
-        return;
+        return false;
     }
     let workspace = room.workspace();
     let selected = std::slice::from_ref(instance);
@@ -3127,6 +3118,7 @@ fn refresh_unverified_quota(
     for line in refresh_accounts(room.path(), &workspace, settings, selected, false, false) {
         eprintln!("quota refresh: {line}");
     }
+    true
 }
 
 /// The runner's quota check just before an attempt starts, after any wait for a chair.
@@ -3138,26 +3130,40 @@ fn dispatch_quota(
     mcp: bool,
     auto: bool,
 ) -> Result<()> {
-    refresh_unverified_quota(room, settings, instance, config);
     let agent = instance.adapter();
     if mcp && auto && agent != Agent::Opencode {
-        let quota = instance
-            .quota(room.path(), settings, &Budgets::load(Some(room.path())))
-            .for_model(config.model.as_deref());
+        let budgets = Budgets::load(Some(room.path()));
+        let read = || {
+            instance
+                .quota(room.path(), settings, &budgets)
+                .for_model(config.model.as_deref())
+        };
+        let mut quota = read();
+        if refresh_unverified_quota(room, settings, instance, &quota) {
+            quota = read();
+        }
         quota.check_limits().and_then(|()| check_quota(&quota))
     } else if !auto {
         // A queued explicit job can wait while quota fills: recheck before it starts.
-        let mut quota = instance
-            .quota_for_call(
-                room.path(),
-                settings,
-                &Budgets::load(Some(room.path())),
-                roomia_core::view::Mode::Refresh,
-                config.model.as_deref(),
-            )
-            .for_model(config.model.as_deref());
-        if ignores_limit(config) {
-            quota.lift_limit();
+        let budgets = Budgets::load(Some(room.path()));
+        let read = || {
+            let mut quota = instance
+                .quota_for_call(
+                    room.path(),
+                    settings,
+                    &budgets,
+                    roomia_core::view::Mode::Refresh,
+                    config.model.as_deref(),
+                )
+                .for_model(config.model.as_deref());
+            if ignores_limit(config) {
+                quota.lift_limit();
+            }
+            quota
+        };
+        let mut quota = read();
+        if !ignores_limit(config) && refresh_unverified_quota(room, settings, instance, &quota) {
+            quota = read();
         }
         quota.check_limits().and_then(|()| {
             if mcp {
@@ -4322,8 +4328,11 @@ reply_lines = 6
 
                 let config_root = home.join(".config/roomia");
                 fs::create_dir_all(&config_root).unwrap();
-                fs::write(config_root.join("budgets.toml"), "[codex]\nweekly_cap = 100\n")
-                    .unwrap();
+                fs::write(
+                    config_root.join("budgets.toml"),
+                    "[codex]\nweekly_cap = 100\n",
+                )
+                .unwrap();
                 let room = Room::init(home.join("room")).unwrap();
                 let settings = Settings::load(room.path()).unwrap();
                 let instance = Instance::resolve(&room, &settings, "codex").unwrap();
@@ -4341,8 +4350,7 @@ reply_lines = 6
                 let codex = |script: String| {
                     let path = home.join("codex");
                     fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-                        .unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
                 };
                 let check = || dispatch_quota(&room, &settings, &instance, &config, true, false);
 
@@ -4360,6 +4368,63 @@ reply_lines = 6
                     "read -r a; read -r b; read -r c\nprintf '%s\\n' '{reply}'"
                 ));
                 check().unwrap();
+            },
+        );
+    }
+
+    /// #353: dispatch_quota refreshes only on paths that check the reading, so CLI auto calls and
+    /// limit-ignoring calls do not trigger a paid Claude quota refresh.
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_quota_skips_refresh_when_no_cap_is_checked() {
+        crate::with_test_home(
+            "calls::tests::dispatch_quota_skips_refresh_when_no_cap_is_checked",
+            |home| {
+                use std::os::unix::fs::PermissionsExt;
+
+                let config_root = home.join(".config/roomia");
+                fs::create_dir_all(&config_root).unwrap();
+                fs::write(
+                    config_root.join("budgets.toml"),
+                    "[claude]\nweekly_cap = 100\n",
+                )
+                .unwrap();
+                let room = Room::init(home.join("room")).unwrap();
+                let settings = Settings::load(room.path()).unwrap();
+                let instance = Instance::resolve(&room, &settings, "claude").unwrap();
+                let mut config = Config::default();
+                instance.configure(&mut config);
+                let marker = home.join("claude-called");
+                let claude = home.join("claude");
+                fs::write(
+                    &claude,
+                    "#!/bin/sh\nprintf called > \"$HOME/claude-called\"\nexit 1\n",
+                )
+                .unwrap();
+                fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+                dispatch_quota(&room, &settings, &instance, &config, false, true).unwrap();
+                assert!(!marker.exists(), "CLI auto call triggered a quota refresh");
+
+                let mut ignored = config.clone();
+                ignored.model_row = Some(roomia_core::adapter::ModelRow {
+                    row: 1,
+                    rows: 1,
+                    all_unavailable: true,
+                });
+                assert!(
+                    dispatch_quota(&room, &settings, &instance, &ignored, false, false).is_err()
+                );
+                assert!(
+                    !marker.exists(),
+                    "ignores_limit call triggered a quota refresh"
+                );
+
+                let error = dispatch_quota(&room, &settings, &instance, &config, true, true)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("cannot verify cap 100"), "{error}");
+                assert!(marker.exists(), "MCP auto call did not trigger refresh");
             },
         );
     }

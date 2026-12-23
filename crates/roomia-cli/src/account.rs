@@ -590,7 +590,7 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
                 assert_eq!(env[1..], secrets, "{name}");
                 // `roomia lead` hands it on too, without the jobs' folder.
                 let lead = crate::lead::resolve(name).unwrap();
-                assert_eq!(lead.env, secrets, "{name}");
+                assert_eq!(lead.env.0, secrets, "{name}");
                 let file = account.dir.join(".roomia-secret");
                 assert_eq!(fs::read_to_string(file).unwrap(), "sk-fake-saved\n");
                 assert_eq!(resolve(name).unwrap().auth, auth);
@@ -635,7 +635,7 @@ printf '%s %s' "${ANTHROPIC_API_KEY-none}" "$*" > "$HOME/login.txt"
             let env = env(&account).unwrap();
             assert_eq!(env.len(), 1);
             assert_eq!(env[0].0, "CLAUDE_CONFIG_DIR");
-            assert!(crate::lead::resolve("claude2").unwrap().env.is_empty());
+            assert!(crate::lead::resolve("claude2").unwrap().env.0.is_empty());
             // Signing in again keeps it too.
             login("claude2").unwrap();
             assert_eq!(fs::read_to_string(&file).unwrap(), "sk-fake-saved");
