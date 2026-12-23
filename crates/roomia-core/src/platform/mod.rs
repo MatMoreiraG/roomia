@@ -338,7 +338,8 @@ fn build_vars_in(
 /// `plugin`/`tool` script of its config. Rows are (CLI, state folder, names): the state folder is
 /// the CLI's own (the first writable one, a second account's included) when empty, every
 /// writable folder when `*`, else the one of that name. A missing name is not bound, so the CLI's
-/// adapter makes empty the ones it loads once present (Copilot's `pkg`, OpenCode's loaders).
+/// adapter makes empty the ones it loads once present (Copilot's `pkg`, Devin's `plugins_cache`,
+/// OpenCode's loaders).
 const STATE_CODE: &[(&str, &str, &[&str])] = &[
     ("agy", "", &["bin", "builtin", "plugin_cli_shims"]),
     ("claude", "", &["local", "plugins"]),
@@ -347,15 +348,11 @@ const STATE_CODE: &[(&str, &str, &[&str])] = &[
     (
         "cursor",
         ".grok",
-        &[
-            "agent-host",
-            "bin",
-            "bundled",
-            "downloads",
-            "runtime",
-            "versions",
-        ],
+        // Not `agent-host`: it holds the background service's lock and settings, no program, and
+        // the CLI must write it to start (#341).
+        &["bin", "bundled", "downloads", "runtime", "versions"],
     ),
+    ("devin", "devin", &["cli/plugins_cache"]),
     (
         "opencode",
         "*",
@@ -425,7 +422,7 @@ fn is_refusal(error: &anyhow::Error) -> bool {
 /// What a sandbox binds over the CLI's writable state, see [`installed_program_mounts`].
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct StateMounts {
-    /// Writable folders holding a `read_only` one ([`STATE_MIXED`]). Each needs a writable mount of
+    /// Writable folders holding a `read_only` one (Devin's `cli`). Each needs a writable mount of
     /// its own, before the read-only ones: a mount point can't be renamed, while a plain folder
     /// could be moved away with the program in it and another put in its place.
     pub pinned: Vec<PathBuf>,
@@ -509,8 +506,14 @@ pub(crate) fn installed_program_mounts(
                 .collect::<Vec<_>>()
         };
         for folder in named(STATE_CODE) {
+            // One further down (Devin's): the folder it is in must stay in place too.
+            let above = folder.parent().filter(|parent| *parent != real);
+            if let Some(above) = above {
+                link_refused(above, "the CLI runs code from it")?;
+            }
             link_refused(&folder, "the CLI runs code from it")?;
             if folder.is_dir() {
+                pinned.extend(above.map(Path::to_path_buf));
                 read_only.insert(folder);
             }
         }
@@ -961,9 +964,11 @@ mod tests {
         let root = tempfile::tempdir()?;
         let root = roomia_platform::fs::canonicalize(root.path())?;
         let (bin, grok) = (root.join("bin"), root.join(".grok"));
-        for dir in [&bin, &grok.join("versions/1"), &grok.join("sessions")] {
-            fs::create_dir_all(dir)?;
+        // `agent-host` holds only the background service's lock and settings (#341).
+        for dir in ["versions/1", "sessions", "agent-host"] {
+            fs::create_dir_all(grok.join(dir))?;
         }
+        fs::create_dir(&bin)?;
         let writable = std::slice::from_ref(&grok);
         let mounts = |program: &OsStr, path: &OsStr| {
             installed_program_mounts(Some("cursor"), program, Some(path), writable)
@@ -1074,8 +1079,8 @@ mod tests {
         let root = roomia_platform::fs::canonicalize(root.path())?;
         let (bin, devin) = (root.join("bin"), root.join("devin"));
         let cli = devin.join("cli");
-        let versions = cli.join("_versions");
-        for dir in [&bin, &versions.join("1/bin"), &cli.join("logs")] {
+        let (versions, plugins) = (cli.join("_versions"), cli.join("plugins_cache"));
+        for dir in [&bin, &versions.join("1/bin"), &plugins, &cli.join("logs")] {
             fs::create_dir_all(dir)?;
         }
         let real = versions.join("1/bin/devin");
@@ -1093,10 +1098,14 @@ mod tests {
         };
         let expected = StateMounts {
             pinned: vec![cli.clone()],
-            read_only: vec![versions.clone()],
+            read_only: vec![versions.clone(), plugins.clone()],
             private: Vec::new(),
         };
         assert_eq!(mounts(bin.as_os_str())?, expected);
+        // Installed elsewhere, `cli` is still kept in place for the plugins in it.
+        let elsewhere = mounts(root.as_os_str())?;
+        assert_eq!(elsewhere.pinned, expected.pinned);
+        assert_eq!(elsewhere.read_only, [plugins]);
         // The program's own folder in PATH adds nothing; `cli` itself there can't be protected.
         let path = std::env::join_paths([&bin, &versions.join("current/bin")])?;
         assert_eq!(mounts(&path)?, expected);

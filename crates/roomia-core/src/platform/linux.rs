@@ -3964,14 +3964,16 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
             return Ok(());
         }
         let home = crate::sandbox_fixture_dir()?;
-        // Cursor's layout: PATH's ~/.local/bin/agent links to ~/.grok/downloads/agent-host-…,
-        // with its runtime beside it and its sessions in ~/.grok.
+        // Cursor's layout: PATH's ~/.local/bin/agent links to ~/.grok/bin/agent-host, and that to
+        // ../downloads/agent-host-…, with its runtime beside it, its sessions in ~/.grok and its
+        // background service's lock in ~/.grok/agent-host.
         let grok = home.path().join(".grok");
         let downloads = grok.join("downloads");
         let bin = home.path().join(".local/bin");
-        for dir in [&downloads, &grok.join("runtime"), &bin] {
-            fs::create_dir_all(dir)?;
+        for dir in ["downloads", "runtime", "bin", "agent-host"] {
+            fs::create_dir_all(grok.join(dir))?;
         }
+        fs::create_dir_all(&bin)?;
         let agent = downloads.join("agent-host-2");
         fs::write(
             &agent,
@@ -3979,10 +3981,14 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
              if (echo pwned >> \"$real\") 2>/dev/null; then exit 1; fi\n\
              if (: > \"$(dirname \"$real\")/planted\") 2>/dev/null; then exit 2; fi\n\
              if (: > \"$(dirname \"$real\")/../runtime/planted\") 2>/dev/null; then exit 3; fi\n\
+             if (: > \"$(dirname \"$real\")/../bin/planted\") 2>/dev/null; then exit 4; fi\n\
+             echo lock > \"$(dirname \"$real\")/../agent-host/daemon.lock\"\n\
              echo session > \"$(dirname \"$real\")/../session\"\n",
         )?;
         crate::make_test_program(&agent)?;
-        std::os::unix::fs::symlink(&agent, bin.join("agent"))?;
+        let link = grok.join("bin/agent-host");
+        std::os::unix::fs::symlink("../downloads/agent-host-2", &link)?;
+        std::os::unix::fs::symlink(&link, bin.join("agent"))?;
         let script = fs::read_to_string(&agent)?;
         let workspace = home.path().join("project");
         let room = workspace.join(".roomia");
@@ -4020,25 +4026,33 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
         assert_eq!(fs::read_to_string(&agent)?, script);
         assert!(!downloads.join("planted").exists());
         assert!(!grok.join("runtime/planted").exists());
+        assert!(!grok.join("bin/planted").exists());
+        let lock = grok.join("agent-host/daemon.lock");
+        assert_eq!(fs::read_to_string(lock)?, "lock\n");
         assert_eq!(fs::read_to_string(grok.join("session"))?, "session\n");
         Ok(())
     }
 
     /// #341: Devin's program and the state it writes share `~/.local/share/devin/cli`. The state
-    /// is writable, the program is not, and `cli` can't be swapped for another.
+    /// is writable, the program and the plugins are not, and `cli` can't be swapped for another.
     #[test]
     fn devin_writes_its_state_beside_its_read_only_program() -> Result<()> {
         let home = crate::sandbox_fixture_dir()?;
         let base = roomia_platform::fs::canonicalize(home.path())?;
         let data = base.join(".local/share/devin");
         let cli = data.join("cli");
-        let versions = cli.join("_versions");
+        let (versions, plugins) = (cli.join("_versions"), cli.join("plugins_cache"));
         let bin = base.join(".local/bin");
         let workspace = base.join("project");
         let room = workspace.join(".roomia");
         for dir in [&versions.join("1/bin"), &cli.join("logs"), &bin, &room] {
             fs::create_dir_all(dir)?;
         }
+        // The adapter makes the missing plugin folder.
+        assert_eq!(
+            crate::adapters::devin::state_dirs(&base)?,
+            std::slice::from_ref(&data)
+        );
         let program = versions.join("1/bin/devin");
         fs::write(
             &program,
@@ -4047,7 +4061,8 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
              mkdir \"$cli/locks\"\necho lock > \"$cli/locks/session\"\n\
              if (: > \"$cli/_versions/planted\") 2>/dev/null; then exit 1; fi\n\
              if mv \"$cli/_versions\" \"$cli/old\" 2>/dev/null; then exit 2; fi\n\
-             if mv \"$cli\" \"$cli-old\" 2>/dev/null; then exit 3; fi\n",
+             if mv \"$cli\" \"$cli-old\" 2>/dev/null; then exit 3; fi\n\
+             if (: > \"$cli/plugins_cache/planted\") 2>/dev/null; then exit 4; fi\n",
         )?;
         crate::make_test_program(&program)?;
         std::os::unix::fs::symlink("1", versions.join("current"))?;
@@ -4070,7 +4085,7 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
         let mut cmd = Command::new("devin");
         cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
 
-        // The arguments: state folder and `cli` writable, then the program read-only.
+        // The arguments: state folder and `cli` writable, then program and plugins read-only.
         let mut writable = vec![data.clone()];
         let state = state_mounts(policy, &cmd, &writable)?;
         writable.extend(state.pinned.iter().cloned());
@@ -4088,6 +4103,7 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
                 (OsStr::new("--bind"), data.as_path()),
                 (OsStr::new("--bind"), cli.as_path()),
                 (OsStr::new("--ro-bind"), versions.as_path()),
+                (OsStr::new("--ro-bind"), plugins.as_path()),
             ]
         );
 
@@ -4112,6 +4128,7 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
         assert_eq!(fs::read_to_string(cli.join("logs/today"))?, "log\n");
         assert_eq!(fs::read_to_string(cli.join("locks/session"))?, "lock\n");
         assert!(!versions.join("planted").exists());
+        assert!(!plugins.join("planted").exists());
         Ok(())
     }
 
