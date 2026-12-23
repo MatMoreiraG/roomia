@@ -11808,6 +11808,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         "{}",
         stderr(&unknown)
     );
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let allowed = call(&[
         "cursor",
         "Write",
@@ -11817,6 +11818,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         "test",
         "--allow-unknown-model",
     ])?;
+    approver.join().unwrap()?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(cursor_calls(root.path())?[2].contains("--model\nnope\n"));
     // A separate effort has no effect on the chosen model.
@@ -12072,6 +12074,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         "{}",
         stderr(&unknown)
     );
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let allowed = call(&[
         "devin",
         "Write",
@@ -12081,6 +12084,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         "test",
         "--allow-unknown-model",
     ])?;
+    approver.join().unwrap()?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(devin_calls(root.path())?[2].contains("--model\nnope\n"));
     // A separate effort has no effect on the chosen model.
