@@ -11,7 +11,10 @@
 //! Its thread UUID appears in the `session_meta` line of its rollout under the account's Codex
 //! sessions folder only after the first turn, so the pane stays [`BindState::Pending`] until
 //! [`wake_codex::find_thread`] binds the rollout whose working directory and start time match
-//! this launch — never the newest rollout on disk.
+//! this launch — never the newest rollout on disk, and never a job's. It stays pending when the
+//! leader's thread cannot be told apart, as after a resume from Codex's own list.
+//!
+//! A wake that was given up on is kept as the room's [`WakeHost::failure`] for the pane to show.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -23,7 +26,7 @@ use std::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use roomia_core::{
-    leader_mail,
+    jobs, leader_mail,
     leaders::{self, Liveness, WakeClass},
     mailbox::Watermark,
     wake::{
@@ -152,7 +155,9 @@ pub enum BindState {
 /// The exact provider session id `record` is bound to: its recorded `session`, or for Codex —
 /// whose record never learns the id of a new session — the thread id found in this launch's
 /// rollout (`wake_codex::find_thread` under the leader's sessions folder, matched by the
-/// leader's working directory and a start not before the launch).
+/// leader's working directory and a start not before the launch, and not one of the room's jobs).
+/// `None` for a session picked in Codex's own list: its rollout is older than this launch, so a
+/// newer one is some other session.
 fn bound_session_id(record: &leaders::Record) -> Option<String> {
     if let Some(session) = record
         .session
@@ -162,12 +167,14 @@ fn bound_session_id(record: &leaders::Record) -> Option<String> {
     {
         return Some(session.to_owned());
     }
-    if record.program != "codex" {
+    if record.program != "codex" || record.picked {
         return None;
     }
     let home = wake_codex::codex_home(record).ok()?;
     let sessions = wake_codex::sessions_dir(home.as_deref())?;
-    wake_codex::find_thread(&sessions, &record.workspace, record.started)
+    wake_codex::find_thread(&sessions, &record.workspace, record.started, || {
+        jobs::session_ids(&record.room)
+    })
 }
 
 /// Returns the live leader record belonging to a terminal whose session owns `own_pids`.
@@ -272,6 +279,8 @@ pub fn should_run_tick(watcher: &Watcher, watermark: Watermark) -> bool {
 /// Owns one `wake::Watcher` per room that has a live leader pane.
 pub struct WakeHost {
     watchers: HashMap<PathBuf, Watcher>,
+    /// Why the last wake of a room was given up on, while its mail is unread.
+    failures: HashMap<PathBuf, String>,
     /// Transport set used by `tick_room`; tests swap in [`EmptyTransports`].
     transports: Box<dyn Transports + Send>,
 }
@@ -280,6 +289,7 @@ impl Default for WakeHost {
     fn default() -> Self {
         Self {
             watchers: HashMap::new(),
+            failures: HashMap::new(),
             transports: Box::new(AppTransports::default()),
         }
     }
@@ -398,6 +408,7 @@ impl WakeHost {
 
     /// Revokes `generation` (if assigned) and removes `room`'s cached `Watcher`.
     pub fn revoke_and_remove(&mut self, room: &Path, generation: Option<u64>) -> Result<bool> {
+        self.failures.remove(room);
         let existing = self.watchers.remove(room);
         let Some(generation) = generation else {
             return Ok(false);
@@ -421,23 +432,43 @@ impl WakeHost {
         self.watchers.clear();
     }
 
+    /// Why the last wake of `room`'s leader was given up on, as of the last [`Self::tick_room`].
+    /// `None` once the mail is read, newer mail is being tried or the leader ended.
+    pub fn failure(&self, room: &Path) -> Option<&str> {
+        self.failures.get(room).map(String::as_str)
+    }
+
     /// Runs one wake tick for `room` with the host's transport set. Returns early before
     /// touching disk when `room` has no watchable registration or open delivery, and skips
-    /// `Watcher::tick` when there is no unread mail and no open delivery.
+    /// `Watcher::tick` when there is no unread mail and no open delivery. Updates
+    /// [`Self::failure`].
     pub fn tick_room(&mut self, room: &Path, now: DateTime<Utc>) -> Result<Vec<DeliveryRecord>> {
-        let Some(watcher) = self.watchers.get_mut(room) else {
+        let Some(watcher) = self
+            .watchers
+            .get_mut(room)
+            .filter(|watcher| has_watchable_work(watcher))
+        else {
+            self.failures.remove(room);
             return Ok(Vec::new());
         };
-        if !has_watchable_work(watcher) {
-            return Ok(Vec::new());
-        }
         // Seen on every poll, also without unread mail: a listener ends as the mail arrives.
         watcher.held_by_listener(now);
         let watermark = leader_mail::watermark(room)?;
-        if !should_run_tick(watcher, watermark) {
-            return Ok(Vec::new());
+        let attempted = if should_run_tick(watcher, watermark) {
+            watcher.tick(now, watermark, self.transports.as_ref())?
+        } else {
+            Vec::new()
+        };
+        match watcher.failure(watermark) {
+            Some(failed) => {
+                let reason = failed.last_error.clone().unwrap_or_default();
+                self.failures.insert(room.to_path_buf(), reason);
+            }
+            None => {
+                self.failures.remove(room);
+            }
         }
-        watcher.tick(now, watermark, self.transports.as_ref())
+        Ok(attempted)
     }
 
     /// Ticks each room in `rooms`, returning any per-room errors without stopping the others.
@@ -546,6 +577,16 @@ impl WakeHostHandle {
         self.with_host(|host| host.tick_rooms(rooms, now))
     }
 
+    /// [`WakeHost::failure`] of each room in `rooms` that has one.
+    pub fn failures(&self, rooms: &[PathBuf]) -> HashMap<PathBuf, String> {
+        self.with_host(|host| {
+            rooms
+                .iter()
+                .filter_map(|room| Some((room.clone(), host.failure(room)?.to_owned())))
+                .collect()
+        })
+    }
+
     pub fn reconcile_rooms(&self, rooms: &[PathBuf], leaders_dir: &Path) {
         self.with_host(|host| host.reconcile_rooms(rooms, leaders_dir));
     }
@@ -618,6 +659,7 @@ mod tests {
             started: sample_time(),
             resumed: None,
             fork: false,
+            picked: false,
             room_id: None,
         }
     }
@@ -891,6 +933,17 @@ mod tests {
         assert_eq!(attempted.len(), 1);
         assert!(wake::records_path(room.path()).is_file());
 
+        // The wake was given up on: the reason stays reported on idle polls until the leader
+        // reads the mail.
+        for _ in 0..2 {
+            assert!(host.tick_room(room.path(), sample_time())?.is_empty());
+            let reason = host.failure(room.path()).expect("the failure is reported");
+            assert!(reason.contains("no wake transport"), "{reason}");
+        }
+        leader_mail::read_text(room.path())?;
+        assert!(host.tick_room(room.path(), sample_time())?.is_empty());
+        assert_eq!(host.failure(room.path()), None);
+
         // Simulating app restart: a fresh host reconciles persisted generation 2 against an empty
         // leaders directory and revokes it.
         let mut restarted = WakeHost::default();
@@ -919,7 +972,7 @@ mod tests {
         let mut record = sample_record(room.path(), "codex", 10, 9, None);
         record.started = Utc::now() - chrono::Duration::minutes(10);
 
-        let write_rollout = |id: &str, cwd: &Path, started: DateTime<Utc>| {
+        let write_rollout = |id: &str, cwd: &Path, started: DateTime<Utc>, source: &str| {
             let dir = sessions.join("2026/12/21");
             std::fs::create_dir_all(&dir)?;
             std::fs::write(
@@ -928,7 +981,7 @@ mod tests {
                     started.format("%Y-%m-%dT%H-%M-%S")
                 )),
                 format!(
-                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"timestamp\":\"{}\",\"cwd\":\"{}\"}}}}\n",
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"timestamp\":\"{}\",\"cwd\":\"{}\",\"source\":\"{source}\"}}}}\n",
                     started.to_rfc3339(),
                     cwd.display()
                 ),
@@ -937,12 +990,26 @@ mod tests {
         };
 
         // Rollouts that cannot be this launch: another working directory, and one started
-        // before the launch. The pane stays pending and wake/ is never touched.
-        write_rollout("other-cwd", &room.path().join("elsewhere"), Utc::now())?;
+        // before the launch. Neither can a job in the leader's folder, marked by Codex or known
+        // from its record. The pane stays pending and wake/ is never touched.
+        write_rollout(
+            "other-cwd",
+            &room.path().join("elsewhere"),
+            Utc::now(),
+            "cli",
+        )?;
         write_rollout(
             "too-early",
             room.path(),
             record.started - chrono::Duration::hours(1),
+            "cli",
+        )?;
+        write_rollout("exec-job", room.path(), Utc::now(), "exec")?;
+        write_rollout("recorded-job", room.path(), Utc::now(), "cli")?;
+        std::fs::create_dir_all(room.path().join("jobs"))?;
+        std::fs::write(
+            room.path().join("jobs/j1.json"),
+            r#"{"id":"j1","session":"recorded-job"}"#,
         )?;
         assert_eq!(
             host.register_from_record(room.path(), &record, None)?,
@@ -960,7 +1027,17 @@ mod tests {
             "11111111-2222-3333-4444-555555555555",
             room.path(),
             Utc::now(),
+            "cli",
         )?;
+        // A leader resumed from Codex's own list runs an older thread, not this one.
+        let picked = leaders::Record {
+            picked: true,
+            ..record.clone()
+        };
+        assert_eq!(
+            host.register_from_record(room.path(), &picked, None)?,
+            BindState::Pending
+        );
         assert_eq!(
             host.register_from_record(room.path(), &record, None)?,
             BindState::Bound(1)

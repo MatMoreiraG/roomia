@@ -141,7 +141,7 @@ impl Transport for OpenCodeTransport {
             &url,
         ]);
         let output = run_bounded(&mut cmd, Some(config.as_bytes()), self.timeout)
-            .map_err(|e| Error::Permanent(format!("failed to spawn {:?}: {e}", self.program)))?;
+            .map_err(|e| Error::Transient(format!("failed to spawn {:?}: {e}", self.program)))?;
         let (stdout, stderr) = (output.stdout, output.stderr);
         let status = match output.end {
             ChildEnd::Exited(status) => status,
@@ -212,7 +212,7 @@ fn first_line(bytes: &[u8]) -> Option<&str> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Mutex, time::Instant};
+    use std::{fs, path::Path, sync::Mutex, time::Instant};
 
     /// Serialises tests that mutate the process-wide `OPENCODE_SERVER_PASSWORD`.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -233,9 +233,7 @@ mod tests {
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, body).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        crate::make_test_program(&path).unwrap();
         path
     }
 

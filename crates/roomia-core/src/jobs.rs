@@ -1,7 +1,7 @@
 use roomia_platform::fs::FileLock as _;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
@@ -1413,6 +1413,35 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
         .collect();
     jobs.sort_unstable_by_key(JobSummary::display_key);
     jobs
+}
+
+/// The provider session ids `room`'s jobs ran in, with those its agents continue from
+/// (`sessions.json`). Takes no lock; a record that cannot be read is left out.
+pub fn session_ids(room: &Path) -> BTreeSet<String> {
+    #[derive(Deserialize)]
+    struct Saved {
+        #[serde(default)]
+        session: Option<String>,
+    }
+    let mut ids: BTreeSet<String> = fs::read(room.join("sessions.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+        .into_iter()
+        .flat_map(BTreeMap::into_values)
+        .collect();
+    ids.extend(
+        fs::read_dir(room.join("jobs"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|path| {
+                let saved: Saved = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+                saved.session
+            }),
+    );
+    ids
 }
 
 /// One record as [`statusline_jobs`] lists it.

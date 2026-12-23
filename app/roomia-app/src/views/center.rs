@@ -166,6 +166,16 @@ mod words {
     pub fn wake_pending() -> &'static str {
         t("center.wake_pending", "wake pending")
     }
+    pub fn wake_failed() -> &'static str {
+        t("center.wake_failed", "wake failed")
+    }
+    pub fn wake_failed_tip(reason: &str) -> String {
+        t(
+            "center.wake_failed_tip",
+            "Mail is waiting and the leader could not be woken: {reason}",
+        )
+        .replace("{reason}", reason)
+    }
     pub fn leader_exit(exit: &str) -> String {
         t("center.leader_exit", "leader {exit}").replace("{exit}", exit)
     }
@@ -1952,17 +1962,33 @@ impl RoomiaApp {
             .child(leader_control)
             .map(|el| {
                 if let Some(pane) = terminal.filter(|pane| pane.live()) {
-                    el.child(leader_status(&theme, pane.status.as_ref())).when(
-                        pane.wake_pending,
-                        |el| {
+                    el.child(leader_status(&theme, pane.status.as_ref()))
+                        .when(pane.wake_pending, |el| {
                             el.child(pill(
                                 &theme,
                                 words::wake_pending(),
                                 c.muted,
                                 c.muted.alpha(theme.opacity.pill_soft),
                             ))
-                        },
-                    )
+                        })
+                        .when_some(pane.wake_failure.as_deref(), |el, reason| {
+                            let id = format!("wake-failed-{}", selected.display());
+                            el.child(
+                                pill(
+                                    &theme,
+                                    words::wake_failed(),
+                                    c.bad,
+                                    c.bad.alpha(theme.opacity.pill_soft),
+                                )
+                                .id(SharedString::from(id))
+                                .tooltip(wrapped_tip(
+                                    words::wake_failed_tip(reason).into(),
+                                    theme.clone(),
+                                    self.fonts.ui.clone(),
+                                    s.chair_tooltip_width,
+                                )),
+                            )
+                        })
                 } else if elsewhere {
                     el.child(pill(
                         &theme,
