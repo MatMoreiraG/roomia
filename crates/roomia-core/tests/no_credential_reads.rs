@@ -11,29 +11,90 @@ use std::{
 
 use anyhow::{Context, Result};
 
-/// Legitimate mentions, as (path suffix, fragment, text the line must hold). `platform/mod.rs`
-/// (roomia-core) lists `.netrc` in `SECRET_PATHS`, the set of paths the sandbox refuses to
-/// expose to a job; naming the file there is protection, not a read. `accounts.rs` names
-/// `.roomia-secret`, where older versions kept a pasted token or key, only to delete it unread.
+/// Legitimate mentions, as (path suffix, fragment, the whole line without its indentation; empty
+/// allows any line). `platform/mod.rs` (roomia-core) lists `.netrc` in `SECRET_PATHS`, the set of
+/// paths the sandbox refuses to expose to a job; naming the file there is protection, not a read.
+///
+/// The others are the only way to `.roomia-secret`, where older versions saved a pasted token or
+/// key and which the accounts set up with one still use (#340): its name, the one place that
+/// opens it (for reading only), the function that returns its value and that function's two
+/// callers, the CLI's account environment and the core adapter. Each may appear once, so a new
+/// reader, or anything that writes or deletes the file, fails here.
 const ALLOWED: &[(&str, &str, &str)] = &[
     ("platform/mod.rs", ".netrc", ""),
     (
         "roomia-core/src/accounts.rs",
         ".roomia-secret",
-        "const OLD_SECRET: &str = \".roomia-secret\";",
+        "const SAVED_SECRET: &str = \".roomia-secret\";",
+    ),
+    (
+        "roomia-core/src/accounts.rs",
+        "SAVED_SECRET",
+        "open_nofollow(&dir.join(SAVED_SECRET), OpenOptions::new().read(true))",
+    ),
+    (
+        "roomia-core/src/accounts.rs",
+        "open_saved_login",
+        "fn open_saved_login(dir: &Path) -> std::io::Result<File> {",
+    ),
+    (
+        "roomia-core/src/accounts.rs",
+        "open_saved_login",
+        "let mut file = open_saved_login(&account.dir).with_context(|| {",
+    ),
+    (
+        "roomia-core/src/accounts.rs",
+        "saved_login_env",
+        "pub fn saved_login_env(account: &Account) -> Result<Vec<(String, String)>> {",
+    ),
+    (
+        "roomia-cli/src/account.rs",
+        "saved_login_env",
+        "env.extend(roomia_core::accounts::saved_login_env(account)?);",
+    ),
+    (
+        "roomia-core/src/adapter.rs",
+        "saved_login_env",
+        "let env = crate::accounts::saved_login_env(&account)?;",
     ),
 ];
 
-/// roomia keeps no pasted token or key either: `claude setup-token` and the file it was saved in
-/// are gone.
+/// roomia offers no way to add a token or key: `claude setup-token` is gone. The names after it
+/// lead to the file where older versions saved one.
 const FRAGMENTS: &[&str] = &[
     ".credentials.json",
     "auth.json",
     ".netrc",
     ".ssh/id_",
-    ".roomia-secret",
     "setup-token",
+    ".roomia-secret",
+    "SAVED_SECRET",
+    "open_saved_login",
+    "saved_login_env",
 ];
+
+/// The restored readers of the saved token or key, and nothing else, are let through.
+#[test]
+fn the_saved_login_guard_refuses_new_readers_and_writers() {
+    let accounts = "crates/roomia-core/src/accounts.rs";
+    let refused = |path: &str, line: &str| {
+        let fragment = line_fragment(line).expect("the line names the saved file");
+        allowed(path, fragment, line).is_none()
+    };
+    for (suffix, _, line) in ALLOWED.iter().filter(|(_, _, line)| !line.is_empty()) {
+        assert!(!refused(&format!("crates/{suffix}"), line), "{line}");
+        assert!(refused("crates/roomia-core/src/jobs.rs", line), "{line}");
+    }
+    for line in [
+        "let path = account.dir.join(\".roomia-secret\");",
+        "fs::write(dir.join(SAVED_SECRET), value)?;",
+        "fs::remove_file(dir.join(SAVED_SECRET))?;",
+        "open_nofollow(&dir.join(SAVED_SECRET), OpenOptions::new().write(true))",
+        "let copy = saved_login_env(account)?;",
+    ] {
+        assert!(refused(accounts, line), "{line}");
+    }
+}
 
 #[test]
 fn no_source_reads_known_credential_files() -> Result<()> {
@@ -45,8 +106,15 @@ fn no_source_reads_known_credential_files() -> Result<()> {
         .to_owned();
 
     let mut hits: Vec<(String, usize)> = Vec::new();
+    let mut used = vec![0; ALLOWED.len()];
     for src in crate_src_dirs(&root)? {
-        walk(&root, &src, &mut hits)?;
+        walk(&root, &src, &mut hits, &mut used)?;
+    }
+    for ((path, _, line), count) in ALLOWED.iter().zip(used) {
+        assert!(
+            line.is_empty() || count == 1,
+            "{path} must hold this line once, not {count} times: {line}"
+        );
     }
 
     if hits.is_empty() {
@@ -78,11 +146,17 @@ fn crate_src_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-/// Recurse over `path`; check every `.rs` file, skipping test code.
-fn walk(root: &Path, path: &Path, hits: &mut Vec<(String, usize)>) -> Result<()> {
+/// Recurse over `path`; check every `.rs` file, skipping test code. `used` counts the lines each
+/// [`ALLOWED`] entry let through.
+fn walk(
+    root: &Path,
+    path: &Path,
+    hits: &mut Vec<(String, usize)>,
+    used: &mut [usize],
+) -> Result<()> {
     if path.is_dir() {
         for entry in fs::read_dir(path)? {
-            walk(root, &entry?.path(), hits)?;
+            walk(root, &entry?.path(), hits, used)?;
         }
         return Ok(());
     }
@@ -131,10 +205,11 @@ fn walk(root: &Path, path: &Path, hits: &mut Vec<(String, usize)>) -> Result<()>
             cfg_pending = true;
             continue;
         }
-        if let Some(fragment) = line_fragment(line)
-            && !allowed(&relative, fragment, line)
-        {
-            hits.push((relative.clone(), number));
+        if let Some(fragment) = line_fragment(line) {
+            match allowed(&relative, fragment, line) {
+                Some(entry) => used[entry] += 1,
+                None => hits.push((relative.clone(), number)),
+            }
         }
     }
     Ok(())
@@ -160,8 +235,11 @@ fn line_fragment(line: &str) -> Option<&'static str> {
     }
 }
 
-fn allowed(path: &str, fragment: &str, line: &str) -> bool {
-    ALLOWED.iter().any(|(suffix, allowed_fragment, text)| {
-        path.ends_with(suffix) && *allowed_fragment == fragment && line.contains(text)
+/// The [`ALLOWED`] entry that lets `line` through, if any.
+fn allowed(path: &str, fragment: &str, line: &str) -> Option<usize> {
+    ALLOWED.iter().position(|(suffix, allowed_fragment, text)| {
+        path.ends_with(suffix)
+            && *allowed_fragment == fragment
+            && (text.is_empty() || line.trim() == *text)
     })
 }

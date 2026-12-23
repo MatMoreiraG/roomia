@@ -656,7 +656,8 @@ pub(crate) const ROOMIA_VARS: &[&str] = &[
 /// namespace, and single names where a prefix would reach other services' secrets
 /// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). None of them passes a login: roomia never
 /// hands a CLI a key or token from the caller's environment ([`names_a_login`]). Each CLI signs in
-/// with its own login; an API key is used through OpenCode, which keeps it itself.
+/// with its own login, or an older account's saved token or key ([`Config::env`]); a new API key is
+/// used through OpenCode, which keeps it itself.
 pub(crate) fn adapter_env_allow(
     adapter: &str,
 ) -> (&'static [&'static str], &'static [&'static str]) {
@@ -1524,17 +1525,10 @@ fn checkout_call_config(
     {
         let account = crate::accounts::find(login)?
             .with_context(|| format!("account {login} no longer exists"))?;
-        // roomia reads and keeps no login: an account set up with a saved token or key must
-        // sign in again with its CLI's own login. Its old saved file goes, unread.
-        if account.auth != "login" {
-            let _ = crate::accounts::drop_old_secret(&account.dir);
-        }
-        anyhow::ensure!(
-            account.auth == "login",
-            "account {login} was set up with a saved {}; roomia no longer reads or keeps one. \
-             Run `roomia account login {login}` to sign it in with its CLI's own login.",
-            account.auth
-        );
+        // An account set up earlier with a saved token or key still signs in with it (#340); one
+        // that uses its CLI's own login gives nothing here.
+        let env = crate::accounts::saved_login_env(&account)?;
+        config.env.0.extend(env);
     }
     config.hidden_account_dirs = crate::accounts::all()
         .iter()
@@ -4469,6 +4463,63 @@ mod tests {
             cmd.get_envs()
                 .any(|(key, value)| key == "ROOMIA_LEADER" && value.is_none())
         );
+    }
+
+    /// #340: a follow-up on a job hands the CLI the key saved for its account, and a login account
+    /// gets none, whether from a file left in its folder or from the caller's environment.
+    #[test]
+    fn a_follow_up_call_signs_in_with_the_saved_key_of_its_account() -> Result<()> {
+        const CHILD: &str = "ROOMIA_SAVED_LOGIN_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let home = crate::canonical_tempdir()?;
+            let output = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "adapter::tests::a_follow_up_call_signs_in_with_the_saved_key_of_its_account",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join(".config"))
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .env("XDG_STATE_HOME", home.path().join("state"))
+                .env("XDG_CACHE_HOME", home.path().join("cache"))
+                .env("ANTHROPIC_API_KEY", "inherited")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {stderr}"
+            );
+            return Ok(());
+        }
+
+        let root = quota::config_root().context("no config folder")?;
+        let dir = root.join("accounts/claude2");
+        roomia_platform::fs::create_private_dir(&dir)?;
+        let file = dir.join(".roomia-secret");
+        roomia_platform::fs::write_private(&file, b"sk-fake-saved\n")?;
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path())?;
+        for (auth, key) in [("key", Some("sk-fake-saved")), ("login", None)] {
+            let accounts = json!({"claude2": {"service": "claude", "dir": dir, "auth": auth}});
+            fs::write(root.join("accounts.json"), accounts.to_string())?;
+            let config = Config::default();
+            let (_, config) =
+                checkout_call_config(&room, "claude2", config, Continue::Latest(false))?;
+            assert!(!format!("{config:?}").contains("sk-fake-saved"));
+            assert!(config.hidden_account_dirs.contains(&dir));
+            let mut cmd = Command::new("true");
+            config.env_args(&mut cmd, "claude");
+            let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(
+                envs[std::ffi::OsStr::new("ANTHROPIC_API_KEY")],
+                key.map(std::ffi::OsStr::new),
+                "{auth}"
+            );
+        }
+        assert_eq!(fs::read_to_string(file)?, "sk-fake-saved\n");
+        Ok(())
     }
 
     #[test]

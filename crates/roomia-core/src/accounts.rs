@@ -1,9 +1,11 @@
 //! Read the account registry and identify accounts by their configured directories.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use roomia_platform::fs::open_nofollow;
 use serde_json::{Map, Value};
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -15,8 +17,8 @@ pub struct Account {
     pub name: String,
     pub service: String,
     pub dir: PathBuf,
-    /// "login" (the CLI's own login). Older entries may say "token" or "key": those accounts
-    /// must sign in again, since roomia no longer reads or keeps a pasted token or key.
+    /// "login" (the CLI's own login), the only one a new account gets. Older entries may say
+    /// "token" or "key": those accounts keep signing in with the one saved in their folder.
     pub auth: String,
     pub scoped: bool,
     /// Other config directories signed in to the same subscription, such as the one an
@@ -70,20 +72,52 @@ fn raw_in(path: &Path) -> Result<Map<String, Value>> {
     }
 }
 
+/// The file in an account's folder where older roomia versions saved a pasted token or API key.
+/// roomia only ever reads it: nothing here creates, changes or deletes it.
+const SAVED_SECRET: &str = ".roomia-secret";
+
+/// Opens the saved file in the account folder `dir` for reading only, refusing a symlink.
+fn open_saved_login(dir: &Path) -> std::io::Result<File> {
+    open_nofollow(&dir.join(SAVED_SECRET), OpenOptions::new().read(true))
+}
+
+/// The sign-in variables, for the child process only, of an account set up earlier with a saved
+/// token or key. Any other account gives none, and its folder is not looked at. The value goes
+/// nowhere else: no error names it.
+pub fn saved_login_env(account: &Account) -> Result<Vec<(String, String)>> {
+    let variables = account.saved_login_vars();
+    if variables.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (name, auth) = (&account.name, &account.auth);
+    let mut file = open_saved_login(&account.dir).with_context(|| {
+        format!(
+            "could not open the saved {auth} of account {name}; run `roomia account login {name}` \
+             to sign it in with its CLI's own login"
+        )
+    })?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && roomia_platform::fs::is_private(&meta),
+        "the saved {auth} of account {name} must be a regular file readable only by you (chmod 600)"
+    );
+    let mut secret = String::new();
+    file.read_to_string(&mut secret)
+        .with_context(|| format!("could not read the saved {auth} of account {name}"))?;
+    let secret = secret.trim();
+    ensure!(
+        !secret.is_empty(),
+        "the saved {auth} of account {name} is empty"
+    );
+    Ok(variables
+        .iter()
+        .map(|&variable| (variable.to_owned(), secret.to_owned()))
+        .collect())
+}
+
 /// Every registered account. A corrupt or unreadable accounts.json gives none, with a warning
 /// on stderr (once per run) naming the file, so a broken registry is never silent; [`find`]
 /// returns the error itself.
-/// Delete, unread, the file where older roomia versions kept a pasted token or API key in an
-/// account's folder. roomia no longer reads or keeps one; a symlink there is removed, not
-/// followed.
-pub fn drop_old_secret(dir: &Path) -> std::io::Result<()> {
-    const OLD_SECRET: &str = ".roomia-secret";
-    match fs::remove_file(dir.join(OLD_SECRET)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
-
 pub fn all() -> Vec<Account> {
     let path = match store() {
         Ok(path) => path,
@@ -151,6 +185,22 @@ pub fn conventional_dir(service: &str, name: &str) -> Option<PathBuf> {
 }
 
 impl Account {
+    /// The variables its CLI takes the account's saved token or key from; none for an account
+    /// that signs in with the CLI's own login.
+    fn saved_login_vars(&self) -> &'static [&'static str] {
+        match (self.service.as_str(), self.auth.as_str()) {
+            ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
+            ("claude", "key") => &["ANTHROPIC_API_KEY"],
+            ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            _ => &[],
+        }
+    }
+
+    /// Whether the account was set up earlier with a saved token or key and still signs in with it.
+    pub fn has_saved_login(&self) -> bool {
+        !self.saved_login_vars().is_empty()
+    }
+
     /// Every config directory that signs in to this account: its own, its aliases and the
     /// conventional `~/.SERVICE-NAME`. Identity comes from where a session runs, never from
     /// the credentials inside.
@@ -242,6 +292,78 @@ mod tests {
         let accounts = all_in(&path);
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].name, "claude2");
+        Ok(())
+    }
+
+    const VALUE: &str = "sk-fake-saved-value";
+
+    fn account(dir: &Path, service: &str, auth: &str) -> Account {
+        Account {
+            name: "work".into(),
+            service: service.into(),
+            dir: dir.to_owned(),
+            auth: auth.into(),
+            scoped: false,
+            aliases: Vec::new(),
+            order: None,
+        }
+    }
+
+    /// #340: an account set up earlier keeps its saved token or key, and the file stays; a login
+    /// account never reads one, even when it is there.
+    #[test]
+    fn only_an_account_with_a_saved_token_or_key_reads_the_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(SAVED_SECRET);
+        roomia_platform::fs::write_private(&file, format!("{VALUE}\n").as_bytes())?;
+        let cases: [(&str, &str, &[&str]); 5] = [
+            ("claude", "token", &["CLAUDE_CODE_OAUTH_TOKEN"]),
+            ("claude", "key", &["ANTHROPIC_API_KEY"]),
+            ("codex", "key", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
+            ("claude", "login", &[]),
+            ("codex", "login", &[]),
+        ];
+        for (service, auth, variables) in cases {
+            let account = account(dir.path(), service, auth);
+            let expected: Vec<_> = variables
+                .iter()
+                .map(|&variable| (variable.to_owned(), VALUE.to_owned()))
+                .collect();
+            assert_eq!(saved_login_env(&account)?, expected, "{service} {auth}");
+            assert_eq!(account.has_saved_login(), !variables.is_empty());
+        }
+        assert_eq!(fs::read_to_string(&file)?, format!("{VALUE}\n"));
+        // A login account does not even look: a file that cannot be read is no error.
+        fs::remove_file(&file)?;
+        fs::create_dir(&file)?;
+        assert!(saved_login_env(&account(dir.path(), "claude", "login"))?.is_empty());
+        assert!(saved_login_env(&account(dir.path(), "claude", "key")).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_or_shared_saved_file_is_refused_without_its_value() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(SAVED_SECRET);
+        let account = account(dir.path(), "claude", "key");
+        let refused = || {
+            let error = format!("{:#}", saved_login_env(&account).unwrap_err());
+            assert!(error.contains("account work"), "{error}");
+            assert!(!error.contains(VALUE), "{error}");
+        };
+        refused(); // no file
+        let other = dir.path().join("other");
+        roomia_platform::fs::write_private(&other, VALUE.as_bytes())?;
+        std::os::unix::fs::symlink(&other, &file)?;
+        refused();
+        assert_eq!(fs::read_to_string(&other)?, VALUE);
+        fs::remove_file(&file)?;
+        roomia_platform::fs::write_private(&file, VALUE.as_bytes())?;
+        roomia_platform::fs::set_mode(&file, 0o644)?;
+        refused();
+        roomia_platform::fs::write_private(&file, b" \n")?;
+        refused();
         Ok(())
     }
 }

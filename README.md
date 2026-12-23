@@ -253,7 +253,7 @@ Safer to trust, because someone checks. The leader reads each result, the tests 
 
 Not tied to one session, because the state lives in plain files. Minutes, a board, deliverables, a cost log, the vault. Any agent starts by reading them, including a new leader after you switch.
 
-Limits are respected, not dodged. roomia drives the official CLIs with your own logins. It does not call model APIs and it never reads your credentials.
+Limits are respected, not dodged. roomia drives the official CLIs with your own logins. It does not call model APIs and it never reads the CLIs' credential files.
 
 ## What a job looks like
 
@@ -401,7 +401,7 @@ By default, `[sandbox] home` in `room.toml` is `hide-secrets`. It hides common s
 
 ## More than one account
 
-If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, runs the CLI's own login with your subscription and registers the name. roomia never asks for, reads or keeps a token or API key. An account added earlier with a pasted token or key stops working until you run `roomia account login NAME`, which signs it in with the CLI's own login and deletes the old saved file without reading it. To use Anthropic's API with a key, use it through OpenCode. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
+If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, runs the CLI's own login with your subscription and registers the name. That login is the only way to add an account: roomia has no place to enter a token or API key. An account set up earlier with a saved token or key keeps working. For that account only, roomia still reads the saved file (`.roomia-secret` in the account's folder) at each call and hands the value to its CLI. `roomia account login NAME` switches it to the CLI's own login; the file stays where it is and roomia no longer reads it. To use Anthropic's API with a new key, use it through OpenCode. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
 
 If an account hits its limit, roomia does not retry on another account of the same service. Set `failover = true` under `[accounts]` in `room.toml` to allow it; roomia then shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Sharing accounts is against the terms of most providers. Extra accounts work for Claude and Codex. Antigravity has one account for now. The CLI keeps a single login per system user, in `~/.gemini/antigravity-cli` and the system keyring, with no profile flag or config folder variable. To use two Gemini accounts today, run the second under another Linux user or inside a container (distrobox or Docker) with its own login, and use it by hand; roomia has no setting to start the CLI that way yet.
 

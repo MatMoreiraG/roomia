@@ -233,7 +233,8 @@ pub struct Instance {
     pub(crate) dir: Option<PathBuf>,
     pub(crate) login: Option<String>,
     pub(crate) account: String,
-    cli_login: bool,
+    /// The account signs in with a token or key saved earlier, not with its CLI's own login.
+    saved_login: bool,
 }
 
 impl Instance {
@@ -266,7 +267,7 @@ impl Instance {
             dir: None,
             account: login.as_deref().unwrap_or(name).to_owned(),
             login,
-            cli_login: true,
+            saved_login: false,
         }
     }
 
@@ -336,9 +337,7 @@ impl Instance {
                 .as_deref()
                 .and_then(|dir| accounts::owner(adapter.name(), dir))
         });
-        let cli_login = registered
-            .as_ref()
-            .is_none_or(|account| account.auth == "login");
+        let saved_login = registered.as_ref().is_some_and(Account::has_saved_login);
         let login = registered.map(|account| account.name);
         let account = login
             .as_deref()
@@ -362,7 +361,7 @@ impl Instance {
             dir,
             login,
             account,
-            cli_login,
+            saved_login,
         })
     }
 
@@ -404,14 +403,14 @@ impl Instance {
     /// Checks this account's own login. Status commands expose only their exit code to roomia.
     /// Copilot and agy use live quota readings. OpenCode always returns [`LoginState::Unknown`]
     /// because its auth listing prints credentials. Local has no login and also returns Unknown.
-    /// An account set up with a pasted token or key, which roomia no longer reads or keeps, is
-    /// logged out until `roomia account login` signs it in with the CLI's own login.
+    /// An account set up earlier with a saved token or key is logged in: its CLI gets that one at
+    /// each call, so its status command, run without it, would say otherwise.
     pub fn login_state(&self, workspace: &Path, check: LoginCheck) -> LoginState {
-        if !self.cli_login {
-            return LoginState::LoggedOut;
-        }
         if self.dir.as_ref().is_some_and(|dir| !dir.is_dir()) {
             return LoginState::Unknown;
+        }
+        if self.saved_login {
+            return LoginState::LoggedIn;
         }
 
         let status = self.adapter.status_command();
@@ -603,8 +602,8 @@ impl Instance {
             dir: Some(resolve_config_dir(path, &account.dir)?),
             login: Some(account.name.clone()),
             account: account.name.clone(),
+            saved_login: account.has_saved_login(),
             name: account.name,
-            cli_login: account.auth == "login",
         })
     }
 }
@@ -733,7 +732,7 @@ fn session_instance(
         name: name.clone(),
         account: name,
         login: None,
-        cli_login: true,
+        saved_login: false,
     })
 }
 
@@ -1105,6 +1104,35 @@ mod tests {
     #[test]
     fn codex_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
         check_status_commands(Agent::Codex, "CODEX_HOME", "login status")
+    }
+
+    /// #340: no status command runs for an account with a saved token or key; a login account in
+    /// the same folder still depends on its CLI's answer.
+    #[test]
+    fn an_account_with_a_saved_token_or_key_reads_as_logged_in() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        for (service, auth, expected) in [
+            ("claude", "token", LoginState::LoggedIn),
+            ("claude", "key", LoginState::LoggedIn),
+            ("codex", "key", LoginState::LoggedIn),
+            ("claude", "login", LoginState::Unknown),
+            ("codex", "login", LoginState::Unknown),
+        ] {
+            let account = Account {
+                name: "work".into(),
+                service: service.into(),
+                dir: dir.clone(),
+                auth: auth.into(),
+                scoped: false,
+                aliases: Vec::new(),
+                order: None,
+            };
+            let instance = Instance::registered(&dir, account)?;
+            let state = instance.login_state(&dir, LoginCheck::CachedOnly);
+            assert_eq!(state, expected, "{service} {auth}");
+        }
+        Ok(())
     }
 
     #[test]
