@@ -911,6 +911,13 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
     // `roomia merge retry` has an entry of its own behind this one. Running both would test the
     // job twice, and the second would find its checkout gone.
     let taken_over = jobs.merge_taken_over(&id, entry.pid, entry.birth);
+    // The leader can close, acknowledge or dismiss the job after its process died (#343), also
+    // while this recovery runs. Its record stays as the leader left it and nothing lands.
+    let closed = jobs::closed_record(room.path(), &id);
+    let drop_closed = || {
+        log.line("dropped the dead entry; the leader already closed or dismissed this job");
+        crate::workspace::build_cache::release(&room, &id);
+    };
 
     if entry.state == EntryState::Resolving {
         let mut reason =
@@ -926,6 +933,11 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         }
         if taken_over {
             log.line(reason);
+            return Ok(());
+        }
+        if closed {
+            log.line(reason);
+            drop_closed();
             return Ok(());
         }
         let mut outcome = MergeOutcome::new(MergeState::Conflict, reason);
@@ -978,6 +990,10 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
 
     if taken_over {
         log.line("dropped the dead entry; a retry merges this job");
+        return Ok(());
+    }
+    if closed {
+        drop_closed();
         return Ok(());
     }
     let previous = previous_outcome(&jobs, &id, entry.state.as_str());
@@ -1069,6 +1085,10 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         log.line(format!(
             "the recovery did not land ({why}); a retry merges this job"
         ));
+        return Ok(());
+    }
+    if !landed && jobs::closed_record(room.path(), &id) {
+        drop_closed();
         return Ok(());
     }
     finish(&jobs, &log, &pending, &cancel, outcome, true);
@@ -2002,7 +2022,8 @@ fn valid_id(id: &str) -> bool {
 
 /// Cancellation of the job whose entry is being handled: the job record says cancelled
 /// (`Jobs::cancel` on a merging job), or, for the process's own job, the runner got the stop
-/// signal.
+/// signal. For an adopted entry (`own` is false) it is also the leader closing or dismissing the
+/// job (#343); a process's own job can read as done because a recovery landed it.
 struct Cancel<'a> {
     room: &'a Path,
     id: &'a str,
@@ -2013,6 +2034,7 @@ impl Cancel<'_> {
     fn requested(&self) -> bool {
         (self.own && jobs::cancellable() && jobs::check_cancelled().is_err())
             || jobs::cancelled_record(self.room, self.id)
+            || (!self.own && jobs::closed_record(self.room, self.id))
     }
 }
 
@@ -3658,6 +3680,164 @@ mod tests {
         let job = jobs.status(Some(&format!("id {INTERRUPTED}")))?;
         assert_eq!(job["status"], "done", "{job}");
         assert_eq!(job["merge"]["state"], "accepted", "{job}");
+        Ok(())
+    }
+
+    /// Every test run adds a line to the returned file.
+    fn count_runs(fx: &Fixture) -> Result<PathBuf> {
+        let runs = fx.dir.join("runs");
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\n[tests]\ncommand = 'echo run >> {}'\n",
+            runs.display()
+        ))?;
+        Ok(runs)
+    }
+
+    /// The interrupted job as its record shows it; reading it notices the dead process.
+    fn interrupted_job(jobs: &Jobs) -> Result<Value> {
+        jobs.status(Some(&format!("id {INTERRUPTED}")))
+    }
+
+    /// Merges job `b` behind the dead entry of a job the leader settled (#343): only `b` is
+    /// tested and lands, and the settled job keeps its record and its checkout.
+    fn assert_recovery_drops_the_job(fx: &Fixture, jobs: &Jobs, runs: &Path) -> Result<()> {
+        let queue = fx.queue()?;
+        let head = entry_of(&queue, INTERRUPTED).expect("the dead entry").head;
+        let before = interrupted_job(jobs)?;
+        let b = fx.pending("b", "b", "b\n")?;
+        let b_head = b.head.clone();
+
+        let second = fx.process("b", b);
+
+        assert_eq!(second.state, MergeState::Accepted, "{second:?}");
+        assert!(fx.landed(&b_head)?);
+        assert!(!fx.landed(&head)?, "the settled job landed");
+        assert_eq!(fs::read_to_string(runs)?, "run\n", "only job b is tested");
+        assert!(queue.entries()?.is_empty());
+        let after = interrupted_job(jobs)?;
+        assert_eq!(after["status"], before["status"], "{after}");
+        assert_eq!(after["merge"], before["merge"], "{after}");
+        assert!(Worktree::load(&fx.room, INTERRUPTED).is_ok());
+        let log = fx.log(INTERRUPTED)?;
+        assert!(log.contains("already closed or dismissed"), "{log}");
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_drops_the_entry_of_a_closed_job() -> Result<()> {
+        for state in [
+            EntryState::Queued,
+            EntryState::Testing,
+            EntryState::Resolving,
+        ] {
+            let fx = Fixture::new()?;
+            let runs = count_runs(&fx)?;
+            interrupted_merge(&fx)?;
+            let path = fx.queue()?.entries()?.remove(0);
+            let mut entry = read_entry(&path)?.expect("the dead entry");
+            entry.state = state;
+            write_entry(&path, &entry)?;
+            let jobs = Jobs::new(&fx.room);
+            assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+
+            jobs.close_merge(&fx.room, INTERRUPTED, "not wanted", false)?;
+
+            assert_recovery_drops_the_job(&fx, &jobs, &runs)?;
+            let job = interrupted_job(&jobs)?;
+            assert_eq!(job["status"], "done", "{job}");
+            assert_eq!(job["merge"]["reason"], "not wanted", "{job}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_drops_the_entry_of_a_job_acknowledged_as_fixed_by_hand() -> Result<()> {
+        let fx = Fixture::new()?;
+        let landing = hand_merged_job(&fx)?;
+        let runs = count_runs(&fx)?;
+        interrupted_merge(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+
+        jobs.acknowledge_hand_fix(&landing, "fixed by hand", Some(INTERRUPTED))?;
+
+        assert_recovery_drops_the_job(&fx, &jobs, &runs)?;
+        assert_eq!(interrupted_job(&jobs)?["status"], "done");
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_drops_the_entry_of_a_dismissed_job() -> Result<()> {
+        let fx = Fixture::new()?;
+        let runs = count_runs(&fx)?;
+        interrupted_merge(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+
+        jobs.dismiss(&format!("id {INTERRUPTED}"))?;
+
+        assert_recovery_drops_the_job(&fx, &jobs, &runs)
+    }
+
+    /// Freeing the chair tile leaves the result for the leader, so the job is still recovered.
+    #[test]
+    fn a_blocked_job_with_only_its_chair_freed_is_still_recovered() -> Result<()> {
+        let fx = Fixture::new()?;
+        let runs = count_runs(&fx)?;
+        interrupted_merge(&fx)?;
+        let head = entry_of(&fx.queue()?, INTERRUPTED)
+            .expect("the dead entry")
+            .head;
+        let jobs = Jobs::new(&fx.room);
+        jobs.dismiss_as(&format!("id {INTERRUPTED}"), jobs::Dismissal::Chair)?;
+        assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+
+        let b = fx.pending("b", "b", "b\n")?;
+        let second = fx.process("b", b);
+
+        assert_eq!(second.state, MergeState::Accepted, "{second:?}");
+        assert_eq!(fs::read_to_string(&runs)?, "run\nrun\n");
+        assert_landed_and_done(&fx, &jobs, &head)
+    }
+
+    /// The leader closes the job while another process, merging job `b`, already tests it.
+    #[test]
+    fn closing_a_job_during_its_recovery_stops_the_landing() -> Result<()> {
+        let fx = Fixture::new()?;
+        let go = fx.dir.join("go");
+        // The loop also ends once a failed test has removed its directory.
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\nretry_failed_test = false\n[tests]\n\
+             command = 'while [ -d {} ] && [ ! -e {} ]; do sleep 0.05; done'\n",
+            fx.dir.display(),
+            go.display(),
+        ))?;
+        interrupted_merge(&fx)?;
+        let b = fx.pending("b", "b", "b\n")?;
+        let b_head = b.head.clone();
+        let queue = fx.queue()?;
+        let child = fork_merge(&fx, "b", b)?;
+        wait_until("the recovery to test the dead entry", || {
+            entry_of(&queue, INTERRUPTED)
+                .is_some_and(|entry| entry.recovered == 1 && entry.state == EntryState::Testing)
+        })?;
+        let head = entry_of(&queue, INTERRUPTED)
+            .expect("the adopted entry")
+            .head;
+
+        let jobs = Jobs::new(&fx.room);
+        assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+        jobs.close_merge(&fx.room, INTERRUPTED, "not wanted", false)?;
+        wait_until("the recovery to drop the entry", || {
+            entry_of(&queue, INTERRUPTED).is_none()
+        })?;
+        fs::write(&go, "")?;
+
+        assert_eq!(exit_code(child)?, 0, "job b lands");
+        assert!(fx.landed(&b_head)?);
+        assert!(!fx.landed(&head)?, "the closed job landed");
+        let job = interrupted_job(&jobs)?;
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(job["merge"]["reason"], "not wanted", "{job}");
         Ok(())
     }
 
