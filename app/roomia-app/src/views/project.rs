@@ -492,6 +492,9 @@ pub(super) struct ProjectView {
     /// The real path of the open image.
     image: Option<PathBuf>,
     image_size: Option<(u32, u32)>,
+    /// Every image shown so far with its decoded size in bytes (0 when unknown), for the memory
+    /// log: GPUI keeps decoded images after the file is closed.
+    images_shown: HashMap<PathBuf, u64>,
     file_scroll: UniformListScrollHandle,
     tokens: TokenWindow,
     /// A file is being read off-thread. Dropping the task cancels it.
@@ -527,6 +530,7 @@ impl ProjectView {
             data: None,
             image: None,
             image_size: None,
+            images_shown: HashMap::new(),
             file_scroll: UniformListScrollHandle::new(),
             tokens: TokenWindow::default(),
             loading: None,
@@ -613,6 +617,15 @@ impl ProjectView {
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
+    }
+
+    /// What the Project tab holds, for the memory log.
+    pub(super) fn sizes(&self) -> [(&'static str, u64); 3] {
+        [
+            ("images_shown", self.images_shown.len() as u64),
+            ("images_shown_bytes", self.images_shown.values().sum()),
+            ("blame_commits", self.attribution.len() as u64),
+        ]
     }
 
     pub(super) fn summary(&self) -> String {
@@ -793,6 +806,12 @@ impl ProjectView {
         self.data = loaded.data;
         self.image = loaded.image;
         self.image_size = loaded.image_size;
+        if let Some(path) = &self.image {
+            let bytes = self
+                .image_size
+                .map_or(0, |(w, h)| u64::from(w) * u64::from(h) * 4);
+            self.images_shown.insert(path.clone(), bytes);
+        }
         self.file_scroll = UniformListScrollHandle::new();
         if self.listing.blame_on() {
             self.start_blame(cx);
