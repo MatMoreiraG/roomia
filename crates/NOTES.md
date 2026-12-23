@@ -1239,6 +1239,11 @@ the test fixtures pass the variable through their cleared environment.
 - `[merge] max_parallel_gates = 2` (at least 1; 0 is refused) caps gates running at once, counting the
   integration checkout. A gate at the cap waits ("waiting for a gate slot") with no time limit; the
   `MEM_HOLD_MAX` bound applies to the memory wait only. With no gate running it always starts.
+- A waiting merge gate goes before check gates (#342, `admission.rs`). While it holds or is
+  refused it keeps `<room>/admission/<pid>.waiting`, and a check gate (`Gate::yields`) starts only
+  if both still fit in slots and memory; during `hold_gate_slot` the cost is unknown, so no check
+  gate starts. Running gates go on. A mark of a dead process, or one not rewritten for 60 s, is
+  ignored and deleted.
 - `[merge] gate_test_threads` (optional integer, at least 1, unset by default) sets
   `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` on each gate check command unless the command
   environment already sets them.

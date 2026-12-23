@@ -157,7 +157,7 @@ pub(crate) fn run_outcome_with_progress(
 
 /// The options the check runs its commands with. The admission gate is the room's ledger,
 /// the same one the merge gate uses, so the check's commands reserve memory and count
-/// toward `max_parallel_gates` like any other gate's.
+/// toward `max_parallel_gates` like any other gate's. It yields to a waiting merge gate.
 fn run_opts(room: &Room, policy: &RoomPolicy) -> RunOpts {
     RunOpts {
         timeout: policy.merge.test_timeout,
@@ -165,7 +165,10 @@ fn run_opts(room: &Room, policy: &RoomPolicy) -> RunOpts {
         kill_pause: test_runner::KILL_PAUSE,
         env: policy.tests.env.clone(),
         tail_lines: PARSE_LINES,
-        admission: policy.admission.gate(room.path()),
+        admission: policy.admission.gate(room.path()).map(|gate| crate::admission::Gate {
+            yields: true,
+            ..gate
+        }),
         gate_test_threads: policy.merge.gate_test_threads,
     }
 }
@@ -1331,6 +1334,7 @@ mod tests {
             .admission
             .expect("the check gate admits through the room's ledger");
         assert_eq!(gate.dir, room.path().join("admission"));
+        assert!(gate.yields);
         assert_eq!(opts.gate_test_threads, None);
         let mut policy = RoomPolicy::default();
         policy.admission.enabled = false;

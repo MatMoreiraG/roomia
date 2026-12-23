@@ -189,6 +189,9 @@ pub struct Gate {
     pub policy: Policy,
     /// Most gate commands that may run at once across the room; 0 means no cap.
     pub max_parallel: usize,
+    /// Whether this gate gives way to a waiting one that does not: the check gate yields, the
+    /// merge gate does not (#342).
+    pub yields: bool,
 }
 
 impl Gate {
@@ -227,6 +230,95 @@ pub enum Admission {
     Cancelled,
 }
 
+/// The extension of the file `<pid>.waiting`, by which a gate that does not yield says it
+/// waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH`, like a ledger entry.
+const WAITING: &str = "waiting";
+
+/// A mark not rewritten for this long no longer counts, so a waiter that stopped asking without
+/// removing it (cancelled between asks, hung) cannot hold others back for good. It is well over
+/// [`MAX_BACKOFF`], the longest a waiter goes between two asks.
+const MARK_STALE: Duration = Duration::from_secs(60);
+
+/// The peak of a mark whose cost is not known yet: nothing that yields may start.
+const UNKNOWN_PEAK: u64 = u64::MAX;
+
+fn mark_path(dir: &Path, pid: u32) -> PathBuf {
+    dir.join(format!("{pid}.{WAITING}"))
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// The text of this process's ledger entry or waiting mark.
+fn own_record(mb: u64) -> String {
+    let process_birth =
+        birth(std::process::id()).map_or_else(|| "-".to_owned(), |value| value.to_string());
+    format!("{mb} {} {process_birth}\n", unix_secs())
+}
+
+/// The largest peak among the live, fresh waiting marks of other processes. Marks of dead or
+/// reused pids and stale ones are deleted. This process's own mark does not count.
+fn waiting_peak(dir: &Path, process_birth: impl Fn(u32) -> Option<u64>) -> io::Result<Option<u64>> {
+    let mut peak = None;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != WAITING) {
+            continue;
+        }
+        let pid = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<u32>().ok());
+        if pid == Some(std::process::id()) {
+            continue;
+        }
+        let text = fs::read_to_string(&path).ok();
+        if let (Some(pid), Some(text)) = (pid, text) {
+            let mut fields = text.split_whitespace();
+            let mut number = || fields.next().and_then(|field| field.parse::<u64>().ok());
+            let (mb, written, recorded_birth) = (number(), number(), number());
+            if let (Some(mb), Some(written)) = (mb, written)
+                && unix_secs().abs_diff(written) < MARK_STALE.as_secs()
+                && pid_is_running(pid)
+                && recorded_birth.is_none_or(|recorded| {
+                    process_birth(pid).is_none_or(|current| current == recorded)
+                })
+            {
+                peak = peak.max(Some(mb));
+                continue;
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+    Ok(peak)
+}
+
+/// Why a gate that yields may not start beside a waiting one that needs `peak_mb`: starting is
+/// fine only when both still fit, in slots and in memory.
+fn would_delay(
+    peak_mb: u64,
+    snapshot: Option<&Snapshot>,
+    reserved_mb: u64,
+    cost: &Cost,
+    policy: &Policy,
+    running: usize,
+    max_parallel: usize,
+) -> Option<String> {
+    let no_slot = max_parallel > 0 && running + 1 >= max_parallel;
+    let no_memory = snapshot.is_some_and(|snapshot| {
+        snapshot
+            .mem_available_mb
+            .saturating_sub(policy.reserve_desktop_mb)
+            .saturating_sub(reserved_mb)
+            < peak_mb.saturating_add(cost.peak_mb)
+    });
+    (peak_mb == UNKNOWN_PEAK || no_slot || no_memory)
+        .then(|| "waiting for the merge gate, which is waiting to start".to_owned())
+}
+
 /// The sum and count of live ledger entries. Entries for dead or reused pids are deleted.
 fn live_entries(
     dir: &Path,
@@ -235,6 +327,10 @@ fn live_entries(
     let (mut reserved_mb, mut running) = (0, 0);
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
+        // Waiting marks are not running gates; `waiting_peak` reads and cleans them.
+        if path.extension().is_some_and(|extension| extension == WAITING) {
+            continue;
+        }
         let pid = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -262,12 +358,19 @@ fn live_entries(
 
 /// How many gate commands run now under the room's ledger (dead entries are cleaned). A ledger
 /// that cannot be used counts as none.
+///
+/// The merge queue asks this while it holds its gate back, before [`acquire`], so for a gate
+/// that does not yield each ask also leaves a waiting mark with an unknown cost.
 pub fn running_gates(gate: &Gate) -> usize {
     let count = || -> io::Result<usize> {
         fs::create_dir_all(&gate.dir)?;
         let lock = roomia_platform::fs::open_dir_lock(&gate.dir)?;
         lock.lock_file()?;
         let _lock = UnlockOnDrop(lock);
+        if !gate.yields {
+            let mark = mark_path(&gate.dir, std::process::id());
+            let _ = fs::write(mark, own_record(UNKNOWN_PEAK));
+        }
         Ok(live_entries(&gate.dir, birth)?.1)
     };
     count().unwrap_or(0)
@@ -276,38 +379,56 @@ pub fn running_gates(gate: &Gate) -> usize {
 /// Reads the ledger, decides and writes this process's entry while holding the ledger lock, so
 /// two gates cannot both pass the check. The parallel cap is enforced even without a snapshot;
 /// with no snapshot, memory and pressure checks are skipped.
+///
+/// A gate that yields is also refused when it would delay a waiting one that does not; that one
+/// leaves its waiting mark here when refused.
 fn try_admit(
-    dir: &Path,
+    gate: &Gate,
     snapshot: Option<&Snapshot>,
     cost: &Cost,
-    policy: &Policy,
-    max_parallel: usize,
 ) -> io::Result<Result<Reservation, String>> {
+    let Gate {
+        dir,
+        policy,
+        max_parallel,
+        yields,
+    } = gate;
+    let max_parallel = *max_parallel;
     fs::create_dir_all(dir)?;
     let lock = roomia_platform::fs::open_dir_lock(dir)?;
     lock.lock_file()?;
     let _lock = UnlockOnDrop(lock);
     let (reserved_mb, running) = live_entries(dir, birth)?;
-    if max_parallel > 0 && running > 0 && running >= max_parallel {
-        return Ok(Err(format!(
+    let refusal = if max_parallel > 0 && running > 0 && running >= max_parallel {
+        Some(format!(
             "waiting for a gate slot, {running} running, limit {max_parallel}"
-        )));
-    }
-    if let Some(snapshot) = snapshot
+        ))
+    } else if let Some(snapshot) = snapshot
         && let Decision::Wait { reason } = admit(snapshot, reserved_mb, cost, policy, running)
     {
+        Some(reason)
+    } else if *yields && let Some(peak_mb) = waiting_peak(dir, birth)? {
+        would_delay(
+            peak_mb,
+            snapshot,
+            reserved_mb,
+            cost,
+            policy,
+            running,
+            max_parallel,
+        )
+    } else {
+        None
+    };
+    let pid = std::process::id();
+    if let Some(reason) = refusal {
+        if !*yields {
+            fs::write(mark_path(dir, pid), own_record(cost.peak_mb))?;
+        }
         return Ok(Err(reason));
     }
-    let pid = std::process::id();
     let path = dir.join(pid.to_string());
-    let started = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let process_birth = birth(pid).map_or_else(|| "-".to_owned(), |value| value.to_string());
-    fs::write(
-        &path,
-        format!("{} {started} {process_birth}\n", cost.peak_mb),
-    )?;
+    fs::write(&path, own_record(cost.peak_mb))?;
     Ok(Ok(Reservation { path }))
 }
 
@@ -326,19 +447,17 @@ pub fn acquire(
     cancelled: impl Fn() -> bool,
     backoff: (Duration, Duration),
 ) -> Admission {
+    // Removes this gate's waiting mark however the wait ends.
+    let _mark = (!gate.yields).then(|| Reservation {
+        path: mark_path(&gate.dir, std::process::id()),
+    });
     let mut delay = backoff.0;
     loop {
         if cancelled() {
             return Admission::Cancelled;
         }
         let snapshot = snapshot().ok();
-        match try_admit(
-            &gate.dir,
-            snapshot.as_ref(),
-            cost,
-            &gate.policy,
-            gate.max_parallel,
-        ) {
+        match try_admit(gate, snapshot.as_ref(), cost) {
             Ok(Ok(reservation)) => return Admission::Admitted(Some(reservation)),
             Ok(Err(reason)) => waiting(&reason),
             Err(_) => return Admission::Admitted(None),
@@ -429,8 +548,12 @@ mod tests {
         let (mut first, _) = other_gate(&gate, 1024);
         let (mut second, _) = other_gate(&gate, 1024);
 
-        let refused = try_admit(&gate.dir, Some(&snapshot), &cost, &gate.policy, 2).unwrap();
-        let uncapped = try_admit(&gate.dir, Some(&snapshot), &cost, &gate.policy, 0).unwrap();
+        let capped = Gate {
+            max_parallel: 2,
+            ..gate.clone()
+        };
+        let refused = try_admit(&capped, Some(&snapshot), &cost).unwrap();
+        let uncapped = try_admit(&gate, Some(&snapshot), &cost).unwrap();
 
         first.kill().unwrap();
         first.wait().unwrap();
@@ -451,14 +574,11 @@ mod tests {
             cpu_pressure_avg10: 100.0,
             mem_pressure_avg10: 100.0,
         };
-        let admitted = try_admit(
-            &gate.dir,
-            Some(&tight),
-            &default_cost("rust"),
-            &gate.policy,
-            1,
-        )
-        .unwrap();
+        let capped = Gate {
+            max_parallel: 1,
+            ..gate
+        };
+        let admitted = try_admit(&capped, Some(&tight), &default_cost("rust")).unwrap();
         assert!(admitted.is_ok());
     }
 
@@ -595,7 +715,134 @@ mod tests {
             dir: dir.join("admission"),
             policy: Policy::default(),
             max_parallel: 0,
+            yields: false,
         }
+    }
+
+    fn check_gate(dir: &Path) -> Gate {
+        Gate {
+            yields: true,
+            ..gate(dir)
+        }
+    }
+
+    /// A live process other than the test, with a waiting mark written `age` seconds ago.
+    fn other_waiter(gate: &Gate, peak_mb: u64, age: u64) -> (Child, PathBuf) {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        fs::create_dir_all(&gate.dir).unwrap();
+        let path = mark_path(&gate.dir, child.id());
+        fs::write(&path, format!("{peak_mb} {} -\n", unix_secs() - age)).unwrap();
+        (child, path)
+    }
+
+    fn end(mut child: Child) {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    fn ask(gate: &Gate, mem_available_mb: u64) -> Result<Reservation, String> {
+        let snapshot = Snapshot {
+            mem_available_mb,
+            cpu_pressure_avg10: 0.0,
+            mem_pressure_avg10: 0.0,
+        };
+        try_admit(gate, Some(&snapshot), &default_cost("rust")).unwrap()
+    }
+
+    #[test]
+    fn a_check_gate_waits_when_it_would_delay_a_waiting_merge_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = check_gate(dir.path());
+        let (child, mark) = other_waiter(&check, 7400, 0);
+        // 3072 for the desktop, 7400 for the merge and 4096 for the check.
+        let refused = ask(&check, 14_567);
+        let admitted = ask(&check, 14_568);
+        end(child);
+        let reason = refused.unwrap_err();
+        assert!(reason.contains("merge gate"), "{reason}");
+        assert!(admitted.is_ok());
+        assert!(mark.exists());
+    }
+
+    #[test]
+    fn a_check_gate_leaves_the_last_slot_to_a_waiting_merge_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = Gate {
+            max_parallel: 1,
+            ..check_gate(dir.path())
+        };
+        let (child, _mark) = other_waiter(&check, 1024, 0);
+        let refused = ask(&check, 64_000);
+        end(child);
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_merge_gate_does_not_yield_to_another_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let merge = gate(dir.path());
+        let (child, _mark) = other_waiter(&merge, UNKNOWN_PEAK, 0);
+        let admitted = ask(&merge, 8192);
+        end(child);
+        assert!(admitted.is_ok());
+    }
+
+    #[test]
+    fn marks_of_dead_or_silent_waiters_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = check_gate(dir.path());
+        let (dead, dead_mark) = other_waiter(&check, UNKNOWN_PEAK, 0);
+        end(dead);
+        let (silent, silent_mark) = other_waiter(&check, UNKNOWN_PEAK, MARK_STALE.as_secs());
+        let admitted = ask(&check, 8192);
+        end(silent);
+        assert!(admitted.is_ok());
+        assert!(!dead_mark.exists());
+        assert!(!silent_mark.exists());
+    }
+
+    #[test]
+    fn a_merge_gate_is_marked_while_it_waits_and_not_after() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let merge = gate(dir.path());
+            let (child, entry) = other_gate(&merge, 4096);
+            let mark = mark_path(&merge.dir, std::process::id());
+            let marked = Mutex::new(Vec::new());
+            let done = AtomicUsize::new(0);
+            let admission = acquire(
+                &merge,
+                &default_cost("rust"),
+                roomy,
+                |_| {
+                    marked.lock().unwrap().push(fs::read_to_string(&mark).ok());
+                    done.store(1, Ordering::SeqCst);
+                    if !cancel {
+                        fs::remove_file(&entry).unwrap();
+                    }
+                },
+                || cancel && done.load(Ordering::SeqCst) == 1,
+                FAST,
+            );
+            end(child);
+            assert_eq!(matches!(admission, Admission::Cancelled), cancel);
+            let marked = marked.lock().unwrap();
+            assert!(marked[0].as_deref().unwrap().starts_with("4096 "));
+            assert!(!mark.exists());
+        }
+    }
+
+    #[test]
+    fn counting_gates_marks_only_a_merge_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = mark_path(&gate(dir.path()).dir, std::process::id());
+        assert_eq!(running_gates(&check_gate(dir.path())), 0);
+        assert!(!mark.exists());
+        assert_eq!(running_gates(&gate(dir.path())), 0);
+        let text = fs::read_to_string(&mark).unwrap();
+        assert!(text.starts_with(&format!("{UNKNOWN_PEAK} ")), "{text}");
+        // A mark is not a running gate.
+        assert_eq!(running_gates(&gate(dir.path())), 0);
     }
 
     /// A live process other than the test, to own a ledger entry.
