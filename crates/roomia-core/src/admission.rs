@@ -131,14 +131,18 @@ pub fn admit(
         .saturating_sub(policy.reserve_desktop_mb)
         .saturating_sub(reserved_mb);
     if free_mb < cost.peak_mb {
+        let held = match reserved_mb {
+            0 => String::new(),
+            mb => format!(", {mb} MB held by other test runs"),
+        };
         let learned = match cost.learned_runs {
             0 => String::new(),
             runs => format!(", learned from {runs} runs"),
         };
         return Decision::Wait {
             reason: format!(
-                "waiting for memory, {free_mb} MB free, needs {} MB{learned}",
-                cost.peak_mb
+                "waiting for memory: needs {} MB; {} MB available, {} MB kept for the desktop{held}{learned}",
+                cost.peak_mb, snapshot.mem_available_mb, policy.reserve_desktop_mb
             ),
         };
     }
@@ -477,7 +481,8 @@ mod tests {
                 1
             ),
             Decision::Wait {
-                reason: "waiting for memory, 3100 MB free, needs 4500 MB".to_owned(),
+                reason: "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop"
+                    .to_owned(),
             }
         );
     }
@@ -496,7 +501,27 @@ mod tests {
         assert_eq!(
             admit(&snapshot, 0, &cost, &Policy::default(), 1),
             Decision::Wait {
-                reason: "waiting for memory, 3100 MB free, needs 4500 MB, learned from 7 runs"
+                reason: "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop, learned from 7 runs"
+                    .to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn says_when_the_free_memory_clamps_to_zero() {
+        let snapshot = Snapshot {
+            mem_available_mb: 1000,
+            cpu_pressure_avg10: 0.0,
+            mem_pressure_avg10: 0.0,
+        };
+        let cost = Cost {
+            peak_mb: 4096,
+            learned_runs: 0,
+        };
+        assert_eq!(
+            admit(&snapshot, 4096, &cost, &Policy::default(), 1),
+            Decision::Wait {
+                reason: "waiting for memory: needs 4096 MB; 1000 MB available, 3072 MB kept for the desktop, 4096 MB held by other test runs"
                     .to_owned(),
             }
         );
@@ -541,7 +566,8 @@ mod tests {
         assert_eq!(
             admit(&snapshot, 1025, &cost, &policy, 1),
             Decision::Wait {
-                reason: "waiting for memory, 4095 MB free, needs 4096 MB".to_owned(),
+                reason: "waiting for memory: needs 4096 MB; 8192 MB available, 3072 MB kept for the desktop, 1025 MB held by other test runs"
+                    .to_owned(),
             }
         );
     }
@@ -692,7 +718,10 @@ mod tests {
         assert!(matches!(admission, Admission::Admitted(Some(_))));
         let waits = waits.lock().unwrap();
         assert!(!waits.is_empty());
-        assert_eq!(waits[0], "waiting for memory, 1024 MB free, needs 4096 MB");
+        assert_eq!(
+            waits[0],
+            "waiting for memory: needs 4096 MB; 8192 MB available, 3072 MB kept for the desktop, 4096 MB held by other test runs"
+        );
     }
 
     #[test]
