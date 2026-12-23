@@ -35,7 +35,9 @@ The terminal path is `roomia lead ACCOUNT`, which starts the agent CLI with the 
 
 ## 3. What replaces the approval card when no app is open
 
-The terminal does. `roomia approvals list` shows every waiting request in the registered rooms and in the room of the current folder: its id, room, what it asks, the reason, the task, the seconds left and what happens with no answer. `roomia approvals approve ID` prints the request and asks `Approve this call? [y/N]`, and `roomia approvals deny ID` refuses it. Both work only from the user's own terminal, not from a leader session or a called job, and they do not work on Windows yet.
+The terminal does. `roomia approvals list` shows every waiting request in the registered rooms and in the room of the current folder: its id, room, what it asks, the reason, the task, the seconds left and what happens with no answer. `roomia approvals approve ID` prints the request and asks `Approve this call? [y/N]`, and `roomia approvals deny ID` refuses it. Both work only from the user's own terminal, not from a leader session or a called job.
+
+On Windows the command needs a console as its standard input, shared with the shell that started it, and a chain of parent processes it can follow up to the desktop (Explorer) with no agent in it. It refuses when it cannot follow that chain, so it does not work over SSH, from a service or a scheduled task, or in a terminal whose launcher has exited; open a new terminal from the Start menu or the taskbar. It is weaker than on Linux and macOS: it does not stop a program of the same user that sets out to forge a terminal, for example by typing into a console. Which terminals pass has not been verified on a real Windows machine.
 
 While a call waits, it prints the command to run. A request nobody answers within 60 s expires, and the `approvals.*` settings say whether the call is then approved or refused. The app reads the same request files, so either one can answer.
 

@@ -22,16 +22,49 @@ pub mod linux;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub mod roomwrap;
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod console;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod terminal;
+
+#[cfg(windows)]
+pub use console::user_terminal;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use terminal::user_terminal;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn user_terminal() -> Result<std::fs::File> {
-    anyhow::bail!("verifying an interactive terminal requires Linux or macOS")
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn user_terminal() -> Result<UserTerminal> {
+    anyhow::bail!("verifying an interactive terminal requires Linux, macOS or Windows")
 }
+
+/// The terminal [`user_terminal`] verified: where its user types and reads.
+pub struct UserTerminal {
+    pub input: std::fs::File,
+    pub output: Box<dyn std::io::Write>,
+}
+
+/// Program names of the agent CLIs; a terminal under one of them is not the user's.
+const AGENTS: &[&str] = &[
+    "claude",
+    "codex",
+    "agy",
+    "opencode",
+    "copilot",
+    "gemini",
+    "agent",
+    "cursor-agent",
+    "devin",
+];
+
+/// Variables, as `NAME=` prefixes, that mark a process as part of an agent session.
+const AGENT_VARS: &[&str] = &[
+    "ROOMIA_ROLE=",
+    "ROOMIA_LEADER=",
+    "CLAUDECODE=",
+    "CODEX_THREAD_ID=",
+];
 
 /// Paths below the home that a sandbox hides. Each agent's own state is here too: a call keeps
 /// the folders its adapter declares writable and sees no other agent's. A new adapter adds its

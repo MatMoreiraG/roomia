@@ -23,6 +23,10 @@ use unix as imp;
 #[cfg(windows)]
 use windows as imp;
 
+#[cfg(windows)]
+#[path = "windows_console.rs"]
+pub mod console;
+
 #[cfg(not(any(unix, windows)))]
 compile_error!("roomia-platform supports Unix and Windows only");
 

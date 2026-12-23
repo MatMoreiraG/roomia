@@ -165,10 +165,13 @@ fn run_opts(room: &Room, policy: &RoomPolicy) -> RunOpts {
         kill_pause: test_runner::KILL_PAUSE,
         env: policy.tests.env.clone(),
         tail_lines: PARSE_LINES,
-        admission: policy.admission.gate(room.path()).map(|gate| crate::admission::Gate {
-            yields: true,
-            ..gate
-        }),
+        admission: policy
+            .admission
+            .gate(room.path())
+            .map(|gate| crate::admission::Gate {
+                yields: true,
+                ..gate
+            }),
         gate_test_threads: policy.merge.gate_test_threads,
     }
 }

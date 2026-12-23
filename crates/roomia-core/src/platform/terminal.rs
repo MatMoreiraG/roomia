@@ -6,8 +6,10 @@ use anyhow::{Context, Result, ensure};
 use nix::libc;
 use roomia_platform::process;
 
+use super::{AGENT_VARS, AGENTS, UserTerminal};
+
 /// Verify that a foreground command inherited its controlling terminal from a non-agent shell.
-pub fn user_terminal() -> Result<fs::File> {
+pub fn user_terminal() -> Result<UserTerminal> {
     use std::os::fd::AsRawFd;
 
     let terminal = fs::OpenOptions::new()
@@ -31,7 +33,10 @@ pub fn user_terminal() -> Result<fs::File> {
     );
 
     verify_user_terminal(std::process::id())?;
-    Ok(terminal)
+    Ok(UserTerminal {
+        input: terminal.try_clone()?,
+        output: Box::new(terminal),
+    })
 }
 
 fn terminal_of(pid: u32) -> Result<process::Terminal> {
@@ -62,20 +67,7 @@ pub(crate) fn verify_user_terminal(pid: u32) -> Result<()> {
             Path::new(arg).file_name()?.to_str()
         }
         let executable = args.next().and_then(name).unwrap_or_default();
-        let agent = |name: &str| {
-            matches!(
-                name,
-                "claude"
-                    | "codex"
-                    | "agy"
-                    | "opencode"
-                    | "copilot"
-                    | "gemini"
-                    | "agent"
-                    | "cursor-agent"
-                    | "devin"
-            )
-        };
+        let agent = |name: &str| AGENTS.contains(&name);
         let wrapper = matches!(
             executable,
             "sh" | "bash" | "dash" | "zsh" | "node" | "bun" | "env" | "python" | "python3"
@@ -87,14 +79,9 @@ pub(crate) fn verify_user_terminal(pid: u32) -> Result<()> {
         let agent_env = match process::environment(pid) {
             Ok(env) => env.iter().any(|entry| {
                 let entry = entry.as_encoded_bytes();
-                [
-                    b"ROOMIA_ROLE=".as_slice(),
-                    b"ROOMIA_LEADER=",
-                    b"CLAUDECODE=",
-                    b"CODEX_THREAD_ID=",
-                ]
-                .iter()
-                .any(|prefix| entry.starts_with(prefix))
+                AGENT_VARS
+                    .iter()
+                    .any(|prefix| entry.starts_with(prefix.as_bytes()))
             }),
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
             Err(error) => return Err(error).context("checking terminal ancestry"),
