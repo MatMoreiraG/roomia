@@ -138,14 +138,6 @@ pub struct Copied {
     created: Vec<String>,
 }
 
-impl Copied {
-    /// Remove the entries that `copy_entries` itself created (not ones that were already
-    /// there with the same value).
-    pub fn undo(self) -> Result<()> {
-        with_keyring(|keyring| undo_with(keyring, &self))
-    }
-}
-
 fn copy_with(keyring: &dyn Keyring, old: &str, new: &str) -> Result<Copied> {
     ensure!(
         old != new,
@@ -219,6 +211,7 @@ fn copy_one(
     Ok(())
 }
 
+/// Remove the entries that `copy_with` itself created, not ones that were already there.
 fn undo_with(keyring: &dyn Keyring, copied: &Copied) -> Result<()> {
     delete_all(keyring, &copied.new_service, &copied.created)
 }

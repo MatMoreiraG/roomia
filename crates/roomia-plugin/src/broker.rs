@@ -4,7 +4,7 @@ use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -368,10 +368,26 @@ impl CommonCapabilities {
     }
 
     pub fn import(&mut self, call: CommonCall) -> std::result::Result<CommonValue, CommonError> {
-        if self.grants.refresh().is_err() || !self.has_grant(call.permission()) {
+        let Ok(_held) = self.refresh_grants(call.permission()) else {
+            return Err(CommonError::Denied);
+        };
+        if !self.has_grant(call.permission()) {
             return Err(CommonError::Denied);
         }
         self.import_granted(call)
+    }
+
+    /// Reload the grants for one call. For storage, keep the returned file until the call is
+    /// done: `install::remove` revokes the grants and then deletes the storage, and a write
+    /// that was allowed just before would bring the folder back.
+    fn refresh_grants(&mut self, permission: &str) -> Result<Option<File>> {
+        let held = if permission == "storage" {
+            Grants::hold(&self.grants.path)?
+        } else {
+            None
+        };
+        self.grants.refresh()?;
+        Ok(held)
     }
 
     fn import_granted(&self, call: CommonCall) -> std::result::Result<CommonValue, CommonError> {
@@ -455,11 +471,11 @@ impl Broker {
     fn import(&mut self, call: Import, output: &mut impl Write) -> Result<()> {
         let capability = call.capability();
         let name = call.name();
-        let grants = self.common.grants.refresh();
+        let grants = self.common.refresh_grants(capability.permission());
         let granted = grants.is_ok() && self.common.has_grant(capability.permission());
         if capability == Capability::Net {
             self.net_import(call, granted, output)?;
-            return grants;
+            return grants.map(drop);
         }
         let result = if !granted {
             Err(self.common.denial(capability))
@@ -475,6 +491,8 @@ impl Broker {
                 None => Err(HostError::Unavailable(capability)),
             }
         };
+        // Release the grants before the reply: the runtime may be slow to read it.
+        let grants = grants.map(drop);
         match result {
             Err(HostError::Denied(_) | HostError::DeniedWithReason(_)) => {
                 self.refuse(name, Decision::Denied, "denied")?
@@ -595,9 +613,21 @@ impl Broker {
                     .net
                     .as_ref()
                     .ok_or(HostError::Unavailable(Capability::Net))?;
-                let config = self.common.grants.path.parent().unwrap_or(Path::new("."));
-                self.net
-                    .fetch(scope, &manifest.id, config, request, &mut audit)
+                let grants = &self.common.grants.path;
+                let config = grants.parent().unwrap_or(Path::new("."));
+                let live = || {
+                    Grants::read(grants)
+                        .is_ok_and(|grants| grants.is_granted(manifest, permission, Utc::now()))
+                };
+                let result =
+                    self.net
+                        .fetch(scope, &manifest.id, config, request, &mut audit, &live);
+                // A response that came in as the grant went away is not delivered either.
+                if live() {
+                    result
+                } else {
+                    Err(self.common.denial(Capability::Net))
+                }
             })
         };
         let entry = audit.entry(&result, decision);
@@ -1024,7 +1054,7 @@ mod tests {
     };
     use frames::{CallReply, MAX_RESPONSE_FRAME_BYTES};
     use roomia_plugin_log::{Filter, show, verify};
-    use std::{io::Cursor, sync::Mutex};
+    use std::{cell::RefCell, io::Cursor, sync::Mutex};
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1443,6 +1473,81 @@ mod tests {
             Some(ApprovalDecision::AllowForSession)
         );
         broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn revoking_net_during_a_fetch_denies_it() {
+        thread_local! {
+            static GRANTS: RefCell<PathBuf> = RefCell::default();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        GRANTS.set(dir.path().join(grants::FILE_NAME));
+        // The lookup runs inside the fetch, after every check that comes before it.
+        broker.net = net::Client::with_resolver(|_, _| {
+            GRANTS.with_borrow(|path| {
+                Grants::update(path, |grants| {
+                    assert_eq!(grants.revoke(&manifest(), Some("net")), 1);
+                    Ok(())
+                })
+                .unwrap()
+            });
+            Vec::new()
+        });
+        assert_eq!(
+            call(
+                &mut broker,
+                Import::NetFetch(NetRequest {
+                    method: "GET".into(),
+                    url: "https://example.test/".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            ),
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
+        );
+        broker.log.close().unwrap();
+        let records = show(dir.path(), "hello", &Filter::default())
+            .unwrap()
+            .records;
+        assert_eq!(records[0].result, NET_STARTED);
+        assert_eq!(records[1].decision, Some(Decision::Denied));
+    }
+
+    #[test]
+    fn a_storage_call_waits_for_a_revocation_in_progress() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&dir.path().join("data"), &dir.path().join("config"));
+        let text = MANIFEST.replace(
+            "common = [\"settings\", \"timer\"]",
+            "common = [\"storage\"]",
+        );
+        let parse = || Manifest::parse(Path::new("manifest.toml"), &text).unwrap();
+        let manifest = parse();
+        Grants::update(&paths.grants(), |grants| {
+            grants.grant(&manifest, "storage", By::Terminal, Utc::now())
+        })?;
+        let mut common = CommonCapabilities::open(&paths, parse(), None)?;
+        let (started, revoking) = std::sync::mpsc::channel();
+        let (path, manifest) = (paths.grants(), &manifest);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                Grants::update(&path, |grants| {
+                    started.send(()).unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                    assert_eq!(grants.revoke(manifest, Some("storage")), 1);
+                    Ok(())
+                })
+                .unwrap();
+            });
+            revoking.recv().unwrap();
+            assert!(matches!(
+                common.import(CommonCall::StorageSet("key".into(), b"value".to_vec())),
+                Err(CommonError::Denied)
+            ));
+        });
+        assert!(!paths.storage.exists());
+        Ok(())
     }
 
     #[test]
