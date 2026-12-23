@@ -421,11 +421,17 @@ fn dispatch(
                     .flatten(),
                 lesson_log::notices(room.path()),
             );
-            json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+            // Text and result are moved in, as `json!` would copy them: a review diff is large.
+            let mut result =
+                json!({"content": [{"type": "text", "text": null}], "isError": is_error});
+            result["content"][0]["text"] = text.into();
+            result
         }
         _ => return write(Some(rpc_error(id, -32601, "Method not found"))),
     };
-    if send(Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))) {
+    let mut response = json!({"jsonrpc": "2.0", "id": id, "result": null});
+    response["result"] = result;
+    if send(Some(response)) {
         let jobs = Jobs::new(room);
         for selector in &delivered {
             let _ = jobs.mark_selected_seen(selector);

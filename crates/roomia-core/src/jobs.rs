@@ -5785,8 +5785,10 @@ impl Jobs {
         let receipt = review
             .receipt
             .get_or_insert_with(crate::leaders::new_run_id);
-        let result = json!({"id": job.id, "commit": review.commit, "base": review.base,
-                            "diff": diff, "receipt": receipt});
+        let mut result = json!({"id": job.id, "commit": review.commit, "base": review.base,
+                                "diff": null, "receipt": receipt});
+        // Moved in afterwards: `json!` would copy it.
+        result["diff"] = diff.into();
         self.save(&job)?;
         Ok(result)
     }
@@ -5800,10 +5802,12 @@ impl Jobs {
         reason: &str,
     ) -> Result<(String, PendingMerge, String)> {
         let _lock = self.lock()?;
-        let (job, pending, diff) = self.record_approval(room, selector, receipt, reason, |job| {
-            job.pid = process::id();
-            Ok(())
-        })?;
+        let (job, pending, diff) =
+            self.record_approval(room, selector, receipt, reason, |job, pending| {
+                job.pid = process::id();
+                let review = job.reviews.last().context("missing review request")?;
+                pending.worktree.review_diff(&review.base, &review.commit)
+            })?;
         Ok((job.id, pending, diff))
     }
 
@@ -5819,7 +5823,7 @@ impl Jobs {
         let _lock = self.lock()?;
         // Dropped before the jobs lock on any error, so an unrecorded runner never starts work.
         let mut runner = None;
-        let (job, pending, diff) = self.record_approval(room, selector, receipt, reason, |job| {
+        let (job, pending, ()) = self.record_approval(room, selector, receipt, reason, |job, _| {
             let spawned = self.spawn_review_runner(room, &job.id)?;
             job.pid = runner.insert(spawned).id();
             // Nobody waits for this merge, so its end must reach the leader as a notice.
@@ -5834,21 +5838,21 @@ impl Jobs {
             "status": job.status,
             "phase": job.phase(),
             "approved_commit": pending.head,
-            "diff": diff,
             "next": "The merge runs in the background. A notice follows when it lands or stops; job_status shows its progress.",
         }))
     }
 
     /// Checks the receipt and records the approval. Once every check has passed, `assign` sets
-    /// the `pid` of the process that will merge. The caller holds the jobs lock.
-    fn record_approval(
+    /// the `pid` of the process that will merge and returns what its caller needs; an error there
+    /// records nothing. The caller holds the jobs lock.
+    fn record_approval<T>(
         &self,
         room: &Room,
         selector: &str,
         receipt: &str,
         reason: &str,
-        assign: impl FnOnce(&mut Job) -> Result<()>,
-    ) -> Result<(Job, PendingMerge, String)> {
+        assign: impl FnOnce(&mut Job, &PendingMerge) -> Result<T>,
+    ) -> Result<(Job, PendingMerge, T)> {
         let verdict = review_verdict(ReviewAction::Approved, reason)?;
         let mut job = self.review_job(selector)?;
         let (pending, changed) = self.review_checkout(room, &mut job)?;
@@ -5858,7 +5862,6 @@ impl Jobs {
             review.receipt.as_deref() == Some(receipt),
             "supply the receipt from the current diff. {REVIEW_HINT}"
         );
-        let diff = pending.worktree.review_diff(&review.base, &review.commit)?;
         review.receipt = None;
         review.verdict = Some(verdict);
         let now = Utc::now();
@@ -5868,12 +5871,12 @@ impl Jobs {
         job.merge_started = Some(now);
         job.status = Status::Merging;
         job.phase = Some("queued".into());
-        assign(&mut job)?;
+        let assigned = assign(&mut job, &pending)?;
         job.birth = process_birth(job.pid);
         job.seen_at = None;
         job.yield_chair();
         self.save(&job)?;
-        Ok((job, pending, diff))
+        Ok((job, pending, assigned))
     }
 
     /// Starts `job-run` for a recorded review decision. The caller holds the jobs lock, which
