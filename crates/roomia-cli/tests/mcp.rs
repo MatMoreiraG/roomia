@@ -1317,7 +1317,9 @@ fn scripted_conversation() -> Result<()> {
     assert!(!minutes.contains("Earlier entry"));
     assert_eq!(response[7]["error"]["code"], -32601);
     assert_eq!(response[8]["result"], json!({}));
-    assert!(content(&response[9]).ends_with(" open codex --run"));
+    // A Codex agent's session runs only in the sandbox, so it does not open interactively.
+    assert_eq!(response[9]["result"]["isError"], true);
+    assert!(content(&response[9]).contains("--continue JOB"));
     assert_eq!(response[10]["result"]["isError"], true);
     assert_eq!(response[11]["error"]["code"], -32700);
     assert!(response[11]["id"].is_null());
@@ -7627,17 +7629,17 @@ fn a_renamed_account_links_and_unlinks_by_its_id() -> Result<()> {
 fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path())?;
-    room.set_session("codex", "fixture")?;
+    room.set_session("opencode", "fixture")?;
     let output = roomia_command(dir.path())
         .arg("--room")
         .arg(room.path())
-        .args(["open", "codex"])
+        .args(["open", "opencode"])
         .output()?;
     assert!(output.status.success());
     assert!(
         String::from_utf8(output.stdout)?
             .trim()
-            .ends_with(" open codex --run")
+            .ends_with(" open opencode --run")
     );
     assert!(
         String::from_utf8(output.stderr)?
@@ -9428,11 +9430,8 @@ fn background_calls_below_cap_need_no_terminal() -> Result<()> {
     assert!(!blocked.status.success());
     assert!(String::from_utf8(blocked.stderr)?.contains("cap reached"));
     let own_session = terminal_output(cli(&room, home).args(["open", "codex", "--run"]))?;
-    assert!(
-        own_session.status.success(),
-        "{}",
-        String::from_utf8_lossy(&own_session.stderr)
-    );
+    assert!(!own_session.status.success());
+    assert!(String::from_utf8(own_session.stderr)?.contains("runs only in the sandbox"));
     Ok(())
 }
 

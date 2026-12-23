@@ -294,7 +294,6 @@ fn refresh_in(config: &Config, cwd: &Path) -> Result<()> {
         refresh_cmd(config, cwd),
         "claude",
         config.config_dir.as_deref(),
-        None,
     )?;
     let output = spawn(cmd, Duration::from_secs(60), |line| {
         if let Ok(event) = serde_json::from_slice(line) {

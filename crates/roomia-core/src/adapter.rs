@@ -2739,17 +2739,16 @@ pub struct AccountSandbox {
     _scratch: tempfile::TempDir,
 }
 
-/// roomia's own run of Claude or Codex in an account folder outside a call (its login check,
-/// quota reading, model list, `roomia open --run`): in the sandbox like a call, so a hook, MCP
+/// roomia's own run of Claude or Codex in an account folder outside a call (its login, login
+/// check, quota reading, model list): in the sandbox like a call, so a hook, MCP
 /// server or setting an agent left in the folder never runs with the user's rights. The folder
 /// stays writable (the CLI may refresh its login there), every other login is hidden and the
-/// network is on. `workspace` is where it runs, `None` for an empty scratch folder. Other CLIs,
-/// and the user's own folder, run as they are.
+/// network is on; it runs in an empty scratch folder. Other CLIs, and the user's own folder, run
+/// as they are.
 pub fn account_sandbox(
     mut cmd: Command,
     agent: &str,
     dir: Option<&Path>,
-    workspace: Option<&Path>,
 ) -> Result<(Command, Option<AccountSandbox>)> {
     let Some(dir) = dir.filter(|dir| {
         matches!(agent, "claude" | "codex")
@@ -2765,10 +2764,7 @@ pub fn account_sandbox(
         .tempdir_in(&cache)?;
     let routing = scratch.path().join("routing.toml");
     fs::write(&routing, "")?;
-    let workspace = match workspace {
-        Some(workspace) => roomia_platform::fs::canonicalize(workspace)?,
-        None => roomia_platform::fs::canonicalize(scratch.path())?,
-    };
+    let workspace = roomia_platform::fs::canonicalize(scratch.path())?;
     cmd.current_dir(&workspace);
     let mut hide: Vec<PathBuf> = crate::accounts::all()
         .iter()
