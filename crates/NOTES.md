@@ -111,7 +111,7 @@ code exists but was not run against the real CLI here.
 | Codex | `roomia statusline --standalone` with `ROOMIA_LEADER` (Codex rollouts); not verified as a footer | no; the `inbox` footer on tool replies, `inbox` and `job_wait` only. `codex queue --message` (0.167.0) can message an existing session; not used by roomia and not verified live | `roomia account add codex`: the CLI's own login only | `roomia lead`, `-c mcp_servers.roomia.*` |
 | OpenCode | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `OPENCODE_CONFIG_CONTENT`; not verified against the real CLI |
 | Copilot | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `--additional-mcp-config`; not verified against the real CLI |
-| agy | `--standalone` only (agy cache); not verified | no | no (one instance only, Antigravity terms) | `roomia lead` writes or updates `mcpServers.roomia` in `~/.gemini/config/mcp_config.json` before starting |
+| agy | `--standalone` only (agy cache); not verified | no | no (one instance only, Antigravity terms) | `roomia lead` runs `agy mcp add roomia` before starting; roomia never opens agy's config |
 | Cursor, Devin, local | not verified | no | no (`account add` refuses) | no (`roomia lead` refuses) |
 
 ### Running leaders and their sessions
@@ -289,10 +289,10 @@ environment (no `AUTH_VARS` removed, no `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`MCP_TO
 OpenCode gets `mcp.roomia` (`type = "local"`, `command` array, `environment`) merged into
 `OPENCODE_CONFIG_CONTENT`, the variable its adapter already uses; Copilot gets
 `--additional-mcp-config` with an `mcpServers.roomia` object. agy reads MCP servers only from
-`~/.gemini/config/mcp_config.json` (section below): every `lead agy` launch writes or updates the
-roomia server for that room before starting agy, preserving other servers and refreshing
-`ROOMIA_LEADER_RUN`. An empty file is treated as an empty config; invalid JSON stops the launch
-without overwriting the file. Every server block (Codex too, as `mcp_servers.roomia.env.ROOMIA_LEADER`)
+its own config file (section below): every `lead agy` launch runs `agy mcp add -e ... roomia --
+<roomia> --room <dir> mcp`, which adds or updates the roomia server for that room and refreshes
+`ROOMIA_LEADER_RUN`. roomia never reads or writes that file, which may hold other servers' keys;
+if `agy mcp add` fails, agy is not started. Every server block (Codex too, as `mcp_servers.roomia.env.ROOMIA_LEADER`)
 carries `ROOMIA_LEADER`, since a CLI may start MCP servers with only a few of its variables. Tested with fake executables
 (`tests/lead.rs`); the Copilot flag and the OpenCode config keys were not run against the real CLIs
 here. Gemini CLI is not a `lead` target: register roomia in `~/.gemini/settings.json` (below) and
@@ -999,8 +999,11 @@ In `~/.gemini/settings.json`, set `timeout` in milliseconds.
 Gemini CLI appends MCP server instructions to its system instructions.
 [Gemini CLI MCP instructions](https://geminicli.com/docs/tools/mcp-server/#instructions)
 
-`roomia lead agy` registers the server in `~/.gemini/config/mcp_config.json` with
-`"timeoutSeconds": 660`. Antigravity’s default MCP mode caches the instructions on disk and puts the
+`roomia lead agy` registers the server with `agy mcp add`, which has no timeout option, so agy stops
+a tool call after three minutes. The server gets `ROOMIA_CLIENT_CALL_SECONDS=180`: `job_wait` then
+waits at most 150 seconds and says to call it again, and `call_agent` always starts its job in the
+background (`background: false` is answered with a note).
+[Antigravity MCP servers](https://antigravity.google/docs/mcp). Antigravity’s default MCP mode caches the instructions on disk and puts the
 cache directory in the model’s prompt. Roomia passes a private session directory through `--add-dir`
 with one `always_on` rule per instruction section. Antigravity injects those rules on each turn,
 including after compaction, subject to its shared budget for all active rules. Roomia removes the

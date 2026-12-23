@@ -1,21 +1,22 @@
-//! `roomia lead` for agy: before starting agy, keep roomia registered in
-//! `~/.gemini/config/mcp_config.json`.
+//! `roomia lead` for agy: before starting agy, keep roomia registered through `agy mcp add`.
 
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::SystemTime,
 };
 
-use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use anyhow::{Context, Result, ensure};
 
-use crate::lead::{McpServer, Resume, SessionArgs};
+use crate::{
+    lead::{McpServer, Resume, SessionArgs},
+    mcp::CLIENT_CALL_LIMIT,
+};
 
-/// Where agy reads its MCP servers (`crates/NOTES.md`, Gemini CLI and Antigravity).
-const MCP_CONFIG: &str = ".gemini/config/mcp_config.json";
+/// How long agy lets one MCP tool call run.
+const TOOL_CALL_SECONDS: u64 = 180;
 
 pub(crate) fn session_store(home: &Path) -> PathBuf {
     home.join(".gemini/antigravity-cli/conversations")
@@ -86,62 +87,31 @@ pub(crate) fn detect_session_id(
     })
 }
 
-/// Keep roomia registered for this room before agy starts.
-pub(crate) fn setup(home: &Path, server: &McpServer) -> Result<()> {
-    let file = home.join(MCP_CONFIG);
-    let text = match fs::read_to_string(&file) {
-        Ok(text) if text.trim().is_empty() => None,
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", file.display()));
-        }
-    };
-    let mut config = match text {
-        Some(text) => serde_json::from_str::<Value>(&text)
-            .with_context(|| format!("{} is not valid JSON", file.display()))?,
-        None => json!({}),
-    };
-    let config_object = config
-        .as_object_mut()
-        .with_context(|| format!("{} must contain a JSON object", file.display()))?;
-    let servers = config_object
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}));
-    let servers = servers
-        .as_object_mut()
-        .with_context(|| format!("{} has a non-object mcpServers value", file.display()))?;
-    let entry = json!({
-        "command": server.exe, "args": server.args, "env": server.env, "timeoutSeconds": 660,
-    });
-
-    if let Some(existing) = servers.get("roomia") {
-        if existing.get("args") != Some(&server.args) {
-            eprintln!(
-                "roomia: replacing agy MCP server for a different room in {}",
-                file.display()
-            );
-        }
-        if existing == &entry {
-            return Ok(());
-        }
+/// Register roomia for this room with `agy mcp add` before agy starts. agy writes its own config
+/// (`~/.gemini/config/mcp_config.json`); roomia never opens that file, which may hold other
+/// servers' keys. `mcp add` has no timeout option, so agy keeps its three-minute limit on a tool
+/// call ([Antigravity MCP](https://antigravity.google/docs/mcp)) and roomia's server is told it.
+pub(crate) fn register(mut agy: Command, server: &McpServer) -> Result<()> {
+    agy.args(["mcp", "add"]);
+    for (key, value) in server.env.as_object().into_iter().flatten() {
+        let value = value.as_str().context("MCP server variables are strings")?;
+        agy.arg("-e").arg(format!("{key}={value}"));
     }
-    servers.insert("roomia".into(), entry);
-
-    let parent = file
-        .parent()
-        .with_context(|| format!("{} has no parent directory", file.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
-    let mut contents = serde_json::to_vec_pretty(&config)?;
-    contents.push(b'\n');
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("could not create a temporary file in {}", parent.display()))?;
-    temporary
-        .write_all(&contents)
-        .with_context(|| format!("could not write {}", file.display()))?;
-    temporary
-        .persist(&file)
-        .with_context(|| format!("could not atomically write {}", file.display()))?;
+    agy.arg("-e")
+        .arg(format!("{CLIENT_CALL_LIMIT}={TOOL_CALL_SECONDS}"));
+    agy.args(["roomia", "--", &server.exe]);
+    for arg in server.args.as_array().into_iter().flatten() {
+        agy.arg(arg.as_str().context("MCP server arguments are strings")?);
+    }
+    let output = agy
+        .stdin(Stdio::null())
+        .output()
+        .context("could not run agy mcp add")?;
+    ensure!(
+        output.status.success(),
+        "agy mcp add failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     Ok(())
 }
 

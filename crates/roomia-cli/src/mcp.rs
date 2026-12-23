@@ -87,6 +87,11 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
 const MAX_WAIT_SECONDS: u64 = 600;
+/// Set in a leader's server environment when its client stops a tool call sooner than the
+/// longest wait (agy: three minutes, since roomia doesn't write agy's config). Waits then end
+/// [`CLIENT_CALL_MARGIN`] seconds before it, and calls run in the background.
+pub(crate) const CLIENT_CALL_LIMIT: &str = "ROOMIA_CLIENT_CALL_SECONDS";
+const CLIENT_CALL_MARGIN: u64 = 30;
 const MAX_WAIT_JOBS: usize = 8;
 const DEFAULT_INBOX_EVENTS: u64 = 20;
 const MAX_INBOX_EVENTS: u64 = 100;
@@ -111,6 +116,8 @@ struct Connection {
     waits: Mutex<HashMap<String, bool>>,
     /// Names this leader session in `card-reads.json`.
     session: String,
+    /// The longest a tool call may wait, from [`CLIENT_CALL_LIMIT`].
+    wait_cap: Option<u64>,
 }
 
 impl Connection {
@@ -212,6 +219,10 @@ pub fn serve(
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ),
+        wait_cap: env::var(CLIENT_CALL_LIMIT)
+            .ok()
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .map(|seconds| seconds.saturating_sub(CLIENT_CALL_MARGIN)),
         ..Connection::default()
     };
     // Leader servers only: a called agent's room may be read-only and its servers come and go.
@@ -1832,7 +1843,11 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             tier: cx.tier()?,
             kind: cx.kind()?,
             timeout,
-            background,
+            background: if connection.wait_cap.is_some() {
+                Some(true)
+            } else {
+                background
+            },
             mcp: true,
             interactive: true,
             call_default_wait: None,
@@ -1888,6 +1903,11 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
         }
         if let Some(agent) = result["agent"].as_str() {
             result["agent"] = names.show(agent).into();
+        }
+        if connection.wait_cap.is_some() && background == Some(false) && !dry_run {
+            result["note"] = "Started in the background: this client stops a tool call before \
+                              most calls finish. Use job_wait."
+                .into();
         }
         result
     });
@@ -1948,6 +1968,8 @@ fn tool_job_wait(
             })?,
         None => DEFAULT_WAIT_SECONDS,
     };
+    let capped = connection.wait_cap.filter(|cap| seconds > *cap);
+    let seconds = capped.unwrap_or(seconds);
     let jobs = Jobs::new(room);
     let mut finished = Vec::new();
     let mut pending = Vec::new();
@@ -1982,6 +2004,12 @@ fn tool_job_wait(
         result["timed_out"] = true.into();
         result["waited_seconds"] = started.elapsed().as_secs_f64().into();
         result["pending_status"] = pending_status.into();
+    }
+    if let Some(cap) = capped.filter(|_| timed_out) {
+        result["note"] = format!(
+            "Waited {cap} seconds: this client stops a tool call soon after. Call job_wait again."
+        )
+        .into();
     }
     Ok(result)
 }
@@ -2691,6 +2719,43 @@ mod tests {
             "params": {"name": tool, "arguments": arguments},
         });
         dispatch(room, request, &connection, &|_| delivered);
+    }
+
+    #[test]
+    fn a_client_limit_ends_a_long_wait_early() {
+        crate::with_test_home(
+            "mcp::tests::a_client_limit_ends_a_long_wait_early",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                finished_fixture(&room, "cap1");
+                let file = room.path().join("jobs/cap1.json");
+                let mut record: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+                record["status"] = json!("queued");
+                record["finished"] = Value::Null;
+                std::fs::write(&file, record.to_string()).unwrap();
+                // A runner that is starting.
+                std::fs::write(room.path().join("jobs/cap1.run"), "").unwrap();
+                let connection = Connection {
+                    wait_cap: Some(1),
+                    ..Connection::default()
+                };
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "job_wait", "arguments": {"ids": ["id cap1"], "timeout_seconds": 600}},
+                });
+                let reply = std::cell::RefCell::new(None);
+                let started = Instant::now();
+                dispatch(&room, request, &connection, &|value| {
+                    *reply.borrow_mut() = value;
+                    true
+                });
+                assert!(started.elapsed() < Duration::from_secs(30));
+                let reply = reply.take().unwrap().to_string();
+                assert!(reply.contains("Waited 1 seconds"), "{reply}");
+                assert!(reply.contains("timed_out"), "{reply}");
+            },
+        );
     }
 
     #[test]
