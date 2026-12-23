@@ -50,8 +50,9 @@ pub(crate) use claude::read_claude_cached;
 pub use claude::{cache_claude_status, read_claude, read_claude_account, read_claude_saved};
 pub(crate) use claude::{claude_cache_dir, claude_info, write_claude_cache};
 
+pub(crate) use codex::{account_sessions, codex_sessions, rollouts};
 pub use codex::{cache_codex_rates, read_codex, read_codex_account};
-pub(crate) use codex::{codex_sessions, rollouts};
+#[cfg(test)]
 #[cfg(test)]
 pub(crate) use codex::{read_codex_in, write_codex_cache};
 
@@ -801,11 +802,28 @@ fn children(path: &Path) -> impl Iterator<Item = (PathBuf, fs::FileType)> {
 /// The config directory of an account: the selected one, or the primary login's (the CLI's own
 /// default under `HOME`) when none is selected. Never the environment's `CLAUDE_CONFIG_DIR` or
 /// `CODEX_HOME`: those belong to whichever session started roomia, which may be another account.
+/// The primary's agents folder ([`primary_job_dir`]) counts as the primary account.
 pub fn account_dir(adapter: &str, selected: Option<&Path>) -> Option<PathBuf> {
     selected
+        .filter(|dir| !is_primary_job_dir(adapter, dir))
         .map(Path::to_owned)
         .or_else(|| primary_dir(adapter))
         .map(|path| roomia_platform::fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// Where called agents of the primary Claude or Codex account run: their own login and state in
+/// roomia's accounts folder, never the user's `~/.claude` or `~/.codex`, where a file an agent
+/// writes (a hook, an MCP server, a setting) would run later outside the sandbox.
+/// `roomia login claude` (or `codex`) signs it in with the CLI's own login.
+pub fn primary_job_dir(adapter: &str) -> Option<PathBuf> {
+    dir_variable(adapter)?;
+    Some(config_root()?.join("accounts").join(format!(".{adapter}")))
+}
+
+pub fn is_primary_job_dir(adapter: &str, dir: &Path) -> bool {
+    let canonical =
+        |path: &Path| roomia_platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    primary_job_dir(adapter).is_some_and(|job| canonical(&job) == canonical(dir))
 }
 
 /// The primary account's config directory: `~/.claude` or `~/.codex`, unless the user moved their
@@ -871,6 +889,9 @@ fn account_cache_dir(home: &Path, config_dir: Option<&Path>, adapter: &str) -> P
         return cache;
     };
     let selected = roomia_platform::fs::canonicalize(&selected).unwrap_or(selected);
+    if is_primary_job_dir(adapter, &selected) {
+        return cache;
+    }
     let default = home.join(format!(".{adapter}"));
     let primary = primary_override(adapter).unwrap_or(default);
     if selected == roomia_platform::fs::canonicalize(&primary).unwrap_or(primary) {

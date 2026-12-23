@@ -220,6 +220,25 @@ pub struct LoginLaunch {
 /// argument, never into the script.
 pub fn launch(agent: Agent, flow: Flow, roomia: &Path, taken: &[String]) -> LoginLaunch {
     match flow {
+        // Called Claude and Codex agents sign in on their own (`roomia login claude`), apart
+        // from the user's login.
+        Flow::Primary if matches!(agent, Agent::Claude | Agent::Codex) => {
+            let service = agent.name();
+            LoginLaunch {
+                agent,
+                target: Target::Primary,
+                program: Program::Exec {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        Program::shell_script(r#""$0" login "$1""#).into(),
+                        roomia.as_os_str().to_owned(),
+                        service.into(),
+                    ],
+                },
+                display: format!("roomia login {service}"),
+            }
+        }
         Flow::Primary => {
             let (program, args) = primary_login(agent);
             let mut display = program.to_owned();
@@ -511,12 +530,14 @@ mod tests {
         let roomia = Path::new("/opt/roomia");
         let first = launch(Agent::Claude, Flow::Primary, roomia, &[]);
         assert_eq!(first.target, Target::Primary);
-        assert_eq!(first.display, "claude auth login");
+        assert_eq!(first.display, "roomia login claude");
         let Program::Exec { program, args } = &first.program else {
             panic!("an exec launch");
         };
         assert_eq!(program, "/bin/sh");
-        assert_eq!(&args[2..], ["claude", "auth", "login"]);
+        assert_eq!(&args[2..], ["/opt/roomia", "claude"]);
+        let cursor = launch(Agent::Cursor, Flow::Primary, roomia, &[]);
+        assert_eq!(cursor.display, format!("{} login", cursor::CLI));
 
         let extra = launch(Agent::Codex, Flow::Additional, roomia, &["codex2".into()]);
         assert_eq!(extra.target, Target::Account("codex3".into()));

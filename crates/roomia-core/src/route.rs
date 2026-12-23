@@ -393,7 +393,8 @@ impl Settings {
         budgets: &Budgets,
     ) -> Limits {
         let default = crate::quota::account_dir(adapter, None);
-        let selected = dir.or(default.as_deref());
+        let selected = crate::quota::account_dir(adapter, dir);
+        let selected = selected.as_deref().or(default.as_deref());
         let entries = self.0.iter().filter(|(_, entry)| {
             entry.adapter == adapter
                 && entry.config_dir.as_deref().or(default.as_deref()) == selected

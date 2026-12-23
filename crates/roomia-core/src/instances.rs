@@ -369,7 +369,11 @@ impl Instance {
     /// Fills a call configuration with this instance's name, directory and account.
     pub fn configure(&self, config: &mut Config) {
         config.instance = (self.name != self.adapter.name()).then(|| self.name.clone());
-        config.config_dir.clone_from(&self.dir);
+        // The primary Claude and Codex run in their agents' own folder, never the user's.
+        config.config_dir = self
+            .dir
+            .clone()
+            .or_else(|| quota::primary_job_dir(self.adapter.name()));
         config.account = (config.instance.is_some() || self.login.is_some())
             .then(|| self.account_name().to_owned());
     }
@@ -413,6 +417,15 @@ impl Instance {
         if self.dir.as_ref().is_some_and(|dir| !dir.is_dir()) {
             return LoginState::Unknown;
         }
+        // The primary Claude or Codex agents' own folder: never signed in until it exists.
+        let agents = self
+            .dir
+            .is_none()
+            .then(|| quota::primary_job_dir(self.adapter.name()))
+            .flatten();
+        if agents.as_ref().is_some_and(|dir| !dir.is_dir()) {
+            return LoginState::LoggedOut;
+        }
 
         let status = self.adapter.status_command();
         let program = match (status, self.adapter) {
@@ -438,7 +451,7 @@ impl Instance {
                 .filter(|dir| !dir.is_empty())
                 .and_then(|dir| std::path::absolute(workspace.join(dir)).ok())
         } else {
-            quota::account_dir(self.adapter.name(), self.dir.as_deref())
+            agents.or_else(|| quota::account_dir(self.adapter.name(), self.dir.as_deref()))
         };
         let path = login_cache(&Config::default().home, self.adapter, dir.as_deref());
         check_login(&path, check, || {

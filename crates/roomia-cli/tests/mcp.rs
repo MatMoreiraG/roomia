@@ -72,6 +72,10 @@ fn fixture_dir() -> std::io::Result<FixtureDir> {
         Path::new(env!("CARGO_MANIFEST_DIR")),
         Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
     )?;
+    // The primary Claude and Codex agents' own login folders, as `roomia login` leaves them.
+    for service in [".claude", ".codex"] {
+        fs::create_dir_all(dir.path().join(".config/roomia/accounts").join(service))?;
+    }
     // In-process Jobs calls and the fixture's Roomia subprocesses must see the same state.
     let state = TestStateHome::set(dir.path().join("state"));
     Ok(FixtureDir { _state: state, dir })
@@ -8877,6 +8881,73 @@ limits = { five_hour = 75 }
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
+fn the_primary_codex_runs_in_its_agents_own_folder_and_never_sees_the_users() -> Result<()> {
+    skip_without_nested_bwrap!();
+    let temp = fixture_dir()?;
+    let home = temp.path();
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    let user = home.join(".codex");
+    fs::create_dir_all(&user)?;
+    fs::write(user.join("hooks.json"), "{}")?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+printf '%s\n' "$CODEX_HOME" > "$CODEX_HOME/seen"
+[ -e "$HOME/.codex/hooks.json" ] && exit 9
+: > "$HOME/.codex/planted" 2>/dev/null
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+    )?;
+    roomia_core::make_test_program(&codex)?;
+    let agents = home.join(".config/roomia/accounts/.codex");
+    fs::remove_dir(&agents)?;
+    let call = |room: &Room| {
+        cli(room, home)
+            .args(OUTSIDE_CALL)
+            .args(["codex", "hi"])
+            .output()
+    };
+
+    let output = call(&room)?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("run `roomia login codex` once"), "{error}");
+    assert!(!user.join("planted").exists());
+
+    fs::create_dir(&agents)?;
+    let output = call(&room)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = fs::read_to_string(agents.join("seen"))?;
+    assert_eq!(
+        Path::new(seen.trim()),
+        roomia_core::platform::os::fs::canonicalize(&agents)?
+    );
+    assert!(!user.join("planted").exists());
+    // Their readings count for the primary account.
+    fs::create_dir_all(agents.join("sessions"))?;
+    fs::write(
+        agents.join("sessions/rollout-a.jsonl"),
+        r#"{"rate_limits":{"secondary":{"used_percent":41}}}"#,
+    )?;
+    let quota = cli(&room, home).args(["quota", "codex"]).output()?;
+    let quota = String::from_utf8(quota.stdout)?;
+    assert!(quota.contains("41%"), "{quota}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn named_and_auto_calls_observe_account_caps_even_in_an_untrusted_room() -> Result<()> {
     skip_without_nested_bwrap!();
     let temp = fixture_dir()?;
@@ -9803,7 +9874,7 @@ fn native_workspace_role_cannot_write_roomia_config() -> Result<()> {
     )?;
     trust_fixture(&room, home)?;
     let xdg = home.join("custom-config");
-    fs::create_dir_all(xdg.join("roomia"))?;
+    fs::create_dir_all(xdg.join("roomia/accounts/.codex"))?;
     let row = "codex 50 70 50 70\n";
     for dir in [home.join(".config/roomia"), xdg.join("roomia")] {
         fs::write(dir.join("budgets"), row)?;

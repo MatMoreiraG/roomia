@@ -67,6 +67,9 @@ impl InstanceLogin for Instance {
         if let Some(login) = self.login() {
             return account::login(login);
         }
+        if self.dir().is_none() && matches!(self.adapter(), Agent::Claude | Agent::Codex) {
+            return account::login_primary_agents(self.adapter().name(), yes);
+        }
         account::login_manual(
             &Account {
                 name: self.name().to_owned(),

@@ -80,7 +80,7 @@ pub fn watch_paths(room: &Room) -> WatchSet {
                 .map(|entry| entry.path()),
         );
         paths.dirs.extend([cache, account_caches]);
-        paths.poll.push(quota::codex_sessions(&home));
+        paths.poll.extend(quota::account_sessions(&home, None));
     }
     if let Ok(agents) =
         Settings::load(path).and_then(|settings| instances::quota_instances(path, &settings, None))

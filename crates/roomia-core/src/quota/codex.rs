@@ -46,12 +46,38 @@ fn last_rates(event: &Value) -> Option<&Value> {
 }
 
 pub fn read_codex_account(home: &Path, dir: Option<&Path>, now: DateTime<Utc>) -> Quota {
-    let sessions = dir.map_or_else(|| codex_sessions(home), |dir| dir.join("sessions"));
-    read_codex_in(&sessions, &account_cache_dir(home, dir, "codex"), now)
+    let from_sessions = account_sessions(home, dir)
+        .iter()
+        .map(|sessions| read_codex_sessions(sessions, now))
+        .max_by_key(|quota| {
+            let newest = quota
+                .windows
+                .iter()
+                .filter_map(|window| window.read_at)
+                .max();
+            (!quota.windows.is_empty(), newest)
+        })
+        .expect("an account has a session folder");
+    read_codex_from(from_sessions, &account_cache_dir(home, dir, "codex"), now)
 }
 
+/// The account's session folders: the primary's are the user's own and its called agents'
+/// ([`super::primary_job_dir`]).
+pub(crate) fn account_sessions(home: &Path, dir: Option<&Path>) -> Vec<PathBuf> {
+    match dir.filter(|dir| !super::is_primary_job_dir("codex", dir)) {
+        Some(dir) => vec![dir.join("sessions")],
+        None => std::iter::once(codex_sessions(home))
+            .chain(super::primary_job_dir("codex").map(|dir| dir.join("sessions")))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn read_codex_in(sessions: &Path, cache: &Path, now: DateTime<Utc>) -> Quota {
-    let from_sessions = read_codex_sessions(sessions, now);
+    read_codex_from(read_codex_sessions(sessions, now), cache, now)
+}
+
+fn read_codex_from(from_sessions: Quota, cache: &Path, now: DateTime<Utc>) -> Quota {
     let newest = from_sessions
         .windows
         .iter()
