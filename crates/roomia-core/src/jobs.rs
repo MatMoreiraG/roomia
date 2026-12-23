@@ -325,6 +325,21 @@ impl StageTimes {
     }
 }
 
+/// What a writing job's agent left when it stopped, readable before the check gate and the
+/// merge queue (#350 slice 1b). The reply and diff are kept beside the record, as
+/// `ID.provisional.md` and `ID.provisional.diff`. It says nothing about the job's end: the
+/// status, the unread rule and the review receipt do not look at it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Provisional {
+    at: DateTime<Utc>,
+    base: String,
+    commit: String,
+}
+
+const PROVISIONAL_NOTE: &str = "PROVISIONAL: the agent stopped, but this is not tested and not on \
+    the room branch, and it does not count as reviewed or done. It can still change. A separate \
+    notice follows when the job lands or stops.";
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Job {
     id: String,
@@ -476,6 +491,9 @@ pub(crate) struct Job {
     /// shifts past review and merge waits for runtime and estimate callers.
     #[serde(default, skip_serializing_if = "StageTimes::is_empty")]
     stages: StageTimes,
+    /// Set each time the agent stops in the job checkout; cleared when it starts again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provisional: Option<Provisional>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_retried: bool,
     /// Why roomia stopped the job at a limit (C13). Facts only.
@@ -944,6 +962,7 @@ impl Job {
             merge_started: None,
             merge_seconds: None,
             stages: StageTimes::called(now),
+            provisional: None,
             merge_retried: false,
             stop: None,
             work: None,
@@ -1075,9 +1094,46 @@ impl Job {
         )
     }
 
-    /// The event log entry for this job's end: an unread finish (the same rule as the unread
-    /// list) or the leader's own cancel, which confirmed itself. `None` while it runs.
+    /// The provisional result while it is the newest thing to read: the agent stopped, and the
+    /// job is still on its way to land or stop. Review and a finished job have their own result.
+    fn readable_provisional(&self) -> Option<&Provisional> {
+        self.provisional.as_ref().filter(|_| {
+            matches!(
+                self.status,
+                Status::Running | Status::Waiting | Status::Merging
+            ) && !self.stopping
+        })
+    }
+
+    /// The event log entry for this job: its review request, its provisional result, or its
+    /// end: an unread finish (the same rule as the unread list) or the leader's own cancel,
+    /// which confirmed itself. `None` while it runs with nothing to read.
     fn event(&self) -> Option<events::Event> {
+        if let Some(provisional) = self.readable_provisional() {
+            // A leader waiting on the call gets the landed result from it.
+            if self.background == Some(false) {
+                return None;
+            }
+            return Some(events::Event {
+                seq: 0,
+                at: provisional.at,
+                kind: events::Kind::Provisional,
+                // Once per run of the agent: a send-back adds a review record, a fix round
+                // of the check gate does not.
+                key: format!("provisional:{}@{}", self.id, self.reviews.len()),
+                job: Some(self.id.clone()),
+                finished: None,
+                agent: Some(self.agent.clone()),
+                chair: self.chair,
+                status: Some(events::Kind::Provisional.name().into()),
+                line: format!(
+                    "{} provisional, not tested, not on the room branch: {} (read it with job_result)",
+                    self.id,
+                    events::first_line(&self.task, 80)
+                ),
+                text: None,
+            });
+        }
         if self.status == Status::Review {
             let review = self.reviews.last()?;
             return Some(events::Event {
@@ -1891,7 +1947,8 @@ impl Jobs {
                 continue;
             }
             inbox.last_seq = inbox.last_seq.max(event.seq);
-            if event.kind == events::Kind::Review {
+            // A review request or a provisional result the job has moved past is dropped.
+            if matches!(event.kind, events::Kind::Review | events::Kind::Provisional) {
                 if event
                     .job
                     .as_deref()
@@ -3396,6 +3453,7 @@ impl Jobs {
             merge_started: None,
             merge_seconds: None,
             stages: StageTimes::called(started),
+            provisional: None,
             merge_retried: false,
             stop: None,
             work: None,
@@ -4325,6 +4383,64 @@ impl Jobs {
             self.save(&job)?;
         }
         Ok(())
+    }
+
+    /// Keeps what the agent left when it stopped, sealed as `commit` on `base`, for the leader
+    /// to read before the check gate and the merge queue (#350 slice 1b). The job's status and
+    /// read state do not change.
+    pub(crate) fn record_provisional(
+        &self,
+        id: &str,
+        reply: &str,
+        base: &str,
+        commit: &str,
+        diff: &str,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if !job.status.seated() || job.stopping {
+            return Ok(());
+        }
+        // Copies: a fix round replaces `ID.md` before its changes are sealed.
+        atomic_write_private(&self.path(id, "provisional.md")?, reply.as_bytes())?;
+        atomic_write_private(&self.path(id, "provisional.diff")?, diff.as_bytes())?;
+        job.provisional = Some(Provisional {
+            at: Utc::now(),
+            base: base.into(),
+            commit: commit.into(),
+        });
+        self.save(&job)
+    }
+
+    /// The provisional result of `job`, in place of a result it does not have yet.
+    fn provisional_result(&self, job: &Job) -> Result<Option<Value>> {
+        let Some(provisional) = job.readable_provisional() else {
+            return Ok(None);
+        };
+        let read = |extension: &str| -> Result<String> {
+            let path = self.path(&job.id, extension)?;
+            fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))
+        };
+        let mut result = json!({
+            "id": job.id,
+            "chair": job.chair,
+            "label": job.label(),
+            "agent": job.agent,
+            "account": job.account.as_deref().unwrap_or(&job.agent),
+            "provisional": true,
+            "status": job.status,
+            "phase": job.phase(),
+            "base": provisional.base,
+            "commit": provisional.commit,
+            "at": provisional.at,
+            "note": PROVISIONAL_NOTE,
+            "text": read("provisional.md")?,
+            "diff": read("provisional.diff")?,
+        });
+        if !job.warnings.is_empty() {
+            result["warnings"] = json!(job.warnings);
+        }
+        Ok(Some(result))
     }
 
     /// The workspace paths the job's call declared (`paths` or its plan task's), used to
@@ -5370,6 +5486,19 @@ impl Jobs {
     /// Wait for one job's result or review request without marking its result read,
     /// so the leader still receives it through `job_result`. Returns a compact status.
     pub fn wait_finish(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
+        self.wait_compact(prefix, timeout, false)
+    }
+
+    /// Like [`Jobs::wait_finish`], but also returns once the provisional result can be read;
+    /// the reply then has `provisional: true`.
+    pub fn wait_provisional(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
+        self.wait_compact(prefix, timeout, true)
+    }
+
+    fn wait_compact(&self, prefix: &str, timeout: Option<Duration>, early: bool) -> Result<Value> {
+        let ready = |job: &Job| {
+            job.status.result_ready() || (early && job.readable_provisional().is_some())
+        };
         let started = Instant::now();
         let wait = self.begin_wait([prefix])?;
         let mut jobs = self.wait_jobs(
@@ -5377,17 +5506,17 @@ impl Jobs {
             timeout,
             Duration::from_millis(50),
             || false,
-            |jobs| jobs.iter().any(|job| job.status.result_ready()),
+            |jobs| jobs.iter().any(ready),
         )?;
         let job = jobs.pop().context("missing job")?;
         ensure!(
-            job.status.result_ready(),
+            ready(&job),
             "timed out waiting for {} after {:.3}s (job is still pending)",
             job.label(),
             started.elapsed().as_secs_f64()
         );
         let label = job.label();
-        Ok(json!({
+        let mut reply = json!({
             "id": job.id,
             "chair": job.chair,
             "label": label,
@@ -5396,7 +5525,11 @@ impl Jobs {
             "finished": job.finished,
             "seen_at": job.seen_at,
             "error": job.error,
-        }))
+        });
+        if !job.status.result_ready() {
+            reply["provisional"] = true.into();
+        }
+        Ok(reply)
     }
 
     /// Wait for several jobs: until the first one finishes, or with `all` until every one has.
@@ -5583,7 +5716,8 @@ impl Jobs {
     }
 
     /// Like `result_with_note`, but leaves the job unread until `mark_selected_seen` confirms
-    /// the reply was written.
+    /// the reply was written. A job whose agent stopped but that has not landed gives its
+    /// provisional result (`provisional: true`), which is never marked read.
     pub fn peek_result_with_note(&self, id: &str, note: Option<&str>) -> Result<Value> {
         self.read_result(id, note, true, false)
     }
@@ -5599,6 +5733,10 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
+        // Only a peek gives it: `result` and `wait` promise the job's own result.
+        if !mark && let Some(result) = self.provisional_result(&job)? {
+            return Ok(result);
+        }
         self.read_job_result(&mut job, note, report_failure, mark)
     }
 
@@ -6159,6 +6297,7 @@ impl Jobs {
             job.finished = None;
             job.plan = None;
             job.phase = None;
+            job.provisional = None;
             job.pid = process::id();
             job.birth = process_birth(job.pid);
             Ok(log)
@@ -6207,6 +6346,7 @@ impl Jobs {
         job.finished = None;
         job.plan = None;
         job.phase = None;
+        job.provisional = None;
         job.seen_at = None;
         // Nobody waits for this run, so its end must reach the leader as a notice.
         job.background = Some(true);
@@ -6491,6 +6631,8 @@ impl Jobs {
         next_vault_attempt(&mut job);
         job.status = Status::Merging;
         job.phase = Some("queued".into());
+        // The checkout may have been fixed by hand since the agent stopped.
+        job.provisional = None;
         if !self.needs_leader_review(&job, Some(&pending.head)) {
             job.stages.record_entered_merge_queue(now);
         }
@@ -6970,6 +7112,16 @@ impl Jobs {
         });
         if let Some(phase) = job.phase() {
             view["phase"] = phase.into();
+        }
+        if let Some(provisional) = job.readable_provisional() {
+            view["provisional"] = json!({
+                "at": provisional.at,
+                "base": provisional.base,
+                "commit": provisional.commit,
+                "reply": self.path(&job.id, "provisional.md")?,
+                "diff": self.path(&job.id, "provisional.diff")?,
+                "note": PROVISIONAL_NOTE,
+            });
         }
         if let Some(review) = job.reviews.last() {
             view["review"] = json!({"commit": review.commit, "verdict": review.verdict});
@@ -11979,6 +12131,99 @@ mod tests {
             json!(entered_merge_queue)
         );
         assert_eq!(view["stages"]["ended"], json!(ended));
+        Ok(())
+    }
+
+    /// A background job in chair 1 whose agent stopped with `reply` and one edit (#350).
+    fn stopped_agent(room: &Room, jobs: &Jobs, id: &str, background: bool) -> Result<PendingMerge> {
+        fs::create_dir_all(&jobs.0)?;
+        let mut job = Job::queued(
+            id.into(),
+            "codex",
+            &Config::default(),
+            "edit the seed",
+            process::id(),
+        );
+        job.chair = Some(1);
+        job.status = Status::Running;
+        job.background = Some(background);
+        jobs.save(&job)?;
+        jobs.save_reply(id, "Done: edited seed.txt")?;
+        let pending = pending_edit(room, id, "edited\n")?;
+        let base = pending.worktree.review_base();
+        let diff = pending.worktree.review_diff(base, &pending.head)?;
+        jobs.record_provisional(id, "Done: edited seed.txt", base, &pending.head, &diff)?;
+        Ok(pending)
+    }
+
+    fn kinds(inbox: &Inbox) -> Vec<events::Kind> {
+        inbox.unread.iter().map(|event| event.kind).collect()
+    }
+
+    #[test]
+    fn a_provisional_result_is_readable_but_neither_unread_reviewed_nor_done() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        let id = "pv001";
+        let pending = stopped_agent(&room, &jobs, id, true)?;
+
+        let inbox = jobs.inbox(true)?;
+        assert_eq!(kinds(&inbox), [events::Kind::Provisional]);
+        assert!(jobs.owed().is_none());
+        assert!(crate::leader_mail::has_unread(room.path()));
+        assert!(!crate::leader_mail::gates_calls(room.path()));
+
+        let result = jobs.peek_result_with_note(id, None)?;
+        assert_eq!(result["provisional"], true);
+        assert_eq!(result["text"], "Done: edited seed.txt");
+        assert_eq!(result["commit"], json!(pending.head));
+        assert!(result["diff"].as_str().context("diff")?.contains("+edited"));
+        jobs.mark_selected_seen(id)?;
+        assert!(jobs.read(id)?.seen_at.is_none());
+        assert!(jobs.view(&jobs.read(id)?, 100)?["provisional"].is_object());
+        // Not reviewed: no receipt before the job waits for review.
+        assert!(jobs.review_diff(&room, id).is_err());
+        // Not done: only the wait that asks for the provisional result returns.
+        assert!(jobs.wait_finish(id, Some(Duration::ZERO)).is_err());
+        let early = jobs.wait_provisional(id, Some(Duration::ZERO))?;
+        assert_eq!(early["provisional"], true);
+        assert_eq!(early["status"], "running");
+        assert!(jobs.dismiss(id).is_err());
+
+        jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+        jobs.enter_merge(id)?;
+        assert_eq!(jobs.peek_result_with_note(id, None)?["provisional"], true);
+        assert!(jobs.request_merge_review(id, &pending, None)?);
+        let in_review = jobs.peek_result_with_note(id, None)?;
+        assert!(in_review["provisional"].is_null());
+        assert_eq!(kinds(&jobs.inbox(true)?), [events::Kind::Review]);
+
+        let receipt = jobs.review_diff(&room, id)?["receipt"]
+            .as_str()
+            .context("receipt")?
+            .to_owned();
+        let _ = jobs.approve_review(&room, id, &receipt, "looks good")?;
+        jobs.finish_merge(id, true, None)?;
+        // The landing notice is still owed to the leader.
+        assert_eq!(kinds(&jobs.inbox(true)?), [events::Kind::Finished]);
+        assert!(jobs.read(id)?.seen_at.is_none());
+        assert!(crate::leader_mail::gates_calls(room.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_the_leader_waits_on_logs_no_provisional_notice() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        stopped_agent(&room, &jobs, "pv002", false)?;
+        assert!(jobs.inbox(true)?.unread.is_empty());
+        assert!(!crate::leader_mail::has_unread(room.path()));
+        assert_eq!(
+            jobs.peek_result_with_note("pv002", None)?["provisional"],
+            true
+        );
         Ok(())
     }
 

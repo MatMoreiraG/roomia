@@ -3,7 +3,8 @@
 //! `events.jsonl` in the room state dir is append-only: one JSON line per event, each with a
 //! `seq` one above the last. A job adds one event when it ends unread (finished, blocked,
 //! failed, stopped at a limit with the leader's ask in `text`, a finished or expired handoff)
-//! or when the leader cancels it, and the briefing adds
+//! or when the leader cancels it, one when a background job's agent stops with a provisional
+//! result, and the briefing adds
 //! events for up to its three newest spend-without-job rises. An event's `key` (a job's id and finish time,
 //! or a spend rise) is never logged twice, so a retried merge that ends again adds a new event.
 //!
@@ -46,6 +47,9 @@ pub enum Kind {
     StoppedAtLimit,
     /// A plan started a task by itself, could not, or has every task landed.
     Plan,
+    /// The agent of a writing job stopped: its reply and diff can be read, but are not tested
+    /// and not on the room branch. The job's own end is logged separately (#350).
+    Provisional,
 }
 
 impl Kind {
@@ -60,6 +64,7 @@ impl Kind {
             Self::Spend => "spend",
             Self::StoppedAtLimit => "stopped_at_limit",
             Self::Plan => "plan",
+            Self::Provisional => "provisional",
         }
     }
 }

@@ -419,6 +419,10 @@ enum Action {
         /// Wait until this job finishes without marking its result read; read it with job_result.
         #[arg(long, value_name = "CHAIR|ID")]
         wait_finish: Option<String>,
+        /// Also return as soon as the agent stops and its provisional reply and diff can be
+        /// read (not tested, not on the room branch).
+        #[arg(long, requires = "wait_finish")]
+        provisional: bool,
         /// Limit how long to wait for the job.
         #[arg(
             long,
@@ -2144,8 +2148,9 @@ fn run(
         Action::Jobs {
             json,
             wait_finish,
+            provisional,
             timeout,
-        } => jobs_command(json, wait_finish, timeout, room_path)?,
+        } => jobs_command(json, wait_finish, provisional, timeout, room_path)?,
         Action::Job {
             id,
             target,
@@ -2924,13 +2929,19 @@ fn cost_command(since: Option<Duration>, by: cost::By, room_path: &Path) -> Resu
 fn jobs_command(
     json: bool,
     wait_finish: Option<String>,
+    provisional: bool,
     timeout: Option<Duration>,
     room_path: &Path,
 ) -> Result<()> {
     let room = Room::open(room_path)?;
     let jobs = Jobs::new(&room);
     if let Some(id) = wait_finish {
-        println!("{}", jobs.wait_finish(&id, timeout)?);
+        let reply = if provisional {
+            jobs.wait_provisional(&id, timeout)?
+        } else {
+            jobs.wait_finish(&id, timeout)?
+        };
+        println!("{reply}");
     } else if json {
         let mut status = jobs.status(None)?;
         if let Some(owed) = jobs.owed() {

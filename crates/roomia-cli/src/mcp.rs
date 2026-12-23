@@ -376,6 +376,8 @@ fn dispatch(
             let mut reply = tool_reply.expect("tool ran before locking replies");
             if params["name"] == "job_result" {
                 delivered = match &reply {
+                    // Not the result: marking it read could swallow the landing notice.
+                    Ok(value) if value["provisional"] == true => None,
                     Ok(value) => value["id"].as_str().map(|id| format!("id {id}")),
                     Err(_) => params["arguments"]
                         .get("id")
@@ -861,7 +863,13 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
         }
         if !full {
             // The merge queue already caps its excerpt.
-            for (key, limit) in [("text", 4000), ("warning", 1200), ("error", 2000)] {
+            // `diff` is only in a provisional result.
+            for (key, limit) in [
+                ("text", 4000),
+                ("diff", 8000),
+                ("warning", 1200),
+                ("error", 2000),
+            ] {
                 if let Some(text) = object.get(key).and_then(Value::as_str)
                     && let Some(preview) = clipped(text, limit)
                 {
@@ -1110,7 +1118,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_result",
-            "Read a finished job's reply, usage, and cost comparison. Use full for the complete reply and diagnostics. Use note to explain an overrun.",
+            "Read a finished job's reply, usage, and cost comparison. Before a writing job lands, gives its reply and diff marked provisional (not tested). Use full for the complete reply and diagnostics. Use note to explain an overrun.",
             json!({"id": job, "note": string, "full": {"type": "boolean", "default": false}}),
             &["id"],
         ),
@@ -1368,7 +1376,7 @@ fn call_tool(
     if !matches!(name, "readmail" | "job_cancel")
         && env::var_os("ROOMIA_ROLE").is_none()
         && env::var("ROOMIA_MAIL_GATE").as_deref() != Ok("off")
-        && leader_mail::has_unread(room.path())
+        && leader_mail::gates_calls(room.path())
     {
         let mail = leader_mail::read_text(room.path())?;
         return Ok(Value::String(format!(

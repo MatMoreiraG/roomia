@@ -1296,6 +1296,16 @@ for the channel notice or run `awaitmail` (up to 30 seconds), then `readmail`, a
 `job_result`. Roomia cannot start a model turn in an idle client; the leader sees unread mail on its
 next interaction. The optional Claude Code plugin shows a visual toast to the user.
 
+Provisional results (#350 slice 1b): when the agent of a job in its own checkout stops, and again
+after each check gate fix round, `adapter.rs` `record_provisional` copies the reply and the sealed
+diff to `jobs/ID.provisional.md` and `.diff` and records `provisional: {at, base, commit}`. Until
+the job lands, stops or enters leader review, `job_result` returns them with `provisional: true`
+(never marked read, no review receipt), `job_status` shows the paths, and `roomia jobs
+--wait-finish ID --provisional` returns. A background job also logs one `provisional` event per
+agent run, dropped from `inbox` once the job moves on; the job's own notice still follows. Mail
+that only holds provisional results does not hold back the leader's next tool call. Jobs in the
+shared checkout finish when their agent does, so they have none.
+
 MCP call and result replies show previews for long agent text, workspace warnings and failures.
 Use `job_result {id, full: true}` for the full text and warnings, or read the job files on disk.
 

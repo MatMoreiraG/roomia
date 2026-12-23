@@ -2269,6 +2269,7 @@ fn run_call(
         let paths = jobs.declared_paths(&job);
         harvest_outbox(&vault, &job, worktree);
         let mut head = worktree.seal(&job, &paths).context(WorktreeSealFailed)?;
+        record_provisional(&jobs, &job, worktree, &turn.text, &head);
         if policy.check.enabled
             && let Some(started) = worktree_before.as_ref()
         {
@@ -2347,6 +2348,18 @@ fn run_call(
 fn harvest_outbox(vault: &Vault, job: &str, worktree: &Worktree) {
     if let Err(error) = vault.harvest_outbox(job, &worktree.path) {
         eprintln!("Warning: could not harvest the outbox of job {job}: {error:#}");
+    }
+}
+
+/// Lets the leader read what the agent left as soon as it stops, before the check gate and the
+/// merge queue (#350). A failure only warns: the job goes on to its gate either way.
+fn record_provisional(jobs: &Jobs, job: &str, worktree: &Worktree, reply: &str, head: &str) {
+    let base = worktree.review_base();
+    let recorded = worktree
+        .review_diff(base, head)
+        .and_then(|diff| jobs.record_provisional(job, reply, base, head, &diff));
+    if let Err(error) = recorded {
+        eprintln!("Warning: could not save the provisional result of job {job}: {error:#}");
     }
 }
 
@@ -2544,6 +2557,7 @@ fn check_gate(
                 .worktree
                 .seal(call.job, &paths)
                 .context(WorktreeSealFailed)?;
+            record_provisional(call.jobs, call.job, call.worktree, &next.text, &head);
             let mut state = state.borrow_mut();
             let (previous, _) = &mut *state;
             next.add_verification_denials(previous.verification_denials.drain(..));
