@@ -1380,75 +1380,78 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
             entry.path().extension().is_some_and(|ext| ext == "json")
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
         })
-        .filter_map(|entry| {
-            let path = entry.path();
-            let read = || -> Result<JobSummary> {
-                let job: JobSummary = serde_json::from_slice(&fs::read(&path)?)?;
-                ensure!(
-                    path.file_stem() == Some(OsStr::new(&job.id)),
-                    "job record does not match filename"
-                );
-                Ok(job)
-            };
-            match read() {
-                Ok(job) => Some(job),
-                Err(_) => {
-                    warn_corrupt(&path, None, "invalid or unreadable job record");
-                    None
-                }
-            }
-        })
-        .filter_map(|mut job: JobSummary| {
-            job.role = job.role.filter(|role| crate::roles::valid_name(role));
-            let valid = !job.id.is_empty()
-                && job
-                    .id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                && valid_agent_name(&job.agent);
-            if !valid {
-                return None;
-            }
-            if job.status == Status::Handoff {
-                job.handoff = true;
-                if let Some(finished) =
-                    handoff_finished(&handoff_path(room, &job.id, "result.md"), job.started)
-                {
-                    job.finished = Some(finished);
-                    job.status = Status::Done;
-                } else if Utc::now() - job.started > HANDOFF_TTL {
-                    job.finished = Some(Utc::now());
-                    job.status = Status::Failed;
-                }
-            } else if (job.status.seated() || job.status == Status::Queued)
-                && job
-                    .pid
-                    .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
-            {
-                let now = Utc::now();
-                if job.waiting_on.take().is_some() {
-                    job.started = now;
-                }
-                job.finished = Some(now);
-                job.status = Status::Failed;
-            } else if job.status == Status::Merging
-                && job
-                    .pid
-                    .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
-            {
-                // Same rule as `project`: the merging process died.
-                let now = Utc::now();
-                if let Some(merging) = job.merge_started.take() {
-                    job.started += (now - merging).max(chrono::Duration::zero());
-                }
-                job.finished = Some(now);
-                job.status = Status::Blocked;
-            }
-            Some(job)
-        })
+        .filter_map(|entry| statusline_job(room, &entry.path()))
         .collect();
     jobs.sort_unstable_by_key(JobSummary::display_key);
     jobs
+}
+
+/// One record as [`statusline_jobs`] lists it.
+fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
+    let read = || -> Result<JobSummary> {
+        let job: JobSummary = serde_json::from_slice(&fs::read(path)?)?;
+        ensure!(
+            path.file_stem() == Some(OsStr::new(&job.id)),
+            "job record does not match filename"
+        );
+        Ok(job)
+    };
+    let mut job = match read() {
+        Ok(job) => job,
+        Err(_) => {
+            warn_corrupt(path, None, "invalid or unreadable job record");
+            return None;
+        }
+    };
+    job.role = job.role.filter(|role| crate::roles::valid_name(role));
+    if !listable(&job.id, &job.agent) {
+        return None;
+    }
+    if job.status == Status::Handoff {
+        job.handoff = true;
+        if let Some(finished) =
+            handoff_finished(&handoff_path(room, &job.id, "result.md"), job.started)
+        {
+            job.finished = Some(finished);
+            job.status = Status::Done;
+        } else if Utc::now() - job.started > HANDOFF_TTL {
+            job.finished = Some(Utc::now());
+            job.status = Status::Failed;
+        }
+    } else if (job.status.seated() || job.status == Status::Queued)
+        && job
+            .pid
+            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
+    {
+        let now = Utc::now();
+        if job.waiting_on.take().is_some() {
+            job.started = now;
+        }
+        job.finished = Some(now);
+        job.status = Status::Failed;
+    } else if job.status == Status::Merging
+        && job
+            .pid
+            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
+    {
+        // Same rule as `project`: the merging process died.
+        let now = Utc::now();
+        if let Some(merging) = job.merge_started.take() {
+            job.started += (now - merging).max(chrono::Duration::zero());
+        }
+        job.finished = Some(now);
+        job.status = Status::Blocked;
+    }
+    Some(job)
+}
+
+/// Whether a record's id and agent name are valid enough to list it.
+fn listable(id: &str, agent: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && valid_agent_name(agent)
 }
 
 /// The runner process id of every live job of `room`: a job seated (running or waiting) or in
@@ -1656,8 +1659,8 @@ impl Jobs {
     /// and job events whose result it already read (job_result, job_dismiss, or its
     /// own cancel). The unread rule is the one of the unread list.
     pub fn inbox(&self, wait: bool) -> Result<Inbox> {
-        self.sync_events(wait)?;
-        self.read_inbox()
+        let jobs = self.sync_event_jobs(wait)?;
+        self.read_inbox(jobs.as_deref())
     }
 
     /// Refresh an inbox for the channel when records, the log or the leader cursor change.
@@ -1685,7 +1688,7 @@ impl Jobs {
         let Some(jobs) = self.sync_event_jobs(false)? else {
             return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
         };
-        let inbox = self.read_inbox()?;
+        let inbox = self.read_inbox(Some(&jobs))?;
         poll.watched = jobs
             .into_iter()
             .filter(|job| {
@@ -1698,14 +1701,36 @@ impl Jobs {
         Ok(Some(inbox))
     }
 
-    fn read_inbox(&self) -> Result<Inbox> {
+    /// `jobs` are the records the caller just reconciled; `None` when the jobs lock was busy,
+    /// which reads them here.
+    fn read_inbox(&self, jobs: Option<&[Job]>) -> Result<Inbox> {
         let room = self.0.parent().context("missing room")?;
-        let jobs = statusline_jobs(room);
-        let unread: HashMap<&str, Option<DateTime<Utc>>> = jobs
-            .iter()
-            .filter(|job| job.unread_finish())
-            .map(|job| (job.id.as_str(), job.finished))
-            .collect();
+        let summaries = match jobs {
+            Some(_) => Vec::new(),
+            None => statusline_jobs(room),
+        };
+        let loaded: Option<HashMap<&str, &Job>> =
+            jobs.map(|jobs| jobs.iter().map(|job| (job.id.as_str(), job)).collect());
+        // The finish time of job `id` when its result is unread.
+        let unread = |id: &str| -> Option<Option<DateTime<Utc>>> {
+            let summary = |job: &JobSummary| job.unread_finish().then_some(job.finished);
+            let Some(loaded) = &loaded else {
+                return summaries
+                    .iter()
+                    .find(|job| job.id == id)
+                    .and_then(summary);
+            };
+            if let Some(job) = loaded.get(id) {
+                return (listable(&job.id, &job.agent) && job.unread_at(Utc::now()))
+                    .then_some(job.finished);
+            }
+            // A record only the looser `JobSummary` can parse still counts.
+            let path = self.path(id, "json").ok()?;
+            fs::symlink_metadata(&path)
+                .ok()
+                .filter(|meta| meta.is_file())?;
+            statusline_job(room, &path).as_ref().and_then(summary)
+        };
         let cursor = events::cursor(room);
         let mut inbox = Inbox {
             cursor,
@@ -1721,8 +1746,10 @@ impl Jobs {
                 if event
                     .job
                     .as_deref()
-                    .and_then(|id| self.read(id).ok())
-                    .and_then(|job| job.event())
+                    .and_then(|id| match &loaded {
+                        Some(loaded) => loaded.get(id).and_then(|job| job.event()),
+                        None => self.read(id).ok().and_then(|job| job.event()),
+                    })
                     .is_some_and(|current| current.key == event.key)
                 {
                     inbox.unread.push(event);
@@ -1730,7 +1757,7 @@ impl Jobs {
                 continue;
             }
             match &event.job {
-                Some(id) if unread.get(id.as_str()) != Some(&event.finished) => {
+                Some(id) if unread(id) != Some(event.finished) => {
                     if !inbox.already_delivered.contains(id) {
                         inbox.already_delivered.push(id.clone());
                     }
@@ -2059,7 +2086,7 @@ impl Jobs {
     /// hard timeout, as in `quota_history`.
     pub fn spans_at(room: &Path) -> Result<Vec<crate::spend::JobSpan>> {
         Ok(Self::at(room.join("jobs"))
-            .records()?
+            .records_cached()?
             .into_iter()
             .map(|job| {
                 let mut names = vec![job.agent.clone()];
@@ -4702,7 +4729,7 @@ impl Jobs {
         &self,
         now: DateTime<Utc>,
     ) -> Result<crate::merge_queue::MergeRecords> {
-        let mut jobs = self.records()?;
+        let mut jobs = self.records_cached()?;
         for job in &mut jobs {
             project(job, &self.0, now);
         }
