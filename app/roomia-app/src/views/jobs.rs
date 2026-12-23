@@ -19,7 +19,7 @@ use crate::state::{
     Details,
     job_read::{self, JobCommand},
     jobs::{
-        Dot, JobDetail, Loaded, against_estimate, cancellable, deviation_summary, duration,
+        Dot, JobDetail, Loaded, Stage, against_estimate, cancellable, deviation_summary, duration,
         local_time, quota_line, result_label,
     },
     merge::{Diff, MergeEntry, QueueState, kind_color},
@@ -163,9 +163,10 @@ impl RoomiaApp {
                         .text_color(hsla(c.faint))
                         .child(text)
                 };
-                // State text: phase for merging jobs, else status label.
-                let state_text = row.state_text().to_owned();
-                // For merging jobs, show as a pill with accent color; otherwise faint text.
+                // State text: provisional or landed, phase for merging jobs, else status label.
+                let state_text = row.state_text().into_owned();
+                // For merging and provisional jobs, a pill with accent color; otherwise faint.
+                let pill = row.status == Status::Merging || row.stage == Some(Stage::Provisional);
                 let state_display = div()
                     .flex_none()
                     .w(px(s.jobs_state_width))
@@ -173,14 +174,14 @@ impl RoomiaApp {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_size(px(s.text_small))
-                    .when(row.status == Status::Merging, |el| {
+                    .when(pill, |el| {
                         el.text_color(hsla(c.accent_3))
                             .px(px(s.tiny))
                             .py(px(1.0))
                             .rounded(px(theme.radii.row))
                             .bg(hsla(c.accent.alpha(theme.opacity.pill)))
                     })
-                    .when(row.status != Status::Merging, |el| {
+                    .when(!pill, |el| {
                         el.text_color(hsla(c.faint))
                     })
                     .child(state_text);
@@ -273,6 +274,12 @@ impl RoomiaApp {
             .find(|row| row.id == id)
             .map(|row| row.status)
             .or(detail.map(|detail| detail.job.status));
+        let stage = self
+            .jobs
+            .row_list()
+            .iter()
+            .find(|row| row.id == id)
+            .and_then(|row| row.stage);
         let landed_outside = detail.is_some_and(|detail| detail.job.landed_outside.is_some())
             || self.outside_entry(&id).is_some();
         let head = div()
@@ -303,7 +310,7 @@ impl RoomiaApp {
                         .child(if landed_outside {
                             text::landed_outside()
                         } else {
-                            result_label(status)
+                            stage.map_or_else(|| result_label(status), Stage::label)
                         }),
                 )
             })
