@@ -1136,9 +1136,9 @@ pub struct Candidate {
 /// The defaults a call to a ranked agent would get (#218 step 2).
 #[derive(Clone, Debug, Serialize)]
 pub struct CandidateDefaults {
-    /// The account's `call_defaults` model, else null when it has no entry.
+    /// The account's `call_defaults` model, else the local adapter's built-in one, else null.
     pub model: Option<String>,
-    /// The account's `call_defaults` effort, else null when it has no entry.
+    /// The account's `call_defaults` effort, else `effort` in routing.toml, else null.
     pub effort: Option<String>,
     /// The role a call that names none gets, and the agent's highest role.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1337,11 +1337,15 @@ fn candidate_defaults(
             max_role: agent_roles.max_role,
         });
     }
+    // The same fallbacks as a call: the local adapter's built-in model, routing.toml's effort.
     CandidateDefaults {
-        model: default
-            .and_then(|entry| entry.first_model())
+        model: settings
+            .default_model(agent, call_defaults)
             .map(str::to_owned),
-        effort: default.and_then(|entry| entry.effort.clone()),
+        effort: default
+            .and_then(|entry| entry.effort.as_deref()?.parse::<Effort>().ok())
+            .or_else(|| settings.effort(agent))
+            .map(|effort| effort.name().to_owned()),
         role,
         role_budget,
     }
@@ -2560,6 +2564,33 @@ model = 'example/claude' # Legacy key, ignored
         assert_eq!(json["ranked"][1]["reserved"], "codex is held for room x");
         let all = |_: &str| Some("all held".to_owned());
         assert_eq!(decision().with_reservations(all).unwrap_err(), "all held");
+    }
+
+    #[test]
+    fn listed_defaults_fall_back_like_a_call_does() -> Result<()> {
+        let settings = Settings::parse("[codex]\neffort = 'high'")?;
+        let mut call_defaults = BTreeMap::new();
+        let of = |agent, call_defaults: &BTreeMap<_, _>| {
+            candidate_defaults(agent, &settings, None, call_defaults)
+        };
+        assert_eq!(of("codex", &call_defaults).effort.as_deref(), Some("high"));
+        assert_eq!(of("claude", &call_defaults).effort, None);
+        assert_eq!(
+            of("local", &call_defaults).model.as_deref(),
+            Some(crate::adapters::local::DEFAULT_MODEL)
+        );
+        // The account's own default wins over routing.toml.
+        call_defaults.insert(
+            "codex".to_owned(),
+            crate::settings::CallDefault {
+                model: None,
+                effort: Some("low".into()),
+                models: Vec::new(),
+                approved_models: Vec::new(),
+            },
+        );
+        assert_eq!(of("codex", &call_defaults).effort.as_deref(), Some("low"));
+        Ok(())
     }
 
     #[test]
