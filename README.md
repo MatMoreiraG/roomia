@@ -204,7 +204,7 @@ Linux first, and early. On Windows, use the installer script instead ([INSTALL.m
 2. Install the system packages. These are the names CI installs on Linux:
 
    ```bash
-   sudo apt-get install -y git bubblewrap curl build-essential libsecret-tools xdg-dbus-proxy
+   sudo apt-get install -y git bubblewrap curl build-essential xdg-dbus-proxy
    ```
 
    For the desktop app, also install its development libraries, the list CI uses:
@@ -394,7 +394,7 @@ What enforces this, and how strongly:
 
 roomia never stores or copies the logins your agents' CLIs manage. Your logins stay wherever each CLI keeps them. To use a saved CLI login, roomia only stores the path to the account's folder.
 
-On Linux the sandbox hides `/run` and your session bus, which would let an agent start programs outside it (`systemd-run --user`) or reach Docker. Two CLIs keep their login in the desktop keyring, which sits on that bus. For Copilot, roomia reads its token from the keyring (service `copilot-cli`, with `secret-tool`) just before the call and hands it over as `COPILOT_GITHUB_TOKEN`, so every program Copilot runs in that call can see it. agy has no other way to log in with your plan, so it gets a bus that reaches only the keyring, through `xdg-dbus-proxy`. Copilot falls back to it when roomia finds no single token (several logins, or a locked keyring). On that bus the agent can read, add and overwrite any item in your keyring, not only its own login (overwriting can break the app that owns the item, or plant the token roomia hands Copilot next), and can make your desktop ask for the keyring password. It can't delete items, lock the keyring or reach any other service on the bus. Your keyring may hold other logins, such as the key Chrome uses for its saved passwords. Saving needs a default keyring collection: with none, agy can't save a refreshed login.
+On Linux the sandbox hides `/run` and your session bus, which would let an agent start programs outside it (`systemd-run --user`) or reach Docker. Two CLIs, agy and Copilot, keep their login in the desktop keyring, which sits on that bus. roomia never reads that login. Each gets a bus that reaches only the keyring, through `xdg-dbus-proxy`, and fetches its own login there. On that bus the agent can read, add and overwrite any item in your keyring, not only its own login (overwriting can break the app that owns the item), and can make your desktop ask for the keyring password. It can't delete items, lock the keyring or reach any other service on the bus. Your keyring may hold other logins, such as the key Chrome uses for its saved passwords. Saving needs a default keyring collection: with none, agy and Copilot can't save a refreshed login.
 
 By default, `[sandbox] home` in `room.toml` is `hide-secrets`. It hides common secret paths and every configured account folder except the one the job uses, so a job sees only its own account's folder. See "Safety" for the sandbox settings.
 
