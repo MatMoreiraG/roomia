@@ -20,6 +20,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use roomia_core::{
+    adapter::SecretEnv,
     instances::LEADER_VAR,
     leaders, quota,
     registry::RoomPaths,
@@ -41,7 +42,7 @@ pub struct Lead {
     /// Config directory for the session; `None` runs the primary in the CLI's default.
     pub dir: Option<PathBuf>,
     /// Sign-in variables of a token or key account (never printed or stored).
-    pub(crate) env: Vec<(String, String)>,
+    pub(crate) env: SecretEnv,
 }
 
 /// The account `name` leads as: a built-in agent name ([`LEADERS`]) is that CLI's primary,
@@ -54,7 +55,7 @@ pub fn resolve(name: &str) -> Result<Lead> {
             name: name.into(),
             service: name.into(),
             dir: None,
-            env: Vec::new(),
+            env: SecretEnv::default(),
         });
     }
     let account = account::find(name)?.with_context(|| {
@@ -85,7 +86,7 @@ pub fn resolve(name: &str) -> Result<Lead> {
         name: account.name,
         service: account.service,
         dir: Some(dir),
-        env,
+        env: SecretEnv(env),
     })
 }
 
@@ -132,7 +133,7 @@ fn base(lead: &Lead) -> Command {
             None => cmd.env_remove(variable),
         };
     }
-    for (key, value) in &lead.env {
+    for (key, value) in &lead.env.0 {
         cmd.env(key, value);
     }
     cmd.env(LEADER_VAR, &lead.name);
@@ -758,7 +759,7 @@ mod tests {
             name: "claude".into(),
             service: "claude".into(),
             dir: None,
-            env: Vec::new(),
+            env: SecretEnv::default(),
         };
         assert_eq!(
             base_command(&lead, &root).get_current_dir(),
@@ -803,5 +804,38 @@ mod tests {
         let picked = session_args("codex", Some(&resume(None, true)), &[]).unwrap();
         assert_eq!(picked.subcommand, ["fork"]);
         assert!(picked.args.is_empty() && picked.id.is_none());
+    }
+
+    /// #353: Lead's Debug output redacts sign-in token and API key values like adapter::Config.
+    #[test]
+    fn lead_debug_redacts_env_values() {
+        let secrets = [
+            ("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret-1"),
+            ("ANTHROPIC_API_KEY", "anthropic-secret-2"),
+            ("OPENAI_API_KEY", "openai-secret-3"),
+            ("CODEX_API_KEY", "codex-secret-4"),
+        ];
+        let lead = Lead {
+            name: "claude2".into(),
+            service: "claude".into(),
+            dir: Some(PathBuf::from("/tmp/claude2")),
+            env: SecretEnv(
+                secrets
+                    .iter()
+                    .map(|(key, value)| ((*key).into(), (*value).into()))
+                    .collect(),
+            ),
+        };
+        for output in [
+            format!("{lead:?}"),
+            format!("{lead:#?}"),
+            format!("{:?}", lead.env),
+            format!("{:#?}", lead.env),
+        ] {
+            for (key, value) in secrets {
+                assert!(output.contains(key), "missing {key} in {output}");
+                assert!(!output.contains(value), "leaked {key} value in {output}");
+            }
+        }
     }
 }
