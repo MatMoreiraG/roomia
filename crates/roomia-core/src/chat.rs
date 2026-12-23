@@ -18,6 +18,7 @@ use crate::expected_shell::within;
 
 #[cfg(test)]
 mod tests;
+pub mod transcript;
 
 /// One entry of the chat view of a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,105 +356,11 @@ fn claude(state: &mut ChatParseState, event: &Value, offset: u64) -> Vec<ChatIte
     let mut items = Vec::new();
     match event["type"].as_str() {
         Some("assistant") => {
-            let message_id = event["message"]["id"].as_str();
-            let blocks = event["message"]["content"].as_array();
-            for (index, block) in blocks.into_iter().flatten().enumerate() {
-                let block_id = |kind: &str| match message_id {
-                    Some(id) => format!("{id}:{index}"),
-                    None => format!("{kind}-{offset}-{index}"),
-                };
-                match block["type"].as_str() {
-                    // Thinking arrives empty and is never read.
-                    Some("thinking" | "redacted_thinking") => {
-                        items.push(state.item(
-                            offset,
-                            Some(block_id("thinking")),
-                            ChatKind::Thinking,
-                        ));
-                    }
-                    Some("text") => {
-                        let text = block["text"].as_str().unwrap_or_default();
-                        items.extend(state.agent_text(offset, Some(block_id("text")), text, false));
-                    }
-                    Some("tool_use") => {
-                        let id = block["id"]
-                            .as_str()
-                            .map_or_else(|| block_id("tool"), str::to_owned);
-                        let input = &block["input"];
-                        match block["name"].as_str() {
-                            Some("Bash") => {
-                                if let Some(command) = input["command"].as_str() {
-                                    state.open_commands.insert(
-                                        id.clone(),
-                                        OpenCommand {
-                                            command: command.to_owned(),
-                                            offset,
-                                        },
-                                    );
-                                    items.push(state.command_item(
-                                        offset,
-                                        Some(id),
-                                        command,
-                                        CommandStatus::Requested,
-                                        None,
-                                    ));
-                                }
-                            }
-                            Some(name @ ("Write" | "Edit" | "MultiEdit" | "NotebookEdit")) => {
-                                let path = input["file_path"]
-                                    .as_str()
-                                    .or_else(|| input["notebook_path"].as_str());
-                                if let Some(path) = path {
-                                    let op = if name == "Write" {
-                                        FileOp::Add
-                                    } else {
-                                        FileOp::Modify
-                                    };
-                                    items.push(state.item(
-                                        offset,
-                                        Some(id),
-                                        ChatKind::FileChange {
-                                            path: path.to_owned(),
-                                            op,
-                                            additions: None,
-                                            deletions: None,
-                                        },
-                                    ));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let message = &event["message"];
+            items = claude_blocks(state, message["id"].as_str(), &message["content"], offset);
         }
         // A tool result closes a command that was started above.
-        Some("user") => {
-            for block in event["message"]["content"].as_array().into_iter().flatten() {
-                let Some(id) = block["tool_use_id"].as_str() else {
-                    continue;
-                };
-                if block["type"] != "tool_result" {
-                    continue;
-                }
-                if let Some(open) = state.open_commands.remove(id) {
-                    let failed = block["is_error"].as_bool() == Some(true);
-                    let status = if failed {
-                        CommandStatus::Failed
-                    } else {
-                        CommandStatus::Completed
-                    };
-                    items.push(state.command_item(
-                        offset,
-                        Some(id.to_owned()),
-                        &open.command,
-                        status,
-                        None,
-                    ));
-                }
-            }
-        }
+        Some("user") => items = claude_results(state, &event["message"]["content"], offset),
         Some("result") => {
             if event["is_error"].as_bool() != Some(true)
                 && let Some(text) = event["result"].as_str()
@@ -480,6 +387,113 @@ fn claude(state: &mut ChatParseState, event: &Value, offset: u64) -> Vec<ChatIte
             state.end_turn();
         }
         _ => {}
+    }
+    items
+}
+
+/// The content blocks of an assistant message. `message_id` plus the block's
+/// index names each text and thinking block.
+fn claude_blocks(
+    state: &mut ChatParseState,
+    message_id: Option<&str>,
+    content: &Value,
+    offset: u64,
+) -> Vec<ChatItem> {
+    let mut items = Vec::new();
+    for (index, block) in content.as_array().into_iter().flatten().enumerate() {
+        let block_id = |kind: &str| match message_id {
+            Some(id) => format!("{id}:{index}"),
+            None => format!("{kind}-{offset}-{index}"),
+        };
+        match block["type"].as_str() {
+            // Thinking arrives empty and is never read.
+            Some("thinking" | "redacted_thinking") => {
+                items.push(state.item(offset, Some(block_id("thinking")), ChatKind::Thinking));
+            }
+            Some("text") => {
+                let text = block["text"].as_str().unwrap_or_default();
+                items.extend(state.agent_text(offset, Some(block_id("text")), text, false));
+            }
+            Some("tool_use") => {
+                let id = block["id"]
+                    .as_str()
+                    .map_or_else(|| block_id("tool"), str::to_owned);
+                let input = &block["input"];
+                match block["name"].as_str() {
+                    Some("Bash") => {
+                        if let Some(command) = input["command"].as_str() {
+                            state.open_commands.insert(
+                                id.clone(),
+                                OpenCommand {
+                                    command: command.to_owned(),
+                                    offset,
+                                },
+                            );
+                            items.push(state.command_item(
+                                offset,
+                                Some(id),
+                                command,
+                                CommandStatus::Requested,
+                                None,
+                            ));
+                        }
+                    }
+                    Some(name @ ("Write" | "Edit" | "MultiEdit" | "NotebookEdit")) => {
+                        let path = input["file_path"]
+                            .as_str()
+                            .or_else(|| input["notebook_path"].as_str());
+                        if let Some(path) = path {
+                            let op = if name == "Write" {
+                                FileOp::Add
+                            } else {
+                                FileOp::Modify
+                            };
+                            items.push(state.item(
+                                offset,
+                                Some(id),
+                                ChatKind::FileChange {
+                                    path: path.to_owned(),
+                                    op,
+                                    additions: None,
+                                    deletions: None,
+                                },
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+/// The tool results of a user message, as outcomes of open commands.
+fn claude_results(state: &mut ChatParseState, content: &Value, offset: u64) -> Vec<ChatItem> {
+    let mut items = Vec::new();
+    for block in content.as_array().into_iter().flatten() {
+        let Some(id) = block["tool_use_id"].as_str() else {
+            continue;
+        };
+        if block["type"] != "tool_result" {
+            continue;
+        }
+        if let Some(open) = state.open_commands.remove(id) {
+            let failed = block["is_error"].as_bool() == Some(true);
+            let status = if failed {
+                CommandStatus::Failed
+            } else {
+                CommandStatus::Completed
+            };
+            items.push(state.command_item(
+                offset,
+                Some(id.to_owned()),
+                &open.command,
+                status,
+                None,
+            ));
+        }
     }
     items
 }
