@@ -3953,6 +3953,7 @@ mod tests {
     #[test]
     fn closing_a_job_the_queue_is_landing_is_refused() -> Result<()> {
         let fx = Fixture::new()?;
+        count_runs(&fx)?;
         interrupted_merge(&fx)?;
         let queue = fx.queue()?;
         let path = queue.entries()?.remove(0);
