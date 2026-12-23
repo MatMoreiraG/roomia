@@ -447,6 +447,7 @@ mod tests {
             started: Utc::now(),
             resumed: None,
             fork: false,
+            picked: false,
             room_id: None,
         }
     }

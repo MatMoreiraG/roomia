@@ -191,6 +191,8 @@ pub struct LeaderPane {
     /// The leader's provider session id is not bound yet (a Codex launch before its first
     /// turn); the pane keeps polling and shows a pending marker until it binds.
     pub wake_pending: bool,
+    /// Why the wake for the unread mail was given up on; shown until the mail is read.
+    pub wake_failure: Option<String>,
     pub status_record: Option<StatusRecord>,
     pub status: Option<LeaderStatus>,
     _events: Subscription,
@@ -557,6 +559,7 @@ impl RoomiaApp {
                 exit: None,
                 wake_generation: None,
                 wake_pending: false,
+                wake_failure: None,
                 status_record: Some(status_record),
                 status: None,
                 _events: events,
@@ -629,6 +632,23 @@ impl RoomiaApp {
             && !pane.wake_pending
         {
             pane.wake_pending = true;
+            cx.notify();
+        }
+    }
+
+    /// Shows on the pane why its wake was given up on, or clears that.
+    pub(super) fn set_wake_failure(
+        &mut self,
+        room: &Path,
+        pid: u32,
+        failure: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.leaders.get_mut(room)
+            && pane.live()
+            && pane.pid == Some(pid)
+        {
+            pane.wake_failure = failure;
             cx.notify();
         }
     }

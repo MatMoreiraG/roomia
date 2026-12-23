@@ -8,6 +8,7 @@
 //! `CODEX_HOME` the leader was started with ([`codex_home`]), since a thread exists only there.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs::File,
     io::{BufRead, BufReader},
@@ -97,8 +98,9 @@ impl Transport for CodexTransport {
             registration.codex_home.as_deref(),
             quota::primary_override("codex"),
         );
+        // Nothing was sent, and the program can be back soon (an upgrade replaces it): retry.
         let output = run_bounded(&mut cmd, None, self.timeout)
-            .map_err(|e| Error::Permanent(format!("failed to spawn {:?}: {e}", self.program)))?;
+            .map_err(|e| Error::Transient(format!("failed to spawn {:?}: {e}", self.program)))?;
         let (stdout, stderr) = (output.stdout, output.stderr);
         let status = match output.end {
             ChildEnd::Exited(status) => status,
@@ -209,34 +211,69 @@ pub fn sessions_dir(home: Option<&Path>) -> Option<PathBuf> {
 /// A rollout binds only when its `payload.cwd` is `cwd` (the leader's working directory) and
 /// its start time is not before `since` (the leader record's `started`); the start comes from
 /// `payload.timestamp`, the line's own `timestamp`, or the `rollout-<stamp>-*.jsonl` name, in
-/// that order. When several rollouts qualify the earliest start wins: it is the first turn of
-/// this launch. `None` while no rollout proves the binding; never falls back to the newest
-/// rollout.
-pub fn find_thread(sessions: &Path, cwd: &Path, since: DateTime<Utc>) -> Option<String> {
+/// that order. A job's thread never binds: rollouts not marked as interactive
+/// ([`is_interactive`]) are skipped, and so are the ids in `job_threads` (asked for only when
+/// some rollout qualifies). `None` while no rollout proves the binding, and when several do:
+/// nothing here tells the leader's thread from another session in the same folder.
+pub fn find_thread(
+    sessions: &Path,
+    cwd: &Path,
+    since: DateTime<Utc>,
+    job_threads: impl FnOnce() -> BTreeSet<String>,
+) -> Option<String> {
     let mut files = Vec::new();
     crate::quota::rollouts(sessions, &mut files);
     let cwd = canonical_dir(cwd);
-    let mut found: Option<(DateTime<Utc>, String)> = None;
+    let mut found = BTreeSet::new();
     for (modified, path) in files {
         // A rollout untouched since before the launch cannot hold this launch's session.
         if DateTime::<Utc>::from(modified) < since {
             continue;
         }
-        let Some((id, started, meta_cwd)) = session_meta(&path) else {
+        let Some(meta) = session_meta(&path) else {
             continue;
         };
-        if started < since || canonical_dir(&meta_cwd) != cwd {
-            continue;
-        }
-        if found.as_ref().is_none_or(|(best, _)| started < *best) {
-            found = Some((started, id));
+        if meta.interactive && meta.started >= since && canonical_dir(&meta.cwd) == cwd {
+            found.insert(meta.id);
         }
     }
-    found.map(|(_, id)| id)
+    if found.is_empty() {
+        return None;
+    }
+    for job in job_threads() {
+        found.remove(&job);
+    }
+    if found.len() > 1 {
+        return None;
+    }
+    found.pop_first()
 }
 
-/// The `(thread id, start, cwd)` of a rollout's first `session_meta` line.
-fn session_meta(path: &Path) -> Option<(String, DateTime<Utc>, PathBuf)> {
+/// What a rollout's `session_meta` line says about its thread.
+struct SessionMeta {
+    id: String,
+    started: DateTime<Utc>,
+    cwd: PathBuf,
+    interactive: bool,
+}
+
+/// Whether a `session_meta` payload is marked as a session a person opened. `codex exec`, which
+/// runs roomia's jobs, marks its rollouts with the source `exec` and the originator `codex_exec`;
+/// a subagent's source is an object. A payload with neither field proves nothing.
+fn is_interactive(payload: &Value) -> bool {
+    let source = &payload["source"];
+    let originator = payload["originator"].as_str();
+    if source.is_object()
+        || matches!(source.as_str(), Some("exec" | "mcp"))
+        || originator.is_some_and(|name| name.contains("exec"))
+    {
+        return false;
+    }
+    source.is_string() || originator.is_some()
+}
+
+/// Reads a rollout's first line, which must be its `session_meta`.
+fn session_meta(path: &Path) -> Option<SessionMeta> {
     let file = File::open(path).ok()?;
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line).ok()?;
@@ -250,7 +287,12 @@ fn session_meta(path: &Path) -> Option<(String, DateTime<Utc>, PathBuf)> {
         .or_else(|| crate::quota::timestamp(&meta["timestamp"]))
         .or_else(|| file_name_start(path))?;
     let cwd = payload["cwd"].as_str().map(PathBuf::from)?;
-    Some((id, started, cwd))
+    Some(SessionMeta {
+        id,
+        started,
+        cwd,
+        interactive: is_interactive(payload),
+    })
 }
 
 /// The creation stamp in a `rollout-YYYY-MM-DDTHH-MM-SS-*.jsonl` file name (UTC), used when the
@@ -279,7 +321,12 @@ fn first_line(bytes: &[u8]) -> Option<&str> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{ffi::OsStr, fs, os::unix::fs::PermissionsExt, thread, time::Instant};
+    use std::{ffi::OsStr, fs, thread, time::Instant};
+
+    use crate::{
+        mailbox::Watermark,
+        wake::{ACCEPTED_ONCE_WAIT_SECONDS, Watcher},
+    };
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
@@ -292,9 +339,7 @@ mod tests {
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, body).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        crate::make_test_program(&path).unwrap();
         path
     }
 
@@ -506,15 +551,45 @@ mod tests {
     }
 
     #[test]
-    fn missing_binary_is_permanent() {
+    fn missing_binary_is_retried_then_reported_and_a_new_launch_wakes_once() {
         let dir = temp_dir("missing");
-        let transport = CodexTransport::with_program(dir.join("no-such-codex"));
-        let reg = registration("codex", Some(THREAD));
+        let transport = CodexTransport::with_program(dir.join("codex"));
+        let mut reg = registration("codex", Some(THREAD));
+        reg.room = dir.clone();
+        let mut watcher = Watcher::in_memory(&dir);
+        watcher.register(reg.clone()).unwrap();
+        let mail = Watermark {
+            unread: Some(1),
+            acknowledged: 0,
+        };
+        let start = Utc::now();
+        let attempts = |watcher: &mut Watcher, offset: i64| {
+            let now = start + chrono::Duration::seconds(offset);
+            watcher.tick(now, mail, &transport).unwrap().len()
+        };
 
-        assert!(matches!(
-            transport.deliver(&reg, "d", TEXT),
-            Err(Error::Permanent(_))
-        ));
+        for offset in [0, 5, 35, 155] {
+            assert!(watcher.failure(mail).is_none());
+            assert_eq!(attempts(&mut watcher, offset), 1, "at {offset} s");
+        }
+        assert_eq!(attempts(&mut watcher, 1000), 0, "the retries are bounded");
+        let reason = watcher.failure(mail).unwrap().last_error.clone().unwrap();
+        assert!(
+            reason.contains("3 retries") && reason.contains("failed to spawn"),
+            "{reason}"
+        );
+
+        // Codex is installed and the same thread is resumed: the mail wakes it, once.
+        write_script(&dir, "codex", "#!/bin/sh\necho 'Queued message 42'\n");
+        reg.generation = 2;
+        watcher.register(reg.clone()).unwrap();
+        assert_eq!(attempts(&mut watcher, 1001), 1);
+        assert!(watcher.failure(mail).is_none());
+        let expired = 1001 + ACCEPTED_ONCE_WAIT_SECONDS as i64 + 60;
+        assert_eq!(attempts(&mut watcher, expired), 0);
+        reg.generation = 3;
+        watcher.register(reg).unwrap();
+        assert_eq!(attempts(&mut watcher, expired + 1), 0);
     }
 
     fn rollout(dir: &Path, stamp: &str, id: &str, meta: &str) -> PathBuf {
@@ -537,9 +612,12 @@ mod tests {
             |offset: chrono::Duration| (since + offset).format("%Y-%m-%dT%H-%M-%S").to_string();
         let meta = |id: &str, cwd: &Path, at: &str| {
             format!(
-                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"timestamp\":\"{at}\",\"cwd\":\"{}\"}}}}",
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"timestamp\":\"{at}\",\"cwd\":\"{}\",\"source\":\"cli\"}}}}",
                 cwd.display()
             )
+        };
+        let find_thread = |sessions: &Path, cwd: &Path, since| {
+            super::find_thread(sessions, cwd, since, BTreeSet::new)
         };
 
         // Two rollouts that cannot be this launch: one in another working directory, one
@@ -596,7 +674,7 @@ mod tests {
         fs::write(
             &stamped,
             format!(
-                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"no-stamp\",\"cwd\":\"{}\"}}}}\n",
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"no-stamp\",\"cwd\":\"{}\",\"source\":\"cli\"}}}}\n",
                 cwd.display()
             ),
         )
@@ -605,5 +683,43 @@ mod tests {
             find_thread(&dir.join("sessions-nostamp"), &cwd, since),
             Some("no-stamp".to_owned())
         );
+    }
+
+    #[test]
+    fn find_thread_never_binds_a_job_and_leaves_an_ambiguous_leader_unbound() {
+        let dir = temp_dir("find-job");
+        let sessions = dir.join("sessions");
+        let since = Utc::now() - chrono::Duration::hours(1);
+        let start = |id: &str, marks: Value| {
+            let mut payload = serde_json::json!({
+                "id": id, "timestamp": Utc::now().to_rfc3339(), "cwd": &dir,
+            });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(marks.as_object().unwrap().clone());
+            let meta = serde_json::json!({"type": "session_meta", "payload": payload});
+            rollout(&dir, "2026-12-21T10-00-00", id, &meta.to_string());
+        };
+        let jobs = || BTreeSet::from(["known-job".to_owned()]);
+        let find = || find_thread(&sessions, &dir, since, jobs);
+
+        // Sessions of this folder, started after the leader, that are not the leader's.
+        start("exec", serde_json::json!({"source": "exec"}));
+        start("exec-old", serde_json::json!({"originator": "codex_exec"}));
+        start(
+            "subagent",
+            serde_json::json!({"source": {"subagent": "review"}, "originator": "codex_cli_rs"}),
+        );
+        start("unmarked", serde_json::json!({}));
+        start("known-job", serde_json::json!({"source": "cli"}));
+        assert_eq!(find(), None);
+
+        start(THREAD, serde_json::json!({"source": "cli"}));
+        assert_eq!(find(), Some(THREAD.to_owned()));
+
+        // A second interactive session in the folder: either could be the leader's.
+        start("other-terminal", serde_json::json!({"source": "cli"}));
+        assert_eq!(find(), None);
     }
 }

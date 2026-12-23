@@ -639,6 +639,7 @@ mod tests {
             started: now,
             resumed: None,
             fork: false,
+            picked: false,
             room_id: None,
         };
         leaders::remember_start(&leaders_dir, &record, None).unwrap();
@@ -770,6 +771,7 @@ mod tests {
             started: Utc::now(),
             resumed: None,
             fork: false,
+            picked: false,
             room_id: None,
         };
         leaders::remember_start(&dir, &record, None).unwrap();

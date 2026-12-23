@@ -29,10 +29,24 @@ mod imp {
         fs, io,
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        process::Command,
     };
 
+    /// The program is a copy that only `cp` had open for writing. A child another test thread
+    /// forks can still hold the descriptor this process wrote the script with, and running that
+    /// file would fail with "Text file busy".
     pub(super) fn make_program(path: &Path) -> io::Result<()> {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        let mut copy = path.as_os_str().to_owned();
+        copy.push(".copy");
+        let copied = Command::new("/bin/cp").arg(path).arg(&copy).status()?;
+        if !copied.success() {
+            return Err(io::Error::other(format!(
+                "could not copy {}: {copied}",
+                path.display()
+            )));
+        }
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o700))?;
+        fs::rename(&copy, path)
     }
 
     pub(super) fn link_program(dir: &Path, name: &str, target: &Path) -> io::Result<()> {

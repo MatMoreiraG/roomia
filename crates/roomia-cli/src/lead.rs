@@ -491,6 +491,7 @@ fn run_recorded(
         started: chrono::Utc::now(),
         resumed: resume.and_then(|resume| resume.session.clone()),
         fork: resume.is_some_and(|resume| resume.fork),
+        picked: resume.is_some_and(|resume| resume.session.is_none() && !resume.fork),
         room_id: room_id.map(str::to_owned),
     };
     // Written once the CLI shows the run id, so a reader can check it at once.

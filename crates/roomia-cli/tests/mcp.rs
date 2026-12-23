@@ -5112,6 +5112,7 @@ fn rooms_rename_replays_claude_local_channel_and_restores_it_on_failure() -> Res
             started: Utc::now(),
             resumed: None,
             fork: false,
+            picked: false,
             room_id: Some(room_id),
         },
         None,
@@ -5285,6 +5286,7 @@ fn rooms_rename_keeps_the_worktree_queue_leader_history_and_trust() -> Result<()
             started: Utc::now(),
             resumed: None,
             fork: false,
+            picked: false,
             room_id: Some(room_id.clone()),
         };
         roomia_core::leaders::remember_start(&leaders, &record, None)?;

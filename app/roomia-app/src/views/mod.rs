@@ -970,6 +970,7 @@ impl RoomiaApp {
                                 pane.pid,
                                 pane.wake_generation,
                                 pane.wake_pending,
+                                pane.wake_failure.clone(),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -981,7 +982,7 @@ impl RoomiaApp {
                     continue;
                 }
                 let wake_bg = wake.clone();
-                let (next_stamp, next_checked, registered, pending) = cx
+                let (next_stamp, next_checked, registered, pending, failures) = cx
                     .background_executor()
                     .spawn(async move {
                         let leaders_dir = leaders::directory().ok();
@@ -992,15 +993,19 @@ impl RoomiaApp {
                             current_stamp.is_some() && current_stamp != last_leaders_stamp;
                         let live_keys: std::collections::HashSet<(PathBuf, u32)> = panes
                             .iter()
-                            .filter_map(|(room, pid, _, _)| Some((room.clone(), (*pid)?)))
+                            .filter_map(|(room, pid, ..)| Some((room.clone(), (*pid)?)))
                             .collect();
                         checked_panes.retain(|key| live_keys.contains(key));
 
                         let mut newly_registered = Vec::new();
                         let mut pending_panes = Vec::new();
                         let mut tick_rooms = Vec::new();
-                        for (room, pid, current_generation, was_pending) in panes {
+                        let mut shown_failures = Vec::new();
+                        for (room, pid, current_generation, was_pending, shown) in panes {
                             let mut effective_generation = current_generation;
+                            if let Some(pid) = pid {
+                                shown_failures.push((room.clone(), pid, shown));
+                            }
                             if let (Some(dir), Some(pid)) = (leaders_dir.as_deref(), pid) {
                                 let first_check = checked_panes.insert((room.clone(), pid));
                                 // A pane whose session id is still unbound (a Codex launch
@@ -1050,23 +1055,35 @@ impl RoomiaApp {
                                 eprintln!("wake tick {}: {error:#}", room.display());
                             }
                         }
+                        let mut failures = wake_bg.failures(&tick_rooms);
+                        let changed_failures: Vec<_> = shown_failures
+                            .into_iter()
+                            .filter_map(|(room, pid, shown)| {
+                                let failure = failures.remove(&room);
+                                (failure != shown).then_some((room, pid, failure))
+                            })
+                            .collect();
                         (
                             current_stamp,
                             checked_panes,
                             newly_registered,
                             pending_panes,
+                            changed_failures,
                         )
                     })
                     .await;
                 last_leaders_stamp = next_stamp;
                 checked_panes = next_checked;
-                if !registered.is_empty() || !pending.is_empty() {
+                if !registered.is_empty() || !pending.is_empty() || !failures.is_empty() {
                     let alive = this.update(cx, |app, cx| {
                         for (room, pid, generation) in registered {
                             app.apply_wake_generation(&room, pid, generation, cx);
                         }
                         for (room, pid) in pending {
                             app.mark_wake_pending(&room, pid, cx);
+                        }
+                        for (room, pid, failure) in failures {
+                            app.set_wake_failure(&room, pid, failure, cx);
                         }
                         cx.notify();
                     });
