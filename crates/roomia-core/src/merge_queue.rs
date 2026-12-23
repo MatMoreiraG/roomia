@@ -1510,6 +1510,16 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
     let previous = previous_outcome(&jobs, &step.entry.id, step.entry.state.as_str());
     let paths = jobs.declared_paths(&step.entry.id);
     let reviewed = jobs.has_review(&step.entry.id);
+    // `merge retry` seals the checkout before it has the turn, and a recovery ahead of it can
+    // resolve a conflict there: merge and record the head the checkout holds now. A checkout
+    // that cannot be read fails below.
+    if let Ok(head) = step.pending.worktree.sealed_head()
+        && head != step.pending.head
+    {
+        step.entry.head.clone_from(&head);
+        step.pending.head = head;
+        step.pending.checked = None;
+    }
     if reviewed && let Some(review) = step.refresh_review(&jobs, &paths)? {
         return Ok(review);
     }
@@ -1787,12 +1797,16 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             Tested::Unverified(reason) => Some(reason.clone()),
             _ => None,
         };
-        step.entry.mark(
-            step.path,
-            EntryState::Landing,
-            Some(&candidate),
-            Some(&parent),
-        )?;
+        // Under the jobs lock: `merge close` either sees this mark and refuses, or has closed
+        // the job before the landing reads its record.
+        jobs.locked(|| {
+            step.entry.mark(
+                step.path,
+                EntryState::Landing,
+                Some(&candidate),
+                Some(&parent),
+            )
+        })?;
         let parked = |reason: String| {
             let mut outcome = step.tested(MergeState::Parked, reason, &tested, &policy);
             outcome.tested = commit.clone();
@@ -2440,6 +2454,34 @@ pub fn adds_nothing(room: &Room, id: &str) -> Result<bool> {
     let base = git_text(path, &["merge-base", &room_head, &pending.head])?;
     Ok(git_text(path, &["rev-parse", &format!("{base}^{{tree}}")])?
         == git_text(path, &["rev-parse", &format!("{}^{{tree}}", pending.head)])?)
+}
+
+/// The queue is landing the job, or a dead process moved the room branch and no recovery has
+/// recorded it yet. `merge close` asks this under the jobs lock, which the `Landing` mark is
+/// also written under.
+pub(crate) fn is_landing(room: &Room, id: &str) -> Result<bool> {
+    let queue = Queue::open(room)?;
+    let room_key = registry::storage_key(&registry::directory()?, room)?;
+    let suffix = format!("-{room_key}-{id}.json");
+    for path in queue.entries()? {
+        if !file_name(&path).ends_with(&suffix) {
+            continue;
+        }
+        let Ok(Some(entry)) = read_entry(&path) else {
+            continue;
+        };
+        if entry.state == EntryState::Landing
+            && (entry.holder_alive(room.path())
+                || entry
+                    .candidate
+                    .as_ref()
+                    .and_then(Candidate::commit)
+                    .is_some_and(|commit| on_branch(room, commit).unwrap_or(false)))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The job head is on the room branch (an ancestor of the room checkout's HEAD).
@@ -3792,6 +3834,8 @@ mod tests {
             EntryState::Queued,
             EntryState::Testing,
             EntryState::Resolving,
+            // The runner died before it moved the branch, so the close still counts.
+            EntryState::Landing,
         ] {
             let fx = Fixture::new()?;
             let runs = count_runs(&fx)?;
@@ -3902,6 +3946,63 @@ mod tests {
         assert_eq!(job["status"], "done", "{job}");
         assert_eq!(job["merge"]["reason"], "not wanted", "{job}");
         Ok(())
+    }
+
+    /// A close must not succeed while a runner lands the job, nor once a dead one has moved
+    /// the branch: the recovery's record would replace the close reason.
+    #[test]
+    fn closing_a_job_the_queue_is_landing_is_refused() -> Result<()> {
+        let fx = Fixture::new()?;
+        count_runs(&fx)?;
+        interrupted_merge(&fx)?;
+        let queue = fx.queue()?;
+        let path = queue.entries()?.remove(0);
+        let mut entry = read_entry(&path)?.expect("the dead entry");
+        let dead = (entry.pid, entry.birth);
+        let pending = PendingMerge::load(&fx.room, INTERRUPTED)?;
+        let candidate = pending.worktree.candidate(&fx.base)?;
+        entry.state = EntryState::Landing;
+        entry.candidate = Some(candidate.clone());
+        // A live runner that has not moved the branch yet.
+        (entry.pid, entry.birth) = (process::id(), jobs::process_birth(process::id()));
+        write_entry(&path, &entry)?;
+        let jobs = Jobs::new(&fx.room);
+        let before = interrupted_job(&jobs)?;
+        assert_eq!(before["status"], "blocked", "{before}");
+        let close = || jobs.close_merge(&fx.room, INTERRUPTED, "not wanted", false);
+
+        assert!(close().is_err());
+
+        // It dies after moving the branch and before recording that.
+        pending.worktree.land(&fx.room, &candidate)?;
+        (entry.pid, entry.birth) = dead;
+        write_entry(&path, &entry)?;
+
+        assert!(close().is_err());
+        assert_eq!(interrupted_job(&jobs)?["merge"], before["merge"]);
+
+        let second = fx.process("b", fx.pending("b", "b", "b\n")?);
+
+        assert_eq!(second.state, MergeState::Accepted, "{second:?}");
+        assert_landed_and_done(&fx, &jobs, &pending.head)
+    }
+
+    /// A recovery ahead of `merge retry` can resolve a conflict in the checkout after the retry
+    /// sealed it, which moves the head before the retry has the turn.
+    #[test]
+    fn a_retry_records_the_head_it_merges_when_the_checkout_moved() -> Result<()> {
+        let fx = Fixture::new()?;
+        count_runs(&fx)?;
+        interrupted_merge(&fx)?;
+        let jobs = Jobs::new(&fx.room);
+        let (_, pending) = jobs.begin_merge_retry(&fx.room, INTERRUPTED)?;
+        let moved = commit(&pending.worktree.path, "feature", "resolved work\n")?;
+
+        let outcome = finish_retry(&fx, &jobs, pending)?;
+
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(outcome.head.as_deref(), Some(moved.as_str()), "{outcome:?}");
+        assert_landed_and_done(&fx, &jobs, &moved)
     }
 
     #[test]

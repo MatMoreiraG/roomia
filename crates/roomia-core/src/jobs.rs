@@ -2004,6 +2004,13 @@ impl Jobs {
         Ok(lock)
     }
 
+    /// Runs `step` under the jobs lock, so that it cannot interleave with a change to a job
+    /// record such as [`Jobs::close_merge`].
+    pub(crate) fn locked<T>(&self, step: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _lock = self.lock()?;
+        step()
+    }
+
     /// Open (creating it if needed) the jobs directory. A fenced handle opens it relative to
     /// the verified room directory, so the lock it takes is always the fenced room's.
     fn open_directory(&self) -> Result<File> {
@@ -6613,6 +6620,12 @@ impl Jobs {
         if only_unchanged && !merge_queue::adds_nothing(room, &id).unwrap_or(false) {
             return Ok(None);
         }
+        // A job whose merging process died reads blocked while the queue's recovery lands it.
+        ensure!(
+            !merge_queue::is_landing(room, &id)?,
+            "the merge queue is landing job {id}, or landed it and has not recorded that yet; \
+             it cannot be closed. Check it again shortly, or run `roomia merge retry {id}`"
+        );
         let head = job
             .merge
             .as_ref()
