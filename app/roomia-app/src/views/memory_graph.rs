@@ -16,7 +16,9 @@ use gpui::{
 
 use super::{
     RoomiaApp, globe,
-    graph_scene::{POINT_EDGES, POINT_LIMIT, frame_timing, paint_scene, set_label_limit},
+    graph_scene::{
+        POINT_EDGES, POINT_LIMIT, frame_timing, paint_scene, present_timing, set_label_limit,
+    },
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
@@ -160,6 +162,7 @@ impl RoomiaApp {
         let wants_frame = self.memory.graph.advance(Instant::now());
         self.prepare_map_level();
         let graph_state = &self.memory.graph;
+        let nodes_moving = graph_state.awake();
         let selected = self
             .memory
             .selected_path()
@@ -202,13 +205,14 @@ impl RoomiaApp {
                         ms: (built + painted).as_secs_f32() * 1000.0,
                     });
                 }
-                if (wants_frame || resized)
+                let animate = (wants_frame || resized)
                     && window.is_visible()
-                    && (window.is_window_active() || super::motion::graph_unfocused(level))
-                {
+                    && (window.is_window_active() || super::motion::graph_unfocused(level));
+                if animate {
                     window.request_animation_frame();
                     frame_requested.set(true);
                 }
+                present_timing(nodes_moving && animate, built + painted, cx);
             },
         )
         .absolute()
