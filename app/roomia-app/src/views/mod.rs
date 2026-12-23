@@ -469,6 +469,9 @@ impl RoomiaApp {
             Self::watch_login_start(window, cx),
             Self::watch_model_catalogs(cx),
         ];
+        if let Some(every) = crate::memory_log::interval() {
+            tasks.push(Self::watch_memory_log(every, cx));
+        }
         if let Some(delay) = options.exit_after {
             let start = Instant::now();
             tasks.push(cx.spawn(async move |this, cx| {
@@ -1114,6 +1117,57 @@ impl RoomiaApp {
                 }
             }
         })
+    }
+
+    /// Appends one memory log line now and then every `every` (`ROOMIA_MEMORY_LOG`). It only
+    /// reads the app and never repaints; the files are read and written off the UI thread.
+    fn watch_memory_log(every: Duration, cx: &mut Context<Self>) -> Task<()> {
+        let Some(dir) = crate::crash::state_dir() else {
+            return Task::ready(());
+        };
+        let start = Instant::now();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(sizes) = this.read_with(cx, |app, cx| app.collection_sizes(cx)) else {
+                    break;
+                };
+                let dir = dir.clone();
+                let written = cx
+                    .background_executor()
+                    .spawn(async move { crate::memory_log::append(&dir, start.elapsed(), &sizes) })
+                    .await;
+                if let Err(error) = written {
+                    eprintln!("memory log: {error}");
+                }
+                cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
+    /// The sizes of the app's own caches and collections that can grow or feed the GPU.
+    fn collection_sizes(&self, cx: &gpui::App) -> Vec<(&'static str, u64)> {
+        let (bodies, body_bytes) = self.memory.body_cache_stats();
+        let (label_lines, label_sizes) = graph_scene::label_cache_sizes();
+        let mut sizes: Vec<(&'static str, u64)> = [
+            ("memory_notes", self.memory.notes().len()),
+            ("graph_nodes", self.memory.graph.len()),
+            ("graph_edges", self.memory.graph.edges.len()),
+            ("note_bodies", bodies),
+            ("note_body_bytes", body_bytes),
+            ("label_lines", label_lines),
+            ("label_font_sizes", label_sizes),
+            ("job_details", self.jobs.details_held()),
+            ("merge_diffs", self.merge_diffs.held()),
+            ("room_reads", self.reloads.len()),
+            ("chair_previews", self.previews.held()),
+            ("leader_terminals", self.leaders.len()),
+            ("windows", cx.windows().len()),
+        ]
+        .map(|(name, size)| (name, size as u64))
+        .to_vec();
+        sizes.extend(self.graph_scene.sizes());
+        sizes.extend(self.project.read(cx).sizes());
+        sizes
     }
 
     fn watch_memory(cx: &mut Context<Self>) -> Task<()> {

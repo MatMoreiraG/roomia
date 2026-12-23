@@ -304,6 +304,11 @@ pub(super) struct PreviewStore {
 }
 
 impl PreviewStore {
+    /// Chair previews kept, for the memory log.
+    pub(super) fn held(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Creates a `ChatState` seeded with the session-wide `hide_content` flag.
     fn new_state(&self, room: &Path, job_id: &str, origin_tab: &str) -> ChatState {
         let mut state = ChatState::new(room, job_id, origin_tab);

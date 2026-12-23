@@ -349,6 +349,11 @@ impl JobsTab {
         }
     }
 
+    /// Loaded job details kept, for the memory log.
+    pub fn details_held(&self) -> usize {
+        self.details.len()
+    }
+
     pub fn rows(&self) -> Option<&Result<Vec<JobRow>, String>> {
         self.rows.as_ref()
     }

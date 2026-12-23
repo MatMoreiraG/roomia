@@ -162,8 +162,12 @@ impl BodyCache {
         self.entries.contains_key(path)
     }
 
-    /// Body bytes held, for the RAM evidence in the tests and reports.
-    #[cfg(test)]
+    /// Bodies held, for the memory log.
+    pub fn held(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Body bytes held, for the RAM evidence in the tests, reports and memory log.
     pub fn resident_bytes(&self) -> usize {
         self.entries
             .values()

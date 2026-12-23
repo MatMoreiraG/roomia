@@ -377,6 +377,36 @@ impl BaseKey {
 }
 
 impl SceneCache {
+    /// What the kept scene holds, for the memory log. Paths are what the GPU is handed.
+    pub(super) fn sizes(&self) -> Vec<(&'static str, u64)> {
+        let Some((_, _, scene)) = &self.kept else {
+            return Vec::new();
+        };
+        let paths = scene.paths.borrow().as_ref().map_or(0, |(_, paths)| {
+            [
+                &paths.edges,
+                &paths.fans,
+                &paths.cables,
+                &paths.land_fills,
+                &paths.land_outlines,
+            ]
+            .iter()
+            .map(|list| list.iter().flatten().count())
+            .sum()
+        });
+        let edges: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
+        [
+            ("scene_nodes", scene.nodes.len()),
+            ("scene_labels", scene.labels.len() + scene.region_labels.len()),
+            ("scene_edges", edges),
+            ("scene_cables", scene.cables.len()),
+            ("scene_lands", scene.lands.len()),
+            ("scene_paths", paths),
+        ]
+        .map(|(name, size)| (name, size as u64))
+        .to_vec()
+    }
+
     /// The scene for `graph`, and whether it is the one kept from the last frame. The theme
     /// is compared by identity: a changed theme is a new `Arc`.
     pub(super) fn scene(
@@ -2023,6 +2053,16 @@ impl LabelLines {
 thread_local! {
     /// The paint runs on the UI thread only; one cache serves every graph view.
     static LABEL_LINES: std::cell::RefCell<LabelLines> = std::cell::RefCell::default();
+}
+
+/// The shaped label lines kept now and the distinct font sizes among them (each size fills the
+/// GPU's glyph atlas anew), for the memory log.
+pub(super) fn label_cache_sizes() -> (usize, usize) {
+    LABEL_LINES.with_borrow(|cache| {
+        let sizes: std::collections::HashSet<u32> =
+            cache.lines.keys().map(|key| key.size).collect();
+        (cache.lines.len(), sizes.len())
+    })
 }
 
 fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx: &mut gpui::App) {

@@ -453,7 +453,11 @@ pub fn gpu_cause_line(log: &str) -> Option<String> {
 }
 
 /// Runs a command with a timeout and returns its stdout, or one line saying what went wrong.
-fn run_capped(program: &str, args: &[String], timeout: Duration) -> Result<String, String> {
+pub(crate) fn run_capped(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<String, String> {
     let mut child = roomia_platform::programs::named(program)
         .args(args)
         .stdin(Stdio::null())
@@ -640,7 +644,7 @@ fn process_cpu_pct(before: u64, after: u64, interval_ticks: f64) -> Option<f64> 
     (interval_ticks > 0.0).then(|| (ticks as f64 * 1000.0 / interval_ticks).round() / 10.0)
 }
 
-fn parse_rss_breakdown(text: &str) -> [Option<u64>; 3] {
+pub(crate) fn parse_rss_breakdown(text: &str) -> [Option<u64>; 3] {
     ["RssAnon:", "RssFile:", "RssShmem:"].map(|key| {
         let line = text.lines().find_map(|line| line.strip_prefix(key))?;
         let mut fields = line.split_whitespace();
@@ -780,7 +784,7 @@ static LAST_CRASH: OnceLock<Option<LastCrash>> = OnceLock::new();
 static LAST_FRAME_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_TICK_MS: AtomicI64 = AtomicI64::new(0);
 
-fn state_dir() -> Option<PathBuf> {
+pub(crate) fn state_dir() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var_os("HOME")?).join(".local/state"),
