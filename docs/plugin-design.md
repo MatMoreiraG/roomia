@@ -201,13 +201,16 @@ secrets and `remove` data cleanup; slice 3 adds the app dialog)
   1. Stage the new payload under `$XDG_DATA_HOME/roomia/plugins/.adopt-stage-*` (with the new pin
      already written) without renaming it into place.
   2. Refuse if `new_key` already has storage, settings or active grants.
-  3. If the plugin declares secrets (or entries were found), store a copy of every keyring entry
+  3. Atomically write `$XDG_DATA_HOME/roomia/plugins/.adopt-origin.toml` (`schema = 1`, `old_key`,
+     `new_key`, `secrets`, and staged payload fields `id`, `version`, `staged`, `by`,
+     `permissions`) before the first secret is copied. A crash from here on is finished by the
+     next plugin command, so no copy or stage is left without an owner.
+  4. If the plugin declares secrets (or entries were found), store a copy of every keyring entry
      of service `roomia-plugin-<old_key>` under `roomia-plugin-<new_key>` and read each back.
      An unreadable or unstorable entry, or an existing one with a different value, refuses the
-     adoption here: the copies are undone, no marker is written, every old entry stays.
-  4. Atomically write `$XDG_DATA_HOME/roomia/plugins/.adopt-origin.toml` (`schema = 1`, `old_key`,
-     `new_key`, `secrets`, and staged payload fields `id`, `version`, `staged`, `by`,
-     `permissions`) before the first rename.
+     adoption here: the copies are undone, the marker and staging directory are removed (or, if
+     removing the marker fails, the next plugin command retries the adoption), and every old entry
+     stays.
   5. Move the secrets: delete each old entry only after its copy is stored, then check by listing
      again; a failure keeps the marker and stops before anything else moves.
   6. Rename `plugin-data/<old_key>` to `plugin-data/<new_key>` if present.
