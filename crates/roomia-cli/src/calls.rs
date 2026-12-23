@@ -29,8 +29,12 @@ use roomia_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    Agent, choices::Choices, instances::InstanceLogin, manual, mcp::check_quota, providers,
-    route_task,
+    Agent,
+    choices::Choices,
+    instances::{InstanceLogin, refresh_accounts, refresh_quotas},
+    manual,
+    mcp::check_quota,
+    providers, route_task,
 };
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits and Anthropic's terms bar bypassing protective measures.";
@@ -3077,6 +3081,83 @@ fn skip_failed_services(
     {}
 }
 
+/// A job can wait for a chair longer than a quota reading stays usable. When a cap cannot be
+/// verified, refresh the account as `roomia quota --refresh` does. An account already at its cap
+/// is left alone. This only refreshes: the cap check that follows reads the quota again and still
+/// refuses a reading that stayed stale.
+fn refresh_unverified_quota(
+    room: &Room,
+    settings: &Settings,
+    instance: &Instance,
+    config: &Config,
+) {
+    let quota = instance
+        .quota_for_call(
+            room.path(),
+            settings,
+            &Budgets::load(Some(room.path())),
+            roomia_core::view::Mode::Refresh,
+            config.model.as_deref(),
+        )
+        .for_model(config.model.as_deref());
+    let now = Utc::now();
+    if quota.check_reported_caps(Default::default(), now).is_err()
+        || quota.check_caps(Default::default(), now).is_ok()
+    {
+        return;
+    }
+    let workspace = room.workspace();
+    let selected = std::slice::from_ref(instance);
+    if let Err(error) = refresh_quotas(room.path(), &workspace, settings, selected) {
+        eprintln!("warning: quota refresh failed: {error:#}");
+    }
+    for line in refresh_accounts(room.path(), &workspace, settings, selected, false, false) {
+        eprintln!("quota refresh: {line}");
+    }
+}
+
+/// The runner's quota check just before an attempt starts, after any wait for a chair.
+fn dispatch_quota(
+    room: &Room,
+    settings: &Settings,
+    instance: &Instance,
+    config: &Config,
+    mcp: bool,
+    auto: bool,
+) -> Result<()> {
+    refresh_unverified_quota(room, settings, instance, config);
+    let agent = instance.adapter();
+    if mcp && auto && agent != Agent::Opencode {
+        let quota = instance
+            .quota(room.path(), settings, &Budgets::load(Some(room.path())))
+            .for_model(config.model.as_deref());
+        quota.check_limits().and_then(|()| check_quota(&quota))
+    } else if !auto {
+        // A queued explicit job can wait while quota fills: recheck before it starts.
+        let mut quota = instance
+            .quota_for_call(
+                room.path(),
+                settings,
+                &Budgets::load(Some(room.path())),
+                roomia_core::view::Mode::Refresh,
+                config.model.as_deref(),
+            )
+            .for_model(config.model.as_deref());
+        if ignores_limit(config) {
+            quota.lift_limit();
+        }
+        quota.check_limits().and_then(|()| {
+            if mcp {
+                check_quota(&quota)
+            } else {
+                quota.check_limited()
+            }
+        })
+    } else {
+        Ok(())
+    }
+}
+
 fn execute(
     room: &Room,
     task: &str,
@@ -3133,35 +3214,7 @@ fn execute(
             jobs::check_cancelled()?;
         }
         let chair = Jobs::new(room).attempt(id, agent.name(), &config)?;
-        let available = if mcp && auto && agent != Agent::Opencode {
-            let quota = instance
-                .quota(room.path(), &settings, &Budgets::load(Some(room.path())))
-                .for_model(config.model.as_deref());
-            quota.check_limits().and_then(|()| check_quota(&quota))
-        } else if !auto {
-            // A queued explicit job can wait while quota fills: recheck before it starts.
-            let mut quota = instance
-                .quota_for_call(
-                    room.path(),
-                    &settings,
-                    &Budgets::load(Some(room.path())),
-                    roomia_core::view::Mode::Refresh,
-                    config.model.as_deref(),
-                )
-                .for_model(config.model.as_deref());
-            if ignores_limit(&config) {
-                quota.lift_limit();
-            }
-            quota.check_limits().and_then(|()| {
-                if mcp {
-                    check_quota(&quota)
-                } else {
-                    quota.check_limited()
-                }
-            })
-        } else {
-            Ok(())
-        };
+        let available = dispatch_quota(room, &settings, &instance, &config, mcp, auto);
         let (result, retry_safe) = match available {
             Ok(()) => {
                 instance.bind_login(&mut config)?;
@@ -4242,6 +4295,60 @@ reply_lines = 6
             auto: false,
             tier: Tier::Light,
         })
+    }
+
+    /// #338: a reading that went stale while the job was queued is refreshed before the cap
+    /// applies, and a failed refresh still refuses.
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_job_refreshes_a_stale_reading_before_the_cap() {
+        crate::with_test_home(
+            "calls::tests::a_queued_job_refreshes_a_stale_reading_before_the_cap",
+            |home| {
+                use std::os::unix::fs::PermissionsExt;
+
+                let config_root = home.join(".config/roomia");
+                fs::create_dir_all(&config_root).unwrap();
+                fs::write(config_root.join("budgets.toml"), "[codex]\nweekly_cap = 100\n")
+                    .unwrap();
+                let room = Room::init(home.join("room")).unwrap();
+                let settings = Settings::load(room.path()).unwrap();
+                let instance = Instance::resolve(&room, &settings, "codex").unwrap();
+                let mut config = Config::default();
+                instance.configure(&mut config);
+                let reset = (Utc::now() + chrono::TimeDelta::days(2)).timestamp();
+                roomia_core::quota::cache_codex_rates(
+                    home,
+                    None,
+                    &json!({"secondary": {"used_percent": 20, "resets_at": reset}}),
+                    Utc::now() - chrono::TimeDelta::minutes(45),
+                )
+                .unwrap();
+                // The fixture's PATH is the test home.
+                let codex = |script: String| {
+                    let path = home.join("codex");
+                    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                };
+                let check = || dispatch_quota(&room, &settings, &instance, &config, true, false);
+
+                codex("exit 1".into());
+                let error = check().unwrap_err().to_string();
+                assert!(
+                    error.contains("cannot verify cap 100") && error.contains("is stale"),
+                    "{error}"
+                );
+
+                let reply = json!({"id": 2, "result": {"rateLimits": {
+                    "secondary": {"usedPercent": 30, "resetsAt": reset},
+                }}});
+                codex(format!(
+                    "read -r a; read -r b; read -r c\nprintf '%s\\n' '{reply}'"
+                ));
+                check().unwrap();
+            },
+        );
     }
 
     #[test]
