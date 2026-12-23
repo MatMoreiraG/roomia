@@ -65,6 +65,9 @@ pub struct Envelope {
     pub quotas: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
+    /// Provisional results: mail that carries only these does not hold back a tool call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provisional: Vec<String>,
 }
 
 impl Envelope {
@@ -77,11 +80,12 @@ impl Envelope {
             jobs: Vec::new(),
             quotas: Vec::new(),
             notices: Vec::new(),
+            provisional: Vec::new(),
         }
     }
 
     /// The message as the reader sees it: number, time, summary, then the non-empty sections in
-    /// the order jobs, quotas, notices.
+    /// the order jobs, quotas, notices, provisional.
     pub fn text(&self) -> String {
         let mut text = format!(
             "mail {} {}\n{}\n",
@@ -93,6 +97,7 @@ impl Envelope {
             ("jobs", &self.jobs),
             ("quotas", &self.quotas),
             ("notices", &self.notices),
+            ("provisional", &self.provisional),
         ] {
             if lines.is_empty() {
                 continue;
@@ -213,6 +218,25 @@ impl Mailbox {
             );
             std::thread::sleep(remaining.min(Duration::from_millis(50)));
         }
+    }
+
+    /// Whether there are unread messages and each carries provisional results and nothing
+    /// else. Marks nothing read; a message that cannot be read counts as something else.
+    pub(crate) fn only_provisional(&self) -> Result<bool> {
+        let _lock = self.lock()?;
+        let numbers = self.inbox_numbers()?;
+        Ok(!numbers.is_empty()
+            && numbers.into_iter().all(|number| {
+                fs::read(self.inbox_path(number))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Envelope>(&bytes).ok())
+                    .is_some_and(|mail| {
+                        !mail.provisional.is_empty()
+                            && mail.jobs.is_empty()
+                            && mail.quotas.is_empty()
+                            && mail.notices.is_empty()
+                    })
+            }))
     }
 
     /// Stores the message under the next number and returns that number.
