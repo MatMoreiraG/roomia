@@ -1199,8 +1199,8 @@ enum AccountAction {
         /// Confirm that the account is yours (needed when not in a terminal).
         #[arg(long)]
         yes: bool,
-        /// How to sign in: only `login`, the CLI's own login with your subscription. roomia reads
-        /// and keeps no token or API key; for Anthropic's API, use OpenCode.
+        /// How to sign in: only `login`, the CLI's own login with your subscription. roomia takes
+        /// no token or API key; for Anthropic's API, use OpenCode.
         #[arg(long)]
         method: Option<String>,
         /// Create the account without running the login.

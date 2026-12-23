@@ -107,8 +107,8 @@ code exists but was not run against the real CLI here.
 
 | Program | Status line | Finished-job notice | Extra accounts | Leading roomia |
 | --- | --- | --- | --- | --- |
-| Claude Code | `roomia statusline` command hook (stdin JSON, saves the leader's rate limits) | MCP channel `notifications/claude/channel` when started by `roomia lead` on 2.1.80 or later; plugin pane is a prototype, not verified | `roomia account add claude`: login, subscription token or API key (a stored token shows a legal notice first and needs a yes or `--yes`) | `roomia lead`, `--mcp-config`; with job notices the local-scope plugin `roomia@roomia-local` by `--channels` (2.1.341+), else a local-scope entry by `claude mcp add-json` |
-| Codex | `roomia statusline --standalone` with `ROOMIA_LEADER` (Codex rollouts); not verified as a footer | no; the `inbox` footer on tool replies, `inbox` and `awaitmail` only. `codex queue --message` (0.167.0) can message an existing session; not used by roomia and not verified live | `roomia account add codex`: login or API key | `roomia lead`, `-c mcp_servers.roomia.*` |
+| Claude Code | `roomia statusline` command hook (stdin JSON, saves the leader's rate limits) | MCP channel `notifications/claude/channel` when started by `roomia lead` on 2.1.80 or later; plugin pane is a prototype, not verified | `roomia account add claude`: the CLI's own login only; accounts set up earlier with a saved token or key keep working | `roomia lead`, `--mcp-config`; with job notices the local-scope plugin `roomia@roomia-local` by `--channels` (2.1.341+), else a local-scope entry by `claude mcp add-json` |
+| Codex | `roomia statusline --standalone` with `ROOMIA_LEADER` (Codex rollouts); not verified as a footer | no; the `inbox` footer on tool replies, `inbox` and `awaitmail` only. `codex queue --message` (0.167.0) can message an existing session; not used by roomia and not verified live | `roomia account add codex`: the CLI's own login only; accounts set up earlier with a saved key keep working | `roomia lead`, `-c mcp_servers.roomia.*` |
 | OpenCode | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `OPENCODE_CONFIG_CONTENT`; not verified against the real CLI |
 | Copilot | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `--additional-mcp-config`; not verified against the real CLI |
 | agy | `--standalone` only (agy cache); not verified | no | no (one instance only, Antigravity terms) | `roomia lead` writes or updates `mcpServers.roomia` in `~/.gemini/config/mcp_config.json` before starting |
@@ -285,6 +285,19 @@ Roomia discards status output and caches only the three-state result and its tim
 Copilot uses a fresh `gh api copilot_internal/user` quota reading, and agy uses its CLI's `/usage`.
 OpenCode and local return `Unknown`. Profile checks can report a confirmed logout, while an
 unknown result leaves the agent eligible for routing.
+
+Saved tokens and keys (#310, #340): a new account uses only its CLI's own login; `account add` has no
+other method. An account set up earlier with a saved token or key (`"auth": "token"` or `"key"` in
+`accounts.json`) keeps working, and roomia still reads `.roomia-secret` in its folder for it.
+`accounts::saved_login_env` is the only reader: it refuses a symlink or a file others can read, and
+returns the CLI's sign-in variables (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, or
+`OPENAI_API_KEY` and `CODEX_API_KEY`). Its two callers are `account::env` in `roomia-cli` and
+`checkout_call_config` in `adapter.rs`; the value goes only into the child's environment.
+`login_state` reports such an account as logged in without running a status command. `roomia account
+login NAME` runs the CLI's own login and, once it succeeds, sets `auth` to `login`; the file stays
+and is not read again. A login account never reads the file. Nothing in roomia writes or deletes the
+file itself (`account remove` deletes the account's whole folder, as for any account).
+`tests/no_credential_reads.rs` allows exactly these lines and fails on any new one.
 
 `roomia lead opencode`, `copilot`, `agy` and `devin` start that CLI's primary in its own default dirs and
 environment (no `AUTH_VARS` removed, no `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`MCP_TOOL_TIMEOUT`).
