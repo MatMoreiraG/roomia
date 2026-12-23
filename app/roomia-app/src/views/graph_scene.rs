@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow, cell::RefCell, cmp::Reverse, collections::BTreeMap, path::Path, rc::Rc, sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -1851,6 +1851,105 @@ pub(super) fn frame_timing(built: Duration, painted: Duration, scene: &Scene) {
     );
 }
 
+/// Moving frames summed into one `ROOMIA_GRAPH_PRESENT_TIMING` line.
+const PRESENT_WINDOW: usize = 120;
+/// A longer wait between two presents means the graph left the screen: not a frame interval.
+const PRESENT_GAP: Duration = Duration::from_secs(1);
+
+/// Frame times of the moving graph, in milliseconds.
+#[derive(Default)]
+struct PresentLog {
+    /// When the previous moving frame's present returned; `None` after a still frame.
+    last: Option<Instant>,
+    /// Present return to the next present return.
+    intervals: Vec<f64>,
+    /// End of the graph's paint to present returned.
+    submits: Vec<f64>,
+    /// Scene build plus the graph's paint.
+    cpu: Vec<f64>,
+    gaps: u32,
+}
+
+impl PresentLog {
+    /// One moving frame; returns the line to print when the window is full.
+    fn presented(&mut self, painted_at: Instant, now: Instant, cpu: Duration) -> Option<String> {
+        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        if let Some(last) = self.last.replace(now) {
+            let interval = now.duration_since(last);
+            if interval > PRESENT_GAP {
+                self.gaps += 1;
+            } else {
+                self.intervals.push(ms(interval));
+            }
+        }
+        self.submits.push(ms(now.duration_since(painted_at)));
+        self.cpu.push(ms(cpu));
+        (self.submits.len() >= PRESENT_WINDOW)
+            .then(|| self.report())
+            .flatten()
+    }
+
+    /// The graph stopped moving: returns what is left, and ends the chain of intervals.
+    fn stopped(&mut self) -> Option<String> {
+        self.last = None;
+        let line = self.report();
+        (self.intervals, self.submits, self.cpu, self.gaps) = Default::default();
+        line
+    }
+
+    /// The window's line, emptying it; `None` with no interval in it.
+    fn report(&mut self) -> Option<String> {
+        if self.intervals.is_empty() {
+            return None;
+        }
+        let spread = |values: &mut Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            let at = |q: f64| values[((values.len() - 1) as f64 * q).round() as usize];
+            let text = format!("{:.2}/{:.2}/{:.2}", at(0.5), at(0.95), at(1.0));
+            values.clear();
+            text
+        };
+        let frames = self.submits.len();
+        let gaps = std::mem::take(&mut self.gaps);
+        Some(format!(
+            "graph present: {frames} moving frames, ms median/p95/max: present-to-present {}, \
+             paint end to present returned {}, graph build+paint {}; {gaps} gaps over 1 s \
+             left out; GPU time not measured",
+            spread(&mut self.intervals),
+            spread(&mut self.submits),
+            spread(&mut self.cpu),
+        ))
+    }
+}
+
+/// With `ROOMIA_GRAPH_PRESENT_TIMING` set, logs present-to-present intervals while the graph's
+/// nodes move. GPUI owns the wgpu device and queue and gives no GPU timestamps. The nearest point
+/// the app can see is a deferred call, which runs after the window's draw and `present` (surface
+/// acquire, encode, submit, present) have returned; a GPU or compositor that falls behind shows
+/// there as waiting. Call it from the graph's paint.
+pub(super) fn present_timing(moving: bool, cpu: Duration, cx: &mut gpui::App) {
+    thread_local! {
+        static ON: bool = std::env::var_os("ROOMIA_GRAPH_PRESENT_TIMING").is_some();
+        static LOG: RefCell<PresentLog> = RefCell::default();
+    }
+    if !ON.with(|on| *on) {
+        return;
+    }
+    if !moving {
+        if let Some(line) = LOG.with_borrow_mut(PresentLog::stopped) {
+            eprintln!("{line}");
+        }
+        return;
+    }
+    let painted_at = Instant::now();
+    cx.defer(move |_| {
+        let now = Instant::now();
+        if let Some(line) = LOG.with_borrow_mut(|log| log.presented(painted_at, now, cpu)) {
+            eprintln!("{line}");
+        }
+    });
+}
+
 /// What a shaped label line depends on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LabelKey {
@@ -1993,6 +2092,30 @@ mod tests {
     use roomia_core::vault::{note::Note, stale::Staleness};
     use std::collections::BTreeSet;
     use std::time::Instant;
+
+    #[test]
+    fn present_log_counts_intervals_between_moving_frames_only() {
+        let mut log = PresentLog::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let cpu = Duration::from_millis(1);
+        assert_eq!(log.presented(at(0), at(2), cpu), None);
+        assert_eq!(log.presented(at(16), at(18), cpu), None);
+        let line = log.stopped().expect("one interval");
+        assert!(line.contains("2 moving frames"), "{line}");
+        assert!(line.contains("present-to-present 16.00/16.00/16.00"), "{line}");
+        // The still time before the next movement is not an interval.
+        assert_eq!(log.presented(at(500), at(502), cpu), None);
+        assert_eq!(log.stopped(), None);
+        // A full window reports itself, without the wait while the graph was off screen.
+        log.presented(at(1000), at(1000), cpu);
+        log.presented(at(3000), at(3000), cpu);
+        let mut lines = (2..PRESENT_WINDOW as u64)
+            .filter_map(|n| log.presented(at(3000 + n * 10), at(3000 + n * 10), cpu));
+        let line = lines.next().expect("a line at the window's end");
+        assert!(line.contains("1 gaps over 1 s"), "{line}");
+        assert_eq!(lines.next(), None);
+    }
 
     /// Shows the graph for `notes` in an 1200 by 800 view and waits until the physics sleeps.
     fn settled(notes: &[MemoryNote]) -> GraphState {
