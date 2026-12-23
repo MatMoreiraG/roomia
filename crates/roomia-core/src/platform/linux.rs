@@ -195,17 +195,20 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     last_mounts(&mut mounts, policy, program, &writable, sockets)?;
     // `git_hooks` makes git ignore the user's config for a role without an unrestricted shell,
     // and a role without network must not get one through the gate.
-    let (copies, gate) = match (home_mode, policy.role) {
-        (SandboxHome::Real, _) => (Copies::default(), None),
+    let (copies, gate, gated_urls) = match (home_mode, policy.role) {
+        (SandboxHome::Real, _) => (Copies::default(), None, false),
         (_, Some(role))
             if !role.capabilities.unrestricted_shell() || !role.capabilities.network =>
         {
             let copies = clean_git_config(&mut mounts, home_dir, Cover::Always)?;
-            (copies, None)
+            (copies, None, false)
         }
         (_, role) => {
             let push = role.is_none_or(|role| role.capabilities.can.contains(&Action::Push));
-            gate_git_config(&mut mounts, home_dir, push)?
+            let set = set_value(program, CARGO_GIT_CLI).map(OsStr::to_owned);
+            let set = set.or_else(|| std::env::var_os(CARGO_GIT_CLI));
+            let urls = cargo_may_use_git(set.as_deref(), home_dir, workspace);
+            gate_git_config(&mut mounts, home_dir, workspace, push, urls)?
         }
     };
     // The keyring adds only a read-only socket, so this holds with and without it.
@@ -235,6 +238,9 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     Ok(move |cmd: Command| {
         let mut cmd = wrap(mounts, cmd);
         attach(&mut cmd);
+        if gated_urls {
+            use_git_in_cargo(&mut cmd);
+        }
         if let Some(proxy) = &keyring {
             proxy.attach(&mut cmd);
         }
@@ -279,17 +285,67 @@ fn clean_git_config(mounts: &mut Command, home: &Path, cover: Cover) -> Result<C
 }
 
 /// As [`clean_git_config`] for a role whose git uses the user's config: what git needs to reach a
-/// server is added by the gate, which runs while a copy of the returned descriptor is open.
+/// server is added by the gate, which runs while a copy of the returned descriptor is open. Also
+/// returns whether the gate serves URLs, which it doesn't without `urls`.
 fn gate_git_config(
     mounts: &mut Command,
     home: &Path,
+    workspace: &Path,
     push: bool,
-) -> Result<(Copies, Option<Arc<std::os::fd::OwnedFd>>)> {
-    let (files, gate) = git_config::to_gate(home, push, |path| {
+    urls: bool,
+) -> Result<(Copies, Option<Arc<std::os::fd::OwnedFd>>, bool)> {
+    let gated = git_config::to_gate(home, workspace, push, urls, |path| {
         git_config::shows(mounts.get_args(), path)
     });
-    let copies = Copies::mount(mounts, &files)?;
-    Ok((copies, gate.map(|gate| Arc::new(gate.into()))))
+    let copies = Copies::mount(mounts, &gated.files)?;
+    let alive: Option<std::os::fd::OwnedFd> = gated.alive.map(Into::into);
+    Ok((copies, alive.map(Arc::new), gated.urls))
+}
+
+/// Cargo's `net.git-fetch-with-cli`. Its built-in libgit2 follows the gate's rewrites but doesn't
+/// send the gate's login, so it can't fetch from a host the gate serves; git can.
+const CARGO_GIT_CLI: &str = "CARGO_NET_GIT_FETCH_WITH_CLI";
+
+/// The value set on `cmd` itself for the variable `name`.
+fn set_value<'a>(cmd: &'a Command, name: &str) -> Option<&'a OsStr> {
+    cmd.get_envs()
+        .find(|(key, _)| *key == OsStr::new(name))
+        .and_then(|(_, value)| value)
+}
+
+/// Whether the user left cargo free to fetch with git: `set` is [`CARGO_GIT_CLI`], which counts
+/// before the config files cargo reads above `workspace` and in `home`. If not, the gate must
+/// serve no URL. A file inside `workspace` doesn't count: an agent could write one to see the
+/// secret, and the variable set in the sandbox overrides it.
+fn cargo_may_use_git(set: Option<&OsStr>, home: &Path, workspace: &Path) -> bool {
+    if let Some(value) = set {
+        return value == OsStr::new("true");
+    }
+    let inside = canonical_or_self(workspace);
+    let in_file = |path: PathBuf| -> Option<bool> {
+        // By its real path, so a link doesn't lead back in.
+        let path = canonical_or_self(path);
+        if path.starts_with(&inside) {
+            return None;
+        }
+        // Reading a pipe could hang.
+        fs::metadata(&path).ok().filter(fs::Metadata::is_file)?;
+        let config: toml::Table = toml::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+        config.get("net")?.get("git-fetch-with-cli")?.as_bool()
+    };
+    workspace
+        .ancestors()
+        .chain([home])
+        .flat_map(|dir| [dir.join(".cargo/config"), dir.join(".cargo/config.toml")])
+        .find_map(in_file)
+        .unwrap_or(true)
+}
+
+/// Makes cargo fetch with git in the sandbox `cmd` starts, unless the agent's command says.
+fn use_git_in_cargo(cmd: &mut Command) {
+    if set_value(cmd, CARGO_GIT_CLI).is_none() {
+        cmd.env(CARGO_GIT_CLI, "true");
+    }
 }
 
 /// Adds `option` with a file that only `cmd`'s child can read: what is written to the returned
@@ -2118,6 +2174,64 @@ mod tests {
             }
         }
         assert!(fs::read_to_string(&real)?.contains("FAKE"));
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_fetches_with_git_unless_the_user_says_otherwise() -> Result<()> {
+        let mut cmd = Command::new("true");
+        // Removed is not set: `restrict_env` removes what the sandbox doesn't pass on.
+        cmd.env_remove(CARGO_GIT_CLI);
+        use_git_in_cargo(&mut cmd);
+        assert_eq!(set_value(&cmd, CARGO_GIT_CLI), Some(OsStr::new("true")));
+        let mut cmd = Command::new("true");
+        cmd.env(CARGO_GIT_CLI, "false");
+        use_git_in_cargo(&mut cmd);
+        assert_eq!(set_value(&cmd, CARGO_GIT_CLI), Some(OsStr::new("false")));
+
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("work/project");
+        fs::create_dir_all(home.join(".cargo"))?;
+        fs::create_dir_all(workspace.join(".cargo"))?;
+        let may = |set: Option<&str>| cargo_may_use_git(set.map(OsStr::new), &home, &workspace);
+        assert!(may(None) && may(Some("true")) && !may(Some("false")));
+        let off = "[net]\ngit-fetch-with-cli = false\n";
+        let on = "[net]\ngit-fetch-with-cli = true\n";
+        // An agent can write the workspace's own files, so they don't turn the gate off.
+        fs::write(workspace.join(".cargo/config"), off)?;
+        fs::write(workspace.join(".cargo/config.toml"), off)?;
+        assert!(may(None));
+        fs::write(home.join(".cargo/config.toml"), off)?;
+        assert!(!may(None) && may(Some("true")));
+        // Nor do they hide what the user's own say, of which the nearest counts.
+        fs::write(workspace.join(".cargo/config"), on)?;
+        assert!(!may(None));
+        let above = temp.path().join("work/.cargo");
+        fs::create_dir(&above)?;
+        fs::write(above.join("config.toml"), on)?;
+        assert!(may(None));
+        Ok(())
+    }
+
+    /// The setting comes with the gate's URLs only, never with a proxy or without the gate.
+    #[test]
+    fn the_git_config_gate_says_whether_it_serves_urls() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = roomia_platform::fs::canonicalize(temp.path())?;
+        let gated = |config: &str, urls: bool| -> Result<bool> {
+            fs::write(home.join(".gitconfig"), config)?;
+            let mut mounts = Command::new(BWRAP);
+            mounts.args(["--ro-bind", "/", "/"]);
+            Ok(gate_git_config(&mut mounts, &home, &home, true, urls)?.2)
+        };
+        let header = "[http \"https://h.invalid\"]\nextraHeader = X: FAKE\n";
+        let curl = roomia_platform::programs::command("curl");
+        let has_curl = Path::new(curl.get_program()).is_file();
+        assert_eq!(gated(header, true)?, has_curl);
+        assert!(!gated(header, false)?);
+        assert!(!gated("[http]\nproxy = ada:FAKE@proxy.invalid:8080\n", true)?);
+        assert!(!gated("[user]\nname = Ada\n", true)?);
         Ok(())
     }
 

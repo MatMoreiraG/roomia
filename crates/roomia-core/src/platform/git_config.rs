@@ -47,18 +47,35 @@ pub(super) fn to_cover(home: &Path, cover: Cover, shown: impl Fn(&Path) -> bool)
     choose(find(home, roots(home)), cover, shown)
 }
 
+/// The files to cover beside the gate, and the gate.
+#[cfg(target_os = "linux")]
+pub(super) struct Gated {
+    pub files: Vec<Found>,
+    /// The gate runs until every copy of this pipe end is closed.
+    pub alive: Option<io::PipeWriter>,
+    /// Whether it serves URLs. Only git itself can use those: libgit2, which cargo has built in,
+    /// doesn't send the gate's login.
+    pub urls: bool,
+}
+
 /// As [`to_cover`] with [`Cover::UnlessNetwork`], but a file whose secrets the gate can add to
-/// git's requests from outside the sandbox is covered too. The gate runs until every copy of the
-/// returned pipe end is closed.
+/// git's requests from outside the sandbox is covered too. Without `urls` the gate adds only
+/// proxy logins.
 #[cfg(target_os = "linux")]
 pub(super) fn to_gate(
     home: &Path,
+    workspace: &Path,
     push: bool,
+    urls: bool,
     shown: impl Fn(&Path) -> bool,
-) -> (Vec<Found>, Option<io::PipeWriter>) {
-    // The gate must not add a secret from a file this sandbox hides.
-    let mut files = read(home, roots(home));
-    files.retain(|path, _| shown(path));
+) -> Gated {
+    // The gate must not add a secret from a file this sandbox hides, nor name a user from one.
+    let read_shown = |roots: Vec<PathBuf>| {
+        let mut files = read(home, roots);
+        files.retain(|path, _| shown(path));
+        files
+    };
+    let files = read_shown(roots(home));
     let with = |plans: &[Replaced]| {
         let found = files
             .iter()
@@ -69,7 +86,7 @@ pub(super) fn to_gate(
             });
         choose(found.collect(), Cover::UnlessNetwork, |_| true)
     };
-    let gated = || -> io::Result<Option<(Vec<Replaced>, io::PipeWriter)>> {
+    let gated = || -> io::Result<Option<(Vec<Replaced>, bool, io::PipeWriter)>> {
         let needed = |entry: &Entry| entry.is_secret() && entry.is_network();
         let entries: Vec<&[Entry]> = files
             .values()
@@ -81,21 +98,60 @@ pub(super) fn to_gate(
         if !entries.iter().copied().flatten().any(needed) {
             return Ok(None);
         }
-        let mut gate = super::git_gate::Gate::open(push)?;
-        let plans = gate.plan(&entries);
+        let repo: Vec<Entry> = read_shown(repo_roots(workspace))
+            .into_values()
+            .flatten()
+            .flat_map(|config: Config| config.entries)
+            .collect();
+        let mut gate = super::git_gate::Gate::open(push, urls)?;
+        let plans = gate.plan(&entries, &repo);
         if gate.is_empty() {
             return Ok(None);
         }
-        Ok(Some((plans, gate.start()?)))
+        let has_routes = gate.has_routes();
+        Ok(Some((plans, has_routes, gate.start()?)))
     };
-    match gated() {
-        Ok(Some((plans, alive))) => (with(&plans), Some(alive)),
-        Ok(None) => (with(&[]), None),
+    let (plans, urls, alive) = match gated() {
+        Ok(Some((plans, urls, alive))) => (plans, urls, Some(alive)),
+        Ok(None) => (Vec::new(), false, None),
         Err(error) => {
             eprintln!("roomia: the git gate did not start: {error}");
-            (with(&[]), None)
+            (Vec::new(), false, None)
         }
+    };
+    Gated {
+        files: with(&plans),
+        alive,
+        urls,
     }
+}
+
+/// The config files of the repository `workspace` is in, a linked worktree's included.
+#[cfg(target_os = "linux")]
+fn repo_roots(workspace: &Path) -> Vec<PathBuf> {
+    // An agent can write these, and reading a pipe could hang.
+    let read_small = |path: &Path| -> Option<Vec<u8>> {
+        let meta = fs::metadata(path).ok()?;
+        (meta.is_file() && meta.len() <= MAX_SIZE).then(|| fs::read(path).ok())?
+    };
+    for dir in workspace.ancestors() {
+        let mut git = dir.join(".git");
+        if !git.is_dir() {
+            let Some(link) = read_small(&git) else {
+                continue;
+            };
+            let Some(target) = link.strip_prefix(b"gitdir: ") else {
+                continue;
+            };
+            git = dir.join(roomia_platform::fs::path_from_bytes(target.trim_ascii_end()));
+        }
+        let common = match read_small(&git.join("commondir")) {
+            Some(path) => git.join(roomia_platform::fs::path_from_bytes(path.trim_ascii_end())),
+            None => git.clone(),
+        };
+        return vec![common.join("config"), git.join("config.worktree")];
+    }
+    Vec::new()
 }
 
 fn choose(files: Vec<Found>, cover: Cover, shown: impl Fn(&Path) -> bool) -> Vec<Found> {
@@ -824,6 +880,45 @@ Lovelace ; the author
         assert_eq!(found, paths(&["bad", "mail"]));
         assert!(covered(Cover::Never, &all).is_empty());
         assert!(covered(Cover::Always, &|_| false).is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_gate_reads_the_user_names_of_a_worktrees_remotes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = roomia_platform::fs::canonicalize(temp.path())?;
+        let git = home.join("main/.git");
+        let admin = git.join("worktrees/job");
+        let job = home.join("job");
+        fs::create_dir_all(&admin)?;
+        fs::create_dir_all(job.join("src"))?;
+        let header = "[http \"https://h.invalid\"]\nextraHeader = X: FAKE\n";
+        fs::write(home.join(".gitconfig"), header)?;
+        let remote = "[remote \"o\"]\nurl = https://org@h.invalid/a\n";
+        fs::write(git.join("config"), remote)?;
+        fs::write(admin.join("commondir"), "../..\n")?;
+        fs::write(job.join(".git"), format!("gitdir: {}\n", admin.display()))?;
+        for workspace in [home.join("main"), job.join("src")] {
+            let files = read(&home, repo_roots(&workspace));
+            let paths: Vec<_> = files.into_keys().collect();
+            assert_eq!(paths, [git.join("config")], "{}", workspace.display());
+        }
+
+        let curl = roomia_platform::programs::command("curl");
+        if !Path::new(curl.get_program()).is_file() {
+            eprintln!("skipping: the gate needs curl to serve a URL");
+            return Ok(());
+        }
+        let gated = to_gate(&home, &job, true, true, |_| true);
+        assert!(gated.urls && gated.alive.is_some());
+        let text = String::from_utf8(gated.files[0].text.clone())?;
+        let rewrite = "insteadof = \"https://org@h.invalid/\"";
+        assert!(text.contains(rewrite), "{text}");
+        assert!(!text.contains("FAKE"), "{text}");
+        // Where cargo must keep its own git, the file stays as it is.
+        let gated = to_gate(&home, &job, true, false, |_| true);
+        assert!(!gated.urls && gated.alive.is_none() && gated.files.is_empty());
         Ok(())
     }
 
