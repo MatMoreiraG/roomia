@@ -928,9 +928,9 @@ mod tests {
                     started.format("%Y-%m-%dT%H-%M-%S")
                 )),
                 format!(
-                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"timestamp\":\"{}\",\"cwd\":\"{}\"}}}}\n",
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"timestamp\":\"{}\",\"cwd\":{}}}}}\n",
                     started.to_rfc3339(),
-                    cwd.display()
+                    serde_json::Value::from(cwd.to_string_lossy())
                 ),
             )?;
             Ok::<(), anyhow::Error>(())
