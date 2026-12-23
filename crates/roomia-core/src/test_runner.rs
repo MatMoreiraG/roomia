@@ -268,9 +268,19 @@ struct CargoTest {
     workspace: bool,
 }
 
+/// Shell operators and expansions that change what a step runs beyond a single plain command.
+const SHELL_OPERATORS: &[char] = &['\n', '\r', ';', '|', '&', '<', '>', '(', ')', '`', '$'];
+
+fn has_shell_operator(step: &str) -> bool {
+    step.contains(SHELL_OPERATORS) || step.split_whitespace().any(|word| word.starts_with('#'))
+}
+
 /// Parse a `cargo test` step. `None` for another subcommand or any argument not known here,
 /// such as a test filter, `--lib` or anything after `--`.
 fn cargo_test_step(step: &str) -> Option<CargoTest> {
+    if has_shell_operator(step) {
+        return None;
+    }
     let mut words = step.split_whitespace();
     if words.next() != Some("cargo") || words.next() != Some("test") {
         return None;
@@ -281,18 +291,29 @@ fn cargo_test_step(step: &str) -> Option<CargoTest> {
             Some((flag, value)) => (flag, Some(value)),
             None => (word, None),
         };
-        let mut value = || inline.or_else(|| words.next()).map(str::to_owned);
+        let mut value = || {
+            inline
+                .or_else(|| words.next())
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
         match flag {
-            "--workspace" | "--all" => out.workspace = true,
+            "--workspace" | "--all" if inline.is_none() => out.workspace = true,
             "-p" | "--package" => out.packages.push(value()?),
-            "--locked" | "--offline" | "--frozen" | "--no-fail-fast" | "-q" | "--quiet" => {}
+            "--locked" | "--offline" | "--frozen" | "--no-fail-fast" | "-q" | "--quiet"
+                if inline.is_none() => {}
             "-j" | "--jobs" => {
-                value()?;
+                let jobs = value()?;
+                if !jobs.bytes().all(|b| b.is_ascii_digit())
+                    || jobs.parse::<usize>().ok().is_none_or(|n| n == 0)
+                {
+                    return None;
+                }
             }
-            "-r" | "--release" => {
+            "-r" | "--release" if inline.is_none() => {
                 out.mode.insert(("--release".into(), String::new()));
             }
-            "--all-features" | "--no-default-features" => {
+            "--all-features" | "--no-default-features" if inline.is_none() => {
                 out.mode.insert((flag.into(), String::new()));
             }
             "-F" | "--features" => {
@@ -317,10 +338,9 @@ fn drop_covered(cmds: &mut Vec<TestCmd>, command: &str, checkout: &Path) {
     // Only `&&` keeps every step's failure, and only cargo steps leave the folder unchanged.
     let command = command.trim();
     let mut steps = command.split("&&").map(str::trim);
-    if command.contains(['\n', ';', '|'])
-        || !steps
-            .clone()
-            .all(|step| step.starts_with("cargo ") && !step.contains('&'))
+    if !steps
+        .clone()
+        .all(|step| step.starts_with("cargo ") && !has_shell_operator(step))
     {
         return;
     }
@@ -1048,6 +1068,9 @@ pub(crate) fn run_with_progress(
     starting: impl Fn(&TestCmd),
     waiting: impl Fn(&str),
 ) -> TestOutcome {
+    // Remove any waiting mark left before the run (e.g. by `hold_gate_slot`) even when the run
+    // returns early because it was cancelled before `admission::acquire` ran.
+    let _waiting = opts.admission.as_ref().and_then(admission::waiting_guard);
     if cmds.is_empty() {
         return TestOutcome::unverified("no test command configured or detected");
     }
@@ -1811,7 +1834,12 @@ mod tests {
             assert!(!keeps(&dir, root, "crates/base", command), "{command}");
         }
         let checks = "cargo fmt --check && cargo test --workspace --all-features";
-        assert!(!keeps(&dir, checks, "crates/base", "cargo test --all-features"));
+        assert!(!keeps(
+            &dir,
+            checks,
+            "crates/base",
+            "cargo test --all-features"
+        ));
         Ok(())
     }
 
@@ -1856,6 +1884,33 @@ mod tests {
         let mut cmds = vec![cmd("crates/solo", "cargo test")];
         drop_covered(&mut cmds, root, dir.path());
         assert_eq!(cmds.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn drop_covered_keeps_shell_operators_and_non_numeric_jobs() -> Result<()> {
+        let dir = fake_workspace(&[("base", &[]), ("solo", &[])])?;
+        let root = "cargo test --workspace";
+        for command in [
+            "cargo test -j 4;./extra.sh",
+            "cargo test --jobs=4;./extra.sh",
+            "cargo test -j 4|./check.sh",
+            "cargo test --jobs=4|./check.sh",
+            "cargo test -j 4&./bg.sh",
+            "cargo test -j 4\n./extra.sh",
+            "cargo test -j 4>out.log",
+            "cargo test -j 4$(./extra.sh)",
+            "cargo test -j two",
+            "cargo test --jobs=two",
+            "cargo test -j 0",
+            "cargo test --jobs=",
+            "cargo test -p base;./extra.sh",
+            "cargo test --locked=;./extra.sh",
+            "cargo test -p base &&& cargo test -p solo",
+        ] {
+            assert!(keeps(&dir, root, "crates/base", command), "{command}");
+        }
+        assert!(!keeps(&dir, root, "crates/base", "cargo test --jobs=4"));
         Ok(())
     }
 
@@ -1921,6 +1976,28 @@ mod tests {
         );
         assert_eq!(all_ran.state, TestState::Passed);
         assert_eq!(all_ran.reason, None);
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_before_acquire_removes_waiting_mark() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gate = admission::Gate {
+            dir: dir.path().join("admission"),
+            policy: admission::Policy::default(),
+            max_parallel: 1,
+            yields: false,
+        };
+        assert_eq!(admission::running_gates(&gate), 0);
+        let mark = gate.dir.join(format!("{}.waiting", std::process::id()));
+        assert!(mark.exists());
+
+        let mut options = opts(Duration::from_secs(5), false, 40);
+        options.admission = Some(gate);
+        let outcome = run_cancellable(dir.path(), &[cmd("", "true")], &options, None, || true);
+        assert_eq!(outcome.state, TestState::Unverified);
+        assert!(outcome.commands.is_empty());
+        assert!(!mark.exists());
         Ok(())
     }
 

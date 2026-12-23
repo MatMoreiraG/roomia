@@ -265,7 +265,10 @@ fn waiting_peak(dir: &Path, process_birth: impl Fn(u32) -> Option<u64>) -> io::R
     let mut peak = None;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != WAITING) {
+        if path
+            .extension()
+            .is_none_or(|extension| extension != WAITING)
+        {
             continue;
         }
         let pid = path
@@ -328,7 +331,10 @@ fn live_entries(
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         // Waiting marks are not running gates; `waiting_peak` reads and cleans them.
-        if path.extension().is_some_and(|extension| extension == WAITING) {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == WAITING)
+        {
             continue;
         }
         let pid = path
@@ -374,6 +380,13 @@ pub fn running_gates(gate: &Gate) -> usize {
         Ok(live_entries(&gate.dir, birth)?.1)
     };
     count().unwrap_or(0)
+}
+
+/// Removes this process's waiting mark when dropped, for a gate that does not yield.
+pub(crate) fn waiting_guard(gate: &Gate) -> Option<Reservation> {
+    (!gate.yields).then(|| Reservation {
+        path: mark_path(&gate.dir, std::process::id()),
+    })
 }
 
 /// Reads the ledger, decides and writes this process's entry while holding the ledger lock, so
@@ -429,6 +442,9 @@ fn try_admit(
     }
     let path = dir.join(pid.to_string());
     fs::write(&path, own_record(cost.peak_mb))?;
+    if !*yields {
+        let _ = fs::remove_file(mark_path(dir, pid));
+    }
     Ok(Ok(Reservation { path }))
 }
 
@@ -448,9 +464,7 @@ pub fn acquire(
     backoff: (Duration, Duration),
 ) -> Admission {
     // Removes this gate's waiting mark however the wait ends.
-    let _mark = (!gate.yields).then(|| Reservation {
-        path: mark_path(&gate.dir, std::process::id()),
-    });
+    let _mark = waiting_guard(gate);
     let mut delay = backoff.0;
     loop {
         if cancelled() {
@@ -843,6 +857,40 @@ mod tests {
         assert!(text.starts_with(&format!("{UNKNOWN_PEAK} ")), "{text}");
         // A mark is not a running gate.
         assert_eq!(running_gates(&gate(dir.path())), 0);
+    }
+
+    #[test]
+    fn try_admit_removes_waiting_mark_before_releasing_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let merge = gate(dir.path());
+        let mark = mark_path(&merge.dir, std::process::id());
+        assert_eq!(running_gates(&merge), 0);
+        assert!(mark.exists());
+
+        let reservation = try_admit(&merge, Some(&roomy().unwrap()), &default_cost("rust"))
+            .unwrap()
+            .unwrap();
+        assert!(!mark.exists());
+        assert!(merge.dir.join(std::process::id().to_string()).exists());
+        drop(reservation);
+
+        // Also check when `try_admit` itself wrote the mark on an earlier refusal.
+        let (child, entry) = other_gate(&merge, 4096);
+        assert!(
+            try_admit(&merge, Some(&roomy().unwrap()), &default_cost("rust"))
+                .unwrap()
+                .is_err()
+        );
+        assert!(mark.exists());
+        fs::remove_file(&entry).unwrap();
+        let reservation = try_admit(&merge, Some(&roomy().unwrap()), &default_cost("rust"))
+            .unwrap()
+            .unwrap();
+        end(child);
+        assert!(!mark.exists());
+        drop(reservation);
+
+        assert!(waiting_guard(&check_gate(dir.path())).is_none());
     }
 
     /// A live process other than the test, to own a ledger entry.
