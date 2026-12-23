@@ -359,6 +359,13 @@ impl Grants {
             .context("plugin has no module SHA-256")?;
         // An explicit grant renews the lease from `at`. Callers must reach this only from a
         // person at a terminal or the app switch, never from a plugin call or a roomia call.
+        // On an expired lease the other dangerous grants are off, and this consent is not
+        // about them, so they are dropped instead of coming back with the renewed lease.
+        if self.lease_expired(manifest, at) {
+            for &other in DANGEROUS.iter().filter(|&&other| other != permission) {
+                self.revoke(manifest, Some(other));
+            }
+        }
         self.renew(manifest, at)?;
         self.0
             .get_mut(manifest.state_key().as_ref())
@@ -407,8 +414,10 @@ impl Grants {
             .sum()
     }
 
+    /// The lease limits dangerous permissions only. Common ones hold until they are revoked.
     pub fn is_granted(&self, manifest: &Manifest, permission: &str, now: DateTime<Utc>) -> bool {
-        !self.lease_expired(manifest, now) && self.has_consent(manifest, permission)
+        self.has_consent(manifest, permission)
+            && !(DANGEROUS.contains(&permission) && self.lease_expired(manifest, now))
     }
 
     // Boot prompts need to identify matching grants even after their leases expire.
@@ -745,8 +754,8 @@ megabytes_per_day = 2
         );
         let grants = Grants::parse(Path::new(FILE_NAME), &text).unwrap();
         assert_eq!(grants.lease(&manifest()).unwrap().lease_days, 3);
-        assert!(grants.is_granted(&manifest(), "timer", time() + TimeDelta::days(2)));
-        assert!(!grants.is_granted(&manifest(), "timer", time() + TimeDelta::days(3)));
+        assert!(!grants.lease_expired(&manifest(), time() + TimeDelta::days(2)));
+        assert!(grants.lease_expired(&manifest(), time() + TimeDelta::days(3)));
     }
 
     #[test]
@@ -771,7 +780,7 @@ megabytes_per_day = 2
     }
 
     #[test]
-    fn expired_lease_denies_common_and_dangerous_grants_until_renewal() {
+    fn expired_lease_denies_only_dangerous_grants_until_renewal() {
         let text = MANIFEST.replace("schema = 1", "schema = 1\nlease_days = 1");
         let manifest = Manifest::parse(Path::new("manifest.toml"), &text).unwrap();
         let mut grants = Grants::default();
@@ -783,9 +792,9 @@ megabytes_per_day = 2
         }
         let expiry = at + TimeDelta::days(1);
         assert_eq!(grants.lease(&manifest).unwrap().expiry, expiry);
-        assert!(grants.is_granted(&manifest, "timer", expiry - TimeDelta::nanoseconds(1)));
-        assert!(!grants.is_granted(&manifest, "timer", expiry));
+        assert!(grants.is_granted(&manifest, "net", expiry - TimeDelta::nanoseconds(1)));
         assert!(!grants.is_granted(&manifest, "net", expiry));
+        assert!(grants.is_granted(&manifest, "timer", expiry));
         grants.renew(&manifest, expiry).unwrap();
         let lease = grants.lease(&manifest).unwrap();
         assert_eq!(lease.last_check, expiry);
@@ -799,15 +808,40 @@ megabytes_per_day = 2
     fn explicit_grant_renews_an_expired_lease() {
         let manifest = manifest();
         let mut grants = Grants::default();
-        grants.grant(&manifest, "timer", By::App, time()).unwrap();
+        grants.grant(&manifest, "net", By::App, time()).unwrap();
         let late = time() + TimeDelta::days(5);
         assert!(grants.lease_expired(&manifest, late));
-        assert!(!grants.is_granted(&manifest, "timer", late));
-        grants.grant(&manifest, "timer", By::App, late).unwrap();
+        assert!(!grants.is_granted(&manifest, "net", late));
+        grants.grant(&manifest, "net", By::App, late).unwrap();
         let lease = grants.lease(&manifest).unwrap();
         assert_eq!(lease.last_check, late);
         assert_eq!(lease.expiry, late + TimeDelta::days(3));
-        assert!(grants.is_granted(&manifest, "timer", late));
+        assert!(grants.is_granted(&manifest, "net", late));
+    }
+
+    #[test]
+    fn granting_on_an_expired_lease_does_not_revive_other_dangerous_grants() {
+        let manifest = manifest();
+        let mut grants = Grants::default();
+        for permission in ["net", "settings"] {
+            grants
+                .grant(&manifest, permission, By::App, time())
+                .unwrap();
+        }
+        // While the lease holds, another grant leaves net alone.
+        let soon = time() + TimeDelta::days(1);
+        grants.grant(&manifest, "timer", By::App, soon).unwrap();
+        assert!(grants.is_granted(&manifest, "net", soon));
+
+        let late = soon + TimeDelta::days(5);
+        assert!(!grants.is_granted(&manifest, "net", late));
+        grants.grant(&manifest, "timer", By::App, late).unwrap();
+        assert!(!grants.lease_expired(&manifest, late));
+        assert!(!grants.is_granted(&manifest, "net", late));
+        assert!(!grants.has_consent(&manifest, "net"));
+        for permission in ["timer", "settings"] {
+            assert!(grants.is_granted(&manifest, permission, late));
+        }
     }
 
     #[test]

@@ -158,7 +158,7 @@ impl Adoption {
     }
 
     /// Confirm adoption with the exact permissions selected by the caller.
-    /// Dangerous permissions from the old origin are always cleared unless re-confirmed here.
+    /// Every grant from the old origin is cleared first, so a permission left out stays off.
     pub fn adopt_with_permissions(
         self,
         paths: &Paths,
@@ -511,15 +511,12 @@ impl Package {
 
         let commit_grants = Grants::update(&paths.grants(), |grants| {
             let now = Utc::now();
-            if adopt_in_place {
-                for &permission in manifest::DANGEROUS {
-                    grants.revoke(&self.manifest, Some(permission));
-                }
-                if grants.lease(&self.manifest).is_none() || !permissions.is_empty() {
-                    grants.renew(&self.manifest, now)?;
-                }
-            } else {
-                grants.revoke(&self.manifest, None);
+            // `permissions` is the whole confirmed list: anything left off it must not survive.
+            grants.revoke(&self.manifest, None);
+            if !adopt_in_place
+                || grants.lease(&self.manifest).is_none()
+                || !permissions.is_empty()
+            {
                 grants.renew(&self.manifest, now)?;
             }
             for permission in permissions {
@@ -1337,6 +1334,15 @@ fn read_adopt_marker(path: &Path) -> Result<AdoptMarker> {
     })
 }
 
+/// The newest installed version of `id`, for a command that then writes the plugin's settings,
+/// secrets, grants or storage. An interrupted adoption is finished first: until then the old
+/// version is still in place, and anything written under its key would make every later replay
+/// refuse. A replay that fails is an error, so the caller stops before writing.
+pub fn current(paths: &Paths, id: &str) -> Result<(PathBuf, Manifest)> {
+    recover_adoption(paths).context("finishing an interrupted plugin adoption")?;
+    broker::installed(&paths.plugins, id)
+}
+
 fn recover_adoption(paths: &Paths) -> Result<bool> {
     let marker_path = paths.plugins.join(ADOPT_MARKER);
     if !marker_path.try_exists()? {
@@ -1477,9 +1483,8 @@ fn execute_adoption_steps(
                 grants.rekey(&marker.old_key, &marker.new_key)?;
             }
             if let Some((p, manifest)) = &new_manifest {
-                for &permission in manifest::DANGEROUS {
-                    grants.revoke(manifest, Some(permission));
-                }
+                // The marker holds the whole confirmed list, common permissions included.
+                grants.revoke(manifest, None);
                 if grants.lease(manifest).is_none() || !p.permissions.is_empty() {
                     grants.renew(manifest, now)?;
                 }
@@ -2716,6 +2721,113 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_permission_left_off_in_the_adoption_is_not_granted_afterwards() -> Result<()> {
+        // The module is the same everywhere, so an old grant that survived would be valid.
+        let first_dir = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let second_dir = folder_with("0.2.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        for other_origin in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+            Package::open(first_dir.path().as_os_str())?
+                .install(&paths, By::App, &["net".into()])?
+                .installed_path()
+                .unwrap();
+            let (_, old) = broker::installed(&paths.plugins, "hello")?;
+            let all = ["settings", "storage", "timer", "net"];
+            let grants = Grants::read(&paths.grants())?;
+            for permission in all {
+                assert!(grants.is_granted(&old, permission, Utc::now()));
+            }
+            let source = if other_origin {
+                second_dir.path()
+            } else {
+                // Same path, with the installed folder gone: adopted in place.
+                let gone = paths.plugins.join("hello");
+                make_removable(&gone)?;
+                fs::remove_dir_all(&gone)?;
+                first_dir.path()
+            };
+            let outcome = Package::open(source.as_os_str())?.install(&paths, By::App, &[])?;
+            let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+                bail!("expected adoption request");
+            };
+            assert_eq!(adoption.info().same_path_local, !other_origin);
+            adoption.adopt_with_permissions(&paths, By::App, &["settings".into()])?;
+
+            let (_, adopted) = broker::installed(&paths.plugins, "hello")?;
+            let grants = Grants::read(&paths.grants())?;
+            for permission in all {
+                assert_eq!(
+                    grants.is_granted(&adopted, permission, Utc::now()),
+                    permission == "settings",
+                    "{permission}, other origin: {other_origin}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// `hello` with an adoption that stopped after its storage was renamed: the marker is on
+    /// disk and the old version is still the installed one.
+    pub(crate) struct Interrupted {
+        pub(crate) paths: Paths,
+        pub(crate) old_key: String,
+        pub(crate) new_key: String,
+        _dirs: [TempDir; 3],
+    }
+
+    pub(crate) fn interrupted_adoption() -> Result<Interrupted> {
+        let first = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let second = folder_with("0.2.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        Package::open(first.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        let (_, old) = broker::installed(&paths.plugins, "hello")?;
+        crate::storage::Storage::new(&paths.storage, &old)
+            .unwrap()
+            .set("k", b"v")
+            .unwrap();
+        let outcome =
+            Package::open(second.path().as_os_str())?.install(&paths, By::Terminal, &[])?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected adoption request");
+        };
+        let new_key = adoption.info().new_key.clone();
+        adoption.adopt_with_permissions_inner(
+            &paths,
+            By::Terminal,
+            &["settings".into()],
+            Some(StopAfter::StorageRename),
+        )?;
+        ensure!(
+            paths.plugins.join(ADOPT_MARKER).is_file(),
+            "the adoption left no marker"
+        );
+        Ok(Interrupted {
+            paths,
+            old_key: old.state_key().into_owned(),
+            new_key,
+            _dirs: [first, second, temp],
+        })
+    }
+
+    #[test]
+    fn current_finishes_an_interrupted_adoption_before_returning_the_plugin() -> Result<()> {
+        let fixture = interrupted_adoption()?;
+        let (_, stale) = broker::installed(&fixture.paths.plugins, "hello")?;
+        assert_eq!(stale.state_key().as_ref(), fixture.old_key.as_str());
+        let (dir, manifest) = current(&fixture.paths, "hello")?;
+        assert_eq!(dir, fixture.paths.plugins.join("hello/0.2.0"));
+        assert_eq!(manifest.state_key().as_ref(), fixture.new_key.as_str());
+        assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
+        assert_eq!(list(&fixture.paths)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn incompatible_authors_are_refused_before_adoption_prompt() -> Result<()> {
         for (installed_authors, incoming_authors, expected_ok) in [
             (Some(&["Alice"][..]), Some(&["Bob"][..]), false),
@@ -2758,8 +2870,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn changed_module_hash_makes_adopted_grants_inert_and_target_state_conflict_refuses()
-    -> Result<()> {
+    fn adopting_nothing_leaves_no_grants_and_target_state_conflict_refuses() -> Result<()> {
         let first_dir = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
         let new_module = b"updated component bytes for hash check";
         let new_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -2787,7 +2898,7 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("already exists"), "{err}");
         fs::remove_dir_all(paths.storage.join(&target_key))?;
 
-        // Adopt with no freshly granted permissions so re-keyed grants keep old module_sha256.
+        // Adopt with nothing confirmed: the lease moves to the new key and no grant is left.
         let outcome =
             Package::open(second_dir.path().as_os_str())?.install(&paths, By::Terminal, &[])?;
         let InstallOutcome::NeedsAdoption(adoption) = outcome else {
@@ -2799,8 +2910,8 @@ pub(crate) mod tests {
         let grants = Grants::read(&paths.grants())?;
         assert!(!grants.has_entry(&old_key));
         assert!(grants.has_entry(&target_key));
+        assert!(!grants.has_active_grants(&target_key));
         let now = Utc::now();
-        // Re-keyed grants still carry the old module_sha256, so they are inert under the new hash.
         assert!(!grants.is_granted(&adopted, "settings", now));
         assert!(!grants.is_granted(&adopted, "storage", now));
         assert!(!grants.is_granted(&adopted, "net", now));

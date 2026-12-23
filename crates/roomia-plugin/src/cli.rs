@@ -13,7 +13,7 @@ use clap::Subcommand;
 
 use crate::{
     approval::{Approver, Decision},
-    broker, export,
+    export,
     grants::{self, By},
     install::{self, AdoptionInfo, InstallOutcome, OriginDisplay, Package, Paths},
     market::{
@@ -59,14 +59,17 @@ pub enum SecretAction {
 }
 
 pub fn execute(action: Action) -> Result<()> {
-    let paths = Paths::user()?;
+    execute_in(action, &Paths::user()?)
+}
+
+fn execute_in(action: Action, paths: &Paths) -> Result<()> {
     match action {
         Action::Install { source } => {
             require_terminal()?;
             let package = Package::open(&source)?;
             if let Some(dir) = install_interactive(
                 package,
-                &paths,
+                paths,
                 &mut io::stdin().lock(),
                 &mut io::stderr().lock(),
             )? {
@@ -74,7 +77,7 @@ pub fn execute(action: Action) -> Result<()> {
             }
         }
         Action::List => {
-            for plugin in install::list(&paths)? {
+            for plugin in install::list(paths)? {
                 println!("{}\t{}\t{:?}", plugin.id, plugin.version, plugin.name);
             }
         }
@@ -86,7 +89,7 @@ pub fn execute(action: Action) -> Result<()> {
                 yes || io::stdin().is_terminal(),
             )?;
             if remove_interactive(
-                &paths,
+                paths,
                 &id,
                 yes,
                 &mut io::stdin().lock(),
@@ -97,11 +100,11 @@ pub fn execute(action: Action) -> Result<()> {
         }
         Action::Export { id } => {
             let file = format!("{id}.tar.gz");
-            export::export(&paths, &id, Path::new(&file))?;
+            export::export(paths, &id, Path::new(&file))?;
             println!("{file}");
         }
         Action::Settings { id, print_defaults } => {
-            let (_, manifest) = broker::installed(&paths.plugins, &id)?;
+            let (_, manifest) = install::current(paths, &id)?;
             if print_defaults {
                 print!("{}", settings::print_defaults(&manifest)?);
             } else {
@@ -115,7 +118,7 @@ pub fn execute(action: Action) -> Result<()> {
                 env::var_os("ROOMIA_ROLE").is_none(),
                 "setting plugin secrets requires a user outside a Roomia call"
             );
-            let (_, manifest) = broker::installed(&paths.plugins, &id)?;
+            let (_, manifest) = install::current(paths, &id)?;
             secrets::Entry::new(&manifest, &name)?.set_from_stdin()?;
         }
     }
@@ -700,7 +703,10 @@ fn ask_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::install::tests::{COMMIT, archive, folder};
+    use crate::{
+        broker,
+        install::tests::{COMMIT, archive, folder, interrupted_adoption},
+    };
     use clap::Parser;
 
     #[derive(Parser)]
@@ -1107,6 +1113,34 @@ mod tests {
         assert!(text.contains(&secrets::service(&key)), "{text}");
         assert!(!paths.plugins.join("hello").exists());
         assert!(!paths.storage.join(&key).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn settings_finishes_an_interrupted_adoption_or_stops_without_writing() -> Result<()> {
+        let settings = || Action::Settings {
+            id: "hello".into(),
+            print_defaults: false,
+        };
+        let fixture = interrupted_adoption()?;
+        let paths = &fixture.paths;
+        let old = paths.config.join(format!("{}.toml", fixture.old_key));
+        let new = paths.config.join(format!("{}.toml", fixture.new_key));
+
+        // The replay refuses when both keys have a settings file. Neither is touched.
+        std::fs::write(&old, "interval = 1\n")?;
+        std::fs::write(&new, "interval = 2\n")?;
+        let error = format!("{:#}", execute_in(settings(), paths).unwrap_err());
+        assert!(error.contains("interrupted plugin adoption"), "{error}");
+        assert_eq!(std::fs::read_to_string(&old)?, "interval = 1\n");
+        assert_eq!(std::fs::read_to_string(&new)?, "interval = 2\n");
+
+        std::fs::remove_file(&old)?;
+        std::fs::remove_file(&new)?;
+        execute_in(settings(), paths)?;
+        assert!(new.is_file());
+        assert!(!old.exists());
+        assert_eq!(install::list(paths)?.len(), 1);
         Ok(())
     }
 

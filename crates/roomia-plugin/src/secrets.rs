@@ -420,24 +420,68 @@ mod backend {
         let output = child
             .wait_with_output()
             .context("reading the system keyring listing")?;
-        // The listing can carry secret values next to the attributes.
+        // The listing carries the secret values: neither stream is kept or put in an error.
         let stdout = Zeroizing::new(output.stdout);
+        let stderr = Zeroizing::new(output.stderr);
         if output.status.success() {
-            return Ok(parse_search(&stdout, service));
+            return parse_search(&stdout, &stderr, service);
         }
         // `secret-tool search` exits 1 without any output when nothing matches. A message
         // means the keyring itself failed, which must not read as "no secrets".
         ensure!(
-            stdout.is_empty() && output.stderr.is_empty(),
+            stdout.is_empty() && stderr.is_empty(),
             "the system keyring search failed"
         );
         Ok(Vec::new())
     }
 
-    /// Entry names from `secret-tool search --all` output: items start with a `[/path]` line
-    /// and carry `attribute.service = ...` and `attribute.name = ...` lines. Only items whose
-    /// service attribute equals `service` count, and nothing else in the text is read.
-    pub(super) fn parse_search(output: &[u8], service: &str) -> Vec<String> {
+    /// Entry names from the output of `secret-tool search --all service SERVICE`. It prints the
+    /// `[/path]` header, label, secret value and dates of each item on stdout, and its
+    /// `attribute.KEY = VALUE` lines on stderr. Stdout is searched for names only when stderr
+    /// has none, so text inside a secret value is not taken for a name. Items without any
+    /// readable name are an error: they must not read as "no secrets".
+    pub(super) fn parse_search(stdout: &[u8], stderr: &[u8], service: &str) -> Result<Vec<String>> {
+        let mut names = attribute_names(stderr, service)?;
+        if names.is_empty() {
+            names = item_names(stdout, service);
+        }
+        let found = stdout
+            .split(|byte| *byte == b'\n')
+            .any(|line| line.starts_with(b"[/"));
+        ensure!(
+            !found || !names.is_empty(),
+            "the system keyring found secret entries but their names could not be read"
+        );
+        Ok(names)
+    }
+
+    /// Names from the attribute lines on stderr. Nothing there separates the items, but the
+    /// search matched the service exactly, so every name belongs to it. Another service means
+    /// the search did something else, and no name can be trusted.
+    fn attribute_names(stderr: &[u8], service: &str) -> Result<Vec<String>> {
+        let mut names = BTreeSet::new();
+        for line in stderr.split(|byte| *byte == b'\n') {
+            let Ok(line) = std::str::from_utf8(line) else {
+                continue;
+            };
+            let line = line.trim_end_matches('\r');
+            if let Some(found) = line.strip_prefix("attribute.service = ") {
+                ensure!(
+                    found == service,
+                    "the system keyring listed entries of another service"
+                );
+            } else if let Some(name) = line.strip_prefix("attribute.name = ")
+                && !name.is_empty()
+            {
+                names.insert(name.to_owned());
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    /// Names from a listing that has the attributes under each `[/path]` header. Only items
+    /// whose service attribute equals `service` count, and nothing else in the text is read.
+    fn item_names(output: &[u8], service: &str) -> Vec<String> {
         type Item<'a> = (Option<&'a str>, Option<&'a str>);
         fn keep(item: Item<'_>, service: &str, names: &mut BTreeSet<String>) {
             if let (Some(found), Some(name)) = item
@@ -953,7 +997,46 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn search_output_is_read_for_the_exact_service_and_only_for_names() {
+    fn names_are_read_from_the_attribute_lines_secret_tool_prints_on_stderr() -> Result<()> {
+        const SERVICE: &str = "roomia-plugin-hello";
+        // The second value holds text that looks like attribute lines of another entry.
+        let stdout = b"[/org/freedesktop/secrets/collection/login/1]\n\
+label = roomia-plugin-hello\n\
+secret = hunter2\n\
+created = 2026-12-20 10:00:00\n\
+modified = 2026-12-20 10:00:00\n\
+schema = org.freedesktop.Secret.Generic\n\
+[/org/freedesktop/secrets/collection/login/2]\n\
+label = roomia-plugin-hello\n\
+secret = first\n\
+attribute.service = roomia-plugin-hello\n\
+attribute.name = hunter3\n\
+created = 2026-12-20 10:00:00\n\
+modified = 2026-12-20 10:00:00\n\
+schema = org.freedesktop.Secret.Generic\n";
+        let stderr = b"attribute.service = roomia-plugin-hello\n\
+attribute.name = token\n\
+attribute.name = api_key\n\
+attribute.service = roomia-plugin-hello\n";
+        assert_eq!(
+            backend::parse_search(stdout, stderr, SERVICE)?,
+            ["api_key", "token"]
+        );
+        assert!(backend::parse_search(b"", b"", SERVICE)?.is_empty());
+
+        // Entries without a readable name, or of another service, are errors without values.
+        let unnamed = b"[/org/freedesktop/secrets/collection/login/1]\nsecret = hunter2\n";
+        let other = b"attribute.service = roomia-plugin-hello-world\nattribute.name = api_key\n";
+        for stderr in [&b""[..], b"attribute.service = roomia-plugin-hello\n", other] {
+            let error = backend::parse_search(unnamed, stderr, SERVICE).unwrap_err();
+            assert!(!format!("{error:#}").contains("hunter"), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attributes_on_stdout_are_read_for_the_exact_service_and_only_for_names() -> Result<()> {
         let output = b"[/org/freedesktop/secrets/collection/login/1]\n\
 label = roomia-plugin-hello\n\
 secret = hunter2\n\
@@ -968,10 +1051,10 @@ attribute.service = roomia-plugin-hello-world\n\
 attribute.service = roomia-plugin-hello\r\n\
 attribute.name = token\r\n";
         assert_eq!(
-            backend::parse_search(output, "roomia-plugin-hello"),
+            backend::parse_search(output, b"", "roomia-plugin-hello")?,
             ["api_key", "token"]
         );
-        assert!(backend::parse_search(b"", "roomia-plugin-hello").is_empty());
+        Ok(())
     }
 
     #[test]

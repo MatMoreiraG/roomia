@@ -873,11 +873,13 @@ pub struct Refreshed {
     pub quarantined: Vec<(String, String)>,
     /// Why the grants of banned plugins could not be removed.
     pub quarantine_error: Option<String>,
+    /// Why the leases of the other installed plugins could not be renewed.
+    pub renew_error: Option<String>,
 }
 
-/// Fetch the three feeds, keep the verified copies and remove the grants of installed
-/// plugins that the revocation list bans. A feed that fails keeps its cached copy on screen
-/// with the error beside it.
+/// Fetch the three feeds, keep the verified copies, remove the grants of installed plugins
+/// that the revocation list bans and renew the lease of the others. A feed that fails keeps
+/// its cached copy on screen with the error beside it.
 pub fn refresh_market(
     paths: &Paths,
     config: &Config<'_>,
@@ -898,6 +900,7 @@ pub fn refresh_market(
                 market,
                 quarantined: Vec::new(),
                 quarantine_error: None,
+                renew_error: None,
             };
         }
     };
@@ -923,10 +926,17 @@ pub fn refresh_market(
         },
         Err(_) => (Vec::new(), None),
     };
+    // Only a list fetched and verified just now counts as a check. Banned plugins are skipped.
+    let renew_error = report.revoked.as_ref().ok().and_then(|list| {
+        client::renew_installed(paths, list, now)
+            .err()
+            .map(|error| format!("{error:#}"))
+    });
     Refreshed {
         market,
         quarantined,
         quarantine_error,
+        renew_error,
     }
 }
 
@@ -976,7 +986,7 @@ pub fn run_installed(
 ) -> Result<()> {
     require_person()?;
     let paths = Paths::user()?;
-    let (dir, manifest) = broker::installed(&paths.plugins, id)?;
+    let (dir, manifest) = install::current(&paths, id)?;
     let host = plugin_host(roomia)?;
     let log_dir = broker::default_log_dir().context(words::no_activity_log())?;
     let room = room
@@ -1070,7 +1080,7 @@ pub fn set_permission(
     );
     if enabled {
         let (dir, current) =
-            broker::installed(&paths.plugins, &shown.id).context(words::read_installed_plugin())?;
+            install::current(paths, &shown.id).context(words::read_installed_plugin())?;
         ensure!(
             current.version == shown.version
                 && current.origin() == shown.origin()
@@ -1629,6 +1639,43 @@ folders = ["docs"]
             revoked_notice(&done.quarantined).as_deref(),
             Some("Revoked in the marketplace: test-plugin. All their grants were removed.")
         );
+    }
+
+    #[test]
+    fn a_refresh_renews_the_lease_of_an_installed_plugin_that_is_not_revoked() {
+        let (_root, paths) = installed_plugin();
+        let now = Utc::now();
+        let old = now - chrono::TimeDelta::days(10);
+        let manifest = read_rows(&paths, old).unwrap().remove(0).manifest;
+        for permission in ["net", "settings"] {
+            set_permission(&paths, &manifest, permission, true, old).unwrap();
+        }
+        let granted = |row: &PluginRow| {
+            row.permissions
+                .iter()
+                .filter(|permission| permission.granted)
+                .map(|permission| permission.name.clone())
+                .collect::<Vec<_>>()
+        };
+        // The expired lease turns off the dangerous permission only.
+        let before = read_rows(&paths, now).unwrap().remove(0);
+        assert!(before.lease_expired);
+        assert_eq!(granted(&before), ["settings"]);
+
+        let (dir, keys) = (paths.market(), test_keys());
+        let server = Server::default();
+        // Without a verified revocation list nothing is renewed.
+        server.offline.set(true);
+        refresh_market(&paths, &config(&keys, &dir), &server, now);
+        assert!(read_rows(&paths, now).unwrap()[0].lease_expired);
+
+        server.offline.set(false);
+        server.publish(now, "nobody");
+        let done = refresh_market(&paths, &config(&keys, &dir), &server, now);
+        assert_eq!(done.renew_error, None);
+        let after = read_rows(&paths, now).unwrap().remove(0);
+        assert!(!after.lease_expired);
+        assert_eq!(granted(&after), ["net", "settings"]);
     }
 
     #[test]
