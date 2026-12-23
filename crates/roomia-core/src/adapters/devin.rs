@@ -288,6 +288,20 @@ pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
             dirs.push(dir);
         }
     }
+    // Devin loads plugins from `cli/plugins_cache` outside the sandbox too, so the folder must
+    // exist for the sandbox to bind it read-only (see `STATE_CODE`).
+    let mut data = crate::platform::moved_state(&home, &[("XDG_DATA_HOME", "devin")])?;
+    data.push(home.join(".local/share/devin"));
+    for dir in data {
+        crate::platform::make_missing(&dir, &["cli"])?;
+        let cli = dir.join("cli");
+        ensure!(
+            fs::symlink_metadata(&cli)?.is_dir(),
+            "Devin sandbox path must be a directory: {}",
+            cli.display()
+        );
+        crate::platform::make_missing(&cli, &["plugins_cache"])?;
+    }
     Ok(dirs)
 }
 
@@ -807,6 +821,7 @@ mod tests {
         let dirs = state_dirs(home.path())?;
         let base = roomia_platform::fs::canonicalize(home.path())?;
         assert_eq!(dirs, [base.join(".local/share/devin")]);
+        assert!(dirs[0].join("cli/plugins_cache").is_dir());
         fs::create_dir_all(home.path().join(".config/devin"))?;
         assert_eq!(
             state_dirs(home.path())?,

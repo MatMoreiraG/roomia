@@ -172,7 +172,9 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
         .map_err(|error| program_folders::refusal_or(error, &roomwrap, workspace, policy.role))?;
     // Last, so no writable rule uncovers them.
     let state = super::program_mounts(policy.cli, program, &writable)?;
-    for dir in &state.read_only {
+    // Its rules go by path, with no mount point to stop a rename, so a folder that holds the
+    // program and state (`pinned`) stays read-only whole.
+    for dir in state.pinned.iter().chain(&state.read_only) {
         mounts.bind("--ro-bind", dir);
     }
     for dir in &state.private {

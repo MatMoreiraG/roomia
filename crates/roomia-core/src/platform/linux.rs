@@ -182,17 +182,22 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     program: &Command,
     writable_dirs: W,
 ) -> Result<impl FnOnce(Command) -> Command + use<W>> {
-    let writable = writable_dirs().map_err(|error| {
+    let mut writable = writable_dirs().map_err(|error| {
         let error = super::refused(error);
         program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
     })?;
+    let state = state_mounts(policy, program, &writable).map_err(|error| {
+        program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
+    })?;
+    // Bound with the state folders they are in, so before every mount that protects something.
+    writable.extend(state.pinned.iter().cloned());
     let (home_dir, home_mode) = (home.home, home.mode);
     let mut mounts =
         sandbox_command(room, workspace, policy, home, &writable).map_err(|error| {
             program_folders::refusal_or(error, Path::new(BWRAP), workspace, policy.role)
         })?;
     let sockets = super::keyring::bus_sockets();
-    last_mounts(&mut mounts, policy, program, &writable, sockets)?;
+    last_mounts(&mut mounts, &state, sockets)?;
     // `git_hooks` makes git ignore the user's config for a role without an unrestricted shell,
     // and a role without network must not get one through the gate.
     let (copies, gate, gated_urls) = match (home_mode, policy.role) {
@@ -248,27 +253,34 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     })
 }
 
+/// What to bind over the CLI's `writable` state to keep its code safe.
+fn state_mounts(
+    policy: SandboxPolicy<'_>,
+    program: &Command,
+    writable: &[PathBuf],
+) -> Result<super::StateMounts> {
+    // With the whole root writable, the provider's own sandbox keeps the CLI in check, and
+    // these would only stop its own writes.
+    if native_workspace(policy) {
+        return Ok(super::StateMounts::default());
+    }
+    super::program_mounts(policy.cli, program, writable)
+}
+
 /// The mounts that come last, so no writable bind uncovers what they protect: the CLI's own code
 /// and, after it, the session bus `sockets`.
 fn last_mounts(
     mounts: &mut Command,
-    policy: SandboxPolicy<'_>,
-    program: &Command,
-    writable: &[PathBuf],
+    state: &super::StateMounts,
     sockets: Vec<PathBuf>,
 ) -> Result<()> {
-    // With the whole root writable, the provider's own sandbox keeps the CLI in check, and
-    // these would only stop its own writes.
-    if !native_workspace(policy) {
-        let state = super::program_mounts(policy.cli, program, writable)?;
-        for dir in &state.read_only {
-            valid_mount(dir)?;
-            mounts.arg("--ro-bind").arg(dir).arg(dir);
-        }
-        for dir in &state.private {
-            valid_mount(dir)?;
-            mounts.args(["--perms", "0700", "--tmpfs"]).arg(dir);
-        }
+    for dir in &state.read_only {
+        valid_mount(dir)?;
+        mounts.arg("--ro-bind").arg(dir).arg(dir);
+    }
+    for dir in &state.private {
+        valid_mount(dir)?;
+        mounts.args(["--perms", "0700", "--tmpfs"]).arg(dir);
     }
     mount_hidden(mounts, &bus_masks(sockets));
     Ok(())
@@ -2544,13 +2556,8 @@ mod tests {
         let bus = workspace.join("bus");
         let in_run = [RUN, VAR_RUN].map(|run| Path::new(run).join("user/1000/bus"));
         let sockets = in_run.iter().chain([&bus]).cloned().collect();
-        last_mounts(
-            &mut wrapper,
-            policy,
-            &Command::new(&program),
-            &writable,
-            sockets,
-        )?;
+        let state = state_mounts(policy, &Command::new(&program), &writable)?;
+        last_mounts(&mut wrapper, &state, sockets)?;
 
         assert_eq!(mount_of(&wrapper, &bin), Some(OsStr::new("--ro-bind")));
         let args: Vec<_> = wrapper.get_args().collect();
@@ -3957,14 +3964,16 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
             return Ok(());
         }
         let home = crate::sandbox_fixture_dir()?;
-        // Cursor's layout: PATH's ~/.local/bin/agent links to ~/.grok/downloads/agent-host-…,
-        // with its runtime beside it and its sessions in ~/.grok.
+        // Cursor's layout: PATH's ~/.local/bin/agent links to ~/.grok/bin/agent-host, and that to
+        // ../downloads/agent-host-…, with its runtime beside it, its sessions in ~/.grok and its
+        // background service's lock in ~/.grok/agent-host.
         let grok = home.path().join(".grok");
         let downloads = grok.join("downloads");
         let bin = home.path().join(".local/bin");
-        for dir in [&downloads, &grok.join("runtime"), &bin] {
-            fs::create_dir_all(dir)?;
+        for dir in ["downloads", "runtime", "bin", "agent-host"] {
+            fs::create_dir_all(grok.join(dir))?;
         }
+        fs::create_dir_all(&bin)?;
         let agent = downloads.join("agent-host-2");
         fs::write(
             &agent,
@@ -3972,10 +3981,14 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
              if (echo pwned >> \"$real\") 2>/dev/null; then exit 1; fi\n\
              if (: > \"$(dirname \"$real\")/planted\") 2>/dev/null; then exit 2; fi\n\
              if (: > \"$(dirname \"$real\")/../runtime/planted\") 2>/dev/null; then exit 3; fi\n\
+             if (: > \"$(dirname \"$real\")/../bin/planted\") 2>/dev/null; then exit 4; fi\n\
+             echo lock > \"$(dirname \"$real\")/../agent-host/daemon.lock\"\n\
              echo session > \"$(dirname \"$real\")/../session\"\n",
         )?;
         crate::make_test_program(&agent)?;
-        std::os::unix::fs::symlink(&agent, bin.join("agent"))?;
+        let link = grok.join("bin/agent-host");
+        std::os::unix::fs::symlink("../downloads/agent-host-2", &link)?;
+        std::os::unix::fs::symlink(&link, bin.join("agent"))?;
         let script = fs::read_to_string(&agent)?;
         let workspace = home.path().join("project");
         let room = workspace.join(".roomia");
@@ -4013,7 +4026,109 @@ test "$(secret-tool lookup service roomia-test)" = other-secret
         assert_eq!(fs::read_to_string(&agent)?, script);
         assert!(!downloads.join("planted").exists());
         assert!(!grok.join("runtime/planted").exists());
+        assert!(!grok.join("bin/planted").exists());
+        let lock = grok.join("agent-host/daemon.lock");
+        assert_eq!(fs::read_to_string(lock)?, "lock\n");
         assert_eq!(fs::read_to_string(grok.join("session"))?, "session\n");
+        Ok(())
+    }
+
+    /// #341: Devin's program and the state it writes share `~/.local/share/devin/cli`. The state
+    /// is writable, the program and the plugins are not, and `cli` can't be swapped for another.
+    #[test]
+    fn devin_writes_its_state_beside_its_read_only_program() -> Result<()> {
+        let home = crate::sandbox_fixture_dir()?;
+        let base = roomia_platform::fs::canonicalize(home.path())?;
+        let data = base.join(".local/share/devin");
+        let cli = data.join("cli");
+        let (versions, plugins) = (cli.join("_versions"), cli.join("plugins_cache"));
+        let bin = base.join(".local/bin");
+        let workspace = base.join("project");
+        let room = workspace.join(".roomia");
+        for dir in [&versions.join("1/bin"), &cli.join("logs"), &bin, &room] {
+            fs::create_dir_all(dir)?;
+        }
+        // The adapter makes the missing plugin folder.
+        assert_eq!(
+            crate::adapters::devin::state_dirs(&base)?,
+            std::slice::from_ref(&data)
+        );
+        let program = versions.join("1/bin/devin");
+        fs::write(
+            &program,
+            "#!/bin/sh\nset -e\nreal=$(readlink -f \"$0\")\ncli=${real%/_versions/*}\n\
+             echo log > \"$cli/logs/today\"\n\
+             mkdir \"$cli/locks\"\necho lock > \"$cli/locks/session\"\n\
+             if (: > \"$cli/_versions/planted\") 2>/dev/null; then exit 1; fi\n\
+             if mv \"$cli/_versions\" \"$cli/old\" 2>/dev/null; then exit 2; fi\n\
+             if mv \"$cli\" \"$cli-old\" 2>/dev/null; then exit 3; fi\n\
+             if (: > \"$cli/plugins_cache/planted\") 2>/dev/null; then exit 4; fi\n",
+        )?;
+        crate::make_test_program(&program)?;
+        std::os::unix::fs::symlink("1", versions.join("current"))?;
+        std::os::unix::fs::symlink(versions.join("current/bin/devin"), bin.join("devin"))?;
+        let routing = room.join("routing.toml");
+        fs::write(&routing, "")?;
+        let policy = SandboxPolicy {
+            routing: &routing,
+            role: None,
+            hooks: None,
+            native: false,
+            keyring: false,
+            cli: Some("devin"),
+        };
+        let mounts = || HomeMounts {
+            home: &base,
+            mode: SandboxHome::Real,
+            hide: &[],
+        };
+        let mut cmd = Command::new("devin");
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+
+        // The arguments: state folder and `cli` writable, then program and plugins read-only.
+        let mut writable = vec![data.clone()];
+        let state = state_mounts(policy, &cmd, &writable)?;
+        writable.extend(state.pinned.iter().cloned());
+        let mut wrapper = sandbox_command(&room, &workspace, policy, mounts(), &writable)?;
+        last_mounts(&mut wrapper, &state, Vec::new())?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        let below: Vec<_> = args
+            .windows(3)
+            .filter(|mount| Path::new(mount[2]).starts_with(&data) && mount[1] == mount[2])
+            .map(|mount| (mount[0], Path::new(mount[2])))
+            .collect();
+        assert_eq!(
+            below,
+            [
+                (OsStr::new("--bind"), data.as_path()),
+                (OsStr::new("--bind"), cli.as_path()),
+                (OsStr::new("--ro-bind"), versions.as_path()),
+                (OsStr::new("--ro-bind"), plugins.as_path()),
+            ]
+        );
+
+        let userns = Command::new(BWRAP)
+            .args(["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !userns {
+            eprintln!("skipping the run: bubblewrap cannot create user namespaces here");
+            return Ok(());
+        }
+        let wrap = prepare_sandbox(&room, &workspace, policy, mounts(), &cmd, || {
+            Ok(vec![data.clone()])
+        })?;
+        let output = wrap(cmd).output()?;
+        assert!(
+            output.status.success(),
+            "{:?} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(cli.join("logs/today"))?, "log\n");
+        assert_eq!(fs::read_to_string(cli.join("locks/session"))?, "lock\n");
+        assert!(!versions.join("planted").exists());
+        assert!(!plugins.join("planted").exists());
         Ok(())
     }
 
