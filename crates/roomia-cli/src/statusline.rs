@@ -322,10 +322,9 @@ fn stage(room: &Path, id: &str, status: Status) -> Option<Stage> {
     let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     match status {
         // The statuses in which core lets a provisional result be read.
-        Status::Running | Status::Waiting | Status::Merging => {
-            (record["provisional"].is_object() && record["stopping"] != true)
-                .then_some(Stage::Provisional)
-        }
+        Status::Running | Status::Waiting | Status::Merging => (record["provisional"].is_object()
+            && record["stopping"] != true)
+            .then_some(Stage::Provisional),
         Status::Done => matches!(
             record["merge"]["state"].as_str(),
             Some("accepted" | "accepted_unverified" | "landed_outside")

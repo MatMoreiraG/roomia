@@ -64,6 +64,8 @@ fn app_statusline_records_raw_input_and_saves_the_leaders_reading() -> Result<()
     )?;
     let report = json!({
         "cwd": home,
+        "session_id": "app-session",
+        "cost": {"total_api_duration_ms": 1200},
         "rate_limits": {"five_hour": {
             "used_percentage": 42, "resets_at": (now + TimeDelta::hours(4)).timestamp()
         }}
@@ -335,6 +337,8 @@ fn saves_the_leaders_quota_even_when_there_are_no_jobs() -> Result<()> {
     let seven = now + TimeDelta::days(6);
     let payload = serde_json::to_vec(&json!({
         "cwd":home,
+        "session_id":"leader-session",
+        "cost":{"total_api_duration_ms":1200},
         "rate_limits":{
             "five_hour":{"used_percentage":42,"resets_at":five.timestamp()},
             "seven_day":{"used_percentage":81,"resets_at":seven},
@@ -383,6 +387,8 @@ fn saves_the_leaders_quota_from_a_folder_without_a_room() -> Result<()> {
     fs::create_dir(&elsewhere)?;
     let payload = serde_json::to_vec(&json!({
         "workspace": {"project_dir": elsewhere}, "cwd": elsewhere,
+        "session_id": "elsewhere-session",
+        "cost": {"total_api_duration_ms": 1200},
         "rate_limits": {"five_hour": {
             "used_percentage": 37, "resets_at": (Utc::now() + TimeDelta::hours(2)).timestamp()
         }}
@@ -413,6 +419,8 @@ fn caches_claude_statusline_readings_per_account() -> Result<()> {
     let reading = |used| {
         serde_json::to_vec(&json!({
             "cwd": home,
+            "session_id": "account-session",
+            "cost": {"total_api_duration_ms": 1200},
             "rate_limits": {"five_hour": {
                 "used_percentage": used, "resets_at": reset
             }}
@@ -470,6 +478,8 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
     let reading = |used| {
         serde_json::to_vec(&json!({
             "cwd": home,
+            "session_id": "interactive-session",
+            "cost": {"total_api_duration_ms": 1200},
             "rate_limits": {"five_hour": {
                 "used_percentage": used, "resets_at": reset
             }}

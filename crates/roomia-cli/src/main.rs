@@ -4287,11 +4287,7 @@ fn approvals_do_not_answer_an_expired_or_unknown_request() {
     let (result, _) = answer_with(room, &"0".repeat(32), Answer::Approve, "y\n");
     let error = result.unwrap_err().to_string();
     assert!(error.contains("no approval request"), "{error}");
-    assert!(
-        answer_with(room, "../x", Answer::Approve, "y\n")
-            .0
-            .is_err()
-    );
+    assert!(answer_with(room, "../x", Answer::Approve, "y\n").0.is_err());
 }
 
 /// The child has no terminal, like an agent's shell, and no roomia variable, like a job that

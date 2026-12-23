@@ -1280,9 +1280,13 @@ impl Worktree {
             .as_ref()
             .and_then(|jobs| jobs.declared_access(&self.id));
         // `shared` holds the declared edits of hot files (`mod.rs`, `crates/NOTES.md`...).
-        let written = access
-            .iter()
-            .flat_map(|access| access.edit.iter().chain(&access.moved).chain(&access.shared));
+        let written = access.iter().flat_map(|access| {
+            access
+                .edit
+                .iter()
+                .chain(&access.moved)
+                .chain(&access.shared)
+        });
         for raw in written {
             let Ok(area) = crate::plan::Area::parse(&self.project, raw) else {
                 continue;

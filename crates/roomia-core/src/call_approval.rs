@@ -223,9 +223,9 @@ impl Request {
         let account = names.show(&self.account);
         let role = self.role.as_deref().unwrap_or("unknown");
         let why = match (self.kind, self.percent) {
-            (Kind::QuotaAsk, Some(percent)) => format!(
-                "This uses account {account} at {percent:.0}%, past its quota ask level."
-            ),
+            (Kind::QuotaAsk, Some(percent)) => {
+                format!("This uses account {account} at {percent:.0}%, past its quota ask level.")
+            }
             (Kind::QuotaAsk, None) => {
                 format!("This uses account {account} past its quota ask level.")
             }

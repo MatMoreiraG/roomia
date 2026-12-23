@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
@@ -17,6 +18,8 @@ use super::{
 };
 
 const CLAUDE_CACHE: &str = "claude-rate.json";
+const CLAUDE_STATUS_SESSIONS: &str = "claude-status-sessions.json";
+const MAX_STATUS_SESSIONS: usize = 64;
 
 pub(crate) fn claude_info(event: &Value) -> Option<&Value> {
     (event["type"] == "rate_limit_event" && event["rate_limit_info"].is_object())
@@ -102,18 +105,43 @@ fn save_claude_windows(path: &Path, windows: &[Option<ClaudeWindow>; 2]) -> Resu
     crate::room::atomic_write(path, &bytes)
 }
 
-/// Save a status line reading for the account whose config directory is `dir` (the primary's
-/// when `None`).
+/// Save a fresh status line reading for the account whose config directory is `dir` (the
+/// primary's when `None`). Returns whether a quota window changed.
 pub fn cache_claude_status(
     home: &Path,
     dir: Option<&Path>,
+    session_id: &str,
+    total_api_duration_ms: u64,
     limits: &Value,
     now: DateTime<Utc>,
-) -> Result<()> {
-    cache_claude_status_in(&claude_cache_dir(home, dir), limits, now)
+) -> Result<bool> {
+    cache_claude_status_in(
+        &claude_cache_dir(home, dir),
+        session_id,
+        total_api_duration_ms,
+        limits,
+        now,
+    )
 }
 
-fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> Result<()> {
+#[derive(Default, Deserialize, Serialize)]
+struct StatusSessions {
+    sessions: Vec<StatusSession>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StatusSession {
+    session_id: String,
+    total_api_duration_ms: u64,
+}
+
+fn cache_claude_status_in(
+    cache: &Path,
+    session_id: &str,
+    total_api_duration_ms: u64,
+    limits: &Value,
+    now: DateTime<Utc>,
+) -> Result<bool> {
     let readings = CLAUDE_WINDOWS.map(|(key, _)| {
         let usage = limits[key]["used_percentage"]
             .as_f64()
@@ -126,7 +154,7 @@ fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> R
         .iter()
         .all(|&(usage, reset)| usage.is_none() && reset.is_none())
     {
-        return Ok(());
+        return Ok(false);
     }
 
     fs::create_dir_all(cache)?;
@@ -134,26 +162,58 @@ fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> R
     // A status line can wait for the next refresh if another process owns the cache.
     if let Err(error) = lock.try_lock_file() {
         return match error {
-            std::fs::TryLockError::WouldBlock => Ok(()),
+            std::fs::TryLockError::WouldBlock => Ok(false),
             _ => Err(error.into()),
         };
     }
     let _guard = crate::state::UnlockOnDrop(lock);
     let path = cache.join(CLAUDE_CACHE);
+    let sessions_path = cache.join(CLAUDE_STATUS_SESSIONS);
+    let mut sessions = fs::read(&sessions_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<StatusSessions>(&bytes).ok())
+        .unwrap_or_default();
+    let (first_report, new_api_activity) = if let Some(index) = sessions
+        .sessions
+        .iter()
+        .position(|session| session.session_id == session_id)
+    {
+        let advanced = total_api_duration_ms > sessions.sessions[index].total_api_duration_ms;
+        if advanced {
+            let mut session = sessions.sessions.remove(index);
+            session.total_api_duration_ms = total_api_duration_ms;
+            sessions.sessions.push(session);
+        }
+        (false, advanced)
+    } else {
+        if sessions.sessions.len() >= MAX_STATUS_SESSIONS {
+            let remove = sessions.sessions.len() + 1 - MAX_STATUS_SESSIONS;
+            sessions.sessions.drain(..remove);
+        }
+        sessions.sessions.push(StatusSession {
+            session_id: session_id.to_owned(),
+            total_api_duration_ms,
+        });
+        (true, false)
+    };
+    if first_report || new_api_activity {
+        crate::room::atomic_write(&sessions_path, &serde_json::to_vec(&sessions)?)?;
+    }
+
     let mut windows = claude_windows(&path);
     let mut changed = false;
     for (window, (usage, reset)) in windows.iter_mut().zip(readings) {
         if usage.is_none() && reset.is_none() {
             continue;
         }
+        // A first report establishes this session's activity counter, but cannot prove that its
+        // last API response is newer than an existing reading. It may only seed an empty window.
+        if !new_api_activity && (!first_report || window.is_some()) {
+            continue;
+        }
         if window.as_ref().is_some_and(|old| {
-            old.observed.is_some_and(|observed| {
-                let age = now - observed;
-                age < chrono::TimeDelta::zero()
-                    || (age < chrono::TimeDelta::seconds(60)
-                        && old.data["utilization"].as_f64() == usage
-                        && timestamp(&old.data["resetsAt"]) == reset)
-            })
+            old.observed
+                .is_some_and(|observed| now - observed < chrono::TimeDelta::zero())
         }) {
             continue;
         }
@@ -166,7 +226,7 @@ fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> R
     if changed {
         save_claude_windows(&path, &windows)?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 pub fn read_claude(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
@@ -253,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn status_cache_preserves_separate_windows_and_refreshes_after_a_minute() -> Result<()> {
+    fn status_cache_preserves_separate_windows_and_refreshes_after_api_activity() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cache = dir.path().join("cache");
         let room = dir.path().join("room");
@@ -264,13 +324,19 @@ mod tests {
             "five_hour": {"used_percentage": 42, "resets_at": five.timestamp()},
             "seven_day": {"used_percentage": 81, "resets_at": seven},
         });
-        cache_claude_status_in(&cache, &limits, now)?;
+        cache_claude_status_in(&cache, "session-a", 100, &limits, now)?;
         let initial = fs::read(cache.join(CLAUDE_CACHE))?;
         let within = now + chrono::TimeDelta::seconds(59);
-        cache_claude_status_in(&cache, &limits, within)?;
+        cache_claude_status_in(&cache, "session-a", 100, &limits, within)?;
         assert_eq!(fs::read(cache.join(CLAUDE_CACHE))?, initial);
         let minute = now + chrono::TimeDelta::seconds(60);
-        cache_claude_status_in(&cache, &json!({"five_hour":limits["five_hour"]}), minute)?;
+        cache_claude_status_in(
+            &cache,
+            "session-a",
+            101,
+            &json!({"five_hour":limits["five_hour"]}),
+            minute,
+        )?;
         let quota = read_claude_cached(&cache, &room, minute);
         assert_eq!(quota.windows[0].resets_at, Some(five));
         assert_eq!(quota.windows[0].read_at, Some(minute));
@@ -287,6 +353,78 @@ mod tests {
         let quota = read_claude_cached(&cache, &room, minute);
         assert_eq!(quota.windows[0].used, Reading::Exact(43.0));
         assert_eq!(quota.windows[1].used, Reading::Exact(81.0));
+        Ok(())
+    }
+
+    #[test]
+    fn idle_alternating_session_cannot_replace_a_newer_reading() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let room = dir.path().join("room");
+        let now = time("2026-12-01T07:00:00Z");
+        let reset = time("2026-12-04T09:00:00Z");
+        let limits = |used| json!({"seven_day": {"used_percentage": used, "resets_at": reset}});
+
+        cache_claude_status_in(&cache, "old-session", 100, &limits(97), now)?;
+        cache_claude_status_in(
+            &cache,
+            "new-session",
+            200,
+            &limits(0),
+            now + chrono::TimeDelta::seconds(1),
+        )?;
+        let quota = read_claude_cached(&cache, &room, now);
+        assert_eq!(quota.windows[0].used, Reading::Exact(97.0));
+
+        let fresh = now + chrono::TimeDelta::seconds(2);
+        cache_claude_status_in(&cache, "new-session", 201, &limits(0), fresh)?;
+        cache_claude_status_in(
+            &cache,
+            "old-session",
+            100,
+            &limits(97),
+            now + chrono::TimeDelta::seconds(3),
+        )?;
+        let quota = read_claude_cached(&cache, &room, now);
+        assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
+        assert_eq!(quota.windows[0].read_at, Some(fresh));
+        Ok(())
+    }
+
+    #[test]
+    fn new_api_activity_accepts_an_early_reset_with_the_same_reset_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let room = dir.path().join("room");
+        let now = time("2026-12-01T07:00:00Z");
+        let reset = time("2026-12-04T09:00:00Z");
+        let limits = |used| json!({"seven_day": {"used_percentage": used, "resets_at": reset}});
+
+        cache_claude_status_in(&cache, "session", 100, &limits(97), now)?;
+        let fresh = now + chrono::TimeDelta::seconds(1);
+        cache_claude_status_in(&cache, "session", 101, &limits(0), fresh)?;
+        let quota = read_claude_cached(&cache, &room, fresh);
+        assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
+        assert_eq!(quota.windows[0].resets_at, Some(reset));
+        assert_eq!(quota.windows[0].read_at, Some(fresh));
+        Ok(())
+    }
+
+    #[test]
+    fn status_session_history_is_bounded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let now = time("2026-12-01T07:00:00Z");
+        let limits = json!({"five_hour": {"used_percentage": 42}});
+
+        for index in 0..=MAX_STATUS_SESSIONS {
+            cache_claude_status_in(&cache, &format!("session-{index}"), 100, &limits, now)?;
+        }
+        let sessions: StatusSessions =
+            serde_json::from_slice(&fs::read(cache.join(CLAUDE_STATUS_SESSIONS))?)?;
+        assert_eq!(sessions.sessions.len(), MAX_STATUS_SESSIONS);
+        assert_eq!(sessions.sessions[0].session_id, "session-1");
+        assert_eq!(sessions.sessions.last().unwrap().session_id, "session-64");
         Ok(())
     }
 

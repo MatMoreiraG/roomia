@@ -37,9 +37,7 @@ fn command(status: CommandStatus) -> ChatKind {
 fn a_session_becomes_chat_items() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("session.jsonl");
-    let assistant = |uuid: &str, block: Value| {
-        json!({"type":"assistant","uuid":uuid,"message":{"id":"m1","content":[block]}})
-    };
+    let assistant = |uuid: &str, block: Value| json!({"type":"assistant","uuid":uuid,"message":{"id":"m1","content":[block]}});
     fs::write(
         &path,
         jsonl(&[
@@ -111,8 +109,10 @@ fn unknown_malformed_and_generated_records_are_skipped() -> anyhow::Result<()> {
 fn reads_appended_lines_from_the_offset() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("session.jsonl");
-    let call = jsonl(&[json!({"type":"assistant","uuid":"a","message":{"content":[
-        {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}})]);
+    let call = jsonl(
+        &[json!({"type":"assistant","uuid":"a","message":{"content":[
+        {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}})],
+    );
     let result = jsonl(&[json!({"type":"user","message":{"content":[
         {"type":"tool_result","tool_use_id":"t1","is_error":true}]}})]);
     let (head, tail) = result.split_at(20);
@@ -140,7 +140,11 @@ fn limits_a_call_and_skips_an_oversized_record() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("session.jsonl");
     let user = |content: String| json!({"type":"user","message":{"content":content}});
-    let text = jsonl(&[user("x".repeat(500)), user("one".into()), user("two".into())]);
+    let text = jsonl(&[
+        user("x".repeat(500)),
+        user("one".into()),
+        user("two".into()),
+    ]);
     fs::write(&path, &text)?;
     let mut state = ChatParseState::new("s");
     let first = read_limited(&path, &mut state, 0, 1, 100)?;
