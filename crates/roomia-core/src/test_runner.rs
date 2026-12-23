@@ -2302,6 +2302,7 @@ mod tests {
                 dir: room.join("admission"),
                 policy: admission::Policy::default(),
                 max_parallel: 0,
+                yields: false,
             }),
             ..opts(Duration::from_secs(10), false, 40)
         }

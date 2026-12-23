@@ -877,6 +877,7 @@ impl AdmissionPolicy {
             dir: room.join("admission"),
             policy: self.policy.clone(),
             max_parallel: self.max_parallel,
+            yields: false,
         })
     }
 }
