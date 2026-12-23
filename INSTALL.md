@@ -23,7 +23,7 @@ The shortest path on Ubuntu or Debian, reusing the README's commands. The full g
    ```bash
    git clone https://github.com/MatMoreiraG/roomia.git
    cd roomia
-   cargo build --release -p roomia-cli
+   cargo build --release -p roomia-cli -p roomia-plugin-host
    cargo build --release --manifest-path app/Cargo.toml   # optional: the desktop app
    ```
 
@@ -31,10 +31,11 @@ The shortest path on Ubuntu or Debian, reusing the README's commands. The full g
 
    ```bash
    install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 target/release/roomia-plugin-host ~/.local/bin/roomia-plugin-host
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH.
+   Skip the `roomia-app` line if you did not build the app. `~/.local/bin` must be on your PATH.
 
 5. Install and log in to at least one agent CLI, such as Claude Code or Codex.
 
@@ -104,15 +105,13 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    cargo build --release
    ```
 
-   The binary is `target/release/roomia`.
+   The binaries are `target/release/roomia` and `target/release/roomia-plugin-host`.
 
 5. Optional, for the desktop app: install its libraries. Not verified: CI only tests the Ubuntu package names, so this Arch list is an equivalent and has not been proven:
 
    ```sh
-   sudo pacman -S fontconfig freetype2 wayland libxcb libx11 libxkbcommon pkgconf
+   sudo pacman -S fontconfig freetype2 wayland libxcb libx11 libxkbcommon libxkbcommon-x11 pkgconf
    ```
-
-   Not verified: whether Arch's `libxkbcommon` package includes the x11 library the app links. If the build or start fails on it, run `pacman -Ql libxkbcommon | grep x11` and install whatever provides it.
 
    The app also needs a working Vulkan (or GL fallback) driver for your GPU. On Arch that is typically `vulkan-icd-loader` plus your vendor's driver (for example `mesa` with `vulkan-intel` or `vulkan-radeon`; these package names were not verified). The app reads the driver's manifests under `/usr/share/vulkan/icd.d` to pick the right GPU.
 
@@ -126,14 +125,15 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
 
    A package manager that builds this for you can set `ROOMIA_PACKAGE_MANAGER=NAME` (for example `pacman`) on the build; the About page's disabled Update button then says updates are handled by NAME instead of "Coming later" (`packaging/aur/NOTES.md`).
 
-7. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install both into the same folder:
+7. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install them into the same folder:
 
    ```sh
    install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 target/release/roomia-plugin-host ~/.local/bin/roomia-plugin-host
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` instead; cargo places it in `~/.cargo/bin`, which must be on your PATH too.
+   Skip the `roomia-app` line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` and `cargo install --path crates/roomia-plugin-host` instead; cargo places them in `~/.cargo/bin`, which must be on your PATH too.
 
 8. Check that it works:
 
@@ -193,7 +193,7 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    cargo build --release
    ```
 
-   The binary is `target/release/roomia`.
+   The binaries are `target/release/roomia` and `target/release/roomia-plugin-host`.
 
 6. Optional, for the desktop app: install its development libraries. This is the list CI installs on Ubuntu:
 
@@ -217,14 +217,15 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
 
    A package manager that builds this for you can set `ROOMIA_PACKAGE_MANAGER=NAME` (for example `apt`) on the build; the About page's disabled Update button then says updates are handled by NAME instead of "Coming later" (`packaging/aur/NOTES.md`).
 
-8. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install both into the same folder:
+8. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install them into the same folder:
 
    ```sh
    install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 target/release/roomia-plugin-host ~/.local/bin/roomia-plugin-host
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`; open a new login shell if the folder was just created); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` instead; cargo places it in `~/.cargo/bin`, which must be on your PATH too.
+   Skip the `roomia-app` line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`; open a new login shell if the folder was just created); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` and `cargo install --path crates/roomia-plugin-host` instead; cargo places them in `~/.cargo/bin`, which must be on your PATH too.
 
 9. Check that it works:
 
@@ -380,7 +381,6 @@ If a sandboxed call fails on Ubuntu with a bubblewrap error, roomia prints a hin
 
 Things this guide could not confirm from the code alone:
 
-- Whether Arch's `libxkbcommon` package includes the `libxkbcommon-x11` library the app links.
 - The Arch package list for the app and the Vulkan driver package names. Only the Ubuntu `-dev` list is confirmed by CI.
 - Whether Ubuntu 24.04's own `rustc` package is new enough. Use rustup.
 - Whether the `/etc/sysctl.d/` file name used above is read after every distro file that sets the same key.
