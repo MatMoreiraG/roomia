@@ -1,5 +1,7 @@
+#[cfg(test)]
+use std::fs;
 use std::{
-    env, fs,
+    env,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
     time::Duration,
@@ -1611,9 +1613,10 @@ fn repair_leader_history(room: &Room) -> Result<usize> {
     )
 }
 
-fn user_terminal() -> Result<fs::File> {
+fn user_terminal() -> Result<()> {
     human_command()?;
-    roomia_core::platform::user_terminal()
+    roomia_core::platform::user_terminal()?;
+    Ok(())
 }
 
 /// `roomia approvals`: what the app's approval card does, from a terminal (#348). Anyone may
@@ -1640,7 +1643,7 @@ fn approvals_command(
     let mut terminal = roomia_core::platform::user_terminal().context(
         "Only the user can answer an approval request, in their own terminal outside agent sessions",
     )?;
-    let mut input = io::BufReader::new(terminal.try_clone()?);
+    let mut input = io::BufReader::new(terminal.input);
     let rooms = approval_rooms(room_path, explicit_room)?;
     answer_approval(
         &rooms,
@@ -1649,7 +1652,7 @@ fn approvals_command(
         &names,
         &timeouts,
         &mut input,
-        &mut terminal,
+        &mut terminal.output,
     )
 }
 
@@ -4287,11 +4290,7 @@ fn approvals_do_not_answer_an_expired_or_unknown_request() {
     let (result, _) = answer_with(room, &"0".repeat(32), Answer::Approve, "y\n");
     let error = result.unwrap_err().to_string();
     assert!(error.contains("no approval request"), "{error}");
-    assert!(
-        answer_with(room, "../x", Answer::Approve, "y\n")
-            .0
-            .is_err()
-    );
+    assert!(answer_with(room, "../x", Answer::Approve, "y\n").0.is_err());
 }
 
 /// The child has no terminal, like an agent's shell, and no roomia variable, like a job that
