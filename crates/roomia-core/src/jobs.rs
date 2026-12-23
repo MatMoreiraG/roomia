@@ -23,7 +23,7 @@ use crate::{
     access::{FileWait, JobAccess},
     adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
     adapters::{agy, claude, codex, opencode},
-    call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
+    call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode, RoomPolicy},
     cost_summary::{self, Comparison},
     estimates::{Estimates, History, dirty_done},
     events,
@@ -247,6 +247,84 @@ pub struct LimitedConversation {
     pub conversation: Conversation,
 }
 
+/// Fixed, write-once timestamps for each stage of a job (#350 slice 1a). Each stage is recorded
+/// once when first reached and never moved; stages a job does not go through stay `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StageTimes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_started: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_finished: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_gate_finished: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_review: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_approved: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_merge_queue: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<DateTime<Utc>>,
+}
+
+impl StageTimes {
+    fn called(at: DateTime<Utc>) -> Self {
+        Self {
+            called: Some(at),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.called.is_none()
+            && self.agent_started.is_none()
+            && self.agent_finished.is_none()
+            && self.check_gate_finished.is_none()
+            && self.waiting_for_review.is_none()
+            && self.review_approved.is_none()
+            && self.entered_merge_queue.is_none()
+            && self.ended.is_none()
+    }
+
+    fn set_once(slot: &mut Option<DateTime<Utc>>, at: DateTime<Utc>) -> bool {
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(at);
+        true
+    }
+
+    fn record_agent_started(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.agent_started, at)
+    }
+
+    fn record_agent_finished(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.agent_finished, at)
+    }
+
+    fn record_check_gate_finished(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.check_gate_finished, at)
+    }
+
+    fn record_waiting_for_review(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.waiting_for_review, at)
+    }
+
+    fn record_review_approved(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.review_approved, at)
+    }
+
+    fn record_entered_merge_queue(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.entered_merge_queue, at)
+    }
+
+    fn record_ended(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.ended, at)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Job {
     id: String,
@@ -394,6 +472,10 @@ pub(crate) struct Job {
     merge_started: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_seconds: Option<f64>,
+    /// Fixed, write-once timestamps for each stage of the job (#350 slice 1a); `started` still
+    /// shifts past review and merge waits for runtime and estimate callers.
+    #[serde(default, skip_serializing_if = "StageTimes::is_empty")]
+    stages: StageTimes,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_retried: bool,
     /// Why roomia stopped the job at a limit (C13). Facts only.
@@ -798,6 +880,7 @@ impl Job {
     }
 
     fn running(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
+        let now = Utc::now();
         Self {
             id,
             chair: None,
@@ -820,7 +903,7 @@ impl Job {
             dismissed: None,
             chair_freed: None,
             task: task.into(),
-            started: Utc::now(),
+            started: now,
             finished: None,
             status: Status::Running,
             phase: None,
@@ -860,6 +943,7 @@ impl Job {
             merge: None,
             merge_started: None,
             merge_seconds: None,
+            stages: StageTimes::called(now),
             merge_retried: false,
             stop: None,
             work: None,
@@ -952,6 +1036,7 @@ impl Job {
         self.status = Status::Blocked;
         self.error = Some(REVISION_INTERRUPTED_ERROR.into());
         self.mark_finished(now);
+        self.stages.record_ended(now);
         self.plan = None;
         self.end_conversation();
     }
@@ -3303,6 +3388,7 @@ impl Jobs {
             merge: None,
             merge_started: None,
             merge_seconds: None,
+            stages: StageTimes::called(started),
             merge_retried: false,
             stop: None,
             work: None,
@@ -3739,11 +3825,12 @@ impl Jobs {
             }
             return Ok(());
         }
+        let now = Utc::now();
         if was_merging {
-            finish_merge_timing(&mut job);
+            finish_merge_timing_at(&mut job, now);
             self.restore_chair(&mut job);
         } else {
-            job.mark_finished(Utc::now());
+            job.mark_finished(now);
         }
         job.plan = None;
         let stop = run.as_ref().err().and_then(|error| stop_lesson(error));
@@ -3839,6 +3926,10 @@ impl Jobs {
         if job.status != Status::Done {
             job.end_conversation();
         }
+        if !was_merging && job.stages.agent_started.is_some() && job.status != Status::LimitHit {
+            job.stages.record_agent_finished(now);
+        }
+        job.stages.record_ended(now);
         self.note_overrun(&mut job);
         self.save(&job)?;
         self.note_completion_facts(&job, stop);
@@ -4127,9 +4218,11 @@ impl Jobs {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status.seated(), "job cancelled");
+        let now = Utc::now();
         job.status = Status::Running;
         job.waiting_on = None;
-        job.started = Utc::now();
+        job.started = now;
+        job.stages.record_agent_started(now);
         self.save(&job)
     }
 
@@ -4212,11 +4305,19 @@ impl Jobs {
         job.changes = changes;
         job.workspace_warning = workspace_warning;
         job.violation = violation;
+        job.stages.record_agent_finished(Utc::now());
         self.save(&job)
     }
 
     pub(crate) fn save_reply(&self, id: &str, text: &str) -> Result<()> {
-        atomic_write_private(&self.path(id, "md")?, text.as_bytes())
+        atomic_write_private(&self.path(id, "md")?, text.as_bytes())?;
+        let _lock = self.lock()?;
+        if let Ok(mut job) = self.read(id)
+            && job.stages.record_agent_finished(Utc::now())
+        {
+            self.save(&job)?;
+        }
+        Ok(())
     }
 
     /// The workspace paths the job's call declared (`paths` or its plan task's), used to
@@ -4391,8 +4492,10 @@ impl Jobs {
                     .map(|line| events::first_line(&line, 160));
             }
         }
+        let at = stop.at;
         job.stop = Some(stop);
         job.work = work;
+        job.stages.record_agent_finished(at);
         self.save(&job)
     }
 
@@ -4960,7 +5063,8 @@ impl Jobs {
         job.plan = None;
         job.phase = None;
         job.stale = false;
-        job.finished.get_or_insert_with(Utc::now);
+        let ended = *job.finished.get_or_insert_with(Utc::now);
+        job.stages.record_ended(ended);
         job.seen_at = None;
         job.end_conversation();
         if let Some(chair) = job.chair.take() {
@@ -5665,7 +5769,9 @@ impl Jobs {
         job.status = Status::Failed;
         self.restore_chair(&mut job);
         job.error = Some(CANCELLED_ERROR.into());
-        job.mark_finished(Utc::now());
+        let now = Utc::now();
+        job.mark_finished(now);
+        job.stages.record_ended(now);
         job.plan = None;
         // The reply to the cancel is the leader's confirmation: nothing is left to read.
         if leader {
@@ -5693,13 +5799,40 @@ impl Jobs {
     pub(crate) fn set_phase(&self, id: &str, phase: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
+        let mut changed = false;
         if matches!(job.status, Status::Running | Status::Merging)
             && job.phase.as_deref() != Some(phase)
         {
             job.phase = Some(phase.into());
+            changed = true;
+        }
+        if job.status == Status::Merging && job.stages.record_entered_merge_queue(Utc::now()) {
+            changed = true;
+        }
+        if changed {
             self.save(&job)?;
         }
         Ok(())
+    }
+
+    /// Whether `job` still needs leader review before it enters the merge queue.
+    fn needs_leader_review(&self, job: &Job, head: Option<&str>) -> bool {
+        let approved = job.reviews.last().is_some_and(|review| {
+            head.is_none_or(|head| review.commit == head)
+                && review
+                    .verdict
+                    .as_ref()
+                    .is_some_and(|verdict| verdict.action == ReviewAction::Approved)
+        });
+        if approved {
+            return false;
+        }
+        !job.reviews.is_empty()
+            || self
+                .0
+                .parent()
+                .and_then(|room| RoomPolicy::load(room).ok())
+                .is_some_and(|policy| policy.merge.review == ReviewMode::Leader)
     }
 
     /// Moves the job into the merge queue and frees its chair for queued jobs (#318).
@@ -5711,10 +5844,14 @@ impl Jobs {
             "{} is not running, so it cannot enter the merge queue",
             job.label()
         );
+        let now = Utc::now();
         job.waiting_on = None;
         job.status = Status::Merging;
         job.phase = Some("queued".into());
-        job.merge_started = Some(Utc::now());
+        job.merge_started = Some(now);
+        if !self.needs_leader_review(&job, None) {
+            job.stages.record_entered_merge_queue(now);
+        }
         job.yield_chair();
         self.save(&job)
     }
@@ -5781,6 +5918,7 @@ impl Jobs {
             verdict: None,
         });
         job.status = Status::Review;
+        job.stages.record_waiting_for_review(now);
         // A review waits for the leader, who may send it back: it holds its chair if it can.
         self.restore_chair(job);
         job.phase = Some(REVIEW_PHASE.into());
@@ -5898,6 +6036,7 @@ impl Jobs {
             review.receipt.as_deref() == Some(receipt),
             "supply the receipt from the current diff. {REVIEW_HINT}"
         );
+        let approved_at = verdict.at;
         review.receipt = None;
         review.verdict = Some(verdict);
         let now = Utc::now();
@@ -5907,6 +6046,8 @@ impl Jobs {
         job.merge_started = Some(now);
         job.status = Status::Merging;
         job.phase = Some("queued".into());
+        job.stages.record_review_approved(approved_at);
+        job.stages.record_entered_merge_queue(now);
         let assigned = assign(&mut job, &pending)?;
         job.birth = process_birth(job.pid);
         job.seen_at = None;
@@ -5967,9 +6108,11 @@ impl Jobs {
             .save_review(room, &review.base, &pending.head)?;
         review.commit = pending.head;
         review.receipt = None;
+        let rejected_at = verdict.at;
         job.error = Some(format!("Leader rejected the changes: {}", verdict.reason));
         review.verdict = Some(verdict);
         job.status = Status::Blocked;
+        job.stages.record_ended(rejected_at);
         job.phase = None;
         job.plan = None;
         job.seen_at = Some(Utc::now());
@@ -6119,6 +6262,7 @@ impl Jobs {
         review.requested = now;
         job.mark_finished(now);
         job.status = Status::Review;
+        job.stages.record_waiting_for_review(now);
         job.phase = Some(REVIEW_PHASE.into());
         job.file_wait = None;
         job.warnings
@@ -6340,6 +6484,9 @@ impl Jobs {
         next_vault_attempt(&mut job);
         job.status = Status::Merging;
         job.phase = Some("queued".into());
+        if !self.needs_leader_review(&job, Some(&pending.head)) {
+            job.stages.record_entered_merge_queue(now);
+        }
         job.pid = process::id();
         job.birth = process_birth(job.pid);
         job.error = None;
@@ -6356,11 +6503,18 @@ impl Jobs {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status.seated() && !job.stopping, "job cancelled");
+        let check_ran = result
+            .get("check")
+            .and_then(|check| check["state"].as_str())
+            .is_some_and(|state| state != "skipped");
         // The reply was already saved by the adapter.
         let object = result.as_object_mut().context("missing job result")?;
         object.remove("text");
         object.insert("id".into(), id.into());
         job.result = Some(result);
+        if check_ran {
+            job.stages.record_check_gate_finished(Utc::now());
+        }
         self.save(&job)
     }
 
@@ -6422,9 +6576,11 @@ impl Jobs {
     }
 
     fn complete_merge(&self, job: &mut Job, ok: bool, error: Option<String>) {
-        finish_merge_timing(job);
+        let now = Utc::now();
+        finish_merge_timing_at(job, now);
         job.plan = None;
         job.status = if ok { Status::Done } else { Status::Blocked };
+        job.stages.record_ended(now);
         self.restore_chair(job);
         job.error = (!ok).then(|| error.unwrap_or_else(|| "merge blocked".into()));
         self.note_overrun(job);
@@ -6476,7 +6632,8 @@ impl Jobs {
         job.plan = None;
         job.phase = None;
         job.stale = false;
-        job.finished.get_or_insert_with(Utc::now);
+        let ended = *job.finished.get_or_insert_with(Utc::now);
+        job.stages.record_ended(ended);
         job.seen_at = None;
         job.end_conversation();
         if let Some(chair) = job.chair.take() {
@@ -6795,6 +6952,7 @@ impl Jobs {
             "above_default_reasons": job.above_default_reasons,
             "parent_session": job.parent_session,
             "merge": job.merge, "merge_seconds": job.merge_seconds,
+            "stages": job.stages,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
         });
         if let Some(phase) = job.phase() {
@@ -6886,6 +7044,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     {
         job.status = Status::Done;
         job.finished = Some(finished);
+        job.stages.record_ended(finished);
         job.stale = true;
         changed = true;
     }
@@ -6893,6 +7052,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
         job.status = Status::Failed;
         job.error = Some(HANDOFF_EXPIRED_ERROR.into());
         job.mark_finished(now);
+        job.stages.record_ended(now);
         job.stale = true;
         changed = true;
     }
@@ -6908,6 +7068,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
             job.status = Status::Failed;
             job.error = Some("stale job: runner exited without recording a result".into());
             job.mark_finished(now);
+            job.stages.record_ended(now);
             job.plan = None;
             job.stale = true;
         }
@@ -6920,11 +7081,12 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
         job.status = Status::Blocked;
         job.error = Some(MERGE_INTERRUPTED_ERROR.into());
         finish_merge_timing_at(job, now);
+        job.stages.record_ended(now);
         job.plan = None;
         job.stale = true;
         changed = true;
     }
-    changed |= project_landed_outside(job, jobs_dir);
+    changed |= project_landed_outside(job, jobs_dir, now);
     changed
 }
 
@@ -6969,7 +7131,7 @@ fn apply_merge_result(job: &mut Job, outcome: &MergeOutcome, merge: &Value) -> R
 /// Issue 123: a blocked job whose merge did not land, but whose work the room branch now holds
 /// (`landed_outside::detect`, cached by the branch head), reads as done with a
 /// `landed_outside` merge outcome. Only jobs with a recorded job head are checked.
-fn project_landed_outside(job: &mut Job, jobs_dir: &Path) -> bool {
+fn project_landed_outside(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     if job.status != Status::Blocked || job.merge_landed() {
         return false;
     }
@@ -6997,6 +7159,7 @@ fn project_landed_outside(job: &mut Job, jobs_dir: &Path) -> bool {
     }
     job.merge = Some(merge);
     job.status = Status::Done;
+    job.stages.record_ended(now);
     job.error = None;
     job.stale = true;
     true
@@ -7011,10 +7174,6 @@ pub(crate) const MERGE_INTERRUPTED_ERROR: &str =
 /// `roomia merge retry` asks for a new leader review instead of landing it.
 const REVISION_INTERRUPTED_ERROR: &str = "revision interrupted: the process running the \
     send-back exited; run `roomia merge retry` to bring the checkout back to leader review";
-
-fn finish_merge_timing(job: &mut Job) {
-    finish_merge_timing_at(job, Utc::now());
-}
 
 fn finish_merge_timing_at(job: &mut Job, now: DateTime<Utc>) {
     job.mark_finished(now);
@@ -8437,6 +8596,7 @@ mod tests {
                 assert!(!projected.stopping);
                 if stale && !reply {
                     assert_eq!(projected.finished, Some(now));
+                    assert_eq!(projected.stages.ended, Some(now));
                     assert!(projected.waiting_on.is_none());
                     assert_eq!(
                         projected.started,
@@ -8457,9 +8617,11 @@ mod tests {
             if stale && !reply {
                 let finished = persisted.finished.context("missing stale finish time")?;
                 assert!((before_reconcile..=Utc::now()).contains(&finished));
+                assert_eq!(persisted.stages.ended, Some(finished));
                 // Each path uses its own clock reading for the same transition.
                 for projected in visible.iter_mut().chain(&mut unread) {
                     projected.finished = Some(finished);
+                    projected.stages.ended = Some(finished);
                     if status == Status::Waiting {
                         projected.started = finished;
                     }
@@ -11660,6 +11822,347 @@ mod tests {
         assert_eq!(job.status, Status::Failed);
         assert!(job.conversation.is_none());
         assert!(!job.holds_conversation_chair());
+        Ok(())
+    }
+
+    fn review_room(
+        temp: &tempfile::TempDir,
+    ) -> Result<(Room, crate::state::test_state::StateHome)> {
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        let state = crate::state::test_state::StateHome::set(dir.join("state"));
+        let project = dir.join("project");
+        fs::create_dir(&project)?;
+        let git = |args: &[&str]| -> Result<()> {
+            let out = crate::test_git(&project)
+                .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()?;
+            ensure!(out.status.success(), "git {args:?} failed");
+            Ok(())
+        };
+        fs::write(project.join(".gitignore"), ".roomia/\n")?;
+        fs::write(project.join("seed.txt"), "seed\n")?;
+        git(&["init", "--quiet", "--initial-branch=main"])?;
+        git(&["add", "--all"])?;
+        git(&["commit", "--quiet", "-m", "Start"])?;
+        fs::create_dir_all(project.join(".roomia"))?;
+        let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+        Ok((room, state))
+    }
+
+    fn pending_edit(room: &Room, id: &str, body: &str) -> Result<PendingMerge> {
+        let worktree = crate::workspace::Worktree::create(room, id)?;
+        fs::write(worktree.path.join("seed.txt"), body)?;
+        let head = worktree.seal(id, &[])?;
+        Ok(PendingMerge::new(worktree, head))
+    }
+
+    #[test]
+    fn stage_timestamps_record_every_stage_once_and_expose_them_in_view() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let id = "st001";
+
+        let mut job = Job::queued(
+            id.into(),
+            "codex",
+            &Config::default(),
+            "add timestamps",
+            process::id(),
+        );
+        let called = job.stages.called.context("called")?;
+        assert!(job.stages.agent_started.is_none());
+        assert!(job.stages.ended.is_none());
+        job.chair = Some(1);
+        job.status = Status::Running;
+        jobs.save(&job)?;
+
+        jobs.start_workspace_run(id)?;
+        let after_start = jobs.read(id)?;
+        let agent_started = after_start.stages.agent_started.context("agent_started")?;
+        assert_eq!(after_start.stages.called, Some(called));
+        assert!(agent_started >= called);
+        assert!(after_start.stages.agent_finished.is_none());
+
+        jobs.save_reply(id, "done")?;
+        let after_reply = jobs.read(id)?;
+        let agent_finished = after_reply
+            .stages
+            .agent_finished
+            .context("agent_finished")?;
+        assert!(agent_finished >= agent_started);
+        assert!(after_reply.stages.check_gate_finished.is_none());
+
+        jobs.save_merge_result(
+            id,
+            json!({"text": "done", "agent": "codex", "check": {"state": "passed"}}),
+        )?;
+        let after_check = jobs.read(id)?;
+        let check_gate_finished = after_check
+            .stages
+            .check_gate_finished
+            .context("check_gate_finished")?;
+        assert!(check_gate_finished >= agent_finished);
+
+        // Default room policy requires leader review, so `enter_merge` does not mark the merge
+        // queue entered before review approval.
+        jobs.enter_merge(id)?;
+        assert!(jobs.read(id)?.stages.entered_merge_queue.is_none());
+
+        let pending = pending_edit(&room, id, "edited\n")?;
+        assert!(jobs.request_merge_review(id, &pending, None)?);
+        let in_review = jobs.read(id)?;
+        let waiting_for_review = in_review
+            .stages
+            .waiting_for_review
+            .context("waiting_for_review")?;
+        assert!(waiting_for_review >= check_gate_finished);
+        assert!(in_review.stages.review_approved.is_none());
+        assert!(in_review.stages.entered_merge_queue.is_none());
+        assert!(in_review.stages.ended.is_none());
+
+        let diff = jobs.review_diff(&room, id)?;
+        let receipt = diff["receipt"].as_str().context("receipt")?;
+        let _ = jobs.approve_review(&room, id, receipt, "looks good")?;
+        let approved = jobs.read(id)?;
+        let review_approved = approved.stages.review_approved.context("review_approved")?;
+        let entered_merge_queue = approved
+            .stages
+            .entered_merge_queue
+            .context("entered_merge_queue")?;
+        assert!(review_approved >= waiting_for_review);
+        assert!(entered_merge_queue >= review_approved);
+        assert!(approved.stages.ended.is_none());
+
+        jobs.finish_merge(id, true, None)?;
+        let done = jobs.read(id)?;
+        let ended = done.stages.ended.context("ended")?;
+        assert!(ended >= entered_merge_queue);
+        assert_eq!(done.stages.called, Some(called));
+        assert_eq!(done.stages.agent_started, Some(agent_started));
+        assert_eq!(done.stages.agent_finished, Some(agent_finished));
+        assert_eq!(done.stages.check_gate_finished, Some(check_gate_finished));
+        assert_eq!(done.stages.waiting_for_review, Some(waiting_for_review));
+        assert_eq!(done.stages.review_approved, Some(review_approved));
+        assert_eq!(done.stages.entered_merge_queue, Some(entered_merge_queue));
+
+        let view = jobs.view(&done, 100)?;
+        assert_eq!(view["stages"]["called"], json!(called));
+        assert_eq!(view["stages"]["agent_started"], json!(agent_started));
+        assert_eq!(view["stages"]["agent_finished"], json!(agent_finished));
+        assert_eq!(
+            view["stages"]["check_gate_finished"],
+            json!(check_gate_finished)
+        );
+        assert_eq!(
+            view["stages"]["waiting_for_review"],
+            json!(waiting_for_review)
+        );
+        assert_eq!(view["stages"]["review_approved"], json!(review_approved));
+        assert_eq!(
+            view["stages"]["entered_merge_queue"],
+            json!(entered_merge_queue)
+        );
+        assert_eq!(view["stages"]["ended"], json!(ended));
+        Ok(())
+    }
+
+    #[test]
+    fn stage_timestamps_never_move_on_repeats_or_merge_timing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let base = Utc::now() - chrono::TimeDelta::seconds(600);
+        let id = "st002";
+
+        let mut job = Job::running(id.into(), "codex", &Config::default(), "t", process::id());
+        job.chair = Some(1);
+        job.started = base;
+        job.stages = StageTimes {
+            called: Some(base - chrono::TimeDelta::seconds(30)),
+            agent_started: Some(base),
+            agent_finished: Some(base + chrono::TimeDelta::seconds(10)),
+            check_gate_finished: Some(base + chrono::TimeDelta::seconds(20)),
+            waiting_for_review: Some(base + chrono::TimeDelta::seconds(30)),
+            review_approved: Some(base + chrono::TimeDelta::seconds(90)),
+            entered_merge_queue: Some(base + chrono::TimeDelta::seconds(91)),
+            ended: None,
+        };
+        let original = job.stages.clone();
+        jobs.save(&job)?;
+
+        // Repeating earlier stage hooks leaves the fixed timestamps unchanged.
+        jobs.start_workspace_run(id)?;
+        jobs.save_reply(id, "second reply")?;
+        jobs.record_call(id, Some("s1"), None, None, None)?;
+        jobs.save_merge_result(
+            id,
+            json!({"text": "second reply", "agent": "codex", "check": {"state": "passed"}}),
+        )?;
+        let after_repeats = jobs.read(id)?;
+        assert_eq!(after_repeats.stages, original);
+
+        // `finish_merge_timing_at` still shifts `started` and adds `merge_seconds`, without
+        // moving `stages.called` or `stages.agent_started` or setting `stages.ended`.
+        let mut merging = after_repeats;
+        merging.started = base;
+        merging.status = Status::Merging;
+        merging.merge_started = Some(base + chrono::TimeDelta::seconds(10));
+        let end = base + chrono::TimeDelta::seconds(410);
+        finish_merge_timing_at(&mut merging, end);
+        assert_eq!(
+            (merging.finished.unwrap() - merging.started).num_seconds(),
+            10
+        );
+        assert!((merging.merge_seconds.unwrap() - 400.0).abs() < 1.0);
+        assert_eq!(merging.stages, original);
+
+        // Once ended, a second finish does not move `ended`.
+        let first_end = base + chrono::TimeDelta::seconds(500);
+        merging.stages.record_ended(first_end);
+        merging
+            .stages
+            .record_ended(end + chrono::TimeDelta::seconds(999));
+        assert_eq!(merging.stages.ended, Some(first_end));
+        Ok(())
+    }
+
+    #[test]
+    fn stage_timestamps_leave_unvisited_stages_empty() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+
+        // 1. Cancelled while queued: only `called` and `ended`.
+        let queued = Job::queued(
+            "st003".into(),
+            "codex",
+            &Config::default(),
+            "q",
+            process::id(),
+        );
+        jobs.save(&queued)?;
+        jobs.cancel("st003")?;
+        let cancelled = jobs.read("st003")?;
+        assert!(cancelled.stages.called.is_some());
+        assert!(cancelled.stages.ended.is_some());
+        assert!(cancelled.stages.agent_started.is_none());
+        assert!(cancelled.stages.agent_finished.is_none());
+        assert!(cancelled.stages.check_gate_finished.is_none());
+        assert!(cancelled.stages.waiting_for_review.is_none());
+        assert!(cancelled.stages.review_approved.is_none());
+        assert!(cancelled.stages.entered_merge_queue.is_none());
+        let cancelled_view = jobs.view(&cancelled, 100)?;
+        assert!(cancelled_view["stages"].get("agent_started").is_none());
+        assert!(
+            cancelled_view["stages"]
+                .get("entered_merge_queue")
+                .is_none()
+        );
+
+        // 2. Read-only job: no check gate, review, or merge queue.
+        seated(&jobs, "st004", 1)?;
+        jobs.start_workspace_run("st004")?;
+        jobs.save_reply("st004", "answer")?;
+        jobs.finish("st004", Ok(json!({"text": "answer", "agent": "codex"})))?;
+        let read_only = jobs.read("st004")?;
+        assert!(read_only.stages.called.is_some());
+        assert!(read_only.stages.agent_started.is_some());
+        assert!(read_only.stages.agent_finished.is_some());
+        assert!(read_only.stages.ended.is_some());
+        assert!(read_only.stages.check_gate_finished.is_none());
+        assert!(read_only.stages.waiting_for_review.is_none());
+        assert!(read_only.stages.review_approved.is_none());
+        assert!(read_only.stages.entered_merge_queue.is_none());
+
+        // 3. Rejected in leader review: never approved and never entered the merge queue.
+        seated(&jobs, "st005", 1)?;
+        jobs.start_workspace_run("st005")?;
+        jobs.save_reply("st005", "draft")?;
+        jobs.enter_merge("st005")?;
+        let pending = pending_edit(&room, "st005", "rejected\n")?;
+        assert!(jobs.request_merge_review("st005", &pending, None)?);
+        jobs.reject_review(&room, "st005", "not wanted")?;
+        let rejected = jobs.read("st005")?;
+        assert!(rejected.stages.waiting_for_review.is_some());
+        assert!(rejected.stages.ended.is_some());
+        assert!(rejected.stages.review_approved.is_none());
+        assert!(rejected.stages.entered_merge_queue.is_none());
+
+        // 4. Leader-review room skipping review (no edits): `set_phase` while merging marks the
+        // merge queue entered without review timestamps; skipped check gate stays empty.
+        seated(&jobs, "st006", 1)?;
+        jobs.save_merge_result(
+            "st006",
+            json!({"text": "ok", "agent": "codex", "check": {"state": "skipped"}}),
+        )?;
+        jobs.enter_merge("st006")?;
+        assert!(jobs.read("st006")?.stages.entered_merge_queue.is_none());
+        jobs.set_phase("st006", "merging")?;
+        jobs.finish_merge("st006", true, None)?;
+        let skipped_review = jobs.read("st006")?;
+        assert!(skipped_review.stages.check_gate_finished.is_none());
+        assert!(skipped_review.stages.waiting_for_review.is_none());
+        assert!(skipped_review.stages.review_approved.is_none());
+        assert!(skipped_review.stages.entered_merge_queue.is_some());
+        assert!(skipped_review.stages.ended.is_some());
+
+        // 5. Refused before work (`LimitHit`): `agent_finished` stays empty while `ended` is set.
+        seated(&jobs, "st007", 1)?;
+        jobs.start_workspace_run("st007")?;
+        let limit = anyhow::Error::new(crate::quota::LimitReached("quota cap reached".into()));
+        jobs.finish("st007", Err(&limit))?;
+        let limited = jobs.read("st007")?;
+        assert_eq!(limited.status, Status::LimitHit);
+        assert!(limited.stages.agent_finished.is_none());
+        assert!(limited.stages.ended.is_some());
+
+        // 6. Room with `merge.review = "none"`: `enter_merge` records `entered_merge_queue`.
+        let no_review_temp = tempfile::tempdir()?;
+        let no_review_room = Room::init(no_review_temp.path())?;
+        fs::write(
+            no_review_room.path().join("room.toml"),
+            "[merge]\nreview = \"none\"\n",
+        )?;
+        let no_review_jobs = Jobs::new(&no_review_room);
+        fs::create_dir_all(&no_review_jobs.0)?;
+        seated(&no_review_jobs, "st008", 1)?;
+        no_review_jobs.enter_merge("st008")?;
+        no_review_jobs.finish_merge("st008", true, None)?;
+        let direct = no_review_jobs.read("st008")?;
+        assert!(direct.stages.entered_merge_queue.is_some());
+        assert!(direct.stages.ended.is_some());
+        assert!(direct.stages.waiting_for_review.is_none());
+        assert!(direct.stages.review_approved.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn old_job_json_without_stages_still_loads() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let job = Job::running(
+            "oldst".into(),
+            "codex",
+            &Config::default(),
+            "",
+            process::id(),
+        );
+        let mut value = serde_json::to_value(&job)?;
+        assert!(value.get("stages").is_some());
+        value.as_object_mut().unwrap().remove("stages");
+        fs::write(jobs.path("oldst", "json")?, serde_json::to_vec(&value)?)?;
+        let loaded = jobs.read("oldst")?;
+        assert!(loaded.stages.is_empty());
+        assert_eq!(statusline_jobs(room.path()).len(), 1);
+        let view = jobs.view(&loaded, 100)?;
+        assert_eq!(view["stages"], json!({}));
         Ok(())
     }
 }
