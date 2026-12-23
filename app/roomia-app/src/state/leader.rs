@@ -664,8 +664,7 @@ exec sleep 300
         let dir = tempfile::tempdir().unwrap();
         let roomia = dir.path().join("bin/roomia");
         fs::create_dir_all(roomia.parent().unwrap()).unwrap();
-        fs::write(&roomia, FAKE_ROOMIA).unwrap();
-        platform_fs::set_mode(&roomia, 0o755).unwrap();
+        crate::state::write_test_script(&roomia, FAKE_ROOMIA);
         // A space in the path checks that nothing is split or quoted wrongly.
         fs::create_dir_all(dir.path().join("my project")).unwrap();
         let workspace = dir.path().join("my project").canonicalize().unwrap();

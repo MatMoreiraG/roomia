@@ -321,6 +321,24 @@ pub(crate) fn test_temp_dir() -> tempfile::TempDir {
     tempfile::tempdir().expect("temporary folder")
 }
 
+/// Writes an executable script for a test to run. A shell writes it: had this process opened it
+/// for writing, a child that another test's thread forked meanwhile would hold that handle until
+/// its own exec, and running the script would fail with "text file busy".
+#[cfg(all(test, unix))]
+pub(crate) fn write_test_script(path: &std::path::Path, script: &str) {
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            script,
+        ])
+        .arg(path)
+        .status()
+        .expect("/bin/sh runs");
+    assert!(status.success(), "could not write {}", path.display());
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
