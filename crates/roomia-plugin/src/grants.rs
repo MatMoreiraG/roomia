@@ -41,7 +41,6 @@ enum ScopeValue {
     Text(String),
     Number(i64),
     List(Vec<String>),
-    Labels(BTreeMap<String, String>),
 }
 
 impl ScopeValue {
@@ -59,13 +58,6 @@ impl ScopeValue {
             | "max_per_day"
             | "min_width"
             | "min_height" => value.as_integer().filter(|v| *v > 0).map(Self::Number),
-            "names" => Some(Self::Labels(
-                value
-                    .as_inline_table()?
-                    .iter()
-                    .map(|(name, label)| Some((name.to_owned(), label.as_str()?.to_owned())))
-                    .collect::<Option<_>>()?,
-            )),
             _ => Some(Self::Text(value.as_str()?.to_owned())),
         }
     }
@@ -75,12 +67,6 @@ impl ScopeValue {
             Self::Text(text) => Value::from(text.as_str()),
             Self::Number(number) => Value::from(*number),
             Self::List(items) => Value::Array(items.iter().map(String::as_str).collect()),
-            Self::Labels(labels) => Value::InlineTable(
-                labels
-                    .iter()
-                    .map(|(name, label)| (name.as_str(), label.as_str()))
-                    .collect(),
-            ),
         }
     }
 }
@@ -103,7 +89,6 @@ fn scope_keys(permission: &str) -> &[&str] {
         "notes" => &["folders"],
         "jobs" => &["agents", "max_per_day"],
         "files" => &["paths"],
-        "secrets" => &["names"],
         "surface" => &["title", "min_width", "min_height"],
         "data" => &["theme", "icons", "planet", "continents"],
         _ => &[],
@@ -113,7 +98,7 @@ fn scope_keys(permission: &str) -> &[&str] {
 fn available(permission: &str) -> bool {
     matches!(
         permission,
-        "settings" | "storage" | "timer" | "room-status" | "secrets" | "net"
+        "settings" | "storage" | "timer" | "room-status" | "net"
     )
 }
 
@@ -132,26 +117,18 @@ pub fn declared(manifest: &Manifest, permission: &str) -> bool {
 
 fn manifest_scope(manifest: &Manifest, permission: &str) -> Scope {
     let mut scope = BTreeMap::new();
-    match permission {
-        "net" => {
-            if let Some(net) = &manifest.permissions.net {
-                scope.insert("hosts".into(), ScopeValue::List(net.hosts.clone()));
-                scope.insert(
-                    "requests_per_minute".into(),
-                    ScopeValue::Number(net.requests_per_minute as i64),
-                );
-                scope.insert(
-                    "megabytes_per_day".into(),
-                    ScopeValue::Number(net.megabytes_per_day as i64),
-                );
-            }
-        }
-        "secrets" => {
-            if let Some(secrets) = &manifest.secrets {
-                scope.insert("names".into(), ScopeValue::Labels(secrets.names.clone()));
-            }
-        }
-        _ => {}
+    if permission == "net"
+        && let Some(net) = &manifest.permissions.net
+    {
+        scope.insert("hosts".into(), ScopeValue::List(net.hosts.clone()));
+        scope.insert(
+            "requests_per_minute".into(),
+            ScopeValue::Number(net.requests_per_minute as i64),
+        );
+        scope.insert(
+            "megabytes_per_day".into(),
+            ScopeValue::Number(net.megabytes_per_day as i64),
+        );
     }
     Scope(scope)
 }
@@ -445,7 +422,9 @@ impl Source<'_> {
     fn plugin(&self, table: &Table, offset: Option<usize>) -> Result<PluginGrants> {
         let mut grants = BTreeMap::new();
         for (permission, item) in table.iter() {
-            if LEASE_KEYS.contains(&permission) {
+            // `secrets` was removed (roomia keeps no plugin logins): an older grant of it is
+            // dropped, not an error that would cost every other grant.
+            if LEASE_KEYS.contains(&permission) || permission == "secrets" {
                 continue;
             }
             let at = key_offset(table, permission);

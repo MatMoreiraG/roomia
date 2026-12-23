@@ -20,7 +20,7 @@ use crate::{
         Channel, Entry,
         client::{self, Config},
     },
-    secrets, settings,
+    settings,
 };
 
 #[derive(Subcommand)]
@@ -39,17 +39,6 @@ pub enum Action {
         #[arg(long)]
         print_defaults: bool,
     },
-    /// Manage a plugin's named secrets.
-    Secret {
-        #[command(subcommand)]
-        action: SecretAction,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum SecretAction {
-    /// Read a secret's value from stdin with terminal echo disabled.
-    Set { id: String, name: String },
 }
 
 pub fn execute(action: Action) -> Result<()> {
@@ -85,16 +74,6 @@ pub fn execute(action: Action) -> Result<()> {
             } else {
                 println!("{}", settings::prepare(&paths.config, &manifest)?.display());
             }
-        }
-        Action::Secret {
-            action: SecretAction::Set { id, name },
-        } => {
-            ensure!(
-                env::var_os("ROOMIA_ROLE").is_none(),
-                "setting plugin secrets requires a user outside a Roomia call"
-            );
-            let (_, manifest) = broker::installed(&paths.plugins, &id)?;
-            secrets::Entry::new(&manifest, &name)?.set_from_stdin()?;
         }
     }
     Ok(())
@@ -477,7 +456,6 @@ mod tests {
             &["remove", "hello"],
             &["export", "hello"],
             &["settings", "hello", "--print-defaults"],
-            &["secret", "set", "hello", "api_key"],
         ] {
             assert!(
                 Cli::try_parse_from(std::iter::once("plugin").chain(arguments.iter().copied()))

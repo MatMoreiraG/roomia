@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fmt,
     fs::{self, File},
     io::{self, Read},
@@ -26,7 +26,6 @@ pub(crate) const COMMON: &[&str] = &[
     "storage",
     "timer",
     "room-status",
-    "secrets",
     "data",
     "surface",
     "ui.tab",
@@ -34,7 +33,8 @@ pub(crate) const COMMON: &[&str] = &[
     "ui.status",
 ];
 pub(crate) const DANGEROUS: &[&str] = &["net", "notes", "jobs", "files"];
-const NEVER: &[&str] = &["logins", "renderer", "process", "room-config"];
+/// `secrets` included: roomia reads and keeps no login, key or token, a plugin's either.
+const NEVER: &[&str] = &["logins", "secrets", "renderer", "process", "room-config"];
 pub(crate) const DEFAULT_LEASE_DAYS: u64 = 3;
 pub(crate) const LEGACY_ORIGIN: &str = "legacy";
 
@@ -60,7 +60,6 @@ pub struct Manifest {
     pub module_sha256: Option<String>,
     pub build: Option<Build>,
     pub permissions: Permissions,
-    pub secrets: Option<Secrets>,
     pub limits: Limits,
     pub settings: Option<Table>,
     pub data: Option<Data>,
@@ -109,11 +108,6 @@ pub struct Jobs {
 #[derive(Debug)]
 pub struct Files {
     pub paths: Vec<String>,
-}
-
-#[derive(Debug)]
-pub struct Secrets {
-    pub names: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -185,7 +179,7 @@ impl Manifest {
 
     pub(crate) fn state_key(&self) -> Cow<'_, str> {
         if self.origin == LEGACY_ORIGIN {
-            // Legacy installs own their old state in place, including keyring entries.
+            // Legacy installs own their old state in place.
             Cow::Borrowed(&self.id)
         } else {
             Cow::Owned(format!("{}.{}", self.id, self.origin))
@@ -309,11 +303,6 @@ impl Manifest {
                 "Remove module_sha256 or specify a module.",
             );
         }
-        let secrets = root.scoped("secrets", has(&permissions.common, "secrets"), |fields| {
-            Secrets {
-                names: fields.labels("names"),
-            }
-        });
         let surface = root.scoped("surface", has(&permissions.common, "surface"), |fields| {
             Surface {
                 title: fields.string("title", true, nonempty).unwrap_or_default(),
@@ -386,7 +375,6 @@ impl Manifest {
             module_sha256,
             build: root.table("build", marketplace, Build::parse),
             permissions,
-            secrets,
             limits: root
                 .table("limits", false, Limits::parse)
                 .unwrap_or_default(),
@@ -569,6 +557,11 @@ fn has(values: &[String], name: &str) -> bool {
 }
 
 fn permission(name: &str, allowed: &[&str], other: &[&str]) -> Rule {
+    if name == "secrets" {
+        return Err(
+            "Remove \"secrets\"; roomia keeps no logins, keys or tokens for plugins.".into(),
+        );
+    }
     if NEVER.contains(&name) {
         return Err(format!("Remove {name:?}; it is a never permission."));
     }
@@ -853,41 +846,6 @@ impl<'a, 'p> Fields<'a, 'p> {
             values.push(value.to_owned());
         }
         values
-    }
-
-    fn labels(&mut self, key: &'static str) -> BTreeMap<String, String> {
-        self.table(key, true, |fields| {
-            fields.check_keys = false;
-            if fields.table.is_empty() {
-                fields.issue_at(
-                    fields.at,
-                    "secrets.names is empty",
-                    "List at least one secret and its display label.",
-                );
-            }
-            fields
-                .table
-                .iter()
-                .filter_map(|(name, item)| {
-                    if let Some(label) = item.as_str().filter(|label| {
-                        !name.trim().is_empty()
-                            && !name.chars().any(char::is_control)
-                            && !label.trim().is_empty()
-                            && !label.chars().any(char::is_control)
-                    }) {
-                        Some((name.to_owned(), label.to_owned()))
-                    } else {
-                        fields.issue(
-                            name,
-                            "must map a secret name to a display label",
-                            "Use a non-empty name and a quoted label on one line.",
-                        );
-                        None
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
     }
 
     fn table<T>(

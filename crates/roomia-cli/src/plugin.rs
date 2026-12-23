@@ -310,14 +310,12 @@ mod tests {
             &["remove", "hello"],
             &["export", "hello"],
             &["settings", "hello", "--print-defaults"],
-            &["secret", "set", "hello", "token"],
         ] {
             let cli = Cli::try_parse_from(["plugin"].into_iter().chain(arguments.iter().copied()))
                 .unwrap();
             assert!(matches!(cli.action, Action::Management(_)));
         }
-        assert!(
-            Cli::try_parse_from(["plugin", "secret", "set", "hello", "token", "value"]).is_err()
-        );
+        // roomia keeps no plugin secrets.
+        assert!(Cli::try_parse_from(["plugin", "secret", "set", "hello", "token"]).is_err());
     }
 }

@@ -57,7 +57,7 @@ lease_days = 2"#,
         )
         .replace(
             "common = [\"settings\", \"timer\"]",
-            r#"common = ["settings", "timer", "secrets", "surface", "data"]
+            r#"common = ["settings", "timer", "surface", "data"]
 dangerous = ["net", "notes", "jobs", "files"]"#,
         )
         + r#"
@@ -83,9 +83,6 @@ max_per_day = 2
 
 [permissions.files]
 paths = ["reports"]
-
-[secrets.names]
-api_key = "API key"
 
 [surface]
 title = "Hello"
@@ -113,7 +110,6 @@ call_ms = 100
     assert_eq!(manifest.lease_days, 2);
     assert_eq!(manifest.permissions.net.unwrap().requests_per_minute, 10);
     assert_eq!(manifest.permissions.jobs.unwrap().max_per_day, 2);
-    assert_eq!(manifest.secrets.unwrap().names["api_key"], "API key");
     assert_eq!(manifest.build.unwrap().output, "target/hello.wasm");
     assert_eq!(manifest.surface.unwrap().min_width, 128);
     assert_eq!(manifest.limits.memory_mib, 128);
@@ -181,10 +177,14 @@ fn ten_bad_manifests_report_the_problem_and_suggestion() {
             "never permissions",
             HELLO.replace(
                 "common = [\"settings\", \"timer\"]",
-                "common = [\"logins\", \"renderer\"]\ndangerous = [\"process\", \"room-config\"]",
+                "common = [\"logins\", \"secrets\", \"renderer\"]\ndangerous = [\"process\", \"room-config\"]",
             ),
             vec![
                 ("requests never permission \"logins\"", "Remove \"logins\""),
+                (
+                    "requests never permission \"secrets\"",
+                    "roomia keeps no logins, keys or tokens for plugins",
+                ),
                 (
                     "requests never permission \"renderer\"",
                     "Remove \"renderer\"",
