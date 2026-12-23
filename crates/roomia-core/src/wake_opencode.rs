@@ -10,18 +10,9 @@
 //! The server password comes from `OPENCODE_SERVER_PASSWORD` at deliver time and is passed to
 //! curl on stdin through `--config -`; it never appears in argv, logs or error reasons.
 
-use std::{
-    io::{Read, Write},
-    path::PathBuf,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, process::Command, time::Duration};
 
-use crate::wake::{Accepted, Error, Registration, Transport};
-
-/// How often the deliver loop polls the child before the timeout fires.
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+use crate::wake::{Accepted, ChildEnd, Error, Registration, Transport, run_bounded};
 
 /// Default wall-clock limit for one curl call; `-m 15` already bounds the HTTP exchange.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,8 +25,8 @@ const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
 pub struct OpenCodeTransport {
     /// Path to the curl executable; tests point this at a fake script.
     pub program: PathBuf,
-    /// Wall-clock limit for one delivery. On expiry the child is killed and the outcome is
-    /// reported [`Error::Ambiguous`] because the message may already be queued.
+    /// Wall-clock limit for one delivery. On expiry the child's process group is killed and the
+    /// outcome is reported [`Error::Ambiguous`] because the message may already be queued.
     pub timeout: Duration,
 }
 
@@ -132,59 +123,38 @@ impl Transport for OpenCodeTransport {
         .to_string();
         let config = format!("user = \"opencode:{}\"\n", escape_config_value(&password));
 
-        let mut child = Command::new(&self.program)
-            .args([
-                "-s",
-                "-m",
-                "15",
-                "-o",
-                "-",
-                "-w",
-                "\\n%{http_code}",
-                "--config",
-                "-",
-                "-H",
-                "Content-Type: application/json",
-                "--data",
-                &body,
-                &url,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let mut cmd = Command::new(&self.program);
+        cmd.args([
+            "-s",
+            "-m",
+            "15",
+            "-o",
+            "-",
+            "-w",
+            "\\n%{http_code}",
+            "--config",
+            "-",
+            "-H",
+            "Content-Type: application/json",
+            "--data",
+            &body,
+            &url,
+        ]);
+        let output = run_bounded(&mut cmd, Some(config.as_bytes()), self.timeout)
             .map_err(|e| Error::Permanent(format!("failed to spawn {:?}: {e}", self.program)))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(config.as_bytes());
-        }
-
-        let stdout = child.stdout.take().map(drain);
-        let stderr = child.stderr.take().map(drain);
-
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        join(stdout);
-                        join(stderr);
-                        return Err(Error::Ambiguous(format!(
-                            "curl did not finish within {:?}",
-                            self.timeout
-                        )));
-                    }
-                    thread::sleep(POLL_INTERVAL);
-                }
-                Err(e) => return Err(Error::Transient(format!("failed to wait for curl: {e}"))),
+        let (stdout, stderr) = (output.stdout, output.stderr);
+        let status = match output.end {
+            ChildEnd::Exited(status) => status,
+            ChildEnd::TimedOut => {
+                return Err(Error::Ambiguous(format!(
+                    "curl did not finish within {:?}",
+                    self.timeout
+                )));
+            }
+            ChildEnd::Lost(e) => {
+                return Err(Error::Ambiguous(format!("failed to wait for curl: {e}")));
             }
         };
-
-        let stdout = join(stdout);
-        let stderr = join(stderr);
 
         match status.code() {
             Some(0) => {}
@@ -233,21 +203,6 @@ impl Transport for OpenCodeTransport {
     }
 }
 
-/// Reads a piped child stream to EOF on a helper thread so a chatty child cannot deadlock
-/// the `try_wait` loop on a full pipe.
-fn drain(pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut pipe = pipe;
-        let _ = pipe.read_to_end(&mut buf);
-        buf
-    })
-}
-
-fn join(handle: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    handle.and_then(|h| h.join().ok()).unwrap_or_default()
-}
-
 /// First non-empty trimmed line of a captured stream, as a string slice.
 fn first_line(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;
@@ -257,7 +212,7 @@ fn first_line(bytes: &[u8]) -> Option<&str> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Mutex};
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Mutex, time::Instant};
 
     /// Serialises tests that mutate the process-wide `OPENCODE_SERVER_PASSWORD`.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -401,6 +356,26 @@ mod tests {
                 transport.deliver(&reg, "d", TEXT),
                 Err(Error::Ambiguous(_))
             ));
+        });
+    }
+
+    #[test]
+    fn timeout_does_not_wait_for_a_grandchild_holding_the_pipes() {
+        let dir = temp_dir("slow-tree");
+        let script = write_script(
+            &dir,
+            "curl",
+            "#!/bin/sh\ncat >/dev/null\nsleep 30 &\nwait\n",
+        );
+        let mut transport = OpenCodeTransport::with_program(&script);
+        transport.timeout = Duration::from_millis(300);
+        let reg = registration("opencode", Some(SESSION), ENDPOINT);
+
+        with_server_password(Some(PASSWORD), || {
+            let started = Instant::now();
+            let outcome = transport.deliver(&reg, "d", TEXT);
+            assert!(matches!(outcome, Err(Error::Ambiguous(_))), "{outcome:?}");
+            assert!(started.elapsed() < Duration::from_secs(10));
         });
     }
 
