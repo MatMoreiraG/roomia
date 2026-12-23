@@ -47,12 +47,6 @@ const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
 const QUEUE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_QUEUE_INTERVAL: Duration = Duration::from_secs(2);
-/// A chair wait that never expires, for tests of the waiting loop.
-#[cfg(test)]
-const NO_QUEUE_LIMIT: Duration = Duration::MAX;
-
-/// How long [`Jobs::await_chair`] waits for a chair before it reports a stuck queue.
-pub const DEFAULT_CHAIR_WAIT: Duration = Duration::from_secs(60 * 60);
 const OWED_IDS: usize = 3;
 const CANCELLED_ERROR: &str = "cancelled";
 /// How long a Gemini handoff waits for its result file before it counts as failed.
@@ -1052,6 +1046,7 @@ impl Job {
     /// The revision's process stopped early. The job blocks instead of failing, so
     /// `roomia merge retry` can bring its checkout back to leader review.
     fn interrupt_revision(&mut self, now: DateTime<Utc>) {
+        self.stop_queue_clock(now);
         self.status = Status::Blocked;
         self.error = Some(REVISION_INTERRUPTED_ERROR.into());
         self.mark_finished(now);
@@ -1241,6 +1236,13 @@ impl Job {
         match &self.waiting_on {
             Some(holder) => format!("{label} for {holder}"),
             None => label,
+        }
+    }
+
+    /// Call before a queued job ends without having started: its wait is not runtime (#349).
+    fn stop_queue_clock(&mut self, now: DateTime<Utc>) {
+        if self.status == Status::Queued {
+            self.started = now;
         }
     }
 
@@ -1632,7 +1634,7 @@ fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
             .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
     {
         let now = Utc::now();
-        if job.waiting_on.take().is_some() {
+        if job.waiting_on.take().is_some() || job.status == Status::Queued {
             job.started = now;
         }
         job.finished = Some(now);
@@ -3161,21 +3163,13 @@ impl Jobs {
         Ok(())
     }
 
-    /// Waits for a chair for at most [`DEFAULT_CHAIR_WAIT`].
+    /// Waits until the job holds a chair, however long that takes: queued time never counts
+    /// against a job (#349). Stops with an error when the job was cancelled or the room closed.
     fn await_chair(&self, id: &str) -> Result<()> {
-        self.await_chair_with(id, DEFAULT_CHAIR_WAIT, Instant::now, thread::sleep)
+        self.await_chair_with(id, thread::sleep)
     }
 
-    /// Waits until the job holds a chair. Stops with an error when the job was cancelled, the
-    /// room closed or `limit` elapsed on `now`; `NO_QUEUE_LIMIT` never expires.
-    fn await_chair_with(
-        &self,
-        id: &str,
-        limit: Duration,
-        mut now: impl FnMut() -> Instant,
-        mut sleep: impl FnMut(Duration),
-    ) -> Result<()> {
-        let deadline = now().checked_add(limit);
+    fn await_chair_with(&self, id: &str, mut sleep: impl FnMut(Duration)) -> Result<()> {
         let mut interval = QUEUE_INTERVAL;
         loop {
             check_cancelled()?;
@@ -3197,33 +3191,22 @@ impl Jobs {
                     _ => bail!("queued job cancelled"),
                 }
             }
-            if let Some(deadline) = deadline {
-                let left = deadline.saturating_duration_since(now());
-                ensure!(
-                    !left.is_zero(),
-                    "job {id} waited {} minutes for a chair; the queue looks stuck. \
-                     The leader can cancel the jobs holding chairs or call again.",
-                    limit.as_secs() / 60
-                );
-                sleep(interval.min(left));
-            } else {
-                sleep(interval);
-            }
+            sleep(interval);
             interval = (interval * 2).min(MAX_QUEUE_INTERVAL);
         }
     }
 
     /// Waits for a chair for a job that gave its own up and is about to run an agent again,
     /// then saves it with the changes `seated` makes. The job stays in `status` meanwhile, so a
-    /// wait that fails loses nothing.
+    /// wait that fails loses nothing. The wait has no time limit (#349): it ends when the job
+    /// leaves `status` (cancelled, dismissed) or this process is told to stop, and the
+    /// `wants_chair` of a waiter that died holds no chair back.
     fn take_chair<T>(
         &self,
         id: &str,
         status: Status,
-        limit: Duration,
         seated: impl FnOnce(&mut Job) -> Result<T>,
     ) -> Result<T> {
-        let deadline = Instant::now().checked_add(limit);
         let mut interval = QUEUE_INTERVAL;
         let mut seated = Some(seated);
         let mut attempt = || -> Result<Option<T>> {
@@ -3255,13 +3238,6 @@ impl Jobs {
                 Ok(Some(value)) => return Ok(value),
                 Ok(None) => {}
                 Err(error) => break error,
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break anyhow::anyhow!(
-                    "job {id} waited {} minutes for a chair; the queue looks stuck. \
-                     The leader can cancel the jobs holding chairs or try again.",
-                    limit.as_secs() / 60
-                );
             }
             thread::sleep(interval);
             interval = (interval * 2).min(MAX_QUEUE_INTERVAL);
@@ -3308,7 +3284,7 @@ impl Jobs {
         if !self.read(id).is_ok_and(|job| job.status == Status::Merging) {
             return Ok(());
         }
-        self.take_chair(id, Status::Merging, DEFAULT_CHAIR_WAIT, |job| {
+        self.take_chair(id, Status::Merging, |job| {
             job.phase = Some("resolving merge conflict".into());
             Ok(())
         })
@@ -3895,6 +3871,7 @@ impl Jobs {
             finish_merge_timing_at(&mut job, now);
             self.restore_chair(&mut job);
         } else {
+            job.stop_queue_clock(now);
             job.mark_finished(now);
         }
         job.plan = None;
@@ -5911,10 +5888,11 @@ impl Jobs {
         }
         job.end_conversation_because("cancelled");
         let was_running = job.status == Status::Running;
+        let now = Utc::now();
+        job.stop_queue_clock(now);
         job.status = Status::Failed;
         self.restore_chair(&mut job);
         job.error = Some(CANCELLED_ERROR.into());
-        let now = Utc::now();
         job.mark_finished(now);
         job.stages.record_ended(now);
         job.plan = None;
@@ -6287,13 +6265,15 @@ impl Jobs {
             self.revisable_job(selector)?.id
         };
         // The agent resumes only in a chair, which a review may have to wait for (#318).
-        let log = self.take_chair(&id, Status::Review, DEFAULT_CHAIR_WAIT, |job| {
+        let log = self.take_chair(&id, Status::Review, |job| {
             let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, false)?;
             verdict.log_offset = log.metadata().ok().map(|meta| meta.len());
             let review = job.reviews.last_mut().context("missing review request")?;
             review.receipt = None;
             review.verdict = Some(verdict);
             job.status = Status::Running;
+            // As when a queued revision is seated: the wait for this chair is not runtime.
+            job.started = Utc::now();
             job.finished = None;
             job.plan = None;
             job.phase = None;
@@ -7065,7 +7045,7 @@ impl Jobs {
     fn view(&self, job: &Job, progress_chars: usize) -> Result<Value> {
         let finished = job.finished.unwrap_or_else(Utc::now);
         let started = (job.status != Status::Waiting).then_some(job.started);
-        let elapsed = if job.status == Status::Waiting {
+        let elapsed = if matches!(job.status, Status::Queued | Status::Waiting) {
             0.0
         } else if let (Status::Merging, Some(merging)) = (job.status, job.merge_started) {
             (merging - job.started).num_milliseconds().max(0) as f64 / 1000.0
@@ -7183,7 +7163,8 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-/// Seconds a job has run: a waiting job shows zero and the merge queue wait does not count.
+/// Seconds a job has run: a queued or waiting job shows zero and the merge queue wait does not
+/// count.
 pub fn elapsed(
     status: Status,
     started: DateTime<Utc>,
@@ -7191,7 +7172,7 @@ pub fn elapsed(
     merge_started: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> i64 {
-    if status == Status::Waiting {
+    if matches!(status, Status::Queued | Status::Waiting) {
         return 0;
     }
     // Waiting in the merge queue does not count toward runtime.
@@ -7230,6 +7211,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
             job.interrupt_revision(now);
             job.stale = true;
         } else {
+            job.stop_queue_clock(now);
             job.status = Status::Failed;
             job.error = Some("stale job: runner exited without recording a result".into());
             job.mark_finished(now);
@@ -8763,9 +8745,10 @@ mod tests {
                     assert_eq!(projected.finished, Some(now));
                     assert_eq!(projected.stages.ended, Some(now));
                     assert!(projected.waiting_on.is_none());
+                    // Neither a lock wait nor a queue wait is runtime.
                     assert_eq!(
                         projected.started,
-                        if status == Status::Waiting {
+                        if matches!(status, Status::Waiting | Status::Queued) {
                             now
                         } else {
                             job.started
@@ -8787,7 +8770,7 @@ mod tests {
                 for projected in visible.iter_mut().chain(&mut unread) {
                     projected.finished = Some(finished);
                     projected.stages.ended = Some(finished);
-                    if status == Status::Waiting {
+                    if matches!(status, Status::Waiting | Status::Queued) {
                         projected.started = finished;
                     }
                 }
@@ -9388,28 +9371,24 @@ mod tests {
         schedule()?;
         assert_eq!(jobs.read("next")?.chair, Some(1));
 
-        // Every chair is taken: the wait fails and the job is still in the queue.
-        let error = jobs
-            .take_chair("merger", Status::Merging, Duration::ZERO, |_| Ok(()))
-            .unwrap_err();
-        assert!(error.to_string().contains("for a chair"), "{error}");
-        let merger = jobs.read("merger")?;
-        assert_eq!(merger.status, Status::Merging);
-        assert_eq!(merger.chair, None);
-        assert!(!merger.wants_chair);
-
-        // While it waits, a freed chair is not handed to a queued job.
-        let mut merger = jobs.read("merger")?;
-        merger.wants_chair = true;
-        merger.pid = process::id();
-        merger.birth = process_birth(merger.pid);
-        jobs.save(&merger)?;
-        queue(&jobs, "later", "opencode", &Config::default())?;
-        jobs.finish("next", done())?;
-        schedule()?;
-        assert_eq!(jobs.read("later")?.status, Status::Queued);
-        jobs.take_chair("merger", Status::Merging, Duration::ZERO, |_| Ok(()))?;
+        // Every chair is taken: the job waits, and a freed chair is not handed to a queued job.
+        let waiter = Jobs::new(&room);
+        thread::scope(|scope| -> Result<()> {
+            let wait = scope.spawn(move || {
+                waiter.take_chair("merger", Status::Merging, |_| Ok(()))
+            });
+            while !jobs.read("merger")?.wants_chair {
+                assert!(!wait.is_finished(), "the wait ended without a chair");
+                thread::sleep(Duration::from_millis(10));
+            }
+            queue(&jobs, "later", "opencode", &Config::default())?;
+            jobs.finish("next", done())?;
+            schedule()?;
+            assert_eq!(jobs.read("later")?.status, Status::Queued);
+            wait.join().expect("waiter panicked")
+        })?;
         assert_eq!(jobs.read("merger")?.chair, Some(1));
+        assert!(!jobs.read("merger")?.wants_chair);
 
         // Given up again, the chair goes to the queue, and back to the job once it is free.
         jobs.unseat_resolver("merger")?;
@@ -9883,7 +9862,7 @@ mod tests {
             queue(&jobs, "waiting", "codex", &config)?;
         }
         let mut delays = [200, 400, 800, 1600, 2000, 2000].into_iter();
-        jobs.await_chair_with("waiting", NO_QUEUE_LIMIT, Instant::now, |delay| {
+        jobs.await_chair_with("waiting", |delay| {
             assert_eq!(delay, Duration::from_millis(delays.next().unwrap()));
             jobs.open_directory().unwrap().try_lock_file().unwrap();
             if delays.len() == 0 {
@@ -9896,68 +9875,35 @@ mod tests {
     }
 
     #[test]
-    fn queued_job_stops_waiting_when_the_limit_expires() -> Result<()> {
+    fn a_queued_job_that_is_cancelled_or_abandoned_records_no_runtime() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
-        let mut config = Config::default();
-        config.sessions.continuation = Continue::Latest(true);
-        let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_file_shared()?;
-        {
-            let _lock = jobs.lock()?;
-            queue(&jobs, "waiting", "codex", &config)?;
+        fs::create_dir_all(&jobs.0)?;
+        let hour_ago = Utc::now() - chrono::TimeDelta::hours(1);
+        for id in ["cancelled", "abandoned"] {
+            let mut job = Job::queued(id.into(), "codex", &Config::default(), "", process::id());
+            job.started = hour_ago;
+            if id == "abandoned" {
+                // The process that waited for the chair died.
+                job.pid = u32::MAX - 1;
+                job.birth = Some(1);
+            }
+            jobs.save(&job)?;
         }
-        let start = Instant::now();
-        let clock = std::cell::Cell::new(start);
-        let mut slept = Vec::new();
-        let error = jobs
-            .await_chair_with(
-                "waiting",
-                Duration::from_millis(1000),
-                || clock.get(),
-                |delay| {
-                    slept.push(delay);
-                    clock.set(clock.get() + delay);
-                },
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("for a chair"), "{error}");
-        // The last sleep is cut to what is left of the limit.
-        let millis: Vec<u128> = slept.iter().map(Duration::as_millis).collect();
-        assert_eq!(millis, [200, 400, 400]);
-        assert_eq!(jobs.read("waiting")?.status, Status::Queued);
-        Ok(())
-    }
+        assert_eq!(statusline_jobs(room.path()).len(), 2);
+        for job in statusline_jobs(room.path()) {
+            assert_eq!(job.elapsed(Utc::now()), 0, "{}", job.id);
+        }
 
-    #[test]
-    fn queued_job_reports_a_stuck_queue_after_the_chair_wait() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let room = Room::init(temp.path())?;
-        let jobs = Jobs::new(&room);
-        let mut config = Config::default();
-        config.sessions.continuation = Continue::Latest(true);
-        let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_file_shared()?;
-        {
-            let _lock = jobs.lock()?;
-            queue(&jobs, "waiting", "codex", &config)?;
+        jobs.cancel("id cancelled")?;
+        jobs.status(Some("id abandoned"))?;
+        for id in ["cancelled", "abandoned"] {
+            let job = jobs.read(id)?;
+            assert_eq!(job.status, Status::Failed, "{id}");
+            assert_eq!(job.finished, Some(job.started), "{id}");
+            assert!(job.overrun.is_none(), "{id}: {:?}", job.overrun);
         }
-        assert_eq!(DEFAULT_CHAIR_WAIT, Duration::from_secs(3600));
-        let clock = std::cell::Cell::new(Instant::now());
-        let error = jobs
-            .await_chair_with(
-                "waiting",
-                Duration::from_secs(120),
-                || clock.get(),
-                |delay| clock.set(clock.get() + delay),
-            )
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "job waiting waited 2 minutes for a chair; the queue looks stuck. \
-             The leader can cancel the jobs holding chairs or call again."
-        );
         Ok(())
     }
 
@@ -9976,7 +9922,7 @@ mod tests {
         }
         let mut sleeps = 0;
         let error = jobs
-            .await_chair_with("waiting", NO_QUEUE_LIMIT, Instant::now, |_| {
+            .await_chair_with("waiting", |_| {
                 sleeps += 1;
                 TEST_STOP.set(true);
             })

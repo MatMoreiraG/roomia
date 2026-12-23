@@ -962,8 +962,12 @@ impl RoomDetails {
             .filter(|job| JobState::of(job.status).is_none())
             .map(|job| JobLine::from_view(job, JobState::Finished(job.status), &workspace, now))
             .collect();
-        let mut jobs: Vec<JobLine> = jobs
-            .iter()
+        // A queued job shows no elapsed time, so the oldest one is put first here; the stable
+        // sort below keeps that order.
+        let mut by_age: Vec<&JobView> = jobs.iter().collect();
+        by_age.sort_by(|a, b| a.started.cmp(&b.started).then_with(|| a.id.cmp(&b.id)));
+        let mut jobs: Vec<JobLine> = by_age
+            .into_iter()
             .filter_map(|job| {
                 let state = JobState::of(job.status)?;
                 let mut line = JobLine::from_view(job, state, &workspace, now);
@@ -979,7 +983,6 @@ impl RoomDetails {
                 .cmp(&a.state.seated())
                 .then(a.chair.cmp(&b.chair))
                 .then(b.elapsed_seconds.cmp(&a.elapsed_seconds))
-                .then_with(|| a.id.cmp(&b.id))
         });
 
         let chairs = assign_chairs(chairs_total, &jobs, &finished);

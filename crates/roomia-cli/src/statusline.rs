@@ -639,9 +639,10 @@ mod tests {
                 no_color,
             )
         };
+        // The queued job was queued 2 s ago: its wait is not elapsed time (#349).
         assert_eq!(
             line(true),
-            "cx #1 10s · gm #2 1m14s · cx Q 2s · cl #6F 2m08s · +2"
+            "cx #1 10s · gm #2 1m14s · cx Q 0s · cl #6F 2m08s · +2"
         );
         let ansi = line(false);
         for (color, text) in [
