@@ -2427,7 +2427,11 @@ model = 'example/claude' # Legacy key, ignored
         assert_eq!(settings.default_model("claude", &empty), None);
         assert_eq!(settings.0["claude"].weight, 5);
         assert_eq!(settings.0["claude"].tiers, [Tier::Light, Tier::Heavy]);
-        assert_eq!(settings.0["codex"], Settings::default().0["codex"]);
+        // A file with tables lists only those; an unnamed agent otherwise keeps its defaults.
+        assert!(!settings.lists("codex"));
+        let mut unlisted = Settings::default().0["codex"].clone();
+        unlisted.listed = false;
+        assert_eq!(settings.0["codex"], unlisted);
 
         fs::remove_file(dir.path().join("routing.toml"))?;
         Room::open(dir.path())?.ensure_routing_config()?;
