@@ -1135,8 +1135,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 
 /// `above_default` in settings.json: `deny` refuses and `reason` runs on the written reason,
 /// both without a card. `ask`, the default, is covered by the tests of each card above.
+#[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+)]
 fn above_default_modes_deny_or_take_the_written_reason() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
