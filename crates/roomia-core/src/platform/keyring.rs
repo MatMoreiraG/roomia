@@ -24,7 +24,6 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
-    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -61,8 +60,6 @@ const PROMPT_DONE: &str = "org.freedesktop.Secret.Prompt.Completed@/org/freedesk
 const MISSING_PROXY: &str = "this CLI keeps its login in the desktop keyring, which the sandbox \
     reaches only through xdg-dbus-proxy. Install it (`apt install xdg-dbus-proxy`, \
     `pacman -S xdg-dbus-proxy`, `dnf install xdg-dbus-proxy`).";
-/// Where roomia hands Copilot the token it read from the keyring.
-const COPILOT_TOKEN: &str = "COPILOT_GITHUB_TOKEN";
 
 /// Where the sandbox keeps its own runtime folder and, when the agent gets one, the keyring bus.
 pub(crate) fn runtime_dir() -> PathBuf {
@@ -70,82 +67,20 @@ pub(crate) fn runtime_dir() -> PathBuf {
     Path::new("/run/user").join(unsafe { libc::getuid() }.to_string())
 }
 
-/// Whether `agent` needs the keyring proxy in the sandbox. Copilot gets its token from the
-/// keyring here, and needs the proxy only when that fails. A token or key in the caller's
-/// environment never reaches a CLI, so it doesn't count.
-///
-/// agy has no other login, so a missing xdg-dbus-proxy is an error for it rather than a call
-/// that fails as logged out.
-pub(crate) fn needs_proxy(agent: &str, cmd: &mut Command) -> Result<bool> {
+/// Whether `agent` keeps its login in the desktop keyring, so the sandbox gets the filtered
+/// keyring bus. roomia never reads that login: the CLI fetches it itself, through the proxy.
+/// Neither agy nor Copilot has another login inside the sandbox, so a missing xdg-dbus-proxy is an
+/// error for them rather than a call that fails as logged out.
+pub(crate) fn needs_proxy(agent: &str) -> Result<bool> {
     Ok(match agent {
-        "agy" => {
+        "agy" | "copilot" => {
             ensure!(
                 session_bus().is_none() || proxy_program().is_some(),
                 "{MISSING_PROXY}"
             );
             true
         }
-        "copilot" => {
-            // One set on the command is roomia's own handover; the caller's never reaches Copilot.
-            if cmd
-                .get_envs()
-                .any(|(key, value)| key == COPILOT_TOKEN && value.is_some_and(|v| !v.is_empty()))
-            {
-                return Ok(false);
-            }
-            match copilot_token() {
-                Some(token) => {
-                    cmd.env(COPILOT_TOKEN, token);
-                    false
-                }
-                None => true,
-            }
-        }
         _ => false,
-    })
-}
-
-/// Copilot's GitHub token from the keyring (service `copilot-cli`), when there is exactly one.
-/// A locked keyring gives none rather than asking for its password on every call; Copilot
-/// then unlocks it itself through the proxy.
-fn copilot_token() -> Option<String> {
-    let program = programs::find("secret-tool", &programs::install_dirs())?;
-    let mut cmd = crate::adapter::login_check_command(program.as_os_str());
-    cmd.args(["search", "--all", "service", "copilot-cli"])
-        .stdin(Stdio::null());
-    let output = crate::adapter::capture(cmd, Duration::from_secs(10)).ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    pick_token(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// The one token in `secret-tool search` output. Its secrets are on standard output, one
-/// `secret = ` line per item; a label holding a line break could fake one, and then two tokens
-/// show and none is picked.
-fn pick_token(search: &str) -> Option<String> {
-    let mut tokens: Vec<&str> = search
-        .lines()
-        .filter_map(|line| line.strip_prefix("secret = "))
-        .filter(|secret| is_token(secret))
-        .collect();
-    tokens.sort_unstable();
-    tokens.dedup();
-    match tokens.as_slice() {
-        [token] => Some((*token).to_owned()),
-        _ => None,
-    }
-}
-
-/// A token Copilot takes from its environment: OAuth (`gho_`), app user (`ghu_`) or
-/// fine-grained (`github_pat_`).
-fn is_token(text: &str) -> bool {
-    ["gho_", "ghu_", "github_pat_"].iter().any(|prefix| {
-        text.strip_prefix(prefix).is_some_and(|rest| {
-            !rest.is_empty()
-                && rest.len() < 256
-                && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
     })
 }
 
@@ -355,36 +290,4 @@ fn socket_dir() -> Result<(PathBuf, OwnedFd)> {
         return Ok((dir, fd));
     }
     bail!("could not create a folder for the keyring proxy")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn picks_the_one_copilot_token() {
-        let one = "[/1]\nlabel = copilot\nsecret = gho_abc123\ncreated = x\n";
-        assert_eq!(pick_token(one).as_deref(), Some("gho_abc123"));
-        // The same token twice is still one.
-        assert_eq!(
-            pick_token(&format!("{one}{one}")).as_deref(),
-            Some("gho_abc123")
-        );
-        // Two logins, or a label faking a second item: no pick.
-        let two = format!("{one}[/2]\nlabel = x\nsecret = gho_other\n");
-        assert_eq!(pick_token(&two), None);
-        // Not a token Copilot takes, or not a token at all.
-        for secret in ["ghp_classic", "gho_", "gho_a b", "password"] {
-            let text = format!("[/x]\nsecret = {secret}\n");
-            assert_eq!(pick_token(&text), None, "{secret}");
-        }
-    }
-
-    #[test]
-    fn roomias_own_handover_is_left_alone() {
-        let mut cmd = Command::new("copilot");
-        cmd.env(COPILOT_TOKEN, "github_pat_x");
-        assert!(!needs_proxy("copilot", &mut cmd).unwrap());
-        assert_eq!(cmd.get_envs().count(), 1);
-    }
 }

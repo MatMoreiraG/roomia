@@ -2747,21 +2747,9 @@ exec "$@""#,
             return Ok(());
         }
 
-        // Copilot's token comes from the keyring, outside the sandbox, even with a classic
-        // token for `gh` in GH_TOKEN, which Copilot rejects.
+        // Copilot gets the filtered keyring bus like agy; roomia reads no token for it.
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let mut copilot = Command::new("copilot");
-        copilot.env("GH_TOKEN", "ghp_classic");
-        assert!(!super::super::keyring::needs_proxy(
-            "copilot",
-            &mut copilot
-        )?);
-        assert!(
-            copilot
-                .get_envs()
-                .any(|(key, value)| key == "COPILOT_GITHUB_TOKEN"
-                    && value == Some(OsStr::new("gho_testtoken1")))
-        );
+        assert!(super::super::keyring::needs_proxy("copilot")?);
 
         let host = |args: &[&str]| -> String {
             let output = Command::new("dbus-send")
