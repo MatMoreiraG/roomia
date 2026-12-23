@@ -143,7 +143,9 @@ fn repo_roots(workspace: &Path) -> Vec<PathBuf> {
             let Some(target) = link.strip_prefix(b"gitdir: ") else {
                 continue;
             };
-            git = dir.join(roomia_platform::fs::path_from_bytes(target.trim_ascii_end()));
+            git = dir.join(roomia_platform::fs::path_from_bytes(
+                target.trim_ascii_end(),
+            ));
         }
         let common = match read_small(&git.join("commondir")) {
             Some(path) => git.join(roomia_platform::fs::path_from_bytes(path.trim_ascii_end())),

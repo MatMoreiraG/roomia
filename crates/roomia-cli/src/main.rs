@@ -13,7 +13,7 @@ use roomia_core::{
     adapters::Local,
     call_policy::{Continue, RoomPolicy, parse_duration},
     instances as core_instances,
-    jobs::{Dismissal, Jobs, Submission},
+    jobs::{Dismissal, Jobs},
     leader_switch,
     quota::Budgets,
     registry::RoomPaths,
@@ -3351,7 +3351,7 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
                         prompt,
                         |_| adapter.call(&room, prompt),
                         |turn| turn.result(adapter.name(), &config),
-                        Submission {
+                        roomia_core::jobs::Submission {
                             access: Some(access.clone()),
                             ..Default::default()
                         },

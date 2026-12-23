@@ -2230,7 +2230,10 @@ mod tests {
         let has_curl = Path::new(curl.get_program()).is_file();
         assert_eq!(gated(header, true)?, has_curl);
         assert!(!gated(header, false)?);
-        assert!(!gated("[http]\nproxy = ada:FAKE@proxy.invalid:8080\n", true)?);
+        assert!(!gated(
+            "[http]\nproxy = ada:FAKE@proxy.invalid:8080\n",
+            true
+        )?);
         assert!(!gated("[user]\nname = Ada\n", true)?);
         Ok(())
     }
