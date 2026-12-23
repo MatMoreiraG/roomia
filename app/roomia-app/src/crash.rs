@@ -453,7 +453,11 @@ pub fn gpu_cause_line(log: &str) -> Option<String> {
 }
 
 /// Runs a command with a timeout and returns its stdout, or one line saying what went wrong.
-pub(crate) fn run_capped(program: &str, args: &[String], timeout: Duration) -> Result<String, String> {
+pub(crate) fn run_capped(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<String, String> {
     let mut child = roomia_platform::programs::named(program)
         .args(args)
         .stdin(Stdio::null())
