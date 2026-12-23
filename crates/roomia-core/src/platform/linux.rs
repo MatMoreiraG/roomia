@@ -2849,6 +2849,7 @@ ls -A /run"#
             &format!(
                 r#"set -e
 test "$(ls -A "$XDG_RUNTIME_DIR")" = bus
+test "$(secret-tool lookup service copilot-cli)" = gho_testtoken1
 test "$(secret-tool lookup service roomia-test)" = other-secret
 printf saved | secret-tool store --label=n service roomia-saved account me
 test "$(secret-tool lookup service roomia-saved)" = saved

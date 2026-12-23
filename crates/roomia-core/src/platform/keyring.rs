@@ -1,8 +1,7 @@
 //! The desktop keyring for the CLIs that keep their login there (Copilot, agy), without the rest
 //! of the session bus. The bus reaches systemd, which runs any program outside the sandbox
-//! (`systemd-run --user`), so the sandbox hides it. Copilot gets its token from the keyring,
-//! read here outside the sandbox. agy has no other way to log in that keeps the user's own
-//! subscription, so it reaches the keyring through `xdg-dbus-proxy`, which lets through only
+//! (`systemd-run --user`), so the sandbox hides it. roomia never reads their login: each CLI
+//! reaches the keyring through `xdg-dbus-proxy` and fetches its own, which lets through only
 //! the Secret Service's calls that read and save items: no delete, lock, new collection, or any
 //! other interface of the keyring daemon.
 
