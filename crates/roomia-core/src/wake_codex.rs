@@ -115,6 +115,7 @@ impl Transport for CodexTransport {
             }
         };
 
+        let queued = String::from_utf8_lossy(&stdout).contains("Queued message");
         if !status.success() {
             if status.code().is_none() {
                 return Err(Error::Ambiguous(
@@ -125,10 +126,15 @@ impl Transport for CodexTransport {
                 .or_else(|| first_line(&stdout))
                 .map(str::to_string)
                 .unwrap_or_else(|| status.to_string());
-            return Err(Error::Transient(reason));
+            // The notice is stored, whatever failed after it: sending it again would store another.
+            return Err(if queued {
+                Error::Ambiguous(format!("codex queued the wake and then failed: {reason}"))
+            } else {
+                Error::Transient(reason)
+            });
         }
 
-        if String::from_utf8_lossy(&stdout).contains("Queued message") {
+        if queued {
             Ok(Accepted)
         } else {
             Err(Error::Ambiguous(
@@ -417,6 +423,38 @@ mod tests {
             Err(Error::Transient(reason)) => assert_eq!(reason, "first problem"),
             other => panic!("expected transient, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn nonzero_exit_after_the_queue_confirmation_is_not_sent_again() {
+        let dir = temp_dir("queued-fail");
+        let script = write_script(
+            &dir,
+            "codex",
+            "#!/bin/sh\necho 'Queued message 42'\necho 'resume failed' >&2\nexit 1\n",
+        );
+        let transport = CodexTransport::with_program(&script);
+        let mut reg = registration("codex", Some(THREAD));
+        reg.room = dir.clone();
+
+        match transport.deliver(&reg, "d", TEXT) {
+            Err(Error::Ambiguous(reason)) => assert!(reason.contains("resume failed"), "{reason}"),
+            other => panic!("expected ambiguous, got {other:?}"),
+        }
+
+        let mut watcher = Watcher::in_memory(&dir);
+        watcher.register(reg).unwrap();
+        let mail = Watermark {
+            unread: Some(1),
+            acknowledged: 0,
+        };
+        let start = Utc::now();
+        let mut sent = 0;
+        for offset in [0, 5, 35, 155] {
+            let now = start + chrono::Duration::seconds(offset);
+            sent += watcher.tick(now, mail, &transport).unwrap().len();
+        }
+        assert_eq!(sent, 1);
     }
 
     #[test]

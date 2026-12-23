@@ -69,16 +69,21 @@ fn escape_config_value(value: &str) -> String {
 }
 
 /// True when `endpoint` is a plain-http loopback URL: `http://` followed by the host
-/// `127.0.0.1` or `localhost` exactly, then end of string, a port, a path or a query.
-/// Everything else is rejected, including `127.0.0.1.example.com`, `localhost.example.com`,
-/// userinfo (`@`) and `https://`, so the server password is never sent off-box.
+/// `127.0.0.1` or `localhost` exactly, then an optional numeric port, then end of string, a path
+/// or a query. Everything else is rejected, including `127.0.0.1.example.com`,
+/// `localhost.example.com`, userinfo (`127.0.0.1:x@example.com`) and `https://`, so the server
+/// password is never sent off-box.
 fn is_loopback_http(endpoint: &str) -> bool {
     let Some(rest) = endpoint.strip_prefix("http://") else {
         return false;
     };
-    let host_end = rest.find(['/', ':', '?']).unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    !host.contains('@') && matches!(host, "127.0.0.1" | "localhost")
+    let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let numeric = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    matches!(host, "127.0.0.1" | "localhost") && port.is_none_or(numeric)
 }
 
 impl Transport for OpenCodeTransport {
@@ -124,7 +129,12 @@ impl Transport for OpenCodeTransport {
         let config = format!("user = \"opencode:{}\"\n", escape_config_value(&password));
 
         let mut cmd = Command::new(&self.program);
+        // `-q` works only as the first argument. It skips `~/.curlrc`, and `--noproxy` overrides
+        // the proxy variables, so the password goes to the loopback server and nowhere else.
         cmd.args([
+            "-q",
+            "--noproxy",
+            "*",
             "-s",
             "-m",
             "15",
@@ -311,6 +321,23 @@ mod tests {
     }
 
     #[test]
+    fn curl_ignores_its_config_file_and_every_proxy() {
+        let dir = temp_dir("noproxy");
+        let (script, argv_file, _) = status_script(&dir, 200);
+        let transport = OpenCodeTransport::with_program(&script);
+        let reg = registration("opencode", Some(SESSION), ENDPOINT);
+
+        with_server_password(Some(PASSWORD), || {
+            assert_eq!(transport.deliver(&reg, "d", TEXT), Ok(Accepted));
+        });
+
+        let argv = fs::read_to_string(&argv_file).unwrap();
+        let args: Vec<&str> = argv.lines().collect();
+        assert_eq!(args[0], "-q", "curl honours -q only as its first argument");
+        assert!(args.windows(2).any(|pair| pair == ["--noproxy", "*"]));
+    }
+
+    #[test]
     fn client_error_statuses_are_permanent() {
         for status in [409u16, 401] {
             let dir = temp_dir(&format!("err{status}"));
@@ -418,13 +445,19 @@ mod tests {
             "http://127.0.0.1.example.com",
             "http://localhost.example.com",
             "http://user@127.0.0.1:4096",
+            "http://127.0.0.1:x@other.host",
+            "http://127.0.0.1:4096@other.host",
+            "http://localhost:4096:x@other.host/path",
             "https://127.0.0.1:4096",
         ] {
             let reg = registration("opencode", Some(SESSION), endpoint);
-            assert!(
-                matches!(transport.deliver(&reg, "d", TEXT), Err(Error::Permanent(_))),
-                "endpoint {endpoint} should be permanent"
-            );
+            // The reason is checked because an unset password is Permanent too.
+            match transport.deliver(&reg, "d", TEXT) {
+                Err(Error::Permanent(reason)) => {
+                    assert!(reason.contains("not a loopback"), "{endpoint}: {reason}");
+                }
+                other => panic!("endpoint {endpoint} should be permanent, got {other:?}"),
+            }
         }
     }
 
