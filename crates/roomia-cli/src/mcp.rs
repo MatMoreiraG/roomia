@@ -191,6 +191,8 @@ pub fn serve(
     output: impl Write + Send,
     claude_channel: bool,
 ) -> Result<()> {
+    // First, before this server starts a thread: each tools/call gets its own.
+    roomia_platform::memory::limit_allocator();
     let mut line = Vec::new();
     let called_agent = env::var_os("ROOMIA_ROLE").is_some();
     let home = env::var_os("HOME").map(std::path::PathBuf::from);

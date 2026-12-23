@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 roomia-core = { path = "../roomia-core" }
+roomia-platform = { path = "../roomia-platform" }
 roomia-plugin = { path = "../roomia-plugin" }
 chrono.workspace = true
 serde.workspace = true

@@ -1392,6 +1392,25 @@ pub mod random {
 
 /// Memory the system can give new work.
 pub mod memory {
+    /// Make glibc hold less freed memory: at most 2 arenas, and blocks of 128 KiB or more in
+    /// their own mappings, returned when freed. Call it before the first thread starts. A
+    /// limit the user set with `MALLOC_ARENA_MAX` or `MALLOC_MMAP_THRESHOLD_` is left alone.
+    /// `mallopt` changes only this process, so children don't inherit the limits. A no-op
+    /// without glibc on Linux.
+    pub fn limit_allocator() {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        for (variable, parameter, value) in [
+            ("MALLOC_ARENA_MAX", libc::M_ARENA_MAX, 2),
+            ("MALLOC_MMAP_THRESHOLD_", libc::M_MMAP_THRESHOLD, 131_072),
+        ] {
+            if std::env::var_os(variable).is_none() {
+                // SAFETY: mallopt takes two integers and changes only the allocator's
+                // settings, under the allocator's own lock.
+                unsafe { libc::mallopt(parameter, value) };
+            }
+        }
+    }
+
     /// Bytes of memory available without swapping (`MemAvailable`). `None` on Windows and on
     /// Unix systems without `/proc/meminfo`, and when it cannot be read.
     pub fn available() -> Option<u64> {
