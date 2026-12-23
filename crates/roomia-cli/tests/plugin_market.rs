@@ -76,6 +76,43 @@ fn sign(root: &Path, channel: &str) -> Output {
     )
 }
 
+/// `grant` replays the marker the same way, but it needs a terminal before it gets there.
+#[cfg(target_os = "linux")]
+#[test]
+fn commands_that_write_plugin_state_stop_when_an_adoption_cannot_be_finished() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let plugins = root.join("data/roomia/plugins");
+    fs::create_dir_all(&plugins).unwrap();
+    let marker = plugins.join(".adopt-origin.toml");
+    fs::write(&marker, "broken").unwrap();
+    for args in [
+        &["settings", "hello"][..],
+        &["settings", "hello", "--print-defaults"],
+        &["secret", "set", "hello", "api_key"],
+        &["run", "hello"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .current_dir(root)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env_remove("ROOMIA_ROLE")
+            .stdin(std::process::Stdio::null())
+            .arg("plugin")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr.contains("finishing an interrupted plugin adoption"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(marker.is_file());
+    assert!(!root.join("config/roomia/plugins").exists());
+}
+
 #[test]
 fn keygen_prints_only_the_public_key_and_never_overwrites() {
     let dir = tempdir().unwrap();

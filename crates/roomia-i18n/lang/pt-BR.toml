@@ -190,6 +190,7 @@
 "plugins.installing" = "Instalando..."
 "plugins.paste_url" = "Cole a URL do plugin personalizado"
 "plugins.revoked_grants_error" = "Não foi possível remover as permissões dos plugins revogados: {error}"
+"plugins.renew_leases_error" = "Não foi possível renovar as concessões de permissão dos plugins: {error}"
 "plugins.reading_plugins" = "Lendo plugins…"
 "plugins.no_installed" = "Nenhum plugin instalado"
 "plugins.running" = "Executando…"

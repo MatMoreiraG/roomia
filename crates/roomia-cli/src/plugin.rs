@@ -15,7 +15,7 @@ use roomia_plugin::{
     approval::Approver,
     broker, cli,
     grants::{self, By, Grants},
-    install::Paths,
+    install::{self, Paths},
     manifest::{FILE_NAME, Manifest},
     market,
 };
@@ -77,7 +77,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
                 io::stdin().is_terminal(),
             )?;
             let paths = Paths::user()?;
-            let (dir, manifest) = broker::installed(&paths.plugins, &id)?;
+            let (dir, manifest) = install::current(&paths, &id)?;
             ensure!(
                 grants::declared(&manifest, &permission),
                 "{id} does not declare an available {permission} permission"
@@ -111,7 +111,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
         }
         Action::Run { id } => {
             let paths = Paths::user()?;
-            let (dir, manifest) = broker::installed(&paths.plugins, &id)?;
+            let (dir, manifest) = install::current(&paths, &id)?;
             let host = host_binary()?;
             let log_dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;

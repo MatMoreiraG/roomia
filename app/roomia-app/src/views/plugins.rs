@@ -109,6 +109,13 @@ mod words {
         )
         .replace("{error}", error)
     }
+    pub fn renew_leases_error(error: &str) -> String {
+        t(
+            "plugins.renew_leases_error",
+            "Could not renew the plugin permission leases: {error}",
+        )
+        .replace("{error}", error)
+    }
     pub fn reading_plugins() -> &'static str {
         t("plugins.reading_plugins", "Reading plugins…")
     }
@@ -268,6 +275,7 @@ pub(super) struct PluginsWindow {
     /// Installed plugins that the last refresh quarantined, each with the signed reason.
     quarantined: Vec<(String, String)>,
     quarantine_error: Option<String>,
+    renew_error: Option<String>,
     import_open: bool,
     import: Import,
     import_error: Option<String>,
@@ -305,6 +313,7 @@ impl PluginsWindow {
             market_error: None,
             quarantined: Vec::new(),
             quarantine_error: None,
+            renew_error: None,
             import_open: false,
             import: Import::Idle,
             import_error: None,
@@ -359,7 +368,8 @@ impl PluginsWindow {
                         this.market = market;
                         this.quarantined = refreshed.quarantined;
                         this.quarantine_error = refreshed.quarantine_error;
-                        // The grants of a quarantined plugin changed on disk.
+                        this.renew_error = refreshed.renew_error;
+                        // The grants of a quarantined plugin and the leases changed on disk.
                         if let Ok(rows) = rows {
                             this.rows = rows;
                         }
@@ -1204,6 +1214,13 @@ impl PluginsWindow {
                             div()
                                 .text_color(hsla(c.bad))
                                 .child(words::revoked_grants_error(&error)),
+                        )
+                    })
+                    .when_some(self.renew_error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .text_color(hsla(c.bad))
+                                .child(words::renew_leases_error(&error)),
                         )
                     })
                     .when_some(self.error.clone(), |el, error| {

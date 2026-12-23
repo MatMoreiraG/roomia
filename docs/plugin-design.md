@@ -191,7 +191,7 @@ secrets and `remove` data cleanup; slice 3 adds the app dialog)
   records, settings file, grants, and the number of keyring secrets).
   Cancel drops the adoption request and leaves every file byte-identical. Confirming ALWAYS asks to
   re-confirm every declared dangerous permission, even when `module_sha256` is unchanged; in
-  `adopt_with_permissions`, existing dangerous grants are cleared before applying confirmed grants.
+  `adopt_with_permissions`, all existing grants are cleared before applying the confirmed ones.
 - **Audit and one-way legacy adoption**: adoption writes `adopted_from = "<old_origin>"` (including
   `adopted_from = "legacy"`) into the staged `.roomia-pin.toml`. Legacy adoption is one-way;
   `Grants::rekey` and the installer refuse moving back to a legacy key.
@@ -210,19 +210,22 @@ secrets and `remove` data cleanup; slice 3 adds the app dialog)
      again; a failure keeps the marker and stops before anything else moves.
   6. Rename `plugin-data/<old_key>` to `plugin-data/<new_key>` if present.
   7. Rename `plugins/<old_key>.toml` to `plugins/<new_key>.toml` if present.
-  8. Inside `Grants::update`, re-key the `old_key` entry to `new_key` (`Grants::rekey`), clear
-     dangerous grants unless re-confirmed, apply confirmed permissions, and atomically write
-     `grants.toml`. Re-keyed grants keep their original `module_sha256`, so a changed module hash
-     makes them inert as before; `Grants::revoke_id` continues to match both bare legacy and
+  8. Inside `Grants::update`, re-key the `old_key` entry to `new_key` (`Grants::rekey`), revoke
+     every grant in it, common ones included, apply the confirmed permissions, and atomically
+     write `grants.toml`. The confirmed list is complete: a permission left off in the dialog is
+     off after the adoption, and only the lease carries over. A same-path local reinstall does
+     the same in place. `Grants::revoke_id` continues to match both bare legacy and
      origin-scoped keys.
   9. Replace old-origin version directories under `plugins/<id>/` with the staged payload, mark it
      read-only, and remove the staging directory.
   10. Delete `.adopt-origin.toml`.
-- **Idempotent replay**: at the start of `install::list`, `install`, `adopt` and `remove`, if
-  `.adopt-origin.toml` exists, Roomia acquires `.install.lock`, replays any remaining steps (each
-  step checks existence first; the secrets step accepts copies that are already stored with the
-  same value and deletes only what is left of the old entries), and deletes the marker. A replay
-  that fails, for example on a keyring error, reports it and keeps the marker. For same-path local
+- **Idempotent replay**: at the start of `install::list`, `install`, `adopt`, `remove` and
+  `install::current` (used by `roomia plugin settings`, `secret set`, `grant` and `run`, and by the
+  app's run and permission switch, which stop if the replay fails), if `.adopt-origin.toml`
+  exists, Roomia acquires `.install.lock`, replays any remaining steps (each step checks
+  existence first; the secrets step accepts copies that are already stored with the same value
+  and deletes only what is left of the old entries), and deletes the marker. A replay that fails,
+  for example on a keyring error, reports it and keeps the marker. For same-path local
   reinstall (`old_key == new_key`), state stays in place with no rename or marker needed.
 - **Keyring support**: Linux uses `secret-tool` and lists entries by the exact service attribute.
   Windows target names hash the entry name, so entries cannot be listed by name there; moving or
@@ -869,7 +872,7 @@ show "community, unverified" and start in ask-each-time mode.
 Revocation: `revoked.toml` lists module hashes and, for a full ban, plugin ids, each with a
 reason. A match stops the plugin at once and moves it to quarantine. The user sees the reason.
 A verified list also renews the lease of every installed plugin it does not ban (`renew_installed`,
-run by `roomia plugin market refresh`); a banned plugin keeps its old lease.
+run by `roomia plugin market refresh` and the app's refresh); a banned plugin keeps its old lease.
 `roomia plugin quarantine list` and `roomia plugin quarantine release ID` (terminal only, not for
 a revoked hash).
 
@@ -1101,8 +1104,9 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 9. Resolved. Grants carry a lease of about 3 days, and a reinstall of the same version is
    refused (`install.rs`), so install alone could not renew it. Now an explicit grant (`Grants::grant`,
    used by `roomia plugin grant` and the app switch) renews the lease from the time of the grant, by
-   the plugin's `lease_days`. Revoke never extends it. Renewal never happens from a plugin call or
-   inside a roomia call, where changing grants is still refused.
+   the plugin's `lease_days`. If the lease had expired, the plugin's other dangerous grants are
+   dropped first, so they do not come back on. Revoke never extends it. Renewal never happens from
+   a plugin call or inside a roomia call, where changing grants is still refused.
 10. `build.target` allows `wasm32-wasip2` and section 9 lists a wildcard `wasi:*` allowlist, but the
     runtime refuses every `wasi:` import and links no `wasmtime-wasi`. Recommended: drop
     `wasm32-wasip2` and the wildcard list until WASI is implemented with explicit stubs and limits.

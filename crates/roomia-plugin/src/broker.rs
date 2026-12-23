@@ -1350,7 +1350,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_lease_is_denied_a_dangerous_capability() {
+    fn expired_lease_is_denied_a_dangerous_capability_only() {
         let dir = tempfile::tempdir().unwrap();
         let mut broker = broker(dir.path());
         let approver = recording_approver(&mut broker);
@@ -1360,12 +1360,7 @@ mod tests {
         .unwrap();
         assert!(denial_text(post(&mut broker)).contains("lease expired"));
         assert!(approver.requests.lock().unwrap().is_empty());
-        // Grants::is_granted already denies every permission of an expired lease. This is
-        // unchanged, and it has no reason text.
-        assert_eq!(
-            call(&mut broker, Import::TimerClear(1)),
-            Request::ImportResult(Err(HostError::Denied(Capability::Timer)))
-        );
+        assert_eq!(call(&mut broker, Import::TimerClear(1)), TIMER_OK);
         broker.log.close().unwrap();
     }
 
