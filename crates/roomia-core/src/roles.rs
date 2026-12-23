@@ -12,7 +12,8 @@
 //!
 //! Each agent has one setting, its highest role (`role` in routing.toml, the ceiling). A call may
 //! ask for a role above it: the leader's call waits while the user approves or denies it in the
-//! app ([`crate::call_approval`]), and nothing else answers. A denial refuses the
+//! app or with `roomia approvals` in their own terminal ([`crate::call_approval`]), and nothing
+//! else answers. A denial refuses the
 //! call and no answer follows the `approvals.role` setting (`deny` by default); roomia never
 //! picks another role or agent in its place. In a folder that is not trusted,
 //! routing.toml cannot raise an agent's ceiling above its built-in one, but the user can still
@@ -373,7 +374,8 @@ impl Assignment {
     /// Reads `role`, and the keys older files used instead. Before #98 `roles` locked an agent to
     /// a list, and `role = "auto"` let a call pick up to `max_role` (else `default_role`). The
     /// highest role each of those allowed without asking is the ceiling now. `lock_role` is read
-    /// and dropped: a role above the ceiling is always the user's call, in the app.
+    /// and dropped: a role above the ceiling is always the user's call, in the app or with
+    /// `roomia approvals` in their own terminal.
     pub(crate) fn take(table: &mut toml::Table) -> Result<Self> {
         let role: Option<String> = field(table, "role")?;
         let default_role: Option<String> = field(table, "default_role")?;
@@ -467,7 +469,7 @@ pub(crate) struct Resolved {
 pub struct Grant {
     pub role: Role,
     /// The agent's highest role, when the call asks for more: the user approves the call in the
-    /// app before it starts.
+    /// app or with `roomia approvals` in their own terminal before it starts.
     pub above: Option<Role>,
 }
 
@@ -561,7 +563,8 @@ pub struct AgentRoles {
     pub default_role: String,
     /// Roles a call gets without asking, lowest first.
     pub allowed_roles: Vec<String>,
-    /// Roles a call may ask for; each waits for the user's approval in the app.
+    /// Roles a call may ask for; each waits for the user's approval in the app or with
+    /// `roomia approvals` in their own terminal.
     pub approval_roles: Vec<String>,
     /// Roles turned off in this room for every agent.
     pub disabled_roles: Vec<String>,
@@ -725,7 +728,7 @@ impl Policy {
 
     /// The role a call gets: the one it asks for, else the agent's default. A role above the
     /// agent's highest one comes back with `above` set: the call starts only once the user
-    /// approved it in the app.
+    /// approved it in the app or with `roomia approvals` in their own terminal.
     pub(crate) fn grant(
         &self,
         agent: &str,
@@ -744,8 +747,9 @@ impl Policy {
         })
     }
 
-    /// The role a call runs with. `approved` says the user approved, in the app, a role above
-    /// the agent's highest one for this call.
+    /// The role a call runs with. `approved` says the user approved, in the app or with
+    /// `roomia approvals` in their own terminal, a role above the agent's highest one for this
+    /// call.
     pub(crate) fn resolve(
         &self,
         room: &Room,
@@ -760,7 +764,7 @@ impl Policy {
             ensure!(
                 approved,
                 "{agent}: role {} is above its highest role, {ceiling}, and the user did not \
-                 approve it in the Roomia app; this call is refused",
+                 approve it in the Roomia app or with `roomia approvals`; this call is refused",
                 grant.role
             );
         }
@@ -1095,8 +1099,8 @@ mod tests {
         assert_eq!(ignored, ["opencode.role"]);
         let lowered = assignment("role = 'intern'")?;
         assert_eq!(policy.agent("codex", &lowered)?.max_role, "intern");
-        // routing.toml cannot raise the ceiling here, so the call goes to the app like any other
-        // call above it.
+        // routing.toml cannot raise the ceiling here, so the call needs approval in the app or
+        // via `roomia approvals` like any other call above it.
         assert_eq!(
             policy.grant("opencode", "opencode", &raised, Some("senior"))?,
             Grant {
