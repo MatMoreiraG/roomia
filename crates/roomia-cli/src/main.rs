@@ -3521,6 +3521,13 @@ fn open_command_run(agent: String, run: bool, room_path: &Path) -> Result<()> {
         let mut command = interactive_command(&instance, &config, &room)?;
         config.env_args(&mut command, instance.adapter().name());
         command.env(core_instances::LEADER_VAR, instance.account_name());
+        // An agent's session folder may hold what it left there: in the sandbox, like a call.
+        let (command, _sandbox) = roomia_core::adapter::account_sandbox(
+            command,
+            instance.adapter().name(),
+            config.config_dir.as_deref(),
+            Some(&room.workspace()),
+        )?;
         return Err(roomia_core::platform::exec(command).into());
     }
     let command = open_command(&agent, &room)?;

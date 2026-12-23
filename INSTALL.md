@@ -301,7 +301,7 @@ roomia drives the official CLIs with your own logins. It finds each one on `PATH
 
 Install and sign in to each CLI the way its own docs say. roomia never reads their credential files.
 
-Claude and Codex agents that roomia calls sign in once more, apart from your own login: run `roomia login claude` and `roomia login codex` (the app's sign-in screen runs the same). They keep their login and state in `~/.config/roomia/accounts/.claude` and `.codex`, so a hook, MCP server or setting an agent writes there runs only inside the sandbox, never in your own `~/.claude` or `~/.codex`. Extra accounts (`roomia account add`) already work this way. roomia itself still runs the CLI in those folders outside the sandbox for its login check, quota reading and model list; closing that is the next step.
+Claude and Codex agents that roomia calls sign in once more, apart from your own login: run `roomia login claude` and `roomia login codex` (the app's sign-in screen runs the same). They keep their login and state in `~/.config/roomia/accounts/.claude` and `.codex`, so a hook, MCP server or setting an agent writes there runs only inside the sandbox, never in your own `~/.claude` or `~/.codex`. Extra accounts (`roomia account add`) already work this way. When roomia itself runs the CLI in one of those folders (its login check, quota reading, model list and `roomia open --run`), that runs in the sandbox too. Only the login itself runs outside it.
 
 You need at least one leader CLI to do anything useful: `claude`, `codex`, `agy`, `opencode` or `copilot` can all lead a room through `roomia lead`. `cursor` and `devin` only take delegated calls and cannot lead.
 

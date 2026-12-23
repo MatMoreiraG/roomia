@@ -187,6 +187,15 @@ impl Agent {
             ..Config::default()
         }
         .env_args(&mut cmd, self.name());
+        // The account's folder may hold what an agent left there: in the sandbox, like a call.
+        if !Path::new(program).is_file() {
+            return LoginState::Unknown;
+        }
+        let Ok((cmd, _sandbox)) =
+            crate::adapter::account_sandbox(cmd, self.name(), dir, Some(workspace))
+        else {
+            return LoginState::Unknown;
+        };
         match quiet_exit_code(cmd, timeout) {
             Some(0) => LoginState::LoggedIn,
             Some(1) => LoginState::LoggedOut,
@@ -1108,6 +1117,26 @@ mod tests {
                 assert!(started.elapsed() < Duration::from_secs(4));
             }
         }
+        // It runs in the sandbox: the account folder is writable, the home outside it is not.
+        let escape = Config::default()
+            .home
+            .join(format!(".roomia-status-escape-{}", std::process::id()));
+        fs::write(
+            &program_path,
+            format!(
+                ": > '{account}/inside'\n\
+                 (: > '{}') 2>/dev/null\n\
+                 exit 0\n",
+                escape.display()
+            ),
+        )?;
+        let shell = roomia_platform::shell::posix();
+        assert_eq!(
+            check(Path::new(shell.get_program()), &shell_args),
+            LoginState::LoggedIn
+        );
+        assert!(config_dir.join("inside").exists());
+        assert!(!escape.exists(), "{}", escape.display());
         Ok(())
     }
 

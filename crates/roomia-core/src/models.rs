@@ -505,8 +505,15 @@ impl Catalog {
                     cmd.args(["debug", "models"]);
                     codex::parse_debug_models
                 };
+                // Codex runs in its account folder: in the sandbox, like a call.
+                let dir = (program == "codex")
+                    .then(|| catalog_dir(program, config))
+                    .flatten();
                 update_cache::<CatalogCache<Self>>(&catalog_path(program, config), |cache| {
                     cache.refresh_result(Utc::now(), || {
+                        let (cmd, _sandbox) =
+                            adapter::account_sandbox(cmd, program, dir.as_deref(), None)
+                                .map_err(|error| format!("{error:#}"))?;
                         capture_catalog_result(cmd, parse, CATALOG_TIMEOUT)
                     })
                 })
@@ -732,19 +739,23 @@ pub(crate) fn account_cache(home: &Path, account: Option<&Path>) -> PathBuf {
     )
 }
 
-pub(crate) fn catalog_command(program: &str, config: &Config) -> Command {
-    let mut cmd = adapter::login_check_command(program.as_ref());
-    // Use only the account directory. Config::env may carry sign-in variables for calls.
-    let config_dir = if program == "codex" {
+/// The folder a catalog command runs its CLI in.
+fn catalog_dir(program: &str, config: &Config) -> Option<PathBuf> {
+    if program == "codex" {
         config
             .config_dir
             .clone()
             .or_else(|| crate::quota::primary_dir(program))
     } else {
         config.config_dir.clone()
-    };
+    }
+}
+
+pub(crate) fn catalog_command(program: &str, config: &Config) -> Command {
+    let mut cmd = adapter::login_check_command(program.as_ref());
+    // Use only the account directory. Config::env may carry sign-in variables for calls.
     Config {
-        config_dir,
+        config_dir: catalog_dir(program, config),
         ..Config::default()
     }
     .env_args(&mut cmd, program);

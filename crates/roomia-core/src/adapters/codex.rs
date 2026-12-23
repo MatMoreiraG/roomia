@@ -866,6 +866,9 @@ pub fn refresh_quota(config: &Config) -> Result<()> {
     let mut cmd = command("codex", &std::env::temp_dir());
     config.env_args(&mut cmd, "codex");
     cmd.arg("app-server");
+    // The account's folder may hold what an agent left there: in the sandbox, like a call.
+    let (mut cmd, _sandbox) =
+        crate::adapter::account_sandbox(cmd, "codex", config.config_dir.as_deref(), None)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
