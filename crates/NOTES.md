@@ -483,7 +483,9 @@ Writing jobs run in their own Git checkout by default (`[workspace] worktrees = 
 makes a shared clone of the workspace under `$XDG_STATE_HOME/roomia/worktrees/` (Git objects come
 from the project through an alternate) and checks out the room branch there. After the agent
 finishes, Roomia commits the job's changes (#80: edits to tracked files, plus new files inside the
-call's declared `paths`, from MCP, plan tasks or `call --path`; any other untracked file stays in
+call's declared `paths`, from MCP, plan tasks or `call --path`, or inside an `access.edit` or
+`access.move` folder or equal to a path named there, read from the job record at every seal (#347);
+`job_review_diff` ends with the files left out and why; any other untracked file stays in
 the checkout, the job ends `blocked` naming it, and the leader commits or deletes it there before
 `roomia merge retry`; the merge record's `tests_run` is 0 when no tests ran), releases the chair and the agent lock, and queues the
 job in the workspace's merge queue. The queue merges each job onto the current branch, runs the
