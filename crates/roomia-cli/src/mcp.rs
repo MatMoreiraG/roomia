@@ -222,7 +222,8 @@ pub fn serve(
         wait_cap: env::var(CLIENT_CALL_LIMIT)
             .ok()
             .and_then(|seconds| seconds.parse::<u64>().ok())
-            .map(|seconds| seconds.saturating_sub(CLIENT_CALL_MARGIN)),
+            .filter(|seconds| *seconds > CLIENT_CALL_MARGIN)
+            .map(|seconds| seconds - CLIENT_CALL_MARGIN),
         ..Connection::default()
     };
     // Leader servers only: a called agent's room may be read-only and its servers come and go.
@@ -1843,11 +1844,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             tier: cx.tier()?,
             kind: cx.kind()?,
             timeout,
-            background: if connection.wait_cap.is_some() {
-                Some(true)
-            } else {
-                background
-            },
+            background: connection.wait_cap.map(|_| true).or(background),
             mcp: true,
             interactive: true,
             call_default_wait: None,
@@ -1904,9 +1901,9 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
         if let Some(agent) = result["agent"].as_str() {
             result["agent"] = names.show(agent).into();
         }
-        if connection.wait_cap.is_some() && background == Some(false) && !dry_run {
-            result["note"] = "Started in the background: this client stops a tool call before \
-                              most calls finish. Use job_wait."
+        if connection.wait_cap.is_some() && !dry_run {
+            result["note"] = "Runs in the background, since this client stops a tool call \
+                              within minutes. Use job_wait."
                 .into();
         }
         result
@@ -2754,6 +2751,38 @@ mod tests {
                 let reply = reply.take().unwrap().to_string();
                 assert!(reply.contains("Waited 1 seconds"), "{reply}");
                 assert!(reply.contains("timed_out"), "{reply}");
+            },
+        );
+    }
+
+    #[test]
+    fn a_client_limit_runs_calls_in_the_background() {
+        crate::with_test_home(
+            "mcp::tests::a_client_limit_runs_calls_in_the_background",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                for (wait_cap, background) in [(None, false), (Some(150), true)] {
+                    let connection = Connection {
+                        wait_cap,
+                        ..Connection::default()
+                    };
+                    let request = json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "call_agent", "arguments": {
+                            "agent": "codex", "task": "t", "background": false, "dry_run": true,
+                        }},
+                    });
+                    let reply = std::cell::RefCell::new(None);
+                    dispatch(&room, request, &connection, &|value| {
+                        *reply.borrow_mut() = value;
+                        true
+                    });
+                    let reply = reply.take().unwrap().to_string();
+                    assert!(
+                        reply.contains(&format!("\\\"background\\\":{background}")),
+                        "{reply}"
+                    );
+                }
             },
         );
     }

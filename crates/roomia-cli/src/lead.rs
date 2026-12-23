@@ -137,7 +137,7 @@ fn base(lead: &Lead) -> Command {
 }
 
 /// `run` is this leader run's id; `None` for an entry that outlives the run (Claude's channel
-/// entry, agy's config file).
+/// entry).
 fn mcp_server(lead: &Lead, room: &Path, exe: &Path, run: Option<&str>) -> McpServer {
     let mut env = json!({LEADER_VAR: lead.name});
     if let Some(run) = run {

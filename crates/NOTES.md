@@ -292,7 +292,10 @@ OpenCode gets `mcp.roomia` (`type = "local"`, `command` array, `environment`) me
 its own config file (section below): every `lead agy` launch runs `agy mcp add -e ... roomia --
 <roomia> --room <dir> mcp`, which adds or updates the roomia server for that room and refreshes
 `ROOMIA_LEADER_RUN`. roomia never reads or writes that file, which may hold other servers' keys;
-if `agy mcp add` fails, agy is not started. Every server block (Codex too, as `mcp_servers.roomia.env.ROOMIA_LEADER`)
+if `agy mcp add` fails, agy is not started. The entry is global, so two agy leaders in different
+rooms share it and the last launch wins, with no warning (roomia can't see the old entry). Run
+here against a fake `agy` only; Antigravity's docs say `-e` repeats and `add` updates an existing
+name. Every server block (Codex too, as `mcp_servers.roomia.env.ROOMIA_LEADER`)
 carries `ROOMIA_LEADER`, since a CLI may start MCP servers with only a few of its variables. Tested with fake executables
 (`tests/lead.rs`); the Copilot flag and the OpenCode config keys were not run against the real CLIs
 here. Gemini CLI is not a `lead` target: register roomia in `~/.gemini/settings.json` (below) and
@@ -1002,7 +1005,8 @@ Gemini CLI appends MCP server instructions to its system instructions.
 `roomia lead agy` registers the server with `agy mcp add`, which has no timeout option, so agy stops
 a tool call after three minutes. The server gets `ROOMIA_CLIENT_CALL_SECONDS=180`: `job_wait` then
 waits at most 150 seconds and says to call it again, and `call_agent` always starts its job in the
-background (`background: false` is answered with a note).
+background, over `background: false` or a sync `calls.mode`, with a note. A value of 30 or less is
+ignored.
 [Antigravity MCP servers](https://antigravity.google/docs/mcp). Antigravity’s default MCP mode caches the instructions on disk and puts the
 cache directory in the model’s prompt. Roomia passes a private session directory through `--add-dir`
 with one `always_on` rule per instruction section. Antigravity injects those rules on each turn,
