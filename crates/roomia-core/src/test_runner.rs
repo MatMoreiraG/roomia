@@ -248,14 +248,119 @@ pub(crate) fn plan_with_closure(
     if let Some(closure) = &closure {
         changed = closure.apply(&mut always, &policy.folders, changed);
     }
-    let cmds = plan(
+    let mut cmds = plan(
         &policy.command,
         &always,
         &policy.folders,
         &detected,
         &changed,
     );
+    drop_covered(&mut cmds, &policy.command, checkout);
     (cmds, closure.map(|closure| closure.note()))
+}
+
+/// The arguments of one `cargo test` step that decide what it tests.
+#[derive(Default)]
+struct CargoTest {
+    /// Feature, profile and target flags, which change the code under test.
+    mode: BTreeSet<(String, String)>,
+    packages: Vec<String>,
+    workspace: bool,
+}
+
+/// Parse a `cargo test` step. `None` for another subcommand or any argument not known here,
+/// such as a test filter, `--lib` or anything after `--`.
+fn cargo_test_step(step: &str) -> Option<CargoTest> {
+    let mut words = step.split_whitespace();
+    if words.next() != Some("cargo") || words.next() != Some("test") {
+        return None;
+    }
+    let mut out = CargoTest::default();
+    while let Some(word) = words.next() {
+        let (flag, inline) = match word.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (word, None),
+        };
+        let mut value = || inline.or_else(|| words.next()).map(str::to_owned);
+        match flag {
+            "--workspace" | "--all" => out.workspace = true,
+            "-p" | "--package" => out.packages.push(value()?),
+            "--locked" | "--offline" | "--frozen" | "--no-fail-fast" | "-q" | "--quiet" => {}
+            "-j" | "--jobs" => {
+                value()?;
+            }
+            "-r" | "--release" => {
+                out.mode.insert(("--release".into(), String::new()));
+            }
+            "--all-features" | "--no-default-features" => {
+                out.mode.insert((flag.into(), String::new()));
+            }
+            "-F" | "--features" => {
+                out.mode.insert(("--features".into(), value()?));
+            }
+            "--profile" | "--target" => {
+                out.mode.insert((flag.into(), value()?));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Drop each folder command that the planned root command already runs: the folder is a member of
+/// the root Cargo workspace and its command is a `cargo test` with the same feature, profile and
+/// target flags as the root `cargo test --workspace`. Anything not understood is kept.
+fn drop_covered(cmds: &mut Vec<TestCmd>, command: &str, checkout: &Path) {
+    if !cmds.iter().any(|cmd| cmd.folder.as_os_str().is_empty()) {
+        return;
+    }
+    // Only `&&` keeps every step's failure, and only cargo steps leave the folder unchanged.
+    let command = command.trim();
+    let mut steps = command.split("&&").map(str::trim);
+    if command.contains(['\n', ';', '|'])
+        || !steps
+            .clone()
+            .all(|step| step.starts_with("cargo ") && !step.contains('&'))
+    {
+        return;
+    }
+    let Some(root) = steps.find_map(|step| {
+        cargo_test_step(step).filter(|test| test.workspace && test.packages.is_empty())
+    }) else {
+        return;
+    };
+    let Some(members) = workspace_edges(checkout, Path::new("")) else {
+        return;
+    };
+    let names: BTreeSet<String> = members
+        .keys()
+        .filter_map(|member| {
+            let text = fs::read_to_string(checkout.join(member).join("Cargo.toml")).ok()?;
+            let manifest: toml::Value = toml::from_str(&text).ok()?;
+            Some(manifest.get("package")?.get("name")?.as_str()?.to_owned())
+        })
+        .collect();
+    // Cargo and rustup settings below the root apply only to a command run from there.
+    let own_settings = |folder: &Path| {
+        folder
+            .ancestors()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(|dir| {
+                [".cargo", "rust-toolchain", "rust-toolchain.toml"]
+                    .iter()
+                    .any(|name| checkout.join(dir).join(name).exists())
+            })
+    };
+    cmds.retain(|cmd| {
+        let covered = members.contains_key(&cmd.folder)
+            && !own_settings(&cmd.folder)
+            && cmd.command.trim().split("&&").all(|step| {
+                cargo_test_step(step).is_some_and(|test| {
+                    test.mode == root.mode && test.packages.iter().all(|name| names.contains(name))
+                })
+            });
+        !covered
+    });
 }
 
 /// The workspace crates a change reaches through path dependencies, and any other Cargo
@@ -1682,6 +1787,75 @@ mod tests {
             closure_with(&dir, &["crates/solo/src/lib.rs"], &folders),
             None
         );
+        Ok(())
+    }
+
+    /// What is left of one folder command planned beside the root command.
+    fn keeps(dir: &tempfile::TempDir, root: &str, folder: &str, command: &str) -> bool {
+        let mut cmds = vec![cmd(folder, command), cmd("", root)];
+        drop_covered(&mut cmds, root, dir.path());
+        assert!(cmds.contains(&cmd("", root)));
+        cmds.len() == 2
+    }
+
+    #[test]
+    fn the_workspace_command_covers_member_folder_commands() -> Result<()> {
+        let dir = fake_workspace(&[("base", &[]), ("solo", &[])])?;
+        let root = "cargo test --workspace";
+        for command in [
+            "cargo test",
+            "cargo test -p base",
+            "cargo test --package=solo --locked -j 4",
+            "cargo test -p base && cargo test -p solo",
+        ] {
+            assert!(!keeps(&dir, root, "crates/base", command), "{command}");
+        }
+        let checks = "cargo fmt --check && cargo test --workspace --all-features";
+        assert!(!keeps(&dir, checks, "crates/base", "cargo test --all-features"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_command_that_could_test_more_still_runs() -> Result<()> {
+        let dir = fake_workspace(&[("base", &[]), ("solo", &[])])?;
+        fake_app_workspace(&dir, &[("gui", &[])])?;
+        let root = "cargo test --workspace";
+        for command in [
+            "cargo nextest run",
+            "cargo clippy -p base",
+            "cargo test --features extra",
+            "cargo test --release",
+            "cargo test -- --ignored",
+            "cargo test -p outsider",
+            "cargo test && ./extra.sh",
+            "cargo test; true",
+            "make test",
+        ] {
+            assert!(keeps(&dir, root, "crates/base", command), "{command}");
+        }
+        // Nested workspaces and folders outside the workspace.
+        for folder in ["app", "app/gui", "spikes/term", "crates", "crates/base/sub"] {
+            assert!(keeps(&dir, root, folder, "cargo test"), "{folder}");
+        }
+        // A root command that does not surely run the whole workspace.
+        for root in [
+            "cargo test --workspace --exclude base",
+            "cargo test --workspace --lib",
+            "cargo test --workspace --all-targets",
+            "cargo test --workspace -- --skip slow",
+            "cargo test --workspace || true",
+            "cargo test --workspace; true",
+            "cd app && cargo test --workspace",
+        ] {
+            assert!(keeps(&dir, root, "crates/base", "cargo test"), "{root}");
+        }
+        fs::create_dir(dir.path().join("crates/base/.cargo"))?;
+        assert!(keeps(&dir, root, "crates/base", "cargo test"));
+
+        // Without the root command in the plan, the folder command is all that runs.
+        let mut cmds = vec![cmd("crates/solo", "cargo test")];
+        drop_covered(&mut cmds, root, dir.path());
+        assert_eq!(cmds.len(), 1);
         Ok(())
     }
 
