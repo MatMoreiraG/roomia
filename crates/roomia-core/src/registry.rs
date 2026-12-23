@@ -329,14 +329,16 @@ pub(crate) fn update_lock_path(dir: &Path) -> PathBuf {
     dir.join(".registry-update.lock")
 }
 
-fn lock_updates(dir: &Path) -> Result<fs::File> {
+fn lock_updates(dir: &Path) -> Result<state::UnlockOnDrop> {
     let file = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .open(update_lock_path(dir))?;
     file.lock_file()?;
-    Ok(file)
+    // Unlock explicitly: a child forked by another thread keeps a copy of the descriptor
+    // until it execs, and a close alone would leave the lock held until then.
+    Ok(state::UnlockOnDrop(file))
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
