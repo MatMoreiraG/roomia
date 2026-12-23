@@ -525,7 +525,13 @@ mod tests {
             fs::write(jobs.join(format!("{id}.json")), serde_json::to_vec(&job)?)?;
             Ok(())
         };
-        write("waits", 1, "merging", json!({"provisional": provisional}))?;
+        // The merge queue stops the clock at 5s, so the job is not overdue.
+        write(
+            "waits",
+            1,
+            "merging",
+            json!({"provisional": provisional, "merge_started": now - TimeDelta::seconds(25)}),
+        )?;
         write(
             "lands",
             2,
@@ -546,7 +552,7 @@ mod tests {
                 no_color,
             )
         };
-        assert_eq!(line(true), "cx #1M 30s (provisional) · cx #2F 20s (landed)");
+        assert_eq!(line(true), "cx #1M 5s (provisional) · cx #2F 20s (landed)");
         assert!(line(false).contains(&format!("\x1b[38;5;{PROVISIONAL}mcx\x1b[0m")));
         assert_eq!(
             stage(room.path(), "waits", Status::Running),
