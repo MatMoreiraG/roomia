@@ -1225,7 +1225,7 @@ the test fixtures pass the variable through their cleared environment.
   becomes `accepted` (reason `fixed by hand by the leader: ...`), status `done`, the chair is freed
   and `seen_at` is cleared so it shows once in the unread list (background jobs, as usual). A
   second ack of the same job changes nothing (`already: true`), even after it was dismissed.
-- `merge_close {id, reason}` (CLI `roomia merge close ID --reason TEXT`) closes a parked or blocked job as accepted with a reason, without landing anything. Use it when nothing needs to land, for example work already done elsewhere or abandoned, instead of `merge retry`.
+- `merge_close {id, reason}` (CLI `roomia merge close ID --reason TEXT`) closes a parked or blocked job as accepted with a reason, without landing anything. Use it when nothing needs to land, for example work already done elsewhere or abandoned, instead of `merge retry`. When a merge process died and left its queue entry, recovery drops the entry of a job closed this way, by `merge_ack` or by `job_dismiss`, also when that happens while the recovery tests it (#343, `jobs::closed_record`). Freeing only the chair (`roomia job dismiss`) keeps the recovery.
 - `job_salvage {id}` (CLI `roomia merge salvage ID`) lands a failed, timed-out or limit-hit job's
   kept checkout through the gate and merge queue; its failure result offers `salvage`.
   `job_continue {id, task?}` resumes that job's session as `call_agent` with `continue` set to the

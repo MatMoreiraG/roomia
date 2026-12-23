@@ -1798,6 +1798,8 @@ impl Worktree {
         let _lock = Workspace::lock(room, Access::Exclusive)?;
         let cancelled = || {
             jobs::cancelled_record(room.path(), &self.id)
+                // Closed while this landing waited for the workspace lock (#343).
+                || jobs::closed_record(room.path(), &self.id)
                 || (jobs::cancellable() && jobs::check_cancelled().is_err())
         };
         if cancelled() {

@@ -756,6 +756,15 @@ impl Job {
         })
     }
 
+    /// The leader settled this job, so a merge its dead process left in the queue must not land
+    /// (#343): closed or acknowledged (done with an accepted or outside landing), or its result
+    /// was dismissed. A chair freed by the user (`chair_freed`) settles nothing, and a retry
+    /// makes the job pending again.
+    fn closed(&self) -> bool {
+        (self.status == Status::Done && self.merge_landed())
+            || (self.dismissed.is_some() && !self.status.pending())
+    }
+
     fn review_rejected(&self) -> bool {
         self.reviews
             .last()
@@ -7561,6 +7570,14 @@ pub(crate) fn cancelled_record(room: &Path, id: &str) -> bool {
     };
     serde_json::from_slice::<Value>(&bytes)
         .is_ok_and(|job| job["status"] == "failed" && job["error"] == CANCELLED_ERROR)
+}
+
+/// Whether the leader closed, acknowledged or dismissed the job, see [`Job::closed`].
+pub(crate) fn closed_record(room: &Path, id: &str) -> bool {
+    let Ok(bytes) = fs::read(room.join("jobs").join(format!("{id}.json"))) else {
+        return false;
+    };
+    serde_json::from_slice::<Job>(&bytes).is_ok_and(|job| job.closed())
 }
 
 #[cfg(target_os = "linux")]
