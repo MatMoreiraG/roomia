@@ -495,13 +495,19 @@ pub fn is_fresh(signed: DateTime<Utc>, now: DateTime<Utc>) -> bool {
 /// Revoke every grant of each installed plugin that the list bans. The plugin's files and
 /// data stay. A running plugin sees its grants vanish and is stopped by its broker, so
 /// there is no separate stop step here. Returns each plugin id with the signed reason.
+/// An install that cannot be read is matched by id only; `renew_installed` reports the rest.
 pub fn quarantine_installed(
     paths: &Paths,
     revocations: &Revocations,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let installed = install::list(paths)?;
-    let hits = revocations.revoked(&installed);
-    if hits.is_empty() {
+    let hits = revocations.revoked(&installed.plugins);
+    let broken: Vec<_> = installed
+        .broken
+        .iter()
+        .filter_map(|plugin| Some((&plugin.id, revocations.banned_id(&plugin.id)?)))
+        .collect();
+    if hits.is_empty() && broken.is_empty() {
         return Ok(Vec::new());
     }
     Grants::update(&paths.grants(), |grants| {
@@ -510,6 +516,10 @@ pub fn quarantine_installed(
             revoked.quarantine(grants, |_| Ok::<(), std::convert::Infallible>(()))?;
             done.push((revoked.plugin().id.clone(), revoked.reason().to_owned()));
         }
+        for (id, reason) in broken {
+            grants.revoke_id(id, None);
+            done.push((id.clone(), reason.to_owned()));
+        }
         Ok(done)
     })
 }
@@ -517,7 +527,8 @@ pub fn quarantine_installed(
 /// Renew the lease of every installed plugin the list does not ban. The lease means
 /// "checked recently against the revocation list"; the grants themselves never change.
 /// A revoked plugin keeps its old lease and is never renewed. Returns the renewed
-/// plugin ids, in install order.
+/// plugin ids, in install order. An install that cannot be read is an error that names it,
+/// after every other lease was renewed.
 pub fn renew_installed(
     paths: &Paths,
     revocations: &Revocations,
@@ -525,20 +536,32 @@ pub fn renew_installed(
 ) -> anyhow::Result<Vec<String>> {
     let installed = install::list(paths)?;
     let kept: Vec<_> = installed
+        .plugins
         .iter()
         .filter(|plugin| revocations.check(plugin).is_ok())
         .collect();
-    if kept.is_empty() {
-        return Ok(Vec::new());
+    let mut done = Vec::new();
+    if !kept.is_empty() {
+        Grants::update(&paths.grants(), |grants| {
+            for plugin in kept {
+                grants.renew(plugin, now)?;
+                done.push(plugin.id.clone());
+            }
+            Ok(())
+        })?;
     }
-    Grants::update(&paths.grants(), |grants| {
-        let mut done = Vec::new();
-        for plugin in kept {
-            grants.renew(plugin, now)?;
-            done.push(plugin.id.clone());
-        }
-        Ok(done)
-    })
+    let skipped: Vec<_> = installed
+        .broken
+        .iter()
+        .filter(|plugin| revocations.banned_id(&plugin.id).is_none())
+        .map(|plugin| format!("{} ({})", plugin.id, plugin.reason))
+        .collect();
+    anyhow::ensure!(
+        skipped.is_empty(),
+        "cannot read {}; the leases of the other plugins were renewed",
+        skipped.join(", ")
+    );
+    Ok(done)
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -994,7 +1017,7 @@ mod tests {
 
         let now = now();
         let old = now - TimeDelta::days(10);
-        let installed = install::list(&paths).unwrap();
+        let installed = install::list(&paths).unwrap().plugins;
         assert_eq!(installed.len(), 2);
         Grants::update(&paths.grants(), |grants| {
             for plugin in &installed {
@@ -1025,13 +1048,77 @@ mod tests {
             ["bye".to_owned()]
         );
         let grants = Grants::read(&paths.grants()).unwrap();
-        let installed = install::list(&paths).unwrap();
+        let installed = install::list(&paths).unwrap().plugins;
         let manifest = |id: &str| installed.iter().find(|plugin| plugin.id == id).unwrap();
         assert_eq!(grants.lease(manifest("bye")).unwrap().last_check, now);
         assert!(grants.is_granted(manifest("bye"), "settings", now));
         let hello = manifest("hello");
         assert_eq!(grants.lease(hello).unwrap().last_check, old);
         assert!(!grants.has_consent(hello, "settings"));
+    }
+
+    #[test]
+    fn a_broken_install_is_banned_by_id_and_does_not_stop_the_other_renewals() {
+        use crate::{grants::By, install::tests::folder};
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            install::Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        let hello = folder().unwrap();
+        install::Package::open(hello.path().as_os_str())
+            .unwrap()
+            .install(&paths, By::Terminal, &[])
+            .unwrap()
+            .installed_path()
+            .unwrap();
+        let installed = install::list(&paths).unwrap().plugins;
+        let plugin = &installed[0];
+        let bad = paths.plugins.join("bad/1.0.0");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join(crate::manifest::FILE_NAME), "schema = 1\n").unwrap();
+        // A grant left by the version that could still be read.
+        let text = fs::read_to_string(paths.grants()).unwrap();
+        fs::write(paths.grants(), text.replace("hello", "bad") + &text).unwrap();
+        let grants = Grants::read(&paths.grants()).unwrap();
+        assert!(grants.id_grant_count("bad") > 0);
+
+        let now = now();
+        let list = |generated: u64, id: &str| {
+            let state = tempfile::tempdir().unwrap();
+            let text = list_text(generated, now).replace("id = 'bad'", &format!("id = '{id}'"));
+            let signature = key().sign(text.as_bytes()).to_bytes();
+            revocation::verify(
+                &key().verifying_key(),
+                text.as_bytes(),
+                &signature,
+                State::Initialize(&state.path().join("revoked.state")),
+            )
+            .unwrap()
+        };
+
+        // Not banned: named with its reason, after the readable plugin was renewed.
+        let other = list(1, "other");
+        assert!(quarantine_installed(&paths, &other).unwrap().is_empty());
+        let error = renew_installed(&paths, &other, now)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("bad (") && error.contains("id is required"),
+            "{error}"
+        );
+        let grants = Grants::read(&paths.grants()).unwrap();
+        assert_eq!(grants.lease(plugin).unwrap().last_check, now);
+
+        // Banned by id: its grants go although its manifest cannot be read.
+        let banned = list(2, "bad");
+        assert_eq!(
+            quarantine_installed(&paths, &banned).unwrap(),
+            [("bad".to_owned(), "withdrawn".to_owned())]
+        );
+        assert_eq!(renew_installed(&paths, &banned, now).unwrap(), ["hello"]);
+        let grants = Grants::read(&paths.grants()).unwrap();
+        assert_eq!(grants.id_grant_count("bad"), 0);
+        assert!(grants.id_grant_count("hello") > 0);
     }
 
     #[test]

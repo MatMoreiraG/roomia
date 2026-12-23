@@ -135,6 +135,12 @@ impl Revocations {
         }
     }
 
+    /// The reason `id` itself is banned, for an install whose manifest cannot be read. A hash
+    /// ban cannot be checked without the manifest.
+    pub(crate) fn banned_id(&self, id: &str) -> Option<&str> {
+        self.ids.get(id).map(String::as_str)
+    }
+
     /// All matches in install order, with full-id bans taking precedence.
     pub fn revoked<'a>(&'a self, installed: &'a [Manifest]) -> Vec<Revoked<'a>> {
         installed

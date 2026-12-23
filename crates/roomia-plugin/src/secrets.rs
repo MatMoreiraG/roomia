@@ -99,6 +99,22 @@ pub fn list_entries(service: &str) -> Result<Vec<String>> {
     with_keyring(|keyring| keyring.list(service))
 }
 
+/// How many entries already stored under `service` the plugin of `manifest` would find there.
+/// Where the platform cannot list entries, each declared name is looked up instead: a plugin
+/// can read no other name.
+pub(crate) fn count_stored(service: &str, manifest: &Manifest) -> Result<usize> {
+    with_keyring(|keyring| match keyring.list(service) {
+        Ok(names) => Ok(names.len()),
+        Err(error) if is_unsupported(&error) => Ok(manifest
+            .secrets
+            .iter()
+            .flat_map(|secrets| secrets.names.keys())
+            .filter(|name| keyring.get(service, name).is_ok())
+            .count()),
+        Err(error) => Err(error),
+    })
+}
+
 /// Delete every entry of `service`. Fails, naming the entries, if any is still there after.
 pub fn clear_entries(service: &str) -> Result<usize> {
     with_keyring(|keyring| clear_with(keyring, service))

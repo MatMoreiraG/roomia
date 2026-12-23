@@ -178,10 +178,12 @@ secrets and `remove` data cleanup; slice 3 adds the app dialog)
   2. an installed legacy package (`.roomia-pin.toml` has no `origin`) adopts its first real origin,
      or
   3. a local origin (`folder-` or `archive-`, still keyed by canonical path rather than a content
-     hash) already has state on disk (`plugin-data/<key>`, `plugins/<key>.toml`, or active grants)
-     that does not belong to `id`'s current pin (for example, reinstalling a different local
-     package at the same path after its folder was deleted by hand; `remove` itself deletes the
-     state, see below).
+     hash) already has state on disk (`plugin-data/<key>`, `plugins/<key>.toml`, or active grants),
+     or keyring entries when it declares secrets, that do not belong to `id`'s current pin (for
+     example, reinstalling a different local package at the same path after its folder was
+     deleted by hand; `remove` itself deletes the state, see below). Nothing moves in this case,
+     but the new package could read the secrets, so the prompt counts them. Where the keyring
+     cannot list entries, each declared name is looked up instead.
 - **Pre-prompt refusals**: before any prompt, installation refuses when the installed and incoming
   manifests declare disjoint non-empty `authors` sets or an empty set versus a non-empty set
   (`manifest::authors_compatible`), or when the target key already has state during an origin move.
