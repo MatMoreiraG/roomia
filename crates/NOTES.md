@@ -572,7 +572,18 @@ On a pass, the queue skips its tests when the candidate is a fast-forward to the
 (`PendingMerge::checked`); a merge commit is tested as before. `roomia check [--dir DIR]
 [--base REV]` runs the plan for the paths changed in DIR (default the workspace) and exits 0
 passed, 1 failed, 2 did not run. Fix rounds run under the same quota share watch as the first round (`GateCall::watch`). Left open: shared
-checkout jobs (`worktrees = false`) are not gated. Progress shows as the job's phase (`testing ...`, `fixing round N`). A job that changed no tracked file passes the check gate with 0 commands (`nothing_changed` in `crates/roomia-core/src/check.rs`); `roomia check` run by hand still keeps the root command fallback.
+checkout jobs (`worktrees = false`) are not gated. Progress shows as the job's phase (`testing ...`, `fixing round N`).
+
+No change and documentation only (#350): a job whose `base..head` changes no tracked file skips
+the check gate and the merge queue (`finish_unchanged` in `merge_queue.rs`: deliverables kept,
+checkout removed, `accepted`), unless it left a queue entry behind. A change of documentation only
+(`documentation_only` in `workspace.rs`: `*.md`/`*.markdown`, pages and pictures under the root
+`docs/`, nothing in `test`, `tests`, `fixtures` or `testdata` folders) skips the check gate
+(`Worktree::needs_check`) and lands `accepted_unverified` with `tests_run` 0 and a reason saying
+why. A file whose name is inside an `include_str!`, `include_bytes!` or `include!` of any `*.rs`
+file is tested as usual. Reads at run time are not detected. A fix round that reverts every change
+passes the gate with 0 commands (`nothing_changed` in `check.rs`); `roomia check` run by hand
+still keeps the root command fallback.
 
 Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace
 paths it may touch, separate from `paths` (which still only names new files a job checkout may

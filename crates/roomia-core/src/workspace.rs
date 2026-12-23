@@ -1598,6 +1598,23 @@ impl Worktree {
         Ok(nul_paths(&output.stdout))
     }
 
+    /// Whether the check gate has anything to test on the sealed `head`: the job changed
+    /// something other than documentation. An unreadable change counts as needing it.
+    pub(crate) fn needs_check(&self, head: &str) -> bool {
+        !self.sealed_paths(head).is_ok_and(|changed| {
+            changed.is_empty() || documentation_only(&self.path, &changed, head).unwrap_or(false)
+        })
+    }
+
+    /// [`documentation_only`] for the merge candidate `commit`, which must be in the project.
+    pub(crate) fn candidate_documentation_only(
+        &self,
+        changed: &[PathBuf],
+        commit: &str,
+    ) -> Result<bool> {
+        documentation_only(&self.project, changed, commit)
+    }
+
     pub(crate) fn review_base(&self) -> &str {
         &self.base
     }
@@ -3525,6 +3542,117 @@ fn nul_paths(bytes: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether a change to `path` alone cannot change what the tests see: a Markdown file, or a
+/// page or picture under the root `docs/`. Anything in a test or fixture folder is test input.
+fn is_documentation(path: &Path) -> bool {
+    let mut parts = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect::<Vec<_>>();
+    let Some(name) = parts.pop() else {
+        return false;
+    };
+    if parts
+        .iter()
+        .any(|part| matches!(part.as_str(), "test" | "tests" | "fixtures" | "testdata"))
+    {
+        return false;
+    }
+    match name.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("md" | "markdown") => true,
+        Some("adoc" | "rst" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "pdf") => {
+            parts.first().is_some_and(|part| part == "docs")
+        }
+        _ => false,
+    }
+}
+
+/// The lowercased file names of the string literals inside the `include_str!`,
+/// `include_bytes!` and `include!` calls of a Rust source, `concat!` arguments too.
+fn included_names(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for call in ["include_str!", "include_bytes!", "include!"] {
+        for (at, _) in source.match_indices(call) {
+            let mut chars = source[at + call.len()..].trim_start().chars();
+            if !matches!(chars.next(), Some('(' | '[' | '{')) {
+                continue;
+            }
+            let mut depth = 1_usize;
+            let mut literal: Option<String> = None;
+            while let Some(next) = chars.next() {
+                if let Some(text) = literal.as_mut() {
+                    match next {
+                        '\\' => text.extend(chars.next()),
+                        '"' => {
+                            let name = text.rsplit(['/', '\\']).next().unwrap_or_default();
+                            names.push(name.to_lowercase());
+                            literal = None;
+                        }
+                        other => text.push(other),
+                    }
+                    continue;
+                }
+                match next {
+                    '"' => literal = Some(String::new()),
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Whether `changed` is not empty and holds only documentation that no Rust source of `commit`
+/// includes at compile time. Includes are matched by file name alone, so a doubt runs the tests.
+fn documentation_only(dir: &Path, changed: &[PathBuf], commit: &str) -> Result<bool> {
+    if changed.is_empty() || !changed.iter().all(|path| is_documentation(path)) {
+        return Ok(false);
+    }
+    let names: BTreeSet<String> = changed
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .collect();
+    let found = git_command(dir)
+        .args([
+            "grep",
+            "-z",
+            "-l",
+            "-I",
+            "-E",
+            "-e",
+            "include(_str|_bytes)?!",
+            commit,
+            "--",
+            "*.rs",
+        ])
+        .output()
+        .context("could not run git")?;
+    // Exit 1 means no file matches.
+    ensure!(
+        matches!(found.status.code(), Some(0 | 1)),
+        "git grep failed: {}",
+        String::from_utf8_lossy(&found.stderr).trim()
+    );
+    for source in nul_paths(&found.stdout) {
+        // `git grep` names each file as `<commit>:<path>`, which is also the blob's name.
+        let args: [&OsStr; 3] = ["cat-file".as_ref(), "blob".as_ref(), source.as_os_str()];
+        let blob = worktree_git(dir, args)?;
+        if included_names(&String::from_utf8_lossy(&blob.stdout))
+            .iter()
+            .any(|name| names.contains(name))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The declared workspace paths as areas. Entries that do not parse are ignored, which can
 /// only narrow what the auto-commit takes.
 fn declared_areas(project: &Path, paths: &[String]) -> Vec<crate::plan::Area> {
@@ -4417,6 +4545,42 @@ fn intersection(a: &Paths, b: &Paths) -> Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_markdown_and_docs_pages_are_documentation() {
+        for path in [
+            "README.md",
+            "crates/NOTES.md",
+            "docs/a.md",
+            "docs/img/a.png",
+        ] {
+            assert!(is_documentation(Path::new(path)), "{path}");
+        }
+        for path in [
+            "src/lib.rs",
+            "docs/build.py",
+            "docs/requirements.txt",
+            "assets/a.png",
+            "crates/x/tests/fixtures/a.md",
+            "Makefile",
+        ] {
+            assert!(!is_documentation(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn included_names_reads_every_include_call() {
+        // Assembled so that this source does not itself include the names.
+        let source = format!(
+            "const A: &str = {s}!(\n    \"../a/One.md\"\n);\n\
+             #![doc = {s}!(concat!(\"../\", \"two.md\"))]\n\
+             const B: &[u8] = {b}![\"three.png\"];\n\
+             // {s} is named here, and \"four.md\" is not included.\n",
+            s = "include_str",
+            b = "include_bytes",
+        );
+        assert_eq!(included_names(&source), ["one.md", "", "two.md", "three.png"]);
+    }
 
     #[cfg(unix)]
     #[test]
