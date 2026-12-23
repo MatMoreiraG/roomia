@@ -2006,25 +2006,27 @@ impl Jobs {
     fn records_cached(&self) -> Result<Vec<Job>> {
         let ids = self.ids()?;
         let mut parsed = PARSED.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut before = parsed.remove(&self.0).unwrap_or_default();
-        let mut kept = HashMap::with_capacity(ids.len());
+        let cache = parsed.entry(self.0.clone()).or_default();
+        let listed: HashSet<&String> = ids.iter().collect();
+        cache.retain(|id, _| listed.contains(id));
         let mut jobs = Vec::with_capacity(ids.len());
-        for id in ids {
+        for id in &ids {
             // Taken before the read, so a later write is read next time.
             let stamp = file_stamp(&self.0.join(format!("{id}.json")));
-            let job = match before.remove(&id) {
-                Some((seen, job)) if Some(seen) == stamp => job,
-                _ => match self.scanned(&id) {
-                    Some(job) => job,
-                    None => continue,
+            match cache.get(id) {
+                Some((seen, job)) if Some(*seen) == stamp => jobs.push(job.clone()),
+                _ => match (self.scanned(id), stamp) {
+                    (Some(job), Some(stamp)) => {
+                        cache.insert(id.clone(), (stamp, job.clone()));
+                        jobs.push(job);
+                    }
+                    (job, _) => {
+                        cache.remove(id);
+                        jobs.extend(job);
+                    }
                 },
-            };
-            if let Some(stamp) = stamp {
-                kept.insert(id, (stamp, job.clone()));
             }
-            jobs.push(job);
         }
-        parsed.insert(self.0.clone(), kept);
         Ok(jobs)
     }
 
@@ -9082,6 +9084,9 @@ mod tests {
         jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default())?;
         assert_eq!(jobs.read("aaa")?.status, Status::Running);
         assert_eq!(jobs.read("bbb")?.status, Status::Queued);
+        // A removed record leaves the result.
+        fs::remove_file(jobs.path("bbb", "json")?)?;
+        assert!(jobs.records_cached()?.iter().all(|job| job.id != "bbb"));
         Ok(())
     }
 
