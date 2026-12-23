@@ -64,11 +64,11 @@ impl InstanceLogin for Instance {
     }
 
     fn login(&self, yes: bool) -> Result<()> {
-        if let Some(login) = self.login() {
-            return account::login(login);
-        }
         if self.dir().is_none() && matches!(self.adapter(), Agent::Claude | Agent::Codex) {
             return account::login_primary_agents(self.adapter().name(), yes);
+        }
+        if let Some(login) = self.login() {
+            return account::login(login);
         }
         account::login_manual(
             &Account {

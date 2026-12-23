@@ -728,7 +728,8 @@ fn session_instance(
     dir: Option<PathBuf>,
 ) -> Result<Instance> {
     let service = adapter.name();
-    let Some(dir) = dir.filter(|dir| Some(dir) != quota::primary_dir(service).as_ref()) else {
+    let primary = quota::primary_dir(service);
+    let Some(dir) = dir.filter(|dir| quota::account_dir(service, Some(dir)) != primary) else {
         return Ok(Instance::primary(adapter));
     };
     if let Some(account) = accounts::owner(service, &dir) {
@@ -770,8 +771,8 @@ pub fn session_account(adapter: &str) -> (Option<String>, Option<PathBuf>) {
     let Some(dir) = quota::session_dir(adapter) else {
         return (None, None);
     };
-    if Some(&dir) == quota::primary_dir(adapter).as_ref() {
-        return (Some(adapter.to_owned()), Some(dir));
+    if quota::account_dir(adapter, Some(&dir)) == quota::primary_dir(adapter) {
+        return (Some(adapter.to_owned()), quota::primary_dir(adapter));
     }
     match accounts::owner(adapter, &dir) {
         Some(account) => (

@@ -53,7 +53,6 @@ pub(crate) use claude::{claude_cache_dir, claude_info, write_claude_cache};
 pub(crate) use codex::{account_sessions, codex_sessions, rollouts};
 pub use codex::{cache_codex_rates, read_codex, read_codex_account};
 #[cfg(test)]
-#[cfg(test)]
 pub(crate) use codex::{read_codex_in, write_codex_cache};
 
 /// A rough share of the 5 h window one minute of agent work uses, to tell whether an estimate
@@ -817,7 +816,8 @@ pub fn account_dir(adapter: &str, selected: Option<&Path>) -> Option<PathBuf> {
 /// `roomia login claude` (or `codex`) signs it in with the CLI's own login.
 pub fn primary_job_dir(adapter: &str) -> Option<PathBuf> {
     dir_variable(adapter)?;
-    Some(config_root()?.join("accounts").join(format!(".{adapter}")))
+    let root = config_root().or_else(roomia_platform::dirs::config_root)?;
+    Some(root.join("accounts").join(format!(".{adapter}")))
 }
 
 pub fn is_primary_job_dir(adapter: &str, dir: &Path) -> bool {
@@ -953,6 +953,24 @@ mod tests {
         quota
     }
 
+    #[test]
+    fn the_primary_agents_folder_counts_as_the_primary_account() {
+        for service in ["claude", "codex"] {
+            let job = primary_job_dir(service).expect("a config root");
+            assert!(job.ends_with(format!("accounts/.{service}")));
+            assert!(is_primary_job_dir(service, &job));
+            assert_eq!(account_dir(service, Some(&job)), primary_dir(service));
+            let home = Path::new("/home/someone");
+            assert_eq!(
+                account_cache_dir(home, Some(&job), service),
+                cache_dir(home)
+            );
+            let other = job.with_file_name("claude2");
+            assert!(!is_primary_job_dir(service, &other));
+            assert_ne!(account_dir(service, Some(&other)), primary_dir(service));
+        }
+        assert_eq!(primary_job_dir("agy"), None);
+    }
     #[test]
     fn gemini_hint_only_for_agy_with_a_nearly_spent_weekly_window() {
         let window = |name: &str, used: f32| Window {

@@ -180,13 +180,21 @@ impl RoomiaApp {
         screen.read = Some(cx.spawn(async move |this, cx| {
             let states = cx
                 .background_executor()
-                .spawn(async move { Scope::new(room.as_deref()).states(check) })
+                .spawn(async move {
+                    let scope = Scope::new(room.as_deref());
+                    (scope.states(check), scope.primary_signed_out(check))
+                })
                 .await;
+            let (states, primary_out) = states;
             let _ = this.update(cx, |this, cx| {
                 if let Some(screen) = &mut this.login
                     && screen.read_id == id
                 {
-                    screen.providers = Some(login::providers(&states));
+                    let mut providers = login::providers(&states);
+                    for provider in &mut providers {
+                        provider.primary_out = primary_out.contains(&provider.agent);
+                    }
+                    screen.providers = Some(providers);
                     screen.read = None;
                     cx.notify();
                 }

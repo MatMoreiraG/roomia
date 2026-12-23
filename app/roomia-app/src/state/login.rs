@@ -53,6 +53,9 @@ pub struct Count {
 pub struct Provider {
     pub agent: Agent,
     pub count: Count,
+    /// The default account's called agents are not signed in (Claude and Codex keep their own
+    /// login for them), so a click signs them in before it adds another account.
+    pub primary_out: bool,
 }
 
 /// What a click on a provider runs.
@@ -100,6 +103,7 @@ pub fn providers(states: &[(Agent, LoginState)]) -> Vec<Provider> {
         .map(|agent| Provider {
             agent,
             count: count(agent, states),
+            primary_out: false,
         })
         .collect()
 }
@@ -149,7 +153,7 @@ impl Provider {
     /// The first account runs the provider's own login; once one is signed in, a click adds
     /// another account, except for agy (see [`can_add_another`]).
     pub fn flow(&self) -> Flow {
-        if self.count.signed_in == 0 {
+        if self.count.signed_in == 0 || self.primary_out {
             Flow::Primary
         } else {
             Flow::Additional
@@ -350,6 +354,19 @@ impl Scope {
             .collect()
     }
 
+    /// The providers whose default account is signed out: for Claude and Codex, their called
+    /// agents' own login.
+    pub fn primary_signed_out(&self, check: LoginCheck) -> Vec<Agent> {
+        self.instances()
+            .iter()
+            .filter(|instance| instance.dir().is_none())
+            .filter(|instance| {
+                instance.login_state(&self.workspace, check) == LoginState::LoggedOut
+            })
+            .map(Instance::adapter)
+            .collect()
+    }
+
     /// Account and instance names in use, for [`next_account_name`].
     pub fn taken_names(&self) -> Vec<String> {
         roomia_core::accounts::all()
@@ -523,6 +540,15 @@ mod tests {
         ];
         assert_eq!(next_account_name("claude", &taken), "claude4");
         assert_eq!(next_account_name("codex", &taken), "codex3");
+    }
+
+    #[test]
+    fn a_signed_out_primary_signs_in_before_adding_an_account() {
+        let mut claude = providers(&[(Agent::Claude, LoggedIn)])[0];
+        assert_eq!(claude.flow(), Flow::Additional);
+        claude.primary_out = true;
+        assert_eq!(claude.flow(), Flow::Primary);
+        assert_eq!(claude.action(), Some("Sign in"));
     }
 
     #[test]

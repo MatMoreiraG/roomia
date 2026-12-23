@@ -100,7 +100,7 @@ pub fn checks(
             Some(true) => "the CLI's last status check says logged in".into(),
             Some(false) if agents.is_some() => format!(
                 "{name}: called agents sign in on their own, apart from your {name} login, so \
-                 nothing they write runs outside the sandbox; run `roomia login {name}` once",
+                 nothing they write reaches your own folder; run `roomia login {name}` once",
                 name = instance.adapter().name()
             ),
             Some(false) => format!(

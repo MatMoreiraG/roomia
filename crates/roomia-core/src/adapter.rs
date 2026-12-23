@@ -1051,8 +1051,8 @@ impl Config {
         // Another account's directory gets none of the provider variables of the session roomia
         // runs in, only what the account sets in `env` below. No directory gets a login from
         // the session ([`names_a_login`]).
-        let other_account =
-            self.config_dir.is_some() && self.account_dir(adapter) != quota::primary_dir(adapter);
+        // The primary's agents folder has its own login too, so it gets none of the session's.
+        let other_account = self.config_dir.is_some();
         restrict_env(cmd, if other_account { &[] } else { prefixes }, &names);
         for key in &self.env_remove {
             cmd.env_remove(key);
@@ -2864,12 +2864,12 @@ pub(crate) fn role_command_with(
             .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
     );
     hide.extend(config.hidden_account_dirs.iter().cloned());
-    // The primary's agents folders; the call's own stays writable.
-    hide.extend(
-        ["claude", "codex"]
-            .into_iter()
-            .filter_map(quota::primary_job_dir),
-    );
+    // The primary's agents folders and the user's own login, also when moved (a
+    // `ROOMIA_PRIMARY_*_DIR`); the call's own folder stays writable.
+    for service in ["claude", "codex"] {
+        hide.extend(quota::primary_job_dir(service));
+        hide.extend(quota::primary_dir(service));
+    }
     config.env_args(&mut cmd, agent);
     if let Some(id) = jobs::current_id() {
         cmd.env("ROOMIA_JOB", id)
