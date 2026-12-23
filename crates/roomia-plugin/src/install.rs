@@ -513,9 +513,7 @@ impl Package {
             let now = Utc::now();
             // `permissions` is the whole confirmed list: anything left off it must not survive.
             grants.revoke(&self.manifest, None);
-            if !adopt_in_place
-                || grants.lease(&self.manifest).is_none()
-                || !permissions.is_empty()
+            if !adopt_in_place || grants.lease(&self.manifest).is_none() || !permissions.is_empty()
             {
                 grants.renew(&self.manifest, now)?;
             }

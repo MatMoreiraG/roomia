@@ -1744,10 +1744,7 @@ impl Jobs {
         let unread = |id: &str| -> Option<Option<DateTime<Utc>>> {
             let summary = |job: &JobSummary| job.unread_finish().then_some(job.finished);
             let Some(loaded) = &loaded else {
-                return summaries
-                    .iter()
-                    .find(|job| job.id == id)
-                    .and_then(summary);
+                return summaries.iter().find(|job| job.id == id).and_then(summary);
             };
             if let Some(job) = loaded.get(id) {
                 return (listable(&job.id, &job.agent) && job.unread_at(Utc::now()))
@@ -5823,13 +5820,14 @@ impl Jobs {
         let _lock = self.lock()?;
         // Dropped before the jobs lock on any error, so an unrecorded runner never starts work.
         let mut runner = None;
-        let (job, pending, ()) = self.record_approval(room, selector, receipt, reason, |job, _| {
-            let spawned = self.spawn_review_runner(room, &job.id)?;
-            job.pid = runner.insert(spawned).id();
-            // Nobody waits for this merge, so its end must reach the leader as a notice.
-            job.background = Some(true);
-            Ok(())
-        })?;
+        let (job, pending, ()) =
+            self.record_approval(room, selector, receipt, reason, |job, _| {
+                let spawned = self.spawn_review_runner(room, &job.id)?;
+                job.pid = runner.insert(spawned).id();
+                // Nobody waits for this merge, so its end must reach the leader as a notice.
+                job.background = Some(true);
+                Ok(())
+            })?;
         if let Some(runner) = runner {
             runner.release();
         }
