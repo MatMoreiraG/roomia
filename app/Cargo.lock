@@ -4540,6 +4540,7 @@ name = "roomia-plugin-host"
 version = "0.13.0"
 dependencies = [
  "postcard",
+ "roomia-platform",
  "serde",
 ]
 

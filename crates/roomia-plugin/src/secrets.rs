@@ -1043,7 +1043,11 @@ attribute.service = roomia-plugin-hello\n";
         // Entries without a readable name, or of another service, are errors without values.
         let unnamed = b"[/org/freedesktop/secrets/collection/login/1]\nsecret = hunter2\n";
         let other = b"attribute.service = roomia-plugin-hello-world\nattribute.name = api_key\n";
-        for stderr in [&b""[..], b"attribute.service = roomia-plugin-hello\n", other] {
+        for stderr in [
+            &b""[..],
+            b"attribute.service = roomia-plugin-hello\n",
+            other,
+        ] {
             let error = backend::parse_search(unnamed, stderr, SERVICE).unwrap_err();
             assert!(!format!("{error:#}").contains("hunter"), "{error:#}");
         }

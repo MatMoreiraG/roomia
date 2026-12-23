@@ -92,9 +92,7 @@ fn child_checks() {
     // posix_spawn use it, and with two of the three flags.
     assert_clone_refused(libc::SIGCHLD);
     assert_clone_refused(libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD);
-    assert_clone_refused(
-        libc::CLONE_VM | libc::CLONE_SIGHAND | libc::CLONE_VFORK | libc::SIGCHLD,
-    );
+    assert_clone_refused(libc::CLONE_VM | libc::CLONE_SIGHAND | libc::CLONE_VFORK | libc::SIGCHLD);
 
     // Command::spawn (clone/clone3 + execve) fails instead of forking.
     let error = Command::new("true").spawn().unwrap_err();

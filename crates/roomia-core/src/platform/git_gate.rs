@@ -1771,9 +1771,8 @@ mod tests {
         let address = gate.shared.address;
         let login = base64(format!("p0:{}", gate.shared.token).as_bytes());
         let _alive = gate.start()?;
-        let request = format!(
-            "CONNECT h.invalid:443 HTTP/1.1\r\nProxy-Authorization: Basic {login}\r\n\r\n"
-        );
+        let request =
+            format!("CONNECT h.invalid:443 HTTP/1.1\r\nProxy-Authorization: Basic {login}\r\n\r\n");
         let answer = ask(address, &request)?;
         assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
         assert!(got.recv_timeout(HEAD_TIMEOUT)?, "the gate kept the socket");
