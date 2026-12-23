@@ -3,7 +3,7 @@
 use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::Path,
 };
@@ -259,17 +259,25 @@ impl Grants {
     /// Serialize changes from separate terminal and app processes.
     pub fn update<T>(path: &Path, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         fs::create_dir_all(parent(path))?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path.with_extension("lock"))?;
+        let lock = open_lock(path)?;
         lock.lock_file()?;
         let mut grants = Self::read(path)?;
         let result = change(&mut grants)?;
         grants.write(path)?;
         Ok(result)
+    }
+
+    /// Make `update` wait while the returned file lives, so a grant that was read holds until
+    /// the work it allows is done. `None` when there is no config folder, so no grant either.
+    pub(crate) fn hold(path: &Path) -> Result<Option<File>> {
+        match open_lock(path) {
+            Ok(lock) => {
+                lock.lock_file_shared()?;
+                Ok(Some(lock))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) fn has_entry(&self, key: &str) -> bool {
@@ -491,6 +499,15 @@ fn revoke(plugin: &mut PluginGrants, permission: Option<&str>) -> usize {
             count
         }
     }
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
 }
 
 fn parent(path: &Path) -> &Path {

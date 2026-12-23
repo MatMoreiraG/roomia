@@ -30,11 +30,15 @@ const MAX_RESPONSE_BYTES: usize = 8 * MIB;
 const MAX_REDIRECTS: usize = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request waits on the network before it asks again whether it is still permitted.
+const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 const CALL: &str = "net.fetch";
 
 type Result<T> = std::result::Result<T, HostError>;
+/// Whether the plugin still has the net permission. The request ends once this is false.
+type Live<'a> = &'a dyn Fn() -> bool;
 
 pub(crate) struct Audit {
     method: String,
@@ -142,6 +146,14 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_resolver(resolve: fn(&str, u16) -> Vec<SocketAddr>) -> Self {
+        Self {
+            resolve_override: Some(resolve),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn fetch(
         &self,
         scope: &manifest::Net,
@@ -149,6 +161,7 @@ impl Client {
         config: &Path,
         request: NetRequest,
         audit: &mut Audit,
+        live: Live<'_>,
     ) -> Result<NetResponse> {
         let _wait = BrokerWait::start();
         let deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -186,8 +199,8 @@ impl Client {
             let port = url
                 .port_or_known_default()
                 .expect("HTTPS has a default port");
-            let addresses = self.resolve(host, port, deadline)?;
-            let mut stream = self.connect(host, &addresses, deadline)?;
+            let addresses = self.resolve(host, port, deadline, live)?;
+            let mut stream = self.connect(host, &addresses, deadline, live)?;
             quota.spend(body.len())?;
             stream
                 .write_all(&head)
@@ -258,15 +271,21 @@ impl Client {
         unreachable!("the fourth redirect returns a limit error")
     }
 
-    fn resolve(&self, host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>> {
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+        live: Live<'_>,
+    ) -> Result<Vec<SocketAddr>> {
         #[cfg(test)]
         let addresses = if let Some(resolve) = self.resolve_override {
             resolve(host, port)
         } else {
-            resolve_dns(host, port, deadline)?
+            resolve_dns(host, port, deadline, live)?
         };
         #[cfg(not(test))]
-        let addresses = resolve_dns(host, port, deadline)?;
+        let addresses = resolve_dns(host, port, deadline, live)?;
 
         if addresses.is_empty() {
             return Err(failed("host has no addresses"));
@@ -280,17 +299,21 @@ impl Client {
         Ok(addresses)
     }
 
-    fn connect(
+    fn connect<'a>(
         &self,
         host: &str,
         addresses: &[SocketAddr],
         deadline: Instant,
-    ) -> Result<StreamOwned<ClientConnection, DeadlineSocket>> {
+        live: Live<'a>,
+    ) -> Result<StreamOwned<ClientConnection, DeadlineSocket<'a>>> {
         let connect_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
         let name =
             ServerName::try_from(host.to_owned()).map_err(|_| invalid("invalid TLS hostname"))?;
         let mut last_error = failed("could not connect to host");
         for &address in addresses {
+            if !live() {
+                return Err(failed(NOT_LIVE));
+            }
             let timeout = remaining(connect_deadline)?;
             #[cfg(test)]
             let connected = self
@@ -309,6 +332,8 @@ impl Client {
                         DeadlineSocket {
                             socket,
                             deadline: connect_deadline,
+                            live,
+                            checked: None,
                         },
                     );
                     stream
@@ -390,7 +415,12 @@ fn public_address(ip: IpAddr) -> bool {
     }
 }
 
-fn resolve_dns(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>> {
+fn resolve_dns(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    live: Live<'_>,
+) -> Result<Vec<SocketAddr>> {
     // System DNS can block beyond the deadline. Bound outstanding lookups
     // independently of the caller, including lookups that have timed out.
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -418,31 +448,67 @@ fn resolve_dns(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAdd
             let _ = send.send(result);
         })
         .map_err(|_| failed("could not start DNS lookup"))?;
-    match receive.recv_timeout(remaining(deadline)?) {
-        Ok(Ok(addresses)) => Ok(addresses),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(failed("network request timed out")),
-        _ => Err(failed("DNS lookup failed")),
+    loop {
+        match receive.recv_timeout(remaining(deadline)?.min(LIVE_POLL_INTERVAL)) {
+            Ok(Ok(addresses)) => return Ok(addresses),
+            Err(mpsc::RecvTimeoutError::Timeout) if live() => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(failed(NOT_LIVE)),
+            _ => return Err(failed("DNS lookup failed")),
+        }
     }
 }
 
-struct DeadlineSocket {
+const NOT_LIVE: &str = "network permission ended during the request";
+
+struct DeadlineSocket<'a> {
     socket: TcpStream,
     deadline: Instant,
+    live: Live<'a>,
+    /// When `live` was last true. `None` checks it before the first byte.
+    checked: Option<Instant>,
 }
 
-impl Read for DeadlineSocket {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.socket
-            .set_read_timeout(Some(remaining_io(self.deadline)?))?;
-        self.socket.read(bytes)
+impl DeadlineSocket<'_> {
+    /// Run one socket operation, waiting in short slices so that a lost permission ends it
+    /// even while the peer is silent.
+    fn run(
+        &mut self,
+        set_timeout: fn(&TcpStream, Option<Duration>) -> io::Result<()>,
+        mut operation: impl FnMut(&mut TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            let left = remaining_io(self.deadline)?;
+            if self
+                .checked
+                .is_none_or(|at| at.elapsed() >= LIVE_POLL_INTERVAL)
+            {
+                if !(self.live)() {
+                    return Err(io::Error::other(NOT_LIVE));
+                }
+                self.checked = Some(Instant::now());
+            }
+            set_timeout(&self.socket, Some(left.min(LIVE_POLL_INTERVAL)))?;
+            match operation(&mut self.socket) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) => {}
+                result => return result,
+            }
+        }
     }
 }
 
-impl Write for DeadlineSocket {
+impl Read for DeadlineSocket<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.run(TcpStream::set_read_timeout, |socket| socket.read(bytes))
+    }
+}
+
+impl Write for DeadlineSocket<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.socket
-            .set_write_timeout(Some(remaining_io(self.deadline)?))?;
-        self.socket.write(bytes)
+        self.run(TcpStream::set_write_timeout, |socket| socket.write(bytes))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -992,6 +1058,10 @@ mod tests {
         }
 
         fn fetch(&self, request: NetRequest) -> Result<NetResponse> {
+            self.fetch_while(request, &|| true)
+        }
+
+        fn fetch_while(&self, request: NetRequest, live: Live<'_>) -> Result<NetResponse> {
             let mut audit = Audit::new(&request.method, &request.url, request.body.len() as u64);
             self.client.fetch(
                 &self.scope,
@@ -999,6 +1069,7 @@ mod tests {
                 self.config.path(),
                 request,
                 &mut audit,
+                live,
             )
         }
     }
@@ -1084,6 +1155,14 @@ mod tests {
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {MIB}\r\n\r\n").unwrap();
                 stream.write_all(&vec![0; MIB]).unwrap();
             }
+            "/stall" => {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n").unwrap();
+                stream.flush().unwrap();
+                // Send no body and wait for the client to hang up.
+                stream.sock.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+                let _ = stream.sock.read(&mut [0; 64]);
+                return;
+            }
             "/empty" | "/different-plugin" => {
                 assert!(body.is_empty());
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
@@ -1119,6 +1198,17 @@ mod tests {
                 .status,
             200
         );
+    }
+
+    #[test]
+    fn a_lost_permission_ends_a_request_whose_server_is_silent() {
+        let harness = Harness::new();
+        let started = Instant::now();
+        let live = || started.elapsed() < Duration::from_secs(1);
+        let result = harness.fetch_while(harness.request("fetch.test", "/stall"), &live);
+        assert!(matches!(result, Err(HostError::Failed(_))), "{result:?}");
+        assert!(!live());
+        assert!(started.elapsed() < REQUEST_TIMEOUT / 2);
     }
 
     #[test]
@@ -1361,7 +1451,8 @@ mod tests {
                 "test-plugin",
                 harness.config.path(),
                 request,
-                &mut audit
+                &mut audit,
+                &|| true
             ),
             Err(limit("daily network byte quota exceeded"))
         );
@@ -1374,7 +1465,8 @@ mod tests {
                     "different-plugin",
                     harness.config.path(),
                     request,
-                    &mut audit
+                    &mut audit,
+                    &|| true
                 )
                 .unwrap()
                 .status,
