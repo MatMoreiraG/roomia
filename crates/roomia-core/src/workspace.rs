@@ -84,9 +84,26 @@ pub(crate) struct Worktree {
     base: String,
     base_ref: String,
     /// Untracked files the last [`Worktree::seal`] left out of the job commit because the
-    /// call's declared `paths` did not cover them. They stay in the checkout for review.
+    /// call's declared `paths` and `access` did not cover them. They stay in the checkout for
+    /// review.
     #[serde(skip)]
     kept: Mutex<Vec<PathBuf>>,
+    /// The room's job records, where each seal reads what the call declared. Not saved:
+    /// [`Worktree::create_from`] and [`Worktree::load`] set it from their room.
+    #[serde(skip)]
+    jobs: Option<jobs::Jobs>,
+}
+
+/// Where a seal may take new files from: anything inside `folders` and exactly the `files`.
+struct Declared {
+    folders: Vec<crate::plan::Area>,
+    files: Vec<PathBuf>,
+}
+
+impl Declared {
+    fn covers(&self, path: &Path) -> bool {
+        inside_areas(path, &self.folders) || self.files.iter().any(|file| file == path)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -695,6 +712,7 @@ impl Worktree {
                 base: base.clone(),
                 base_ref: base_ref.clone(),
                 kept: Mutex::new(Vec::new()),
+                jobs: Some(jobs::Jobs::new(room)),
             };
             worktree.save(&worktree.record_path())?;
             Ok(worktree)
@@ -749,7 +767,9 @@ impl Worktree {
     #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
     pub(crate) fn load(room: &Room, id: &str) -> Result<Self> {
         let layout = Layout::new(room, id)?;
-        Self::load_at(&layout, id)
+        let mut worktree = Self::load_at(&layout, id)?;
+        worktree.jobs = Some(jobs::Jobs::new(room));
+        Ok(worktree)
     }
 
     fn load_at(layout: &Layout, id: &str) -> Result<Self> {
@@ -1236,9 +1256,10 @@ impl Worktree {
 
     /// Checks that the job did not tamper with the Git state Roomia is about to use outside
     /// the sandbox, then commits the job's uncommitted changes to tracked files. An untracked
-    /// file is committed only inside the workspace `paths` the call declared; every other one
-    /// stays in the checkout, and the job does not land until the leader reviews it. Returns
-    /// the job head.
+    /// file is committed only when the call declared it: inside the workspace `paths`, inside
+    /// an `access.edit` or `access.move` folder, or equal to a path named there. Every other
+    /// one stays in the checkout, and the job does not land until the leader reviews it.
+    /// Returns the job head.
     pub(crate) fn seal(&self, id: &str, paths: &[String]) -> Result<String> {
         self.verified_head()?;
         if !status(&self.path, false)?.is_empty() {
@@ -1247,16 +1268,44 @@ impl Worktree {
         self.sealed_head()
     }
 
-    /// The committing half of [`Worktree::seal`]: commits tracked changes and untracked files
-    /// inside `paths` (none when empty), and keeps every other untracked file in the checkout.
+    /// What the call declared it writes: `paths`, and the job's `access.edit` and
+    /// `access.move`, where only an entry with a trailing `/` (or `.`) is a folder.
+    fn declared(&self, paths: &[String]) -> Declared {
+        let mut declared = Declared {
+            folders: declared_areas(&self.project, paths),
+            files: Vec::new(),
+        };
+        let access = self
+            .jobs
+            .as_ref()
+            .and_then(|jobs| jobs.declared_access(&self.id));
+        // `shared` holds the declared edits of hot files (`mod.rs`, `crates/NOTES.md`...).
+        let written = access
+            .iter()
+            .flat_map(|access| access.edit.iter().chain(&access.moved).chain(&access.shared));
+        for raw in written {
+            let Ok(area) = crate::plan::Area::parse(&self.project, raw) else {
+                continue;
+            };
+            if raw.ends_with('/') || area.parts().is_empty() {
+                declared.folders.push(area);
+            } else {
+                declared.files.push(area.parts().iter().collect());
+            }
+        }
+        declared
+    }
+
+    /// The committing half of [`Worktree::seal`]: commits tracked changes and the untracked
+    /// files the call declared, and keeps every other untracked file in the checkout.
     fn commit_uncommitted(&self, id: &str, paths: &[String]) -> Result<()> {
-        let areas = declared_areas(&self.project, paths);
-        // An index addition outside the declared paths is not declared work either: unstage
-        // it so it stays an untracked leftover like any other undeclared file.
+        let declared = self.declared(paths);
+        // An undeclared index addition is not declared work either: unstage it so it stays
+        // an untracked leftover like any other undeclared file.
         let rejected: Vec<PathBuf> = self
             .staged_additions()?
             .into_iter()
-            .filter(|path| !inside_areas(path, &areas))
+            .filter(|path| !declared.covers(path))
             .collect();
         if !rejected.is_empty() {
             let mut args: Vec<&OsStr> = vec![
@@ -1278,7 +1327,7 @@ impl Worktree {
             // `git add` would record a repository inside the checkout (listed as `dir/`) as a
             // submodule; it stays a leftover for review instead.
             .partition(|path| {
-                inside_areas(path, &areas) && !path.as_os_str().as_encoded_bytes().ends_with(b"/")
+                declared.covers(path) && !path.as_os_str().as_encoded_bytes().ends_with(b"/")
             });
         if !take.is_empty() {
             let mut args: Vec<&OsStr> = vec![
@@ -1553,20 +1602,54 @@ impl Worktree {
         &self.base
     }
 
+    /// The patch the leader reviews, followed by the untracked files it leaves out.
     pub(crate) fn review_diff(&self, base: &str, head: &str) -> Result<String> {
         // A UTF-8 patch, the usual case, keeps git's buffer instead of being copied.
-        let output = match String::from_utf8(self.review_patch(base, head)?) {
-            Ok(diff) => return Ok(diff),
-            Err(error) => error.into_bytes(),
-        };
-        let mut diff = String::new();
-        for chunk in output.utf8_chunks() {
-            diff.push_str(chunk.valid());
-            for byte in chunk.invalid() {
-                diff.extend(std::ascii::escape_default(*byte).map(char::from));
+        let mut diff = match String::from_utf8(self.review_patch(base, head)?) {
+            Ok(diff) => diff,
+            Err(error) => {
+                let mut diff = String::new();
+                for chunk in error.into_bytes().utf8_chunks() {
+                    diff.push_str(chunk.valid());
+                    for byte in chunk.invalid() {
+                        diff.extend(std::ascii::escape_default(*byte).map(char::from));
+                    }
+                }
+                diff
             }
-        }
+        };
+        diff.push_str(&self.left_out_note()?);
         Ok(diff)
+    }
+
+    /// Every untracked, non-ignored file still in the checkout, one per line with the reason
+    /// the seal left it out. Names are quoted, so none can pose as a line of the patch.
+    fn left_out_note(&self) -> Result<String> {
+        let files = self.untracked_files()?;
+        if files.is_empty() {
+            return Ok(String::new());
+        }
+        let paths = self
+            .jobs
+            .as_ref()
+            .map(|jobs| jobs.declared_paths(&self.id))
+            .unwrap_or_default();
+        let declared = self.declared(&paths);
+        let mut note = String::from(
+            "\n# Untracked files left out of this commit; they stay in the job checkout and \
+             hold the merge:\n",
+        );
+        for file in files {
+            let reason = if file.as_os_str().as_encoded_bytes().ends_with(b"/") {
+                "a Git repository inside the checkout"
+            } else if declared.covers(&file) {
+                "declared, but not in this commit"
+            } else {
+                "outside the declared paths and access.edit/access.move"
+            };
+            note.push_str(&format!("# {file:?}: {reason}\n"));
+        }
+        Ok(note)
     }
 
     fn review_patch(&self, base: &str, head: &str) -> Result<Vec<u8>> {
@@ -5613,6 +5696,119 @@ mod tests {
             kept,
             [PathBuf::from("exact.txt.bak"), PathBuf::from("outside.txt"),]
         );
+        Ok(())
+    }
+
+    fn write_job_record(room: &Room, id: &str, access: serde_json::Value) -> Result<()> {
+        let jobs = room.path().join("jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::write(
+            jobs.join(format!("{id}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id,
+                "chair": 1,
+                "agent": "codex",
+                "task": "fixture",
+                "started": "2026-12-01T00:00:00Z",
+                "status": "running",
+                "pid": process::id(),
+                "access": access
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    fn write_file(root: &Path, name: &str) -> Result<()> {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().context("no parent folder")?)?;
+        fs::write(path, format!("{name}\n"))?;
+        Ok(())
+    }
+
+    fn sorted_changes(job: &Worktree, head: &str) -> Result<Vec<String>> {
+        let mut changed: Vec<String> = job
+            .sealed_paths(head)?
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        changed.sort();
+        Ok(changed)
+    }
+
+    #[test]
+    fn declared_access_commits_new_files_on_every_seal() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        commit_file(&project, ".gitignore", "*.log\n")?;
+        let room = Room::init(&project)?;
+        write_job_record(
+            &room,
+            "access",
+            serde_json::json!({
+                "edit": ["src/", "one.rs", "plain"],
+                "move": ["moved/"],
+                "shared": ["lib/mod.rs"],
+                "read": ["docs/"]
+            }),
+        )?;
+        let job = Worktree::create(&room, "access")?;
+        for name in [
+            "src/deep/new.rs",
+            "src/build.log",
+            "one.rs",
+            "one.rs.bak",
+            "plain/inner.rs",
+            "lib/mod.rs",
+            "docs/read.md",
+            "named/in-paths.rs",
+            "stray.rs",
+        ] {
+            write_file(&job.path, name)?;
+        }
+        // A rename into a declared folder stays staged.
+        fs::create_dir(job.path.join("moved"))?;
+        worktree_git(&job.path, ["mv", "seed", "moved/seed"])?;
+
+        let paths = vec!["named".to_owned()];
+        let head = job.seal("access", &paths)?;
+        assert_eq!(
+            sorted_changes(&job, &head)?,
+            [
+                "lib/mod.rs",
+                "moved/seed",
+                "named/in-paths.rs",
+                "one.rs",
+                "seed",
+                "src/deep/new.rs",
+            ]
+        );
+
+        // Sent back: a later process loads the checkout and seals the new round.
+        let job = Worktree::load(&room, "access")?;
+        write_file(&job.path, "src/later.rs")?;
+        write_file(&job.path, "later-stray.rs")?;
+        let head = job.seal("access", &paths)?;
+        assert!(sorted_changes(&job, &head)?.contains(&"src/later.rs".to_owned()));
+        let mut kept = job.kept_paths();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                "docs/read.md",
+                "later-stray.rs",
+                "one.rs.bak",
+                "plain/inner.rs",
+                "stray.rs",
+            ]
+            .map(PathBuf::from)
+        );
+        assert!(job.path.join("src/build.log").exists());
+
+        let review = job.review_diff(job.review_base(), &head)?;
+        for name in &kept {
+            let line = format!("# {name:?}: outside the declared paths");
+            assert!(review.contains(&line), "{review}");
+        }
+        assert!(!review.contains("build.log"), "{review}");
         Ok(())
     }
 

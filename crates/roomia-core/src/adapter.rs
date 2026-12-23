@@ -1839,7 +1839,7 @@ fn run_call(
         report.is_some(),
     )?;
     if worktree.is_some() && !resolving {
-        prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared. Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
+        prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared (`paths`, or access edit and move; end a folder with /). Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
         if vault.exists() && !config.read_only {
             prompt.to_mut().push_str(&format!(
                 " Optional: to rewrite a vault note in full, put it in {}/<note name>.md; it is checked and filed after the merge.",
