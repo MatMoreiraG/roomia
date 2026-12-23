@@ -56,7 +56,8 @@ pub fn is_unsupported(error: &anyhow::Error) -> bool {
 pub(crate) trait Keyring {
     /// Entry names of one service. Never returns values.
     fn list(&self, service: &str) -> Result<Vec<String>>;
-    fn get(&self, service: &str, name: &str) -> Result<Secret>;
+    /// `Ok(None)` only when the entry is absent; any keyring failure is an error.
+    fn get(&self, service: &str, name: &str) -> Result<Option<Secret>>;
     fn set(&self, service: &str, name: &str, value: &str) -> Result<()>;
     fn delete(&self, service: &str, name: &str) -> Result<()>;
 }
@@ -70,7 +71,7 @@ impl Keyring for System {
         backend::list(service)
     }
 
-    fn get(&self, service: &str, name: &str) -> Result<Secret> {
+    fn get(&self, service: &str, name: &str) -> Result<Option<Secret>> {
         backend::get(service, name)
     }
 
@@ -101,16 +102,28 @@ pub fn list_entries(service: &str) -> Result<Vec<String>> {
 
 /// How many entries already stored under `service` the plugin of `manifest` would find there.
 /// Where the platform cannot list entries, each declared name is looked up instead: a plugin
-/// can read no other name.
+/// can read no other name. Only a missing entry counts as absent; any other lookup error is
+/// returned so a locked or unavailable keyring does not read as empty.
 pub(crate) fn count_stored(service: &str, manifest: &Manifest) -> Result<usize> {
     with_keyring(|keyring| match keyring.list(service) {
         Ok(names) => Ok(names.len()),
-        Err(error) if is_unsupported(&error) => Ok(manifest
-            .secrets
-            .iter()
-            .flat_map(|secrets| secrets.names.keys())
-            .filter(|name| keyring.get(service, name).is_ok())
-            .count()),
+        Err(error) if is_unsupported(&error) => {
+            let mut count = 0;
+            for name in manifest
+                .secrets
+                .iter()
+                .flat_map(|secrets| secrets.names.keys())
+            {
+                if keyring
+                    .get(service, name)
+                    .with_context(|| format!("cannot read secret {name:?} of {service}"))?
+                    .is_some()
+                {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
         Err(error) => Err(error),
     })
 }
@@ -136,6 +149,33 @@ pub struct Copied {
     new_service: String,
     names: Vec<String>,
     created: Vec<String>,
+}
+
+/// `copy_entries` failed after storing some entries under the new service, and removing those
+/// copies failed too. Those copies remain under the new service.
+#[derive(Debug)]
+struct PartialCopy {
+    new_service: String,
+    error: anyhow::Error,
+    undo: anyhow::Error,
+}
+
+impl std::fmt::Display for PartialCopy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{:#}; the copies already stored under {} could not be removed either: {:#}",
+            self.error, self.new_service, self.undo
+        )
+    }
+}
+
+impl std::error::Error for PartialCopy {}
+
+/// Whether `error` from `copy_entries` means copies remain stored under the new service because
+/// removing them failed too.
+pub(crate) fn has_leftover_copies(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<PartialCopy>())
 }
 
 fn copy_with(keyring: &dyn Keyring, old: &str, new: &str) -> Result<Copied> {
@@ -164,9 +204,12 @@ fn copy_with(keyring: &dyn Keyring, old: &str, new: &str) -> Result<Copied> {
         ) {
             return Err(match undo_with(keyring, &copied) {
                 Ok(()) => error,
-                Err(undo) => anyhow!(
-                    "{error:#}; the copies already stored under {new} could not be removed either: {undo:#}"
-                ),
+                Err(undo) => PartialCopy {
+                    new_service: new.to_owned(),
+                    error,
+                    undo,
+                }
+                .into(),
             });
         }
     }
@@ -186,11 +229,13 @@ fn copy_one(
 ) -> Result<()> {
     let value = keyring
         .get(old, name)
-        .with_context(|| format!("cannot read secret {name:?} of {old}"))?;
+        .with_context(|| format!("cannot read secret {name:?} of {old}"))?
+        .with_context(|| format!("secret {name:?} of {old} is missing"))?;
     if in_new {
         let existing = keyring
             .get(new, name)
-            .with_context(|| format!("cannot read secret {name:?} already stored under {new}"))?;
+            .with_context(|| format!("cannot read secret {name:?} already stored under {new}"))?
+            .with_context(|| format!("secret {name:?} already stored under {new} is missing"))?;
         ensure!(
             existing.as_str() == value.as_str(),
             "secret {name:?} already exists under {new} with a different value"
@@ -203,7 +248,8 @@ fn copy_one(
     created.push(name.to_owned());
     let stored = keyring
         .get(new, name)
-        .with_context(|| format!("cannot read back secret {name:?} stored under {new}"))?;
+        .with_context(|| format!("cannot read back secret {name:?} stored under {new}"))?
+        .with_context(|| format!("secret {name:?} stored under {new} did not read back"))?;
     ensure!(
         stored.as_str() == value.as_str(),
         "secret {name:?} stored under {new} did not read back identically"
@@ -321,7 +367,8 @@ impl<'a> Entry<'a> {
     }
 
     pub fn get(&self) -> Result<Secret> {
-        backend::get(&self.service, self.name)
+        backend::get(&self.service, self.name)?
+            .context("secret is not stored in the system keyring")
     }
 }
 
@@ -374,12 +421,12 @@ mod backend {
         Ok(())
     }
 
-    pub(super) fn get(service: &str, name: &str) -> Result<Secret> {
+    pub(super) fn get(service: &str, name: &str) -> Result<Option<Secret>> {
         let mut child = roomia_core::platform::os::programs::command("secret-tool")
             .args(["lookup", "service", service, "name", name])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .context("starting the system Secret Service client")?;
         let mut bytes = Zeroizing::new(Vec::new());
@@ -392,12 +439,23 @@ mod backend {
         if read.is_err() || bytes.len() > MAX_SECRET + 1 {
             let _ = child.kill();
         }
+        let mut err_byte = Zeroizing::new(Vec::new());
+        let has_stderr = child
+            .stderr
+            .take()
+            .expect("secret-tool stderr is piped")
+            .take(1)
+            .read_to_end(&mut err_byte)
+            .is_err()
+            || !err_byte.is_empty();
         let status = child.wait()?;
         read?;
-        ensure!(
-            status.success(),
-            "secret is missing or the system keyring is unavailable"
-        );
+        if !status.success() {
+            if status.code() == Some(1) && bytes.is_empty() && !has_stderr {
+                return Ok(None);
+            }
+            anyhow::bail!("the system keyring lookup failed");
+        }
         // secret-tool emits an extra newline for terminal output only.
         ensure!(
             !bytes.is_empty() && bytes.len() <= MAX_SECRET,
@@ -405,7 +463,7 @@ mod backend {
         );
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| anyhow::anyhow!("invalid UTF-8 in system keyring"))?;
-        Ok(Secret(Zeroizing::new(text.to_owned())))
+        Ok(Some(Secret(Zeroizing::new(text.to_owned()))))
     }
 
     #[cfg_attr(test, allow(dead_code))]
@@ -541,6 +599,7 @@ mod backend {
 mod backend {
     use super::*;
     use std::{ptr, slice};
+    use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
     use windows_sys::Win32::Security::Credentials::{
         CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
         CredFree, CredReadW, CredWriteW,
@@ -578,14 +637,17 @@ mod backend {
         Ok(())
     }
 
-    pub(super) fn get(service: &str, name: &str) -> Result<Secret> {
+    pub(super) fn get(service: &str, name: &str) -> Result<Option<Secret>> {
         let target = target(service, name);
         let mut credential = ptr::null_mut();
         // Windows allocates the returned credential and its fields in a single buffer.
-        ensure!(
-            unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } != 0,
-            "secret is missing or the system keyring is unavailable"
-        );
+        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(None);
+            }
+            return Err(error).context("reading a secret from the system keyring");
+        }
         // The allocation is owned by this call until CredFree.
         let data = unsafe { &*credential };
         let result = if data.CredentialBlobSize > 0 && !data.CredentialBlob.is_null() {
@@ -593,7 +655,7 @@ mod backend {
                 slice::from_raw_parts_mut(data.CredentialBlob, data.CredentialBlobSize as usize)
             };
             let value = std::str::from_utf8(bytes)
-                .map(|text| Secret(Zeroizing::new(text.to_owned())))
+                .map(|text| Some(Secret(Zeroizing::new(text.to_owned()))))
                 .map_err(|_| anyhow::anyhow!("invalid UTF-8 in system keyring"));
             bytes.zeroize();
             value
@@ -625,7 +687,7 @@ mod backend {
         anyhow::bail!("system keyring support is unavailable on this platform")
     }
 
-    pub(super) fn get(_service: &str, _name: &str) -> Result<Secret> {
+    pub(super) fn get(_service: &str, _name: &str) -> Result<Option<Secret>> {
         anyhow::bail!("system keyring support is unavailable on this platform")
     }
 
@@ -791,14 +853,16 @@ pub(crate) mod fake {
             Ok(self.names(service))
         }
 
-        fn get(&self, service: &str, name: &str) -> Result<Secret> {
+        fn get(&self, service: &str, name: &str) -> Result<Option<Secret>> {
             let key = id(service, name);
             let readable = !self.unreadable.borrow().contains(&key);
             ensure!(readable, "fake keyring: unreadable");
-            let value = self.entries.borrow().get(&key).cloned();
-            Ok(Secret(Zeroizing::new(
-                value.ok_or_else(|| anyhow!("fake keyring: missing"))?,
-            )))
+            Ok(self
+                .entries
+                .borrow()
+                .get(&key)
+                .cloned()
+                .map(|value| Secret(Zeroizing::new(value))))
         }
 
         fn set(&self, service: &str, name: &str, value: &str) -> Result<()> {
@@ -920,6 +984,28 @@ mod tests {
         assert!(keyring.names("old").is_empty());
         assert_eq!(keyring.value("new", "b").as_deref(), Some("value-b"));
         Ok(())
+    }
+
+    #[test]
+    fn failed_copy_undo_marks_leftover_copies() {
+        let keyring = filled();
+        keyring.fail_store("new", "b");
+        keyring.fail_delete("new", "a");
+        let error = copy_with(&keyring, "old", "new").err().unwrap();
+        assert!(has_leftover_copies(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(text.contains("\"b\""), "{text}");
+        assert!(text.contains("\"a\""), "{text}");
+        assert!(!text.contains("value-"), "{text}");
+        assert_eq!(keyring.names("new"), ["a"]);
+
+        keyring.reset();
+        keyring.put("old", "a", "value-a");
+        keyring.put("old", "b", "value-b");
+        keyring.fail_store("new", "b");
+        let error = copy_with(&keyring, "old", "new").err().unwrap();
+        assert!(!has_leftover_copies(&error), "{error:#}");
+        assert!(keyring.names("new").is_empty());
     }
 
     #[test]
