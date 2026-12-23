@@ -76,11 +76,11 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
                 println!("{}", dir.display());
             }
         }
-        Action::List => {
-            for plugin in install::list(paths)? {
-                println!("{}\t{}\t{:?}", plugin.id, plugin.version, plugin.name);
-            }
-        }
+        Action::List => write_list(
+            &install::list(paths)?,
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        )?,
         Action::Remove { id, yes } => {
             // `--yes` replaces the terminal and the question, never the rule that a Roomia
             // call cannot delete a plugin's data.
@@ -121,6 +121,30 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
             let (_, manifest) = install::current(paths, &id)?;
             secrets::Entry::new(&manifest, &name)?.set_from_stdin()?;
         }
+    }
+    Ok(())
+}
+
+/// One line per readable plugin on `output`. The broken ones go to `errors` with their reason,
+/// so a script that reads the list never takes one for a plugin.
+fn write_list(
+    listing: &install::Listing,
+    output: &mut impl Write,
+    errors: &mut impl Write,
+) -> Result<()> {
+    for plugin in &listing.plugins {
+        writeln!(
+            output,
+            "{}\t{}\t{:?}",
+            plugin.id, plugin.version, plugin.name
+        )?;
+    }
+    for plugin in &listing.broken {
+        writeln!(
+            errors,
+            "plugin {} cannot be read: {}",
+            plugin.id, plugin.reason
+        )?;
     }
     Ok(())
 }
@@ -606,13 +630,22 @@ fn adoption_consent(
         writeln!(output, "  Grants: none")?;
     }
     if moves.secrets_count > 0 {
-        writeln!(
-            output,
-            "  Keyring secrets: {} entry(ies) ({} -> {}), each old entry deleted only after its copy is stored",
-            moves.secrets_count,
-            secrets::service(&info.old_key),
-            secrets::service(&info.new_key)
-        )?;
+        if moves.in_place {
+            writeln!(
+                output,
+                "  Keyring secrets: {} entry(ies) (kept under {}); this plugin can read the ones it declares",
+                moves.secrets_count,
+                secrets::service(&info.new_key)
+            )?;
+        } else {
+            writeln!(
+                output,
+                "  Keyring secrets: {} entry(ies) ({} -> {}), each old entry deleted only after its copy is stored",
+                moves.secrets_count,
+                secrets::service(&info.old_key),
+                secrets::service(&info.new_key)
+            )?;
+        }
     } else {
         writeln!(output, "  Keyring secrets: none")?;
     }
@@ -1140,7 +1173,49 @@ mod tests {
         execute_in(settings(), paths)?;
         assert!(new.is_file());
         assert!(!old.exists());
-        assert_eq!(install::list(paths)?.len(), 1);
+        assert_eq!(install::list(paths)?.plugins.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn list_prints_readable_plugins_and_reports_the_broken_ones_apart() -> Result<()> {
+        let (_temp, paths, _) = installed_hello(false)?;
+        std::fs::create_dir_all(paths.plugins.join("gone/1.0.0"))?;
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        write_list(&install::list(&paths)?, &mut output, &mut errors)?;
+        assert_eq!(String::from_utf8(output)?, "hello\t0.1.0\t\"Hello\"\n");
+        let errors = String::from_utf8(errors)?;
+        assert!(
+            errors.starts_with("plugin gone cannot be read: ")
+                && errors.contains("could not read the manifest"),
+            "{errors}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_same_path_reinstall_names_the_keyring_secrets_the_plugin_would_get() -> Result<()> {
+        let source = crate::install::tests::folder_with_secrets("0.1.0")?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        let package = Package::open(source.path().as_os_str())?;
+        let service = secrets::service(&package.manifest().state_key());
+        crate::secrets::fake::current(|keyring| {
+            keyring.reset();
+            keyring.put(&service, "api_key", "value-1");
+        });
+        let mut output = Vec::new();
+        let installed = install_interactive(package, &paths, &mut &b"n\n"[..], &mut output)?;
+        assert!(installed.is_none());
+        let shown = String::from_utf8(output)?;
+        assert!(
+            shown.contains(&format!(
+                "Keyring secrets: 1 entry(ies) (kept under {service})"
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("value-1"), "{shown}");
+        assert!(!paths.plugins.join("hello").exists());
         Ok(())
     }
 

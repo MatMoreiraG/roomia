@@ -105,8 +105,9 @@ pub struct AdoptionMoves {
     pub has_grants: bool,
     pub grant_count: usize,
     pub in_place: bool,
-    /// Keyring entries of `old_key` that will move to `new_key`. Only plugins that declare
-    /// secrets are searched; `0` means none were found or none were looked for.
+    /// Keyring entries of `old_key` that will move to `new_key`, or that the plugin finds under
+    /// its unchanged key when `in_place`. Only plugins that declare secrets are searched; `0`
+    /// means none were found or none were looked for.
     pub secrets_count: usize,
 }
 
@@ -585,26 +586,55 @@ pub fn installed_versions(dir: &Path) -> Result<Vec<semver::Version>> {
     Ok(versions)
 }
 
-pub fn list(paths: &Paths) -> Result<Vec<Manifest>> {
+/// The installed plugins, sorted by ID. One that cannot be read never hides the others.
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub plugins: Vec<Manifest>,
+    /// Callers must show these: nothing else reports them.
+    pub broken: Vec<BrokenPlugin>,
+}
+
+/// An installed plugin whose newest version cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenPlugin {
+    pub id: String,
+    pub reason: String,
+}
+
+pub fn list(paths: &Paths) -> Result<Listing> {
     recover_adoption(paths)?;
+    let mut listing = Listing::default();
     let entries = match fs::read_dir(&paths.plugins) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(listing),
         Err(error) => return Err(error.into()),
     };
-    let mut plugins = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if entry.file_type()?.is_dir()
-            && let Some(id) = entry.file_name().to_str()
-            && manifest::valid_id(id).is_ok()
-            && !installed_versions(&entry.path())?.is_empty()
-        {
-            plugins.push(broker::installed(&paths.plugins, id)?.1);
+        let name = entry.file_name();
+        let Some(id) = name.to_str().filter(|id| manifest::valid_id(id).is_ok()) else {
+            continue;
+        };
+        match list_entry(paths, &entry, id) {
+            Ok(Some(manifest)) => listing.plugins.push(manifest),
+            Ok(None) => {}
+            Err(error) => listing.broken.push(BrokenPlugin {
+                id: id.to_owned(),
+                reason: format!("{error:#}"),
+            }),
         }
     }
-    plugins.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(plugins)
+    listing.plugins.sort_by(|a, b| a.id.cmp(&b.id));
+    listing.broken.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(listing)
+}
+
+/// `None` when the entry holds no installed version.
+fn list_entry(paths: &Paths, entry: &fs::DirEntry, id: &str) -> Result<Option<Manifest>> {
+    if !entry.file_type()?.is_dir() || installed_versions(&entry.path())?.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(broker::installed(&paths.plugins, id)?.1))
 }
 
 /// What `remove` deletes for one state key (`Manifest::state_key`) of the plugin.
@@ -1042,8 +1072,16 @@ fn inspect_install_state(paths: &Paths, manifest: &Manifest, commit: &str) -> Re
         let old_key = installed.state_key().into_owned();
         let new_key = manifest.state_key().into_owned();
         ensure_no_state_at(paths, &new_key)?;
-        let look_for_secrets = secrets::declared(&installed) || secrets::declared(manifest);
-        let moves = inspect_moves(paths, &old_key, false, look_for_secrets)?;
+        // A keyring that cannot be listed refuses the adoption here, before any prompt, rather
+        // than leaving secrets behind under the old key.
+        let secrets_count = if secrets::declared(&installed) || secrets::declared(manifest) {
+            secrets::list_entries(&secrets::service(&old_key))
+                .with_context(|| format!("cannot list the keyring secrets of {old_key}"))?
+                .len()
+        } else {
+            0
+        };
+        let moves = inspect_moves(paths, &old_key, false, secrets_count)?;
         let (old_commit, old_adopted_from) = match pin {
             Some(pin) => (Some(pin.commit), pin.adopted_from),
             None => (None, None),
@@ -1067,10 +1105,20 @@ fn inspect_install_state(paths: &Paths, manifest: &Manifest, commit: &str) -> Re
         })));
     }
 
+    if !manifest::is_local_origin(&manifest.origin) {
+        return Ok(InstallPlan::Fresh);
+    }
     let new_key = manifest.state_key().into_owned();
-    if manifest::is_local_origin(&manifest.origin) && has_local_state_at(paths, &new_key)? {
-        // In place nothing changes key, so there is nothing to move in the keyring.
-        let moves = inspect_moves(paths, &new_key, true, false)?;
+    // In place nothing changes key, so no secret moves or is lost. But another package at the
+    // same path could read the ones already stored, so they need the same consent as the files.
+    let secrets_count = if secrets::declared(manifest) {
+        secrets::count_stored(&secrets::service(&new_key), manifest)
+            .with_context(|| format!("cannot list the keyring secrets of {new_key}"))?
+    } else {
+        0
+    };
+    if secrets_count > 0 || has_local_state_at(paths, &new_key)? {
+        let moves = inspect_moves(paths, &new_key, true, secrets_count)?;
         return Ok(InstallPlan::Adopt(Box::new(AdoptionInfo {
             id: manifest.id.clone(),
             old_origin: OriginDisplay::from_origin(&manifest.origin),
@@ -1119,7 +1167,7 @@ fn inspect_moves(
     paths: &Paths,
     key: &str,
     in_place: bool,
-    look_for_secrets: bool,
+    secrets_count: usize,
 ) -> Result<AdoptionMoves> {
     let storage_dir = paths.storage.join(key);
     let (has_storage, storage_records) = if storage_dir.try_exists()? {
@@ -1136,15 +1184,6 @@ fn inspect_moves(
     let grants = Grants::read(&paths.grants())?;
     let grant_count = grants.grant_count(key);
     let has_grants = grant_count > 0 || grants.has_entry(key);
-    // A keyring that cannot be listed refuses the adoption here, before any prompt, rather
-    // than leaving secrets behind under the old key.
-    let secrets_count = if look_for_secrets && !in_place {
-        secrets::list_entries(&secrets::service(key))
-            .with_context(|| format!("cannot list the keyring secrets of {key}"))?
-            .len()
-    } else {
-        0
-    };
     Ok(AdoptionMoves {
         has_storage,
         storage_records,
@@ -2074,11 +2113,48 @@ pub(crate) mod tests {
         assert!(grants.is_granted(&manifest, "settings", Utc::now()));
         assert!(!grants.is_granted(&manifest, "net", Utc::now()));
         let settings = crate::settings::prepare(&paths.config, &manifest)?;
-        assert_eq!(list(&paths)?.len(), 1);
+        assert_eq!(list(&paths)?.plugins.len(), 1);
         remove(&paths, "hello")?;
-        assert!(list(&paths)?.is_empty());
+        assert!(list(&paths)?.plugins.is_empty());
         assert!(!settings.exists());
         assert!(!Grants::read(&paths.grants())?.is_granted(&manifest, "settings", Utc::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_plugin_is_listed_with_its_reason_beside_the_readable_ones() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        Package::open(source.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        // One manifest that does not parse, one that is missing, and a folder with no version.
+        let invalid = paths.plugins.join("invalid/1.0.0");
+        fs::create_dir_all(&invalid)?;
+        fs::write(invalid.join(manifest::FILE_NAME), "schema = 1\n")?;
+        fs::create_dir_all(paths.plugins.join("gone/1.0.0"))?;
+        fs::create_dir_all(paths.plugins.join("empty"))?;
+
+        let listing = list(&paths)?;
+        assert_eq!(listing.plugins.len(), 1);
+        assert_eq!(listing.plugins[0].id, "hello");
+        let [gone, invalid] = listing.broken.as_slice() else {
+            bail!("expected two broken plugins, got {:?}", listing.broken);
+        };
+        assert_eq!(gone.id, "gone");
+        assert!(
+            gone.reason.contains("could not read the manifest"),
+            "{}",
+            gone.reason
+        );
+        assert_eq!(invalid.id, "invalid");
+        assert!(
+            invalid.reason.contains("id is required"),
+            "{}",
+            invalid.reason
+        );
         Ok(())
     }
 
@@ -2694,7 +2770,7 @@ pub(crate) mod tests {
         assert!(!Grants::read(&paths.grants())?.has_entry(&new_key));
 
         // Next install::list finishes all remaining steps idempotently and removes the marker.
-        let listed = list(&paths)?;
+        let listed = list(&paths)?.plugins;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].version, "0.2.0");
         assert_eq!(listed[0].origin(), new_origin);
@@ -2823,7 +2899,7 @@ pub(crate) mod tests {
         assert_eq!(dir, fixture.paths.plugins.join("hello/0.2.0"));
         assert_eq!(manifest.state_key().as_ref(), fixture.new_key.as_str());
         assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
-        assert_eq!(list(&fixture.paths)?.len(), 1);
+        assert_eq!(list(&fixture.paths)?.plugins.len(), 1);
         Ok(())
     }
 
@@ -3145,6 +3221,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_same_path_reinstall_asks_before_reusing_secrets_left_in_the_keyring() -> Result<()> {
+        secrets::fake::current(|keyring| keyring.reset());
+        let source = folder_with_secrets("0.1.0")?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        let open = || Package::open(source.path().as_os_str());
+        let service = secrets::service(&open()?.manifest().state_key());
+
+        // Nothing is left on disk, only a keyring entry. A keyring that cannot list by name
+        // is asked for each declared name instead.
+        secrets::fake::current(|keyring| keyring.put(&service, "api_key", "value-one"));
+        for can_list in [true, false] {
+            if !can_list {
+                secrets::fake::current(|keyring| keyring.without_listing());
+            }
+            let info = open()?
+                .check_adoption(&paths)?
+                .context("expected an adoption request")?;
+            assert!(info.same_path_local && info.moves.in_place);
+            assert_eq!(info.moves.secrets_count, 1, "can list: {can_list}");
+        }
+        secrets::fake::current(|keyring| keyring.heal());
+
+        let outcome = open()?.install(&paths, By::Terminal, &[])?;
+        let InstallOutcome::NeedsAdoption(adoption) = outcome else {
+            bail!("expected adoption request");
+        };
+        adoption.adopt(&paths, By::Terminal, &[])?;
+        assert_eq!(keyring_names(&service), ["api_key"]);
+
+        // With the entry gone too, the same path installs without the question, also where the
+        // keyring cannot list.
+        remove(&paths, "hello")?;
+        assert!(keyring_names(&service).is_empty());
+        assert!(open()?.check_adoption(&paths)?.is_none());
+        secrets::fake::current(|keyring| keyring.without_listing());
+        assert!(open()?.check_adoption(&paths)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn a_crash_after_the_secrets_moved_replays_and_finishes_idempotently() -> Result<()> {
         let fixture = secrets_fixture()?;
         let adoption = adoption_of(&fixture)?;
@@ -3164,7 +3281,7 @@ pub(crate) mod tests {
         assert_eq!(keyring_names(&new_service), ["api_key", "token"]);
         assert!(fixture.paths.storage.join(&fixture.old_key).is_dir());
 
-        let listed = list(&fixture.paths)?;
+        let listed = list(&fixture.paths)?.plugins;
         assert_eq!(listed[0].version, "0.2.0");
         assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
         assert!(fixture.paths.storage.join(&new_key).is_dir());
@@ -3205,7 +3322,7 @@ pub(crate) mod tests {
         assert!(fixture.paths.plugins.join("hello/0.1.0").is_dir());
 
         secrets::fake::current(|keyring| keyring.heal());
-        let listed = list(&fixture.paths)?;
+        let listed = list(&fixture.paths)?.plugins;
         assert_eq!(listed[0].version, "0.2.0");
         assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
         assert!(keyring_names(&old_service).is_empty());

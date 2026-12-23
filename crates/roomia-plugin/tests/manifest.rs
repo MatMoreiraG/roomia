@@ -120,6 +120,38 @@ call_ms = 100
 }
 
 #[test]
+fn control_characters_in_a_key_are_escaped_in_the_problem() {
+    let text = PROVIDES_ONLY.to_owned()
+        + r#"
+"pla\u001b[31mnet" = "x"
+
+[settings]
+"a\nb" = {}
+
+[secrets.names]
+"k\u0007" = "Label"
+"#;
+    let problems = Manifest::parse(Path::new("manifest.toml"), &text).unwrap_err();
+    for expected in [
+        r"unknown field `provides.pla\u{1b}[31mnet`",
+        r"settings.a\nb has an unsupported default type",
+        r"secrets.names.k\u{7} must map a secret name to a display label",
+    ] {
+        assert!(
+            problems.iter().any(|problem| problem.message == expected),
+            "expected {expected:?}, got {problems:?}"
+        );
+    }
+    for problem in &problems {
+        assert!(
+            !problem.message.chars().any(char::is_control)
+                && !problem.suggestion.chars().any(char::is_control),
+            "{problem:?}"
+        );
+    }
+}
+
+#[test]
 fn ten_bad_manifests_report_the_problem_and_suggestion() {
     let cases = [
         (

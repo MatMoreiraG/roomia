@@ -31,7 +31,7 @@ use crate::{
         plugin_approval::{self, Answer, ApprovalSender, Request},
         plugins::{
             self, AdoptionReview, InstallReview, InstallStep, Market, MarketRow, PermissionRow,
-            PluginRow, ProblemKind, Status,
+            PluginRows, ProblemKind, Status,
         },
     },
     theme::Theme,
@@ -116,6 +116,11 @@ mod words {
         )
         .replace("{error}", error)
     }
+    pub fn broken_plugin(id: &str, reason: &str) -> String {
+        t("plugins.broken_plugin", "{id} cannot be read: {reason}")
+            .replace("{id}", id)
+            .replace("{reason}", reason)
+    }
     pub fn reading_plugins() -> &'static str {
         t("plugins.reading_plugins", "Reading plugins…")
     }
@@ -193,7 +198,7 @@ enum Import {
 /// What a background install left for the window to show.
 enum Installed {
     /// Installed; the rows are read after the install.
-    Rows(Result<Vec<PluginRow>>),
+    Rows(Result<PluginRows>),
     /// The origin changed; the user confirms the adoption next.
     Adopt(Box<AdoptionReview>),
 }
@@ -265,7 +270,7 @@ pub(super) struct PluginsWindow {
     applied_appearance: Option<WindowBackgroundAppearance>,
     tab: Tab,
     activity: Option<Entity<ActivityPanel>>,
-    rows: Vec<PluginRow>,
+    rows: PluginRows,
     busy: bool,
     error: Option<String>,
     market: Market,
@@ -305,7 +310,7 @@ impl PluginsWindow {
             applied_appearance: None,
             tab: Tab::Marketplace,
             activity: None,
-            rows: Vec::new(),
+            rows: PluginRows::default(),
             busy: false,
             error: None,
             market: Market::pending(),
@@ -504,14 +509,15 @@ impl PluginsWindow {
             let rows = plugins::read_rows(&paths, Utc::now());
             let (rows, error) = match rows {
                 Ok(rows) => (rows, changed.err()),
-                Err(error) => (Vec::new(), Some(changed.err().unwrap_or(error))),
+                Err(error) => (PluginRows::default(), Some(changed.err().unwrap_or(error))),
             };
             Ok::<_, anyhow::Error>((rows, error))
         });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |plugins, cx| {
-                let (rows, error) = result.unwrap_or_else(|error| (Vec::new(), Some(error)));
+                let (rows, error) =
+                    result.unwrap_or_else(|error| (PluginRows::default(), Some(error)));
                 plugins.rows = rows;
                 plugins.error = error.map(|error| format!("{error:#}"));
                 plugins.busy = false;
@@ -666,7 +672,7 @@ impl PluginsWindow {
     }
 
     /// The plugin is installed: close the import and show the installed plugins.
-    fn installed(&mut self, rows: Result<Vec<PluginRow>>) {
+    fn installed(&mut self, rows: Result<PluginRows>) {
         self.import = Import::Idle;
         self.import_open = false;
         self.import_moved_at = None;
@@ -674,7 +680,7 @@ impl PluginsWindow {
         self.tab = Tab::Mine;
         let (rows, error) = match rows {
             Ok(rows) => (rows, None),
-            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            Err(error) => (PluginRows::default(), Some(format!("{error:#}"))),
         };
         self.rows = rows;
         self.error = error;
@@ -1226,17 +1232,27 @@ impl PluginsWindow {
                     .when_some(self.error.clone(), |el, error| {
                         el.child(div().text_color(hsla(c.bad)).child(error))
                     })
-                    .when(self.rows.is_empty() && self.error.is_none(), |el| {
-                        el.child(note(
-                            theme,
-                            if self.busy {
-                                words::reading_plugins()
-                            } else {
-                                words::no_installed()
-                            },
-                        ))
-                    })
-                    .children(self.rows.iter().map(|row| {
+                    .children(self.rows.broken.iter().map(|plugin| {
+                        div()
+                            .text_color(hsla(c.bad))
+                            .child(words::broken_plugin(&plugin.id, &plugin.reason))
+                    }))
+                    .when(
+                        self.rows.readable.is_empty()
+                            && self.rows.broken.is_empty()
+                            && self.error.is_none(),
+                        |el| {
+                            el.child(note(
+                                theme,
+                                if self.busy {
+                                    words::reading_plugins()
+                                } else {
+                                    words::no_installed()
+                                },
+                            ))
+                        },
+                    )
+                    .children(self.rows.readable.iter().map(|row| {
                         let manifest = &row.manifest;
                         let plugin = manifest.clone();
                         let run_id = manifest.id.clone();

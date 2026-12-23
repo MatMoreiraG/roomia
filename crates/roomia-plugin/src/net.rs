@@ -480,10 +480,15 @@ fn request_head(
         "{method} {target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: roomia-plugin/{id}\r\nConnection: close\r\nContent-Length: {body_len}\r\n"
     );
     for (name, value) in headers {
+        // Dropping it would answer from a host the plugin did not ask for.
+        if name.eq_ignore_ascii_case("host") {
+            return Err(invalid(
+                "a Host header is not permitted; it is set from the request URL",
+            ));
+        }
         if matches!(
             name.to_ascii_lowercase().as_str(),
             "user-agent"
-                | "host"
                 | "connection"
                 | "content-length"
                 | "transfer-encoding"
@@ -1096,7 +1101,6 @@ mod tests {
         request.body = b"sample".to_vec();
         request.headers = [
             ("uSeR-aGeNt", "guest-agent"),
-            ("Host", "unlisted.test"),
             ("Connection", "keep-alive"),
             ("Content-Length", "1"),
             ("X-Test", "forwarded"),
@@ -1115,6 +1119,22 @@ mod tests {
                 .status,
             200
         );
+    }
+
+    #[test]
+    fn a_host_header_refuses_the_request_even_when_it_matches_the_url() {
+        let harness = Harness::new();
+        for (name, value) in [("Host", "unlisted.test"), ("hOsT", "fetch.test")] {
+            let mut request = harness.request("fetch.test", "/empty");
+            request.headers = vec![(name.into(), value.into())];
+            assert_eq!(
+                harness.fetch(request),
+                Err(invalid(
+                    "a Host header is not permitted; it is set from the request URL"
+                )),
+                "{name}: {value}"
+            );
+        }
     }
 
     #[test]

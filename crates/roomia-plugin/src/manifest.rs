@@ -773,9 +773,12 @@ impl<'a, 'p> Fields<'a, 'p> {
         }
     }
 
+    /// The key as shown in a problem. The author chooses the unknown, setting and secret names,
+    /// so control characters are escaped before they can reach a terminal.
     fn path(&self, key: &str) -> String {
+        let key = key.escape_debug();
         if self.prefix.is_empty() {
-            key.to_owned()
+            key.to_string()
         } else {
             format!("{}.{key}", self.prefix)
         }
