@@ -2734,6 +2734,70 @@ pub(crate) fn sandbox_required(
     Ok(platform::effective_sandbox_mode(Some(role), mode) == SandboxMode::Required)
 }
 
+/// What [`account_sandbox`] keeps alive while its command runs.
+pub struct AccountSandbox {
+    _scratch: tempfile::TempDir,
+}
+
+/// roomia's own run of Claude or Codex in an account folder outside a call (its login, login
+/// check, quota reading, model list): in the sandbox like a call, so a hook, MCP
+/// server or setting an agent left in the folder never runs with the user's rights. The folder
+/// stays writable (the CLI may refresh its login there), every other login is hidden and the
+/// network is on; it runs in an empty scratch folder. Other CLIs, and the user's own folder, run
+/// as they are.
+pub fn account_sandbox(
+    mut cmd: Command,
+    agent: &str,
+    dir: Option<&Path>,
+) -> Result<(Command, Option<AccountSandbox>)> {
+    let Some(dir) = dir.filter(|dir| {
+        matches!(agent, "claude" | "codex")
+            && quota::primary_dir(agent).as_deref() != Some(&crate::accounts::canonical(dir))
+    }) else {
+        return Ok((cmd, None));
+    };
+    let home = Config::default().home;
+    let cache = quota::cache_dir(&home);
+    fs::create_dir_all(&cache)?;
+    let scratch = tempfile::Builder::new()
+        .prefix("account-run-")
+        .tempdir_in(&cache)?;
+    let routing = scratch.path().join("routing.toml");
+    fs::write(&routing, "")?;
+    let workspace = roomia_platform::fs::canonicalize(scratch.path())?;
+    cmd.current_dir(&workspace);
+    let mut hide: Vec<PathBuf> = crate::accounts::all()
+        .iter()
+        .flat_map(crate::accounts::Account::session_dirs)
+        .collect();
+    for service in ["claude", "codex"] {
+        hide.extend(quota::primary_job_dir(service));
+        hide.extend(quota::primary_dir(service));
+    }
+    let dir = dir.to_owned();
+    let cmd = platform::sandbox(
+        cmd,
+        &workspace,
+        &workspace,
+        SandboxPolicy {
+            routing: &routing,
+            role: None,
+            hooks: None,
+            native: true,
+            keyring: false,
+            cli: Some(agent),
+        },
+        SandboxMode::Required,
+        HomeMounts {
+            home: &home,
+            mode: SandboxHome::HideSecrets,
+            hide: &hide,
+        },
+        move || Ok(vec![dir]),
+    )?;
+    Ok((cmd, Some(AccountSandbox { _scratch: scratch })))
+}
+
 pub(crate) fn role_command(
     cmd: Command,
     agent: &str,

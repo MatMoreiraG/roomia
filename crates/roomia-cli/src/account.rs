@@ -291,7 +291,14 @@ fn sign_in(account: &Account) -> Result<()> {
          is the wrong one, copy the URL printed below into a private window (or another browser \
          profile) and sign in with the account you want."
     );
-    let status = login_command(account, dir)
+    // The folder may hold what an agent left there: the login runs in the sandbox, like a call.
+    // The CLI prints its sign-in address when it cannot open the browser from there.
+    let (mut cmd, _sandbox) = roomia_core::adapter::account_sandbox(
+        login_command(account, dir.clone()),
+        &account.service,
+        Some(&dir),
+    )?;
+    let status = cmd
         .status()
         .with_context(|| format!("could not start the {} CLI", account.service))?;
     ensure!(
@@ -536,12 +543,12 @@ mod tests {
         with_home(
             "add_creates_private_dir_and_runs_login_with_isolated_env",
             |home| {
-                let out = home.join("login.txt");
                 let fake = home.join("claude");
+                // The login runs in the sandbox: only the account's folder is writable.
                 fs::write(
                     &fake,
                     r#"#!/bin/sh
-printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
+printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$CLAUDE_CONFIG_DIR/login.txt"
 "#,
                 )
                 .unwrap();
@@ -556,7 +563,7 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
                     std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
                     0o700
                 );
-                let line = fs::read_to_string(out).unwrap();
+                let line = fs::read_to_string(account.dir.join("login.txt")).unwrap();
                 assert!(line.starts_with(&account.dir.display().to_string()));
                 assert!(line.contains("auth login"));
                 assert_eq!(env(&account).unwrap()[0].0, "CLAUDE_CONFIG_DIR");

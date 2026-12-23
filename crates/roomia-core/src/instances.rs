@@ -187,6 +187,17 @@ impl Agent {
             ..Config::default()
         }
         .env_args(&mut cmd, self.name());
+        // The account's folder may hold what an agent left there: in the sandbox, like a call.
+        if !Path::new(program).is_file() {
+            return LoginState::Unknown;
+        }
+        let (cmd, _sandbox) = match crate::adapter::account_sandbox(cmd, self.name(), dir) {
+            Ok(sandboxed) => sandboxed,
+            Err(error) => {
+                eprintln!("warning: {} login check: {error:#}", self.name());
+                return LoginState::Unknown;
+            }
+        };
         match quiet_exit_code(cmd, timeout) {
             Some(0) => LoginState::LoggedIn,
             Some(1) => LoginState::LoggedOut,
@@ -1052,9 +1063,12 @@ mod tests {
     const MARKER: &str = "fake-provider-identity-marker";
 
     fn check_status_commands(agent: Agent, variable: &str, expected_args: &str) -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let workspace = roomia_platform::fs::canonicalize(temp.path())?;
-        let config_dir = workspace.join("account");
+        // Not under /tmp, which the sandbox masks.
+        let temp = crate::sandbox_fixture_dir()?;
+        let base = roomia_platform::fs::canonicalize(temp.path())?;
+        let workspace = base.join("workspace");
+        let config_dir = base.join("account");
+        fs::create_dir(&workspace)?;
         fs::create_dir(&config_dir)?;
         let (program, args) = agent.status_command().unwrap();
         let timeout = Duration::from_millis(300);
@@ -1076,7 +1090,7 @@ mod tests {
         );
         // Execute the installed shell so a concurrent fork holding a writable
         // descriptor to the freshly written fixture cannot cause ETXTBSY.
-        let script = format!("./{program}");
+        let script = program_path.display().to_string();
         let shell_args: Vec<_> = std::iter::once(script.as_str())
             .chain(args.iter().copied())
             .collect();
@@ -1108,6 +1122,28 @@ mod tests {
                 assert!(started.elapsed() < Duration::from_secs(4));
             }
         }
+        // It runs in the sandbox: the account folder is writable, the home outside it is not.
+        let escape = Config::default()
+            .home
+            .join(format!(".roomia-status-escape-{}", std::process::id()));
+        fs::write(
+            &program_path,
+            format!(
+                ": > '{account}/inside'\n\
+                 (: > '{}') 2>/dev/null\n\
+                 exit 0\n",
+                escape.display()
+            ),
+        )?;
+        let shell = roomia_platform::shell::posix();
+        assert_eq!(
+            check(Path::new(shell.get_program()), &shell_args),
+            LoginState::LoggedIn
+        );
+        assert!(config_dir.join("inside").exists());
+        let escaped = escape.exists();
+        let _ = fs::remove_file(&escape);
+        assert!(!escaped, "{}", escape.display());
         Ok(())
     }
 

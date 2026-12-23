@@ -1268,7 +1268,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "open_command",
-            "Get the shell command to resume an agent interactively.",
+            "Get the shell command to resume an agent interactively. Not for Claude or Codex agents, whose sessions run only in the sandbox: continue those with call_agent.",
             json!({"agent": agent}),
             &["agent"],
         ),

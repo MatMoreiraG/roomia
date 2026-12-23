@@ -3649,6 +3649,15 @@ fn link_account(room: &Room, name: &str, label: Option<&str>) -> Result<()> {
 fn interactive_instance(agent: &str, room: &Room) -> Result<(core_instances::Instance, Config)> {
     let settings = Settings::load(room.path())?;
     let instance = core_instances::Instance::resolve(room, &settings, agent)?;
+    // A Claude or Codex agent's session lives in a folder agents write: an interactive session
+    // there would run what they left outside the sandbox.
+    anyhow::ensure!(
+        !matches!(instance.adapter(), Agent::Claude | Agent::Codex),
+        "{}: an agent's session runs only in the sandbox, so it does not open interactively; \
+         continue it with `roomia call {} \"...\" --continue JOB`",
+        instance.name(),
+        instance.name()
+    );
     let mut config = Config {
         args: if trust::is_trusted(room)? {
             settings.args(agent).to_vec()
@@ -3761,7 +3770,8 @@ fn with_test_home(test: &str, run: impl FnOnce(&std::path::Path)) {
         return;
     }
 
-    let home = roomia_core::canonical_tempdir().unwrap();
+    // Not under /tmp, which the sandbox masks: account runs of a fake CLI see their fixture.
+    let home = roomia_core::test_fixture_dir(Path::new(env!("CARGO_MANIFEST_DIR")), None).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env_clear()
