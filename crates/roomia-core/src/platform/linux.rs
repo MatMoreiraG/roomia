@@ -314,13 +314,21 @@ fn set_value<'a>(cmd: &'a Command, name: &str) -> Option<&'a OsStr> {
 }
 
 /// Whether the user left cargo free to fetch with git: `set` is [`CARGO_GIT_CLI`], which counts
-/// before the config files cargo reads in `workspace`. If not, the gate must serve no URL.
+/// before the config files cargo reads above `workspace` and in `home`. If not, the gate must
+/// serve no URL. A file inside `workspace` doesn't count: an agent could write one to see the
+/// secret, and the variable set in the sandbox overrides it.
 fn cargo_may_use_git(set: Option<&OsStr>, home: &Path, workspace: &Path) -> bool {
     if let Some(value) = set {
         return value == OsStr::new("true");
     }
+    let inside = canonical_or_self(workspace);
     let in_file = |path: PathBuf| -> Option<bool> {
-        // An agent can write some of these, and reading a pipe could hang.
+        // By its real path, so a link doesn't lead back in.
+        let path = canonical_or_self(path);
+        if path.starts_with(&inside) {
+            return None;
+        }
+        // Reading a pipe could hang.
         fs::metadata(&path).ok().filter(fs::Metadata::is_file)?;
         let config: toml::Table = toml::from_str(&fs::read_to_string(&path).ok()?).ok()?;
         config.get("net")?.get("git-fetch-with-cli")?.as_bool()
@@ -2188,16 +2196,20 @@ mod tests {
         fs::create_dir_all(workspace.join(".cargo"))?;
         let may = |set: Option<&str>| cargo_may_use_git(set.map(OsStr::new), &home, &workspace);
         assert!(may(None) && may(Some("true")) && !may(Some("false")));
-        fs::write(
-            home.join(".cargo/config.toml"),
-            "[net]\ngit-fetch-with-cli = false\n",
-        )?;
+        let off = "[net]\ngit-fetch-with-cli = false\n";
+        let on = "[net]\ngit-fetch-with-cli = true\n";
+        // An agent can write the workspace's own files, so they don't turn the gate off.
+        fs::write(workspace.join(".cargo/config"), off)?;
+        fs::write(workspace.join(".cargo/config.toml"), off)?;
+        assert!(may(None));
+        fs::write(home.join(".cargo/config.toml"), off)?;
         assert!(!may(None) && may(Some("true")));
-        // The nearest file counts.
-        fs::write(
-            workspace.join(".cargo/config.toml"),
-            "[net]\ngit-fetch-with-cli = true\n",
-        )?;
+        // Nor do they hide what the user's own say, of which the nearest counts.
+        fs::write(workspace.join(".cargo/config"), on)?;
+        assert!(!may(None));
+        let above = temp.path().join("work/.cargo");
+        fs::create_dir(&above)?;
+        fs::write(above.join("config.toml"), on)?;
         assert!(may(None));
         Ok(())
     }
