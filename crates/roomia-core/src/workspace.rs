@@ -1455,7 +1455,7 @@ impl Worktree {
 
     /// The head of a sealed worktree, after the tamper checks again. Untracked files the
     /// seal deliberately kept may remain; any tracked change still fails.
-    fn sealed_head(&self) -> Result<String> {
+    pub(crate) fn sealed_head(&self) -> Result<String> {
         let head = self.verified_head()?;
         ensure!(
             only_untracked(&self.path)?,
