@@ -1023,7 +1023,7 @@ Lovelace ; the author
             });
             files.into_iter().map(|file| file.path).collect()
         };
-        assert_eq!(covered("--bind"), [more.clone()]);
+        assert_eq!(covered("--bind"), std::slice::from_ref(&more));
         assert_eq!(covered("--ro-bind"), [real, more]);
         Ok(())
     }
