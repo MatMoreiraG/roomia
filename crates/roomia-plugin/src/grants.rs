@@ -207,7 +207,9 @@ impl Grants {
             let table = item
                 .as_table()
                 .ok_or_else(|| source.error(offset, "expected a plugin table"))?;
-            plugins.insert(key.to_owned(), source.plugin(table, offset)?);
+            if let Some(plugin) = source.plugin(table, offset)? {
+                plugins.insert(key.to_owned(), plugin);
+            }
         }
         Ok(Self(plugins))
     }
@@ -419,7 +421,8 @@ impl Source<'_> {
         )
     }
 
-    fn plugin(&self, table: &Table, offset: Option<usize>) -> Result<PluginGrants> {
+    /// A plugin's grants, or none when all it held was a dropped `secrets` grant.
+    fn plugin(&self, table: &Table, offset: Option<usize>) -> Result<Option<PluginGrants>> {
         let mut grants = BTreeMap::new();
         for (permission, item) in table.iter() {
             // `secrets` was removed (roomia keeps no plugin logins): an older grant of it is
@@ -436,7 +439,11 @@ impl Source<'_> {
                 .ok_or_else(|| self.error(at, "expected a permission table"))?;
             grants.insert(permission.to_owned(), self.grant(permission, grant, at)?);
         }
-        let lease = if LEASE_KEYS.iter().any(|key| table.contains_key(key)) {
+        let leased = LEASE_KEYS.iter().any(|key| table.contains_key(key));
+        if grants.is_empty() && !leased && table.contains_key("secrets") {
+            return Ok(None);
+        }
+        let lease = if leased {
             let last_check = self.timestamp(table, "last_check", offset)?;
             let days_at = key_offset(table, "lease_days").or(offset);
             let days = table
@@ -460,7 +467,7 @@ impl Source<'_> {
                 .ok_or_else(|| self.error(offset, "expected lease or grant data"))?;
             Lease::new(first, DEFAULT_LEASE_DAYS).map_err(|err| self.error(offset, err))?
         };
-        Ok(PluginGrants { lease, grants })
+        Ok(Some(PluginGrants { lease, grants }))
     }
 
     fn grant(&self, permission: &str, table: &Table, offset: Option<usize>) -> Result<Grant> {
@@ -572,6 +579,30 @@ megabytes_per_day = 2
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0].line, 2);
         assert!(problems[0].suggestion.contains("reserved name anchors"));
+    }
+
+    #[test]
+    fn an_old_secrets_grant_is_dropped_and_the_rest_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let manifest = manifest();
+        let mut grants = Grants::read(&path).unwrap();
+        grants
+            .grant(&manifest, "settings", By::Terminal, time())
+            .unwrap();
+        grants.write(&path).unwrap();
+        let hash = manifest.module_sha256.clone().unwrap();
+        let text = fs::read_to_string(&path).unwrap()
+            + &format!(
+                "\n[hello.secrets]\nscope = {{ names = {{ token = \"Token\" }} }}\n\
+                 module_sha256 = \"{hash}\"\nat = \"2026-12-12T10:04:00Z\"\nby = \"terminal\"\n\
+                 \n[other]\n\n[other.secrets]\nmodule_sha256 = \"{hash}\"\n\
+                 at = \"2026-12-12T10:04:00Z\"\nby = \"terminal\"\n"
+            );
+        fs::write(&path, text).unwrap();
+        let read = Grants::read(&path).unwrap();
+        assert!(read.is_granted(&manifest, "settings", time()));
+        assert_eq!(read, grants);
     }
 
     #[test]

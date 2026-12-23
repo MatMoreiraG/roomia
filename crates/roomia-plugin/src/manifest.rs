@@ -557,13 +557,13 @@ fn has(values: &[String], name: &str) -> bool {
 }
 
 fn permission(name: &str, allowed: &[&str], other: &[&str]) -> Rule {
-    if name == "secrets" {
-        return Err(
-            "Remove \"secrets\"; roomia keeps no logins, keys or tokens for plugins.".into(),
-        );
-    }
     if NEVER.contains(&name) {
-        return Err(format!("Remove {name:?}; it is a never permission."));
+        return Err(match name {
+            "secrets" => {
+                "Remove \"secrets\"; roomia keeps no logins, keys or tokens for plugins.".into()
+            }
+            _ => format!("Remove {name:?}; it is a never permission."),
+        });
     }
     if other.contains(&name) {
         let list = if allowed == COMMON {
