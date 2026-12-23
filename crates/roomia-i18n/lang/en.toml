@@ -379,7 +379,7 @@
 "plugin_adopt.origin_digest" = "kind={kind} digest={digest}"
 "plugin_adopt.origin_no_digest" = "kind={kind} (no digest)"
 "plugin_adopt.secrets_in_place" = "Keyring secrets: {count} entry(ies) (kept under {key}); this plugin can read the ones it declares"
-"plugin_adopt.secrets_moved" ="Keyring secrets: {count} entry(ies) of {old} moved to {new}, each old entry deleted only after its copy is stored"
+"plugin_adopt.secrets_moved" = "Keyring secrets: {count} entry(ies) of {old} moved to {new}, each old entry deleted only after its copy is stored"
 "plugin_adopt.secrets_none" = "Keyring secrets: none"
 "plugin_adopt.settings_in_place" = "Settings file: kept at plugins/{key}.toml"
 "plugin_adopt.settings_moved" = "Settings file: plugins/{old}.toml -> plugins/{new}.toml"
