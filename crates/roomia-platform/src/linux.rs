@@ -24,8 +24,13 @@ use nix::{
 
 use crate::process::{Check, ProcInfo, Stop};
 
-/// Cap this process's virtual address space (`RLIMIT_AS`). Only the soft limit
-/// is lowered, and never above the inherited hard limit.
+/// Set this process's virtual address space limit (`RLIMIT_AS`). Only the soft
+/// limit changes: it becomes `bytes`, or the inherited hard limit if that is
+/// smaller, so an inherited soft limit below that value is raised. The hard
+/// limit is left as it was, so this process, and any process it creates (which
+/// inherits both), can raise the soft limit back up to it without privileges;
+/// `refuse_process_creation` does not block `setrlimit` or `prlimit64`. This
+/// bounds runaway use, not code that sets out to lift the limit.
 pub fn limit_address_space(bytes: u64) -> io::Result<()> {
     // SAFETY: getrlimit and setrlimit only inspect and change this process's
     // own resource limits.
@@ -53,8 +58,13 @@ pub fn limit_address_space(bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Cap this process's open file descriptors (`RLIMIT_NOFILE`). Only the soft
-/// limit is lowered, and never above the inherited hard limit.
+/// Set this process's open file descriptor limit (`RLIMIT_NOFILE`). Only the
+/// soft limit changes: it becomes `soft`, or the inherited hard limit if that is
+/// smaller, so an inherited soft limit below that value is raised. The hard
+/// limit is left as it was, so this process, and any process it creates (which
+/// inherits both), can raise the soft limit back up to it without privileges;
+/// `refuse_process_creation` does not block `setrlimit` or `prlimit64`.
+/// Descriptors already open stay open, even those numbered above the limit.
 pub fn limit_open_files(soft: u64) -> io::Result<()> {
     // SAFETY: getrlimit and setrlimit only inspect and change this process's
     // own resource limits.
