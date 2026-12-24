@@ -112,6 +112,8 @@ The merge queue tests every job once, on the commit that would land. There is on
 
 Before the queue, a job waits for leader review only when it left what it declared: it changed or left behind a file outside its declared paths, declared none, ran a shell command outside `expected_shell`, or had a shell whose commands roomia cannot tell (`shell_free`, or an agent whose commands it does not see). A job that already has a review stays in review. The job result and `job_status` say why in `review_reason`. Under `[merge]` in `room.toml`, `review = "always"` holds every job that changed something and `review = "none"` holds none, except a job whose starting work never landed (see below).
 
+Jobs with their own checkout do not wait for each other when they declare the same files; a conflict at merge time follows `[merge] on_conflict`. A job that writes your checkout instead (worktrees off or unavailable, or a role limited to `deliverables/`) still waits for, and holds back, other jobs on its files.
+
 A new job whose declared files were changed by a job that is in leader review or in the merge queue starts from your branch plus that job's commit. `job_status` lists such commits as `parents`. The new job lands only after they did: until then it waits outside the queue and its phase says why. If the earlier job lands with other contents, roomia applies the new job's own change on top of what landed. If the earlier job ends without landing (rejected, cancelled, dismissed, closed or failed), roomia applies the new job's change to your branch without that work, and the leader always reviews it. A change that does not apply ends blocked, with its worktree and commit untouched.
 
 1. The job's sealed head joins the queue and waits until it is first.

@@ -1165,6 +1165,37 @@ fn mark_interrupted(room: &Room, marker: &Path, id: &str, interrupted: bool) -> 
     Ok(())
 }
 
+/// Whether a call of `adapter` with `config` would write nothing in the room checkout: it only
+/// reads, or it works in its own checkout. The scheduler makes no such jobs wait for each other on
+/// declared files (#350). The same test as [`run_call`]'s, taken before the job starts.
+pub(crate) fn stays_out_of_room_checkout(
+    room: &Room,
+    adapter: &str,
+    config: &Config,
+) -> Result<bool> {
+    let policy = RoomPolicy::load(room.path())?;
+    let mut role = Settings::load(room.path())?.resolve_adapter_role(
+        room,
+        &roles::Policy::load(room)?,
+        config.agent(adapter),
+        adapter,
+        config.role.as_deref(),
+        config.role_approved,
+    )?;
+    if config.read_only {
+        role.capabilities.restrict_to_read_only();
+    }
+    let scope = role.capabilities.scope();
+    if scope == roles::EditScope::ReadOnly
+        && !role.capabilities.can.contains(&roles::Action::Commit)
+    {
+        return Ok(true);
+    }
+    Ok(scope != roles::EditScope::Deliverables
+        && config.worktree.unwrap_or(policy.worktrees())
+        && worktree_unavailable(room)?.is_none())
+}
+
 /// Checks the input checkout before creating a private clone. Setup errors after these
 /// checks still fail the call, since they are not a reason to switch to the shared checkout.
 fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
@@ -1871,6 +1902,11 @@ fn run_call(
         fallback_warning = unavailable
             .filter(|_| requested.is_some())
             .map(|reason| format!("worktree unavailable: {reason}; used the shared checkout"));
+    }
+    // The job was queued expecting its own checkout and writes the room's after all: later jobs
+    // on its files wait for it.
+    if writes_workspace && worktree.is_none() && !resolving {
+        jobs.record_shared_checkout(&job)?;
     }
     if let Some(saved) = &saved {
         anyhow::ensure!(

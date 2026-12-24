@@ -466,6 +466,11 @@ pub(crate) struct Job {
     /// Set by the scheduler while the job waits only for the files of another job (#227).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_wait: Option<FileWait>,
+    /// The job writes nothing in the room checkout (own checkout, or read-only), so it does not
+    /// wait for another such job on its declared files (#350). False, as on records of older
+    /// builds, keeps the wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    isolated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault: Option<JobVault>,
     #[serde(
@@ -999,6 +1004,7 @@ impl Job {
             paths: Vec::new(),
             access: None,
             file_wait: None,
+            isolated: false,
             vault: None,
             result: None,
             overrun: None,
@@ -1110,10 +1116,11 @@ impl Job {
         self.status.seated() || (self.status == Status::Merging && self.parent_wait.is_none())
     }
 
-    /// Whether queued jobs on the declared files of this one wait for it (#227). A merging job's
-    /// changes are not on the room branch yet, so its files stay declared although it holds no
-    /// chair. One that waits for a parent holds none: the parent may have to run again on the
-    /// same files, and a blocked one can stay so for long.
+    /// Whether queued jobs on the declared files of this one wait for it (#227), when either of
+    /// the two writes the room checkout (see `isolated`). A merging job's changes are not on the
+    /// room branch yet, so its files stay declared although it holds no chair. One that waits
+    /// for a parent holds none: the parent may have to run again on the same files, and a
+    /// blocked one can stay so for long.
     fn holds_files(&self) -> bool {
         self.occupies_chair() || (self.merges_without_chair() && self.parent_wait.is_none())
     }
@@ -1390,10 +1397,17 @@ fn user_caps() -> BTreeMap<String, usize> {
 }
 
 /// A queued job that did not start keeps its turn on the files it declared (#227).
-fn remember_ahead(ahead: &mut Vec<(String, JobAccess)>, job: &Job) {
+fn remember_ahead(ahead: &mut Vec<(String, JobAccess, bool)>, job: &Job) {
     if let Some(access) = &job.access {
-        ahead.push((job.id.clone(), access.clone()));
+        ahead.push((job.id.clone(), access.clone(), job.isolated));
     }
+}
+
+/// [`crate::adapter::stays_out_of_room_checkout`] for a new job that declared access. When it
+/// cannot tell, the job waits as one that writes the room checkout.
+fn starts_isolated(room: &Room, agent: &str, config: &Config, access: Option<&JobAccess>) -> bool {
+    access.is_some()
+        && crate::adapter::stays_out_of_room_checkout(room, agent, config).unwrap_or(false)
 }
 
 fn session_owner(mut job: Job, cost_account: Option<&str>) -> Job {
@@ -3158,8 +3172,8 @@ impl Jobs {
         let mut jobs = self.records_cached()?;
         let mut occupied = HashSet::new();
         let mut active_agents = HashMap::new();
-        // The declared access of the jobs that hold their files (#227).
-        let mut working: Vec<(String, JobAccess)> = Vec::new();
+        // The declared access of the jobs that hold their files (#227), each with `isolated`.
+        let mut working: Vec<(String, JobAccess, bool)> = Vec::new();
         let mut unfinished = 0;
         for job in &mut jobs {
             self.refresh(job)?;
@@ -3171,7 +3185,7 @@ impl Jobs {
             if job.holds_files()
                 && let Some(access) = &job.access
             {
-                working.push((job.id.clone(), access.clone()));
+                working.push((job.id.clone(), access.clone(), job.isolated));
             }
         }
         // Older runners with no assigned chair still count against the room limit.
@@ -3206,20 +3220,28 @@ impl Jobs {
         // is not starved by fresh calls arriving after it.
         let mut held = HashSet::new();
         // Earlier queued jobs that did not start keep their turn on their own files.
-        let mut ahead: Vec<(String, JobAccess)> = Vec::new();
+        let mut ahead: Vec<(String, JobAccess, bool)> = Vec::new();
         for job in queue {
             // The file wait is display state: refresh it even when the job cannot start
             // this pass, so a stale "waiting on files" does not linger (#227).
+            // Two jobs that stay out of the room checkout never wait for each other (#350).
+            let isolated = job.isolated;
             let wait = job.access.as_ref().and_then(|access| {
                 working
                     .iter()
-                    .find_map(|(id, other)| access.conflicts(other).map(|path| (id.clone(), path)))
+                    .filter(|(_, _, other)| !(isolated && *other))
+                    .find_map(|(id, other, _)| {
+                        access.conflicts(other).map(|path| (id.clone(), path))
+                    })
                     .or_else(|| {
-                        ahead.iter().find_map(|(id, other)| {
-                            access
-                                .conflicts_in_queue(other)
-                                .map(|path| (id.clone(), path))
-                        })
+                        ahead
+                            .iter()
+                            .filter(|(_, _, other)| !(isolated && *other))
+                            .find_map(|(id, other, _)| {
+                                access
+                                    .conflicts_in_queue(other)
+                                    .map(|path| (id.clone(), path))
+                            })
                     })
             });
             if let Some((holder, path)) = &wait {
@@ -3304,17 +3326,17 @@ impl Jobs {
         settings: &Settings,
         caps: &BTreeMap<String, usize>,
     ) -> Result<Vec<&'a Job>> {
-        let mut working: Vec<&JobAccess> = jobs
+        let mut working: Vec<(&JobAccess, bool)> = jobs
             .iter()
             .filter(|job| job.status == Status::Running || job.stopping)
-            .filter_map(|job| job.access.as_ref())
+            .filter_map(|job| Some((job.access.as_ref()?, job.isolated)))
             .collect();
         let mut ready = Vec::new();
         for job in waiting {
             let held = job.access.as_ref().is_some_and(|access| {
-                working
-                    .iter()
-                    .any(|other| access.conflicts(other).is_some())
+                working.iter().any(|(other, isolated)| {
+                    !(job.isolated && *isolated) && access.conflicts(other).is_some()
+                })
             });
             let active = active.entry(job.agent.clone()).or_default();
             if held || !self.agent_available_with(&job.agent, *active, false, settings, caps)? {
@@ -3322,7 +3344,7 @@ impl Jobs {
             }
             *active += 1;
             if let Some(access) = &job.access {
-                working.push(access);
+                working.push((access, job.isolated));
             }
             ready.push(job);
         }
@@ -3605,6 +3627,7 @@ impl Jobs {
             paths: Vec::new(),
             access: None,
             file_wait: None,
+            isolated: false,
             vault: None,
             result: None,
             overrun: None,
@@ -3786,6 +3809,8 @@ impl Jobs {
         let current = env::current_exe().ok();
         let runner = runner_path(current.as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
+        // Read before the lock: it runs Git.
+        let isolated = starts_isolated(room, agent, config, submission.access.as_ref());
         let _lock = self.lock()?;
         self.check_unread(submission.max_unread)?;
         let link = submission
@@ -3805,6 +3830,7 @@ impl Jobs {
             .map_err(|error| self.discard_start(&id, error))?;
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.background = Some(true);
+        job.isolated = isolated;
         job.plan = Some(plan);
         job.parent_session = non_empty(env::var(crate::leaders::RUN_VAR).ok());
         Self::apply_submission(&mut job, submission, link.as_ref());
@@ -3930,6 +3956,10 @@ impl Jobs {
         let settings = Settings::load(room)?;
         #[cfg(target_os = "linux")]
         let _runner;
+        let isolated = submission.access.is_some()
+            && Room::open(room).is_ok_and(|room| {
+                starts_isolated(&room, agent, config, submission.access.as_ref())
+            });
         let (id, log) = {
             let _lock = self.lock()?;
             self.check_unread(submission.max_unread)?;
@@ -3948,6 +3978,7 @@ impl Jobs {
             }
             let mut job = Job::queued(id.clone(), agent, config, task, process::id());
             Self::apply_submission(&mut job, submission, link.as_ref());
+            job.isolated = isolated;
             // The merge queue waits for a resolver, so the jobs behind it could never make room.
             job.uncapped = holder.is_some();
             let lent = match holder {
@@ -4859,6 +4890,16 @@ impl Jobs {
     }
 
     /// Records the pending jobs whose commits the checkout of job `id` started from (#350).
+    pub(crate) fn record_shared_checkout(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.isolated {
+            job.isolated = false;
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_parents(&self, id: &str, parents: &[Parent]) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
@@ -10565,6 +10606,40 @@ mod tests {
         let passed = jobs.read("ccc")?;
         assert_eq!(passed.status, Status::Running);
         assert!(passed.file_wait.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_waits_on_files_only_when_a_job_writes_the_room_checkout() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config::default();
+        let _lock = jobs.lock()?;
+        let start = Utc::now() - chrono::TimeDelta::seconds(30);
+        for (n, (id, isolated)) in [("aaa", true), ("bbb", true), ("ccc", false)]
+            .into_iter()
+            .enumerate()
+        {
+            queue(&jobs, id, "codex", &config)?;
+            let mut job = jobs.read(id)?;
+            job.started = start + chrono::TimeDelta::seconds(n as i64);
+            job.isolated = isolated;
+            job.access = Some(JobAccess {
+                edit: vec!["a.rs".into()],
+                ..JobAccess::default()
+            });
+            jobs.save(&job)?;
+        }
+        jobs.schedule_with(3, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("aaa")?.status, Status::Running);
+        assert_eq!(jobs.read("bbb")?.status, Status::Running);
+        let held = jobs.read("ccc")?;
+        assert_eq!(held.status, Status::Queued);
+        assert_eq!(
+            held.file_wait.as_ref().map(|wait| wait.job.as_str()),
+            Some("aaa")
+        );
         Ok(())
     }
 

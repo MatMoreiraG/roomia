@@ -578,7 +578,8 @@ The merge attempt is discarded and roomia resumes the agent's session with the d
 job has left the queue by then: `Jobs::begin_fix` waits for a chair without a time
 limit and gets the next free one before any queued call (`wants_chair_since` on the job record,
 longest wait first; a dead process keeps no place). A waiter whose agent is busy, or whose declared
-files a running job holds, keeps no chair from the others (`Jobs::ready_waiters`). The agent works in the job's checkout, and `enter_merge` frees the chair and puts the job at
+files a running job holds (only where one of the two writes the room checkout, slice 4c), keeps no
+chair from the others (`Jobs::ready_waiters`). The agent works in the job's checkout, and `enter_merge` frees the chair and puts the job at
 the back of the queue. A call, an approved review, `roomia merge retry` and `merge salvage` all go
 through it (the last three by `merge_queue::land`); the recovery of a dead process's entry does
 not. The counts live on the job record (`fix_rounds`, `check::Rounds`), so the limits hold across
@@ -642,7 +643,16 @@ under `MAX_UNFINISHED` meanwhile, so a parent that was sent back can run again o
 can be reviewed before its parents land. `candidate_for` and `land_with_deliverables` check the same
 again, so a retry or a recovery cannot land pending work either. `continue` still starts from the
 room branch. `from_saved` adds no parents, but keeps those of the saved job, because the saved commit
-holds their work. Not done yet: removing the file wait (4c).
+holds their work.
+
+No file wait between own checkouts (#350 slice 4c, `isolated` in `jobs.rs`,
+`stays_out_of_room_checkout` in `adapter.rs`): two jobs that write nothing in the room checkout
+(own checkout, or read-only) start side by side even when they declare the same files, and a
+conflict at merge time goes to `[merge] on_conflict`. The wait of #227 stays when either job
+writes the room checkout (worktrees off or unavailable, or a deliverables-only role), because the
+workspace lock is shared for senior roles. The job record keeps `isolated`, decided when the job is
+queued and cleared if the run falls back to the shared checkout; a fallback does not pause jobs
+that already run. Records of older builds have no `isolated` and wait as before.
 
 Replay of a child (#350 slice 4b, `replay_patch` in `merge_queue.rs`, `Worktree::replay` in
 `workspace.rs`). Once no missing parent can land any more (`Jobs::parent_state`), the child's own
@@ -676,7 +686,8 @@ in both `move` and `edit` counts as a move. The job record keeps `access: {edit,
 shared}`; a declared edit of `Cargo.lock`, `crates/NOTES.md`, `docs/themes.md` or any `mod.rs`
 lands in `shared` (`SHARED_FILES`), the hot-file class the merge resolves without holding other
 jobs back. The receipt and each `room_status` job entry show `access` when one was declared, and
-the scheduler holds back conflicting queued jobs.
+the scheduler holds back conflicting queued jobs only where one writes the room checkout (slice 4c
+above), shown as `waiting_on_files`.
 
 A junior or senior call with no entry is refused before any spend (`access::require`, checked in
 `calls.rs` `authorize_attempt` on the role after every default and downgrade; a dry run lists it;

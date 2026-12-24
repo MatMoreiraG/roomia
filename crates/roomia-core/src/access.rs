@@ -1,5 +1,6 @@
 //! The file access a call declares (`call --edit/--move/--read`, MCP `access`, issue #227).
-//! The declaration is recorded on the job; the scheduler holds back conflicting queued jobs.
+//! The declaration is recorded on the job; the scheduler holds back conflicting queued jobs
+//! only where one of the two writes the room checkout (#350).
 
 use std::{collections::HashSet, path::Path};
 
