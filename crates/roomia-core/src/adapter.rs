@@ -1718,28 +1718,84 @@ fn call_lock(room: &Room, name: &str, access: Access) -> Result<crate::state::Un
     Ok(crate::state::UnlockOnDrop(lock))
 }
 
-/// What the sandbox binds read-only for the worker part of a call: the global worker folders, and
-/// the user's own CLI folders where the sandbox would otherwise leave them writable, which is
-/// with a worker login in a trusted room whose `[sandbox] home` is `real`. The other modes do
-/// not show those folders.
-fn worker_read_only(
+/// The user's own CLI configuration in the home: folders, and the file [`CLAUDE_JSON`].
+const CLI_CONFIG: [&str; 4] = [".claude", CLAUDE_JSON, ".codex", ".agents"];
+const CLAUDE_JSON: &str = ".claude.json";
+
+/// What the sandbox binds read-only for the worker part of a call: the global worker folders and,
+/// with a worker login, the user's own CLI folders where the sandbox would otherwise leave them
+/// writable. That is with the `[sandbox] home` `real`, and on Linux also with `hide-secrets` when
+/// the call edits the shared checkout: the whole root is writable there, `~/.agents` is not
+/// hidden, and a missing folder could be made. A private home does not show those folders.
+pub(crate) fn worker_read_only(
     adapter: &str,
     room: &Room,
     config: &Config,
-    trusted: bool,
+    role: &Resolved,
 ) -> Result<Vec<PathBuf>> {
     let mut paths: Vec<_> = worker_folders::global_dir().into_iter().collect();
-    if config.worker_login().is_some()
-        && trusted
-        && crate::call_policy::sandbox_home(room.path())?.0 == SandboxHome::Real
-    {
-        paths.extend(
-            [".claude", ".claude.json", ".codex", ".agents"].map(|name| config.home.join(name)),
-        );
-        paths.extend(quota::primary_dir(adapter));
-        paths.extend(config.account_dir(adapter));
+    if config.worker_login().is_none() {
+        return Ok(paths);
+    }
+    // As in `role_command_with`: an untrusted room doesn't choose the mode.
+    let home = if role.trusted {
+        crate::call_policy::sandbox_home(room.path())?.0
+    } else {
+        SandboxHome::HideSecrets
+    };
+    // As in `linux::native_workspace`.
+    let writable_root = cfg!(target_os = "linux")
+        && role.protection.isolated.is_none()
+        && role.capabilities.scope() == roles::EditScope::Workspace;
+    if home == SandboxHome::Real || (home == SandboxHome::HideSecrets && writable_root) {
+        let settings = Settings::load(room.path())?;
+        let sandbox = settings.sandbox_mode(config.agent(adapter), role.trusted);
+        if writable_root
+            && platform::effective_sandbox_mode(Some(role), sandbox) != SandboxMode::Off
+        {
+            reserve_cli_config(&config.home)?;
+        }
+        let own = CLI_CONFIG
+            .into_iter()
+            .map(|name| config.home.join(name))
+            .chain(quota::primary_dir(adapter))
+            .chain(config.account_dir(adapter))
+            // One linked to `/dev/null` has nothing to protect, and can't be mounted.
+            .filter(|path| !platform::is_device(path));
+        paths.extend(own);
     }
     Ok(paths)
+}
+
+/// Makes the user's own CLI folders and `~/.claude.json` that are missing in `home`, for a sandbox
+/// with a writable root. A mount needs something to cover, and bubblewrap would make it on the
+/// host itself, with an empty `.claude.json` that is not valid JSON. Existing ones never change.
+fn reserve_cli_config(home: &Path) -> Result<()> {
+    for name in CLI_CONFIG {
+        let path = home.join(name);
+        let made = if name == CLAUDE_JSON {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            roomia_platform::fs::create_private(&mut options)
+                .open(&path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, b"{}\n"))
+        } else {
+            fs::create_dir(&path)
+        };
+        if let Err(error) = made
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error).with_context(|| format!("cannot create {}", path.display()));
+        }
+        // The agent could make what a broken link points to.
+        roomia_platform::fs::canonicalize(&path).with_context(|| {
+            format!(
+                "cannot keep {} read-only for the agent: it is a broken link",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Reads the quota of the call's account.
@@ -2270,8 +2326,8 @@ fn run_call(
     if scope == roles::EditScope::Workspace || role.capabilities.room_writes {
         role.protection.reserve_worker_folders()?;
     }
-    role.protection
-        .keep_read_only(worker_read_only(adapter, room, &config, role.trusted)?);
+    let read_only = worker_read_only(adapter, room, &config, &role)?;
+    role.protection.keep_read_only(read_only);
     // Only the CLI needs the options of the worker folder, built for the checkout it runs in.
     let mut call_config = config.clone();
     worker_folders::prepare(
@@ -2728,8 +2784,8 @@ fn fix_call(
                 .or_else(|| entry.job.is_none().then(|| entry.usage()))
         });
     role.protection.use_worktree(&worktree);
-    role.protection
-        .keep_read_only(worker_read_only(adapter, room, &config, role.trusted)?);
+    let read_only = worker_read_only(adapter, room, &config, &role)?;
+    role.protection.keep_read_only(read_only);
     let run_room = room.in_worktree(&worktree.path);
     let vault = Vault::at(room.path(), &room.workspace()).fenced(room.fence());
     let call = FixCall {

@@ -122,7 +122,10 @@ per account, as before.
 
 The sandbox gives a called agent the worker folders of the room and of the config folder read-only,
 whatever its role, also when it may write reports into the room. With a worker login your own
-`~/.claude` and `~/.codex` are not writable either. The agent can write in the login folder, because
+`~/.claude`, `~/.claude.json`, `~/.codex` and `~/.agents` are not writable either. On Linux, a call
+that edits the shared checkout could create the ones that are missing, so roomia first makes them
+itself: empty folders, and a `.claude.json` with `{}`. They stay after the call. If one of them is a
+broken link, the call is refused. The agent can write in the login folder, because
 the CLI keeps its sessions there. In the Codex login folder the global `AGENTS.md`,
 `AGENTS.override.md` and `rules/` are read-only, so that one call cannot leave instructions for the
 next.
