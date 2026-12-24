@@ -13,10 +13,11 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, FocusHandle, Font, HighlightStyle, Hsla,
-    IntoElement, ListHorizontalSizingBehavior, ObjectFit, ParentElement, Render, ScrollStrategy,
-    SharedString, Styled, StyledImage, StyledText, Task, UniformListScrollHandle, Window, canvas,
-    div, img, point, prelude::*, px, relative, uniform_list,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Font, HighlightStyle, Hsla,
+    ImageCache, ImageCacheError, ImageCacheItem, IntoElement, ListHorizontalSizingBehavior,
+    ObjectFit, ParentElement, Render, RenderImage, Resource, ScrollStrategy, SharedString, Styled,
+    StyledImage, StyledText, Task, UniformListScrollHandle, Window, canvas, div, img, point,
+    prelude::*, px, relative, uniform_list,
 };
 use roomia_core::{
     attribution::{Attributor, JobFactsCache, Origin},
@@ -339,6 +340,51 @@ impl Drop for BlameWork {
     }
 }
 
+/// The image cache of one open image file. An `img` without a cache leaves the decoded image in
+/// GPUI's asset system and its tiles in the atlas until the app ends; releasing this entity frees
+/// both.
+#[derive(Default)]
+struct OpenImageCache(Option<ImageCacheItem>);
+
+impl OpenImageCache {
+    fn new(cx: &mut App) -> Entity<Self> {
+        let cache = cx.new(|_| Self::default());
+        cx.observe_release(&cache, |cache, cx| {
+            if let Some(Ok(image)) = cache.0.take().and_then(|item| item.get()) {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
+        cache
+    }
+
+    /// Size of the decoded frames; `None` while loading and after a failed load.
+    fn decoded_bytes(&self) -> Option<u64> {
+        let image = self.0.as_ref()?.get()?.ok()?;
+        let frames = (0..image.frame_count()).filter_map(|frame| image.as_bytes(frame));
+        Some(frames.map(|bytes| bytes.len() as u64).sum())
+    }
+}
+
+impl ImageCache for OpenImageCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        self.0
+            .get_or_insert_with(|| ImageCacheItem::new(resource, cx))
+            .use_image(window)
+    }
+}
+
+struct OpenImage {
+    /// The real path of the file.
+    path: PathBuf,
+    cache: Entity<OpenImageCache>,
+}
+
 struct CommitAttribution {
     origin: Origin,
     agent: Option<String>,
@@ -489,12 +535,9 @@ pub(super) struct ProjectView {
     pub(super) issues: ProjectIssues,
     /// The open text file's lines; `None` for the listing and for files without text.
     data: Option<FileData>,
-    /// The real path of the open image.
-    image: Option<PathBuf>,
+    /// The open image and what GPUI holds for it; dropping it releases that.
+    image: Option<OpenImage>,
     image_size: Option<(u32, u32)>,
-    /// Every image shown so far with its decoded size in bytes (0 when unknown), for the memory
-    /// log: GPUI keeps decoded images after the file is closed.
-    images_shown: HashMap<PathBuf, u64>,
     file_scroll: UniformListScrollHandle,
     tokens: TokenWindow,
     /// A file is being read off-thread. Dropping the task cancels it.
@@ -530,7 +573,6 @@ impl ProjectView {
             data: None,
             image: None,
             image_size: None,
-            images_shown: HashMap::new(),
             file_scroll: UniformListScrollHandle::new(),
             tokens: TokenWindow::default(),
             loading: None,
@@ -620,10 +662,14 @@ impl ProjectView {
     }
 
     /// What the Project tab holds, for the memory log.
-    pub(super) fn sizes(&self) -> [(&'static str, u64); 3] {
+    pub(super) fn sizes(&self, cx: &App) -> [(&'static str, u64); 3] {
+        let image = self
+            .image
+            .as_ref()
+            .and_then(|image| image.cache.read(cx).decoded_bytes());
         [
-            ("images_shown", self.images_shown.len() as u64),
-            ("images_shown_bytes", self.images_shown.values().sum()),
+            ("images_shown", u64::from(image.is_some())),
+            ("images_shown_bytes", image.unwrap_or(0)),
             ("blame_commits", self.attribution.len() as u64),
         ]
     }
@@ -804,14 +850,11 @@ impl ProjectView {
         self.listing.show_file(loaded.open);
         self.preview = ProjectPreview::default();
         self.data = loaded.data;
-        self.image = loaded.image;
+        self.image = loaded.image.map(|path| OpenImage {
+            path,
+            cache: OpenImageCache::new(cx),
+        });
         self.image_size = loaded.image_size;
-        if let Some(path) = &self.image {
-            let bytes = self
-                .image_size
-                .map_or(0, |(w, h)| u64::from(w) * u64::from(h) * 4);
-            self.images_shown.insert(path.clone(), bytes);
-        }
         self.file_scroll = UniformListScrollHandle::new();
         if self.listing.blame_on() {
             self.start_blame(cx);
@@ -1827,8 +1870,9 @@ impl ProjectView {
                     .justify_center()
                     .p(px(s.pad))
                     .bg(hsla(c.canvas_dot))
-                    .children(self.image.clone().map(|image| {
-                        img(image)
+                    .children(self.image.as_ref().map(|image| {
+                        img(image.path.clone())
+                            .image_cache(&image.cache)
                             .object_fit(ObjectFit::Contain)
                             .w_full()
                             .h_full()

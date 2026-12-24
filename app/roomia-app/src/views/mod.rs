@@ -1170,7 +1170,7 @@ impl RoomiaApp {
         .map(|(name, size)| (name, size as u64))
         .to_vec();
         sizes.extend(self.graph_scene.sizes());
-        sizes.extend(self.project.read(cx).sizes());
+        sizes.extend(self.project.read(cx).sizes(cx));
         sizes
     }
 
