@@ -2671,13 +2671,12 @@ fn route_lists_the_defaults_a_call_to_each_agent_would_get() -> Result<()> {
     assert_eq!(route["ranked"][0]["agent"], "codex");
     let defaults = &route["ranked"][0]["defaults"];
     assert!(defaults.is_object(), "{defaults}");
-    assert_eq!(defaults["model"], "gpt-6.3-astra");
+    assert_eq!(route["ranked"][0]["model"], "gpt-6.3-astra");
     assert_eq!(defaults["effort"], "high");
-    assert!(defaults["role"].is_object(), "{defaults}");
-    assert!(
-        defaults["role_budget"]["token_cap"].is_number(),
-        "{defaults}"
-    );
+    assert_eq!(defaults["role"], "junior");
+    assert!(defaults.get("max_role").is_none(), "{defaults}");
+    assert_eq!(defaults["token_cap"], 3_000_000);
+    assert_eq!(defaults["time_limit_secs"], 3_600);
     Ok(())
 }
 

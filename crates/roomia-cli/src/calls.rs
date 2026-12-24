@@ -685,6 +685,7 @@ fn apply_preset(
 pub fn choose_model_row(
     config: &mut Config,
     instance: &Instance,
+    settings: &Settings,
     requested: Option<&str>,
     auto: bool,
     call_defaults: &std::collections::BTreeMap<String, roomia_core::settings::CallDefault>,
@@ -692,10 +693,9 @@ pub fn choose_model_row(
     if instance.adapter() != Agent::Opencode {
         return None;
     }
-    let default = [instance.account_name(), instance.name()]
-        .into_iter()
-        .filter_map(|name| call_defaults.get(name))
-        .find(|entry| !entry.rows().is_empty())?;
+    let default = settings
+        .call_default(instance.name(), instance.account_name(), call_defaults)
+        .filter(|entry| !entry.rows().is_empty())?;
     let Some(row) = opencode::preferred_row(config, default.rows(), Utc::now()) else {
         if requested.is_none() {
             config.model = None;
@@ -740,8 +740,8 @@ pub fn config(
     call_defaults: &std::collections::BTreeMap<String, roomia_core::settings::CallDefault>,
 ) -> (Config, Mode) {
     let model = options.model.clone().or_else(|| {
-        call_defaults
-            .get(account)
+        settings
+            .call_default(agent, account, call_defaults)
             .and_then(|entry| entry.model.clone())
             .or_else(|| {
                 settings
@@ -749,11 +749,7 @@ pub fn config(
                     .map(str::to_owned)
             })
     });
-    let default_effort = call_defaults
-        .get(account)
-        .and_then(|entry| entry.effort.as_deref())
-        .and_then(|value| value.parse::<Effort>().ok())
-        .or_else(|| settings.effort(agent));
+    let default_effort = settings.default_effort(agent, account, call_defaults);
     let (timeout, hard_timeout, mode) = settings.call_limits(agent, policy);
     let mut sessions = settings.call_sessions(agent, policy);
     if let Some(continuation) = &options.continuation {
@@ -1363,6 +1359,7 @@ fn plan_attempts(
         let mut default = choose_model_row(
             &mut config,
             instance,
+            settings,
             options.model.as_deref(),
             auto,
             call_defaults,

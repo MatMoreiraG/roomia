@@ -460,6 +460,31 @@ impl Settings {
             })
     }
 
+    /// The call default for an agent's account, falling back to the agent name for old and
+    /// unlinked configurations. This is the lookup both calls and route replies use.
+    pub fn call_default<'a>(
+        &self,
+        agent: &str,
+        account: &str,
+        call_defaults: &'a BTreeMap<String, crate::settings::CallDefault>,
+    ) -> Option<&'a crate::settings::CallDefault> {
+        call_defaults
+            .get(account)
+            .or_else(|| call_defaults.get(agent))
+    }
+
+    /// The effort a call gets when it names none: its account default, then routing.toml.
+    pub fn default_effort(
+        &self,
+        agent: &str,
+        account: &str,
+        call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
+    ) -> Option<Effort> {
+        self.call_default(agent, account, call_defaults)
+            .and_then(|entry| entry.effort.as_deref()?.parse().ok())
+            .or_else(|| self.effort(agent))
+    }
+
     pub fn models(&self, agent: &str) -> Option<&[String]> {
         self.0.get(agent)?.models.as_deref()
     }
@@ -1118,6 +1143,7 @@ fn edit_routing(
 #[derive(Debug, Serialize)]
 pub struct Candidate {
     pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub weight: i64,
     /// Weekly pace, when known.
@@ -1138,9 +1164,9 @@ pub struct Candidate {
     /// Adapter and place in the input, the user's account preference among equals.
     #[serde(skip)]
     pub preference: (String, usize),
-    /// The defaults a call to this agent would get (#218 step 2): the account's `call_defaults`
-    /// model and effort, its default and highest role, and that role's budget. Filled by
-    /// [`Decision::with_defaults`] for the route answer; `None` on a bare ranking.
+    /// The defaults a call to this agent would get (#218 step 2): effort, role and role budget.
+    /// The default model is already in `model`. Filled by [`Decision::with_defaults`] for the
+    /// route answer; `None` on a bare ranking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defaults: Option<CandidateDefaults>,
     /// Another room reserved this agent (#178): the reservation's reason. The agent stays listed
@@ -1152,34 +1178,21 @@ pub struct Candidate {
 /// The defaults a call to a ranked agent would get (#218 step 2).
 #[derive(Clone, Debug, Serialize)]
 pub struct CandidateDefaults {
-    /// The account's `call_defaults` model, else the local adapter's built-in one, else null.
-    pub model: Option<String>,
     /// The account's `call_defaults` effort, else `effort` in routing.toml, else null.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The role a call that names none gets, and the agent's highest role.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<RoleDefaults>,
-    /// The default role's token cap and time limit; left out for a role without a hard cap.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role_budget: Option<RoleBudget>,
-}
-
-/// The default and highest role of an agent (`room_status`'s `max_role`).
-#[derive(Clone, Debug, Serialize)]
-pub struct RoleDefaults {
     /// The role a call that names none gets.
-    pub default_role: String,
-    /// The agent's highest role without asking.
-    pub max_role: String,
-}
-
-/// The token cap and time limit that come with a role.
-#[derive(Clone, Debug, Serialize)]
-pub struct RoleBudget {
-    /// Weighted tokens (new input plus output, cache reads at a tenth).
-    pub token_cap: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The agent's highest role without asking, when it differs from the default role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_role: Option<String>,
+    /// Weighted-token hard cap of the default role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_cap: Option<u64>,
     /// The role's time limit, in seconds.
-    pub time_limit_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_limit_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1305,10 +1318,10 @@ impl Decision {
         Ok(self)
     }
 
-    /// Attach to every ranked candidate the defaults a call to it would get (#218 step 2): the
-    /// account's `call_defaults` model and effort, the agent's default and highest role, and that
-    /// role's budget. Additive: the ranking is unchanged. The policy is optional so a room whose
-    /// `room.toml` cannot be read still routes as before.
+    /// Attach to every ranked candidate the defaults a call to it would get (#218 step 2): effort,
+    /// the agent's default and (when different) highest role, and that role's budget. The model is
+    /// already on the candidate. Additive: the ranking is unchanged. The policy is optional so a
+    /// room whose `room.toml` cannot be read still routes as before.
     pub fn with_defaults(
         mut self,
         settings: &Settings,
@@ -1334,36 +1347,32 @@ fn candidate_defaults(
     policy: Option<&roles::Policy>,
     call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
 ) -> CandidateDefaults {
-    let default = call_defaults.get(agent);
     let mut role = None;
-    let mut role_budget = None;
+    let mut max_role = None;
+    let mut token_cap = None;
+    let mut time_limit_secs = None;
     if let Some(policy) = policy
         && let Ok(agent_roles) = settings.agent_roles(agent, policy)
     {
         if let Ok(caps) = policy.capabilities(&agent_roles.default_role)
-            && let Some(token_cap) = caps.hard_max_tokens
+            && let Some(cap) = caps.hard_max_tokens
         {
-            role_budget = Some(RoleBudget {
-                token_cap,
-                time_limit_secs: caps.max_time.as_secs(),
-            });
+            token_cap = Some(cap);
+            time_limit_secs = Some(caps.max_time.as_secs());
         }
-        role = Some(RoleDefaults {
-            default_role: agent_roles.default_role,
-            max_role: agent_roles.max_role,
-        });
+        max_role =
+            (agent_roles.max_role != agent_roles.default_role).then_some(agent_roles.max_role);
+        role = Some(agent_roles.default_role);
     }
-    // The same fallbacks as a call: the local adapter's built-in model, routing.toml's effort.
+    // The same effort fallback as a call: routing.toml after the account default.
     CandidateDefaults {
-        model: settings
-            .default_model(agent, call_defaults)
-            .map(str::to_owned),
-        effort: default
-            .and_then(|entry| entry.effort.as_deref()?.parse::<Effort>().ok())
-            .or_else(|| settings.effort(agent))
+        effort: settings
+            .default_effort(agent, agent, call_defaults)
             .map(|effort| effort.name().to_owned()),
         role,
-        role_budget,
+        max_role,
+        token_cap,
+        time_limit_secs,
     }
 }
 
@@ -2594,11 +2603,8 @@ model = 'example/claude' # Legacy key, ignored
             candidate_defaults(agent, &settings, None, call_defaults)
         };
         assert_eq!(of("codex", &call_defaults).effort.as_deref(), Some("high"));
-        assert_eq!(of("claude", &call_defaults).effort, None);
-        assert_eq!(
-            of("local", &call_defaults).model.as_deref(),
-            Some(crate::adapters::local::DEFAULT_MODEL)
-        );
+        let absent = serde_json::to_value(of("claude", &call_defaults))?;
+        assert_eq!(absent, serde_json::json!({}));
         // The account's own default wins over routing.toml.
         call_defaults.insert(
             "codex".to_owned(),
