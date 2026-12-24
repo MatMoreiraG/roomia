@@ -114,8 +114,9 @@ name each half stays together. After any other end every entry is marked `alone`
 frees the turn and goes back to `wait_turn`, because another job may be first now. A job that has
 nobody to share a run with goes on in the same turn with `run_entry`. It first takes over the commit
 the checkout holds now (`Step::adopt_head`); one that is not the queued commit goes through the review
-rule again, also when the job needed no review before. A checkout that cannot be read is an error, not
-an unchanged one. Then it loops: detect a landing outside the queue first, refuse a fixture-only change,
+rule again, also when the job needed no review before. So does a commit whose conflict resolution holds
+room commits that a reset took off the branch (`Worktree::restores_discarded`, #356), here and after the
+tests. A checkout that cannot be read is an error, not an unchanged one. Then it loops: detect a landing outside the queue first, refuse a fixture-only change,
 build the candidate on the room head (`Candidate::UpToDate` short-circuits), handle conflicts
 by policy (`OnConflict::AskLeader` stops, `SameAgent`/`Resolver` call the agent through
 `resolve_conflict`, which first saves the room head with `Worktree::note_resolution`, writes no

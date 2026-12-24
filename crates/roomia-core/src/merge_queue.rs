@@ -1777,10 +1777,11 @@ impl Step<'_> {
     }
 
     /// Takes over the commit the checkout holds now. When it is not the one the job was queued
-    /// with, or with `recheck`, the review rule decides about it like about any sealed commit, also
-    /// for a job that needed no review before: the outcome is then the wait for that review. A job
-    /// that has a review is always sealed and asked about again. A checkout that cannot be read is
-    /// an error: taken for an unchanged one, it could land a commit nobody asked about.
+    /// with, with `recheck`, or when it would bring back room changes the branch discarded, the
+    /// review rule decides about it like about any sealed commit, also for a job that needed no
+    /// review before: the outcome is then the wait for that review. A job that has a review is
+    /// always sealed and asked about again. A checkout that cannot be read is an error: taken for
+    /// an unchanged one, it could land a commit nobody asked about.
     fn adopt_head(
         &mut self,
         jobs: &Jobs,
@@ -1792,8 +1793,10 @@ impl Step<'_> {
         }
         let head = self.pending.worktree.sealed_head()?;
         let changed = self.take_head(head)?;
-        if (changed || recheck)
-            && asks_for_review(self.room, jobs, &self.entry.id, &self.pending.worktree)?
+        let (worktree, head) = (&self.pending.worktree, &self.pending.head);
+        // The room branch can also be reset while the job waits or is tested.
+        if asks_for_review(self.room, jobs, &self.entry.id, worktree)?
+            && (changed || recheck || worktree.restores_discarded(head)?)
             && jobs.request_merge_review(&self.entry.id, self.pending, None)?
         {
             return Ok(Some(review_outcome(jobs, &self.entry.id, self.pending)));
@@ -2870,6 +2873,12 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             return Ok(review);
         }
         let worktree = &step.pending.worktree;
+        // The branch can be reset during the tests, and a fast-forward would still land then.
+        if worktree.restores_discarded(&step.pending.head)?
+            && jobs.request_merge_review(&step.entry.id, step.pending, None)?
+        {
+            return Ok(review_outcome(&jobs, &step.entry.id, step.pending));
+        }
         if let Tested::SandboxUnavailable(reason) = &tested {
             let mut outcome = step.tested(MergeState::Parked, reason.clone(), &tested, &policy);
             outcome.tested = commit;
@@ -6209,6 +6218,99 @@ mod tests {
             assert_eq!(review["base"], parent.as_str());
             let diff = review["diff"].as_str().unwrap_or_default();
             assert!(diff.contains("-leader change"), "{diff}");
+        }
+        Ok(())
+    }
+
+    /// The room branch goes back to the job's starting commit after a conflict was resolved on a
+    /// later one (#356): after failed tests, after an approval and failed tests, or while the tests
+    /// run. The resolution still holds the discarded room changes, in files the job declared.
+    #[test]
+    fn a_reset_branch_gets_discarded_room_changes_back_only_after_a_review() -> Result<()> {
+        for (approved, during_tests) in [(false, false), (true, false), (false, true)] {
+            let case = format!("approved: {approved}, during the tests: {during_tests}");
+            let fx = Fixture::new()?;
+            let config = |command: &str| {
+                fx.config(&format!(
+                    "[merge]\nreview = 'leader'\non_conflict = 'same_agent'\n\
+                     sandbox_tests = false\nretry_failed_test = false\n\
+                     [tests]\ncommand = '{command}'\n"
+                ))
+            };
+            let reset = format!(
+                "git -C {} reset -q --hard {}",
+                fx.project.display(),
+                fx.base
+            );
+            config(if during_tests { reset.as_str() } else { "false" })?;
+            let jobs = Jobs::new(&fx.room);
+            let pending = fx.pending(INTERRUPTED, "feature", "job work\n")?;
+            let checkout = pending.worktree.path.clone();
+            // The resolution changes `seed` too, which needs a review when it is not declared.
+            let paths = if approved {
+                json!(["feature"])
+            } else {
+                json!(["feature", "seed"])
+            };
+            let record = jobs.path(INTERRUPTED, "json")?;
+            fs::create_dir_all(record.parent().context("no jobs folder")?)?;
+            fs::write(
+                &record,
+                serde_json::to_vec(&json!({
+                    "id": INTERRUPTED, "status": "merging", "agent": "codex",
+                    "task": "Add feature", "started": Utc::now(), "pid": process::id(),
+                    "birth": jobs::process_birth(process::id()), "role": "junior",
+                    "paths": paths,
+                }))?,
+            )?;
+            commit(&fx.project, "feature", "room work\n")?;
+            let parent = commit(&fx.project, "seed", "leader change\n")?;
+            let id = format!("id {INTERRUPTED}");
+
+            let mut outcome = process_with(&fx.room, &jobs, INTERRUPTED, pending, &|_, _, _, _| {
+                fs::write(checkout.join("feature"), "both\n")?;
+                fs::write(checkout.join("seed"), "leader change\nresolved\n")?;
+                Ok(())
+            });
+            if approved {
+                assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+                let review = jobs.review_diff(&fx.room, &id)?;
+                assert_eq!(review["base"], parent.as_str());
+                let receipt = review["receipt"].as_str().context("no receipt")?;
+                let (_, pending, _) = jobs.approve_review(&fx.room, &id, receipt, "Checked")?;
+                outcome = fx.process(INTERRUPTED, pending);
+            }
+            if !during_tests {
+                assert_eq!(outcome.tests[0].state, "failed", "{case}: {outcome:?}");
+                assert_eq!(fx.head()?, parent, "{case}");
+                jobs.finish_merge(INTERRUPTED, false, outcome.reason.clone())?;
+                git(&fx.project, &["reset", "-q", "--hard", &fx.base])?;
+                config("true")?;
+                let (_, pending) = jobs.begin_merge_retry(&fx.room, INTERRUPTED)?;
+                outcome = fx.process(INTERRUPTED, pending);
+            }
+
+            assert_eq!(
+                outcome.state,
+                MergeState::WaitingForReview,
+                "{case}: {outcome:?}"
+            );
+            assert_eq!(fx.head()?, fx.base, "{case}");
+            let why = jobs.review_reason_of(INTERRUPTED).unwrap_or_default();
+            assert!(why.contains("discarded"), "{case}: {why}");
+            // The leader sees the discarded change come back, and an approval of that lands.
+            let review = jobs.review_diff(&fx.room, &id)?;
+            assert_eq!(review["base"], fx.base.as_str(), "{case}");
+            let diff = review["diff"].as_str().unwrap_or_default();
+            assert!(diff.contains("+leader change"), "{case}: {diff}");
+            config("true")?;
+            let receipt = review["receipt"].as_str().context("no receipt")?;
+            let landed = approve_review(&fx.room, &id, receipt, "Bring it back")?;
+            assert_eq!(landed["merge"]["state"], "accepted", "{case}: {landed}");
+            assert_eq!(
+                fs::read_to_string(fx.project.join("seed"))?,
+                "leader change\nresolved\n"
+            );
         }
         Ok(())
     }

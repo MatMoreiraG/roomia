@@ -522,7 +522,12 @@ lets it. A checkout that cannot be read then blocks the merge; it never counts a
 head of each resolution is saved in `worktree.json` (`resolutions`) before the resolution starts, so
 a recovery or a retry after a crash compares with it too (`Worktree::resolved_on`), and the review
 diff starts there. Compared with the starting commit, a resolution that undoes room work shows
-nothing.
+nothing. A saved room head counts only while the target branch still holds it (#356). When the branch
+was reset below it, landing the resolution would bring the discarded room changes back, so the job
+waits for review also when its declaration covers the files, and the diff starts at a commit the
+branch holds. An approval of a diff that started at the discarded head no longer counts. The queue
+asks again at the job's turn and after the tests. With `review = "none"` a job without a review still
+lands.
 
 `[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. A merging job holds no chair, so the queue first waits for one (queued jobs leave it the next free one), lends it to the resolver and frees it again. No chair wait has a time limit (#349): a queued job, a conflict resolution and a send-back wait until a chair is free, the job is cancelled or the process is stopped. Queued time is not elapsed time, never counts against an estimate or limit and records no overrun; a queued job whose process died is marked failed.
 
