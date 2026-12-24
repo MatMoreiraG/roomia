@@ -358,6 +358,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Run project tests inside the sandbox.",
     },
     RoomField {
+        key: "merge.skip_docs_tests",
+        section: "merge",
+        label: "Skip tests for documentation",
+        kind: FieldKind::Bool,
+        applies: Applies::Live,
+        default: DefaultValue::Bool(false),
+        help: "Land a change of only Markdown and docs/ pages without running tests. Off, it is tested like any other change.",
+    },
+    RoomField {
         key: "merge.batch",
         section: "merge",
         label: "Batch merges",

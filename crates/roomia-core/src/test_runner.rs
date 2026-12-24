@@ -132,6 +132,29 @@ pub struct TestOutcome {
     /// Set only for [`TestState::Unverified`].
     pub reason: Option<String>,
     pub commands: Vec<TestCommandOutcome>,
+    /// Configured commands the plan left out because the root command runs them.
+    pub covered: Vec<CoveredCmd>,
+}
+
+/// A configured folder command left out of the plan, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CoveredCmd {
+    pub folder: PathBuf,
+    pub command: String,
+    pub reason: String,
+}
+
+impl CoveredCmd {
+    /// One line for the merge log and `roomia check`.
+    pub fn line(&self) -> String {
+        format!(
+            "skipped `{}` in {}: {}",
+            self.command,
+            // Workspace-relative, with `/` on every platform.
+            self.folder.display().to_string().replace('\\', "/"),
+            self.reason
+        )
+    }
 }
 
 impl TestOutcome {
@@ -142,6 +165,7 @@ impl TestOutcome {
             excerpt: String::new(),
             reason: Some(reason.into()),
             commands: Vec::new(),
+            covered: Vec::new(),
         }
     }
 
@@ -174,22 +198,15 @@ impl TestOutcome {
 /// covers changed nested Cargo workspaces, with `[tests.folders]` overriding their defaults.
 /// A change in a root workspace crate also selects any other Cargo workspace (for example the
 /// app) whose members depend on a reached crate, with that workspace's configured folder command.
-pub(crate) fn plan_for_checkout(
-    room: &Room,
-    policy: &TestPolicy,
-    checkout: &Path,
-    changed: &[PathBuf],
-) -> Vec<TestCmd> {
-    plan_with_closure(room, policy, checkout, changed).0
-}
-
-/// [`plan_for_checkout`] plus a note naming the dependent crates it added, for the gate log.
+///
+/// Returns the commands, a note naming the dependent crates it added (for the gate log) and the
+/// folder commands left out because the root command runs them.
 pub(crate) fn plan_with_closure(
     room: &Room,
     policy: &TestPolicy,
     checkout: &Path,
     changed: &[PathBuf],
-) -> (Vec<TestCmd>, Option<String>) {
+) -> (Vec<TestCmd>, Option<String>, Vec<CoveredCmd>) {
     let steps = policy.command.split(['\n', ';', '&']);
     let root_workspace_test = steps.clone().any(|step| {
         let mut words = step.split_whitespace();
@@ -207,7 +224,7 @@ pub(crate) fn plan_with_closure(
             &[],
             changed,
         );
-        return (cmds, None);
+        return (cmds, None, Vec::new());
     }
 
     let workspace = room.workspace();
@@ -255,8 +272,8 @@ pub(crate) fn plan_with_closure(
         &detected,
         &changed,
     );
-    drop_covered(&mut cmds, &policy.command, checkout);
-    (cmds, closure.map(|closure| closure.note()))
+    let covered = drop_covered(&mut cmds, &policy.command, checkout);
+    (cmds, closure.map(|closure| closure.note()), covered)
 }
 
 /// The arguments of one `cargo test` step that decide what it tests.
@@ -331,9 +348,10 @@ fn cargo_test_step(step: &str) -> Option<CargoTest> {
 /// Drop each folder command that the planned root command already runs: the folder is a member of
 /// the root Cargo workspace and its command is a `cargo test` with the same feature, profile and
 /// target flags as the root `cargo test --workspace`. Anything not understood is kept.
-fn drop_covered(cmds: &mut Vec<TestCmd>, command: &str, checkout: &Path) {
+/// Returns what it dropped, so the test result can say so.
+fn drop_covered(cmds: &mut Vec<TestCmd>, command: &str, checkout: &Path) -> Vec<CoveredCmd> {
     if !cmds.iter().any(|cmd| cmd.folder.as_os_str().is_empty()) {
-        return;
+        return Vec::new();
     }
     // Only `&&` keeps every step's failure, and only cargo steps leave the folder unchanged.
     let command = command.trim();
@@ -342,15 +360,15 @@ fn drop_covered(cmds: &mut Vec<TestCmd>, command: &str, checkout: &Path) {
         .clone()
         .all(|step| step.starts_with("cargo ") && !has_shell_operator(step))
     {
-        return;
+        return Vec::new();
     }
     let Some(root) = steps.find_map(|step| {
         cargo_test_step(step).filter(|test| test.workspace && test.packages.is_empty())
     }) else {
-        return;
+        return Vec::new();
     };
     let Some(members) = workspace_edges(checkout, Path::new("")) else {
-        return;
+        return Vec::new();
     };
     let names: BTreeSet<String> = members
         .keys()
@@ -371,6 +389,7 @@ fn drop_covered(cmds: &mut Vec<TestCmd>, command: &str, checkout: &Path) {
                     .any(|name| checkout.join(dir).join(name).exists())
             })
     };
+    let mut dropped = Vec::new();
     cmds.retain(|cmd| {
         let covered = members.contains_key(&cmd.folder)
             && !own_settings(&cmd.folder)
@@ -379,8 +398,19 @@ fn drop_covered(cmds: &mut Vec<TestCmd>, command: &str, checkout: &Path) {
                     test.mode == root.mode && test.packages.iter().all(|name| names.contains(name))
                 })
             });
+        if covered {
+            dropped.push(CoveredCmd {
+                folder: cmd.folder.clone(),
+                command: cmd.command.clone(),
+                reason: format!(
+                    "covered by the root command `{command}`: the folder is a member of the \
+                     root Cargo workspace and the feature, profile and target flags match"
+                ),
+            });
+        }
         !covered
     });
+    dropped
 }
 
 /// The workspace crates a change reaches through path dependencies, and any other Cargo
@@ -1179,6 +1209,7 @@ pub(crate) fn run_with_progress(
         excerpt,
         reason,
         commands,
+        covered: Vec::new(),
     }
 }
 
@@ -1888,6 +1919,34 @@ mod tests {
             "crates/base",
             "cargo test --all-features"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_dropped_folder_command_is_named_with_the_reason() -> Result<()> {
+        let dir = fake_workspace(&[("base", &[]), ("solo", &[])])?;
+        let root = "cargo test --workspace";
+        let mut cmds = vec![
+            cmd("crates/base", "cargo test -p base"),
+            cmd("crates/solo", "cargo test --release"),
+            cmd("", root),
+        ];
+        let dropped = drop_covered(&mut cmds, root, dir.path());
+        assert_eq!(
+            cmds,
+            [cmd("crates/solo", "cargo test --release"), cmd("", root)]
+        );
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(dropped[0].folder, PathBuf::from("crates/base"));
+        assert_eq!(dropped[0].command, "cargo test -p base");
+        let line = dropped[0].line();
+        assert!(
+            line.starts_with(
+                "skipped `cargo test -p base` in crates/base: covered by the root command \
+                 `cargo test --workspace`"
+            ),
+            "{line}"
+        );
         Ok(())
     }
 

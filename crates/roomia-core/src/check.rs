@@ -25,7 +25,7 @@ use crate::{
     platform,
     room::Room,
     test_output::{self, Runner},
-    test_runner::{self, RunOpts, TestOutcome, TestState},
+    test_runner::{self, CoveredCmd, RunOpts, TestOutcome, TestState},
     trust,
 };
 
@@ -65,7 +65,8 @@ pub enum CheckRun {
 }
 
 /// Runs the room's check for `changed` in `checkout`. `retry_failed` is always on: only a
-/// command that fails twice in a row counts.
+/// command that fails twice in a row counts. Also returns the configured commands left out
+/// because the root command runs them.
 pub fn run(
     room: &Room,
     policy: &RoomPolicy,
@@ -73,12 +74,10 @@ pub fn run(
     changed: &[PathBuf],
     error_lines: usize,
     cancelled: impl Fn() -> bool,
-) -> CheckRun {
-    from_outcome(
-        &run_outcome(room, policy, checkout, changed, cancelled),
-        error_lines,
-        policy.merge.test_timeout,
-    )
+) -> (CheckRun, Vec<CoveredCmd>) {
+    let outcome = run_outcome(room, policy, checkout, changed, cancelled);
+    let run = from_outcome(&outcome, error_lines, policy.merge.test_timeout);
+    (run, outcome.covered)
 }
 
 pub(crate) fn run_outcome(
@@ -88,7 +87,8 @@ pub(crate) fn run_outcome(
     changed: &[PathBuf],
     cancelled: impl Fn() -> bool,
 ) -> TestOutcome {
-    let cmds = test_runner::plan_for_checkout(room, &policy.tests, checkout, changed);
+    let (cmds, _, covered) =
+        test_runner::plan_with_closure(room, &policy.tests, checkout, changed);
     if cmds.is_empty() {
         return TestOutcome::unverified("no test command is configured in [tests]");
     }
@@ -133,6 +133,7 @@ pub(crate) fn run_outcome(
         outcome.state = TestState::Unverified;
         outcome.reason = Some("cancelled during the check".into());
     }
+    outcome.covered = covered;
     outcome
 }
 
@@ -183,7 +184,11 @@ fn run_opts(room: &Room, policy: &RoomPolicy) -> RunOpts {
 /// `roomia check`: runs the room's check in `dir` (default: the room's workspace) for the paths
 /// changed there against `base` (default `HEAD`, plus untracked files). Outside Git, or with
 /// nothing changed, the plan falls back to the root `[tests] command`.
-pub fn run_in(room: &Room, dir: Option<&Path>, base: Option<&str>) -> Result<CheckRun> {
+pub fn run_in(
+    room: &Room,
+    dir: Option<&Path>,
+    base: Option<&str>,
+) -> Result<(CheckRun, Vec<CoveredCmd>)> {
     let policy = RoomPolicy::load(room.path())?;
     let dir = match dir {
         Some(dir) => roomia_platform::fs::canonicalize(dir)?,
@@ -1293,6 +1298,7 @@ mod tests {
                 excerpt: excerpt.into(),
                 counts: None,
             }],
+            covered: Vec::new(),
         }
     }
 
@@ -1688,6 +1694,7 @@ mod tests {
                 command("make b", "all fine"),
                 command("make c", "1 test skipped"),
             ],
+            covered: Vec::new(),
         };
         let check = from_outcome(&run, 3, Duration::from_secs(600));
         let (outcome, _) = play(&limits(2), None, vec![check]);
