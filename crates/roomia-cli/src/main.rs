@@ -1333,9 +1333,20 @@ fn route_task(
             })
         })
         .collect();
-    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+    let account_defaults = roomia_core::settings::SettingsFile::load_default()
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
+    // Route ranks agent names, while call defaults belong to accounts. Resolve that identity with
+    // the same lookup as `calls::config`, then let the core route code consume agent-keyed rows.
+    let call_defaults = installed
+        .iter()
+        .filter_map(|instance| {
+            settings
+                .call_default(instance.name(), instance.account_name(), &account_defaults)
+                .cloned()
+                .map(|default| (instance.name().to_owned(), default))
+        })
+        .collect();
     let decision = roomia_core::route::route_with_defaults(
         task,
         tier,
@@ -3116,10 +3127,14 @@ fn route_command(
     let decision = decision.shown(&roomia_core::names::Names::load());
     println!("{}", decision.reason);
     for candidate in decision.ranked {
+        let model = candidate
+            .model
+            .as_deref()
+            .map(|model| format!("model {model}, "))
+            .unwrap_or_default();
         println!(
-            "{} (model {}, weight {}, {})",
+            "{} ({model}weight {}, {})",
             candidate.agent,
-            candidate.model.as_deref().unwrap_or("CLI default"),
             candidate.weight,
             candidate.headroom_description()
         );
@@ -3127,20 +3142,26 @@ fn route_command(
             println!("  reserved, not chosen: {reason}");
         }
         if let Some(defaults) = &candidate.defaults {
-            let model = defaults.model.as_deref().unwrap_or("CLI default");
-            let effort = defaults.effort.as_deref().unwrap_or("default");
-            let role = match &defaults.role {
-                Some(role) => format!("{} (max {})", role.default_role, role.max_role),
-                None => "unknown".to_owned(),
-            };
-            let budget = match &defaults.role_budget {
-                Some(budget) => format!(
-                    ", cap {} tok / {} s",
-                    budget.token_cap, budget.time_limit_secs
-                ),
-                None => String::new(),
-            };
-            println!("  defaults: model {model}, effort {effort}, role {role}{budget}");
+            let mut fields = Vec::new();
+            if let Some(effort) = &defaults.effort {
+                fields.push(format!("effort {effort}"));
+            }
+            if let Some(role) = &defaults.role {
+                let max = defaults
+                    .max_role
+                    .as_deref()
+                    .map(|max| format!(" (max {max})"))
+                    .unwrap_or_default();
+                fields.push(format!("role {role}{max}"));
+            }
+            if let (Some(token_cap), Some(time_limit_secs)) =
+                (defaults.token_cap, defaults.time_limit_secs)
+            {
+                fields.push(format!("{token_cap} tokens / {time_limit_secs}s"));
+            }
+            if !fields.is_empty() {
+                println!("  call defaults: {}", fields.join(", "));
+            }
         }
     }
     let leader = providers::claude_code::running_leader();
@@ -3573,6 +3594,7 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
                 calls::choose_model_row(
                     &mut config,
                     &instance,
+                    &settings,
                     None,
                     agent == "auto",
                     &call_defaults,
