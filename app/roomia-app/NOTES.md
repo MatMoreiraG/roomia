@@ -37,7 +37,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/dropdown.rs` | no | which top card's dropdown is open and the rows each one lists |
 | `src/state/closing.rs` | no | closing with running jobs: rooms to ask about, jobs to cancel, the cancel and wait |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
-| `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report |
+| `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report. Claude Code reports context use against the model's whole window and no compaction point. When `roomia statusline` added `roomia_auto_compact_window` (from `CLAUDE_CODE_AUTO_COMPACT_WINDOW`), the meter shows what is left of that window instead |
 | `src/state/existing.rs` | no | leaders running elsewhere, take-over arguments, ending one before a resume |
 | `src/views/existing.rs` | yes | the "already running" control, take-over confirmation and flow |
 | `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
