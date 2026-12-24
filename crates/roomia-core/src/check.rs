@@ -146,13 +146,23 @@ pub(crate) fn run_outcome_with_progress(
             .map(|wrap| wrap as &dyn Fn(Command) -> Command),
         &cancelled,
         starting,
-        |_| {},
+        waiting_phase(room, crate::jobs::current_id()),
     );
     if cancelled() {
         outcome.state = TestState::Unverified;
         outcome.reason = Some("cancelled during the check".into());
     }
     outcome
+}
+
+/// Shows why a command of the check waits to start as the phase of `job`, as the merge gate
+/// does; the next phase of the job replaces it. Outside a job there is nothing to show.
+fn waiting_phase(room: &Room, job: Option<String>) -> impl Fn(&str) {
+    move |reason| {
+        if let Some(job) = &job {
+            let _ = crate::jobs::Jobs::new(room).set_phase(job, reason);
+        }
+    }
 }
 
 /// The options the check runs its commands with. The admission gate is the room's ledger,
@@ -1345,6 +1355,32 @@ mod tests {
         let opts = run_opts(&room, &policy);
         assert!(opts.admission.is_none());
         assert_eq!(opts.gate_test_threads, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_check_gate_shows_the_reason_as_the_job_phase() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let record = room.path().join("jobs");
+        std::fs::create_dir_all(&record)?;
+        std::fs::write(
+            record.join("abcde.json"),
+            serde_json::json!({
+                "id": "abcde",
+                "agent": "codex",
+                "task": "t",
+                "status": "running",
+                "pid": std::process::id(),
+                "started": "2026-01-01T00:00:00Z",
+            })
+            .to_string(),
+        )?;
+        let reason = "waiting for memory: needs 4096 MB";
+        waiting_phase(&room, None)(reason);
+        waiting_phase(&room, Some("abcde".into()))(reason);
+        let job: Value = serde_json::from_slice(&std::fs::read(record.join("abcde.json"))?)?;
+        assert_eq!(job["phase"], reason);
         Ok(())
     }
 
