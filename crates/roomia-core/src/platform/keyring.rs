@@ -70,17 +70,17 @@ pub(crate) fn runtime_dir() -> PathBuf {
 /// login through it. A token or key in the caller's environment never reaches a CLI, so it
 /// doesn't count.
 ///
-/// Where there is a session bus, a missing xdg-dbus-proxy is an error for them rather than a
-/// call that fails as logged out.
+/// Where there is a session bus, a missing xdg-dbus-proxy is an error for agy, rather than a
+/// call that fails as logged out. Copilot's login can also come from outside the keyring proxy,
+/// so its calls run without the keyring, and [`Proxy::start`] warns.
 pub(crate) fn needs_proxy(agent: &str) -> Result<bool> {
     keyring_use(agent, session_bus().is_some(), proxy_program().is_some())
 }
 
 /// [`needs_proxy`] on a host that has, or lacks, a session bus and xdg-dbus-proxy.
 fn keyring_use(agent: &str, bus: bool, proxy: bool) -> Result<bool> {
-    let keyring = matches!(agent, "agy" | "copilot");
-    ensure!(!keyring || !bus || proxy, "{MISSING_PROXY}");
-    Ok(keyring)
+    ensure!(agent != "agy" || !bus || proxy, "{MISSING_PROXY}");
+    Ok(matches!(agent, "agy" | "copilot"))
 }
 
 fn proxy_program() -> Option<PathBuf> {
@@ -351,13 +351,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copilot_and_agy_need_the_proxy_wherever_there_is_a_bus() {
+    fn only_agy_is_refused_without_the_proxy() {
         for agent in ["agy", "copilot"] {
             assert!(keyring_use(agent, true, true).unwrap(), "{agent}");
             assert!(keyring_use(agent, false, false).unwrap(), "{agent}");
-            let error = keyring_use(agent, true, false).unwrap_err();
-            assert_eq!(error.to_string(), MISSING_PROXY, "{agent}");
         }
+        let error = keyring_use("agy", true, false).unwrap_err();
+        assert_eq!(error.to_string(), MISSING_PROXY);
+        // Still asks for the keyring, so that `Proxy::start` warns that it runs without it.
+        assert!(keyring_use("copilot", true, false).unwrap());
         assert!(!keyring_use("claude", true, false).unwrap());
     }
 

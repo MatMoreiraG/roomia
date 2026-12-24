@@ -56,7 +56,9 @@ keep the folder they were planned or ran with.
 | `skills/<name>/SKILL.md` | `--plugin-dir` with the worker folder | no option, the job note says so |
 | `plugins/<name>/` | one `--plugin-dir` per plugin | no option, the job note says so |
 
-Every part is optional. A file may have at most 64 KiB. roomia reads the folder again for each call,
+Every part is optional. A file may have at most 64 KiB. Codex gets `instructions.md` escaped in one
+argument, which must stay under 128 KiB, so a file with many line breaks or other escaped characters
+can be refused below 64 KiB. roomia reads the folder again for each call,
 so a change applies to the next call. Nothing is copied into the login folder, so jobs with
 different worker folders can run at the same time.
 
