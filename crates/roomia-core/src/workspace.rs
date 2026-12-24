@@ -4766,7 +4766,10 @@ mod tests {
             s = "include_str",
             b = "include_bytes",
         );
-        assert_eq!(included_names(&source), ["one.md", "", "two.md", "three.png"]);
+        assert_eq!(
+            included_names(&source),
+            ["one.md", "", "two.md", "three.png"]
+        );
     }
 
     #[cfg(unix)]

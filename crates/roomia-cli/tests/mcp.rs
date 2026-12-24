@@ -6671,7 +6671,19 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
     assert!(diff["diff"].as_str().unwrap().contains("+job change"));
     let old_receipt = diff["receipt"].as_str().unwrap();
 
-    let other = fixture.call(&["chair-b", "probe-agent", "--background"])?;
+    // Declares only its own file: one that declared everything would start from the job in
+    // review and wait for it to land.
+    let other = fixture
+        .command()
+        .args(OUTSIDE_CALL)
+        .args(["--path=probe", "chair-b", "probe-agent", "--background"])
+        .output()?;
+    assert!(
+        other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+    let other: Value = serde_json::from_slice(&other.stdout)?;
     let other_id = other["id"].as_str().unwrap();
     wait_for_job_status(room, other_id, "review")?;
     let other_diff = data(&mcp("job_review_diff", json!({"id": other_id}))?);

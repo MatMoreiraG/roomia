@@ -9911,9 +9911,8 @@ mod tests {
         // Every chair is taken: the job waits, and a freed chair is not handed to a queued job.
         let waiter = Jobs::new(&room);
         thread::scope(|scope| -> Result<()> {
-            let wait = scope.spawn(move || {
-                waiter.take_chair("merger", Status::Merging, |_| Ok(()))
-            });
+            let wait =
+                scope.spawn(move || waiter.take_chair("merger", Status::Merging, |_| Ok(())));
             while jobs.read("merger")?.wants_chair_since.is_none() {
                 assert!(!wait.is_finished(), "the wait ended without a chair");
                 thread::sleep(Duration::from_millis(10));
