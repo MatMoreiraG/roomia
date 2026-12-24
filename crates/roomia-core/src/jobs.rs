@@ -11095,7 +11095,11 @@ mod tests {
     fn a_wait_ends_when_only_the_leader_who_waits_could_free_a_chair() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
-        fs::write(room.path().join("room.toml"), "[room]\nchairs = 2\n")?;
+        // No memory limit: the last call here must be seated on a busy machine too.
+        fs::write(
+            room.path().join("room.toml"),
+            "[room]\nchairs = 2\nmin_free_mem = \"0\"\n",
+        )?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
         held_for_leader(&jobs, "review1", "codex", 1, Status::Review)?;
@@ -11177,6 +11181,11 @@ mod tests {
         }
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
+        // Both defaults depend on the machine, and two chairs must stay free to take here.
+        fs::write(
+            room.path().join("room.toml"),
+            "[room]\nchairs = 4\nmin_free_mem = \"0\"\n",
+        )?;
         fs::write(room.path().join("routing.toml"), "[codex]\nchairs = 1\n")?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
