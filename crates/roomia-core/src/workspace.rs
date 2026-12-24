@@ -908,14 +908,37 @@ impl Worktree {
     /// The room commit the last conflict resolution in `head` was made on. The review rule compares
     /// `head` with it: a resolution that puts a file back as it was at `base` undoes room work, and
     /// `base..head` does not show that. `None` when `head` holds no resolution; a failed attempt
-    /// leaves a commit that `head` does not hold.
+    /// leaves a commit that `head` does not hold. A room commit that the target branch lost since
+    /// does not count: compared with it, the room changes `head` brings back would not show.
     pub(crate) fn resolved_on(&self, head: &str) -> Result<Option<&str>> {
         for parent in self.resolutions.iter().rev() {
-            if is_ancestor(&self.path, parent, head)? {
+            if is_ancestor(&self.path, parent, head)? && !self.discarded(parent)? {
                 return Ok(Some(parent.as_str()));
             }
         }
         Ok(None)
+    }
+
+    /// Whether `commit` is a room commit a conflict was resolved on that the target branch does
+    /// not hold any more, because it was reset (#356).
+    pub(crate) fn discarded(&self, commit: &str) -> Result<bool> {
+        if !self.resolutions.iter().any(|parent| parent == commit) {
+            return Ok(false);
+        }
+        let tip = format!("{}^{{commit}}", self.target);
+        let tip = git_text(&self.project, &["rev-parse", "--verify", &tip])?;
+        Ok(!is_ancestor(&self.path, commit, &tip)?)
+    }
+
+    /// Whether landing `head` would bring back room commits that the target branch discarded: a
+    /// conflict resolution in it was made on one of them.
+    pub(crate) fn restores_discarded(&self, head: &str) -> Result<bool> {
+        for parent in &self.resolutions {
+            if is_ancestor(&self.path, parent, head)? && self.discarded(parent)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Applies the job's own change (`base..head`) to the room commit `onto` and moves the

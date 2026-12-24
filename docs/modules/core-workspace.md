@@ -43,8 +43,10 @@ creating anything.
   nothing. `dropped_parents` names the parents that did not land, `BEFORE_REPLAY` keeps the old
   head, and `resume_replay` finishes or takes back a replay whose process died.
 - `note_resolution` saves the room commit a conflict is about to be resolved on, and `resolved_on`
-  gives the last one a commit holds. The review rule and the review diff start there, also after a
-  crash. A replay clears the list.
+  gives the last one that both a commit and the target branch hold. The review rule and the review
+  diff start there, also after a crash. `discarded` tells that the branch lost such a room commit in
+  a reset, and `restores_discarded` that landing a commit would bring one back, which needs a review
+  (#356). A replay clears the list.
 - `require_git_repository` is the gate: `roomia init` never runs `git init` (the desktop app's
   New room does, in an empty folder only), and worktree mode needs the workspace to be the
   checkout root on a checked-out branch with a commit.

@@ -6374,6 +6374,11 @@ impl Jobs {
                     "it already has a review, and a send-back stays in review".into(),
                 ));
             }
+            // The approved diff started at a room commit the branch lost since, so it left out
+            // the room changes that would come back.
+            if worktree.discarded(&review.base)? {
+                return Ok(Some(RESTORES_DISCARDED.into()));
+            }
             if review.commit == pending.head {
                 return Ok(None);
             }
@@ -6404,6 +6409,10 @@ impl Jobs {
         }
         if mode == ReviewMode::None {
             return Ok(None);
+        }
+        // Also when the declaration covers the files: the job did not make those changes.
+        if worktree.restores_discarded(&pending.head)? {
+            return Ok(Some(RESTORES_DISCARDED.into()));
         }
         let resolved = worktree.resolved_on(&pending.head)?;
         let from = from.or(resolved).unwrap_or_else(|| worktree.review_base());
@@ -6692,12 +6701,16 @@ impl Jobs {
         if job.merge_started.is_some() || job.finished.is_none() {
             finish_merge_timing_at(job, now);
         }
-        // A review from before a replay started from work the job no longer stands on.
-        let last = job
-            .reviews
-            .last()
-            .map(|review| review.base.as_str())
-            .filter(|base| !pending.worktree.replayed_from(base));
+        // A review from before a replay started from work the job no longer stands on, and one from
+        // before a reset can start from a room commit the branch lost.
+        let last = match job.reviews.last().map(|review| review.base.as_str()) {
+            Some(base)
+                if !pending.worktree.replayed_from(base) && !pending.worktree.discarded(base)? =>
+            {
+                Some(base)
+            }
+            _ => None,
+        };
         let base = base
             .or(pending.worktree.resolved_on(&pending.head)?)
             .or(last)
@@ -7817,6 +7830,10 @@ impl Jobs {
         Ok(view)
     }
 }
+
+/// Why a job waits whose conflict resolution holds room commits that a reset took off the branch.
+const RESTORES_DISCARDED: &str = "its conflict resolution holds room changes that the room branch \
+                                  discarded since, and landing it would bring them back";
 
 /// Why a job whose patch was replayed without a parent waits for the leader, naming the parents
 /// that did not land. `None` when it dropped none.
