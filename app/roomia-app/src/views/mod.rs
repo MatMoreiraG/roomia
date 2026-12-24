@@ -912,6 +912,11 @@ impl RoomiaApp {
                     None => app.reloads.remove(&(path.clone(), selected)),
                 };
                 let change = if selected {
+                    if details.is_err()
+                        && let Some(last) = app.center.last_details(&path)
+                    {
+                        app.shell.recall(&path, last);
+                    }
                     let change = app.shell.set_details(&path, details);
                     if change == DetailsChange::Changed {
                         crate::crash::event("room reload");
