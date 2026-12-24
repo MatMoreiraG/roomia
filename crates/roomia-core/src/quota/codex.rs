@@ -46,11 +46,22 @@ fn last_rates(event: &Value) -> Option<&Value> {
 }
 
 pub fn read_codex_account(home: &Path, dir: Option<&Path>, now: DateTime<Utc>) -> Quota {
-    let sessions = dir.map_or_else(|| codex_sessions(home), |dir| dir.join("sessions"));
+    let mut sessions = vec![dir.map_or_else(|| codex_sessions(home), |dir| dir.join("sessions"))];
+    sessions.extend(worker_sessions(home, dir));
     read_codex_in(&sessions, &account_cache_dir(home, dir, "codex"), now)
 }
 
-pub(crate) fn read_codex_in(sessions: &Path, cache: &Path, now: DateTime<Utc>) -> Quota {
+/// The sessions of the calls that ran in the account's worker login (#330). They spend the same
+/// quota. The folder belongs to the user's own home, so any other `home` (a fixture) has none.
+pub(crate) fn worker_sessions(home: &Path, dir: Option<&Path>) -> Option<PathBuf> {
+    if roomia_platform::dirs::home().as_deref() != Some(home) {
+        return None;
+    }
+    Some(crate::worker_folders::existing_login("codex", dir)?.join("sessions"))
+}
+
+/// Reads the newest event of all the `sessions` folders of one account.
+pub(crate) fn read_codex_in(sessions: &[PathBuf], cache: &Path, now: DateTime<Utc>) -> Quota {
     let from_sessions = read_codex_sessions(sessions, now);
     let newest = from_sessions
         .windows
@@ -143,9 +154,11 @@ fn last_rollout_rates(path: &Path) -> Option<(Value, Option<DateTime<Utc>>)> {
     file_events(file).filter_map(rates).last()
 }
 
-pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota {
+pub(crate) fn read_codex_sessions(sessions: &[PathBuf], now: DateTime<Utc>) -> Quota {
     let mut files = Vec::new();
-    rollouts(sessions, &mut files);
+    for sessions in sessions {
+        rollouts(sessions, &mut files);
+    }
     files.sort_unstable_by(|a, b| b.cmp(a));
     for (_, path) in files {
         let Some((rates, read_at)) = last_rollout_rates(&path) else {
@@ -248,7 +261,7 @@ mod tests {
         )?;
         let now = time("2026-12-01T07:00:00Z");
         let quota = read_codex_in(
-            &home.path().join(".codex/sessions"),
+            &[home.path().join(".codex/sessions")],
             &home.path().join("cache"),
             now,
         );
@@ -257,6 +270,30 @@ mod tests {
         assert_eq!(quota.windows[0].note("codex", now), Some("window reset"));
         assert_eq!(quota.windows[1].used.to_string(), "81%");
         assert_eq!(quota.windows[1].age(now), "3h 12m ago");
+        Ok(())
+    }
+
+    /// #330: calls in the worker login spend the quota of the same account.
+    #[test]
+    fn codex_reads_the_newest_event_of_all_its_folders() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dirs = ["own", "worker"].map(|name| home.path().join(name));
+        let now = time("2026-12-01T07:00:00Z");
+        for (dir, used) in dirs.iter().zip([10_u64, 20]) {
+            fixture(
+                dir,
+                "rollout-test.jsonl",
+                &[json!({"timestamp":"2026-12-01T06:00:00Z","payload":{"rate_limits":{
+                    "primary":{"used_percent":used,"resets_at":"2026-12-01T09:00:00Z"}
+                }}})],
+            )?;
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("rollout-test.jsonl"))?;
+            file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(used))?;
+        }
+        let quota = read_codex_in(&dirs, &home.path().join("cache"), now);
+        assert_eq!(quota.windows[0].used, Reading::Exact(20.0));
         Ok(())
     }
 
@@ -274,7 +311,7 @@ mod tests {
         )?;
         let now = time("2026-12-01T17:40:00Z");
         let quota = read_codex_in(
-            &home.path().join(".codex/sessions"),
+            &[home.path().join(".codex/sessions")],
             &home.path().join("cache"),
             now,
         );
@@ -302,7 +339,8 @@ mod tests {
         let notes = json!({"note": "x".repeat(ROLLOUT_TAIL_BYTES as usize + 1)});
         fs::write(&path, format!("{}\n{notes}\n", event(12)))?;
         let now = Utc::now();
-        let used = || read_codex_sessions(dir.path(), now).windows[0].used;
+        let sessions = [dir.path().to_owned()];
+        let used = || read_codex_sessions(&sessions, now).windows[0].used;
         assert_eq!(used(), Reading::Exact(12.0));
 
         let mut file = fs::OpenOptions::new().append(true).open(&path)?;

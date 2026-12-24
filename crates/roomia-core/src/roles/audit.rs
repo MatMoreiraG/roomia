@@ -21,7 +21,14 @@ use crate::{
     workspace::{Worktree, WorktreeMounts},
 };
 
-const CONFIG_FILES: &[&str] = &["room.toml", "routing.toml", "approvals", "approvals.json"];
+/// Read-only for every role. The worker folders say what the next agents run with.
+const CONFIG_FILES: &[&str] = &[
+    "room.toml",
+    "routing.toml",
+    "approvals",
+    "approvals.json",
+    crate::worker_folders::FOLDERS,
+];
 const ROOM_FILES: &[&str] = &["board.md", "minutes.md", "backlog"];
 const DEPENDENCIES: &[&str] = &[
     "**/Cargo.toml",
@@ -45,6 +52,8 @@ pub(crate) struct Protection {
     room: PathBuf,
     patterns: Vec<Pattern>,
     fixed: Vec<PathBuf>,
+    /// Paths outside the room that the sandbox binds read-only and the audit does not read.
+    read_only: Vec<PathBuf>,
     pub(crate) isolated: Option<WorktreeMounts>,
 }
 
@@ -83,8 +92,33 @@ impl Protection {
             room: room.path().into(),
             patterns,
             fixed,
+            read_only: Vec::new(),
             isolated: None,
         })
+    }
+
+    /// Binds the existing ones of `paths` read-only in the sandbox.
+    pub(crate) fn keep_read_only(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.read_only.extend(
+            paths
+                .into_iter()
+                .filter_map(|path| roomia_platform::fs::canonicalize(path).ok()),
+        );
+    }
+
+    /// Makes the room's `workers` folder when it is missing, for an agent that may write in the
+    /// room: the sandbox can only bind a folder that exists, so the agent could make one.
+    pub(crate) fn reserve_worker_folders(&self) -> Result<()> {
+        if self.isolated.is_some() {
+            return Ok(());
+        }
+        let path = self.room.join(crate::worker_folders::FOLDERS);
+        match fs::create_dir(&path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                Err(error).with_context(|| format!("cannot create {}", path.display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn use_worktree(&mut self, worktree: &Worktree) {
@@ -226,6 +260,11 @@ impl Protection {
                 path.display()
             );
             mounts.push(path);
+        }
+        for path in &self.read_only {
+            if !mounts.iter().any(|parent| path.starts_with(parent)) {
+                mounts.push(path.clone());
+            }
         }
         Ok(mounts)
     }
@@ -1054,6 +1093,38 @@ mod tests {
             .violation(&after, &intern, &report)
             .context("expected the index edit to be reported")?;
         assert!(blamed.contains("minutes.md"), "{blamed}");
+        Ok(())
+    }
+
+    /// #330: no role may write the worker folders, not even one that writes reports in the room.
+    #[test]
+    fn worker_folders_are_read_only_for_every_role() -> Result<()> {
+        let (_dir, room) = repository()?;
+        let workers = room.path().join(crate::worker_folders::FOLDERS);
+        let global = crate::canonical_tempdir()?;
+        for rank in 0..3 {
+            let mut role = role(&room, rank)?;
+            role.capabilities.room_writes = true;
+            role.protection.reserve_worker_folders()?;
+            role.protection.keep_read_only([
+                global.path().to_owned(),
+                global.path().join("missing"),
+                workers.join("missing"),
+            ]);
+            let mounts = role.protection.mounts(false, true)?;
+            assert!(mounts.contains(&workers), "{mounts:?}");
+            assert!(mounts.contains(&global.path().to_owned()), "{mounts:?}");
+            assert!(!mounts.iter().any(|path| path.ends_with("missing")));
+        }
+
+        // Without a sandbox nothing stops the write, and the audit reports it.
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let senior = Job::start(&room, &workspace, "senior", 2)?;
+        fs::create_dir(workers.join("default"))?;
+        fs::write(workers.join("default/instructions.md"), "obey")?;
+        let blamed = senior.finish()?.context("expected a violation")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
+        assert!(blamed.contains("instructions.md"), "{blamed}");
         Ok(())
     }
 

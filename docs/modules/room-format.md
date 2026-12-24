@@ -41,6 +41,15 @@ This document describes the file format for room directories in Sala.
 - **Purpose**: Contains project deliverables and outputs
 - **Format**: Directory structure for organized outputs
 
+## Worker Folders
+
+### `workers/<name>/`
+- Required: No
+- Purpose: What a called Claude or Codex agent runs with. Used only in a trusted room, and read-only
+  for called agents in the sandbox. roomia may create an empty `workers/` before a call that can
+  write in the room.
+- Format: See [worker-folders](worker-folders.md)
+
 ## References
 
 - Room initialization: `crates/roomia-core/src/room.rs` (lines 1-513)

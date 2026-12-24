@@ -324,6 +324,11 @@ enum Action {
         /// from --continue, which only picks the session. Refused when the job has no saved work.
         #[arg(long, value_name = "JOB")]
         from_saved: Option<String>,
+        /// Worker folder a Claude or Codex agent runs with (instructions, permissions, MCP
+        /// servers, skills): .roomia/workers/NAME, else workers/NAME in roomia's config folder.
+        /// Without it the call uses `default`.
+        #[arg(long, value_name = "NAME")]
+        worker: Option<String>,
         /// Hours the leader expects its session to go on; kept with the job.
         #[arg(long, value_name = "HOURS", value_parser = parse_session_hours)]
         session_hours: Option<f64>,
@@ -388,9 +393,12 @@ enum Action {
         #[command(subcommand)]
         action: SessionAction,
     },
-    /// Run queued backlog jobs in this room.
-    #[cfg(target_os = "linux")]
+    /// Run queued backlog jobs in this room (Linux only), or manage the logins that called
+    /// Claude and Codex agents use.
+    #[command(args_conflicts_with_subcommands = true)]
     Worker {
+        #[command(subcommand)]
+        action: Option<WorkerAction>,
         /// Run one job and exit instead of waiting for more.
         #[arg(long)]
         once: bool,
@@ -1215,6 +1223,18 @@ enum MailAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum WorkerAction {
+    /// Sign an account in for its called agents, with the CLI's own login in a folder of its
+    /// own. Calls then stop loading your settings, hooks, instructions and MCP servers.
+    Login {
+        /// A Claude or Codex account, such as claude or claude2.
+        account: String,
+    },
+    /// List the Claude and Codex accounts and whether this login is signed in.
+    Logins,
 }
 
 #[derive(Subcommand)]
@@ -2118,6 +2138,7 @@ fn run(
             conversation,
             conversation_reason,
             from_saved,
+            worker,
             session_hours,
             plan,
             reason,
@@ -2148,6 +2169,7 @@ fn run(
             conversation,
             conversation_reason,
             from_saved,
+            worker,
             session_hours,
             plan,
             reason,
@@ -2288,8 +2310,22 @@ fn run(
                     left,
                 },
         } => session_note(asked, done, went_wrong, learned, decisions, left, room_path)?,
-        #[cfg(target_os = "linux")]
-        Action::Worker { once, max_hours } => worker_command(once, max_hours, room_path)?,
+        Action::Worker {
+            action: Some(WorkerAction::Login { account }),
+            ..
+        } => {
+            human_command()?;
+            account::worker_login(&account)?;
+        }
+        Action::Worker {
+            action: Some(WorkerAction::Logins),
+            ..
+        } => account::worker_logins()?,
+        Action::Worker {
+            action: None,
+            once,
+            max_hours,
+        } => worker_command(once, max_hours, room_path)?,
         Action::Backlog {
             command:
                 BacklogAction::Add {
@@ -3439,6 +3475,7 @@ fn call_command(
     conversation: bool,
     conversation_reason: Option<String>,
     from_saved: Option<String>,
+    worker: Option<String>,
     session_hours: Option<f64>,
     plan: Option<String>,
     reason: Option<String>,
@@ -3501,6 +3538,7 @@ fn call_command(
             conversation,
             conversation_reason,
             from_saved,
+            worker,
             plan,
             decision,
             interactive: true,
@@ -3522,6 +3560,9 @@ fn call_command(
                 eprintln!("{note}");
             }
         }
+        if let Some(note) = result["worker"]["note"].as_str() {
+            eprintln!("{note}");
+        }
         if let Some(warning) = result["warning"].as_str() {
             eprintln!("Warning: {warning}");
         }
@@ -3540,6 +3581,11 @@ fn call_command(
         println!("{result}");
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn worker_command(_once: bool, _max_hours: Option<f64>, _room_path: &Path) -> Result<()> {
+    anyhow::bail!("roomia worker runs backlog jobs only on Linux")
 }
 
 #[cfg(target_os = "linux")]
@@ -3913,6 +3959,14 @@ fn open_command_run(agent: String, run: bool, room_path: &Path) -> Result<()> {
         user_terminal()?;
         let (instance, mut config) = interactive_instance(&agent, &room)?;
         instance.bind_login(&mut config)?;
+        let adapter = instance.adapter().name();
+        // Only the login folder a call saved its session in can resume it (#330).
+        if roomia_core::worker_folders::supports(adapter)
+            && let Some(session) = config.interactive_session(&room, adapter)
+            && let Some(login) = Jobs::new(&room).session_login(&session)?
+        {
+            config.worker = Some(roomia_core::worker_folders::WorkerCall::login_only(login));
+        }
         let mut command = interactive_command(&instance, &config, &room)?;
         config.env_args(&mut command, instance.adapter().name());
         command.env(core_instances::LEADER_VAR, instance.account_name());

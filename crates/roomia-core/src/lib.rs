@@ -68,6 +68,7 @@ pub mod wake;
 pub mod wake_codex;
 pub mod wake_opencode;
 pub mod worker;
+pub mod worker_folders;
 pub mod workspace;
 mod workspace_diff;
 

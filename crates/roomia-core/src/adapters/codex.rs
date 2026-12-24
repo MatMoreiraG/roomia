@@ -122,17 +122,18 @@ impl Codex {
     #[cfg(target_os = "linux")]
     pub(crate) fn account(config: &Config) -> PathBuf {
         config
-            .config_dir
-            .clone()
+            .worker_login()
+            .or(config.config_dir.as_deref())
+            .map(Path::to_owned)
             .or_else(|| crate::quota::primary_override("codex"))
             .unwrap_or_else(|| config.home.join(".codex"))
     }
 
-    fn sessions(&self) -> PathBuf {
-        self.0
-            .config_dir
-            .as_ref()
-            .map_or_else(|| codex_sessions(&self.0.home), |dir| dir.join("sessions"))
+    fn sessions(config: &Config) -> PathBuf {
+        config
+            .worker_login()
+            .or(config.config_dir.as_deref())
+            .map_or_else(|| codex_sessions(&config.home), |dir| dir.join("sessions"))
     }
 
     pub(crate) fn headless_cmd(
@@ -165,6 +166,7 @@ impl Codex {
         }
         adapter::add_draft_dir(&mut cmd, room, role);
         cmd.args(["--skip-git-repo-check", "--json"]);
+        cmd.args(self.0.worker_args());
         for arg in &self.0.args {
             if arg == "--search" {
                 cmd.args(["-c", "web_search=\"live\""]);
@@ -234,7 +236,7 @@ impl Adapter for Codex {
             &self.0,
             prompt,
             |room, config, role, session, prompt| {
-                let sessions = self.sessions();
+                let sessions = Self::sessions(config);
                 let before = session.resume.as_deref().and_then(|id| {
                     let path = rollout(&sessions, id)?;
                     let offset = path.metadata().ok()?.len();
@@ -983,7 +985,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let (sessions, cache) = (home.path().join("sessions"), home.path().join("cache"));
         crate::quota::write_codex_cache(&cache, &rates, now)?;
-        let quota = crate::quota::read_codex_in(&sessions, &cache, now);
+        let quota = crate::quota::read_codex_in(&[sessions], &cache, now);
         assert_eq!(quota.plan.as_deref(), Some("plus"));
         assert_eq!(quota.windows.len(), 2);
         assert_eq!(quota.windows[0].name, "5 h");
@@ -1243,6 +1245,31 @@ mod tests {
             "prompt",
         ];
         assert_eq!(&args[args.len() - expected.len()..], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_options_come_before_resume_and_its_sessions_are_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let config = Config {
+            config_dir: Some("/accounts/two".into()),
+            worker: Some(crate::worker_folders::WorkerCall {
+                login: Some("/logins/two".into()),
+                args: vec!["--ignore-user-config".into()],
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        assert_eq!(Codex::sessions(&config), Path::new("/logins/two/sessions"));
+        let session = SessionRun {
+            resume: Some("session".into()),
+            ..SessionRun::default()
+        };
+        let cmd = Codex(config).headless_cmd(&room, &session, "prompt", None);
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let position = |name| args.iter().position(|arg| *arg == name).unwrap();
+        assert!(position("--ignore-user-config") < position("resume"));
         Ok(())
     }
 

@@ -24,6 +24,7 @@ use crate::{
     room::Room,
     route::{Settings, resolve_config_dir},
     view::Mode,
+    worker_folders::WorkerCall,
 };
 
 /// A built-in agent program, named by the adapter it runs.
@@ -180,18 +181,53 @@ impl Agent {
         dir: Option<&Path>,
         timeout: Duration,
     ) -> LoginState {
-        let mut cmd = login_check_command(program);
-        cmd.args(args).current_dir(workspace);
-        Config {
+        let config = Config {
             config_dir: dir.map(Path::to_owned),
             ..Config::default()
-        }
-        .env_args(&mut cmd, self.name());
+        };
+        self.probe_status_with(&config, program, args, workspace, timeout)
+    }
+
+    fn probe_status_with(
+        self,
+        config: &Config,
+        program: &OsStr,
+        args: &[&str],
+        workspace: &Path,
+        timeout: Duration,
+    ) -> LoginState {
+        let mut cmd = login_check_command(program);
+        cmd.args(args).current_dir(workspace);
+        config.env_args(&mut cmd, self.name());
         match quiet_exit_code(cmd, timeout) {
             Some(0) => LoginState::LoggedIn,
             Some(1) => LoginState::LoggedOut,
             _ => LoginState::Unknown,
         }
+    }
+
+    /// Whether the CLI's own status command says the worker login folder `dir` is signed in. A
+    /// missing folder is signed out, and no CLI runs for it.
+    pub fn login_state_in(self, dir: &Path, workspace: &Path, check: LoginCheck) -> LoginState {
+        if !dir.is_dir() {
+            return LoginState::LoggedOut;
+        }
+        let Some((program, args)) = self.status_command() else {
+            return LoginState::Unknown;
+        };
+        let Some(program) = executable_path(workspace, program.as_ref())
+            .and_then(|path| std::path::absolute(path).ok())
+        else {
+            return LoginState::Unknown;
+        };
+        let config = Config {
+            worker: Some(WorkerCall::login_only(dir.to_owned())),
+            ..Config::default()
+        };
+        let path = login_cache(&config.home, self, Some(dir));
+        check_login(&path, check, || {
+            self.probe_status_with(&config, program.as_os_str(), args, workspace, LOGIN_TIMEOUT)
+        })
     }
 
     /// Builds the adapter this agent runs with the given configuration.

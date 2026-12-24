@@ -30,11 +30,13 @@ per-account value (home, config dir, model, effort, extra args) lives in `Config
 `impl Adapter for Codex` provides `name` (returns `"codex"`), `call`, `interactive_cmd` and
 `quota`. The order inside `call`:
 
-1. `self.sessions()` picks the rollout directory: `config_dir/sessions` when a config dir is set,
-   else `codex_sessions(&home)`.
+1. `Self::sessions(config)` picks the rollout directory: `sessions` in the worker login when the call
+   uses one, `config_dir/sessions` when a config dir is set, else `codex_sessions(&home)`.
 2. If a resume id was given, `rollout(&sessions, id)` finds its file and the current length is kept
    as the `before` offset, so only records written during this run are counted.
-3. `headless_cmd` builds the command (see the refusals below).
+3. `headless_cmd` builds the command (see the refusals below). With a worker login it adds the
+   options of the worker folder before the routing args and `resume`. See
+   [worker-folders](worker-folders.md).
 4. `adapter::role_command` wraps it for the sandbox.
 5. On Linux, a read-only senior with no extra capabilities is a private review: a
    `review::Supervisor` is built for it; on the first output line (step 6) it gives the sandbox a disposable `$HOME/.codex` with only the resumed session copied in. bubblewrap mounts the account's login and `config.toml` read-only, and roomia never reads either.

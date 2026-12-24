@@ -72,6 +72,9 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
   matches — a stale continuation would run the wrong identity.
 - `from_saved` with `worktree: false` or no saved work — refused before any card, job or
   spend; there is no silent fallback to a clean checkout.
+- A bad `worker` name, or `worker` on an agent that has no worker folders. `plan_attempts` asks
+  `worker_folders::for_call` for the login and folder of each attempt, see
+  [worker-folders](worker-folders.md).
 - A model or effort `call_defaults` refuses, or an Ask override with no `model_reason`.
 - A locked role (`refuse_locked_role`, e.g. one its adapter contract forbids) — refused up
   front; a locked role never generates an approval request.
