@@ -1020,7 +1020,7 @@ pub struct Limits {
 }
 
 /// How the check gate ended: the check passed, it was skipped, or it blocked the job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateState {
     Passed,
@@ -1029,7 +1029,7 @@ pub enum GateState {
 }
 
 /// How the gate ended, stored on the job result as `check`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateOutcome {
     pub state: GateState,
     pub reason: String,
@@ -1042,7 +1042,7 @@ pub struct GateOutcome {
     pub passed_on_retry: bool,
     /// Commands of a passing check whose output printed a skip note, so a green gate does not
     /// hide a skipped case.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
     /// Input plus output tokens of the job, fix rounds included.
     pub tokens: u64,
@@ -1052,7 +1052,7 @@ pub struct GateOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<u64>,
     /// The block came from a check command's time limit, not a code failure.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub timed_out: bool,
 }
 

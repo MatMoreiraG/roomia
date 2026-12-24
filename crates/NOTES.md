@@ -720,6 +720,10 @@ Landing, for one job and for a batch (`Worktree::land_members`, #350 slice 6c):
 - `Jobs::record_merge` marks a merging job done in the same save as its landing. The process of a job
   can die right after its entry went, and no recovery would find it. A job that a status refresh had
   already set to `blocked` as interrupted is marked done too.
+- With `[check]` on, that save also holds the job's `check` result (`Jobs::record_queue_run`, #355),
+  so no reader and no crash finds a finished job without it. A failed run first reads `blocked`,
+  not resumed; `after_queue_test` replaces that, or `begin_fix` removes it for a fix round. A
+  recovery ran no tests and saves no `check`.
 
 Batches (#350 slices 5b and 6b, `run_batch` in `merge_queue.rs`) form only with `[merge] batch = true`
 (off by default). With the turn, the first job looks at the entries right behind it in queue order
