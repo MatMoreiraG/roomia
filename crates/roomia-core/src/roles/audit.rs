@@ -504,9 +504,8 @@ impl Audit {
 }
 
 /// Take away what lets Git or `gh` push, for a role that may not push: the SSH agent, password
-/// prompts and every `GH_*` and `GITHUB_*` variable (any case). The Copilot CLI's own login
-/// (`COPILOT_GITHUB_TOKEN`) stays, as Copilot needs it. It runs after the adapter's allow list,
-/// which may have set one explicitly, so the removal wins.
+/// prompts and every `GH_*` and `GITHUB_*` variable (any case). It runs after the adapter's
+/// allow list, which may have set one explicitly, so the removal wins.
 pub(crate) fn remove_push_access(cmd: &mut Command) {
     let names: Vec<std::ffi::OsString> = std::env::vars_os()
         .map(|(key, _)| key)

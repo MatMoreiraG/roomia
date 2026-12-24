@@ -3747,6 +3747,7 @@ mod tests {
     /// ROOMIA_REQUIRE_KEYRING_TEST so a missing tool fails instead of skipping.
     #[test]
     fn the_sandbox_hides_run_and_the_bus_and_hands_over_only_the_keyring() -> Result<()> {
+        use crate::{adapter::Config, roles, room::Room, route::Settings};
         const CHILD: &str = "ROOMIA_KEYRING_TEST_CHILD";
         const NAME: &str = "platform::linux::tests::the_sandbox_hides_run_and_the_bus_and_hands_over_only_the_keyring";
         if std::env::var_os(CHILD).is_none() {
@@ -3797,9 +3798,10 @@ exec "$@""#,
                 .env(CHILD, "1")
                 .env("HOME", home.path())
                 .env("XDG_RUNTIME_DIR", &runtime)
-                .env_remove("COPILOT_GITHUB_TOKEN")
-                .env_remove("GH_TOKEN")
-                .env_remove("GITHUB_TOKEN")
+                // Tokens in the caller's environment, which must not reach Copilot.
+                .env("COPILOT_GITHUB_TOKEN", "gho_callerstoken")
+                .env("GH_TOKEN", "ghp_classic")
+                .env("GITHUB_TOKEN", "ghp_classic")
                 .output()?;
             let stdout = String::from_utf8_lossy(&output.stdout);
             // The child must have run this test, not matched nothing and passed.
@@ -3811,21 +3813,42 @@ exec "$@""#,
             return Ok(());
         }
 
-        // Copilot's token comes from the keyring, outside the sandbox, even with a classic
-        // token for `gh` in GH_TOKEN, which Copilot rejects.
+        // A Copilot call gets no token from roomia, neither from the keyring nor from the
+        // caller's environment: the CLI in the sandbox fetches its own login through the proxy.
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let mut copilot = Command::new("copilot");
-        copilot.env("GH_TOKEN", "ghp_classic");
-        assert!(!super::super::keyring::needs_proxy(
+        let fixture = crate::sandbox_fixture_dir()?;
+        let room = Room::init(fixture.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let policy = roles::Policy::load(&room)?;
+        let role = settings.resolve_adapter_role(
+            &room,
+            &policy,
             "copilot",
-            &mut copilot
-        )?);
+            "copilot",
+            Some("junior"),
+            false,
+        )?;
+        let config = Config {
+            home: home.clone(),
+            ..Config::default()
+        };
+        let mut cmd = roomia_platform::shell::posix();
+        cmd.args([
+            "-c",
+            r#"
+          set -eu
+          test -z "${COPILOT_GITHUB_TOKEN-}${GH_TOKEN-}${GITHUB_TOKEN-}"
+          test "$(secret-tool lookup service copilot-cli)" = gho_testtoken1
+        "#,
+        ]);
+        let cmd =
+            crate::adapter::role_command(cmd, "copilot", &config, &room, &role, || Ok(vec![]))?;
         assert!(
-            copilot
-                .get_envs()
-                .any(|(key, value)| key == "COPILOT_GITHUB_TOKEN"
-                    && value == Some(OsStr::new("gho_testtoken1")))
+            !cmd.get_envs()
+                .any(|(key, value)| key == "COPILOT_GITHUB_TOKEN" && value.is_some())
         );
+        spawn(cmd, Duration::from_secs(30), |_| Ok(()))?
+            .ensure_success("copilot reads its own login")?;
 
         let host = |args: &[&str]| -> String {
             let output = Command::new("dbus-send")

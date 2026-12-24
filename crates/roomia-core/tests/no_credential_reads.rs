@@ -1,8 +1,10 @@
 //! Roomia's source must never open files that hold known credentials. A job that
 //! reads `~/.credentials.json`, `~/.claude/auth.json`, `~/.netrc` or a private
 //! SSH key would hand the agent the user's logins, so no line under `crates/*/src`
-//! or `app/*/src` may name those paths. Lines inside `#[cfg(test)] mod` blocks and
-//! files named `tests.rs` are test code and are not checked.
+//! or `app/*/src` may name those paths. Nor may one name `secret-tool`, which reads
+//! the desktop keyring: a CLI with its login there fetches it itself. Lines inside
+//! `#[cfg(test)] mod` blocks and files named `tests.rs` are test code and are not
+//! checked.
 
 use std::{
     fs,
@@ -71,6 +73,7 @@ const FRAGMENTS: &[&str] = &[
     "SAVED_SECRET",
     "open_saved_login",
     "saved_login_env",
+    "secret-tool",
 ];
 
 /// The restored readers of the saved token or key, and nothing else, are let through.
@@ -91,6 +94,7 @@ fn the_saved_login_guard_refuses_new_readers_and_writers() {
         "fs::remove_file(dir.join(SAVED_SECRET))?;",
         "open_nofollow(&dir.join(SAVED_SECRET), OpenOptions::new().write(true))",
         "let copy = saved_login_env(account)?;",
+        "let program = programs::find(\"secret-tool\", &programs::install_dirs())?;",
     ] {
         assert!(refused(accounts, line), "{line}");
     }

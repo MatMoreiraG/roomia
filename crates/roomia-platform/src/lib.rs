@@ -1165,7 +1165,7 @@ pub mod programs {
     }
 
     /// A command for a system helper roomia runs outside the sandbox (`ps`, `stty`, `gh`,
-    /// `curl`, `secret-tool`, a clipboard tool), found in [`helper_dirs`], never in `PATH`: a
+    /// `curl`, a clipboard tool), found in [`helper_dirs`], never in `PATH`: a
     /// folder an agent can write could hold another program of that name. The helper's own
     /// `PATH` is those folders too, for the programs it starts (`gh` runs Git, `xdg-open` a
     /// desktop's opener). The path is used as found, not resolved: a multi-call program such as
