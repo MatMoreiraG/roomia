@@ -2270,8 +2270,10 @@ fn run_call(
         harvest_outbox(&vault, &job, worktree);
         let mut head = worktree.seal(&job, &paths).context(WorktreeSealFailed)?;
         record_provisional(&jobs, &job, worktree, &turn.text, &head);
+        // No change, or documentation only, gives the check gate nothing to test (#350).
         if policy.check.enabled
             && let Some(started) = worktree_before.as_ref()
+            && worktree.needs_check(&head)
         {
             let gate = GateCall {
                 adapter,

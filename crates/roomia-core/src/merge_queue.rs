@@ -52,6 +52,9 @@ use crate::{
 /// The excerpt sent to the leader never exceeds this many characters, whatever
 /// `[merge] excerpt_lines` says.
 pub const EXCERPT_CHARS: usize = 2000;
+/// Why a documentation-only change lands untested (#350).
+const DOCUMENTATION_ONLY: &str = "tests skipped: the job changes only documentation (Markdown \
+     and docs/ pages) that no Rust source includes at compile time; landed without tests";
 /// Lines of output kept per test command for the merge log.
 const LOG_TAIL_LINES: usize = 5000;
 /// How often a waiting process looks at the queue again.
@@ -671,6 +674,17 @@ fn queue_and_run(
         return Ok(review_outcome(pending));
     }
     let queue = Queue::open(room)?;
+    // A job that changed nothing has nothing to wait for or test (#350). One that left a queue
+    // entry behind goes through the queue, so that its recovery cannot overwrite this outcome.
+    if pending
+        .worktree
+        .sealed_paths(&pending.head)
+        .is_ok_and(|changed| changed.is_empty())
+        && !queue.has_entry(room, id)?
+    {
+        let outcome = finish_unchanged(room, jobs, id, pending, log, cancel);
+        return Ok(finish(jobs, log, pending, cancel, outcome, false));
+    }
     let pid = process::id();
     let entry = Entry {
         room: EntryRoom::for_room(room)?,
@@ -728,6 +742,78 @@ fn queue_and_run(
     let outcome = finish(jobs, log, pending, cancel, outcome, false);
     // Keep the entry until its outcome has been recorded.
     drop(guard);
+    Ok(outcome)
+}
+
+/// Ends a job that changed no tracked file, outside the queue: keeps its deliverables and
+/// removes its checkout. The room branch does not move.
+fn finish_unchanged(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    pending: &PendingMerge,
+    log: &MergeLog,
+    cancel: &Cancel<'_>,
+) -> Result<MergeOutcome> {
+    log.line("the job changed nothing; not entering the merge queue");
+    let worktree = &pending.worktree;
+    let paths = jobs.declared_paths(id);
+    let deliverables = worktree.deliverable_paths(&paths)?;
+    worktree.ensure_no_untracked_files(&deliverables)?;
+    let previous = previous_outcome(jobs, id, EntryState::Queued.as_str());
+    let source = worktree.merge_source();
+    let with_note = |mut outcome: MergeOutcome| -> Result<MergeOutcome> {
+        if let Some(note) = keep_deliverables(room, worktree, id, log, &deliverables)? {
+            outcome.reason = outcome.reason.map(|reason| format!("{reason}; {note}"));
+        }
+        Ok(outcome)
+    };
+    if let Some(landing) =
+        landed_outside::detect(room, id, &pending.head, Some(&source), Some(&previous))
+    {
+        return with_note(landing.outcome(&pending.head));
+    }
+    // A report can be the entire result of a job that changed nothing.
+    let reply = jobs
+        .path(id, "md")
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    if reply.trim().is_empty() && deliverables.is_empty() {
+        return Ok(MergeOutcome::new(
+            MergeState::Blocked,
+            "the agent returned an empty reply and changed nothing",
+        ));
+    }
+    if cancel.requested() {
+        return Ok(MergeOutcome::new(
+            MergeState::Cancelled,
+            "cancelled before the job finished; nothing landed",
+        ));
+    }
+    let landed = match worktree.land_with_deliverables(room, &Candidate::UpToDate, &deliverables) {
+        Ok(landed) => landed,
+        Err(LandError::Failed(error)) => return Err(error),
+        Err(LandError::Cancelled) => {
+            return Ok(MergeOutcome::new(
+                MergeState::Cancelled,
+                "cancelled before the job finished; nothing landed",
+            ));
+        }
+        Err(error) => {
+            return Ok(MergeOutcome::new(
+                MergeState::Parked,
+                format!("{error}; nothing landed"),
+            ));
+        }
+    };
+    let mut outcome = with_note(MergeOutcome::new(
+        MergeState::Accepted,
+        "the room branch already holds the job's work",
+    ))?;
+    outcome.from = Some(landed.from);
+    outcome.to = Some(landed.to);
+    outcome.warning = worktree.cleanup_with_deliverables(&deliverables);
     Ok(outcome)
 }
 
@@ -1271,30 +1357,14 @@ impl Step<'_> {
         )
     }
 
-    /// Copies the job's untracked deliverables to the room before the checkout can be cleaned,
-    /// and records which ones were kept. Returns the note, if any file was copied. An error
-    /// means a copy failed, so the checkout must stay.
     fn keep_deliverables(&self, deliverables: &[PathBuf]) -> Result<Option<String>> {
-        let kept = self
-            .pending
-            .worktree
-            .keep_deliverables(self.room, deliverables)?;
-        if kept.is_empty() {
-            return Ok(None);
-        }
-        let files: Vec<String> = kept
-            .iter()
-            .map(|(file, copy)| format!("{} as {}", file.display(), copy.display()))
-            .collect();
-        let note = format!(
-            "kept files the room branch does not hold: {}",
-            files.join(", ")
-        );
-        if let Err(error) = Jobs::new(self.room).add_changes(&self.entry.id, &note) {
-            self.log
-                .line(format!("could not record the kept files: {error:#}"));
-        }
-        Ok(Some(note))
+        keep_deliverables(
+            self.room,
+            &self.pending.worktree,
+            &self.entry.id,
+            self.log,
+            deliverables,
+        )
     }
 
     fn phase(&self, phase: &str) {
@@ -1307,6 +1377,14 @@ impl Step<'_> {
                 "no test command is configured in [tests]; landed without tests".into(),
             ));
         }
+        let changed = self.pending.worktree.changed_paths(&self.pending.head)?;
+        if self
+            .pending
+            .worktree
+            .candidate_documentation_only(&changed, sha)?
+        {
+            return Ok(Tested::Unverified(DOCUMENTATION_ONLY.into()));
+        }
         if !trust::is_trusted(self.room)? {
             return Ok(Tested::Unverified(format!(
                 "the workspace is not trusted, so the test commands did not run; landed without \
@@ -1316,7 +1394,6 @@ impl Step<'_> {
         }
         let checkout = workspace::integration_checkout(self.room)?;
         checkout.checkout(sha)?;
-        let changed = self.pending.worktree.changed_paths(&self.pending.head)?;
         let (cmds, closure_note) =
             test_runner::plan_with_closure(self.room, &policy.tests, checkout.path(), &changed);
         if cmds.is_empty() {
@@ -1497,6 +1574,34 @@ impl Step<'_> {
         }
         outcome
     }
+}
+
+/// Copies the job's untracked deliverables to the room before the checkout can be cleaned,
+/// and records which ones were kept. Returns the note, if any file was copied. An error
+/// means a copy failed, so the checkout must stay.
+fn keep_deliverables(
+    room: &Room,
+    worktree: &Worktree,
+    id: &str,
+    log: &MergeLog,
+    deliverables: &[PathBuf],
+) -> Result<Option<String>> {
+    let kept = worktree.keep_deliverables(room, deliverables)?;
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let files: Vec<String> = kept
+        .iter()
+        .map(|(file, copy)| format!("{} as {}", file.display(), copy.display()))
+        .collect();
+    let note = format!(
+        "kept files the room branch does not hold: {}",
+        files.join(", ")
+    );
+    if let Err(error) = Jobs::new(room).add_changes(id, &note) {
+        log.line(format!("could not record the kept files: {error:#}"));
+    }
+    Ok(Some(note))
 }
 
 fn previous_outcome(jobs: &Jobs, id: &str, state: &str) -> Value {
@@ -2237,6 +2342,16 @@ impl Drop for Turn {
 impl Queue {
     /// The queue of the room's workspace, next to the workspace lock (same state directory
     /// and key as `Workspace::lock`).
+    /// Whether an entry of job `id` of this room is queued, its holder alive or dead.
+    fn has_entry(&self, room: &Room, id: &str) -> Result<bool> {
+        let room_key = registry::storage_key(&registry::directory()?, room)?;
+        let suffix = format!("-{room_key}-{id}.json");
+        Ok(self
+            .entries()?
+            .iter()
+            .any(|path| file_name(path).ends_with(&suffix)))
+    }
+
     fn open(room: &Room) -> Result<Self> {
         let directory = state::directory("workspaces")?;
         state::external(&directory, room)?;
@@ -3112,6 +3227,66 @@ mod tests {
             !value["reason"].as_str().unwrap().contains("no tests ran"),
             "{value}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_with_no_change_does_not_enter_the_queue() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = \"exit 1\"\n")?;
+        fs::create_dir_all(fx.room.path().join("jobs"))?;
+        let worktree = Worktree::create(&fx.room, "same")?;
+        let checkout = worktree.path.clone();
+        let head = worktree.seal("same", &[])?;
+        fs::write(fx.room.path().join("jobs/same.md"), "Nothing to change.")?;
+
+        let outcome = fx.process("same", PendingMerge::new(worktree, head));
+
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert!(outcome.tests.is_empty());
+        assert_eq!(fx.head()?, fx.base);
+        let log = fx.log("same")?;
+        assert!(log.contains("not entering the merge queue"), "{log}");
+        assert!(!log.contains("queued as"), "{log}");
+        assert!(!checkout.exists());
+        assert_eq!(
+            fs::read_to_string(fx.room.path().join("jobs/same.md"))?,
+            "Nothing to change."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_documentation_change_lands_without_tests_and_says_so() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = \"exit 1\"\n")?;
+
+        let outcome = fx.process("doc", fx.pending("doc", "notes.md", "# Notes\n")?);
+
+        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+        assert!(outcome.tests.is_empty());
+        assert!(!outcome.gate_passed);
+        assert_eq!(outcome.tests_run, Some(0));
+        let reason = outcome.reason.as_deref().unwrap();
+        assert!(reason.contains("only documentation"), "{reason}");
+        assert_ne!(fx.head()?, fx.base);
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_that_the_code_includes_is_tested() -> Result<()> {
+        let fx = Fixture::new()?;
+        // Assembled so that this source does not itself include the file.
+        let source = format!("const DOC: &str = {}!(\"notes.md\");\n", "include_str");
+        commit(&fx.project, "lib.rs", &source)?;
+        fx.config(
+            "[merge]\nsandbox_tests = false\nretry_failed_test = false\n\
+             [tests]\ncommand = \"exit 1\"\n",
+        )?;
+
+        let outcome = fx.process("doc", fx.pending("doc", "notes.md", "# Notes\n")?);
+
+        assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
         Ok(())
     }
 
