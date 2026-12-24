@@ -128,6 +128,9 @@ pub struct RoomDetails {
     pub merge: MergeSummary,
     /// The room's `[leader] view` override of the general setting; filled by `read::room`.
     pub leader_view: Option<LeaderViewMode>,
+    /// Why the latest read failed, when these details are from an earlier one
+    /// (`Details::after_read`).
+    pub load_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1011,6 +1014,7 @@ impl RoomDetails {
             last_session: None,
             merge,
             leader_view: None,
+            load_error: None,
         }
     }
 
