@@ -41,9 +41,10 @@ and the newest reading wins. See [worker-folders](worker-folders.md).
 
 Devin shows `/usage` only in its interactive screen, so `devin` runs on a pseudo-terminal. It loads
 project configuration from the folder it starts in, so it never starts in a workspace. It starts in
-`devin-quota-cwd` under roomia's cache folder, which must be a real folder (not a link), gets
-private permissions and is emptied before each run. `refresh_devin` and `refresh_devin_forced` still
-take a workspace argument, but do not use it.
+`devin-quota-cwd` under roomia's cache folder, which must be a real folder (not a link) and gets
+private permissions. Nothing in it is deleted: before a run, a non-empty folder is renamed to
+`devin-quota-cwd-old-<id>` beside it and a new one is made. `refresh_devin` and
+`refresh_devin_forced` still take a workspace argument, but do not use it.
 
 If the screen mentions trust, roomia types nothing and the read fails with the folder path. The
 user can run `devin` in that folder to decide. roomia passes no flag that skips the trust check.
