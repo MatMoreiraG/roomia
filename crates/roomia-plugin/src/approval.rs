@@ -51,6 +51,11 @@ impl Approvals {
         }
     }
 
+    /// Take over what the pin says at a restart. The approvals of the session stay.
+    pub(crate) fn set_verified(&mut self, verified: bool) {
+        self.verified = verified;
+    }
+
     /// None means the live grant is enough because the plugin is verified or already approved.
     pub(crate) fn decide(
         &mut self,

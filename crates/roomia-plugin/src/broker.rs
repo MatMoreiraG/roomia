@@ -4,6 +4,7 @@ use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -155,29 +156,52 @@ fn refuse_revoked(revocations: Option<&Revocations>, manifest: &Manifest) -> Res
 /// The runtime process died, broke the protocol, or was stopped by a trap or a limit. Errors of
 /// the broker itself and errors the plugin returned are never this type.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct Crash(String);
+#[error("{reason}")]
+struct Crash {
+    reason: String,
+    /// The process went away without an answer. Only then does its exit status say why.
+    died: bool,
+}
+
+impl Crash {
+    fn died(reason: impl ToString) -> Self {
+        Self {
+            reason: reason.to_string(),
+            died: true,
+        }
+    }
+
+    fn answered(reason: impl ToString) -> Self {
+        Self {
+            reason: reason.to_string(),
+            died: false,
+        }
+    }
+}
 
 fn send(output: &mut impl Write, request: &Request) -> Result<()> {
     write_frame(output, request).map_err(|error| match error.kind() {
         // The broker's own frame is too large. The runtime did nothing wrong.
         io::ErrorKind::InvalidData => error.into(),
-        _ => Crash(error.to_string()).into(),
+        _ => Crash::died(error).into(),
     })
 }
 
 fn receive(input: &mut impl Read) -> Result<Response> {
     match read_frame(input) {
         Ok(Some(response)) => Ok(response),
-        Ok(None) => Err(Crash("plugin host closed its output before replying".into()).into()),
-        Err(error) => Err(Crash(error.to_string()).into()),
+        Ok(None) => Err(Crash::died("plugin host closed its output before replying").into()),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(Crash::answered(error).into())
+        }
+        Err(error) => Err(Crash::died(error).into()),
     }
 }
 
 /// The plugin cannot go on after a trap or a limit. Any other error is an answer.
 fn host_failure(error: HostError) -> anyhow::Error {
     match error {
-        HostError::Trap(_) | HostError::Limit(_) => Crash(error.to_string()).into(),
+        HostError::Trap(_) | HostError::Limit(_) => Crash::answered(error).into(),
         _ => error.into(),
     }
 }
@@ -325,6 +349,7 @@ pub struct CommonCapabilities {
     latest_seen: Cell<Option<chrono::DateTime<Utc>>>,
     /// The latest verified revocation index, when the host has one. None means no check.
     revocations: Option<Revocations>,
+    origin: install::OriginWatch,
 }
 
 impl CommonCapabilities {
@@ -352,6 +377,7 @@ impl CommonCapabilities {
             room,
             latest_seen: Cell::new(None),
             revocations,
+            origin: install::OriginWatch::default(),
         })
     }
 
@@ -429,7 +455,7 @@ impl CommonCapabilities {
     }
 
     fn origin_replaced(&self) -> bool {
-        install::origin_replaced(&self.paths.plugins, &self.manifest)
+        self.origin.replaced(&self.paths.plugins, &self.manifest)
     }
 
     /// Capabilities the user has granted, also while their lease is expired.
@@ -566,7 +592,6 @@ impl Broker {
             .into_iter()
             .filter(|capability| self.common.has_grant(capability.permission()))
             .collect();
-        // One check for the whole set, as it reads the installed versions from disk.
         if !effective.is_empty() && self.common.origin_replaced() {
             effective.clear();
         }
@@ -720,11 +745,10 @@ impl Broker {
                     .ok_or(HostError::Unavailable(Capability::Net))?;
                 let grants = &self.common.grants.path;
                 let config = grants.parent().unwrap_or(Path::new("."));
-                let plugins = &self.common.paths.plugins;
                 let live = || {
                     Grants::read(grants)
                         .is_ok_and(|grants| grants.is_granted(manifest, permission, Utc::now()))
-                        && !install::origin_replaced(plugins, manifest)
+                        && !self.common.origin_replaced()
                 };
                 let result =
                     self.net
@@ -814,7 +838,7 @@ impl Broker {
                     reply.result.map_err(host_failure)?;
                     return Ok(reply.activity);
                 }
-                _ => return Err(Crash("unexpected plugin host response".into()).into()),
+                _ => return Err(Crash::answered("unexpected plugin host response").into()),
             }
         }
     }
@@ -929,6 +953,7 @@ pub fn run(
         room: None,
         latest_seen: Cell::new(None),
         revocations: crate::market::client::revocations_for(&paths)?,
+        origin: install::OriginWatch::default(),
     };
     run_session(host, dir, common, log_dir, |_| {}, None)
 }
@@ -1073,18 +1098,37 @@ enum Exit {
     Crashed(anyhow::Error),
 }
 
-/// Whether the runtime was told to stop from outside, as a logout or `kill` does. The plugin
-/// cannot do this itself: its sandbox shows it no process outside.
+/// Whether `program` was told to stop from outside, as a logout or `kill` does: by SIGHUP, SIGINT
+/// or SIGTERM. When such a signal reaches the runtime inside the sandbox and not bwrap itself,
+/// bwrap exits with 128 + the signal. SIGKILL stays a crash in both forms: the kernel also sends
+/// it when the plugin uses up the memory.
+///
+/// Ask only about a process that died without an answer (`Crash::died`). A plugin cannot cause
+/// one of these ends: its component may import nothing that exits or signals (the runtime refuses
+/// WASI), a trap or a limit is an answer, and the runtime's own exit codes are 0, 1 and, for a
+/// panic, 101. An abort or a fault is another signal.
 #[cfg(unix)]
-fn told_to_stop(status: &ExitStatus) -> bool {
+fn told_to_stop(program: &OsStr, status: &ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt as _;
-    // SIGHUP, SIGINT and SIGTERM.
-    matches!(status.signal(), Some(1 | 2 | 15))
+    let bwrap = Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == "bwrap");
+    let signal = status
+        .signal()
+        .or_else(|| status.code().filter(|_| bwrap).map(|code| code - 128));
+    matches!(signal, Some(1 | 2 | 15))
 }
 
 #[cfg(not(unix))]
-fn told_to_stop(_status: &ExitStatus) -> bool {
+fn told_to_stop(_program: &OsStr, _status: &ExitStatus) -> bool {
     false
+}
+
+/// Whether a session that ended with `error` counts as a crash of the plugin.
+fn is_crash(error: &anyhow::Error, program: &OsStr, status: &ExitStatus) -> bool {
+    error
+        .downcast_ref::<Crash>()
+        .is_some_and(|crash| !(crash.died && told_to_stop(program, status)))
 }
 
 /// An error as one bounded line without control characters. The runtime chose part of it.
@@ -1097,19 +1141,20 @@ fn crash_reason(error: &anyhow::Error) -> String {
 }
 
 /// Run the plugin until it ends. A crash is answered with a restart, at most `MAX_RESTARTS`
-/// times within `RESTART_WINDOW`, and then with quarantine. A normal end, a stop from outside
-/// and a crash after a revocation never restart. Closing the app ends this thread and, through
+/// times within `RESTART_WINDOW`, and then with quarantine. `relaunch` repeats the launch checks
+/// before each restart, and its error ends the run. A normal end, a stop from outside and a crash
+/// after a revocation never restart. Closing the app ends this thread and, through
 /// bwrap's `--die-with-parent`, the runtime.
 fn supervise(
     broker: &mut Broker,
-    command: &mut Command,
-    component_path: &Path,
+    mut launch: RuntimeLaunch,
+    mut relaunch: impl FnMut(&mut Broker) -> Result<RuntimeLaunch>,
     report: &mut impl FnMut(RuntimeNotice),
 ) -> Result<()> {
     let id = broker.common.manifest.id.clone();
     let mut restarts = Restarts::default();
     loop {
-        let error = match run_process(broker, command, component_path, report)? {
+        let error = match run_process(broker, &mut launch, report)? {
             Exit::Clean => return Ok(()),
             Exit::Crashed(error) => error,
         };
@@ -1130,6 +1175,8 @@ fn supervise(
                  {reason}"
             );
         }
+        launch = relaunch(broker)
+            .with_context(|| format!("plugin {id} crashed and was not restarted ({reason})"))?;
         eprintln!("plugin {id} crashed and is restarted: {reason}");
         broker
             .log
@@ -1141,10 +1188,10 @@ fn supervise(
 /// Start one runtime process and drive it from load to shutdown.
 fn run_process(
     broker: &mut Broker,
-    command: &mut Command,
-    component_path: &Path,
+    launch: &mut RuntimeLaunch,
     report: &mut impl FnMut(RuntimeNotice),
 ) -> Result<Exit> {
+    let command = &mut launch.command;
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1162,7 +1209,7 @@ fn run_process(
             return Err(error).context("starting plugin stderr reader");
         }
     };
-    let mut session = broker.session(&mut input, &mut output, component_path.to_owned());
+    let mut session = broker.session(&mut input, &mut output, launch.component_path.clone());
     drop(output);
     drop(input);
     if session.is_err() {
@@ -1191,11 +1238,49 @@ fn run_process(
             ensure!(status.success(), "plugin host exited unsuccessfully");
             Ok(Exit::Clean)
         }
-        Err(error) if error.is::<Crash>() && !sandbox_failed && !told_to_stop(&status) => {
+        Err(error)
+            if !sandbox_failed && is_crash(&error, launch.command.get_program(), &status) =>
+        {
             Ok(Exit::Crashed(error))
         }
         Err(error) => Err(error),
     }
+}
+
+/// A package that passed the launch checks.
+struct Checked {
+    /// The canonical package folder.
+    dir: PathBuf,
+    component: PathBuf,
+    verified: bool,
+}
+
+/// What must hold before every start of the runtime, restarts included: the plugin is not on the
+/// revocation list found now, and its module and origin on disk are still those of the manifest.
+fn check_launch(
+    common: &mut CommonCapabilities,
+    dir: &Path,
+    load: impl FnOnce(&Paths) -> Result<Option<Revocations>>,
+) -> Result<Checked> {
+    let manifest = &common.manifest;
+    common.revocations =
+        revocations_before_launch(&common.paths, manifest, common.revocations.take(), load)?;
+    roomia_plugin_log::check_id(&manifest.id)?;
+    let dir = roomia_core::platform::os::fs::canonicalize(dir)?;
+    let component = verified_component(&dir, manifest)?;
+    let pin = install::read_pin(&dir, manifest)?;
+    ensure!(
+        pin.as_ref()
+            .map_or(manifest::LEGACY_ORIGIN, |pin| pin.origin.as_str())
+            == manifest.origin(),
+        "plugin {} changed origin on disk",
+        manifest.id
+    );
+    Ok(Checked {
+        dir,
+        component,
+        verified: pin.is_some_and(|pin| pin.verified),
+    })
 }
 
 fn run_session(
@@ -1206,29 +1291,10 @@ fn run_session(
     mut report: impl FnMut(RuntimeNotice),
     approver: Option<Arc<dyn Approver>>,
 ) -> Result<()> {
+    let load = crate::market::client::revocations_for;
+    let checked = check_launch(&mut common, dir, load)?;
+    let launch = runtime_launch(host, &checked.dir, checked.component)?;
     let manifest = &common.manifest;
-    common.revocations = revocations_before_launch(
-        &common.paths,
-        manifest,
-        common.revocations.take(),
-        crate::market::client::revocations_for,
-    )?;
-    roomia_plugin_log::check_id(&manifest.id)?;
-    let dir = roomia_core::platform::os::fs::canonicalize(dir)?;
-    let path = verified_component(&dir, manifest)?;
-    let pin = install::read_pin(&dir, manifest)?;
-    ensure!(
-        pin.as_ref()
-            .map_or(manifest::LEGACY_ORIGIN, |pin| pin.origin.as_str())
-            == manifest.origin(),
-        "plugin {} changed origin on disk",
-        manifest.id
-    );
-    let verified = pin.is_some_and(|pin| pin.verified);
-    let RuntimeLaunch {
-        mut command,
-        component_path,
-    } = runtime_launch(host, &dir, path)?;
     fs::create_dir_all(log_dir)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -1253,7 +1319,7 @@ fn run_session(
     )?;
     let mut broker = Broker {
         common,
-        approvals: Approvals::new(verified, approver),
+        approvals: Approvals::new(checked.verified, approver),
         settings_error: None,
         log,
         net: net::Client::default(),
@@ -1263,7 +1329,12 @@ fn run_session(
         loaded: false,
     };
     broker.refresh_settings();
-    let result = supervise(&mut broker, &mut command, &component_path, &mut report);
+    let relaunch = |broker: &mut Broker| {
+        let checked = check_launch(&mut broker.common, dir, load)?;
+        broker.approvals.set_verified(checked.verified);
+        runtime_launch(host, &checked.dir, checked.component)
+    };
+    let result = supervise(&mut broker, launch, relaunch, &mut report);
     let closed = broker.log.close();
     result?;
     closed?;
@@ -1360,6 +1431,7 @@ mod tests {
                 room: None,
                 latest_seen: Cell::new(None),
                 revocations: None,
+                origin: install::OriginWatch::default(),
             },
             approvals: Approvals::new(true, None),
             settings_error: None,
@@ -1375,12 +1447,30 @@ mod tests {
     /// Supervise a shell script in place of the runtime. Returns how often it was started.
     #[cfg(unix)]
     fn supervised(broker: &mut Broker, dir: &Path, body: &str) -> (Result<()>, usize) {
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(format!("echo start >> starts\n{body}"))
-            .current_dir(dir);
-        let result = supervise(broker, &mut command, Path::new("plugin.wasm"), &mut |_| {});
+        supervised_with(broker, dir, body, |_| Ok(()))
+    }
+
+    /// `supervised` with `check` before each restart.
+    #[cfg(unix)]
+    fn supervised_with(
+        broker: &mut Broker,
+        dir: &Path,
+        body: &str,
+        mut check: impl FnMut(&mut Broker) -> Result<()>,
+    ) -> (Result<()>, usize) {
+        let launch = || {
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!("echo start >> starts\n{body}"))
+                .current_dir(dir);
+            RuntimeLaunch {
+                command,
+                component_path: "plugin.wasm".into(),
+            }
+        };
+        let relaunch = |broker: &mut Broker| check(broker).map(|()| launch());
+        let result = supervise(broker, launch(), relaunch, &mut |_| {});
         let starts = fs::read_to_string(dir.join("starts")).unwrap();
         (result, starts.lines().count())
     }
@@ -1498,6 +1588,178 @@ mod tests {
             assert_eq!(grant_count(dir.path()), 2, "{body}");
             broker.log.close().unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_bwrap_reports_a_stop_from_outside_by_its_exit_code() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let exit = |code: i32| ExitStatus::from_raw(code << 8);
+        let bwrap = OsStr::new("/usr/bin/bwrap");
+        let other = OsStr::new("/usr/bin/roomia-plugin-host");
+        for signal in [1, 2, 15] {
+            assert!(told_to_stop(bwrap, &ExitStatus::from_raw(signal)));
+            assert!(told_to_stop(other, &ExitStatus::from_raw(signal)));
+            assert!(told_to_stop(bwrap, &exit(128 + signal)));
+            assert!(!told_to_stop(other, &exit(128 + signal)));
+            assert!(!told_to_stop(bwrap, &exit(signal)));
+        }
+        // The runtime's own codes, an abort, SIGKILL and a fault.
+        for code in [0, 1, 101, 134, 137, 139] {
+            assert!(!told_to_stop(bwrap, &exit(code)), "{code}");
+        }
+        assert!(!told_to_stop(bwrap, &ExitStatus::from_raw(9)));
+    }
+
+    /// A trap or a broken frame comes from a runtime that is still there, so no exit status
+    /// afterwards turns it into a stop from outside.
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_that_traps_or_breaks_the_protocol_crashed_whatever_the_exit_status() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let bwrap = OsStr::new("bwrap");
+        let mut truncated = Vec::new();
+        write_frame(&mut truncated, &Response::Loaded(Ok(Activity::default()))).unwrap();
+        truncated.pop();
+        for status in [143 << 8, 15].map(ExitStatus::from_raw) {
+            for error in [
+                host_failure(HostError::Trap("unreachable".into())),
+                host_failure(HostError::Limit(frames::Limit::Fuel)),
+                receive(&mut [1, 0, 0, 0, 0xff].as_slice()).unwrap_err(),
+            ] {
+                assert!(is_crash(&error, bwrap, &status), "{error}");
+            }
+            for input in [&[][..], &truncated] {
+                let error = receive(&mut &*input).unwrap_err().context("stderr");
+                assert!(!is_crash(&error, bwrap, &status), "{error:#}");
+                assert!(is_crash(&error, bwrap, &ExitStatus::from_raw(137 << 8)));
+            }
+            let answer = host_failure(HostError::Guest("no room".into()));
+            assert!(!is_crash(&answer, bwrap, &status));
+        }
+    }
+
+    /// `hello` as it is on disk after an install, with `manifest()` as its manifest.
+    #[cfg(unix)]
+    fn package(dir: &Path, common: &mut CommonCapabilities) -> PathBuf {
+        let package = dir.join("package");
+        fs::create_dir(&package).unwrap();
+        let module = b"module";
+        fs::write(package.join("plugin.wasm"), module).unwrap();
+        common.manifest.module = Some("plugin.wasm".into());
+        common.manifest.module_sha256 = Some(sha256_hex(module));
+        package
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_repeats_the_launch_checks_and_stops_when_one_fails() {
+        for (broken, reason) in [
+            ("nothing", "quarantined"),
+            ("module", "module SHA-256 mismatch"),
+            ("origin", "changed origin on disk"),
+            ("revoked", "does not load: withdrawn"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut broker = broker(dir.path());
+            let package = package(dir.path(), &mut broker.common);
+            check_launch(&mut broker.common, &package, |_| Ok(None)).unwrap();
+            match broken {
+                "module" => fs::write(package.join("plugin.wasm"), b"other").unwrap(),
+                "origin" => {
+                    let hash = broker.common.manifest.module_sha256.as_ref().unwrap();
+                    let commit = "a".repeat(40);
+                    let origin = format!("folder-{}", "b".repeat(64));
+                    let pin = format!(
+                        "commit = '{commit}'\nmodule_sha256 = '{hash}'\norigin = '{origin}'\n"
+                    );
+                    fs::write(package.join(".roomia-pin.toml"), pin).unwrap();
+                }
+                _ => {}
+            }
+            let (result, starts) =
+                supervised_with(&mut broker, dir.path(), "exit 3", |broker: &mut Broker| {
+                    let load =
+                        |_: &Paths| Ok((broken == "revoked").then(|| revoked_index(dir.path())));
+                    check_launch(&mut broker.common, &package, load).map(drop)
+                });
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains(reason), "{broken}: {error}");
+            let restarts = if broken == "nothing" { MAX_RESTARTS } else { 0 };
+            assert_eq!(starts, 1 + restarts, "{broken}");
+            broker.log.close().unwrap();
+        }
+    }
+
+    /// The real sandbox around a script in place of the runtime. `None` where it cannot start.
+    #[cfg(target_os = "linux")]
+    fn sandboxed(body: &str, after_exit: impl Fn(&Path)) -> Option<(String, usize, usize)> {
+        let bwrap = roomia_core::platform::linux::find_bwrap()?;
+        let works = Command::new(bwrap)
+            .args(["--unshare-all", "--ro-bind", "/", "/", "true"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !works {
+            eprintln!("skipped: bwrap cannot start here");
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let Broker {
+            mut common, log, ..
+        } = broker(dir.path());
+        log.close().unwrap();
+        let package = package(dir.path(), &mut common);
+        // The grants belong to the module hash.
+        Grants::update(&common.grants.path, |grants| {
+            grants.grant(&common.manifest, "timer", By::Terminal, Utc::now())
+        })
+        .unwrap();
+        common.grants.refresh().unwrap();
+        let host = dir.path().join("host");
+        // Written by another process: a test that forks meanwhile would inherit a file open for
+        // writing here, and running it would fail with ETXTBSY.
+        let write = r#"printf '%s\n' '#!/usr/bin/sh' 'echo ran >&2' "$1" > "$2" && chmod 755 "$2""#;
+        let written = Command::new("/bin/sh")
+            .args(["-c", write, "sh", body])
+            .arg(&host)
+            .status()
+            .unwrap();
+        assert!(written.success());
+        let mut starts = 0;
+        let report = |_| {
+            starts += 1;
+            after_exit(&package);
+        };
+        let logs = dir.path().join("run-log");
+        let error = run_session(&host, &package, common, &logs, report, None).unwrap_err();
+        Some((format!("{error:#}"), starts, grant_count(dir.path())))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_from_outside_to_the_sandboxed_runtime_is_not_a_crash() {
+        // Not HUP and INT: a test started in the background may inherit them as ignored.
+        for (signal, expected_starts) in [("TERM", 1), ("KILL", 1 + MAX_RESTARTS)] {
+            let Some((error, starts, grants)) = sandboxed(&format!("kill -{signal} $$"), |_| {})
+            else {
+                return;
+            };
+            assert_eq!(starts, expected_starts, "{signal}: {error}");
+            assert_eq!(grants == 0, signal == "KILL", "{signal}: {error}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_module_changed_while_the_plugin_ran_is_not_started_again() {
+        let change = |package: &Path| fs::write(package.join("plugin.wasm"), b"other").unwrap();
+        let Some((error, starts, grants)) = sandboxed("exit 3", change) else {
+            return;
+        };
+        assert!(error.contains("was not restarted"), "{error}");
+        assert!(error.contains("module SHA-256 mismatch"), "{error}");
+        assert_eq!(starts, 1);
+        assert!(grants > 0);
     }
 
     #[test]

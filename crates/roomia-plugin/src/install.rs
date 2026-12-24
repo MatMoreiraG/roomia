@@ -2,6 +2,7 @@
 
 use roomia_core::platform::os::fs::FileLock as _;
 use std::{
+    cell::RefCell,
     collections::BTreeSet,
     ffi::OsStr,
     fs::{self, File, OpenOptions},
@@ -28,8 +29,10 @@ const PIN: &str = ".roomia-pin.toml";
 const ADOPT_MARKER: &str = ".adopt-origin.toml";
 const ADOPT_MARKER_MAX_BYTES: usize = 16 * 1024;
 const ADOPT_STAGE_PREFIX: &str = ".adopt-stage-";
-/// What `tempfile` puts before the names of the install stages, trash folders and new markers.
-const TEMP_PREFIX: &str = ".tmp";
+/// Names of the install stages, trash folders and new markers. Only a holder of the install lock
+/// uses it. On macOS and Windows the config folder is the plugins folder, and there the writers of
+/// grants, settings and quotas keep their own `.tmp*` files without that lock.
+const LOCKED_TEMP_PREFIX: &str = ".install-tmp-";
 pub(crate) const BLOCK: usize = 512;
 pub(crate) const MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_FILES: usize = 1024;
@@ -472,7 +475,7 @@ impl Package {
             Err(error) => return Err(error.into()),
         }
         let destination = id_dir.join(&self.manifest.version);
-        let stage = tempfile::tempdir_in(&paths.plugins)?;
+        let stage = locked_temp().tempdir_in(&paths.plugins)?;
         let payload = stage.path().join("package");
         fs::create_dir(&payload)?;
         copy_tree(
@@ -537,6 +540,14 @@ pub fn install_lock(plugins: &Path) -> Result<File> {
     Ok(lock)
 }
 
+/// For a temporary entry of the plugins folder, made while holding the install lock. The next
+/// holder deletes what a crash left (`sweep_leftovers`).
+fn locked_temp() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(LOCKED_TEMP_PREFIX);
+    builder
+}
+
 pub(crate) fn read_lock(plugins: &Path) -> Result<Option<File>> {
     match File::open(plugins.join(".install.lock")) {
         Ok(lock) => {
@@ -561,23 +572,106 @@ pub fn installed_versions(dir: &Path) -> Result<Vec<semver::Version>> {
     Ok(versions)
 }
 
-/// Whether the origin of `manifest` is replaced: an installed version of the plugin has another
-/// one, as after an adoption, or an unfinished adoption moves its state away. Takes no lock: the
-/// broker asks while it holds the grants file, which an adoption waits for while it holds the
-/// install lock.
-pub(crate) fn origin_replaced(plugins: &Path, manifest: &Manifest) -> bool {
-    // The marker first: an adoption removes it only after the new version is in place, so one
-    // that finishes between the two reads is still seen.
-    if being_adopted(plugins, manifest) {
-        return true;
+/// What changes whenever a file or the entries of a folder do: device and inode, and the change
+/// time in seconds and nanoseconds, which no program can set.
+type Stamp = ((u64, u64), (i64, i64));
+
+/// `None` when there is nothing to stamp, and always on systems without such a change time.
+fn stamp(path: &Path) -> Option<Stamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(path).ok()?;
+        Some(((meta.dev(), meta.ino()), (meta.ctime(), meta.ctime_nsec())))
     }
-    let dir = plugins.join(&manifest.id);
-    installed_versions(&dir).is_ok_and(|versions| {
-        versions.iter().any(|version| {
-            read_previous(&dir.join(version.to_string()), &manifest.id, version)
-                .is_ok_and(|installed| installed.origin != manifest.origin)
-        })
-    })
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// A file changed less than this before it was read can change again within the same tick of the
+/// file system's clock and keep its stamp. Two seconds is the coarsest tick in use (FAT).
+const STAMP_SETTLE_SECS: i64 = 2;
+
+/// The last complete scan of the installed versions of one plugin.
+#[derive(Debug)]
+struct OriginScan {
+    /// The plugin's folder, and the manifest and pin of each version, as they were before the scan.
+    stamps: Vec<(PathBuf, Option<Stamp>)>,
+    replaced: bool,
+}
+
+/// Tells a broker whether the origin of its plugin is replaced. It asks on every import and every
+/// 100 ms of a fetch, so the manifests are parsed again only after one of them, a pin or the
+/// plugin's folder changed.
+#[derive(Debug, Default)]
+pub(crate) struct OriginWatch {
+    last: RefCell<Option<OriginScan>>,
+    #[cfg(test)]
+    scans: std::cell::Cell<usize>,
+}
+
+impl OriginWatch {
+    /// Whether an installed version of the plugin has another origin than `manifest`, as after an
+    /// adoption, or an unfinished adoption moves its state away. Always ask with the same plugin.
+    /// Takes no lock: the broker asks while it holds the grants file, which an adoption waits for
+    /// while it holds the install lock.
+    pub(crate) fn replaced(&self, plugins: &Path, manifest: &Manifest) -> bool {
+        self.replaced_at(plugins, manifest, Utc::now().timestamp())
+    }
+
+    fn replaced_at(&self, plugins: &Path, manifest: &Manifest, now: i64) -> bool {
+        // The marker first, and always from disk: an adoption removes it only after the new
+        // version is in place, so one that finishes between the two reads is still seen.
+        if being_adopted(plugins, manifest) {
+            return true;
+        }
+        if let Some(last) = &*self.last.borrow()
+            && last.stamps.iter().all(|(path, old)| stamp(path) == *old)
+        {
+            return last.replaced;
+        }
+        #[cfg(test)]
+        self.scans.set(self.scans.get() + 1);
+        let (replaced, scan) = scan_origins(&plugins.join(&manifest.id), manifest, now);
+        self.last.replace(scan);
+        replaced
+    }
+}
+
+/// Compare the origin of every version in `dir` with that of `manifest`. The scan is returned only
+/// if it can stand for a later one: everything was readable and nothing changed just before.
+fn scan_origins(dir: &Path, manifest: &Manifest, now: i64) -> (bool, Option<OriginScan>) {
+    // Each stamp is taken before its file is read, so a change in between shows next time.
+    let folder = stamp(dir);
+    let mut stamps = vec![(dir.to_owned(), folder)];
+    let Ok(versions) = installed_versions(dir) else {
+        return (false, None);
+    };
+    let mut replaced = false;
+    let mut reliable = folder.is_some();
+    for version in versions {
+        let dir = dir.join(version.to_string());
+        for name in [manifest::FILE_NAME, PIN] {
+            let path = dir.join(name);
+            let stamp = stamp(&path);
+            stamps.push((path, stamp));
+        }
+        match read_previous(&dir, &manifest.id, &version) {
+            Ok(installed) => replaced |= installed.origin != manifest.origin,
+            Err(_) => reliable = false,
+        }
+    }
+    reliable &= stamps
+        .iter()
+        .filter_map(|(_, stamp)| *stamp)
+        .all(|(_, (changed, _))| changed < now - STAMP_SETTLE_SECS);
+    (
+        replaced,
+        reliable.then_some(OriginScan { stamps, replaced }),
+    )
 }
 
 /// Whether the adoption marker moves the state of `manifest`. One that is there but cannot be
@@ -804,7 +898,7 @@ fn remove_inner(paths: &Paths, id: &str, shown: Option<&RemovalPlan>) -> Result<
         }
     }
 
-    let trash = tempfile::tempdir_in(&paths.plugins)?;
+    let trash = locked_temp().tempdir_in(&paths.plugins)?;
     let removed = trash.path().join("package");
     fs::rename(&plan.plugin_dir, &removed)?;
     make_removable(&removed)?;
@@ -1204,7 +1298,7 @@ fn write_adopt_marker(paths: &Paths, marker: &AdoptMarker) -> Result<()> {
         ));
     }
     let path = paths.plugins.join(ADOPT_MARKER);
-    let mut temp = NamedTempFile::new_in(&paths.plugins)?;
+    let mut temp = locked_temp().tempfile_in(&paths.plugins)?;
     temp.write_all(doc.to_string().as_bytes())?;
     temp.as_file().sync_all()?;
     temp.persist(&path)
@@ -1361,6 +1455,7 @@ fn recover_adoption_locked(paths: &Paths) -> Result<bool> {
 
 /// Delete the stage and trash folders and the temporary files that a crash left in the plugins
 /// folder. Whoever makes one holds the install lock, as the caller does, so none is in use.
+/// Other temporary files there may be in use (`LOCKED_TEMP_PREFIX`) and stay.
 /// Best effort: what cannot be deleted now is tried again by the next command.
 fn sweep_leftovers(plugins: &Path) {
     let Ok(entries) = fs::read_dir(plugins) else {
@@ -1368,7 +1463,7 @@ fn sweep_leftovers(plugins: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let leftover = [TEMP_PREFIX, ADOPT_STAGE_PREFIX]
+        let leftover = [LOCKED_TEMP_PREFIX, ADOPT_STAGE_PREFIX]
             .iter()
             .any(|prefix| name.as_encoded_bytes().starts_with(prefix.as_bytes()));
         if !leftover {
@@ -1537,7 +1632,7 @@ fn execute_adoption_steps(
         let staged_dir = paths.plugins.join(&p.staged);
         if payload.try_exists()? {
             let existing_versions = installed_versions(&id_dir)?;
-            let trash = tempfile::tempdir_in(&paths.plugins)?;
+            let trash = locked_temp().tempdir_in(&paths.plugins)?;
             let mut moved_old = Vec::new();
             for ver in existing_versions {
                 let src = id_dir.join(ver.to_string());
@@ -3184,14 +3279,14 @@ pub(crate) mod tests {
         let source = folder()?;
         let temp = tempfile::tempdir()?;
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
-        for stage in [".tmpAbC123", ".adopt-stage-AbC123"] {
+        for stage in [".install-tmp-AbC123", ".adopt-stage-AbC123"] {
             let assets = paths.plugins.join(stage).join("package/assets");
             fs::create_dir_all(&assets)?;
             fs::write(assets.join("greeting.txt"), "hello")?;
             // A stage is frozen before it is renamed into place.
             freeze_children(&paths.plugins.join(stage))?;
         }
-        fs::write(paths.plugins.join(".tmpDeF456"), "schema = 1\n")?;
+        fs::write(paths.plugins.join(".install-tmp-DeF456"), "schema = 1\n")?;
         assert_eq!(leftovers(&paths)?.len(), 3);
 
         Package::open(source.path().as_os_str())?
@@ -3200,6 +3295,30 @@ pub(crate) mod tests {
             .unwrap();
         assert!(leftovers(&paths)?.is_empty());
         assert_eq!(list(&paths)?.plugins.len(), 1);
+        Ok(())
+    }
+
+    /// On macOS and Windows grants, settings and quotas are written in the plugins folder.
+    #[test]
+    fn a_sweep_leaves_the_temporary_files_of_writers_without_the_install_lock() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(temp.path(), temp.path());
+        assert_eq!(paths.plugins, paths.config);
+        fs::create_dir_all(&paths.config)?;
+        let mut writing = NamedTempFile::new_in(&paths.config)?;
+        writing.write_all(b"interval = 5\n")?;
+
+        Package::open(source.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        remove(&paths, "hello")?;
+
+        let settings = paths.config.join("hello.toml");
+        writing.persist(&settings)?;
+        assert_eq!(fs::read_to_string(settings)?, "interval = 5\n");
+        assert!(leftovers(&paths)?.is_empty());
         Ok(())
     }
 
@@ -3382,6 +3501,76 @@ pub(crate) mod tests {
         assert!(matches!(read(), Err(broker::CommonError::Denied)));
         fs::remove_dir(&marker)?;
         assert!(read().is_ok());
+        Ok(())
+    }
+
+    /// Far enough from every change for a scan to be kept.
+    fn settled() -> i64 {
+        Utc::now().timestamp() + 60
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_plugin_is_scanned_once_and_a_replaced_origin_is_seen_at_once() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (_, old) = broker::installed(&paths.plugins, "hello")?;
+        let watch = OriginWatch::default();
+        for _ in 0..5 {
+            assert!(!watch.replaced_at(&paths.plugins, &old, settled()));
+        }
+        assert_eq!(watch.scans.get(), 1);
+
+        let InstallOutcome::NeedsAdoption(adoption) =
+            Package::open(fixture.second.path().as_os_str())?.install(paths, By::Terminal, &[])?
+        else {
+            bail!("expected adoption request");
+        };
+        // The marker counts although the version folders are still the ones scanned.
+        adoption.adopt_with_permissions_inner(paths, By::Terminal, &[], Some(StopAfter::Marker))?;
+        assert!(watch.replaced_at(&paths.plugins, &old, settled()));
+        assert_eq!(watch.scans.get(), 1);
+        // The adoption is finished and its marker gone: the new version counts.
+        list(paths)?;
+        assert!(!paths.plugins.join(ADOPT_MARKER).exists());
+        assert!(watch.replaced_at(&paths.plugins, &old, settled()));
+        assert_eq!(watch.scans.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pin_changed_in_place_is_seen() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (dir, old) = broker::installed(&paths.plugins, "hello")?;
+        let watch = OriginWatch::default();
+        assert!(!watch.replaced_at(&paths.plugins, &old, settled()));
+        let pin = dir.join(PIN);
+        let other = fs::read_to_string(&pin)?.replace(&old.origin, manifest::LEGACY_ORIGIN);
+        set_readonly(&pin, false)?;
+        fs::write(&pin, other)?;
+        assert!(watch.replaced_at(&paths.plugins, &old, settled()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_scan_right_after_a_change_or_with_an_unreadable_version_is_not_kept() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (dir, old) = broker::installed(&paths.plugins, "hello")?;
+        let fresh = OriginWatch::default();
+        for _ in 0..2 {
+            assert!(!fresh.replaced(&paths.plugins, &old));
+        }
+        assert_eq!(fresh.scans.get(), 2);
+
+        let broken = dir.with_file_name("0.0.1");
+        fs::create_dir(&broken)?;
+        let watch = OriginWatch::default();
+        for _ in 0..2 {
+            assert!(!watch.replaced_at(&paths.plugins, &old, settled()));
+        }
+        assert_eq!(watch.scans.get(), 2);
         Ok(())
     }
 
