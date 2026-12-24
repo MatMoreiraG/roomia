@@ -860,7 +860,7 @@ impl Worktree {
     }
 
     /// The room commit the job started from.
-    fn from_room(&self) -> &str {
+    fn room_start(&self) -> &str {
         self.room_base.as_ref().unwrap_or(&self.base)
     }
 
@@ -902,7 +902,7 @@ impl Worktree {
             "the sealed job commit changed before its patch was replayed"
         );
         ensure!(
-            is_ancestor(&self.project, self.from_room(), onto)?,
+            is_ancestor(&self.project, self.room_start(), onto)?,
             "the room branch moved away from the job's starting commit"
         );
         // The private Git directory reads the project's commits too, and no attributes file of
@@ -1718,7 +1718,7 @@ impl Worktree {
             ],
         )?;
         ensure!(
-            is_ancestor(project, self.from_room(), &current)?,
+            is_ancestor(project, self.room_start(), &current)?,
             "the room branch moved away from the job's starting commit"
         );
         if head == self.base || head == current {
@@ -2094,7 +2094,7 @@ impl Worktree {
             // the job's starting commit would bring dropped room commits back, so that counts
             // as moved, and so does one that no longer holds a parent's work.
             Candidate::FastForward(sha) => {
-                if !is_ancestor(project, self.from_room(), &current)?
+                if !is_ancestor(project, self.room_start(), &current)?
                     || !is_ancestor(project, &current, sha)?
                     || !self.unlanded_parents(&current)?.is_empty()
                 {
@@ -3816,7 +3816,7 @@ pub(crate) fn pin_parents(
         let found = (|| -> Result<Vec<Parent>> {
             // Its commit would bring back room commits that were dropped since, and cannot land.
             ensure!(
-                is_ancestor(&project, worktree.from_room(), &head)?,
+                is_ancestor(&project, worktree.room_start(), &head)?,
                 "the room branch moved away from its starting commit"
             );
             let this = Parent {
@@ -7132,7 +7132,7 @@ mod tests {
         let child = Worktree::create_with(&room, "child", None, &parents)?;
         assert_eq!(fs::read_to_string(child.path.join("seed"))?, "parent");
         assert!(child.path.join("room.rs").is_file());
-        assert_eq!(child.from_room(), current);
+        assert_eq!(child.room_start(), current);
         fs::write(child.path.join("child.rs"), "child")?;
         let head = child.seal("child", &[".".into()])?;
         assert_eq!(child.sealed_paths(&head)?, [PathBuf::from("child.rs")]);

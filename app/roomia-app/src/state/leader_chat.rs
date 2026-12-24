@@ -1,10 +1,7 @@
 //! Data behind the chat view of a leader pane: which view a pane shows, and the bounded reader
 //! of the leader's own Claude Code transcript. Plain blocking code with no UI types.
 
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{fs, io, path::PathBuf};
 
 use roomia_core::{
     chat::{ChatItem, ChatKind, ChatParseState, transcript::read_transcript},
@@ -66,10 +63,6 @@ impl TranscriptTail {
             started: false,
             parse: ChatParseState::new(LEADER_JOB),
         }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Reads what was appended since the last call. The items of one call are bounded as the
@@ -165,7 +158,7 @@ mod tests {
             .collect()
     }
 
-    fn append(path: &Path, text: &str) {
+    fn append(path: &std::path::Path, text: &str) {
         OpenOptions::new()
             .append(true)
             .open(path)
