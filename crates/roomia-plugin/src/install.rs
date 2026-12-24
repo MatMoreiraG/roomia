@@ -3331,8 +3331,10 @@ pub(crate) mod tests {
             let (_, old) = broker::installed(&paths.plugins, "hello")?;
             let (_, stale) = broker::installed(&paths.plugins, "hello")?;
             let mut running = broker::CommonCapabilities::open(paths, old, None)?;
-            let InstallOutcome::NeedsAdoption(adoption) =
-                Package::open(fixture.second.path().as_os_str())?.install(paths, By::Terminal, &[])?
+            let InstallOutcome::NeedsAdoption(adoption) = Package::open(
+                fixture.second.path().as_os_str(),
+            )?
+            .install(paths, By::Terminal, &[])?
             else {
                 bail!("expected adoption request");
             };

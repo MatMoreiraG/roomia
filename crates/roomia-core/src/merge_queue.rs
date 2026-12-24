@@ -1320,7 +1320,10 @@ fn finish(
         .clone()
         .filter(|_| {
             outcome.state.landed()
-                || matches!(outcome.state, MergeState::TestsFailed | MergeState::Conflict)
+                || matches!(
+                    outcome.state,
+                    MergeState::TestsFailed | MergeState::Conflict
+                )
         })
         .and_then(|run| match RoomPolicy::load(cancel.room) {
             Ok(policy) => Some((policy.check, run)),

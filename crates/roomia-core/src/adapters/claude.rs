@@ -1079,7 +1079,10 @@ mod tests {
         };
         let cmd = Claude(config).headless_cmd(&room, &SessionRun::default(), "prompt", None, true);
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
-        assert!(args.windows(2).any(|pair| pair == ["--worker", "--routing"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--worker", "--routing"])
+        );
         Ok(())
     }
 

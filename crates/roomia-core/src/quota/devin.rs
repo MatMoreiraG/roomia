@@ -124,7 +124,11 @@ fn empty_folder(cache: &Path) -> Result<PathBuf> {
             .and_then(|handle| handle.set_permissions(private))
             .with_context(context)?;
     }
-    if fs::read_dir(&folder).with_context(context)?.next().is_some() {
+    if fs::read_dir(&folder)
+        .with_context(context)?
+        .next()
+        .is_some()
+    {
         let aside = cache.join(format!("{FOLDER}-old-{}", new_run_id()));
         fs::rename(&folder, aside).with_context(context)?;
         roomia_platform::fs::create_private_dir(&folder).with_context(context)?;
@@ -578,7 +582,10 @@ mod tests {
         assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
         let aside = moved_aside(&target);
         assert_eq!(aside.len(), 1);
-        assert_eq!(fs::read_to_string(aside[0].join("sub/keep")).unwrap(), "data");
+        assert_eq!(
+            fs::read_to_string(aside[0].join("sub/keep")).unwrap(),
+            "data"
+        );
     }
 
     #[cfg(unix)]

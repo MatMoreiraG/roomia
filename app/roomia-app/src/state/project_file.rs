@@ -416,8 +416,8 @@ pub fn load_preview(root: &Path, relative: &str) -> Result<Preview, String> {
 pub fn load(root: &Path, relative: &str, limits: Limits) -> Result<Loaded, String> {
     let real = open_external::resolve_in(root, relative)?;
     let path = relative.to_owned();
-    let metadata = std::fs::metadata(&real)
-        .map_err(|error| format!("Could not read {relative}: {error}"))?;
+    let metadata =
+        std::fs::metadata(&real).map_err(|error| format!("Could not read {relative}: {error}"))?;
     let bytes = metadata.len();
     let extension = real
         .extension()

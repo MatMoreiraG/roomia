@@ -283,9 +283,11 @@ mod tests {
             fixture(
                 dir,
                 "rollout-test.jsonl",
-                &[json!({"timestamp":"2026-12-01T06:00:00Z","payload":{"rate_limits":{
-                    "primary":{"used_percent":used,"resets_at":"2026-12-01T09:00:00Z"}
-                }}})],
+                &[
+                    json!({"timestamp":"2026-12-01T06:00:00Z","payload":{"rate_limits":{
+                        "primary":{"used_percent":used,"resets_at":"2026-12-01T09:00:00Z"}
+                    }}}),
+                ],
             )?;
             let file = fs::OpenOptions::new()
                 .write(true)

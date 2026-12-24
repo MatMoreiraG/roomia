@@ -4816,7 +4816,10 @@ impl Jobs {
         if job.agent != agent
             || job.account.as_deref() != Some(account)
             || job.config_dir != config_dir
-            || job.worker.as_ref().and_then(|worker| worker.login.as_deref())
+            || job
+                .worker
+                .as_ref()
+                .and_then(|worker| worker.login.as_deref())
                 != config.worker_login()
         {
             job.session = None;

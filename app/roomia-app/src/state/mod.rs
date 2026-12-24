@@ -127,6 +127,7 @@ impl Details {
     }
 
     /// Why the latest read failed.
+    #[cfg(test)]
     pub fn load_error(&self) -> Option<&str> {
         match self {
             Details::Loading => None,
