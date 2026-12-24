@@ -37,7 +37,7 @@ use crate::{
     adapter, admission,
     call_policy::{LandWhenDirty, MergePolicy, OnConflict, ReviewMode, RoomPolicy},
     check::{self, CheckRun, GateOutcome, GateState, Next},
-    jobs::{self, Jobs},
+    jobs::{self, Jobs, ParentState},
     landed_outside::{self, OutsideLanding},
     platform, registry,
     room::{Room, atomic_write},
@@ -46,7 +46,7 @@ use crate::{
     state::{self, UnlockOnDrop},
     test_runner::{self, RunOpts, TestCmd, TestOutcome, TestState},
     trust,
-    workspace::{self, Candidate, LandError, MergeSource, Parent, Worktree},
+    workspace::{self, Candidate, DroppedParent, LandError, MergeSource, Parent, Worktree},
 };
 
 /// The excerpt sent to the leader never exceeds this many characters, whatever
@@ -111,7 +111,8 @@ impl PendingMerge {
     /// Reattaches to the worktree of job `id` and seals it again (crash recovery, and later
     /// `roomia merge retry`). Sealing a sealed worktree only repeats the tamper checks.
     pub(crate) fn load(room: &Room, id: &str) -> Result<Self> {
-        let worktree = Worktree::load(room, id)?;
+        let mut worktree = Worktree::load(room, id)?;
+        worktree.resume_replay()?;
         let paths = Jobs::new(room).declared_paths(id);
         let head = worktree.seal(id, &paths)?;
         Ok(Self::new(worktree, head))
@@ -836,33 +837,47 @@ fn queue_and_run(
     resolve: &ResolveConflict<'_>,
 ) -> Result<MergeOutcome> {
     ensure!(valid_id(id), "invalid job id {id:?}");
-    if (jobs.has_review(id) || RoomPolicy::load(room.path())?.merge.review != ReviewMode::None)
-        && jobs.request_merge_review(id, pending, None)?
-    {
-        return Ok(review_outcome(jobs, id, pending));
-    }
-    let queue = Queue::open(room)?;
-    // A job that changed nothing has nothing to wait for or test (#350). One that left a queue
-    // entry behind goes through the queue, so that its recovery cannot overwrite this outcome.
-    if pending
-        .worktree
-        .sealed_paths(&pending.head)
-        .is_ok_and(|changed| changed.is_empty())
-        && !queue.has_entry(room, id)?
-    {
-        let outcome = finish_unchanged(room, jobs, id, pending, log, cancel);
-        return Ok(finish(jobs, log, pending, cancel, outcome, false));
-    }
-    if !wait_parents(room, jobs, &pending.worktree, log, cancel)? {
-        if let Some(outcome) = jobs.finished_landing(id) {
-            return Ok(outcome);
+    let queue = loop {
+        if (jobs.has_review(id)
+            || !pending.worktree.dropped_parents().is_empty()
+            || RoomPolicy::load(room.path())?.merge.review != ReviewMode::None)
+            && jobs.request_merge_review(id, pending, None)?
+        {
+            return Ok(review_outcome(jobs, id, pending));
         }
-        let outcome = MergeOutcome::new(
-            MergeState::Cancelled,
-            "cancelled while waiting for the job it started from; nothing landed",
-        );
-        return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
-    }
+        let queue = Queue::open(room)?;
+        // A job that changed nothing has nothing to wait for or test (#350). One that left a
+        // queue entry behind goes through the queue, so that its recovery cannot overwrite this
+        // outcome.
+        if pending
+            .worktree
+            .sealed_paths(&pending.head)
+            .is_ok_and(|changed| changed.is_empty())
+            && !queue.has_entry(room, id)?
+        {
+            let outcome = finish_unchanged(room, jobs, id, pending, log, cancel);
+            return Ok(finish(jobs, log, pending, cancel, outcome, false));
+        }
+        match wait_parents(room, jobs, &pending.worktree, log, cancel)? {
+            Parents::Landed => break queue,
+            Parents::Stopped => {
+                if let Some(outcome) = jobs.finished_landing(id) {
+                    return Ok(outcome);
+                }
+                let outcome = MergeOutcome::new(
+                    MergeState::Cancelled,
+                    "cancelled while waiting for the job it started from; nothing landed",
+                );
+                return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
+            }
+            // The replayed commit starts over: the review rule reads it like any sealed head.
+            Parents::Ended { onto, dropped } => {
+                if let Some(outcome) = replay_patch(jobs, id, pending, log, &onto, dropped)? {
+                    return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
+                }
+            }
+        }
+    };
     let pid = process::id();
     let entry = Entry {
         room: EntryRoom::for_room(room)?,
@@ -926,51 +941,152 @@ fn queue_and_run(
     Ok(outcome)
 }
 
+/// How the wait for the jobs a job started from ended.
+enum Parents {
+    /// The room branch holds the pinned commit of each one, or the job has none.
+    Landed,
+    /// The job itself was cancelled or closed.
+    Stopped,
+    /// None of those missing on the room branch will land as the job knew it.
+    Ended {
+        /// The room commit that showed it.
+        onto: String,
+        /// Those that landed nothing; the others landed with other contents.
+        dropped: Vec<DroppedParent>,
+    },
+}
+
 /// Waits until the room branch holds the work of every pending job this one started from (#350),
-/// with the reason in the job's phase. Returns `false` once the job was cancelled or closed. The
-/// job has no queue entry meanwhile, so it holds nobody back. There is no time limit: a parent
-/// that is reviewed, fixed or retried later still lets this job land.
+/// or until each one still missing has ended, with the reason in the job's phase. The job has no
+/// queue entry meanwhile, so it holds nobody back. There is no time limit: a parent that is
+/// blocked or parked can still be fixed or retried.
 fn wait_parents(
     room: &Room,
     jobs: &Jobs,
     worktree: &Worktree,
     log: &MergeLog,
     cancel: &Cancel<'_>,
-) -> Result<bool> {
-    if worktree.parents().is_empty() {
-        return Ok(true);
+) -> Result<Parents> {
+    let parents = worktree.parents();
+    if parents.is_empty() {
+        return Ok(Parents::Landed);
     }
+    let target = worktree.merge_source().target;
     let mut seen: Option<String> = None;
-    let mut missing: Option<Parent> = None;
+    let mut missing: Vec<Parent> = Vec::new();
     let mut shown: Option<String> = None;
     loop {
         if cancel.requested() || jobs::closed_record(cancel.room, cancel.id) {
-            return Ok(false);
+            return Ok(Parents::Stopped);
         }
+        // Read before the branch: a landing moves the branch first and is recorded after, so the
+        // head read next holds the work of every parent recorded as landed here.
+        let states: Vec<(&Parent, ParentState)> = parents
+            .iter()
+            .map(|parent| (parent, jobs.parent_state(parent)))
+            .collect();
         let head = project_head(room)?;
         if seen.as_ref() != Some(&head) {
             missing = worktree
                 .unlanded_parents(&head)?
-                .first()
-                .map(|parent| (*parent).clone());
-            seen = Some(head);
+                .into_iter()
+                .cloned()
+                .collect();
+            seen = Some(head.clone());
         }
-        let Some(parent) = &missing else {
+        if missing.is_empty() {
             // A job without a record has no phase.
             let _ = jobs.set_parent_wait(cancel.id, None);
-            return Ok(true);
+            return Ok(Parents::Landed);
+        }
+        let mut open = None;
+        let mut dropped = Vec::new();
+        for (parent, state) in states {
+            if !missing.contains(parent) {
+                continue;
+            }
+            match state {
+                ParentState::Open(why) => open = open.or(Some((parent, why))),
+                // Git has the last word on a landing: a record can say accepted for a job that
+                // was closed without one.
+                ParentState::Ended { why, landed } => {
+                    let reached =
+                        landed.is_some_and(|commit| on_branch(room, &commit).unwrap_or(false));
+                    if !reached {
+                        dropped.push(DroppedParent {
+                            job: parent.job.clone(),
+                            why: why.into(),
+                        });
+                    }
+                }
+            }
+        }
+        let reason = if let Some((parent, why)) = open {
+            format!("waiting for job {}: {why}", parent.job)
+        } else if landed_outside::branch_head(&room.workspace(), &target).as_ref() == Some(&head) {
+            let _ = jobs.set_parent_wait(cancel.id, None);
+            return Ok(Parents::Ended {
+                onto: head,
+                dropped,
+            });
+        } else {
+            format!("waiting for the room checkout to be on {target} again")
         };
-        let reason = format!(
-            "waiting for job {}: {}",
-            parent.job,
-            jobs.parent_state(parent)
-        );
         if shown.as_ref() != Some(&reason) {
             let _ = jobs.set_parent_wait(cancel.id, Some(&reason));
             log.line(&reason);
             shown = Some(reason);
         }
         thread::sleep(PARENT_POLL);
+    }
+}
+
+/// Replays the job's own change on the room commit `onto`, without the commits of the parents it
+/// started from (#350), and makes the result its sealed head. Returns the blocked outcome when
+/// the change does not apply; the checkout and its commit are then untouched.
+fn replay_patch(
+    jobs: &Jobs,
+    id: &str,
+    pending: &mut PendingMerge,
+    log: &MergeLog,
+    onto: &str,
+    dropped: Vec<DroppedParent>,
+) -> Result<Option<MergeOutcome>> {
+    let head = pending.head.clone();
+    let base = pending.worktree.base().to_owned();
+    let parents = pending
+        .worktree
+        .parents()
+        .iter()
+        .map(|parent| parent.job.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    log.line(format!("replaying {base}..{head} on {onto}"));
+    match pending.worktree.replay(&head, onto, dropped)? {
+        Ok(replayed) => {
+            log.line(format!(
+                "replayed as {replayed}; {head} stays at {} in the job's Git folder",
+                workspace::BEFORE_REPLAY
+            ));
+            pending.head = replayed;
+            // A job without a record shows no parents.
+            let _ = jobs.record_parents(id, &[]);
+            Ok(None)
+        }
+        Err(paths) => {
+            let mut outcome = MergeOutcome::new(
+                MergeState::Blocked,
+                format!(
+                    "the job started from the work of job {parents}, which is not on the room \
+                     branch as it was then, and the job's own patch does not apply without it \
+                     (CONFLICT in {}); nothing landed. The checkout and commit {head} are \
+                     unchanged; `git diff {base} {head}` there shows the patch",
+                    paths.join(", ")
+                ),
+            );
+            outcome.conflicts = paths;
+            Ok(Some(outcome))
+        }
     }
 }
 

@@ -510,7 +510,8 @@ path, or an untracked file the seal left out (kept deliverables aside), is not c
 has `shell_deviations`; or its role is not intern or junior and it was `shell_free`, had no
 `expected_shell`, or its commands were not seen (`shell_seen`: only adapters that report
 `shell_commands`, claude and codex; a fix round starts it over). A job that changed nothing never
-waits. A job that already has a review stays in review. After an approval, the commit of a fix
+waits. In every mode a job replayed without a parent that did not land waits (see Start from pending
+work). A job that already has a review stays in review. After an approval, the commit of a fix
 round (`fix_head`) waits only when what it changed since the approved commit is outside the
 declaration; any other new commit waits. A conflict resolution on a job with no review is checked
 against the room head it was resolved on.
@@ -632,15 +633,39 @@ alone, with a warning. The job keeps its parents (`parents`: job, commit, base) 
 so its diff, review, declared-file check and saved patch leave the parents' files out.
 
 A child never lands before its parents. `wait_parents` in `merge_queue.rs` holds it before it gets a
-queue entry, with the reason as `phase` and `parent_wait` (`waiting for job X: the leader rejected
-it`), until Git shows each pinned commit, or the same file contents, on the room branch. A job record
-that says accepted is not enough. The wait has no time limit and ends early only by `roomia job cancel`;
-the child holds no chair, no files and no place under `MAX_UNFINISHED` meanwhile, so a parent that
-was sent back can run again on the same files. It can be reviewed before its parents land.
-`candidate_for` and `land_with_deliverables` check the same again, so a retry or a recovery cannot
-land pending work either. `continue` still starts from the room branch. `from_saved` adds no parents,
-but keeps those of the saved job, because the saved commit holds their work. Not done yet: replaying
-the child's own patch when a parent changes or fails (4b) and removing the file wait (4c).
+queue entry, with the reason as `phase` and `parent_wait` (`waiting for job X: it is blocked`), until
+Git shows each pinned commit, or the same file contents, on the room branch, or until every parent
+still missing has ended (see the replay below). A job record that says accepted is not enough. The
+wait has no time limit: a parent in review, in the queue, running again, blocked or parked keeps it
+going, and `roomia job cancel` on the child stops it. The child holds no chair, no files and no place
+under `MAX_UNFINISHED` meanwhile, so a parent that was sent back can run again on the same files. It
+can be reviewed before its parents land. `candidate_for` and `land_with_deliverables` check the same
+again, so a retry or a recovery cannot land pending work either. `continue` still starts from the
+room branch. `from_saved` adds no parents, but keeps those of the saved job, because the saved commit
+holds their work. Not done yet: removing the file wait (4c).
+
+Replay of a child (#350 slice 4b, `replay_patch` in `merge_queue.rs`, `Worktree::replay` in
+`workspace.rs`). Once no missing parent can land any more (`Jobs::parent_state`), the child's own
+change (`base..head`) is applied to the room head as one new commit, and the checkout moves there:
+the room head is its new `base`, it has no parents, and none of their commits is left under it. Files
+are matched by path only, never by rename. The old sealed commit stays at `refs/roomia/before-replay`
+in the job's private Git folder. The new commit then starts over in `queue_and_run`: same review rule
+(declared files), same queue, same tests.
+
+- A parent landed with other contents (its merge outcome names a commit that is on the branch, a hand
+  fix included): no review for that alone, but a child that was already approved is reviewed again,
+  as for any new commit after an approval.
+- A parent landed nothing (rejected, cancelled, dismissed, closed as accepted without a landing,
+  failed or timed out, record deleted): the child always waits for leader review, also with
+  `review = "none"`, and `review_reason` names the dropped parent. The names are saved in
+  `worktree.json` (`dropped`) in the same write as the new base, so a crash cannot skip the review.
+- The change does not apply: the child ends `blocked` with the paths, and its checkout, commit and
+  parents stay as they were. `on_conflict` is not used. `roomia merge retry` tries again on the room
+  head of that moment.
+
+A replay moves the job branch, the pin and `worktree.json`, in that order, with the intent saved
+first (`replay` in the record). `PendingMerge::load` finishes or takes back one whose process died
+(`Worktree::resume_replay`). Nothing is replayed while the room checkout is on another branch.
 
 Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace
 paths it may touch, separate from `paths` (which still only names new files a job checkout may

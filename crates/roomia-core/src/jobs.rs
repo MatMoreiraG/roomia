@@ -184,6 +184,19 @@ enum ReviewAction {
     Rejected,
 }
 
+/// Where a job that another one started from stands, while the room branch does not hold the
+/// commit the other one pinned (#350). The texts are a few words for the leader.
+pub(crate) enum ParentState {
+    /// It may still land that work, so its child waits.
+    Open(&'static str),
+    /// It will not land that commit any more.
+    Ended {
+        why: &'static str,
+        /// The room commit its record says it landed as, with other contents.
+        landed: Option<String>,
+    },
+}
+
 /// The review decision a detached `job-run` process was started to carry out (#326).
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReviewWork {
@@ -517,7 +530,7 @@ pub(crate) struct Job {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     chain: Vec<String>,
     /// The pending jobs whose sealed commits this job's checkout started from, oldest first
-    /// (#350). It does not land before they did.
+    /// (#350). It does not land before they did; empty once its patch was replayed without them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parents: Vec<Parent>,
     /// Why the sealed job waits for one of its `parents`, while it is `Merging`.
@@ -880,6 +893,17 @@ impl Job {
         })
     }
 
+    /// The room commit that carried the job's work, as its merge outcome says. `None` when the
+    /// outcome moved nothing, such as a job closed as accepted or one that changed nothing.
+    fn landing_commit(&self) -> Option<String> {
+        if let Some(landing) = self.landed_outside() {
+            return Some(landing.commit);
+        }
+        let merge = self.merge.as_ref()?;
+        let to = merge["to"].as_str()?;
+        (merge["from"].as_str() != Some(to)).then(|| to.to_owned())
+    }
+
     /// The leader settled this job, so a merge its dead process left in the queue must not land
     /// (#343): closed or acknowledged (done with an accepted or outside landing), or its result
     /// was dismissed. A chair freed by the user (`chair_freed`) settles nothing, and a retry
@@ -1089,7 +1113,7 @@ impl Job {
     /// Whether queued jobs on the declared files of this one wait for it (#227). A merging job's
     /// changes are not on the room branch yet, so its files stay declared although it holds no
     /// chair. One that waits for a parent holds none: the parent may have to run again on the
-    /// same files, and a rejected parent never lands.
+    /// same files, and a blocked one can stay so for long.
     fn holds_files(&self) -> bool {
         self.occupies_chair() || (self.merges_without_chair() && self.parent_wait.is_none())
     }
@@ -4858,24 +4882,41 @@ impl Jobs {
         self.save(&job)
     }
 
-    /// Where a parent that is not on the room branch stands, in a few words.
-    pub(crate) fn parent_state(&self, parent: &Parent) -> &'static str {
+    /// Where a parent whose pinned commit is not on the room branch stands.
+    pub(crate) fn parent_state(&self, parent: &Parent) -> ParentState {
+        let ended = |why| ParentState::Ended { why, landed: None };
         let Ok(job) = self.projected(&parent.job, Utc::now()) else {
-            return "its record is gone";
+            let gone = self
+                .path(&parent.job, "json")
+                .is_ok_and(|path| matches!(path.try_exists(), Ok(false)));
+            return if gone {
+                ended("its record is gone")
+            } else {
+                ParentState::Open("its record cannot be read")
+            };
         };
-        if job.review_rejected() {
-            return "the leader rejected it";
+        if job.review_rejected() && !job.merge_landed() {
+            return ended("the leader rejected it");
         }
         if job.merge_landed() {
-            return "it ended without landing the commit this job started from";
+            return ParentState::Ended {
+                why: "it was closed without landing",
+                landed: job.landing_commit(),
+            };
         }
         match job.status {
-            Status::Review => "it waits for leader review",
-            Status::Merging if job.parent_wait.is_some() => "it waits for a job it started from",
-            Status::Merging => "it is in the merge queue",
-            Status::Queued | Status::Running | Status::Waiting => "its agent is changing it",
-            Status::Blocked if job.dismissed.is_none() => "its merge is blocked",
-            _ => "it ended without landing",
+            Status::Review => ParentState::Open("it waits for leader review"),
+            Status::Merging if job.parent_wait.is_some() => {
+                ParentState::Open("it waits for a job it started from")
+            }
+            Status::Merging => ParentState::Open("it is in the merge queue"),
+            Status::Queued | Status::Running | Status::Waiting | Status::Handoff => {
+                ParentState::Open("its agent is changing it")
+            }
+            Status::Blocked if job.dismissed.is_none() => ParentState::Open("it is blocked"),
+            _ if job.error.as_deref() == Some(CANCELLED_ERROR) => ended("it was cancelled"),
+            _ if job.dismissed.is_some() => ended("the leader dismissed it"),
+            _ => ended("it ended without landing"),
         }
     }
 
@@ -6240,7 +6281,19 @@ impl Jobs {
                     )
                 }));
             }
+            // The approval was for the patch on work that landed differently or not at all.
+            if worktree.replayed_from(&review.base) {
+                return Ok(Some(without_parents(worktree).unwrap_or_else(|| {
+                    "after the approval its patch was replayed, because work it started from \
+                     landed with other contents"
+                        .into()
+                })));
+            }
             return Ok(Some("the commit changed after the approval".into()));
+        }
+        // In every mode: the job was written on work that never landed.
+        if let Some(reason) = without_parents(worktree) {
+            return Ok(Some(reason));
         }
         if mode == ReviewMode::None {
             return Ok(None);
@@ -6531,8 +6584,14 @@ impl Jobs {
         if job.merge_started.is_some() || job.finished.is_none() {
             finish_merge_timing_at(job, now);
         }
+        // A review from before a replay started from work the job no longer stands on.
+        let last = job
+            .reviews
+            .last()
+            .map(|review| review.base.as_str())
+            .filter(|base| !pending.worktree.replayed_from(base));
         let base = base
-            .or_else(|| job.reviews.last().map(|review| review.base.as_str()))
+            .or(last)
             .unwrap_or_else(|| pending.worktree.review_base())
             .to_owned();
         job.reviews.push(ReviewRequest {
@@ -7646,6 +7705,21 @@ impl Jobs {
         add_stop_facts(&mut view, job);
         Ok(view)
     }
+}
+
+/// Why a job whose patch was replayed without a parent waits for the leader, naming the parents
+/// that did not land. `None` when it dropped none.
+fn without_parents(worktree: &crate::workspace::Worktree) -> Option<String> {
+    let dropped = worktree.dropped_parents();
+    let names = dropped
+        .iter()
+        .map(|parent| format!("job {} ({})", parent.job, parent.why));
+    (!dropped.is_empty()).then(|| {
+        format!(
+            "it was written on work that did not land, and its patch was replayed without it: {}",
+            first_few(names, dropped.len())
+        )
+    })
 }
 
 /// The first three of `total` items on one short line, and how many more there are.
@@ -12836,20 +12910,20 @@ mod tests {
     }
 
     /// A job started from the pending work on its files, as a call starts it, whose checkout
-    /// wrote only `own.txt`.
-    fn child_job(room: &Room, id: &str) -> Result<PendingMerge> {
+    /// wrote only `file`.
+    fn child_job(room: &Room, id: &str, file: &str) -> Result<PendingMerge> {
         let jobs = Jobs::new(room);
         declares_both(&jobs, id)?;
         let parents = jobs.pin_parents(room, id)?;
         let worktree = crate::workspace::Worktree::create_with(room, id, None, &parents)?;
         jobs.record_parents(id, worktree.parents())?;
-        fs::write(worktree.path.join("own.txt"), "child\n")?;
+        fs::write(worktree.path.join(file), "child\n")?;
         let head = worktree.seal(id, &[])?;
         jobs.enter_merge(id)?;
         Ok(PendingMerge::new(worktree, head))
     }
 
-    /// The job once its phase contains `text`, or as it is after a minute.
+    /// The job once its phase contains `text`; an error after a minute without it.
     fn job_in_phase(jobs: &Jobs, id: &str, text: &str) -> Result<Job> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -12858,11 +12932,56 @@ mod tests {
                 .phase
                 .as_deref()
                 .is_some_and(|phase| phase.contains(text));
-            if reached || Instant::now() >= deadline {
+            if reached {
                 return Ok(job);
             }
+            ensure!(
+                Instant::now() < deadline,
+                "{id} never showed {text:?}, only {:?}",
+                job.phase
+            );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Marks the job cancelled whatever its state, which ends every wait of its merge.
+    fn stop_merge(jobs: &Jobs, id: &str) -> Result<()> {
+        let _lock = jobs.lock()?;
+        let mut job = jobs.read(id)?;
+        job.status = Status::Failed;
+        job.error = Some(CANCELLED_ERROR.into());
+        jobs.save(&job)
+    }
+
+    /// Merges job `id` while another thread runs `act`. The merge waits for a parent without a
+    /// limit, so it is stopped when `act` fails, and after two minutes in any case.
+    fn merge_while<T: Send>(
+        room: &Room,
+        id: &str,
+        pending: PendingMerge,
+        act: impl FnOnce() -> Result<T> + Send,
+    ) -> Result<(MergeOutcome, T)> {
+        let jobs = &Jobs::new(room);
+        thread::scope(|scope| {
+            // Dropped once the merge is over, also by a panic, which ends the deadline's thread.
+            let (running, over) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let limit = Duration::from_secs(120);
+                if over.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    stop_merge(jobs, id).expect("stopping the merge at its deadline");
+                }
+            });
+            let acting = scope.spawn(move || {
+                let acted = act();
+                if acted.is_err() {
+                    stop_merge(jobs, id).expect("stopping the merge after a failure");
+                }
+                acted
+            });
+            let outcome = crate::merge_queue::process(room, jobs, id, pending);
+            drop(running);
+            Ok((outcome, acting.join().expect("acting thread")?))
+        })
     }
 
     fn project_git(room: &Room, args: &[&str]) -> Result<String> {
@@ -12882,7 +13001,7 @@ mod tests {
         let start = project_git(&room, &["rev-parse", "HEAD"])?;
 
         let parent = sealed_job(&room, "parent", &["seed.txt"], |_| {})?;
-        let child = child_job(&room, "child")?;
+        let child = child_job(&room, "child", "own.txt")?;
         let checkout = child.worktree.path.clone();
         assert_eq!(fs::read_to_string(checkout.join("seed.txt"))?, "changed\n");
         let job = jobs.read("child")?;
@@ -12904,18 +13023,13 @@ mod tests {
         );
         assert_eq!(waits(&jobs, "child", &child)?, None);
 
-        let (outcome, waited) = thread::scope(|scope| {
-            // The parent lands only once the child waits for it.
-            let landing = scope.spawn(|| -> Result<(Job, String)> {
-                let job = job_in_phase(&jobs, "child", "waiting for job parent");
-                let head = project_git(&room, &["rev-parse", "HEAD"]);
-                project_git(&room, &["merge", "--quiet", "--ff-only", &parent.head])?;
-                Ok((job?, head?))
-            });
-            let outcome = crate::merge_queue::process(&room, &jobs, "child", child);
-            (outcome, landing.join().expect("landing thread"))
-        });
-        let (job, head) = waited?;
+        // The parent lands only once the child waits for it.
+        let (outcome, (job, head)) = merge_while(&room, "child", child, || {
+            let job = job_in_phase(&jobs, "child", "waiting for job parent")?;
+            let head = project_git(&room, &["rev-parse", "HEAD"])?;
+            project_git(&room, &["merge", "--quiet", "--ff-only", &parent.head])?;
+            Ok((job, head))
+        })?;
         assert!(job.parent_wait.is_some(), "{:?}", job.phase);
         assert!(!job.unfinished() && !job.holds_files());
         assert_eq!(head, start, "the child landed before its parent");
@@ -12926,18 +13040,32 @@ mod tests {
         Ok(())
     }
 
+    fn set_review_mode(room: &Room, mode: &str) -> Result<()> {
+        let path = room.path().join("room.toml");
+        let mut table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+        table
+            .entry("merge")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .context("[merge] is a table")?
+            .insert("review".into(), mode.into());
+        fs::write(path, toml::to_string(&table)?)?;
+        Ok(())
+    }
+
     #[test]
-    fn a_rejected_parent_keeps_its_child_waiting() -> Result<()> {
+    fn a_child_of_a_rejected_parent_is_replayed_without_it_and_reviewed() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let (room, _state) = review_room(&temp)?;
-        crate::trust::set(&room.workspace(), true)?;
+        let project = room.workspace();
+        crate::trust::set(&project, true)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
         let start = project_git(&room, &["rev-parse", "HEAD"])?;
 
         let parent = sealed_job(&room, "parent", &["seed.txt", ".gitignore"], |_| {})?;
         assert!(waits(&jobs, "parent", &parent)?.is_some());
-        let child = child_job(&room, "child")?;
+        let child = child_job(&room, "child", "own.txt")?;
         assert_eq!(jobs.read("child")?.parents.len(), 1);
         jobs.reject_review(&room, "parent", "not wanted")?;
 
@@ -12945,18 +13073,145 @@ mod tests {
         declares_both(&jobs, "other")?;
         assert!(jobs.pin_parents(&room, "other")?.is_empty());
 
-        let (outcome, waited) = thread::scope(|scope| {
-            // Nothing else ends the wait, so the test cancels the child.
-            let cancel = scope.spawn(|| -> Result<Job> {
-                let job = job_in_phase(&jobs, "child", "the leader rejected it");
-                jobs.cancel("id child")?;
-                job
-            });
-            let outcome = crate::merge_queue::process(&room, &jobs, "child", child);
-            (outcome, cancel.join().expect("cancelling thread"))
-        });
-        let job = waited?;
-        let reason = "waiting for job parent: the leader rejected it";
+        // The review is asked for even in a room that reviews nothing.
+        set_review_mode(&room, "none")?;
+        let sealed = child.head.clone();
+        let (outcome, ()) = merge_while(&room, "child", child, || Ok(()))?;
+        assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+        let job = jobs.read("child")?;
+        assert_eq!(job.status, Status::Review);
+        assert!(job.parents.is_empty() && job.parent_wait.is_none());
+        let why = job.review_reason.context("a review reason")?;
+        assert!(why.contains("job parent (the leader rejected it)"), "{why}");
+        assert_eq!(project_git(&room, &["rev-parse", "HEAD"])?, start);
+
+        // The checkout holds the child's change on the room branch, and nothing of the parent.
+        let kept = crate::workspace::Worktree::load(&room, "child")?;
+        assert_eq!(kept.base(), start);
+        assert!(kept.parents().is_empty());
+        let replayed = kept.sealed_head()?;
+        assert_ne!(replayed, sealed);
+        assert_eq!(kept.sealed_paths(&replayed)?, [PathBuf::from("own.txt")]);
+        assert_eq!(fs::read_to_string(kept.path.join("seed.txt"))?, "seed\n");
+        assert_eq!(fs::read_to_string(kept.path.join("own.txt"))?, "child\n");
+
+        let review = jobs.review_diff(&room, "child")?;
+        let diff = review["diff"].as_str().context("diff")?;
+        assert!(
+            diff.contains("own.txt") && !diff.contains("seed.txt"),
+            "{diff}"
+        );
+        let receipt = review["receipt"].as_str().context("receipt")?;
+        let (_, pending, _) = jobs.approve_review(&room, "child", receipt, "fine without it")?;
+        let (outcome, ()) = merge_while(&room, "child", pending, || Ok(()))?;
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert_eq!(fs::read_to_string(project.join("seed.txt"))?, "seed\n");
+        assert_eq!(fs::read_to_string(project.join("own.txt"))?, "child\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_is_replayed_on_a_parent_that_landed_with_other_contents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let project = room.workspace();
+        crate::trust::set(&project, true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let parent = sealed_job(&room, "parent", &["seed.txt"], |_| {})?;
+        let child = child_job(&room, "child", "own.txt")?;
+        fs::write(project.join("seed.txt"), "fixed\n")?;
+        project_git(
+            &room,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--quiet",
+                "-am",
+                "Fix the parent",
+            ],
+        )?;
+        let fixed = project_git(&room, &["rev-parse", "HEAD"])?;
+        let mut job = jobs.read("parent")?;
+        job.status = Status::Done;
+        job.merge = Some(
+            MergeOutcome {
+                state: MergeState::Accepted,
+                from: Some(start),
+                to: Some(fixed.clone()),
+                ..MergeOutcome::default()
+            }
+            .to_value(),
+        );
+        jobs.save(&job)?;
+
+        let (outcome, ()) = merge_while(&room, "child", child, || Ok(()))?;
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert!(jobs.read("child")?.reviews.is_empty());
+        assert_eq!(fs::read_to_string(project.join("seed.txt"))?, "fixed\n");
+        assert_eq!(fs::read_to_string(project.join("own.txt"))?, "child\n");
+        // Only the replayed commit went on top; the parent's old one is not in the history.
+        assert_eq!(project_git(&room, &["rev-parse", "HEAD^"])?, fixed);
+        let old = ["merge-base", "--is-ancestor", &parent.head, "HEAD"];
+        assert!(project_git(&room, &old).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_whose_patch_needs_its_cancelled_parent_ends_blocked() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let _parent = sealed_job(&room, "parent", &["seed.txt"], |_| {})?;
+        // It rewrites the line the parent wrote, which the room branch never got.
+        let child = child_job(&room, "child", "seed.txt")?;
+        let sealed = child.head.clone();
+        jobs.cancel("id parent")?;
+
+        let (outcome, ()) = merge_while(&room, "child", child, || Ok(()))?;
+        assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+        assert_eq!(outcome.conflicts, ["seed.txt"]);
+        let reason = outcome.reason.context("a reason")?;
+        assert!(reason.contains("job parent"), "{reason}");
+        assert_eq!(project_git(&room, &["rev-parse", "HEAD"])?, start);
+        let kept = crate::workspace::Worktree::load(&room, "child")?;
+        assert_eq!(kept.sealed_head()?, sealed);
+        assert_eq!(kept.parents().len(), 1);
+        assert_eq!(fs::read_to_string(kept.path.join("seed.txt"))?, "child\n");
+        jobs.finish_merge("child", false, Some(reason))?;
+        assert_eq!(jobs.read("child")?.status, Status::Blocked);
+        Ok(())
+    }
+
+    #[test]
+    fn a_blocked_parent_keeps_its_child_waiting() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let _parent = sealed_job(&room, "parent", &["seed.txt"], |_| {})?;
+        let child = child_job(&room, "child", "own.txt")?;
+        jobs.finish_merge("parent", false, Some("the tests failed".into()))?;
+
+        // Nothing else ends the wait, so the test cancels the child.
+        let (outcome, job) = merge_while(&room, "child", child, || {
+            let job = job_in_phase(&jobs, "child", "it is blocked")?;
+            jobs.cancel("id child")?;
+            Ok(job)
+        })?;
+        let reason = "waiting for job parent: it is blocked";
         assert_eq!(job.phase.as_deref(), Some(reason));
         assert_eq!(jobs.view(&job, 100)?["parent_wait"], reason);
         assert_eq!(outcome.state, MergeState::Cancelled, "{outcome:?}");
@@ -12974,18 +13229,7 @@ mod tests {
         let (room, _state) = review_room(&temp)?;
         let jobs = Jobs::new(&room);
         fs::create_dir_all(&jobs.0)?;
-        let review = |mode: &str| -> Result<()> {
-            let path = room.path().join("room.toml");
-            let mut table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
-            table
-                .entry("merge")
-                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-                .as_table_mut()
-                .context("[merge] is a table")?
-                .insert("review".into(), mode.into());
-            fs::write(path, toml::to_string(&table)?)?;
-            Ok(())
-        };
+        let review = |mode: &str| set_review_mode(&room, mode);
         // Approves the job's first review and returns the checkout.
         let approve = |id: &str| -> Result<PendingMerge> {
             let pending = sealed_job(&room, id, &[".gitignore"], |_| {})?;

@@ -38,7 +38,10 @@ creating anything.
   branch alone when they do not merge cleanly. `base` is that merged start, so every diff of the
   job leaves the parents' work out; `room_base` is the room commit under it. `Parent` names the
   job, its commit and its base, and `unlanded_parents` tells which of them the room branch does
-  not hold yet.
+  not hold yet. `replay` moves the job onto a room commit without its parents: it applies
+  `base..head` there as one commit, or returns the paths where it does not apply and changes
+  nothing. `dropped_parents` names the parents that did not land, `BEFORE_REPLAY` keeps the old
+  head, and `resume_replay` finishes or takes back a replay whose process died.
 - `require_git_repository` is the gate: `roomia init` never runs `git init` (the desktop app's
   New room does, in an empty folder only), and worktree mode needs the workspace to be the
   checkout root on a checked-out branch with a commit.

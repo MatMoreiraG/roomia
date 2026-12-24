@@ -63,7 +63,10 @@ misbehaves.
 `Always` whenever it changed something. A job that started from pending jobs (`Worktree::parents`,
 #350) then waits in `wait_parents` until the room branch holds each pinned commit, with the reason
 as its phase. It has no queue entry meanwhile, so it holds nobody back, and the wait has no time
-limit: it ends when the parents landed or the job is cancelled. Then the job appends the entry (`Queue::append` hands out `seq`), then `wait_turn`
+limit: it ends when the parents landed, when none of those still missing can land any more, or when
+the job is cancelled (`Parents`). In the second case `replay_patch` applies the job's own change to
+the room head with `Worktree::replay`, and the new commit goes through the review rule again: a job
+with a dropped parent always waits for the leader, any other goes on. Then the job appends the entry (`Queue::append` hands out `seq`), then `wait_turn`
 polls until this job is entry zero — recovering dead holders in front of it (`recover`, at most
 `MAX_RECOVERIES` reruns per entry; a dead entry whose job a retry already took over is dropped
 instead of rerun) — and reports `queued behind <id>` as the job phase. Then
@@ -89,8 +92,9 @@ when memory was low); a sandbox that cannot start parks the merge instead of lan
 (`SandboxUnavailable`). An untrusted workspace lands without tests rather than refusing, with
 the reason recorded (`AcceptedUnverified`); no configured test command lands without tests the
 same way. `land_when_dirty = "never"` parks when the room checkout has uncommitted changes on
-landing paths. A job whose parent waits for review, was rejected, failed or changed lands nothing
-until that parent's pinned commit is on the room branch. Cancellation during any step lands nothing (`Cancelled`). Recovery refuses to
+landing paths. A job lands nothing while a parent it started from can still land. When its own change
+does not apply without a parent that ended, it is `Blocked` and its checkout and commit stay as they
+were. Cancellation during any step lands nothing (`Cancelled`). Recovery refuses to
 take over an entry whose approval was replaced, and blocks an entry that died twice.
 
 ## Example caller

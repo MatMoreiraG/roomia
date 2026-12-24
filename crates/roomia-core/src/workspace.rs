@@ -91,6 +91,16 @@ pub(crate) struct Worktree {
     /// The pending jobs whose commits `base` holds, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parents: Vec<Parent>,
+    /// The parents that did not land, once the job's own patch was replayed without them. Saved
+    /// with the new `base`, so that no crash can lose why the job needs a leader review.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dropped: Vec<DroppedParent>,
+    /// The `base` before the job's patch was replayed on a newer room commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replayed_from: Option<String>,
+    /// A replay that is not finished, see [`Worktree::resume_replay`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay: Option<Replay>,
     /// The room's job records, where each seal reads what the call declared. Not saved:
     /// [`Worktree::create_from`] and [`Worktree::load`] set it from their room.
     #[serde(skip)]
@@ -114,6 +124,30 @@ impl Parent {
         Ok(holds_job_work(project, &self.base, &self.commit, current)?.is_some())
     }
 }
+
+/// A [`Parent`] that ended without landing, whose child was replayed without its work (#350).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DroppedParent {
+    pub job: String,
+    /// How it ended, in a few words.
+    pub why: String,
+}
+
+/// A replay of the job's own patch (#350), saved before the checkout moves: the job branch, the
+/// pin of the starting commit and the record cannot change in one step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Replay {
+    /// The sealed head before the replay.
+    from: String,
+    /// The room commit the patch was applied to, the job's next `base`.
+    base: String,
+    /// The replayed commit, or `base` when the patch adds nothing to it.
+    head: String,
+    dropped: Vec<DroppedParent>,
+}
+
+/// Keeps a job's sealed head from before a replay in the job's private Git directory.
+pub(crate) const BEFORE_REPLAY: &str = "refs/roomia/before-replay";
 
 /// Where a seal may take new files from: anything inside `folders` and exactly the `files`.
 struct Declared {
@@ -787,6 +821,9 @@ impl Worktree {
                 base_ref: base_ref.clone(),
                 room_base,
                 parents,
+                dropped: Vec::new(),
+                replayed_from: None,
+                replay: None,
                 jobs: Some(jobs::Jobs::new(room)),
             };
             worktree.save(&worktree.record_path())?;
@@ -837,6 +874,113 @@ impl Worktree {
             }
         }
         Ok(unlanded)
+    }
+
+    /// The parents the job's patch was replayed without, because they did not land.
+    pub(crate) fn dropped_parents(&self) -> &[DroppedParent] {
+        &self.dropped
+    }
+
+    /// Whether `base` is the job's starting commit from before its patch was replayed.
+    pub(crate) fn replayed_from(&self, base: &str) -> bool {
+        self.replayed_from.as_deref() == Some(base)
+    }
+
+    /// Applies the job's own change (`base..head`) to the room commit `onto` and moves the
+    /// checkout there (#350): `onto` becomes the job's `base`, the job keeps no parents, and no
+    /// commit of theirs is left under it. `dropped` names those whose work did not land. The old
+    /// head stays at [`BEFORE_REPLAY`]. The inner error names the paths where the change does not
+    /// apply; the checkout, the job branch and the record are then as they were.
+    pub(crate) fn replay(
+        &mut self,
+        head: &str,
+        onto: &str,
+        dropped: Vec<DroppedParent>,
+    ) -> Result<Result<String, Vec<String>>> {
+        ensure!(
+            self.sealed_head()? == head,
+            "the sealed job commit changed before its patch was replayed"
+        );
+        ensure!(
+            is_ancestor(&self.project, self.from_room(), onto)?,
+            "the room branch moved away from the job's starting commit"
+        );
+        // The private Git directory reads the project's commits too, and no attributes file of
+        // the job's checkout.
+        let git = &self.common_git_dir;
+        let tree = match replayed_tree(git, &self.base, head, onto)? {
+            Ok(tree) => tree,
+            Err(paths) => return Ok(Err(paths)),
+        };
+        let replayed = if tree == git_text(git, &["rev-parse", &format!("{onto}^{{tree}}")])? {
+            onto.to_owned()
+        } else {
+            let subject = chair_subject(&self.id, false);
+            git_text(git, &["commit-tree", &tree, "-p", onto, "-m", &subject])?
+        };
+        worktree_git(git, ["update-ref", BEFORE_REPLAY, head])?;
+        self.replay = Some(Replay {
+            from: head.to_owned(),
+            base: onto.to_owned(),
+            head: replayed.clone(),
+            dropped,
+        });
+        self.save(&self.record_path())?;
+        // Refuses, before it changes anything, when an untracked or ignored file is in the way.
+        let moved = worktree_git(
+            &self.path,
+            [
+                "checkout",
+                "-q",
+                "--no-overwrite-ignore",
+                "-B",
+                &self.branch,
+                &replayed,
+            ],
+        );
+        if let Err(error) = moved {
+            self.resume_replay()
+                .with_context(|| format!("{error:#}; could not take the replay back"))?;
+            return Err(error.context("could not move the job checkout to the replayed commit"));
+        }
+        self.resume_replay()?;
+        ensure!(
+            self.sealed_head()? == replayed,
+            "the job checkout did not reach the replayed commit"
+        );
+        Ok(Ok(replayed))
+    }
+
+    /// Ends the replay the record names, also one whose process died: once the job branch moved,
+    /// the pin and the record follow it; before that the job stays as it was, with its parents.
+    pub(crate) fn resume_replay(&mut self) -> Result<()> {
+        let Some(replay) = self.replay.clone() else {
+            return Ok(());
+        };
+        self.verify_git()?;
+        let head = self.branch_head()?;
+        if is_ancestor(&self.common_git_dir, &replay.from, &head)? {
+            ensure!(
+                only_untracked(&self.path)?,
+                "replaying the job's patch stopped halfway, or the checkout changed since; \
+                 review {}, bring it back to commit {} and try again",
+                self.path.display(),
+                replay.from
+            );
+        } else {
+            ensure!(
+                is_ancestor(&self.common_git_dir, &replay.head, &head)?,
+                "the job branch left its replayed commit {}",
+                replay.head
+            );
+            worktree_git(&self.project, ["update-ref", &self.base_ref, &replay.base])?;
+            self.replayed_from = Some(std::mem::replace(&mut self.base, replay.base));
+            self.room_base = None;
+            self.parents.clear();
+            self.dropped = replay.dropped;
+        }
+        self.replay = None;
+        self.save(&self.record_path())
     }
 
     pub(crate) fn merge_source(&self) -> MergeSource {
@@ -908,15 +1052,17 @@ impl Worktree {
                     }),
             "the job changed its Git object alternates"
         );
+        let pinned = git_text(
+            &layout.project,
+            &["rev-parse", "--verify", "--quiet", &worktree.base_ref],
+        )
+        .ok();
+        // A replay that stopped halfway can have moved the pin already.
+        let replayed = worktree.replay.as_ref().map(|replay| &replay.base);
         ensure!(
             is_commit_id(&worktree.base)
-                && git_text(
-                    &layout.project,
-                    &["rev-parse", "--verify", "--quiet", &worktree.base_ref]
-                )
-                .ok()
-                .as_deref()
-                    == Some(worktree.base.as_str()),
+                && pinned.is_some()
+                && (pinned.as_ref() == Some(&worktree.base) || pinned.as_ref() == replayed),
             "the project no longer pins the job's starting commit at {}",
             worktree.base_ref
         );
@@ -3544,7 +3690,64 @@ fn merge_commit(
     theirs: &str,
     message: &str,
 ) -> Result<Result<String, Vec<String>>> {
-    let output = git_command(project)
+    let tree = match merged_tree(project, &[], ours, theirs)? {
+        Ok(tree) => tree,
+        Err(paths) => return Ok(Err(paths)),
+    };
+    let merged = git_text(
+        project,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            ours,
+            "-p",
+            theirs,
+            "-m",
+            message,
+        ],
+    )?;
+    Ok(Ok(merged))
+}
+
+/// The tree of the room commit `onto` with the change between `base` and `head` applied to it,
+/// written in the Git directory `dir`. Each path is matched by its name alone, so a change never
+/// moves to another file. The inner error names the paths where it does not apply.
+fn replayed_tree(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    onto: &str,
+) -> Result<Result<String, Vec<String>>> {
+    // Commits of these three trees with `base` as the only merge base: `merge-tree --merge-base`
+    // needs a newer Git than the rest of roomia.
+    let tree = |commit: &str| format!("{commit}^{{tree}}");
+    let message = "Replay a job's patch";
+    let start = git_text(dir, &["commit-tree", &tree(base), "-m", message])?;
+    let side = |commit: &str| {
+        git_text(
+            dir,
+            &["commit-tree", &tree(commit), "-p", &start, "-m", message],
+        )
+    };
+    merged_tree(
+        dir,
+        &["-c", "merge.renames=false"],
+        &side(onto)?,
+        &side(head)?,
+    )
+}
+
+/// The tree of merging `theirs` into `ours`, written in the Git directory `dir`, or the paths Git
+/// could not merge. `config` goes before the Git command.
+fn merged_tree(
+    dir: &Path,
+    config: &[&str],
+    ours: &str,
+    theirs: &str,
+) -> Result<Result<String, Vec<String>>> {
+    let output = git_command(dir)
+        .args(config)
         .args([
             "merge-tree",
             "--write-tree",
@@ -3578,20 +3781,7 @@ fn merge_commit(
         ),
     }
     ensure!(is_commit_id(&tree), "git merge-tree returned no tree");
-    let merged = git_text(
-        project,
-        &[
-            "commit-tree",
-            &tree,
-            "-p",
-            ours,
-            "-p",
-            theirs,
-            "-m",
-            message,
-        ],
-    )?;
-    Ok(Ok(merged))
+    Ok(Ok(tree))
 }
 
 /// The commits a new job on files `paths` and `access` starts from besides the room branch
@@ -6982,6 +7172,73 @@ mod tests {
         assert!(child.parents().is_empty());
         assert_eq!(child.base, current);
         assert_eq!(fs::read_to_string(child.path.join("seed"))?, "room");
+        Ok(())
+    }
+
+    #[test]
+    fn a_replay_that_stopped_halfway_is_finished_or_taken_back() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let parent = Worktree::create(&room, "parent")?;
+        fs::write(parent.path.join("seed"), "parent")?;
+        parent.seal("parent", &[])?;
+        let parents = pin_parents(&room, &["parent".into()], &["seed".into()], None)?;
+        let mut child = Worktree::create_with(&room, "child", None, &parents)?;
+        fs::write(child.path.join("child.rs"), "child")?;
+        let sealed = child.seal("child", &[".".into()])?;
+        let stacked = child.base.clone();
+        let onto = commit_file(&project, "room.rs", "room\n")?;
+        let dropped = vec![DroppedParent {
+            job: "parent".into(),
+            why: "it was cancelled".into(),
+        }];
+
+        // An untracked file in the way refuses the move, and the job stays as it was.
+        fs::write(child.path.join("room.rs"), "mine\n")?;
+        assert!(child.replay(&sealed, &onto, dropped.clone()).is_err());
+        let mut child = Worktree::load(&room, "child")?;
+        assert_eq!((&child.base, &child.parents), (&stacked, &parents));
+        assert!(child.replay.is_none() && child.dropped.is_empty());
+        assert_eq!(child.sealed_head()?, sealed);
+        assert_eq!(fs::read_to_string(child.path.join("room.rs"))?, "mine\n");
+        fs::remove_file(child.path.join("room.rs"))?;
+
+        let replayed = child
+            .replay(&sealed, &onto, dropped.clone())?
+            .expect("the patch applies");
+        assert_eq!(child.sealed_paths(&replayed)?, [PathBuf::from("child.rs")]);
+        assert_eq!(
+            git_text(&child.common_git_dir, &["rev-parse", BEFORE_REPLAY])?,
+            sealed
+        );
+
+        // The process died after the branch and the pin moved, before it saved the record.
+        child.replay = Some(Replay {
+            from: sealed,
+            base: onto.clone(),
+            head: replayed.clone(),
+            dropped: dropped.clone(),
+        });
+        child.base.clone_from(&stacked);
+        child.parents = parents;
+        child.dropped.clear();
+        child.replayed_from = None;
+        child.save(&child.record_path())?;
+        Worktree::load(&room, "child")?.resume_replay()?;
+
+        let child = Worktree::load(&room, "child")?;
+        assert_eq!(child.base, onto);
+        assert!(child.parents.is_empty() && child.replay.is_none());
+        assert_eq!(child.dropped, dropped);
+        assert!(child.replayed_from(&stacked));
+        assert_eq!(child.sealed_head()?, replayed);
+        assert!(child.finish(&room, "child")?.is_none());
+        assert_eq!(
+            fs::read_to_string(project.join("seed"))?,
+            "shared object",
+            "the parent's change landed"
+        );
+        assert_eq!(fs::read_to_string(project.join("child.rs"))?, "child");
         Ok(())
     }
 
