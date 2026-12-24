@@ -113,6 +113,18 @@ call_ms = 100
     assert_eq!(manifest.build.unwrap().output, "target/hello.wasm");
     assert_eq!(manifest.surface.unwrap().min_width, 128);
     assert_eq!(manifest.limits.memory_mib, 128);
+
+    let wasi = text.replace("wasm32-unknown-unknown", "wasm32-wasip2");
+    let problems = Manifest::parse_marketplace(Path::new("manifest.toml"), &wasi).unwrap_err();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(
+        problems[0].message,
+        "build.target has an invalid value \"wasm32-wasip2\""
+    );
+    assert_eq!(
+        problems[0].suggestion,
+        "Use wasm32-unknown-unknown. Roomia has no WASI: the runtime refuses every wasi import."
+    );
 }
 
 #[test]

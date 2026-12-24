@@ -20,6 +20,10 @@ use crate::spdx;
 pub const FILE_NAME: &str = "manifest.toml";
 pub const MAX_BYTES: usize = 64 * 1024;
 
+/// The only target a plugin is built for.
+const TARGET: &str = "wasm32-unknown-unknown";
+/// Accepted by earlier versions of Roomia, although the runtime never offered WASI.
+const WASI_TARGET: &str = "wasm32-wasip2";
 const PLATFORMS: &[&str] = &["linux", "windows", "macos"];
 pub(crate) const COMMON: &[&str] = &[
     "settings",
@@ -196,7 +200,8 @@ impl Manifest {
 
     /// Read the manifest of a package that an earlier Roomia installed or staged, only to
     /// remove it, replace it or finish its adoption. A request for plugin secrets is dropped
-    /// here instead of refused. Never use this to install, run or export a plugin.
+    /// here instead of refused, and the old `wasm32-wasip2` build target is accepted. Never
+    /// use this to install, run or export a plugin.
     pub(crate) fn read_previous(path: &Path) -> Result<Self, Vec<Problem>> {
         let bytes = read_bytes(path)?;
         let text = utf8(path, &bytes)?;
@@ -386,6 +391,7 @@ impl Manifest {
 
 impl Build {
     fn parse(fields: &mut Fields<'_, '_>) -> Self {
+        let previous = fields.previous;
         Self {
             rev: fields
                 .string("rev", true, |value| {
@@ -405,7 +411,11 @@ impl Build {
                 .unwrap_or_default(),
             target: fields
                 .string("target", true, |value| {
-                    one_of(value, &["wasm32-unknown-unknown", "wasm32-wasip2"])
+                    rule(
+                        value == TARGET || (previous && value == WASI_TARGET),
+                        "Use wasm32-unknown-unknown. Roomia has no WASI: the runtime refuses \
+                         every wasi import.",
+                    )
                 })
                 .unwrap_or_default(),
             command: fields.string("command", true, nonempty).unwrap_or_default(),
@@ -776,7 +786,7 @@ struct Fields<'a, 'p> {
     at: usize,
     known: Vec<&'static str>,
     check_keys: bool,
-    /// Reading an earlier install: what it asked of plugin secrets is dropped, not refused.
+    /// Reading an earlier install: what Roomia no longer supports is let through, not refused.
     previous: bool,
     problems: &'p mut Vec<Issue>,
 }
@@ -1044,6 +1054,41 @@ megabytes_per_day = 5
 "#
         );
         Manifest::parse(Path::new(FILE_NAME), &text)
+    }
+
+    #[test]
+    fn a_wasi_build_target_is_read_only_from_an_earlier_install() {
+        let text = format!(
+            r#"
+schema = 1
+id = "wasi-test"
+name = "WASI Test"
+version = "0.1.0"
+kind = "plugin"
+description = "Test manifest for the build target."
+code_license = "MIT"
+api = "0.1"
+platforms = ["linux"]
+module = "plugin.wasm"
+module_sha256 = "{}"
+
+[build]
+rev = "{}"
+toolchain = "1.93.0"
+target = "wasm32-wasip2"
+command = "cargo build"
+output = "plugin.wasm"
+"#,
+            "a".repeat(64),
+            "b".repeat(40)
+        );
+        let path = Path::new(FILE_NAME);
+        let problems = Manifest::parse(path, &text).unwrap_err();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].message.contains("build.target"));
+        assert!(problems[0].suggestion.contains("no WASI"));
+        let previous = Manifest::parse_for(path, &text, false, true).unwrap();
+        assert_eq!(previous.build.unwrap().target, WASI_TARGET);
     }
 
     #[test]

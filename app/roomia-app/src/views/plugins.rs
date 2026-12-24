@@ -438,6 +438,8 @@ impl PluginsWindow {
                             });
                             if let Err(error) = result {
                                 plugins.error = Some(format!("{id}: {error:#}"));
+                                // A plugin that kept crashing has lost its grants on disk.
+                                plugins.reload_rows(cx);
                             }
                             cx.notify();
                         }
@@ -490,6 +492,22 @@ impl PluginsWindow {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.update_rows(|_| Ok(()), cx);
+    }
+
+    /// Read the rows again without clearing the error on show, unlike `refresh`.
+    fn reload_rows(&self, cx: &mut Context<Self>) {
+        let read = cx
+            .background_executor()
+            .spawn(async { plugins::read_rows(&Paths::user()?, Utc::now()) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(rows) = read.await {
+                let _ = this.update(cx, |plugins, cx| {
+                    plugins.rows = rows;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn update_rows(

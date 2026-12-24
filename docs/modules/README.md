@@ -29,4 +29,5 @@ One short note per module for a maintainer who is new to the project: what it is
 - [core-vault-retrieve](core-vault-retrieve.md)
 - [core-vault-session](core-vault-session.md)
 - [core-workspace](core-workspace.md)
+- [plugin-broker](plugin-broker.md)
 - [room-format](room-format.md)

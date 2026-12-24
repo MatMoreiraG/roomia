@@ -112,6 +112,8 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
         Action::Run { id } => {
             let paths = Paths::user()?;
             let (dir, manifest) = install::current(&paths, &id)?;
+            // The broker checks this again, but only after the user has answered.
+            broker::check_not_revoked(&paths, &manifest)?;
             let host = host_binary()?;
             let log_dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;

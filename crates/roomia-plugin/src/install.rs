@@ -2000,7 +2000,7 @@ pub(crate) mod tests {
         fs::write(
             dir.path().join(manifest::FILE_NAME),
             format!(
-                "{}\n[build]\nrev = \"{COMMIT}\"\ntoolchain = '1.93.0'\ntarget = 'wasm32-wasip2'\ncommand = 'cargo build'\noutput = 'plugin.wasm'\n[data]\nfiles = ['assets/greeting.txt']\n",
+                "{}\n[build]\nrev = \"{COMMIT}\"\ntoolchain = '1.93.0'\ntarget = 'wasm32-unknown-unknown'\ncommand = 'cargo build'\noutput = 'plugin.wasm'\n[data]\nfiles = ['assets/greeting.txt']\n",
                 MANIFEST.replace(&"a".repeat(64), &sha256_hex(MODULE)),
             ),
         )?;
@@ -2371,7 +2371,7 @@ pub(crate) mod tests {
         fs::write(
             dir.path().join(manifest::FILE_NAME),
             format!(
-                "{text}\n[settings]\ninterval = 60\n[build]\nrev = \"{commit}\"\ntoolchain = '1.93.0'\ntarget = 'wasm32-wasip2'\ncommand = 'cargo build'\noutput = 'plugin.wasm'\n[data]\nfiles = ['assets/greeting.txt']\n"
+                "{text}\n[settings]\ninterval = 60\n[build]\nrev = \"{commit}\"\ntoolchain = '1.93.0'\ntarget = 'wasm32-unknown-unknown'\ncommand = 'cargo build'\noutput = 'plugin.wasm'\n[data]\nfiles = ['assets/greeting.txt']\n"
             ),
         )?;
         fs::create_dir(dir.path().join("assets"))?;
