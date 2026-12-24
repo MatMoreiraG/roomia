@@ -2285,6 +2285,10 @@ fn start_job(
             shell_undeclared: shell.shell_undeclared.clone(),
         },
         conversation,
+        // A called agent that delegates blocks itself, not the leader.
+        leader_waits: options.interactive
+            && !background
+            && std::env::var_os("ROOMIA_ROLE").is_none(),
     };
     let result = if background || detached {
         // A sync call through the door is submit + wait: the job outlives a caller that dies
