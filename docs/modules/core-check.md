@@ -2,37 +2,32 @@
 
 ## Purpose
 
-This module implements the check gate (issue 88): after an agent finishes a writing job, roomia runs the room's configured tests in the job's checkout. The job only completes once the check passes. A failing command runs once more (flaky guard #39); two failures in a row resume the agent with a failure digest, within `[check]` limits.
+This module reads test results and decides what follows a failure (issues 88 and 350). The merge queue runs the room's configured tests on the commit that would land; `roomia check` runs them by hand. A failing command runs once more (flaky guard #39); two failures in a row resume the agent with a failure digest, within `[check]` limits.
 
 ## How Parts Fit Together
 
 - `CheckRun` is one execution of the check: `Passed` (with `on_retry`, command count, skipped notes), `Failed` (with digest), `TimedOut` (with digest), `Skipped` (reason), `Killed` (SIGKILL twice → memory pressure, not code failure).
-- `run`/`run_outcome`/`run_outcome_with_progress` execute the check: build commands via `test_runner::plan_for_checkout`, verify workspace trust, optionally wrap in test sandbox, run with `test_runner::run_with_progress` (retry_failed=true).
+- `run`/`run_outcome` execute the check: build commands via `test_runner::plan_for_checkout`, verify workspace trust, optionally wrap in test sandbox, run with `test_runner::run_with_progress` (retry_failed=true).
 - `from_outcome` converts `TestOutcome` → `CheckRun`: passed/skipped map directly; failed checks `killed()` → `Killed`; failed → `Failed{digest}`; timed out → `TimedOut{timeout_digest}`.
 - `digest` extracts ≤10 failures, ≤3 lines each, ≤1500 chars total from command output. Understands Cargo, rustc, pytest, go test, jest, vitest, mocha, maven, gradle, ctest, dotnet test formats.
-- `gate` loops: run check → if passed return; if failed/timed out and can resume → build prompt (`fix_prompt` or `timeout_prompt`), call `fix` closure (resumes agent), accumulate `fix_tokens`, check limits (`max_resumes`, `stop_without_progress`, `budget` from `fix_allowance`). Returns `GateOutcome`.
+- `Rounds::after` counts one test run and returns `Next`: `Resume(prompt)` (from `fix_prompt` or `timeout_prompt`) or `Ended(GateOutcome)`, within `max_resumes`, `stop_without_progress` and `budget` from `fix_allowance`. `Rounds` is saved on the job record as `fix_rounds`; the loop itself is `merge_queue::process_and_fix`.
 - `Limits` — `max_resumes`, `stop_without_progress`, `budget` (tokens for all fix rounds; `fix_allowance(first_run) = max(300_000, first_run/2)`).
-- `GateOutcome` — serializable result stored on job: `state` (`GateState::Passed|Skipped|Blocked`), `reason`, `digest`, `runs`, `resumes`, `passed_on_retry`, `skipped` commands, `tokens`, `fix_tokens`, `budget`, `timed_out`, `passed` (cached `PassedCheck` for merge queue reuse).
+- `GateOutcome` — serializable result stored on job: `state` (`GateState::Passed|Skipped|Blocked`), `reason`, `digest`, `runs`, `resumes`, `passed_on_retry`, `skipped` commands, `tokens`, `fix_tokens`, `budget`, `timed_out`.
 
-## Main Flow (gate)
+## Main Flow (`Rounds::after`)
 
-1. Initialize `GateOutcome` with job's prior `tokens`.
-2. Loop:
-   a. Run `check()` → `CheckRun`.
-   b. `Skipped` → return `GateState::Skipped`.
-   c. `Passed` → set reason (first pass / retry / after N fix rounds), return `GateState::Passed`.
-   d. `Killed` → block, return `GateState::Blocked`.
-   e. `Failed`/`TimedOut` → get digest.
-   f. Check stop conditions: cannot_resume? → block. Same digest as previous & `stop_without_progress`? → block. `resumes >= max_resumes`? → block. `fix_tokens >= budget`? → block.
-   g. Increment `resumes`, build prompt, call `fix(prompt)` → tokens used, add to `tokens` and `fix_tokens`, loop.
+1. Count the run.
+2. `Skipped` → end with `GateState::Skipped`.
+3. `Passed` → set reason (first pass / retry / after N fix rounds), end with `GateState::Passed`.
+4. `Killed` → end with `GateState::Blocked`.
+5. `Failed`/`TimedOut` → check stop conditions on the digest: cannot_resume? Same digest as previous & `stop_without_progress`? `resumes >= max_resumes`? `fix_tokens >= budget`? Any of them → end with `GateState::Blocked`.
+6. Otherwise increment `resumes`, keep the digest and return the prompt. The caller adds the round's tokens to `fix_tokens`.
 
 ## Public Types & Functions Maintainers Need
 
 - `CheckRun` — `Passed { on_retry, commands, skipped }`, `Failed { digest }`, `TimedOut { digest }`, `Skipped(String)`, `Killed(String)`.
 - `run(room, policy, checkout, changed, error_lines, cancelled)` → `CheckRun`.
 - `run_outcome(room, policy, checkout, changed, cancelled)` → `TestOutcome` (pub(crate)).
-- `run_outcome_with_progress(..., starting)` → `TestOutcome` (pub(crate)).
-- `nothing_changed(changed)` → `Option<TestOutcome>` (pub(crate), returns pass when no tracked files changed).
 - `run_in(room, dir, base)` → `Result<CheckRun>` (CLI `roomia check` entry).
 - `from_outcome(outcome, error_lines, timeout)` → `CheckRun`.
 - `timeout_digest(outcome, timeout)` → `String` (one line per timed-out command).
@@ -47,8 +42,8 @@ This module implements the check gate (issue 88): after an agent finishes a writ
 - `Limits` — `max_resumes`, `stop_without_progress`, `budget`.
 - `GateState` — `Passed`, `Skipped`, `Blocked`.
 - `GateOutcome` — fields above; `to_value()` → `Value`, `blocked_text()` → `String`.
-- `gate(limits, cannot_resume, tokens, check, fix)` → `Result<GateOutcome>`.
-- `PassedCheck` (pub(crate)) — `run: TestOutcome`, `sandboxed: bool` (for merge queue reuse).
+- `Rounds` — `runs`, `resumes`, `tokens`, `fix_tokens`, `digest`; `after(limits, cannot_resume, run)` → `Next`.
+- `Next` — `Resume(String)`, `Ended(GateOutcome)`.
 
 ## What It Refuses & Why
 
@@ -64,33 +59,17 @@ This module implements the check gate (issue 88): after an agent finishes a writ
 ## Example Caller
 
 ```rust
-use roomia_core::check::{gate, Limits, CheckRun, GateState, fix_allowance};
-use roomia_core::test_runner::{TestOutcome, TestState};
-use std::time::Duration;
+use roomia_core::check::{CheckRun, Limits, Next, Rounds, fix_allowance};
 
 let limits = Limits {
     max_resumes: 3,
     stop_without_progress: true,
     budget: Some(fix_allowance(500_000)), // first run used 500k tokens
 };
-let mut check_count = 0;
-let outcome = gate(
-    &limits,
-    None, // cannot_resume: all agents resumable
-    500_000, // job tokens before gate
-    || {
-        check_count += 1;
-        if check_count == 1 {
-            CheckRun::Failed { digest: "- test_auth\n  assertion failed".into() }
-        } else {
-            CheckRun::Passed { on_retry: false, commands: 2, skipped: vec![] }
-        }
-    },
-    |prompt| {
-        eprintln!("Agent prompt: {}", prompt);
-        Ok(150_000) // fix round tokens
-    },
-)?;
-assert_eq!(outcome.state, GateState::Passed);
-assert_eq!(outcome.resumes, 1);
+let mut rounds = Rounds { tokens: 500_000, ..Rounds::default() };
+let run = CheckRun::Failed { digest: "- test_auth\n  assertion failed".into() };
+match rounds.after(&limits, None, run) {
+    Next::Resume(prompt) => { /* resume the agent, add its tokens to rounds.fix_tokens */ }
+    Next::Ended(outcome) => { /* passed, skipped or blocked */ }
+}
 ```

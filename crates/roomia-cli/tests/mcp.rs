@@ -5040,8 +5040,7 @@ fn isolated_chairs_run_together_and_merge_distinct_files() -> Result<()> {
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
-fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_retesting()
--> Result<()> {
+fn a_failed_merge_test_resumes_the_same_session_and_the_fix_lands() -> Result<()> {
     skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
@@ -5070,16 +5069,10 @@ fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_r
     assert_eq!(result["check"]["state"], "passed", "{result}");
     assert_eq!(result["check"]["resumes"], 1, "{result}");
     assert_eq!(result["check"]["runs"], 2, "{result}");
-    // Two failing runs (the retry), one resume, one passing run; the merge queue did not test
-    // the same commit again.
+    // All in the merge queue: two failing runs (the retry), one resume, one passing run.
     assert_eq!(fs::read_to_string(&runs)?, "ran\nran\nran\n");
     assert_eq!(result["merge"]["state"], "accepted", "{result}");
-    assert!(
-        result["merge"]["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("check gate passed")),
-        "{result}"
-    );
+    assert!(result["merge"]["tested"].is_string(), "{result}");
     assert_eq!(fs::read_to_string(project.join("fixed"))?, "fixed\n");
 
     let prompts = fs::read_to_string(fixture.root.path().join("chair-a/fix-prompts"))?;
@@ -5437,7 +5430,7 @@ fn rooms_rename_keeps_the_worktree_queue_leader_history_and_trust() -> Result<()
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
-fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_the_digest()
+fn the_merge_queue_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_the_digest()
 -> Result<()> {
     skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
@@ -5457,7 +5450,7 @@ fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_th
     assert!(error.contains("no progress"), "{error}");
     assert!(error.contains("error: never passes"), "{error}");
     assert!(error.contains("roomia merge retry"), "{error}");
-    assert!(result["merge"].is_null(), "{result}");
+    assert_eq!(result["merge"]["state"], "tests_failed", "{result}");
     // Nothing landed; the checkout is kept for the leader.
     assert!(!project.join("stuck").exists());
     let id = job["id"].as_str().context("missing job id")?;

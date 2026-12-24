@@ -36,7 +36,7 @@ use serde_json::json;
 use crate::{
     adapter, admission,
     call_policy::{LandWhenDirty, MergePolicy, OnConflict, ReviewMode, RoomPolicy},
-    check::PassedCheck,
+    check::{self, CheckRun, GateOutcome, GateState, Next},
     jobs::{self, Jobs},
     landed_outside::{self, OutsideLanding},
     platform, registry,
@@ -99,24 +99,11 @@ fn out_of_memory_reason(run: &TestOutcome, id: &str) -> Option<String> {
 pub struct PendingMerge {
     pub(crate) worktree: Worktree,
     pub(crate) head: String,
-    /// The check gate passed on `head` in the job checkout (issue 88), with the same `[tests]`
-    /// commands the queue would run, so a fast-forward to `head` lands without running them
-    /// again.
-    checked: Option<PassedCheck>,
 }
 
 impl PendingMerge {
     pub(crate) fn new(worktree: Worktree, head: String) -> Self {
-        Self {
-            worktree,
-            head,
-            checked: None,
-        }
-    }
-
-    pub(crate) fn checked(mut self, checked: Option<PassedCheck>) -> Self {
-        self.checked = checked;
-        self
+        Self { worktree, head }
     }
 
     /// Reattaches to the worktree of job `id` and seals it again (crash recovery, and later
@@ -213,9 +200,14 @@ pub struct MergeOutcome {
     /// The candidate commit the tests ran on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tested: Option<String>,
-    /// The candidate passed the check gate in the job checkout.
+    /// Kept for merge records written while a check gate in the job checkout could stand in for
+    /// the queue's tests; the queue now always runs them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gate_passed: bool,
+    /// The test run as `[check]` reads it, for the fix rounds; `None` when `[check]` is off, no
+    /// command ran, or a command was killed.
+    #[serde(skip)]
+    pub(crate) check: Option<CheckRun>,
     /// The room branch before and after landing (equal when nothing had to move).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -560,25 +552,197 @@ pub fn process(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> Mer
     process_with(room, jobs, id, pending, &adapter::resolve_merge_conflict)
 }
 
-pub fn approve_review(room: &Room, selector: &str, receipt: &str, reason: &str) -> Result<Value> {
-    let jobs = Jobs::new(room);
-    let (id, pending, diff) = jobs.approve_review(room, selector, receipt, reason)?;
-    let commit = pending.head.clone();
-    let outcome = merge_approved(room, &jobs, &id, pending)?;
-    Ok(serde_json::json!({"id": id, "approved_commit": commit, "diff": diff, "merge": outcome}))
+/// How a job's merge ended once no fix round is left to run.
+pub(crate) struct Settled {
+    pub outcome: MergeOutcome,
+    /// The fix rounds as one turn: the last reply with the usage of every round.
+    pub turn: Option<adapter::Turn>,
+    /// How `[check]` ended, stored on the job result.
+    pub check: Option<GateOutcome>,
 }
 
-fn merge_approved(
+impl Settled {
+    pub(crate) fn new(outcome: MergeOutcome) -> Self {
+        Self {
+            outcome,
+            turn: None,
+            check: None,
+        }
+    }
+}
+
+/// The agent side of a fix round.
+struct Fixer<'a> {
+    /// Why the job's session cannot be resumed, or `None` when it can.
+    cannot_resume: &'a dyn Fn(&Room, &str) -> Option<String>,
+    /// Resumes the session in the job's checkout with a prompt and seals what it leaves.
+    resume: &'a dyn Fn(&Room, &str, &str) -> Result<adapter::Turn>,
+}
+
+/// [`process`], and with `[check] enabled` the fix rounds after a failed test run (#350): the
+/// job, already out of the queue, takes a chair, its agent's session resumes with the failure
+/// digest, and the job joins the back of the queue with the new commit. An error is one of the
+/// fix round itself (a timeout, a limit, a violation) and ends the job as in any call.
+pub(crate) fn process_and_fix(
     room: &Room,
     jobs: &Jobs,
     id: &str,
     pending: PendingMerge,
-) -> Result<MergeOutcome> {
-    let outcome = process(room, jobs, id, pending);
-    if outcome.state != MergeState::WaitingForReview {
-        jobs.finish_merge(id, outcome.state.landed(), outcome.reason.clone())?;
+) -> Result<Settled> {
+    let fixer = Fixer {
+        cannot_resume: &adapter::cannot_fix,
+        resume: &adapter::fix_failed_merge,
+    };
+    process_and_fix_with(
+        room,
+        jobs,
+        id,
+        pending,
+        &adapter::resolve_merge_conflict,
+        &fixer,
+    )
+}
+
+fn process_and_fix_with(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    mut pending: PendingMerge,
+    resolve: &ResolveConflict<'_>,
+    fixer: &Fixer<'_>,
+) -> Result<Settled> {
+    let log = MergeLog::new(room, id);
+    let mut turn: Option<adapter::Turn> = None;
+    loop {
+        let mut outcome = process_with(room, jobs, id, pending, resolve);
+        let failed = matches!(
+            outcome.state,
+            MergeState::TestsFailed | MergeState::Conflict
+        );
+        let settled = |outcome, turn, check| {
+            Ok(Settled {
+                outcome,
+                turn,
+                check,
+            })
+        };
+        let Some(run) = outcome
+            .check
+            .take()
+            .filter(|_| failed || outcome.state.landed())
+        else {
+            return settled(outcome, turn, None);
+        };
+        let why = if failed {
+            (fixer.cannot_resume)(room, id)
+        } else {
+            None
+        };
+        let next = RoomPolicy::load(room.path())
+            .and_then(|policy| jobs.after_queue_test(id, &policy.check, why.as_deref(), run));
+        let (prompt, rounds) = match next {
+            Ok((Next::Resume(prompt), rounds)) => (prompt, rounds),
+            Ok((Next::Ended(check), _)) => {
+                if check.state == GateState::Blocked {
+                    outcome.reason = Some(blocked_reason(id, outcome.reason.as_deref(), &check));
+                    record_again(jobs, id, &outcome, &log);
+                }
+                let check = Some(check).filter(|check| check.state != GateState::Skipped);
+                return settled(outcome, turn, check);
+            }
+            // What the queue decided stands: the work landed, or the job stays blocked.
+            Err(error) => {
+                log.line(format!("could not count the test run: {error:#}"));
+                return settled(outcome, turn, None);
+            }
+        };
+        log.line(format!(
+            "discarded the merge; resuming the agent for fix round {}",
+            rounds.resumes
+        ));
+        if let Err(error) = jobs.begin_fix(id, rounds) {
+            if jobs::cancelled_record(room.path(), id) {
+                outcome.state = MergeState::Cancelled;
+                outcome.reason =
+                    Some("cancelled before the agent could fix the tests; nothing landed".into());
+            } else {
+                outcome.reason = Some(format!(
+                    "{}\nThe agent was not resumed: {error:#}",
+                    outcome.reason.as_deref().unwrap_or("the tests failed")
+                ));
+            }
+            record_again(jobs, id, &outcome, &log);
+            return settled(outcome, turn, None);
+        }
+        let next = (fixer.resume)(room, id, &prompt)?;
+        jobs.add_fix_tokens(id, next.usage)?;
+        let unfinished = crate::vault::declared_unfinished(&next.text);
+        turn = Some(match turn {
+            Some(first) => first.followed_by(next),
+            None => next,
+        });
+        jobs.enter_merge(id)?;
+        pending = PendingMerge::load(room, id)?;
+        if let Some(left) = unfinished {
+            let outcome = park_unfinished(room, jobs, id, &pending, &left);
+            return settled(outcome, turn, None);
+        }
     }
-    Ok(outcome)
+}
+
+/// The blocked job's reason for the leader: why no fix round follows, the digest and what the
+/// queue said.
+fn blocked_reason(id: &str, reason: Option<&str>, check: &GateOutcome) -> String {
+    let mut text = check.blocked_text();
+    if let Some(reason) = reason {
+        text.push_str(&format!("\nMerge queue: {reason}."));
+    }
+    text.push_str(&format!(
+        "\nThe job checkout is kept: fix it there and run `roomia merge retry {id}` to land it."
+    ));
+    if check.timed_out {
+        text.push_str(
+            " A retry without a change is safe too: the check hit its time limit, which is not a \
+             code failure.",
+        );
+    }
+    text
+}
+
+/// Records an outcome [`finish`] already recorded, after its state or reason changed.
+fn record_again(jobs: &Jobs, id: &str, outcome: &MergeOutcome, log: &MergeLog) {
+    let reason = outcome.reason.as_deref().unwrap_or_default();
+    log.line(format!("outcome: {}: {reason}", outcome.state.as_str()));
+    if let Err(error) = jobs.record_merge(id, outcome.to_value()) {
+        log.line(format!(
+            "could not record the outcome on the job: {error:#}"
+        ));
+    }
+}
+
+/// Merges a job whose own run has ended (an approved review, `roomia merge retry`, a salvage),
+/// with its fix rounds, and finishes the job unless it waits for leader review again.
+pub fn land(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> Result<MergeOutcome> {
+    match process_and_fix(room, jobs, id, pending) {
+        Ok(Settled { outcome, .. }) => {
+            if outcome.state != MergeState::WaitingForReview {
+                jobs.finish_merge(id, outcome.state.landed(), outcome.reason.clone())?;
+            }
+            Ok(outcome)
+        }
+        Err(error) => {
+            jobs.finish_failed_fix(id, &error)?;
+            Err(error)
+        }
+    }
+}
+
+pub fn approve_review(room: &Room, selector: &str, receipt: &str, reason: &str) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let (id, pending, diff) = jobs.approve_review(room, selector, receipt, reason)?;
+    let commit = pending.head.clone();
+    let outcome = land(room, &jobs, &id, pending)?;
+    Ok(serde_json::json!({"id": id, "approved_commit": commit, "diff": diff, "merge": outcome}))
 }
 
 /// Merges a job whose approval [`Jobs::hand_off_approval`] recorded, in the runner it started
@@ -596,7 +760,7 @@ pub fn run_handed_off_approval(room: &Room, id: &str) -> Result<()> {
             return Err(error);
         }
     };
-    merge_approved(room, &jobs, id, pending).map(|_| ())
+    land(room, &jobs, id, pending).map(|_| ())
 }
 
 fn review_outcome(pending: &PendingMerge) -> MergeOutcome {
@@ -1200,8 +1364,6 @@ enum Tested {
     Unverified(String),
     /// The test sandbox could not start, so nothing ran: the merge is parked, never landed.
     SandboxUnavailable(String),
-    /// The candidate is the job head the check gate already passed on; nothing ran again.
-    Checked(PassedCheck),
     Ran {
         run: TestOutcome,
         sandboxed: bool,
@@ -1211,10 +1373,7 @@ enum Tested {
 impl Step<'_> {
     fn refresh_review(&mut self, jobs: &Jobs, paths: &[String]) -> Result<Option<MergeOutcome>> {
         let head = self.pending.worktree.seal(&self.entry.id, paths)?;
-        if head != self.pending.head {
-            self.pending.head = head;
-            self.pending.checked = None;
-        }
+        self.pending.head = head;
         Ok(jobs
             .request_merge_review(&self.entry.id, self.pending, None)?
             .then(|| review_outcome(self.pending)))
@@ -1341,7 +1500,6 @@ impl Step<'_> {
         self.log
             .line(format!("conflict resolution produced {resolved}"));
         self.pending.head = resolved.clone();
-        self.pending.checked = None;
         self.entry.head = resolved;
         self.entry.mark(self.path, EntryState::Queued, None, None)
     }
@@ -1432,7 +1590,8 @@ impl Step<'_> {
         }
         let opts = RunOpts {
             timeout: policy.merge.test_timeout,
-            retry_failed: policy.merge.retry_failed_test,
+            // The digest a fix round gets says the failure is not flaky, so it needs both runs.
+            retry_failed: policy.merge.retry_failed_test || policy.check.enabled,
             kill_pause: test_runner::KILL_PAUSE,
             env: policy.tests.env.clone(),
             tail_lines: LOG_TAIL_LINES,
@@ -1521,10 +1680,14 @@ impl Step<'_> {
         policy: &RoomPolicy,
     ) -> MergeOutcome {
         let mut outcome = MergeOutcome::new(state, reason);
-        outcome.gate_passed = matches!(tested, Tested::Checked(_));
-        if let Tested::Ran { run, sandboxed } | Tested::Checked(PassedCheck { run, sandboxed }) =
-            tested
-        {
+        if let Tested::Ran { run, sandboxed } = tested {
+            if policy.check.enabled && !run.out_of_memory() && !run.killed() {
+                outcome.check = Some(check::from_outcome(
+                    run,
+                    policy.check.error_lines,
+                    policy.merge.test_timeout,
+                ));
+            }
             outcome.sandboxed = *sandboxed;
             outcome.tests = run
                 .commands
@@ -1623,7 +1786,6 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
     {
         step.entry.head.clone_from(&head);
         step.pending.head = head;
-        step.pending.checked = None;
     }
     if reviewed && let Some(review) = step.refresh_review(&jobs, &paths)? {
         return Ok(review);
@@ -1756,55 +1918,39 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             Some(&candidate),
             Some(&parent),
         )?;
-        let tested = match (&candidate, &step.pending.checked) {
-            (Candidate::FastForward(sha), Some(checked)) if *sha == step.pending.head => {
-                if checked.run.commands.is_empty()
-                    && let Some(languages) = untested_languages(&worktree.sealed_paths(sha)?)
+        let tested = match candidate.commit() {
+            None => {
+                // A report can be the entire result of an up-to-date job.
+                let reply = jobs
+                    .path(&step.entry.id, "md")
+                    .ok()
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .unwrap_or_default();
+                if reply.trim().is_empty()
+                    && deliverables.is_empty()
+                    && worktree.sealed_paths(&step.pending.head)?.is_empty()
                 {
-                    Tested::Unverified(format!(
-                        "the check gate ran no tests for the {languages} changes"
-                    ))
-                } else {
-                    step.log.line(format!(
-                        "the check gate passed on {sha} in the job checkout; not running the tests again"
+                    return Ok(MergeOutcome::new(
+                        MergeState::Blocked,
+                        "the agent returned an empty reply and changed nothing".to_owned(),
                     ));
-                    Tested::Checked(checked.clone())
                 }
+                Tested::Nothing
             }
-            _ => match candidate.commit() {
-                None => {
-                    // A report can be the entire result of an up-to-date job.
-                    let reply = jobs
-                        .path(&step.entry.id, "md")
-                        .ok()
-                        .and_then(|p| fs::read_to_string(p).ok())
-                        .unwrap_or_default();
-                    if reply.trim().is_empty()
-                        && deliverables.is_empty()
-                        && worktree.sealed_paths(&step.pending.head)?.is_empty()
-                    {
-                        return Ok(MergeOutcome::new(
-                            MergeState::Blocked,
-                            "the agent returned an empty reply and changed nothing".to_owned(),
-                        ));
-                    }
-                    Tested::Nothing
+            Some(sha) => match step.test(&policy, sha) {
+                Ok(tested) => tested,
+                Err(error) => {
+                    let Some(paths) = &step.entry.resolution else {
+                        return Err(error);
+                    };
+                    let mut outcome = MergeOutcome::new(
+                        MergeState::Conflict,
+                        format!("the merge gate failed after conflict resolution: {error:#}"),
+                    );
+                    outcome.conflicts = paths.clone();
+                    outcome.retests = retests;
+                    return Ok(outcome);
                 }
-                Some(sha) => match step.test(&policy, sha) {
-                    Ok(tested) => tested,
-                    Err(error) => {
-                        let Some(paths) = &step.entry.resolution else {
-                            return Err(error);
-                        };
-                        let mut outcome = MergeOutcome::new(
-                            MergeState::Conflict,
-                            format!("the merge gate failed after conflict resolution: {error:#}"),
-                        );
-                        outcome.conflicts = paths.clone();
-                        outcome.retests = retests;
-                        return Ok(outcome);
-                    }
-                },
             },
         };
         let commit = candidate.commit().map(str::to_owned);
@@ -1929,12 +2075,6 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                     Tested::Unverified(reason) | Tested::SandboxUnavailable(reason) => {
                         (MergeState::AcceptedUnverified, reason.clone())
                     }
-                    Tested::Checked(_) => (
-                        MergeState::Accepted,
-                        "the check gate passed on this commit; landed without running the \
-                         tests again"
-                            .to_owned(),
-                    ),
                     Tested::Ran { run, .. } => (
                         MergeState::Accepted,
                         if run.state == TestState::PassedOnRetry {
@@ -2040,52 +2180,6 @@ fn state_name(state: TestState) -> &'static str {
     }
 }
 
-/// Source file extensions and their language, for the fast path's rule that changed code needs
-/// a test run. A stopgap until the language spec loader gives the list.
-const SOURCE_LANGUAGES: &[(&str, &str)] = &[
-    ("rs", "Rust"),
-    ("py", "Python"),
-    ("go", "Go"),
-    ("js", "JavaScript"),
-    ("jsx", "JavaScript"),
-    ("mjs", "JavaScript"),
-    ("cjs", "JavaScript"),
-    ("ts", "TypeScript"),
-    ("tsx", "TypeScript"),
-    ("java", "Java"),
-    ("kt", "Kotlin"),
-    ("c", "C"),
-    ("h", "C"),
-    ("cc", "C++"),
-    ("cpp", "C++"),
-    ("cxx", "C++"),
-    ("hpp", "C++"),
-    ("cs", "C#"),
-];
-
-/// The languages of the source files among `paths`, for "the check gate ran no tests for the
-/// ... changes"; `None` when no source file changed. Any Rust file gives exactly "Rust", the
-/// message this rule had when it knew only Rust.
-fn untested_languages(paths: &[PathBuf]) -> Option<String> {
-    let mut languages: Vec<&str> = Vec::new();
-    for path in paths {
-        let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
-            continue;
-        };
-        if let Some((_, language)) = SOURCE_LANGUAGES
-            .iter()
-            .find(|(known, _)| *known == extension)
-            && !languages.contains(language)
-        {
-            languages.push(language);
-        }
-    }
-    if languages.contains(&"Rust") {
-        return Some("Rust".into());
-    }
-    (!languages.is_empty()).then(|| languages.join(", "))
-}
-
 fn describe(candidate: &Candidate) -> String {
     match candidate {
         Candidate::UpToDate => "up to date".into(),
@@ -2095,7 +2189,7 @@ fn describe(candidate: &Candidate) -> String {
     }
 }
 
-pub(crate) fn testing_phase(cmd: &TestCmd) -> String {
+fn testing_phase(cmd: &TestCmd) -> String {
     let detail = if cmd.folder.as_os_str().is_empty() || cmd.folder == Path::new(".") {
         std::borrow::Cow::Borrowed(cmd.command.as_str())
     } else {
@@ -4334,8 +4428,8 @@ mod tests {
                 assert_eq!(outcome.state, MergeState::TestsFailed);
                 jobs.finish_merge(id, false, outcome.reason)?;
                 assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "blocked");
-                // A job the check gate blocks never enters the queue, so its record still names
-                // its chair; the retry gives it to the queue while it merges (#318).
+                // An older record of a blocked job can still name its chair; the retry gives it to
+                // the queue while it merges (#318).
                 let record = fx.room.path().join("jobs").join(format!("{id}.json"));
                 let mut job: Value = serde_json::from_slice(&fs::read(&record)?)?;
                 job["chair"] = json!(1);
@@ -4401,6 +4495,192 @@ mod tests {
         assert!(result.get("worktree_merge_blocked").is_none());
         assert_eq!(fs::read_to_string(fx.project.join("seed"))?, "job edit\n");
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
+        Ok(())
+    }
+
+    /// Sets `[check]` and a test command that fails, printing the file `a`, unless `a` is absent
+    /// or says `fixed`. Each run adds the commit it tests to the returned file; the integration
+    /// checkout has no `.git`, its Git directory lies beside it.
+    fn fix_config(fx: &Fixture, check: &str) -> Result<PathBuf> {
+        let seen = fx.dir.join("seen");
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\n[check]\n{check}\n[tests]\n\
+             command = 'git --git-dir=../git rev-parse HEAD >> {}; \
+             text=$(cat a 2>/dev/null || echo fixed); \
+             if [ \"$text\" != fixed ]; then echo \"$text\"; exit 1; fi'\n",
+            seen.display(),
+        ))?;
+        Ok(seen)
+    }
+
+    fn settle(
+        fx: &Fixture,
+        id: &str,
+        pending: PendingMerge,
+        cannot_resume: Option<&str>,
+        resume: &dyn Fn(&Room, &str, &str) -> Result<adapter::Turn>,
+    ) -> Result<Settled> {
+        let why = |_: &Room, _: &str| cannot_resume.map(str::to_owned);
+        process_and_fix_with(
+            &fx.room,
+            &Jobs::new(&fx.room),
+            id,
+            pending,
+            &adapter::resolve_merge_conflict,
+            &Fixer {
+                cannot_resume: &why,
+                resume,
+            },
+        )
+    }
+
+    /// Runs a job whose agent left `content` in `a` and merges it the way a call does, with
+    /// `resume` as the agent of the fix rounds.
+    fn merge_with_fixes(
+        fx: &Fixture,
+        content: &str,
+        cannot_resume: Option<&str>,
+        resume: &dyn Fn(&Room, &str, &str) -> Result<adapter::Turn>,
+    ) -> Result<(String, Settled)> {
+        let jobs = Jobs::new(&fx.room);
+        jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "a", content)?;
+                jobs.save_reply(id, "reply")?;
+                jobs.save_merge_result(id, json!({"input_tokens": 10, "output_tokens": 5}))?;
+                jobs.enter_merge(id)?;
+                let settled = settle(fx, id, pending, cannot_resume, resume)?;
+                let outcome = &settled.outcome;
+                jobs.finish_merge(id, outcome.state.landed(), outcome.reason.clone())?;
+                Ok((id.to_owned(), settled))
+            },
+            |_| json!({"text": "reply"}),
+        )
+    }
+
+    fn fix_turn() -> Result<adapter::Turn> {
+        let usage = adapter::Usage {
+            input_tokens: 100,
+            cached_tokens: 0,
+            output_tokens: 1,
+        };
+        adapter::turn(Some("session"), Some("done"), usage)
+    }
+
+    #[test]
+    fn a_failed_test_run_resumes_the_agent_outside_the_queue_and_lands_the_fix() -> Result<()> {
+        let fx = Fixture::new()?;
+        let seen = fix_config(&fx, "enabled = true")?;
+        let prompts = std::cell::RefCell::new(Vec::new());
+        let (id, settled) = merge_with_fixes(&fx, "broken\n", None, &|room, id, prompt| {
+            prompts.borrow_mut().push(prompt.to_owned());
+            // The agent has a chair, and the queue goes on without the job.
+            let record = fx.room.path().join("jobs").join(format!("{id}.json"));
+            let job: Value = serde_json::from_slice(&fs::read(record)?)?;
+            assert_eq!(job["status"], "running");
+            assert!(!job["chair"].is_null(), "{job}");
+            assert!(job["merge"].is_null(), "{job}");
+            assert!(entry_of(&fx.queue()?, id).is_none());
+            let other = fx.process("other", fx.pending("other", "other", "other\n")?);
+            assert_eq!(other.state, MergeState::Accepted, "{other:?}");
+            commit(&Worktree::load(room, id)?.path, "a", "fixed\n")?;
+            fix_turn()
+        })?;
+
+        let outcome = &settled.outcome;
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        // Both jobs landed, and the last test run saw the commit the branch is at now.
+        assert_eq!(fs::read_to_string(fx.project.join("a"))?, "fixed\n");
+        assert_eq!(fs::read_to_string(fx.project.join("other"))?, "other\n");
+        let head = fx.head()?;
+        assert_eq!(outcome.tested.as_deref(), Some(head.as_str()));
+        assert_eq!(
+            fs::read_to_string(&seen)?.lines().last(),
+            Some(head.as_str())
+        );
+        let prompts = prompts.into_inner();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("broken"), "{}", prompts[0]);
+        assert!(prompts[0].contains("fix round 1 of 2"), "{}", prompts[0]);
+        let check = settled.check.expect("the check ran");
+        assert_eq!(check.state, GateState::Passed);
+        assert_eq!((check.runs, check.resumes), (2, 1));
+        assert_eq!((check.tokens, check.fix_tokens), (116, 101));
+        assert_eq!(settled.turn.expect("a fix round").usage.input_tokens, 100);
+        let job = Jobs::new(&fx.room).status(Some(&format!("id {id}")))?;
+        assert_eq!(job["status"], "done");
+        Ok(())
+    }
+
+    #[test]
+    fn fix_rounds_stop_without_progress_and_at_the_limit() -> Result<()> {
+        let fx = Fixture::new()?;
+        fix_config(&fx, "enabled = true")?;
+        let rounds = std::cell::Cell::new(0);
+        let idle = |_: &Room, _: &str, _: &str| {
+            rounds.set(rounds.get() + 1);
+            fix_turn()
+        };
+        let (id, settled) = merge_with_fixes(&fx, "broken\n", None, &idle)?;
+        assert_eq!(settled.outcome.state, MergeState::TestsFailed);
+        let reason = settled.outcome.reason.unwrap_or_default();
+        assert!(reason.contains("no progress"), "{reason}");
+        assert!(reason.contains("broken"), "{reason}");
+        assert!(reason.contains("roomia merge retry"), "{reason}");
+        assert_eq!(rounds.get(), 1);
+        let jobs = Jobs::new(&fx.room);
+        let selector = format!("id {id}");
+        assert_eq!(jobs.status(Some(&selector))?["status"], "blocked");
+
+        // A retry counts on: the failures the agent already saw do not resume it again.
+        let (id, pending) = jobs.begin_merge_retry(&fx.room, &id)?;
+        let settled = settle(&fx, &id, pending, None, &idle)?;
+        let reason = settled.outcome.reason.unwrap_or_default();
+        assert!(reason.contains("no progress"), "{reason}");
+        assert_eq!(rounds.get(), 1);
+        jobs.finish_merge(&id, false, Some(reason))?;
+
+        // Other failures after each round: `max_resumes` stops them.
+        rounds.set(0);
+        let (_, settled) = merge_with_fixes(&fx, "broken 0\n", None, &|room, id, _| {
+            rounds.set(rounds.get() + 1);
+            let content = format!("broken {}\n", rounds.get());
+            commit(&Worktree::load(room, id)?.path, "a", &content)?;
+            fix_turn()
+        })?;
+        assert_eq!(settled.outcome.state, MergeState::TestsFailed);
+        let reason = settled.outcome.reason.unwrap_or_default();
+        assert!(reason.contains("max_resumes = 2"), "{reason}");
+        assert!(reason.contains("broken 2"), "{reason}");
+        assert_eq!(rounds.get(), 2);
+        assert_eq!(fx.head()?, fx.base);
+        assert!(fx.queue()?.entries()?.is_empty());
+        Ok(())
+    }
+
+    fn no_fix(_: &Room, _: &str, _: &str) -> Result<adapter::Turn> {
+        bail!("the agent must not be resumed")
+    }
+
+    #[test]
+    fn a_failure_blocks_at_once_when_no_session_can_resume_or_check_is_off() -> Result<()> {
+        let fx = Fixture::new()?;
+        fix_config(&fx, "enabled = true")?;
+        let (_, settled) = merge_with_fixes(&fx, "broken\n", Some("no session"), &no_fix)?;
+        assert_eq!(settled.outcome.state, MergeState::TestsFailed);
+        let reason = settled.outcome.reason.unwrap_or_default();
+        assert!(reason.contains("no session"), "{reason}");
+        assert!(reason.contains("broken"), "{reason}");
+        assert_eq!(settled.check.expect("the check ran").resumes, 0);
+
+        fix_config(&fx, "enabled = false")?;
+        let (_, settled) = merge_with_fixes(&fx, "broken\n", None, &no_fix)?;
+        assert_eq!(settled.outcome.state, MergeState::TestsFailed);
+        assert!(settled.check.is_none());
+        assert_eq!(fx.head()?, fx.base);
         Ok(())
     }
 
@@ -5027,89 +5307,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rust_change_without_check_commands_lands_unverified() -> Result<()> {
-        let fx = Fixture::new()?;
-        let pending = fx.pending("a", "source.rs", "pub fn a() {}\n")?;
-        let head = pending.head.clone();
-        let checked = PassedCheck {
-            run: TestOutcome {
-                state: TestState::Passed,
-                ..TestOutcome::unverified("no test commands ran")
-            },
-            sandboxed: false,
-        };
-        let outcome = fx.process("a", pending.checked(Some(checked)));
-        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
-        assert_eq!(fx.head()?, head);
-        assert!(outcome.tests.is_empty());
-        assert!(!outcome.gate_passed);
-        let reason = outcome.reason.as_deref().unwrap();
-        assert!(
-            reason.contains("ran no tests for the Rust changes"),
-            "{reason}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn any_source_change_without_check_commands_lands_unverified() -> Result<()> {
-        let fx = Fixture::new()?;
-        let no_commands = || PassedCheck {
-            run: TestOutcome {
-                state: TestState::Passed,
-                ..TestOutcome::unverified("no test commands ran")
-            },
-            sandboxed: false,
-        };
-        let pending = fx.pending("py", "calc.py", "def div(a, b):\n    return a / b\n")?;
-        let outcome = fx.process("py", pending.checked(Some(no_commands())));
-        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
-        assert!(!outcome.gate_passed);
-        let reason = outcome.reason.as_deref().unwrap();
-        assert!(
-            reason.contains("the check gate ran no tests for the Python changes"),
-            "{reason}"
-        );
-
-        // A file of no known language keeps the gate's pass.
-        let pending = fx.pending("notes", "notes.md", "# Notes\n")?;
-        let outcome = fx.process("notes", pending.checked(Some(no_commands())));
-        assert!(outcome.gate_passed, "{outcome:?}");
-        assert!(
-            !outcome
-                .reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("ran no tests"),
-            "{outcome:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn untested_languages_names_the_changed_source() {
-        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
-        assert_eq!(untested_languages(&paths(&["README.md", "Makefile"])), None);
-        assert_eq!(
-            untested_languages(&paths(&["src/lib.rs"])).as_deref(),
-            Some("Rust")
-        );
-        // Rust keeps its exact message whatever else changed.
-        assert_eq!(
-            untested_languages(&paths(&["app.py", "src/lib.rs"])).as_deref(),
-            Some("Rust")
-        );
-        assert_eq!(
-            untested_languages(&paths(&["web/app.ts", "web/util.ts", "cmd/main.go"])).as_deref(),
-            Some("TypeScript, Go")
-        );
-        assert_eq!(
-            untested_languages(&paths(&["src/Calc.java", "native/calc.cpp", "Calc.cs"])).as_deref(),
-            Some("Java, C++, C#")
-        );
-    }
-
-    #[test]
     fn cargo_workspaces_run_from_their_own_folders_in_both_gates() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -5144,17 +5341,11 @@ mod tests {
         assert!(fs::read_to_string(&runs)?.contains(app_checks));
         fs::remove_file(&runs)?;
 
-        let outcome = fx.process(
-            "app",
-            pending.checked(Some(PassedCheck {
-                run: checked,
-                sandboxed: false,
-            })),
-        );
+        let outcome = fx.process("app", pending);
         assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
-        assert!(outcome.gate_passed);
         assert_eq!(outcome.tests.len(), 2);
-        assert!(!runs.exists());
+        assert!(fs::read_to_string(&runs)?.contains(app_checks));
+        fs::remove_file(&runs)?;
 
         // Even a malformed workspace manifest must be sent to Cargo for verification.
         let pending = fx.pending("queue-app", "app/Cargo.toml", "[workspace\n")?;

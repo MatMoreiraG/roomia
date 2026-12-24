@@ -382,7 +382,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         kind: FieldKind::Bool,
         applies: Applies::Live,
         default: DefaultValue::Bool(false),
-        help: "Run [tests] commands in each job checkout before the job finishes.",
+        help: "Resume the agent when the merge queue's [tests] commands fail.",
     },
     RoomField {
         key: "check.max_resumes",

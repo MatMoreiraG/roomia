@@ -62,7 +62,7 @@ The hard stop is enforced while a job runs only for agents whose CLIs report tok
 The second question is whether a cheap model gets to run commands on your machine. Every agent roomia calls gets one of three roles, lowest first:
 
 - `intern` reads the workspace and writes its own report under `deliverables/`. It edits nothing else and has no shell.
-- `junior` can also edit files in its own disposable copy of the repository. It has no shell, so it runs no tests. The check gate and the merge queue run them.
+- `junior` can also edit files in its own disposable copy of the repository. It has no shell, so it runs no tests. The merge queue runs them.
 - `senior` is a junior with a shell. It builds and tests inside its copy.
 
 No called role commits, pushes or lands anything. roomia commits the job's diff, the merge queue tests it and lands it, and the leader reviews it.
@@ -108,22 +108,20 @@ The Project tab of the desktop app does that lookup for you. It shows the reposi
 
 ### Tested before it lands
 
-Two things test a job, and they can run one after the other.
-
-The check gate is off until you set `enabled = true` under `[check]` in `room.toml`. When an agent finishes, roomia runs the `[tests]` commands for the folders the job touched, inside the job's own checkout and outside the agent's sandbox.
-
-1. A failing command gets a second run, so one flaky failure does not count.
-2. If it fails twice, roomia resumes the same agent session with a short digest: the test names and the first lines of each error. Then it checks again.
-3. It stops and returns the job blocked, with the digest, when the agent cannot resume a session, when a round leaves exactly the same failures, after `max_resumes` rounds (default 2), or when the job runs past its token budget.
-
-`roomia check` runs the same check by hand and prints the digest.
-
-Then the merge queue. There is one queue per workspace, first in, first out.
+The merge queue tests every job once, on the commit that would land. There is one queue per workspace, first in, first out.
 
 1. The job's sealed head joins the queue and waits until it is first.
-2. roomia builds the merge commit in an integration checkout and runs the tests there. If the check gate already passed on exactly that commit, it is not tested again.
+2. roomia builds the merge commit in an integration checkout and runs the `[tests]` commands for the folders the job touched there.
 3. Your branch is fast-forwarded only when the tests pass and the branch has not moved since the candidate was built. If it moved, the job is retested, up to `max_retests` times (default 2), then parked.
 4. A job that conflicts or fails keeps its worktree, so you or the leader can look at it. `[merge] on_conflict` says who handles a conflict: the leader (`ask_leader`, the default), the same agent, or a resolver agent you name. `roomia merge retry ID` tries again.
+
+With `enabled = true` under `[check]` in `room.toml` (off by default), the agent gets to fix its own failures.
+
+1. A failing command gets a second run, so one flaky failure does not count.
+2. If it fails twice, the job leaves the queue and roomia resumes the same agent session with a short digest: the test names and the first lines of each error. Then the job joins the queue again. The jobs behind it do not wait.
+3. It stops and returns the job blocked, with the digest, when the agent cannot resume a session, when a round leaves exactly the same failures, after `max_resumes` rounds (default 2), or when the rounds run past their token budget.
+
+`roomia check` runs the same commands by hand and prints the digest.
 
 ## Different AIs, same memory
 

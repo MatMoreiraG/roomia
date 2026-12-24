@@ -77,7 +77,7 @@ creating anything.
 The rest — `sealed_numstat`, `merge_numstat`, `sealed_git`, `MergeSource`, `path_chunks`,
 `ChangedFile`, `git_scope`, `room_checkout_dirty`, `changed_in_checkout`,
 `job_checkout_dirs`, `process_worktree_dirs`, `storage_key`, `is_ancestor`, `git_command`,
-`WorktreeMounts`, `mounts`, `report`, `review_diff`, `review_base`, `discard_check_leftovers`,
+`WorktreeMounts`, `mounts`, `report`, `review_diff`, `review_base`, `started`,
 `main_dirty_paths`, `fixture_only_change`, `ensure_no_untracked_files`, `changed_paths`,
 `sealed_paths` and the rename-journal helpers — are small readers and checkers the callers
 above use; read them when a command misbehaves.

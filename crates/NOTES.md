@@ -494,7 +494,8 @@ the checkout, the job ends `blocked` naming it, and the leader commits or delete
 `roomia merge retry`; the merge record's `tests_run` is 0 when no tests ran), releases the chair and the agent lock, and queues the
 job in the workspace's merge queue. The queue merges each job onto the current branch, runs the
 `[tests]` commands in a separate integration checkout (sandboxed unless `[merge] sandbox_tests =
-false`), and fast-forwards the branch only when they pass. A job that conflicts, fails its tests or
+false`), and fast-forwards the branch only when they pass. A job that conflicts, fails its tests
+(after its fix rounds when `[check]` is on, see Check below) or
 meets uncommitted edits to the same paths ends `blocked`, and its checkout stays for recovery
 (`roomia worktrees`, `roomia merge retry ID`). Deliverables-only and read-only roles never get a
 checkout.
@@ -547,16 +548,26 @@ warning to a call that uses a worktree when `roomia_platform::fs::available_spac
 worktrees folder is below `workspace::LOW_DISK_BYTES` (10 GiB); no value (Windows) means no
 warning. Setting the environment variable `ROOMIA_MIN_FREE_DISK=0` turns the warning off; the CLI test fixtures set it because the test disk is smaller than 10 GiB.
 
-Check gate (#88, `roomia-core/src/check.rs`, `adapter.rs` `check_gate` and `fix_round`). With
-`[check] enabled = true`, a job in its own checkout does not go to the merge queue straight
-away. Roomia seals the checkout, then runs the `[tests]` plan for `base..head` there with
-`retry_failed` always on, under the merge queue's test sandbox when `merge.sandbox_tests` is set,
-and resets the checkout to its head afterwards so nothing the check wrote is committed. Two
-failures in a row give a digest: per failing command its line, then per failure a test name
+Check (#88, #350, `roomia-core/src/check.rs`). The merge queue is the only automatic test run: a
+finished job is never tested in its own checkout, and nothing lands without passing on the exact
+commit that lands. `[check] enabled = true` decides what follows when the queue's tests fail;
+without it the job ends `blocked`. With it the queue runs its commands with `retry_failed` always
+on. Two failures in a row give a digest: per failing command its line, then per failure a test name
 (`---- NAME stdout ----`, `test NAME ... FAILED`), a compiler or clippy `error`, or a rustfmt
 `Diff in`, each with at most `error_lines` lines, at most 10 failures and 1500 characters.
-Roomia then resumes the agent's session (the adapter's own `session.resume`, as `continue`
-does) with the digest; each fix round is audited, logged in `costs.log` with the note `check
+The merge attempt is discarded and roomia resumes the agent's session with the digest
+(`process_and_fix` in `merge_queue.rs`, `fix_failed_merge` and `fix_round` in `adapter.rs`). The
+job has left the queue by then: `Jobs::begin_fix` waits for a chair the normal way, without a time
+limit, the agent works in the job's checkout, and `enter_merge` frees the chair and puts the job at
+the back of the queue. A call, an approved review, `roomia merge retry` and `merge salvage` all go
+through it (the last three by `merge_queue::land`); the recovery of a dead process's entry does
+not. The counts live on the job record (`fix_rounds`, `check::Rounds`), so the limits hold across
+a retry, a leader review and processes; a leader's send-back starts them again, and a round that
+got no chair does not count. With `review = "leader"` a fixed commit is not the approved one, so
+the job waits for review again before it is queued. A command killed by a signal or for lack of
+memory never resumes the agent. Fix rounds take `.AGENT.session.lock` shared: those of several jobs
+run side by side, but not beside a call that continues a stored session of that agent. Each fix
+round is audited, logged in `costs.log` with the note `check
 fix round` and sealed. Limits: `max_resumes` (default 2), `stop_without_progress` (an identical
 digest after a round), `token_budget` (the fix rounds' own allowance, `check::fix_allowance`:
 the input plus output tokens of all fix rounds of one check stay under the larger of
@@ -565,28 +576,27 @@ that starts finishes, and the next starts only while the rounds so far are under
 means no token limit). The first run never counts against it: the old whole-job budget (median
 job tokens times the overrun factor) refused the first round to every job big enough to need
 one (4kgbb, thpew, rvkwr, 80j9c), and there is no whole-job ceiling any more, since the first
-run's tokens are already spent when the gate starts. The stop reason names the limit that
+run's tokens are already spent when the tests start. The stop reason names the limit that
 stopped (`max_resumes`, `stop_without_progress`, fix allowance). In the `check` record,
 `tokens` is still the whole job, the new `fix_tokens` the rounds alone, and `budget` is now the
 fix allowance, not a whole-job budget. Agents that cannot resume headless (local),
 roles without `session_continue`, or a missing session id are blocked on the first real
 failure. A stop ends the job `blocked` with `check` in its result and the digest in its error;
 the checkout stays and `roomia merge retry ID` still lands it through the queue, which tests it.
-On a pass, the queue skips its tests when the candidate is a fast-forward to the checked head
-(`PendingMerge::checked`); a merge commit is tested as before. `roomia check [--dir DIR]
+`roomia check [--dir DIR]
 [--base REV]` runs the plan for the paths changed in DIR (default the workspace) and exits 0
-passed, 1 failed, 2 did not run. Fix rounds run under the same quota share watch as the first round (`GateCall::watch`). Left open: shared
-checkout jobs (`worktrees = false`) are not gated. Progress shows as the job's phase (`testing ...`, `fixing round N`).
+passed, 1 failed, 2 did not run. Fix rounds run under the same quota share watch as the first round (`FixCall::watch`). Left open: shared
+checkout jobs (`worktrees = false`) are not tested. Progress shows as the job's phase (`testing ...`, `fixing round N`).
 
 No change and documentation only (#350): a job whose `base..head` changes no tracked file skips
-the check gate and the merge queue (`finish_unchanged` in `merge_queue.rs`: deliverables kept,
-checkout removed, `accepted`), unless it left a queue entry behind. A change of documentation only
+the merge queue (`finish_unchanged` in `merge_queue.rs`: deliverables kept,
+checkout removed, `accepted`), unless it left a queue entry behind; so does a job whose fix round
+reverted every change. A change of documentation only
 (`documentation_only` in `workspace.rs`: `*.md`/`*.markdown`, pages and pictures under the root
-`docs/`, nothing in `test`, `tests`, `fixtures` or `testdata` folders) skips the check gate
-(`Worktree::needs_check`) and lands `accepted_unverified` with `tests_run` 0 and a reason saying
+`docs/`, nothing in `test`, `tests`, `fixtures` or `testdata` folders)
+lands `accepted_unverified` with `tests_run` 0 and a reason saying
 why. A file whose name is inside an `include_str!`, `include_bytes!` or `include!` of any `*.rs`
-file is tested as usual. Reads at run time are not detected. A fix round that reverts every change
-passes the gate with 0 commands (`nothing_changed` in `check.rs`); `roomia check` run by hand
+file is tested as usual. Reads at run time are not detected. `roomia check` run by hand
 still keeps the root command fallback.
 
 Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace
@@ -1256,7 +1266,8 @@ the test fixtures pass the variable through their cleared environment.
 - `[merge] max_parallel_gates = 2` (at least 1; 0 is refused) caps gates running at once, counting the
   integration checkout. A gate at the cap waits ("waiting for a gate slot") with no time limit; the
   `MEM_HOLD_MAX` bound applies to the memory wait only. With no gate running it always starts.
-- A waiting merge gate goes before check gates (#342, `admission.rs`). While it holds or is
+- A waiting merge gate goes before check gates (#342, `admission.rs`), which are now only
+  `roomia check` runs. While it holds or is
   refused it keeps `<room>/admission/<pid>.waiting`, and a check gate (`Gate::yields`) starts only
   if both still fit in slots and memory; during `hold_gate_slot` the cost is unknown, so no check
   gate starts. Running gates go on. A mark of a dead process, or one not rewritten for 60 s, is
@@ -1312,7 +1323,7 @@ for the channel notice or run `awaitmail` (up to 30 seconds), then `readmail`, a
 next interaction. The optional Claude Code plugin shows a visual toast to the user.
 
 Provisional results (#350 slice 1b): when the agent of a job in its own checkout stops, and again
-after each check gate fix round, `adapter.rs` `record_provisional` copies the reply and the sealed
+after each fix round, `adapter.rs` `record_provisional` copies the reply and the sealed
 diff to `jobs/ID.provisional.md` and `.diff` and records `provisional: {at, base, commit}`. Until
 the job lands, stops or enters leader review, `job_result` returns them with `provisional: true`
 (never marked read, no review receipt), `job_status` shows the paths, and `roomia jobs
