@@ -4889,7 +4889,7 @@ impl Jobs {
         crate::workspace::pin_parents(room, &pending, &new.paths, new.access.as_ref())
     }
 
-    /// Records the pending jobs whose commits the checkout of job `id` started from (#350).
+    /// Job `id` writes the room checkout after all, so it keeps the file wait (#350).
     pub(crate) fn record_shared_checkout(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
@@ -4900,6 +4900,7 @@ impl Jobs {
         Ok(())
     }
 
+    /// Records the pending jobs whose commits the checkout of job `id` started from (#350).
     pub(crate) fn record_parents(&self, id: &str, parents: &[Parent]) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
