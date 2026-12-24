@@ -1,7 +1,6 @@
 //! Devin quota. `devin -p -- "/usage"` does not work (`/usage` exists only in the interactive
-//! screen), so the reader starts `devin` on a pseudo-terminal in the room's workspace (a folder
-//! devin trusts), types `/usage`, reads until the Daily and Weekly lines are on screen and kills
-//! the process group:
+//! screen), so the reader starts `devin` on a pseudo-terminal, types `/usage`, reads until the
+//! Daily and Weekly lines are on screen and kills the process group:
 //!
 //! ```text
 //! Usage
@@ -12,22 +11,28 @@
 //! `/usage` costs nothing but starting devin takes seconds, so [`refresh_devin`] runs it at most
 //! every [`READ_INTERVAL`]; [`refresh_devin_forced`] always. Reading is cache-only.
 //!
+//! Devin loads project configuration from the folder it starts in (for example MCP server
+//! commands in `.devin/mcp_config.json`), so it never starts in a workspace: it starts in
+//! `devin-quota-cwd` in roomia's cache folder, private to the user and emptied before each run.
+//! If the screen mentions trust, nothing is typed and the read fails: roomia never answers a
+//! folder trust question.
+//!
 //! The pty comes from `roomia_platform::pty` (`nix` `openpty` on Linux; Windows reports it
 //! unsupported, as it would need ConPTY): a
 //! `portable-pty` dependency would be new weight in core for one `openpty`, and `script -qc`
 //! cannot set the terminal size a full-screen UI draws for.
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use roomia_platform::process::{Identity, Stop, stop_group};
 
@@ -50,6 +55,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// `/usage` is typed at the latest this long after the start, prompt or not.
 const READY_AFTER: Duration = Duration::from_secs(8);
 const WINDOWS: [&str; 2] = ["Daily", "Weekly"];
+/// The folder devin starts in, under roomia's cache folder.
+const FOLDER: &str = "devin-quota-cwd";
 
 pub fn read_devin(home: &Path, now: DateTime<Utc>) -> Quota {
     cli_usage::status(&cache_dir(home), &SPEC, unknown(), now)
@@ -57,37 +64,80 @@ pub fn read_devin(home: &Path, now: DateTime<Utc>) -> Quota {
 
 /// Read the usage screen when the cached reading is older than the interval or a window has
 /// reset. A failure is kept in the cache and shown by the quota; it also stops further tries for
-/// ten minutes. `workspace` is where devin starts: it must be a folder devin trusts.
-pub fn refresh_devin(home: &Path, workspace: &Path) -> Result<()> {
-    cli_usage::refresh(&cache_dir(home), &SPEC, Utc::now(), false, || {
-        usage(workspace)
-    })
+/// ten minutes. Devin never starts in the workspace (see the module text), so it is not used.
+pub fn refresh_devin(home: &Path, _workspace: &Path) -> Result<()> {
+    let cache = cache_dir(home);
+    cli_usage::refresh(&cache, &SPEC, Utc::now(), false, || usage(&cache))
 }
 
 /// A manual refresh: starts devin now, whatever the interval or an earlier failure.
-pub fn refresh_devin_forced(home: &Path, workspace: &Path) -> Result<()> {
-    cli_usage::refresh(&cache_dir(home), &SPEC, Utc::now(), true, || {
-        usage(workspace)
-    })
+pub fn refresh_devin_forced(home: &Path, _workspace: &Path) -> Result<()> {
+    let cache = cache_dir(home);
+    cli_usage::refresh(&cache, &SPEC, Utc::now(), true, || usage(&cache))
 }
 
-fn usage(workspace: &Path) -> Result<Usage> {
+fn usage(cache: &Path) -> Result<Usage> {
     let mut cmd = Command::new(CLI);
     // In-process keeps the agent loop in this process, so killing it leaves no daemon behind.
     cmd.args(["--process-model", "in-process"])
-        .current_dir(workspace)
         .env("TERM", "xterm-256color")
         .env_remove("DEVIN_SANDBOX");
     crate::adapter::restrict_for(&mut cmd, "devin");
+    usage_from(cache, cmd)
+}
+
+/// Start `cmd` in the empty folder under `cache` and read its usage screen.
+fn usage_from(cache: &Path, mut cmd: Command) -> Result<Usage> {
+    let folder = empty_folder(cache)?;
+    // `PWD` still names the caller's folder, which may be the workspace.
+    cmd.current_dir(&folder)
+        .env("PWD", &folder)
+        .env_remove("OLDPWD");
     let text = read_screen(cmd, "/usage", TIMEOUT, |text| {
         parse(text, Utc::now()).is_ok()
     })?;
     parse(&text, Utc::now())
 }
 
+/// The folder devin starts in: a real folder (not a link), private to the user, with nothing in
+/// it. Whatever an earlier run left there is removed.
+fn empty_folder(cache: &Path) -> Result<PathBuf> {
+    let folder = cache.join(FOLDER);
+    let context = || format!("could not prepare {}", folder.display());
+    roomia_platform::fs::create_private_dir(&folder).with_context(context)?;
+    ensure!(
+        fs::symlink_metadata(&folder)
+            .with_context(context)?
+            .is_dir(),
+        "{} must be a folder, not a link",
+        folder.display()
+    );
+    // Fails for a folder another user owns.
+    if let Some(private) = roomia_platform::fs::private_dir_permissions() {
+        fs::set_permissions(&folder, private).with_context(context)?;
+    }
+    for entry in fs::read_dir(&folder).with_context(context)? {
+        let entry = entry.with_context(context)?;
+        // The type of the entry itself: a link is removed, never followed.
+        if entry.file_type().with_context(context)?.is_dir() {
+            fs::remove_dir_all(entry.path()).with_context(context)?;
+        } else {
+            fs::remove_file(entry.path()).with_context(context)?;
+        }
+    }
+    Ok(folder)
+}
+
+/// Whether the screen may be a folder trust question. Broad on purpose: a false match only loses
+/// a reading, a miss could answer the question.
+fn asks_trust(text: &str) -> bool {
+    text.to_lowercase().contains("trust")
+}
+
 /// Run `cmd` on a pseudo-terminal, type `input` once its prompt is up and return the screen text
-/// (escapes stripped) as soon as `done` accepts it, the process ends or `timeout` passes. The
-/// process group is always killed and reaped before this returns.
+/// (escapes stripped) as soon as `done` accepts it, the process ends or `timeout` passes. A screen
+/// that mentions trust is an error and gets no input. The process group is always killed and
+/// reaped before this returns.
 fn read_screen(
     mut cmd: Command,
     input: &str,
@@ -101,6 +151,7 @@ fn read_screen(
         .stderr(Stdio::from(slave));
     roomia_platform::process::take_terminal(&mut cmd);
     let program = cmd.get_program().to_string_lossy().into_owned();
+    let folder = cmd.get_current_dir().map(Path::to_owned);
     let child = cmd
         .spawn()
         .with_context(|| format!("could not start {program}"))?;
@@ -123,6 +174,7 @@ fn read_screen(
     let mut last_data = start;
     let mut bytes: Vec<u8> = Vec::new();
     let mut typed = false;
+    let mut trust_question = false;
     let mut text = String::new();
     while start.elapsed() < timeout {
         let wait = (timeout - start.elapsed()).min(Duration::from_millis(100));
@@ -141,18 +193,40 @@ fn read_screen(
             if done(&text) {
                 break;
             }
+        } else if asks_trust(&text) {
+            trust_question = true;
+            break;
         } else if (text.contains('❯') && idle >= Duration::from_millis(400))
-            || (!bytes.is_empty() && idle >= Duration::from_secs(2))
-            || start.elapsed() >= READY_AFTER
+            // Never blind: keys typed before anything shows could answer a later question.
+            || (!text.trim().is_empty()
+                && (idle >= Duration::from_secs(2) || start.elapsed() >= READY_AFTER))
         {
             // Text and Enter apart: a full-screen UI takes one write with a newline as a paste.
             writer.write_all(input.as_bytes())?;
             thread::sleep(Duration::from_millis(300));
+            // A question drawn meanwhile must not get the Enter.
+            while let Ok(chunk) = chunks.try_recv() {
+                answer_queries(&chunk, &mut writer);
+                bytes.extend(chunk);
+            }
+            text = strip_ansi(&String::from_utf8_lossy(&bytes));
+            if asks_trust(&text) {
+                trust_question = true;
+                break;
+            }
             writer.write_all(b"\r")?;
             typed = true;
         }
     }
     drop(session);
+    if trust_question {
+        let folder = folder.unwrap_or_default();
+        bail!(
+            "{CLI} asks about folder trust in {}; roomia did not answer. Run `{CLI}` in that \
+             folder yourself to decide",
+            folder.display()
+        );
+    }
     if text.trim().is_empty() {
         bail!(
             "{CLI} printed nothing on a terminal within {} s",
@@ -420,6 +494,84 @@ mod tests {
         let usage = parse(&text, time("2026-12-06T12:00:00Z")).unwrap();
         assert_eq!(usage.windows[0].used, 6.0);
         assert_eq!(usage.windows[1].used, 7.0);
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "pseudo-terminals need ConPTY, not ported to Windows yet"
+    )]
+    fn devin_starts_in_an_emptied_private_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let folder = cache.join(FOLDER);
+        fs::create_dir_all(folder.join(".devin")).unwrap();
+        fs::write(folder.join(".devin/mcp_config.json"), "{}").unwrap();
+        let script = dir.path().join("where.sh");
+        fs::write(
+            &script,
+            "pwd -P > \"$SEEN\"\n\
+             ls -A | wc -l >> \"$SEEN\"\n\
+             . \"$FAKE\"\n",
+        )
+        .unwrap();
+        let seen = dir.path().join("seen");
+        fake_devin(dir.path());
+        let mut cmd = Command::new("sh");
+        cmd.arg(script)
+            .env("SEEN", &seen)
+            .env("FAKE", dir.path().join("fake-devin.sh"));
+        let usage = usage_from(&cache, cmd).unwrap();
+        assert_eq!(usage.windows[0].used, 6.0);
+        let seen = fs::read_to_string(seen).unwrap();
+        let mut lines = seen.lines();
+        assert_eq!(
+            Path::new(lines.next().unwrap()),
+            fs::canonicalize(&folder).unwrap()
+        );
+        assert_eq!(lines.next().unwrap().trim(), "0");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("workspace");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(FOLDER)).unwrap();
+        let error = empty_folder(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("not a link"), "{error}");
+        assert!(target.join("keep").exists());
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "pseudo-terminals need ConPTY, not ported to Windows yet"
+    )]
+    fn a_trust_question_gets_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("trust.sh");
+        fs::write(
+            &script,
+            "printf 'Do you trust this folder?\\r\\n\\342\\235\\257 Yes '\n\
+             read line\n\
+             : > \"$ANSWERED\"\n",
+        )
+        .unwrap();
+        let answered = dir.path().join("answered");
+        let mut cmd = Command::new("sh");
+        cmd.arg(script).env("ANSWERED", &answered);
+        let error = usage_from(dir.path(), cmd).unwrap_err().to_string();
+        assert!(error.contains("folder trust"), "{error}");
+        assert!(!answered.exists());
     }
 
     #[test]
