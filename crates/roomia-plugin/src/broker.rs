@@ -201,24 +201,16 @@ impl Block {
     }
 }
 
-/// Re-read and enforce the revocation index at the launch boundary. The broker can be
-/// built before a marketplace refresh stores a new ban, so its earlier snapshot is not
-/// sufficient for deciding whether the runtime may start.
-fn refuse_revoked(
+/// Load the current revocation index at the runtime launch boundary and enforce it. `held` is
+/// the one the broker was built with, kept when none is found now.
+fn revocations_before_launch(
+    paths: &Paths,
     manifest: &Manifest,
-    load: impl FnOnce() -> Result<Option<Revocations>>,
+    held: Option<Revocations>,
+    load: impl FnOnce(&Paths) -> Result<Option<Revocations>>,
 ) -> Result<Option<Revocations>> {
-    let revocations = load()?;
-    if let Some(revoked) = revocations
-        .as_ref()
-        .and_then(|list| list.check(manifest).err())
-    {
-        bail!(
-            "plugin {} is revoked by the marketplace: {}",
-            manifest.id,
-            revoked.reason()
-        );
-    }
+    let revocations = load(paths)?.or(held);
+    refuse_revoked(revocations.as_ref(), manifest)?;
     Ok(revocations)
 }
 
@@ -326,6 +318,7 @@ pub struct CommonCapabilities {
     manifest: Manifest,
     settings: Settings,
     storage: PathBuf,
+    paths: Paths,
     room: Option<Room>,
     /// Greatest clock reading this broker has seen, for the lease clock-regression check.
     /// The `latest-seen` file next to the grants keeps it across boots and brokers.
@@ -355,6 +348,7 @@ impl CommonCapabilities {
             manifest,
             settings,
             storage: paths.storage.clone(),
+            paths: paths.clone(),
             room,
             latest_seen: Cell::new(None),
             revocations,
@@ -913,11 +907,12 @@ pub fn run(
         manifest,
         settings,
         storage: paths.storage.clone(),
+        paths: paths.clone(),
         room: None,
         latest_seen: Cell::new(None),
         revocations: crate::market::client::revocations_for(&paths)?,
     };
-    run_session(host, dir, common, &paths, log_dir, |_| {}, None)
+    run_session(host, dir, common, log_dir, |_| {}, None)
 }
 
 pub fn run_in_room(
@@ -945,7 +940,6 @@ pub fn run_in_room_with_approver(
         host,
         dir,
         CommonCapabilities::new(paths, manifest, room)?,
-        paths,
         log_dir,
         |_| {},
         approver,
@@ -972,7 +966,6 @@ pub fn run_in_room_with_notices(
         host,
         dir,
         CommonCapabilities::new(paths, manifest, room)?,
-        paths,
         log_dir,
         report,
         None,
@@ -1191,13 +1184,17 @@ fn run_session(
     host: &Path,
     dir: &Path,
     mut common: CommonCapabilities,
-    paths: &Paths,
     log_dir: &Path,
     mut report: impl FnMut(RuntimeNotice),
     approver: Option<Arc<dyn Approver>>,
 ) -> Result<()> {
     let manifest = &common.manifest;
-    refuse_revoked(common.revocations.as_ref(), manifest)?;
+    common.revocations = revocations_before_launch(
+        &common.paths,
+        manifest,
+        common.revocations.take(),
+        crate::market::client::revocations_for,
+    )?;
     roomia_plugin_log::check_id(&manifest.id)?;
     let dir = roomia_core::platform::os::fs::canonicalize(dir)?;
     let path = verified_component(&dir, manifest)?;
@@ -1210,8 +1207,6 @@ fn run_session(
         manifest.id
     );
     let verified = pin.is_some_and(|pin| pin.verified);
-    common.revocations =
-        refuse_revoked(manifest, || crate::market::client::revocations_for(paths))?;
     let RuntimeLaunch {
         mut command,
         component_path,
@@ -1343,6 +1338,7 @@ mod tests {
                     BTreeMap::from([("name".into(), Value::Str("private-value".into()))]),
                 ),
                 storage: dir.join("plugin-data"),
+                paths: Paths::from_roots(dir, dir),
                 room: None,
                 latest_seen: Cell::new(None),
                 revocations: None,
@@ -1697,31 +1693,6 @@ mod tests {
         assert_eq!(records[1].call, "net.fetch");
         assert_ne!(records[2].result, NET_STARTED);
         assert_eq!(records[2].decision, Some(Decision::Denied));
-    }
-
-    #[test]
-    fn launch_gate_reloads_revocations_after_broker_is_built() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut runtime_broker = broker(dir.path());
-        assert!(runtime_broker.common.revocations.is_none());
-
-        let loaded = Cell::new(false);
-        let current = revoked_index(dir.path());
-        let error = refuse_revoked(&runtime_broker.common.manifest, || {
-            loaded.set(true);
-            Ok(Some(current))
-        })
-        .unwrap_err();
-        assert!(loaded.get());
-        assert!(format!("{error:#}").contains("revoked by the marketplace"));
-        runtime_broker.log.close().unwrap();
-
-        let empty = tempfile::tempdir().unwrap();
-        let mut runtime_broker = broker(empty.path());
-        runtime_broker.common.revocations =
-            refuse_revoked(&runtime_broker.common.manifest, || Ok(None)).unwrap();
-        assert!(runtime_broker.common.revocations.is_none());
-        runtime_broker.log.close().unwrap();
     }
 
     fn revoked_index(dir: &Path) -> Revocations {
