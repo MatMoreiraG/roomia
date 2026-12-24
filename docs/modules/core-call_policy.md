@@ -79,7 +79,7 @@ Temporary values parsed from `[calls]` in `room.toml`.
 `IfDisjoint` (default), `Never` — whether to land when the workspace has uncommitted changes.
 
 ### `ReviewMode` enum
-`None`, `Leader` (default) — whether the leader reviews before landing.
+`None`, `Leader` (default), `Always`: whether the leader reviews before landing. `Leader` holds a job only when it left the files or shell commands it declared, `Always` holds every job that changed something.
 
 ### `MergePolicy`
 Settings from `[merge]`: `review`, `on_conflict`, `resolver_agent`, `test_timeout`, `retry_failed_test`, `max_retests`, `excerpt_lines`, `land_when_dirty`, `sandbox_tests`, `max_parallel_gates` (default 2), `gate_test_threads` (optional integer, at least 1, unset by default). `take(table)` parses and validates.

@@ -57,9 +57,10 @@ misbehaves.
 
 ## Order of events in the main flow
 
-`queue_and_run` first asks for a leader review when the job has one or the room's
-`[merge] review` mode is `Leader` with sealed changes, and returns `WaitingForReview` while it
-waits. Otherwise it appends the entry (`Queue::append` hands out `seq`), then `wait_turn`
+`queue_and_run` first asks `Jobs::request_merge_review` when the job has a review or the room's
+`[merge] review` mode is not `None`, and returns `WaitingForReview` while it waits. The rule is in
+`Jobs::review_reason`: under `Leader` a job waits only when it left what it declared, under
+`Always` whenever it changed something. Otherwise it appends the entry (`Queue::append` hands out `seq`), then `wait_turn`
 polls until this job is entry zero — recovering dead holders in front of it (`recover`, at most
 `MAX_RECOVERIES` reruns per entry; a dead entry whose job a retry already took over is dropped
 instead of rerun) — and reports `queued behind <id>` as the job phase. Then

@@ -500,6 +500,21 @@ meets uncommitted edits to the same paths ends `blocked`, and its checkout stays
 (`roomia worktrees`, `roomia merge retry ID`). Deliverables-only and read-only roles never get a
 checkout.
 
+Leader review (`[merge] review`, #350 3f). `leader` (default) holds a job only when it left what it
+declared; `always` holds every job that changed something (the old `leader`); `none` holds none.
+`Jobs::review_reason` in `jobs.rs` is the one place that decides, and its line is kept on the job
+as `review_reason` (job result, `job_status`, the waiting outcome). Under `leader` a job that
+changed or left out something waits when: it has no `paths` or `access` to compare with; a changed
+path, or an untracked file the seal left out (kept deliverables aside), is not covered by `paths`,
+`access.edit`, `move` or `shared` (the seal's rule: a folder needs a trailing `/` in `access`); it
+has `shell_deviations`; or its role is not intern or junior and it was `shell_free`, had no
+`expected_shell`, or its commands were not seen (`shell_seen`: only adapters that report
+`shell_commands`, claude and codex; a fix round starts it over). A job that changed nothing never
+waits. A job that already has a review stays in review. After an approval, the commit of a fix
+round (`fix_head`) waits only when what it changed since the approved commit is outside the
+declaration; any other new commit waits. A conflict resolution on a job with no review is checked
+against the room head it was resolved on.
+
 `[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. A merging job holds no chair, so the queue first waits for one (queued jobs leave it the next free one), lends it to the resolver and frees it again. No chair wait has a time limit (#349): a queued job, a conflict resolution and a send-back wait until a chair is free, the job is cancelled or the process is stopped. Queued time is not elapsed time, never counts against an estimate or limit and records no overrun; a queued job whose process died is marked failed.
 
 At most eight jobs of a room are unfinished at once (`MAX_UNFINISHED` in `jobs.rs`, #350), because a merging job holds no chair. Running, fixing and merging jobs count, also while they wait for the merge queue or a chair to fix; jobs in leader review, blocked, parked or finished do not. At the cap a new call stays queued even with a free chair, with the reason as its `phase` in `room_status` and `job_status`, and starts when the count drops. The cap never holds a fix round, an approved review, a send-back, a job that moves to a fallback agent or a conflict resolver (`uncapped` on the queued record), so the count can pass eight for a while.
@@ -567,8 +582,9 @@ the back of the queue. A call, an approved review, `roomia merge retry` and `mer
 through it (the last three by `merge_queue::land`); the recovery of a dead process's entry does
 not. The counts live on the job record (`fix_rounds`, `check::Rounds`), so the limits hold across
 a retry, a leader review and processes; a leader's send-back starts them again, and a round that
-got no chair does not count. With `review = "leader"` a fixed commit is not the approved one, so
-the job waits for review again before it is queued. A command killed by a signal or for lack of
+got no chair does not count. With `review = "leader"` a fixed commit of an approved job waits for
+review again only when the round changed something outside the declaration (`always` asks again for
+any new commit; see Leader review above). A command killed by a signal or for lack of
 memory never resumes the agent. Fix rounds take `.AGENT.session.lock` shared: those of several jobs
 run side by side, but not beside a call that continues a stored session of that agent. Each fix
 round is audited, logged in `costs.log` with the note `check

@@ -687,6 +687,7 @@ fn process_and_fix_with(
             let outcome = park_unfinished(room, jobs, id, &pending, &left);
             return settled(outcome, turn, None);
         }
+        jobs.note_fix_head(id, &pending.head)?;
     }
 }
 
@@ -763,10 +764,13 @@ pub fn run_handed_off_approval(room: &Room, id: &str) -> Result<()> {
     land(room, &jobs, id, pending).map(|_| ())
 }
 
-fn review_outcome(pending: &PendingMerge) -> MergeOutcome {
+fn review_outcome(jobs: &Jobs, id: &str, pending: &PendingMerge) -> MergeOutcome {
+    let why = jobs
+        .review_reason_of(id)
+        .map_or_else(String::new, |why| format!(": {why}"));
     let mut outcome = MergeOutcome::new(
         MergeState::WaitingForReview,
-        format!("Waiting for leader review. {}", jobs::REVIEW_HINT),
+        format!("Waiting for leader review{why}. {}", jobs::REVIEW_HINT),
     );
     outcome.head = Some(pending.head.clone());
     outcome
@@ -830,12 +834,10 @@ fn queue_and_run(
     resolve: &ResolveConflict<'_>,
 ) -> Result<MergeOutcome> {
     ensure!(valid_id(id), "invalid job id {id:?}");
-    if (jobs.has_review(id)
-        || (RoomPolicy::load(room.path())?.merge.review == ReviewMode::Leader
-            && !pending.worktree.sealed_paths(&pending.head)?.is_empty()))
+    if (jobs.has_review(id) || RoomPolicy::load(room.path())?.merge.review != ReviewMode::None)
         && jobs.request_merge_review(id, pending, None)?
     {
-        return Ok(review_outcome(pending));
+        return Ok(review_outcome(jobs, id, pending));
     }
     let queue = Queue::open(room)?;
     // A job that changed nothing has nothing to wait for or test (#350). One that left a queue
@@ -871,6 +873,9 @@ fn queue_and_run(
         path: path.clone(),
     };
     log.line(format!("queued as {}", file_name(&path)));
+    // A job that needed no review enters the queue here; this records that stage. A job
+    // without a record has none.
+    let _ = jobs.set_phase(id, "queued");
     let Some(_turn) = wait_turn(&queue, room, &path, jobs, cancel)? else {
         let previous = previous_outcome(jobs, id, entry.state.as_str());
         let outcome = landed_outside::detect(
@@ -1376,7 +1381,7 @@ impl Step<'_> {
         self.pending.head = head;
         Ok(jobs
             .request_merge_review(&self.entry.id, self.pending, None)?
-            .then(|| review_outcome(self.pending)))
+            .then(|| review_outcome(jobs, &self.entry.id, self.pending)))
     }
 
     fn resolve_conflict(
@@ -1880,14 +1885,16 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                 OnConflict::SameAgent | OnConflict::Resolver => {
                     match step.resolve_conflict(&policy, &parent, conflicts, &paths) {
                         Ok(()) => {
-                            if reviewed
+                            // Also without an earlier review: the resolution can change
+                            // files outside the declaration.
+                            if (reviewed || policy.merge.review != ReviewMode::None)
                                 && jobs.request_merge_review(
                                     &step.entry.id,
                                     step.pending,
                                     Some(&parent),
                                 )?
                             {
-                                return Ok(review_outcome(step.pending));
+                                return Ok(review_outcome(&jobs, &step.entry.id, step.pending));
                             }
                             continue;
                         }

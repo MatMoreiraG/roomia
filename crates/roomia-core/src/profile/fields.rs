@@ -262,10 +262,10 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         key: "merge.review",
         section: "merge",
         label: "Job review",
-        kind: FieldKind::Choice(&["none", "leader"]),
+        kind: FieldKind::Choice(&["none", "leader", "always"]),
         applies: Applies::Live,
         default: DefaultValue::Text("leader"),
-        help: "Require the leader to review a job checkout's changes before they enter the merge queue.",
+        help: "Leader review before the merge queue: leader only for a job that left its declared files or commands, always for every change, or none.",
     },
     RoomField {
         key: "merge.on_conflict",
