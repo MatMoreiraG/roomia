@@ -42,6 +42,9 @@ creating anything.
   `base..head` there as one commit, or returns the paths where it does not apply and changes
   nothing. `dropped_parents` names the parents that did not land, `BEFORE_REPLAY` keeps the old
   head, and `resume_replay` finishes or takes back a replay whose process died.
+- `note_resolution` saves the room commit a conflict is about to be resolved on, and `resolved_on`
+  gives the last one a commit holds. The review rule and the review diff start there, also after a
+  crash. A replay clears the list.
 - `require_git_repository` is the gate: `roomia init` never runs `git init` (the desktop app's
   New room does, in an empty folder only), and worktree mode needs the workspace to be the
   checkout root on a checked-out branch with a commit.
@@ -70,11 +73,14 @@ creating anything.
   and refuses when any of the jobs was cancelled, closed or changed.
 - `finish` seals, then `integrate` loops: rebuild the candidate while the branch moves
   (`HeadMoved` retries up to twice without a queue), keep deliverables, land, cleanup.
-- `cleanup` / `cleanup_with_deliverables` remove the worktree, its private Git directory and
+- `cleanup_with_deliverables` removes the worktree, its private Git directory and
   the pin, after copying the room's deliverables with `keep_deliverables`; a failure returns
-  the manual steps instead of failing silently. `deliverable_paths` lists the files to copy for a job
-  that landed no commit, `landed_deliverables` for one that did: it leaves out declared folders, where
-  only build output is still untracked.
+  the manual steps instead of failing silently. It takes the commit that landed and stops when the
+  checkout or the job branch holds another one (`ensure_still_at`), which it checks again right before
+  the checkout goes and before the private Git directory goes. `deliverable_paths` lists the files to
+  copy for a job that landed no commit, `landed_deliverables` for one that did: it leaves out declared
+  folders, where only build output is still untracked. Both count the files named in `access.edit` and
+  `access.move` (`access_files`).
 - Saved work: `save_stop` (a job stopped at a limit, C13) stages the changed paths, scans the
   staged diff for secrets, email addresses and foreign home paths (`scan_saved_diff`), commits
   as roomia, imports the head, writes `<room>/saved/<id>.patch` (`SAVED_DIR`), and returns

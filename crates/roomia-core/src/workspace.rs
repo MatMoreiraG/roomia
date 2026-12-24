@@ -101,6 +101,11 @@ pub(crate) struct Worktree {
     /// A replay that is not finished, see [`Worktree::resume_replay`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replay: Option<Replay>,
+    /// The room commits whose conflicts with the job went to an agent, oldest first. Each is saved
+    /// before the attempt, so it counts only once the job's commit holds it, see
+    /// [`Worktree::resolved_on`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resolutions: Vec<String>,
     /// The room's job records, where each seal reads what the call declared. Not saved:
     /// [`Worktree::create_from`] and [`Worktree::load`] set it from their room.
     #[serde(skip)]
@@ -830,6 +835,7 @@ impl Worktree {
                 dropped: Vec::new(),
                 replayed_from: None,
                 replay: None,
+                resolutions: Vec::new(),
                 jobs: Some(jobs::Jobs::new(room)),
             };
             worktree.save(&worktree.record_path())?;
@@ -890,6 +896,26 @@ impl Worktree {
     /// Whether `base` is the job's starting commit from before its patch was replayed.
     pub(crate) fn replayed_from(&self, base: &str) -> bool {
         self.replayed_from.as_deref() == Some(base)
+    }
+
+    /// Saves that the job's conflict with the room commit `parent` is about to be resolved. Call it
+    /// before the checkout changes, so that no crash can lose what the result is compared with.
+    pub(crate) fn note_resolution(&mut self, parent: &str) -> Result<()> {
+        self.resolutions.push(parent.to_owned());
+        self.save(&self.record_path())
+    }
+
+    /// The room commit the last conflict resolution in `head` was made on. The review rule compares
+    /// `head` with it: a resolution that puts a file back as it was at `base` undoes room work, and
+    /// `base..head` does not show that. `None` when `head` holds no resolution; a failed attempt
+    /// leaves a commit that `head` does not hold.
+    pub(crate) fn resolved_on(&self, head: &str) -> Result<Option<&str>> {
+        for parent in self.resolutions.iter().rev() {
+            if is_ancestor(&self.path, parent, head)? {
+                return Ok(Some(parent.as_str()));
+            }
+        }
+        Ok(None)
     }
 
     /// Applies the job's own change (`base..head`) to the room commit `onto` and moves the
@@ -983,6 +1009,8 @@ impl Worktree {
             self.replayed_from = Some(std::mem::replace(&mut self.base, replay.base));
             self.room_base = None;
             self.parents.clear();
+            // The new base is a later room commit than any of them.
+            self.resolutions.clear();
             self.dropped = replay.dropped;
         }
         self.replay = None;
@@ -1360,15 +1388,16 @@ impl Worktree {
     /// Seals, prepares and lands the job in one step, then removes the worktree. Returns a
     /// cleanup warning; a blocked merge is an error that ends with the recovery text.
     pub(crate) fn finish(&self, room: &Room, id: &str) -> Result<Option<String>> {
-        let deliverables = self.integrate(room, id).map_err(|error| {
+        let (head, deliverables) = self.integrate(room, id).map_err(|error| {
             anyhow::anyhow!("Automatic merge blocked: {error:#}\n{}", self.recovery())
         })?;
-        Ok(self.cleanup_with_deliverables(&deliverables))
+        Ok(self.cleanup_with_deliverables(&head, &deliverables))
     }
 
-    fn integrate(&self, room: &Room, id: &str) -> Result<Vec<PathBuf>> {
+    /// Returns the sealed head that landed and the deliverables already copied to the room.
+    fn integrate(&self, room: &Room, id: &str) -> Result<(String, Vec<PathBuf>)> {
         let paths = jobs::Jobs::new(room).declared_paths(id);
-        self.seal(id, &paths)?;
+        let head = self.seal(id, &paths)?;
         // The direct path keeps today's rule (`land_when_dirty = "never"`): any uncommitted
         // tracked change in the room checkout blocks. `land` alone blocks only on the paths
         // the landing changes.
@@ -1385,24 +1414,35 @@ impl Worktree {
                 Ok(landed) if landed.from == landed.to => {
                     let deliverables = self.deliverable_paths(&paths)?;
                     self.keep_deliverables(room, &deliverables)?;
-                    return Ok(deliverables);
+                    return Ok((head, deliverables));
                 }
-                Ok(_) => return Ok(Vec::new()),
+                Ok(_) => return Ok((head, Vec::new())),
                 Err(LandError::HeadMoved(_)) if attempts < 2 => attempts += 1,
                 Err(error) => return Err(error.into()),
             }
         }
     }
 
-    /// Removes the worktree, its private Git directory and the starting-commit pin after the
-    /// job was accepted. Returns a warning, with the manual steps, when something stays behind.
+    /// [`Worktree::cleanup_with_deliverables`] for the commit the job branch holds now.
+    #[cfg(test)]
     pub(crate) fn cleanup(&self) -> Option<String> {
-        self.cleanup_with_deliverables(&[])
+        match self.branch_head() {
+            Ok(head) => self.cleanup_with_deliverables(&head, &[]),
+            Err(error) => Some(format!("{error:#}")),
+        }
     }
 
-    /// Also removes the untracked files already preserved by [`Worktree::keep_deliverables`].
-    pub(crate) fn cleanup_with_deliverables(&self, deliverables: &[PathBuf]) -> Option<String> {
-        if let Err(error) = self.remove(deliverables) {
+    /// Removes the worktree, its private Git directory and the starting-commit pin after the
+    /// job was accepted with the commit `head`, and the untracked files already preserved by
+    /// [`Worktree::keep_deliverables`]. Returns a warning, with the manual steps, when something
+    /// stays behind. No lock stops a commit in the checkout, so a newer one is looked for again
+    /// right before the checkout goes and, once nobody can commit there, before its commits go.
+    pub(crate) fn cleanup_with_deliverables(
+        &self,
+        head: &str,
+        deliverables: &[PathBuf],
+    ) -> Option<String> {
+        if let Err(error) = self.remove(head, deliverables) {
             return Some(format!(
                 "Merged into {}, but kept worktree {} and branch {}: {error:#}\n{}\
                  After saving remaining files, run `git -C {} worktree remove -- {}`. \
@@ -1418,7 +1458,7 @@ impl Worktree {
                 self.base,
             ));
         }
-        self.remove_state().err().map(|error| {
+        self.remove_state(head).err().map(|error| {
             format!(
                 "Merged and removed the checkout. Cleanup of Git state at {} failed: {error:#}",
                 self.common_git_dir.display()
@@ -1961,9 +2001,11 @@ impl Worktree {
     }
 
     /// Untracked regular files, including ignored ones, in `deliverables/` or the call's
-    /// declared files and directories.
+    /// declared files and directories, and the files its `access` says it writes.
     pub(crate) fn deliverable_paths(&self, paths: &[String]) -> Result<Vec<PathBuf>> {
-        self.untracked_in(&self.named_paths(paths))
+        let mut named = self.named_paths(paths);
+        named.extend(self.access_files());
+        self.untracked_in(&named)
     }
 
     /// As [`Worktree::deliverable_paths`], for a job that landed a commit. A declared directory
@@ -1972,7 +2014,17 @@ impl Worktree {
     pub(crate) fn landed_deliverables(&self, paths: &[String]) -> Result<Vec<PathBuf>> {
         let mut named = self.named_paths(paths);
         named.retain(|path| !self.path.join(path).is_dir());
+        named.extend(self.access_files());
         self.untracked_in(&named)
+    }
+
+    /// The files named in the job's `access.edit` and `access.move`. An entry with a trailing `/`,
+    /// or one that is a folder in the checkout, is left out: what Git ignores there is mostly
+    /// build output.
+    fn access_files(&self) -> Vec<PathBuf> {
+        let mut files = self.declared(&[]).files;
+        files.retain(|file| !self.path.join(file).is_dir());
+        files
     }
 
     /// The call's declared files and directories, without one that is the whole workspace.
@@ -2521,13 +2573,29 @@ impl Worktree {
         Ok(())
     }
 
-    fn remove(&self, deliverables: &[PathBuf]) -> Result<()> {
+    /// Refuses when the checkout or the job branch no longer holds exactly `head`: what came later
+    /// did not land, and the cleanup would delete it.
+    fn ensure_still_at(&self, head: &str) -> Result<()> {
+        for now in [
+            git_text(&self.path, &["rev-parse", "HEAD"])?,
+            self.branch_head()?,
+        ] {
+            ensure!(
+                now == head,
+                "its commit {now} is newer than the one that landed"
+            );
+        }
+        Ok(())
+    }
+
+    fn remove(&self, head: &str, deliverables: &[PathBuf]) -> Result<()> {
         ensure!(
             roomia_platform::fs::canonicalize(&self.path)? == self.path,
             "the job checkout path was redirected"
         );
         self.verify_admin()?;
         ensure_checkout_root(&self.path)?;
+        self.ensure_still_at(head)?;
         for file in deliverables {
             let source = self.path.join(file);
             ensure!(
@@ -2550,6 +2618,8 @@ impl Worktree {
             status(&self.path, true)?.is_empty(),
             "files remain in the job worktree"
         );
+        // Deleting the ignored files can take a while.
+        self.ensure_still_at(head)?;
         worktree_git(
             &self.common_git_dir,
             [
@@ -2569,7 +2639,15 @@ impl Worktree {
         let _ = fs::remove_dir(self.path.join(OUTBOX));
     }
 
-    fn remove_state(&self) -> Result<()> {
+    /// Removes the private Git directory, the record and the pin once the checkout is gone, unless
+    /// the job branch got a commit after `head` just before that.
+    fn remove_state(&self, head: &str) -> Result<()> {
+        let now = self.branch_head()?;
+        ensure!(
+            now == head,
+            "the job branch {} holds commit {now}, which is newer than the one that landed",
+            self.branch
+        );
         worktree_git(
             &self.project,
             ["update-ref", "-d", &self.base_ref, &self.base],
@@ -2636,12 +2714,14 @@ impl Leftover {
             return Ok(false);
         }
         let worktree = Worktree::load(room, &self.id)?;
+        // Read first: a commit made after the check below is then newer than this one.
+        let head = worktree.branch_head()?;
         if !jobs::Jobs::new(room).can_clean_worktree(&self.id)?
             || worktree.leftover_state()? != LeftoverState::Merged
         {
             return Ok(false);
         }
-        if let Some(warning) = worktree.cleanup() {
+        if let Some(warning) = worktree.cleanup_with_deliverables(&head, &[]) {
             anyhow::bail!("{warning}");
         }
         Ok(true)
@@ -5816,7 +5896,7 @@ mod tests {
         assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, head);
         assert_eq!(git_text(&project, &["show", "HEAD:result"])?, "job object");
         assert_eq!(git_text(&other.path, &["rev-parse", "HEAD"])?, base);
-        other.remove(&[])?;
+        other.remove(&base, &[])?;
         Ok(())
     }
 
@@ -5889,6 +5969,35 @@ mod tests {
         Ok(())
     }
 
+    /// The commit arrives after the caller looked at the head, while it copies deliverables.
+    #[test]
+    fn cleanup_keeps_a_commit_made_after_the_one_that_landed() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(project)?;
+        let job = Worktree::create(&room, "newer")?;
+        let landed = commit_file(&job.path, "result", "landed")?;
+        let later = commit_file(&job.path, "result", "later")?;
+
+        let warning = job
+            .cleanup_with_deliverables(&landed, &[])
+            .expect("the checkout stays");
+        assert!(
+            warning.contains("newer than the one that landed"),
+            "{warning}"
+        );
+        assert_worktree_retained(&job, &later)?;
+
+        // One that came right before the checkout went is still in the private Git directory.
+        job.remove(&later, &[])?;
+        assert!(!job.path.exists());
+        assert!(job.remove_state(&landed).is_err());
+        assert_eq!(job.branch_head()?, later);
+
+        job.remove_state(&later)?;
+        assert_worktree_removed(&job);
+        Ok(())
+    }
+
     #[test]
     fn cleanup_keeps_unharvested_notes_and_untracked_files() -> Result<()> {
         let (_dir, project) = worktree_project()?;
@@ -5939,7 +6048,7 @@ mod tests {
             let room = Room::init_with_workspace(path, Some(&project))?;
             let job = Worktree::create(&room, "untracked-room")?;
             assert!(job.path.join(".roomia/other").is_file());
-            job.remove(&[])?;
+            job.remove(&job.base, &[])?;
         }
         Ok(())
     }

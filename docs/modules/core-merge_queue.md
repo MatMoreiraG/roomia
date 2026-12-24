@@ -52,7 +52,11 @@ is the saved record of a batch, while there is one.
 - `MergeLog` is `jobs/<id>.merge.log`: every step stamped, and the output of each test command.
 - `clean_up_landed` ends every landing that moved the branch, also in a recovery: it keeps the
   checkout when it holds a newer commit than the one that landed (`kept_for_newer_work`), copies
-  ignored deliverables to the room and then removes the checkout. A problem there is a warning.
+  ignored deliverables to the room and then removes the checkout. It passes the landed commit on, so
+  the removal stops at a commit made meanwhile. A problem there is a warning.
+- `is_landing` says whether the queue is landing a job, or landed it without a record of that yet:
+  its entry is `Landing` and its process lives, someone has the turn, or the branch holds the
+  candidate. `Jobs` asks it before a cancel, a close and a dismissal, and refuses them.
 - `on_branch` says whether a commit landed. It reads the job's target branch, never `HEAD`, which can
   be detached.
 - `run_batch` tests and lands the head entry together with up to three entries behind it (#350 slices
@@ -110,10 +114,12 @@ name each half stays together. After any other end every entry is marked `alone`
 frees the turn and goes back to `wait_turn`, because another job may be first now. A job that has
 nobody to share a run with goes on in the same turn with `run_entry`. It first takes over the commit
 the checkout holds now (`Step::adopt_head`); one that is not the queued commit goes through the review
-rule again, also when the job needed no review before. Then it loops: detect a landing outside the queue first, refuse a fixture-only change,
+rule again, also when the job needed no review before. A checkout that cannot be read is an error, not
+an unchanged one. Then it loops: detect a landing outside the queue first, refuse a fixture-only change,
 build the candidate on the room head (`Candidate::UpToDate` short-circuits), handle conflicts
 by policy (`OnConflict::AskLeader` stops, `SameAgent`/`Resolver` call the agent through
-`resolve_conflict`, which writes no conflict markers and leaves the merge commit to roomia),
+`resolve_conflict`, which first saves the room head with `Worktree::note_resolution`, writes no
+conflict markers and leaves the merge commit to roomia),
 mark the entry `Testing`, run the test commands in the integration checkout through
 `test_runner::run_with_progress` (holding a gate slot and low-memory waits first), re-check
 cancellation and review, then mark `Landing` and call `Worktree::land_with_deliverables`. A
@@ -134,7 +140,8 @@ the reason recorded (`AcceptedUnverified`); no configured test command lands wit
 same way. `land_when_dirty = "never"` parks when the room checkout has uncommitted changes on
 landing paths. A job lands nothing while a parent it started from can still land. When its own change
 does not apply without a parent that ended, it is `Blocked` and its checkout and commit stay as they
-were. Cancellation during any step lands nothing (`Cancelled`). A batch lands nothing when its tests
+were. Cancellation during any step before `Landing` lands nothing (`Cancelled`); from then on a cancel
+is refused (`is_landing`). A batch lands nothing when its tests
 do not pass or when any of its jobs was cancelled, closed or changed. No job is failed for that, also
 not the one the output points to: only a run of the job by itself can fail it. Recovery refuses to
 take over an entry whose approval was replaced, and blocks an entry that died twice. A batch record

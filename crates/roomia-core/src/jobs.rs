@@ -6253,6 +6253,9 @@ impl Jobs {
             job.status != Status::Review,
             "use job_review_reject or roomia merge reject"
         );
+        if job.status == Status::Merging {
+            self.ensure_not_landing(&id, "cancelled")?;
+        }
         if job.status.seated() {
             ensure!(job.plan.is_some(), "only background jobs can be cancelled");
             interrupt(&job)?;
@@ -6288,6 +6291,19 @@ impl Jobs {
             "status": job.status,
             "error": job.error,
         }))
+    }
+
+    /// Refuses to cancel, close or dismiss a job the merge queue is landing. The Git command that
+    /// moves the branch goes on when its process is killed, which frees the jobs lock. Call it
+    /// under that lock: the queue marks a landing under it.
+    fn ensure_not_landing(&self, id: &str, ended: &str) -> Result<()> {
+        let room = Room::open(self.0.parent().context("missing room")?)?;
+        ensure!(
+            !merge_queue::is_landing(&room, id)?,
+            "the merge queue is landing job {id}, or landed it and has not recorded that yet; \
+             it cannot be {ended}. Check it again shortly, or run `roomia merge retry {id}`"
+        );
+        Ok(())
     }
 
     /// Updates the phase on the same job record that holds the merge outcome.
@@ -6333,7 +6349,8 @@ impl Jobs {
 
     /// The one place that decides whether a sealed job waits for leader review before the merge
     /// queue, and why, in one short line. `from` is the room head a conflict was resolved on;
-    /// without it the job's changes are read from its starting commit.
+    /// without it the job's changes are read from the one its checkout recorded
+    /// ([`crate::workspace::Worktree::resolved_on`]), else from its starting commit.
     fn review_reason(
         &self,
         job: &Job,
@@ -6388,7 +6405,8 @@ impl Jobs {
         if mode == ReviewMode::None {
             return Ok(None);
         }
-        let from = from.unwrap_or_else(|| worktree.review_base());
+        let resolved = worktree.resolved_on(&pending.head)?;
+        let from = from.or(resolved).unwrap_or_else(|| worktree.review_base());
         let changed = worktree.paths_between(from, &pending.head)?;
         if mode == ReviewMode::Always {
             return Ok((!changed.is_empty()).then(|| "review is set to always".into()));
@@ -6681,6 +6699,7 @@ impl Jobs {
             .map(|review| review.base.as_str())
             .filter(|base| !pending.worktree.replayed_from(base));
         let base = base
+            .or(pending.worktree.resolved_on(&pending.head)?)
             .or(last)
             .unwrap_or_else(|| pending.worktree.review_base())
             .to_owned();
@@ -7321,12 +7340,12 @@ impl Jobs {
                 && job.error.as_deref() == Some(CANCELLED_ERROR)
                 && job.merge_started.is_some();
             // A status refresh may already have blocked the job when its merging process died;
-            // the queue recovery that finishes the entry later still decides the outcome.
+            // the process that lands it in a batch, or recovers its entry, still decides the
+            // outcome.
             let interrupted = job.status == Status::Blocked
                 && job.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR);
             let merging = job.status == Status::Merging;
-            if (merging && landed)
-                || (outcome.recovered && (merging || interrupted))
+            if ((merging || interrupted) && (landed || outcome.recovered))
                 || (outcome.outside.is_some() && (merging || job.status == Status::Blocked))
                 || cancelled_after_landing
             {
@@ -7400,11 +7419,7 @@ impl Jobs {
             return Ok(None);
         }
         // A job whose merging process died reads blocked while the queue's recovery lands it.
-        ensure!(
-            !merge_queue::is_landing(room, &id)?,
-            "the merge queue is landing job {id}, or landed it and has not recorded that yet; \
-             it cannot be closed. Check it again shortly, or run `roomia merge retry {id}`"
-        );
+        self.ensure_not_landing(&id, "closed")?;
         let head = job
             .merge
             .as_ref()
@@ -7680,6 +7695,10 @@ impl Jobs {
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         ensure!(!job.status.pending(), "{} is still running", job.label());
+        // The queue reads a dismissed result as a closed job.
+        if what == Dismissal::Result && job.status == Status::Blocked {
+            self.ensure_not_landing(&id, "dismissed")?;
+        }
         job.end_conversation_because("dismissed");
         match what {
             Dismissal::Result => {
@@ -10506,6 +10525,37 @@ mod tests {
         assert_eq!(landed.status, Status::Done);
         assert_eq!(landed.error, None);
         assert!(landed.finished.is_some());
+        Ok(())
+    }
+
+    /// The owner of a batch saw the job's process alive and then recorded the landing as not
+    /// recovered. The process died in between, and a refresh noticed that first.
+    #[test]
+    fn a_landing_completes_a_job_a_refresh_blocked_as_interrupted() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for (id, state, status) in [
+            ("landed", "accepted", Status::Done),
+            ("failed", "tests_failed", Status::Blocked),
+        ] {
+            seated(&jobs, id, 1)?;
+            jobs.enter_merge(id)?;
+            let mut job = jobs.read(id)?;
+            job.pid = u32::MAX;
+            jobs.save(&job)?;
+            jobs.reconcile()?;
+            let blocked = jobs.read(id)?;
+            assert_eq!(blocked.status, Status::Blocked);
+            assert_eq!(blocked.error.as_deref(), Some(MERGE_INTERRUPTED_ERROR));
+
+            jobs.record_merge(id, json!({"state": state}))?;
+
+            let job = jobs.read(id)?;
+            assert_eq!(job.status, status, "{id}");
+            assert_eq!(job.error.is_none(), status == Status::Done, "{id}");
+        }
         Ok(())
     }
 
