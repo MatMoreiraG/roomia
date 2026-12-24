@@ -422,7 +422,8 @@ impl CommonCapabilities {
     }
 
     /// `has_grant` for one call. Every capability is also refused once the plugin is installed
-    /// from another origin, even if something granted the old one again.
+    /// from another origin, or an adoption that replaces it is unfinished, even if something
+    /// granted the old one again.
     fn may_call(&self, permission: &str) -> bool {
         self.has_grant(permission) && !self.origin_replaced()
     }

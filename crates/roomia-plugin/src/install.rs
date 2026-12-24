@@ -561,10 +561,16 @@ pub fn installed_versions(dir: &Path) -> Result<Vec<semver::Version>> {
     Ok(versions)
 }
 
-/// Whether an installed version of the plugin has another origin than `manifest`, as after an
-/// adoption. Takes no lock: the broker asks while it holds the grants file, which an adoption
-/// waits for while it holds the install lock.
+/// Whether the origin of `manifest` is replaced: an installed version of the plugin has another
+/// one, as after an adoption, or an unfinished adoption moves its state away. Takes no lock: the
+/// broker asks while it holds the grants file, which an adoption waits for while it holds the
+/// install lock.
 pub(crate) fn origin_replaced(plugins: &Path, manifest: &Manifest) -> bool {
+    // The marker first: an adoption removes it only after the new version is in place, so one
+    // that finishes between the two reads is still seen.
+    if being_adopted(plugins, manifest) {
+        return true;
+    }
     let dir = plugins.join(&manifest.id);
     installed_versions(&dir).is_ok_and(|versions| {
         versions.iter().any(|version| {
@@ -572,6 +578,17 @@ pub(crate) fn origin_replaced(plugins: &Path, manifest: &Manifest) -> bool {
                 .is_ok_and(|installed| installed.origin != manifest.origin)
         })
     })
+}
+
+/// Whether the adoption marker moves the state of `manifest`. One that is there but cannot be
+/// read may, so it counts.
+fn being_adopted(plugins: &Path, manifest: &Manifest) -> bool {
+    match read_adopt_marker(&plugins.join(ADOPT_MARKER)) {
+        Ok(marker) => marker.old_key == manifest.state_key(),
+        Err(error) => error
+            .downcast_ref::<io::Error>()
+            .is_none_or(|error| error.kind() != io::ErrorKind::NotFound),
+    }
 }
 
 /// The installed plugins, sorted by ID. One that cannot be read never hides the others.
@@ -1154,6 +1171,7 @@ fn count_storage_records(dir: &Path) -> Result<usize> {
 enum StopAfter {
     Marker,
     StorageRename,
+    Grants,
 }
 
 struct AdoptPayload {
@@ -1478,7 +1496,10 @@ fn execute_adoption_steps(
         };
         Grants::update(&paths.grants(), |grants| {
             let now = Utc::now();
-            if grants.has_entry(&marker.old_key) {
+            if grants.has_active_grants(&marker.new_key) {
+                // The entry moved before a crash: what is under the old key was granted since.
+                grants.revoke_key(&marker.old_key);
+            } else if grants.has_entry(&marker.old_key) {
                 grants.rekey(&marker.old_key, &marker.new_key)?;
             }
             if let Some((p, manifest)) = &new_manifest {
@@ -1493,6 +1514,10 @@ fn execute_adoption_steps(
             }
             Ok(())
         })?;
+    }
+    #[cfg(test)]
+    if stop_after == Some(StopAfter::Grants) {
+        return Ok(None);
     }
 
     // Step 4: install the staged payload into place and clean up old-origin versions.
@@ -3291,6 +3316,70 @@ pub(crate) mod tests {
         })?;
         assert!(matches!(write(), Err(broker::CommonError::Denied)));
         assert!(!paths.storage.join(&fixture.old_key).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_origin_granted_mid_adoption_is_refused_and_the_replay_finishes() -> Result<()> {
+        for stop in [
+            StopAfter::Marker,
+            StopAfter::StorageRename,
+            StopAfter::Grants,
+        ] {
+            let fixture = installed_with_state()?;
+            let paths = &fixture.paths;
+            let (_, old) = broker::installed(&paths.plugins, "hello")?;
+            let (_, stale) = broker::installed(&paths.plugins, "hello")?;
+            let mut running = broker::CommonCapabilities::open(paths, old, None)?;
+            let InstallOutcome::NeedsAdoption(adoption) =
+                Package::open(fixture.second.path().as_os_str())?.install(paths, By::Terminal, &[])?
+            else {
+                bail!("expected adoption request");
+            };
+            let new_key = adoption.info().new_key.clone();
+            adoption.adopt_with_permissions_inner(
+                paths,
+                By::Terminal,
+                &["storage".into()],
+                Some(stop),
+            )?;
+
+            Grants::update(&paths.grants(), |grants| {
+                grants.grant(&stale, "storage", By::Terminal, Utc::now())
+            })?;
+            assert!(matches!(
+                running.import(broker::CommonCall::StorageSet("late".into(), b"v".to_vec())),
+                Err(broker::CommonError::Denied)
+            ));
+
+            let listed = list(paths)?.plugins;
+            assert_eq!(listed[0].version, "0.2.0");
+            assert!(!paths.plugins.join(ADOPT_MARKER).exists());
+            assert!(!paths.storage.join(&fixture.old_key).exists());
+            assert!(paths.storage.join(&new_key).is_dir());
+            let grants = Grants::read(&paths.grants())?;
+            assert!(!grants.has_active_grants(&fixture.old_key));
+            assert!(grants.is_granted(&listed[0], "storage", Utc::now()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_adoption_marker_that_cannot_be_read_refuses_the_installed_plugin() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (_, old) = broker::installed(&paths.plugins, "hello")?;
+        let mut running = broker::CommonCapabilities::open(paths, old, None)?;
+        let mut read = || running.import(broker::CommonCall::StorageGet("k".into()));
+        let marker = paths.plugins.join(ADOPT_MARKER);
+
+        fs::write(&marker, "not an adoption marker")?;
+        assert!(matches!(read(), Err(broker::CommonError::Denied)));
+        fs::remove_file(&marker)?;
+        fs::create_dir(&marker)?;
+        assert!(matches!(read(), Err(broker::CommonError::Denied)));
+        fs::remove_dir(&marker)?;
+        assert!(read().is_ok());
         Ok(())
     }
 
