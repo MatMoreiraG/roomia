@@ -376,6 +376,13 @@ impl Grants {
         revoke(plugin, permission)
     }
 
+    /// Revoke every grant of exactly one state key. Its lease stays.
+    pub(crate) fn revoke_key(&mut self, key: &str) {
+        if let Some(plugin) = self.0.get_mut(key) {
+            revoke(plugin, None);
+        }
+    }
+
     /// Administrative revocation by ID, including records left by removed or damaged installs.
     pub fn revoke_id(&mut self, id: &str, permission: Option<&str>) -> usize {
         if valid_id(id).is_err() {

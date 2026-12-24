@@ -561,6 +561,19 @@ pub fn installed_versions(dir: &Path) -> Result<Vec<semver::Version>> {
     Ok(versions)
 }
 
+/// Whether an installed version of the plugin has another origin than `manifest`, as after an
+/// adoption. Takes no lock: the broker asks while it holds the grants file, which an adoption
+/// waits for while it holds the install lock.
+pub(crate) fn origin_replaced(plugins: &Path, manifest: &Manifest) -> bool {
+    let dir = plugins.join(&manifest.id);
+    installed_versions(&dir).is_ok_and(|versions| {
+        versions.iter().any(|version| {
+            read_previous(&dir.join(version.to_string()), &manifest.id, version)
+                .is_ok_and(|installed| installed.origin != manifest.origin)
+        })
+    })
+}
+
 /// The installed plugins, sorted by ID. One that cannot be read never hides the others.
 #[derive(Debug, Default)]
 pub struct Listing {
@@ -1376,6 +1389,16 @@ fn execute_adoption_steps(
     marker: &AdoptMarker,
     #[cfg(test)] stop_after: Option<StopAfter>,
 ) -> Result<Option<PathBuf>> {
+    // Before anything moves, take the old key's grants away. A running broker holds the grants
+    // file for the whole of a storage call, so after this no call can recreate the old folder,
+    // also after a crash. The payload lists what the new key gets, so a replay loses no grant.
+    if marker.payload.is_some() {
+        Grants::update(&paths.grants(), |grants| {
+            grants.revoke_key(&marker.old_key);
+            Ok(())
+        })?;
+    }
+
     // Step 1: rename plugin-data/<old_key> to <new_key>.
     let old_storage = paths.storage.join(&marker.old_key);
     let new_storage = paths.storage.join(&marker.new_key);
@@ -3218,6 +3241,56 @@ pub(crate) mod tests {
         })?;
         assert!(!paths.storage.join(manifest.state_key().as_ref()).exists());
         assert!(!paths.plugins.join("hello").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_adoption_waits_for_a_storage_write_and_moves_it() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (_, old) = broker::installed(&paths.plugins, "hello")?;
+        let InstallOutcome::NeedsAdoption(adoption) =
+            Package::open(fixture.second.path().as_os_str())?.install(paths, By::Terminal, &[])?
+        else {
+            bail!("expected adoption request");
+        };
+        let storage = crate::storage::Storage::new(&paths.storage, &old).unwrap();
+        // The broker holds this from its grant check to the end of a storage call.
+        let call = Grants::hold(&paths.grants())?.context("the install wrote no grants")?;
+        std::thread::scope(|scope| {
+            let adopting = scope.spawn(|| adoption.adopt(paths, By::Terminal, &[]));
+            // Time for the adoption to reach the grants, or to get ahead of the call if it can.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            storage.set("late", b"v").unwrap();
+            drop(call);
+            adopting.join().unwrap()
+        })?;
+        assert!(!paths.storage.join(&fixture.old_key).exists());
+        let (_, adopted) = broker::installed(&paths.plugins, "hello")?;
+        let moved = crate::storage::Storage::new(&paths.storage, &adopted).unwrap();
+        assert_eq!(moved.get("late").unwrap().as_deref(), Some(&b"v"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_plugin_cannot_recreate_its_old_storage_after_an_adoption_moved_it() -> Result<()> {
+        let fixture = interrupted_adoption()?;
+        let paths = &fixture.paths;
+        let (_, old) = broker::installed(&paths.plugins, "hello")?;
+        let mut running = broker::CommonCapabilities::open(paths, old, None)?;
+        let mut write =
+            || running.import(broker::CommonCall::StorageSet("late".into(), b"v".to_vec()));
+        assert!(matches!(write(), Err(broker::CommonError::Denied)));
+        assert!(!paths.storage.join(&fixture.old_key).exists());
+
+        // A command that read the old manifest before the adoption can grant it afterwards.
+        let (_, stale) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(list(paths)?.plugins[0].version, "0.2.0");
+        Grants::update(&paths.grants(), |grants| {
+            grants.grant(&stale, "storage", By::Terminal, Utc::now())
+        })?;
+        assert!(matches!(write(), Err(broker::CommonError::Denied)));
+        assert!(!paths.storage.join(&fixture.old_key).exists());
         Ok(())
     }
 

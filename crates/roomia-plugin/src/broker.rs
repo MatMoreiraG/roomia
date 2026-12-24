@@ -421,6 +421,14 @@ impl CommonCapabilities {
                 .is_granted(&self.manifest, permission, Utc::now())
     }
 
+    /// `has_grant` for one call. A storage call is also refused once the plugin is installed
+    /// from another origin, even if something granted the old one again.
+    fn may_call(&self, permission: &str) -> bool {
+        self.has_grant(permission)
+            && (permission != "storage"
+                || !install::origin_replaced(&self.paths.plugins, &self.manifest))
+    }
+
     /// Capabilities the user has granted, also while their lease is expired.
     fn consents(&self) -> BTreeSet<Capability> {
         CAPABILITIES
@@ -445,15 +453,15 @@ impl CommonCapabilities {
         let Ok(_held) = self.refresh_grants(call.permission()) else {
             return Err(CommonError::Denied);
         };
-        if !self.has_grant(call.permission()) {
+        if !self.may_call(call.permission()) {
             return Err(CommonError::Denied);
         }
         self.import_granted(call)
     }
 
     /// Reload the grants for one call. For storage, keep the returned file until the call is
-    /// done: `install::remove` revokes the grants and then deletes the storage, and a write
-    /// that was allowed just before would bring the folder back.
+    /// done: `install::remove` and an origin adoption revoke the grants and then delete or move
+    /// the storage, and a write that was allowed just before would bring the folder back.
     fn refresh_grants(&mut self, permission: &str) -> Result<Option<File>> {
         let held = if permission == "storage" {
             Grants::hold(&self.grants.path)?
@@ -561,7 +569,7 @@ impl Broker {
         let capability = call.capability();
         let name = call.name();
         let grants = self.common.refresh_grants(capability.permission());
-        let granted = grants.is_ok() && self.common.has_grant(capability.permission());
+        let granted = grants.is_ok() && self.common.may_call(capability.permission());
         if capability == Capability::Net {
             self.net_import(call, granted, output)?;
             return grants.map(drop);
