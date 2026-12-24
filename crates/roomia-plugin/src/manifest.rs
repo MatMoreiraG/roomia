@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fmt,
     fs::{self, File},
     io::{self, Read},
@@ -26,7 +26,6 @@ pub(crate) const COMMON: &[&str] = &[
     "storage",
     "timer",
     "room-status",
-    "secrets",
     "data",
     "surface",
     "ui.tab",
@@ -35,6 +34,10 @@ pub(crate) const COMMON: &[&str] = &[
 ];
 pub(crate) const DANGEROUS: &[&str] = &["net", "notes", "jobs", "files"];
 const NEVER: &[&str] = &["logins", "renderer", "process", "room-config"];
+/// The permission and manifest table of the plugin secrets that Roomia no longer has.
+pub(crate) const REMOVED_SECRETS: &str = "secrets";
+const SECRETS_REMEDY: &str = "Roomia never reads or keeps a login, key or token. Remove the \
+                              secrets permission and the [secrets] table.";
 pub(crate) const DEFAULT_LEASE_DAYS: u64 = 3;
 pub(crate) const LEGACY_ORIGIN: &str = "legacy";
 
@@ -60,7 +63,6 @@ pub struct Manifest {
     pub module_sha256: Option<String>,
     pub build: Option<Build>,
     pub permissions: Permissions,
-    pub secrets: Option<Secrets>,
     pub limits: Limits,
     pub settings: Option<Table>,
     pub data: Option<Data>,
@@ -109,11 +111,6 @@ pub struct Jobs {
 #[derive(Debug)]
 pub struct Files {
     pub paths: Vec<String>,
-}
-
-#[derive(Debug)]
-pub struct Secrets {
-    pub names: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -185,7 +182,7 @@ impl Manifest {
 
     pub(crate) fn state_key(&self) -> Cow<'_, str> {
         if self.origin == LEGACY_ORIGIN {
-            // Legacy installs own their old state in place, including keyring entries.
+            // Legacy installs own their old state in place.
             Cow::Borrowed(&self.id)
         } else {
             Cow::Owned(format!("{}.{}", self.id, self.origin))
@@ -194,57 +191,39 @@ impl Manifest {
 
     /// Read a local manifest, limiting the read before TOML parsing.
     pub fn read(path: &Path) -> Result<Self, Vec<Problem>> {
-        let mut bytes = Vec::new();
-        fs::metadata(path)
-            .and_then(|metadata| {
-                if metadata.is_file() {
-                    File::open(path)
-                } else {
-                    Err(io::Error::other("expected a regular file"))
-                }
-            })
-            .and_then(|file| file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes))
-            .map_err(|error| {
-                vec![file_problem(
-                    path,
-                    format!("could not read the manifest: {error}"),
-                    "Put a readable manifest.toml in the plugin directory.",
-                )]
-            })?;
-        Self::parse_bytes(path, &bytes)
+        Self::parse_bytes(path, &read_bytes(path)?)
+    }
+
+    /// Read the manifest of a package that an earlier Roomia installed or staged, only to
+    /// remove it, replace it or finish its adoption. A request for plugin secrets is dropped
+    /// here instead of refused. Never use this to install, run or export a plugin.
+    pub(crate) fn read_previous(path: &Path) -> Result<Self, Vec<Problem>> {
+        let bytes = read_bytes(path)?;
+        let text = utf8(path, &bytes)?;
+        Self::parse_for(path, text, false, true)
     }
 
     /// Parse a local manifest from bytes, including its UTF-8 check.
     pub fn parse_bytes(path: &Path, bytes: &[u8]) -> Result<Self, Vec<Problem>> {
-        if bytes.len() > MAX_BYTES {
-            return Err(vec![size_problem(path)]);
-        }
-        let text = std::str::from_utf8(bytes).map_err(|error| {
-            let mut problem = file_problem(
-                path,
-                "the manifest is not valid UTF-8",
-                "Save manifest.toml as UTF-8.",
-            );
-            problem.line = 1 + bytes[..error.valid_up_to()]
-                .iter()
-                .filter(|&&byte| byte == b'\n')
-                .count();
-            vec![problem]
-        })?;
-        Self::parse(path, text)
+        Self::parse(path, utf8(path, bytes)?)
     }
 
     /// Parse a local manifest.
     pub fn parse(path: &Path, text: &str) -> Result<Self, Vec<Problem>> {
-        Self::parse_for(path, text, false)
+        Self::parse_for(path, text, false, false)
     }
 
     /// Parse a marketplace manifest, where source and build are required.
     pub fn parse_marketplace(path: &Path, text: &str) -> Result<Self, Vec<Problem>> {
-        Self::parse_for(path, text, true)
+        Self::parse_for(path, text, true, false)
     }
 
-    fn parse_for(path: &Path, text: &str, marketplace: bool) -> Result<Self, Vec<Problem>> {
+    fn parse_for(
+        path: &Path,
+        text: &str,
+        marketplace: bool,
+        previous: bool,
+    ) -> Result<Self, Vec<Problem>> {
         if text.len() > MAX_BYTES {
             return Err(vec![size_problem(path)]);
         }
@@ -259,6 +238,7 @@ impl Manifest {
         })?;
         let mut problems = Vec::new();
         let mut root = Fields::new(document.as_table(), "", 0, &mut problems);
+        root.previous = previous;
         let mut manifest = Self::from_fields(&mut root, marketplace);
         root.check_unknown();
         if !problems.is_empty() {
@@ -309,11 +289,15 @@ impl Manifest {
                 "Remove module_sha256 or specify a module.",
             );
         }
-        let secrets = root.scoped("secrets", has(&permissions.common, "secrets"), |fields| {
-            Secrets {
-                names: fields.labels("names"),
-            }
-        });
+        // `[secrets]` configured the removed permission: name that, not an unknown field.
+        root.known.push(REMOVED_SECRETS);
+        if !root.previous && root.table.contains_key(REMOVED_SECRETS) {
+            root.issue(
+                REMOVED_SECRETS,
+                "is refused: plugin secrets were removed from Roomia",
+                SECRETS_REMEDY,
+            );
+        }
         let surface = root.scoped("surface", has(&permissions.common, "surface"), |fields| {
             Surface {
                 title: fields.string("title", true, nonempty).unwrap_or_default(),
@@ -386,7 +370,6 @@ impl Manifest {
             module_sha256,
             build: root.table("build", marketplace, Build::parse),
             permissions,
-            secrets,
             limits: root
                 .table("limits", false, Limits::parse)
                 .unwrap_or_default(),
@@ -522,6 +505,46 @@ impl Paid {
             price: fields.string("price", true, nonempty).unwrap_or_default(),
         }
     }
+}
+
+/// Read at most one byte over the limit, so that the parser can refuse a longer file.
+fn read_bytes(path: &Path) -> Result<Vec<u8>, Vec<Problem>> {
+    let mut bytes = Vec::new();
+    fs::metadata(path)
+        .and_then(|metadata| {
+            if metadata.is_file() {
+                File::open(path)
+            } else {
+                Err(io::Error::other("expected a regular file"))
+            }
+        })
+        .and_then(|file| file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|error| {
+            vec![file_problem(
+                path,
+                format!("could not read the manifest: {error}"),
+                "Put a readable manifest.toml in the plugin directory.",
+            )]
+        })?;
+    Ok(bytes)
+}
+
+fn utf8<'a>(path: &Path, bytes: &'a [u8]) -> Result<&'a str, Vec<Problem>> {
+    if bytes.len() > MAX_BYTES {
+        return Err(vec![size_problem(path)]);
+    }
+    std::str::from_utf8(bytes).map_err(|error| {
+        let mut problem = file_problem(
+            path,
+            "the manifest is not valid UTF-8",
+            "Save manifest.toml as UTF-8.",
+        );
+        problem.line = 1 + bytes[..error.valid_up_to()]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        vec![problem]
+    })
 }
 
 fn file_problem(path: &Path, message: impl Into<String>, suggestion: &str) -> Problem {
@@ -753,6 +776,8 @@ struct Fields<'a, 'p> {
     at: usize,
     known: Vec<&'static str>,
     check_keys: bool,
+    /// Reading an earlier install: what it asked of plugin secrets is dropped, not refused.
+    previous: bool,
     problems: &'p mut Vec<Issue>,
 }
 
@@ -769,12 +794,13 @@ impl<'a, 'p> Fields<'a, 'p> {
             at,
             known: Vec::new(),
             check_keys: true,
+            previous: false,
             problems,
         }
     }
 
-    /// The key as shown in a problem. The author chooses the unknown, setting and secret names,
-    /// so control characters are escaped before they can reach a terminal.
+    /// The key as shown in a problem. The author chooses the unknown and setting names, so
+    /// control characters are escaped before they can reach a terminal.
     fn path(&self, key: &str) -> String {
         let key = key.escape_debug();
         if self.prefix.is_empty() {
@@ -889,6 +915,18 @@ impl<'a, 'p> Fields<'a, 'p> {
                 );
                 continue;
             };
+            if value == REMOVED_SECRETS
+                && matches!(path.as_str(), "permissions.common" | "permissions.dangerous")
+            {
+                if !self.previous {
+                    self.issue_at(
+                        at,
+                        format!("{path} asks for secrets: plugin secrets were removed from Roomia"),
+                        SECRETS_REMEDY,
+                    );
+                }
+                continue;
+            }
             if value.chars().any(char::is_control) {
                 self.issue_at(
                     at,
@@ -918,41 +956,6 @@ impl<'a, 'p> Fields<'a, 'p> {
         values
     }
 
-    fn labels(&mut self, key: &'static str) -> BTreeMap<String, String> {
-        self.table(key, true, |fields| {
-            fields.check_keys = false;
-            if fields.table.is_empty() {
-                fields.issue_at(
-                    fields.at,
-                    "secrets.names is empty",
-                    "List at least one secret and its display label.",
-                );
-            }
-            fields
-                .table
-                .iter()
-                .filter_map(|(name, item)| {
-                    if let Some(label) = item.as_str().filter(|label| {
-                        !name.trim().is_empty()
-                            && !name.chars().any(char::is_control)
-                            && !label.trim().is_empty()
-                            && !label.chars().any(char::is_control)
-                    }) {
-                        Some((name.to_owned(), label.to_owned()))
-                    } else {
-                        fields.issue(
-                            name,
-                            "must map a secret name to a display label",
-                            "Use a non-empty name and a quoted label on one line.",
-                        );
-                        None
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-    }
-
     fn table<T>(
         &mut self,
         key: &'static str,
@@ -965,6 +968,7 @@ impl<'a, 'p> Fields<'a, 'p> {
             return None;
         };
         let mut nested = Fields::new(table, &self.path(key), self.offset(key), self.problems);
+        nested.previous = self.previous;
         let value = read(&mut nested);
         nested.check_unknown();
         Some(value)

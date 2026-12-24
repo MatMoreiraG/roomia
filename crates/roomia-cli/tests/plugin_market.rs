@@ -89,7 +89,6 @@ fn commands_that_write_plugin_state_stop_when_an_adoption_cannot_be_finished() {
     for args in [
         &["settings", "hello"][..],
         &["settings", "hello", "--print-defaults"],
-        &["secret", "set", "hello", "api_key"],
         &["run", "hello"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_roomia"))

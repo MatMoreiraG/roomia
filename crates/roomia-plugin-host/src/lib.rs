@@ -46,7 +46,6 @@ mod bindings {
             world runtime {
                 include roomia:plugin/plugin@0.1.0;
                 import roomia:plugin/storage@0.1.0;
-                import roomia:plugin/secrets@0.1.0;
                 import roomia:plugin/room-status@0.1.0;
                 import roomia:plugin/net@0.1.0;
             }
@@ -59,7 +58,7 @@ mod bindings {
 #[cfg(feature = "runtime")]
 use bindings::exports::roomia::plugin::guest;
 #[cfg(feature = "runtime")]
-use bindings::roomia::plugin::{host, net, room_status, secrets, settings, storage, timer};
+use bindings::roomia::plugin::{host, net, room_status, settings, storage, timer};
 
 #[cfg(feature = "runtime")]
 const HOST_INTERFACE: &str = "roomia:plugin/host@0.1.0";
@@ -69,8 +68,6 @@ const SETTINGS_INTERFACE: &str = "roomia:plugin/settings@0.1.0";
 const TIMER_INTERFACE: &str = "roomia:plugin/timer@0.1.0";
 #[cfg(feature = "runtime")]
 const STORAGE_INTERFACE: &str = "roomia:plugin/storage@0.1.0";
-#[cfg(feature = "runtime")]
-const SECRETS_INTERFACE: &str = "roomia:plugin/secrets@0.1.0";
 #[cfg(feature = "runtime")]
 const ROOM_STATUS_INTERFACE: &str = "roomia:plugin/room-status@0.1.0";
 #[cfg(feature = "runtime")]
@@ -197,10 +194,6 @@ impl Runtime {
         }
         if load.declared.contains(&Capability::Storage) {
             storage::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
-                .map_err(load_error)?;
-        }
-        if load.declared.contains(&Capability::Secrets) {
-            secrets::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host)
                 .map_err(load_error)?;
         }
         if load.declared.contains(&Capability::RoomStatus) {
@@ -404,7 +397,6 @@ fn check_imports(bytes: &[u8], declared: &BTreeSet<Capability>) -> Result<(), Ho
                         SETTINGS_INTERFACE => declared.contains(&Capability::Settings),
                         TIMER_INTERFACE => declared.contains(&Capability::Timer),
                         STORAGE_INTERFACE => declared.contains(&Capability::Storage),
-                        SECRETS_INTERFACE => declared.contains(&Capability::Secrets),
                         ROOM_STATUS_INTERFACE => declared.contains(&Capability::RoomStatus),
                         NET_INTERFACE => declared.contains(&Capability::Net),
                         _ => false,
