@@ -34,6 +34,18 @@ Until the folder is signed in, a call runs as it did before, with the account's 
 result says so in one line, in `worker.note`, with the command to run. `roomia call` prints that line
 to stderr. A config folder that is not a registered account has no worker login.
 
+Signed in means the status command exits with 0, and not signed in means it exits with 1. When the
+worker login folder exists and the answer is neither (the command could not run, took more than
+10 seconds or exited with another code), the call is refused before anything is spent. It does not
+fall back to the account's own folder, because it could then change your own setup. The message
+names `roomia worker logins` and `roomia worker login <account>`. This answer is not kept for 60
+seconds, so the next call asks again. With `auto`, the call is refused when this happens to the
+first agent, and a later agent with this problem is left out.
+
+A call that was queued before you signed in, and that starts a fresh session after it, uses the
+worker login and the worker folder it named. A call that continues a session and a review round
+keep the folder they were planned or ran with.
+
 ## What is in a worker folder
 
 | File or folder | Claude | Codex |
@@ -144,7 +156,8 @@ uses that login.
 
 - `for_call` decides, before anything is spent, which login and folder a call uses.
 - `bind` looks the folder up again when the job starts, because it or the room's trust may have
-  changed while the job waited.
+  changed while the job waited. It decides a fresh call without a worker login again, in case the
+  login was signed in meanwhile.
 - `prepare` builds the CLI options from the folder just before the CLI starts.
 - `resolve` finds a folder by name and checks its links.
 - `login_dir` and `login_account` map an account to its worker login folder.

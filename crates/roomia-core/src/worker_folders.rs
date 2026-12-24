@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     accounts,
     adapter::Config,
+    call_policy::Continue,
     instances::{Agent, LoginCheck, LoginState},
     quota,
     room::Room,
@@ -66,6 +67,8 @@ pub struct WorkerCall {
     /// The account's worker login folder, or `None` when the call uses the account's own folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<PathBuf>,
+    /// The worker folder of the call. Without `login` it is only the folder the caller named,
+    /// which is neither used nor recorded; `bind` needs it if the login is signed in later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<Folder>,
     /// One line for the caller, such as how to sign the worker login in.
@@ -96,7 +99,7 @@ impl WorkerCall {
             "account"
         };
         let mut record = json!({ "login": login });
-        if let Some(folder) = &self.folder {
+        if let Some(folder) = self.folder.as_ref().filter(|_| self.login.is_some()) {
             record["folder"] = folder.name.as_str().into();
             record["path"] = folder.path.display().to_string().into();
         }
@@ -287,7 +290,8 @@ fn create_default(global: &Path) -> Result<()> {
 }
 
 /// Decides what a call of `agent` runs with, before anything is spent. `None` means the agent
-/// has no worker folders. A bad `name` is refused even while the worker login is not in use.
+/// has no worker folders. A bad `name` is refused even while the worker login is not in use. A
+/// worker login folder whose status cannot be checked refuses the call.
 pub fn for_call(
     agent: Agent,
     config: &Config,
@@ -321,7 +325,8 @@ pub fn for_call(
             let dir = login_dir(&account)?;
             match agent.login_state_in(&dir, &workspace, check) {
                 LoginState::LoggedIn => Ok(roomia_platform::fs::canonicalize(&dir)?),
-                state => Err(not_signed_in(&account, state, named.as_ref())),
+                LoginState::LoggedOut => Err(not_signed_in(&account, named.as_ref())),
+                LoginState::Unknown => bail!(unchecked(&account, adapter)),
             }
         }
         None => Err(format!(
@@ -335,6 +340,7 @@ pub fn for_call(
         Err(note) => {
             return Ok(Some(WorkerCall {
                 note: Some(note),
+                folder: named,
                 ..WorkerCall::default()
             }));
         }
@@ -355,19 +361,25 @@ pub fn for_call(
     }))
 }
 
-fn not_signed_in(account: &str, state: LoginState, named: Option<&Folder>) -> String {
-    let reason = if state == LoginState::LoggedOut {
-        "is not signed in"
-    } else {
-        "could not be checked"
-    };
+fn not_signed_in(account: &str, named: Option<&Folder>) -> String {
     let unused = named.map_or_else(String::new, |folder| {
         format!(" and worker folder {} was not used", folder.name)
     });
     format!(
-        "The worker login of {account} {reason}, so the call uses the account's own folder, \
-         settings and MCP servers{unused}. To change that, run `roomia worker login {account}` \
-         once in a terminal."
+        "The worker login of {account} is not signed in, so the call uses the account's own \
+         folder, settings and MCP servers{unused}. To change that, run \
+         `roomia worker login {account}` once in a terminal."
+    )
+}
+
+/// Why a call is refused when the account has a worker login folder and its state is unknown.
+fn unchecked(account: &str, adapter: &str) -> String {
+    format!(
+        "The call was refused: the worker login of {account} could not be checked. The status \
+         command of the {adapter} CLI could not run, took more than 10 s, or exited with a code \
+         other than 0 and 1. The call does not fall back to the account's own folder, because it \
+         could then change your own setup. Run `roomia worker logins` to check again, or \
+         `roomia worker login {account}` to sign in again."
     )
 }
 
@@ -394,7 +406,9 @@ fn unused_parts(adapter: &str, folder: &Folder) -> Result<Option<String>> {
 
 /// Settles the worker part of a call that is about to run. A call that did not go through the
 /// call planner gets the default; one that did has its folder looked up again, because the
-/// folder, its links or the room's trust may have changed while the call waited.
+/// folder, its links or the room's trust may have changed while the call waited. A fresh call
+/// planned without the worker login is decided again, because the login may have been signed in
+/// meanwhile. A resumed session or a review round keeps the folder it was planned or ran with.
 pub(crate) fn bind(config: &mut Config, adapter: &str, room: &Room, trusted: bool) -> Result<()> {
     if !supports(adapter) {
         return Ok(());
@@ -413,10 +427,20 @@ pub(crate) fn bind(config: &mut Config, adapter: &str, room: &Room, trusted: boo
         }
         return Ok(());
     };
-    if worker.login.is_some()
-        && let Some(folder) = &mut worker.folder
-    {
-        *folder = resolve(room, trusted, &folder.name)?;
+    if worker.login.is_some() {
+        if let Some(folder) = &mut worker.folder {
+            *folder = resolve(room, trusted, &folder.name)?;
+        }
+    } else if config.sessions.continuation == Continue::Latest(false) && !cfg!(test) {
+        let name = worker.folder.as_ref().map(|folder| folder.name.clone());
+        config.worker = for_call(
+            Agent::parse(adapter)?,
+            config,
+            room,
+            trusted,
+            name.as_deref(),
+            LoginCheck::UseCache,
+        )?;
     }
     Ok(())
 }
@@ -898,7 +922,7 @@ mod tests {
     #[test]
     fn a_call_records_only_what_it_used() {
         assert_eq!(WorkerCall::default().record(), None);
-        let note = not_signed_in("claude2", LoginState::LoggedOut, None);
+        let note = not_signed_in("claude2", None);
         assert!(note.contains("`roomia worker login claude2`"), "{note}");
         let call = WorkerCall {
             note: Some(note.clone()),
