@@ -15,7 +15,8 @@ use roomia_core::{room::Room, test_fixture_dir};
 use serde_json::{Value, json};
 
 /// `sign_in` and `signed_in` are shell conditions on the arguments; `reply` prints the CLI's
-/// events. A run notes its arguments, its login folder and what it could read and write.
+/// events. A run notes its arguments, its login folder and what it could read and write, and
+/// waits while the file `hold` exists. The status of a worker login with a file `broken` exits 2.
 fn fake(var: &str, sign_in: &str, signed_in: &str, folders: &[PathBuf], reply: &str) -> String {
     let folders = folders
         .iter()
@@ -26,7 +27,9 @@ fn fake(var: &str, sign_in: &str, signed_in: &str, folders: &[PathBuf], reply: &
         r#"#!/bin/sh
 if {signed_in}; then
   case "${var}" in
-    */worker-logins/*) [ -f "${var}/signed-in" ]; exit $? ;;
+    */worker-logins/*)
+      [ -f "${var}/broken" ] && exit 2
+      [ -f "${var}/signed-in" ]; exit $? ;;
   esac
   exit 0
 fi
@@ -37,6 +40,7 @@ fi
 if [ "$1" = --help ]; then exit 0; fi
 printf '%s\n' "$@" > run-args
 printf '%s' "${{{var}-none}}" > run-login
+while [ -f hold ]; do /bin/sleep 0.05; done
 for folder in {folders}; do
   if [ -r "$folder/instructions.md" ]; then printf 'read %s\n' "$folder"; fi
   if (: > "$folder/instructions.md") 2>/dev/null; then printf 'changed %s\n' "$folder"; fi
@@ -169,6 +173,26 @@ impl Fixture {
         Ok(err)
     }
 
+    /// Starts a background call and returns the job's id and status.
+    fn started(&self, agent: &str, extra: &[&str]) -> Result<(String, String)> {
+        let mut args = vec!["--background"];
+        args.extend(extra);
+        let output = self.call(agent, &args)?;
+        let err = String::from_utf8(output.stderr)?;
+        ensure!(output.status.success(), "{agent} {extra:?}: {err}");
+        let job: Value = serde_json::from_slice(&output.stdout)?;
+        let text = |key: &str| job[key].as_str().unwrap_or_default().to_owned();
+        Ok((text("id"), text("status")))
+    }
+
+    /// Waits for the job `id` and returns the `worker` field of its record.
+    fn finished(&self, id: &str) -> Result<Value> {
+        self.ok(&["job", "wait", id, "--timeout", "60s"])?;
+        let path = self.room.path().join(format!("jobs/{id}.json"));
+        let job: Value = serde_json::from_slice(&fs::read(path)?)?;
+        Ok(job["worker"].clone())
+    }
+
     /// What the last run of a fake program noted.
     fn ran(&self, what: &str) -> Result<String> {
         Ok(fs::read_to_string(
@@ -238,6 +262,81 @@ fn a_call_keeps_the_account_folder_until_the_worker_login_is_signed_in() -> Resu
         assert!(job["login"].is_null() && job["folder"].is_null(), "{job}");
         assert!(job["note"].is_string(), "{job}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_call_is_refused_while_the_worker_login_cannot_be_checked() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for agent in ["claude", "codex"] {
+        let login = fixture.config(&format!("worker-logins/{agent}"));
+        fs::create_dir_all(&login)?;
+        fs::write(login.join("broken"), "")?;
+        for extra in [&[][..], &["--worker=strict"][..]] {
+            let output = fixture.call(agent, extra)?;
+            let err = String::from_utf8(output.stderr)?;
+            assert!(!output.status.success(), "{agent} {extra:?} was accepted");
+            for part in [
+                "could not be checked".to_owned(),
+                format!("`roomia worker login {agent}`"),
+                "`roomia worker logins`".to_owned(),
+            ] {
+                assert!(err.contains(&part), "{part}: {err}");
+            }
+        }
+    }
+    assert!(fixture.jobs()?.is_empty());
+    assert!(!fixture.room.path().join("run-args").exists());
+
+    // The unknown result was not kept, so a repaired login is seen at once.
+    for agent in ["claude", "codex"] {
+        let login = fixture.config(&format!("worker-logins/{agent}"));
+        fs::remove_file(login.join("broken"))?;
+        fs::write(login.join("signed-in"), "")?;
+        let output = fixture.call(agent, &["--dry-run"])?;
+        let out = String::from_utf8(output.stdout)?;
+        let dry: Value = serde_json::from_str(&out)?;
+        assert_eq!(dry["attempts"][0]["worker"]["login"], "worker", "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_queued_fresh_call_uses_a_worker_login_signed_in_meanwhile() -> Result<()> {
+    if !nested_bwrap_works() {
+        return Ok(());
+    }
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.room.path().join("routing.toml"),
+        "[codex]\nchairs = 1\n",
+    )?;
+    // Leaves a session in the account's own folder.
+    fixture.called("codex", &[])?;
+    fs::remove_file(fixture.room.path().join("run-args"))?;
+    let hold = fixture.room.path().join("hold");
+    fs::write(&hold, "")?;
+    let (running, _) = fixture.started("codex", &[])?;
+    let deadline = Utc::now() + Duration::seconds(30);
+    while !fixture.room.path().join("run-args").exists() {
+        ensure!(Utc::now() < deadline, "the first call did not start");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (resumed, status) = fixture.started("codex", &["--continue=true"])?;
+    assert_eq!(status, "queued");
+    let (fresh, status) = fixture.started("codex", &["--worker=strict"])?;
+    assert_eq!(status, "queued");
+
+    fixture.ok(&["worker", "login", "codex"])?;
+    fs::remove_file(hold)?;
+    assert!(fixture.finished(&running)?["login"].is_null());
+    let worker = fixture.finished(&fresh)?;
+    let login = fixture.config("worker-logins/codex");
+    assert_eq!(worker["login"], login.display().to_string(), "{worker}");
+    assert_eq!(worker["folder"]["name"], "strict", "{worker}");
+    // A call that continues a session keeps the folder it was planned with.
+    let worker = fixture.finished(&resumed)?;
+    assert!(worker["login"].is_null(), "{worker}");
     Ok(())
 }
 

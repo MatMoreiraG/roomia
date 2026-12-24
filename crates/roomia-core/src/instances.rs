@@ -207,7 +207,8 @@ impl Agent {
     }
 
     /// Whether the CLI's own status command says the worker login folder `dir` is signed in. A
-    /// missing folder is signed out, and no CLI runs for it.
+    /// missing folder is signed out, and no CLI runs for it. An `Unknown` result refuses a call,
+    /// so it is not kept: the next check asks the CLI again.
     pub fn login_state_in(self, dir: &Path, workspace: &Path, check: LoginCheck) -> LoginState {
         if !dir.is_dir() {
             return LoginState::LoggedOut;
@@ -225,9 +226,15 @@ impl Agent {
             ..Config::default()
         };
         let path = login_cache(&config.home, self, Some(dir));
-        check_login(&path, check, || {
+        let state = check_login(&path, check, || {
             self.probe_status_with(&config, program.as_os_str(), args, workspace, LOGIN_TIMEOUT)
-        })
+        });
+        if state == LoginState::Unknown
+            && matches!(check, LoginCheck::UseCache | LoginCheck::ForceRefresh)
+        {
+            let _ = fs::remove_file(&path);
+        }
+        state
     }
 
     /// Builds the adapter this agent runs with the given configuration.
