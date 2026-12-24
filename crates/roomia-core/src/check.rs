@@ -87,8 +87,7 @@ pub(crate) fn run_outcome(
     changed: &[PathBuf],
     cancelled: impl Fn() -> bool,
 ) -> TestOutcome {
-    let (cmds, _, covered) =
-        test_runner::plan_with_closure(room, &policy.tests, checkout, changed);
+    let (cmds, _, covered) = test_runner::plan_with_closure(room, &policy.tests, checkout, changed);
     if cmds.is_empty() {
         return TestOutcome::unverified("no test command is configured in [tests]");
     }
@@ -126,7 +125,9 @@ pub(crate) fn run_outcome(
         |_| {},
         waiting_phase(
             room,
-            phase_job(room, crate::jobs::current_id(), |name| std::env::var_os(name)),
+            phase_job(room, crate::jobs::current_id(), |name| {
+                std::env::var_os(name)
+            }),
         ),
     );
     if cancelled() {

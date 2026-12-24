@@ -194,8 +194,24 @@ fn commands(payload: &str) -> Vec<Vec<Word>> {
 fn starts_agent(words: &[Word]) -> bool {
     // Words that run the program named after them.
     const PREFIXES: &[&str] = &[
-        "call", "exec", "nohup", "time", "command", "start", "env", "npx", "bunx", "saps",
-        "start-process", "iex", "invoke-expression", "source", ".", "then", "do", "else",
+        "call",
+        "exec",
+        "nohup",
+        "time",
+        "command",
+        "start",
+        "env",
+        "npx",
+        "bunx",
+        "saps",
+        "start-process",
+        "iex",
+        "invoke-expression",
+        "source",
+        ".",
+        "then",
+        "do",
+        "else",
     ];
     let mut prefixed = false;
     for (index, (word, quoted)) in words.iter().enumerate() {
@@ -288,7 +304,9 @@ fn wraps_agent(executable: &str, line: &str) -> bool {
             }
             false
         }
-        "env" => commands(line).first().is_some_and(|words| starts_agent(words)),
+        "env" => commands(line)
+            .first()
+            .is_some_and(|words| starts_agent(words)),
         _ => script_is_agent(executable, rest),
     }
 }
@@ -326,8 +344,10 @@ fn powershell_starts_agent(line: &str, rest: &[(usize, String)]) -> bool {
                 payload_starts_agent(&line[*start..], Some(argument))
             });
         }
-        if matches!(flag.as_str(), "w" | "v" | "o" | "wd" | "ep" | "ec" | "e" | "if" | "of")
-            || (flag.len() >= 2 && VALUED.iter().any(|option| option.starts_with(&flag)))
+        if matches!(
+            flag.as_str(),
+            "w" | "v" | "o" | "wd" | "ep" | "ec" | "e" | "if" | "of"
+        ) || (flag.len() >= 2 && VALUED.iter().any(|option| option.starts_with(&flag)))
         {
             arguments.next();
         }
@@ -365,7 +385,12 @@ fn script_is_agent(executable: &str, rest: &[(usize, String)]) -> bool {
             "-W" | "-X" if python => {
                 arguments.next();
             }
-            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" | "-C"
+            "-r"
+            | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "-C"
             | "--conditions"
                 if !python =>
             {
@@ -537,10 +562,22 @@ mod tests {
         for (image, line) in [
             ("cmd.exe", r"cmd.exe /k cd /d C:\src\codex"),
             ("cmd.exe", r#"cmd /s /k "cd /d "C:\my src\codex"""#),
-            ("cmd.exe", r#"cmd /c "git -C C:\src\claude status && dir codex""#),
-            ("pwsh.exe", r"pwsh.exe -NoExit -WorkingDirectory C:\src\codex"),
-            ("pwsh.exe", r#"pwsh -NoExit -Command "Set-Location C:\src\codex""#),
-            ("powershell.exe", r"powershell -ExecutionPolicy Bypass -File C:\codex\build.ps1"),
+            (
+                "cmd.exe",
+                r#"cmd /c "git -C C:\src\claude status && dir codex""#,
+            ),
+            (
+                "pwsh.exe",
+                r"pwsh.exe -NoExit -WorkingDirectory C:\src\codex",
+            ),
+            (
+                "pwsh.exe",
+                r#"pwsh -NoExit -Command "Set-Location C:\src\codex""#,
+            ),
+            (
+                "powershell.exe",
+                r"powershell -ExecutionPolicy Bypass -File C:\codex\build.ps1",
+            ),
             ("bash.exe", r#"bash -c "cd /c/src/codex && make""#),
             ("bash.exe", r"bash --login -i"),
             ("node.exe", r"node C:\src\codex\server.js claude"),
@@ -557,11 +594,17 @@ mod tests {
             ("cmd.exe", "cmd /c claude -p hi"),
             ("cmd.exe", "cmd.exe /d/cclaude"),
             ("cmd.exe", r#"cmd /c "C:\Program Files\x\claude.cmd""#),
-            ("cmd.exe", r#"cmd /s /c ""C:\Program Files\x\claude.cmd" -p hi""#),
+            (
+                "cmd.exe",
+                r#"cmd /s /c ""C:\Program Files\x\claude.cmd" -p hi""#,
+            ),
             ("cmd.exe", r"cmd /c cd /d C:\work && call codex"),
             ("cmd.exe", r#"cmd /c start "my title" /b claude"#),
             ("cmd.exe", "cmd /c npx -y @openai/codex"),
-            ("pwsh.exe", r#"pwsh -NoProfile -Command "& 'C:\a b\claude.ps1' -p""#),
+            (
+                "pwsh.exe",
+                r#"pwsh -NoProfile -Command "& 'C:\a b\claude.ps1' -p""#,
+            ),
             ("pwsh.exe", r#"pwsh -c "cd C:\x; codex exec""#),
             ("powershell.exe", r"powershell -ep Bypass C:\bin\claude.ps1"),
             ("powershell.exe", r#"powershell -Command "cmd /c claude""#),

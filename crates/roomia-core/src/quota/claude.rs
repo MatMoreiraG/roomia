@@ -186,7 +186,10 @@ fn cache_claude_status_in(
         }
         // A lower total means the counter restarted (a resume or a crash): a new baseline,
         // treated like a first report.
-        (total_api_duration_ms < stored, total_api_duration_ms > stored)
+        (
+            total_api_duration_ms < stored,
+            total_api_duration_ms > stored,
+        )
     } else {
         if sessions.sessions.len() >= MAX_STATUS_SESSIONS {
             let remove = sessions.sessions.len() + 1 - MAX_STATUS_SESSIONS;
@@ -423,11 +426,23 @@ mod tests {
         let at = |seconds| now + chrono::TimeDelta::seconds(seconds);
 
         cache_claude_status_in(&cache, "session", 500, &limits(10), at(0))?;
-        assert!(!cache_claude_status_in(&cache, "session", 20, &limits(99), at(1))?);
+        assert!(!cache_claude_status_in(
+            &cache,
+            "session",
+            20,
+            &limits(99),
+            at(1)
+        )?);
         let quota = read_claude_cached(&cache, &room, at(1));
         assert_eq!(quota.windows[0].used, Reading::Exact(10.0));
 
-        assert!(cache_claude_status_in(&cache, "session", 21, &limits(30), at(2))?);
+        assert!(cache_claude_status_in(
+            &cache,
+            "session",
+            21,
+            &limits(30),
+            at(2)
+        )?);
         let quota = read_claude_cached(&cache, &room, at(2));
         assert_eq!(quota.windows[0].used, Reading::Exact(30.0));
         assert_eq!(quota.windows[0].read_at, Some(at(2)));
