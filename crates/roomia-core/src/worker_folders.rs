@@ -37,8 +37,11 @@ const MCP: &str = "mcp.json";
 const SKILLS: &str = "skills";
 const PLUGINS: &str = "plugins";
 
-/// Codex gets the instructions as one argument, and Linux caps an argument at 128 KiB.
+/// The most a file of a worker folder may hold.
 const FILE_LIMIT: u64 = 64 * 1024;
+/// Linux's cap on one argument, its ending NUL included. Codex gets the instructions as one
+/// argument, escaped, so a file within [`FILE_LIMIT`] can still be too long for it.
+const ARG_LIMIT: usize = 128 * 1024;
 
 const DEFAULT_FILES: [(&str, &str); 3] = [
     (INSTRUCTIONS, include_str!("worker_folders/instructions.md")),
@@ -556,10 +559,20 @@ fn codex_options(folder: &Path, workspace: &Path, trusted: bool) -> Result<Vec<S
             ),
         );
     }
-    if let Some(text) = read_text(&folder.join(INSTRUCTIONS))?
+    let instructions = folder.join(INSTRUCTIONS);
+    if let Some(text) = read_text(&instructions)?
         && !text.trim().is_empty()
     {
-        set("developer_instructions", quoted(text.trim()));
+        let key = "developer_instructions";
+        let value = quoted(text.trim());
+        ensure!(
+            key.len() + "=".len() + value.len() < ARG_LIMIT,
+            "{} is too long for Codex: escaped into one argument it must stay under {} KiB. \
+             Shorten it.",
+            instructions.display(),
+            ARG_LIMIT / 1024
+        );
+        set(key, value);
     }
     let mcp = folder.join(MCP);
     for (name, server) in mcp_servers(&mcp)?.unwrap_or_default() {
@@ -889,6 +902,26 @@ mod tests {
         let dir = folder(&[(INSTRUCTIONS, &large)])?;
         assert!(claude_options(dir.path()).is_err());
         assert!(codex_options(dir.path(), dir.path(), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_instructions_must_fit_in_one_argument() -> Result<()> {
+        // Each inner newline is escaped to two bytes.
+        let longest = format!("a{}a", "\n".repeat(65_522));
+        let dir = folder(&[(INSTRUCTIONS, &longest)])?;
+        let args = codex_options(dir.path(), dir.path(), false)?;
+        assert_eq!(args.last().map(String::len), Some(ARG_LIMIT - 1));
+
+        let path = dir.path().join(INSTRUCTIONS);
+        fs::write(&path, format!("{longest}a"))?;
+        let error = codex_options(dir.path(), dir.path(), false).unwrap_err();
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
+        // Claude reads the file itself.
+        claude_options(dir.path())?;
         Ok(())
     }
 
