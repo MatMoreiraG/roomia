@@ -3,7 +3,8 @@
 use std::{
     fmt, fs,
     io::{self, ErrorKind},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    process::{Command, Output, Stdio},
 };
 
 use anyhow::{Result, ensure};
@@ -27,38 +28,285 @@ pub enum NewRoomError {
     NotWritable(PathBuf, io::Error),
     Initialization(PathBuf, anyhow::Error),
     Index(PathBuf, anyhow::Error),
+    /// The folder has content and is not in a git repository.
+    HasContent(PathBuf),
+    /// git could not be run at all.
+    GitMissing(io::Error),
+    /// git refused; the text is what it said.
+    Git(PathBuf, String),
+    /// git has no name and email to commit with; the text is what it said.
+    NoGitIdentity(String),
+    InvalidFolderName(String),
+    FolderExists(PathBuf),
 }
 
 impl fmt::Display for NewRoomError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::FolderMissing(path) => write!(f, "Folder does not exist: {}", path.display()),
-            Self::NotDirectory(path) => write!(f, "Path is not a folder: {}", path.display()),
-            Self::NotARoom(path) => write!(
-                f,
-                "Not a roomia room: {}. Use New room to create one here.",
-                path.display()
-            ),
-            Self::NotWritable(path, error) => {
-                write!(f, "Folder is not writable: {} ({error})", path.display())
-            }
-            Self::Initialization(path, error) => {
-                write!(
-                    f,
-                    "Could not create the room in {}: {error:#}",
-                    path.display()
-                )
-            }
-            Self::Index(path, error) => write!(
-                f,
-                "Could not add {} to the room index: {error:#}",
-                path.display()
-            ),
-        }
+        let message = match self {
+            Self::FolderMissing(path) => text::folder_missing(path),
+            Self::NotDirectory(path) => text::not_directory(path),
+            Self::NotARoom(path) => text::not_a_room(path),
+            Self::NotWritable(path, error) => text::not_writable(path, &error.to_string()),
+            Self::Initialization(path, error) => text::initialization(path, &format!("{error:#}")),
+            Self::Index(path, error) => text::index(path, &format!("{error:#}")),
+            Self::HasContent(path) => text::has_content(path),
+            Self::GitMissing(error) => text::git_missing(&error.to_string()),
+            Self::Git(path, error) => text::git_failed(path, error),
+            Self::NoGitIdentity(error) => text::no_git_identity(error),
+            Self::InvalidFolderName(name) => text::invalid_folder_name(name),
+            Self::FolderExists(path) => text::folder_exists(path),
+        };
+        f.write_str(&message)
     }
 }
 
 impl std::error::Error for NewRoomError {}
+
+/// User-facing refusals and errors, routed through `roomia_i18n::t`.
+mod text {
+    use std::path::Path;
+
+    use roomia_i18n::t;
+
+    fn at(template: &str, path: &Path) -> String {
+        template.replace("{path}", &path.display().to_string())
+    }
+
+    pub fn folder_missing(path: &Path) -> String {
+        at(
+            t(
+                "new_room.error_folder_missing",
+                "Folder does not exist: {path}",
+            ),
+            path,
+        )
+    }
+
+    pub fn not_directory(path: &Path) -> String {
+        at(
+            t(
+                "new_room.error_not_directory",
+                "Path is not a folder: {path}",
+            ),
+            path,
+        )
+    }
+
+    pub fn not_a_room(path: &Path) -> String {
+        at(
+            t(
+                "new_room.error_not_a_room",
+                "Not a roomia room: {path}. Use New room to create one here.",
+            ),
+            path,
+        )
+    }
+
+    pub fn not_writable(path: &Path, error: &str) -> String {
+        at(
+            t(
+                "new_room.error_not_writable",
+                "Folder is not writable: {path} ({error})",
+            ),
+            path,
+        )
+        .replace("{error}", error)
+    }
+
+    pub fn initialization(path: &Path, error: &str) -> String {
+        at(
+            t(
+                "new_room.error_initialization",
+                "Could not create the room in {path}: {error}",
+            ),
+            path,
+        )
+        .replace("{error}", error)
+    }
+
+    pub fn index(path: &Path, error: &str) -> String {
+        at(
+            t(
+                "new_room.error_index",
+                "Could not add {path} to the room index: {error}",
+            ),
+            path,
+        )
+        .replace("{error}", error)
+    }
+
+    pub fn has_content(path: &Path) -> String {
+        at(
+            t(
+                "new_room.error_has_content",
+                "{path} has files but is not a git repository, so no room can be made in it. roomia starts git only in an empty folder, so it never commits files you did not choose. Create a new subfolder inside it, or make it a git repository yourself and try again.",
+            ),
+            path,
+        )
+    }
+
+    pub fn git_missing(error: &str) -> String {
+        t(
+            "new_room.error_git_missing",
+            "git is not installed or could not be run; roomia needs it: {error}",
+        )
+        .replace("{error}", error)
+    }
+
+    pub fn git_failed(path: &Path, error: &str) -> String {
+        at(
+            t("new_room.error_git_failed", "git failed in {path}: {error}"),
+            path,
+        )
+        .replace("{error}", error)
+    }
+
+    pub fn no_git_identity(error: &str) -> String {
+        t(
+            "new_room.error_no_git_identity",
+            "git has no name and email to commit with, so no room was made. Set them with these commands, then try again:\n\ngit config --global user.name \"Your Name\"\ngit config --global user.email \"you@example.com\"\n\ngit said: {error}",
+        )
+        .replace("{error}", error)
+    }
+
+    pub fn invalid_folder_name(name: &str) -> String {
+        t(
+            "new_room.error_invalid_folder_name",
+            "Invalid folder name {name}: type one name, without path separators",
+        )
+        .replace("{name}", &format!("{name:?}"))
+    }
+
+    pub fn folder_exists(path: &Path) -> String {
+        at(
+            t("new_room.error_folder_exists", "{path} already exists"),
+            path,
+        )
+    }
+}
+
+/// What New room can do with a folder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolderState {
+    /// Inside a git repository: used as it is.
+    Repository,
+    /// Nothing in it and no repository: the app starts one.
+    Empty,
+    /// Content and no repository: refused.
+    HasContent,
+}
+
+/// git in `folder`, deaf to the variables that would point it at another repository.
+fn git(folder: &Path, args: &[&str]) -> Result<Output, NewRoomError> {
+    let mut command: Command = roomia_platform::programs::git();
+    command
+        .current_dir(folder)
+        .args(["-c", "commit.gpgSign=false", "-c", "user.useConfigOnly=true"])
+        .args(args)
+        .stdin(Stdio::null())
+        // The "not a git repository" answer is read below.
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
+        command.env_remove(key);
+    }
+    command.output().map_err(NewRoomError::GitMissing)
+}
+
+fn said(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+/// Looks at `folder` without changing it.
+pub fn folder_state(folder: &Path) -> Result<FolderState, NewRoomError> {
+    let folder = canonical_folder(folder)?;
+    let output = git(&folder, &["rev-parse", "--git-dir"])?;
+    if output.status.success() {
+        return Ok(FolderState::Repository);
+    }
+    let error = said(&output);
+    // A repository git will not use (another owner, a bad config) is not a missing one.
+    if !error.contains("not a git repository") {
+        return Err(NewRoomError::Git(folder, error));
+    }
+    let empty = fs::read_dir(&folder)
+        .map_err(|error| initialization_error(&folder, error.into()))?
+        .next()
+        .is_none();
+    Ok(if empty {
+        FolderState::Empty
+    } else {
+        FolderState::HasContent
+    })
+}
+
+/// `git init` and an empty first commit in the empty `folder`. On failure the folder is left
+/// empty again, so that it can be tried again.
+fn start_repository(folder: &Path) -> Result<(), NewRoomError> {
+    let run = |args: &[&str]| -> Result<(), NewRoomError> {
+        let output = git(folder, args)?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(NewRoomError::Git(folder.to_owned(), said(&output)))
+        }
+    };
+    run(&["init", "--quiet"])?;
+    let committed = (|| -> Result<(), NewRoomError> {
+        for ident in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+            let output = git(folder, &["var", ident])?;
+            if !output.status.success() {
+                return Err(NewRoomError::NoGitIdentity(said(&output)));
+            }
+        }
+        run(&[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Initial commit",
+        ])
+    })();
+    if committed.is_err() {
+        // Made just above, in a folder that was empty.
+        if let Err(error) = fs::remove_dir_all(folder.join(".git")) {
+            eprintln!("Could not remove the unused git repository: {error}");
+        }
+    }
+    committed
+}
+
+/// Makes the folder `name` directly inside `parent` and returns it.
+pub fn create_subfolder(parent: &Path, name: &str) -> Result<PathBuf, NewRoomError> {
+    let name = name.trim();
+    if !valid_folder_name(name) {
+        return Err(NewRoomError::InvalidFolderName(name.to_owned()));
+    }
+    let path = parent.join(name);
+    match fs::create_dir(&path) {
+        Ok(()) => Ok(path),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            Err(NewRoomError::FolderExists(path))
+        }
+        Err(error) => Err(initialization_error(parent, error.into())),
+    }
+}
+
+/// Whether `name` is one plain folder name, not a path.
+fn valid_folder_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    ) && !name.eq_ignore_ascii_case(".git")
+}
 
 /// The folder as a canonical path, or why it cannot be a room folder.
 fn canonical_folder(folder: &Path) -> Result<PathBuf, NewRoomError> {
@@ -91,6 +339,11 @@ pub fn create_room_with(folder: &Path, profile_name: &str) -> Result<PathBuf, Ne
 /// `profile_name` is `None` for the default profile, looked up only when a room is made.
 fn create_in(folder: &Path, profile_name: Option<&str>) -> Result<PathBuf, NewRoomError> {
     let folder = canonical_folder(folder)?;
+    match folder_state(&folder)? {
+        FolderState::Repository => {}
+        FolderState::Empty => start_repository(&folder)?,
+        FolderState::HasContent => return Err(NewRoomError::HasContent(folder)),
+    }
     let room = prepare_room(&folder, profile_name)
         .map_err(|error| initialization_error(&folder, error))?;
     register_room(room.path(), Utc::now())
@@ -211,6 +464,8 @@ mod tests {
             .env_clear()
             .env(CHILD, "1")
             .env("HOME", home.path())
+            // Only the identity a test writes in its HOME counts.
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("PATH", std::env::var_os("PATH").unwrap_or_default());
         // Windows finds the home, roomia's state and temp files through these instead.
         if cfg!(windows) {
@@ -274,7 +529,7 @@ mod tests {
         assert!(room_toml.contains("name = \"alternate\""), "{room_toml}");
         assert_eq!(RoomsIndex::read().unwrap().rooms.len(), 1);
 
-        let other = crate::state::test_temp_dir();
+        let other = git_project();
         let error = create_room_with(other.path(), "missing").unwrap_err();
         assert!(matches!(error, NewRoomError::Initialization(_, _)));
         assert!(!other.path().join(".roomia").exists());
@@ -317,14 +572,93 @@ mod tests {
     }
 
     #[test]
-    fn creating_a_room_without_git_explains_and_creates_nothing() {
+    fn a_folder_with_content_and_no_git_is_refused_and_left_alone() {
         let project = crate::state::test_temp_dir();
+        fs::write(project.path().join("notes.txt"), "mine").unwrap();
+        assert_eq!(
+            folder_state(project.path()).unwrap(),
+            FolderState::HasContent
+        );
         let error = create_room(project.path()).unwrap_err();
-        assert!(matches!(error, NewRoomError::Initialization(_, _)));
+        assert!(matches!(error, NewRoomError::HasContent(_)));
         let text = error.to_string();
         assert!(text.contains("is not a git repository"), "{text}");
-        assert!(text.contains("git init && git add -A"), "{text}");
+        assert!(text.contains("subfolder"), "{text}");
+        assert!(!text.contains("git add"), "{text}");
+        assert_eq!(fs::read_dir(project.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_empty_folder_gets_a_repository_a_commit_and_a_room() {
+        if isolated(
+            "state::new_room::tests::an_empty_folder_gets_a_repository_a_commit_and_a_room",
+        ) {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        fs::write(
+            home.join(".gitconfig"),
+            "[user]\n\tname = Test\n\temail = test@example.com\n",
+        )
+        .unwrap();
+        let project = crate::state::test_temp_dir();
+        assert_eq!(folder_state(project.path()).unwrap(), FolderState::Empty);
+        let room = create_room(project.path()).unwrap();
+        assert!(room.join("room.toml").is_file());
+        assert_eq!(
+            folder_state(project.path()).unwrap(),
+            FolderState::Repository
+        );
+        let head = git(project.path(), &["rev-parse", "--verify", "HEAD"]).unwrap();
+        assert!(head.status.success(), "{}", said(&head));
+        assert_eq!(RoomsIndex::read().unwrap().rooms.len(), 1);
+    }
+
+    #[test]
+    fn without_a_git_identity_an_empty_folder_stays_empty_and_says_why() {
+        if isolated(
+            "state::new_room::tests::without_a_git_identity_an_empty_folder_stays_empty_and_says_why",
+        ) {
+            return;
+        }
+        let project = crate::state::test_temp_dir();
+        let error = create_room(project.path()).unwrap_err();
+        assert!(matches!(error, NewRoomError::NoGitIdentity(_)), "{error}");
+        assert!(error.to_string().contains("git config --global user.name"));
         assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_folder_inside_a_repository_is_used_as_it_is() {
+        let project = git_project();
+        assert_eq!(
+            folder_state(project.path()).unwrap(),
+            FolderState::Repository
+        );
+        let inside = create_subfolder(project.path(), "inside").unwrap();
+        assert_eq!(folder_state(&inside).unwrap(), FolderState::Repository);
+    }
+
+    #[test]
+    fn creates_one_subfolder_and_refuses_paths() {
+        let parent = crate::state::test_temp_dir();
+        let made = create_subfolder(parent.path(), " app ").unwrap();
+        assert_eq!(made, parent.path().join("app"));
+        assert!(made.is_dir());
+        assert!(matches!(
+            create_subfolder(parent.path(), "app"),
+            Err(NewRoomError::FolderExists(_))
+        ));
+        for name in ["", " ", ".", "..", "a/b", "../a", "/a", "a/", ".git"] {
+            assert!(
+                matches!(
+                    create_subfolder(parent.path(), name),
+                    Err(NewRoomError::InvalidFolderName(_))
+                ),
+                "{name:?}"
+            );
+        }
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
     }
 
     #[test]

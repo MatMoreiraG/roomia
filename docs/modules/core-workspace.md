@@ -32,8 +32,9 @@ creating anything.
   `.roomia-outbox` (`OUTBOX`) in the checkout and lists it in the Git `info/exclude` there.
   `create_from` also takes `saved: Option<&SavedStart>` so a job can start from another job's
   saved work (`from_saved`, C13) and keep that job's base.
-- `require_git_repository` is the gate: roomia never runs `git init`, and worktree mode needs
-  the workspace to be the checkout root on a checked-out branch with a commit.
+- `require_git_repository` is the gate: `roomia init` never runs `git init` (the desktop app's
+  New room does, in an empty folder only), and worktree mode needs the workspace to be the
+  checkout root on a checked-out branch with a commit.
 - `seal` is the commit half of finishing: after the tamper checks it commits tracked changes,
   then untracked files inside the call's declared `paths`, and keeps every other untracked
   file in the checkout (`commit_uncommitted`). An index addition outside the declared paths is

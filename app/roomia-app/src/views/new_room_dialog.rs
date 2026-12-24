@@ -1,6 +1,8 @@
 //! New room: after the folder is picked, a dialog asks which profile the room starts from. It can
 //! also save a copy of the standard profile under a new name first. Once the profile is confirmed
-//! it asks, on a second step, whether to trust the folder, like `roomia init` does.
+//! it asks, on a second step, whether to trust the folder, like `roomia init` does. A folder with
+//! content and no git is refused first, with the reason and a way to make a subfolder. A failure to
+//! create the room stays in the dialog, in full, until dismissed.
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +23,7 @@ use super::{
 };
 use crate::state::{
     line_input::{self, LineInput, Outcome},
-    new_room,
+    new_room::{self, FolderState, NewRoomError},
 };
 
 /// User-facing strings for the New room dialog, routed through `roomia_i18n::t`.
@@ -68,6 +70,21 @@ mod text {
     pub fn title() -> &'static str {
         t("new_room.title", "New room")
     }
+    pub fn new_folder() -> &'static str {
+        t("new_room.new_folder", "New folder")
+    }
+    pub fn create_folder() -> &'static str {
+        t("new_room.create_folder", "Create folder")
+    }
+    pub fn folder_name_placeholder() -> &'static str {
+        t(
+            "new_room.folder_name_placeholder",
+            "Name of a new folder inside this one",
+        )
+    }
+    pub fn dismiss() -> &'static str {
+        t("new_room.dismiss", "Dismiss")
+    }
 }
 
 /// One profile of the list.
@@ -97,6 +114,8 @@ impl Choice {
 /// Which step of the dialog is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
+    /// The folder has content and no git: only a new subfolder can go on.
+    Refused,
     /// The profile is chosen.
     Profile,
     /// The folder trust is asked, after the profile is confirmed.
@@ -116,6 +135,8 @@ enum Transition {
     Create { trust: bool },
     /// Move the profile selection by this many rows.
     Move(isize),
+    /// Show the new folder field, or make the folder typed in it.
+    NewFolder,
     /// Nothing.
     None,
 }
@@ -124,6 +145,11 @@ enum Transition {
 /// recorded only by the Trust folder button, never by a key.
 fn transition(step: Step, key: &str) -> Transition {
     match step {
+        Step::Refused => match key {
+            "escape" => Transition::Cancel,
+            "enter" => Transition::NewFolder,
+            _ => Transition::None,
+        },
         Step::Profile => match key {
             "escape" => Transition::Cancel,
             "enter" => Transition::Advance,
@@ -149,6 +175,15 @@ enum Busy {
     Creating,
 }
 
+/// What the name field is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    /// A copy of the standard profile.
+    Profile,
+    /// A subfolder of the picked folder.
+    Folder,
+}
+
 /// The open dialog: the picked folder, the profiles to choose from and what is typed.
 pub(super) struct Dialog {
     folder: PathBuf,
@@ -156,8 +191,8 @@ pub(super) struct Dialog {
     selected: String,
     /// Which step is shown: the profile first, then the folder trust.
     step: Step,
-    /// The name of a new profile while its field is shown.
-    naming: Option<LineInput>,
+    /// The name of a new profile or folder while its field is shown.
+    naming: Option<(Naming, LineInput)>,
     error: Option<SharedString>,
     busy: Busy,
 }
@@ -179,11 +214,15 @@ impl Dialog {
         } else {
             profile::default_name()?
         };
+        let step = match new_room::folder_state(&folder)? {
+            FolderState::HasContent => Step::Refused,
+            FolderState::Repository | FolderState::Empty => Step::Profile,
+        };
         Ok(Self {
             folder,
             choices,
             selected,
-            step: Step::Profile,
+            step,
             naming: None,
             error: None,
             busy: Busy::No,
@@ -267,8 +306,8 @@ impl RoomiaApp {
         if dialog.busy != Busy::No {
             return;
         }
-        let Some(input) = &dialog.naming else {
-            dialog.naming = Some(LineInput::default());
+        let Some((Naming::Profile, input)) = &dialog.naming else {
+            dialog.naming = Some((Naming::Profile, LineInput::default()));
             dialog.error = None;
             cx.notify();
             return;
@@ -314,6 +353,39 @@ impl RoomiaApp {
         .detach();
     }
 
+    /// The New folder and Create folder buttons: shows the name field, or makes the folder typed
+    /// in it and goes on with that one.
+    fn new_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.sidebar_state.new_room else {
+            return;
+        };
+        if dialog.busy != Busy::No {
+            return;
+        }
+        dialog.error = None;
+        if let Some((Naming::Folder, input)) = &dialog.naming {
+            match new_room::create_subfolder(&dialog.folder, &input.text()) {
+                Ok(folder) => {
+                    dialog.folder = folder;
+                    dialog.naming = None;
+                    dialog.step = Step::Profile;
+                }
+                Err(error) => dialog.error = Some(error.to_string().into()),
+            }
+        } else {
+            dialog.naming = Some((Naming::Folder, LineInput::default()));
+        }
+        cx.notify();
+    }
+
+    /// The Dismiss button of the dialog's error.
+    fn dismiss_new_room_error(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.sidebar_state.new_room {
+            dialog.error = None;
+            cx.notify();
+        }
+    }
+
     /// The Create room button on the profile step: moves the dialog to the trust step.
     fn advance_to_trust(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = &mut self.sidebar_state.new_room else {
@@ -342,8 +414,8 @@ impl RoomiaApp {
 
     /// Create room: makes the room with the selected profile off the UI thread, then opens it.
     /// `trust` records folder trust for the made room and is only ever true from the Trust folder
-    /// button. A failure to create goes to the sidebar's error line like the other ways to add a
-    /// room; a failure to record trust keeps and selects the made room and shows the error there.
+    /// button. A failure to create keeps the dialog open with the whole reason; a failure to
+    /// record trust keeps and selects the made room and shows the error in the sidebar.
     fn start_new_room(&mut self, trust: bool, cx: &mut Context<Self>) {
         let Some(dialog) = &mut self.sidebar_state.new_room else {
             return;
@@ -370,21 +442,33 @@ impl RoomiaApp {
                     } else {
                         None
                     };
-                    Ok::<_, new_room::NewRoomError>((room, trust_error))
+                    Ok::<_, NewRoomError>((room, trust_error))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.sidebar_state.new_room = None;
                 match made {
                     Ok((room, trust_error)) => {
+                        app.sidebar_state.new_room = None;
                         if let Some(error) = trust_error {
                             app.sidebar_state.creation_error = Some(error.into());
                         }
                         app.select(room, cx);
+                        app.focus_pending = true;
                     }
-                    Err(error) => app.sidebar_state.creation_error = Some(error.to_string().into()),
+                    Err(error) => {
+                        if let Some(dialog) = &mut app.sidebar_state.new_room {
+                            dialog.busy = Busy::No;
+                            // The folder may have gained files since it was picked.
+                            if matches!(error, NewRoomError::HasContent(_)) {
+                                dialog.step = Step::Refused;
+                                dialog.error = None;
+                            } else {
+                                dialog.step = Step::Profile;
+                                dialog.error = Some(error.to_string().into());
+                            }
+                        }
+                    }
                 }
-                app.focus_pending = true;
                 cx.notify();
             });
         })
@@ -400,9 +484,10 @@ impl RoomiaApp {
         if dialog.busy != Busy::No {
             return;
         }
-        if dialog.step == Step::Profile
-            && let Some(input) = &mut dialog.naming
+        if dialog.step != Step::Trust
+            && let Some((naming, input)) = &mut dialog.naming
         {
+            let naming = *naming;
             let typed = line_input::typed(
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers.control,
@@ -410,7 +495,10 @@ impl RoomiaApp {
             );
             match input.key(&keystroke.key, typed) {
                 Outcome::Edited => dialog.error = None,
-                Outcome::Submit => self.create_profile(cx),
+                Outcome::Submit => match naming {
+                    Naming::Profile => self.create_profile(cx),
+                    Naming::Folder => self.new_folder(cx),
+                },
                 // Escape drops the name; the dialog stays.
                 Outcome::Cancel => {
                     dialog.naming = None;
@@ -424,6 +512,7 @@ impl RoomiaApp {
                 Transition::Advance => self.advance_to_trust(cx),
                 Transition::Create { trust } => self.start_new_room(trust, cx),
                 Transition::Move(by) => dialog.move_selection(by),
+                Transition::NewFolder => self.new_folder(cx),
                 Transition::None => {}
             }
         }
@@ -509,7 +598,11 @@ impl RoomiaApp {
                 .on_click(cx.listener(move |this, _, _, cx| this.select_profile(&name, cx)))
         });
 
-        let naming = dialog.naming.as_ref().map(|input| {
+        let naming = dialog.naming.as_ref().map(|(naming, input)| {
+            let placeholder = match naming {
+                Naming::Profile => text::profile_name_placeholder(),
+                Naming::Folder => text::folder_name_placeholder(),
+            };
             let (before, after) = input.split();
             let empty = before.is_empty() && after.is_empty();
             div()
@@ -529,15 +622,81 @@ impl RoomiaApp {
                 .child(div().w(px(1.)).h(px(s.text_small)).bg(hsla(c.accent_2)))
                 .child(after)
                 .when(empty, |el| {
-                    el.child(
-                        div()
-                            .text_color(hsla(c.faint))
-                            .child(text::profile_name_placeholder()),
-                    )
+                    el.child(div().text_color(hsla(c.faint)).child(placeholder))
                 })
         });
+        let naming_folder = matches!(dialog.naming, Some((Naming::Folder, _)));
+
+        // The whole error, wrapped, until it is dismissed.
+        let failure = dialog.error.clone().map(|error| {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(s.small))
+                .text_size(px(s.text_small))
+                .child(
+                    div()
+                        .id("new-room-failure")
+                        .w_full()
+                        .max_h(px(s.sidebar_width))
+                        .overflow_y_scroll()
+                        .text_color(hsla(c.bad))
+                        .child(error),
+                )
+                .child(
+                    button(theme, "new-room-dismiss", text::dismiss(), false)
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_new_room_error(cx))),
+                )
+        });
+        let folder_button = |primary: bool| {
+            let label = if naming_folder {
+                text::create_folder()
+            } else {
+                text::new_folder()
+            };
+            button(theme, "new-room-folder", label, primary)
+                .when(busy, |el| el.cursor_default())
+                .on_click(cx.listener(|this, _, _, cx| this.new_folder(cx)))
+        };
 
         let question = trust::question(&dialog.folder);
+
+        // Built for the step shown only: `naming` and `failure` go to one of the two.
+        let (refused_naming, profile_naming) = match dialog.step {
+            Step::Refused => (naming, None),
+            Step::Profile | Step::Trust => (None, naming),
+        };
+        let (refused_failure, profile_failure) = match dialog.step {
+            Step::Refused => (failure, None),
+            Step::Profile | Step::Trust => (None, failure),
+        };
+
+        let refused_step = div()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .child(
+                div()
+                    .text_color(hsla(c.text))
+                    .child(NewRoomError::HasContent(dialog.folder.clone()).to_string()),
+            )
+            .children(refused_naming)
+            .children(refused_failure)
+            .child(
+                div()
+                    .pt(px(s.small))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(div().flex_1())
+                    .child(
+                        button(theme, "new-room-refused-cancel", text::cancel(), false)
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_new_room(cx))),
+                    )
+                    .child(folder_button(true)),
+            );
 
         let profile_step = div()
             .flex()
@@ -554,13 +713,8 @@ impl RoomiaApp {
                     .overflow_y_scroll()
                     .children(rows),
             )
-            .children(naming)
-            .children(dialog.error.clone().map(|error| {
-                div()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.bad))
-                    .child(error)
-            }))
+            .children(profile_naming)
+            .children(profile_failure)
             .child(
                 div()
                     .pt(px(s.small))
@@ -578,6 +732,7 @@ impl RoomiaApp {
                         .when(busy, |el| el.cursor_default())
                         .on_click(cx.listener(|this, _, _, cx| this.create_profile(cx))),
                     )
+                    .child(folder_button(false))
                     .child(div().flex_1())
                     .child(
                         button(theme, "new-room-cancel", text::cancel(), false)
@@ -627,6 +782,7 @@ impl RoomiaApp {
             );
 
         let step = match dialog.step {
+            Step::Refused => refused_step.into_any_element(),
             Step::Profile => profile_step.into_any_element(),
             Step::Trust => trust_step.into_any_element(),
         };
@@ -708,6 +864,13 @@ mod tests {
         assert_eq!(transition(Step::Profile, "up"), Transition::Move(-1));
         assert_eq!(transition(Step::Profile, "down"), Transition::Move(1));
         assert_eq!(transition(Step::Profile, "x"), Transition::None);
+    }
+
+    #[test]
+    fn a_refused_folder_offers_only_a_new_folder_or_cancel() {
+        assert_eq!(transition(Step::Refused, "enter"), Transition::NewFolder);
+        assert_eq!(transition(Step::Refused, "escape"), Transition::Cancel);
+        assert_eq!(transition(Step::Refused, "down"), Transition::None);
     }
 
     #[test]
