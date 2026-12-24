@@ -494,6 +494,7 @@
 "center.waiting_handoff" = "Aguardando a passagem de {account}..."
 "center.wake_failed" = "falha ao acordar"
 "center.wake_failed_tip" = "Há mensagens aguardando e não foi possível acordar o líder: {reason}"
+"center.wake_unavailable" = "acordar indisponível"
 "center.yes" = "sim"
 
 # Room actions

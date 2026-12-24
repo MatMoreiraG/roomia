@@ -20,7 +20,7 @@ You talk to one leader. It hands work to the plans you already pay for, and you 
 
 ### How delegation works
 
-1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot, agy or Devin. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`). A Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin.
+1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot, agy or Devin. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`). A Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin. An OpenCode leader gets a private server of its own, see [How mail wakes an OpenCode leader](#how-mail-wakes-an-opencode-leader).
 2. The leader starts by reading the room: `room_status`, the board, the minutes and a handoff if the last leader left one.
 3. For a goal with several parts, the leader proposes a plan (`roomia plan propose`). A plan is a list of tasks with separate file paths, so the tasks can run at the same time without touching each other.
 4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, and a reason. A junior or senior call must also declare the files it may edit, move or only read (MCP `access`, CLI `--edit`, `--move`, `--read`), or it is refused before any spend; intern calls need none. A call that belongs to a plan can link it (`"plan": {"id": "PLAN_ID", "task": 1}`); the link is optional. `plan_dispatch` starts every ready task of a plan with its saved prompt.
@@ -28,6 +28,18 @@ You talk to one leader. It hands work to the plans you already pay for, and you 
 6. The call returns at once. The job runs in the background in a free chair, and the leader keeps working or keeps talking to you. When the job ends, the leader reads the result, runs the checks it trusts and tells you what happened.
 
 roomia drives each tool through its official CLI (`claude -p`, `codex exec`, `copilot -p`, `opencode run`, `agent -p`, `devin -p`) with your own login. It does not call model APIs and it does not read the CLIs' credential files.
+
+### How mail wakes an OpenCode leader
+
+When a job ends, its mail has to start a new turn in the leader. For an OpenCode leader roomia starts one private `opencode serve` on a free loopback port and connects the OpenCode TUI to it. The desktop app then posts a short "mail is waiting" message to that leader's own session. A wake starts a turn in the leader, so it uses its model like any other prompt; opening the leader does not.
+
+- The server has a random password. It stays in memory and in the environment of the server, the TUI and `roomia lead`. roomia never writes it to disk, a log, the command line or the leader's record, and never reads OpenCode's stored logins.
+- A new leader gets a session id that roomia picks, and a resumed one keeps its id. roomia never guesses the newest session.
+- The server ends with the leader: when you close or switch it, when it exits, and also when the app or `roomia lead` dies.
+- The pane shows `wake pending` until the session is known, and `wake failed` with the reason when a wake could not be delivered.
+- If the server cannot start, OpenCode starts as before and the pane shows `wake unavailable` with the reason. The same happens when you pass OpenCode's own `--continue`, `--server` or `--standalone`, since roomia then does not know the session or the server. Use `roomia lead opencode --resume ID` to continue a session.
+
+The automatic wake needs the desktop app. In a plain terminal the leader still waits with `roomia mail await`. This was checked with OpenCode 2.5.0; `curl` has to be installed.
 
 ### Your credits, your call
 

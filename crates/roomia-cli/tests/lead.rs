@@ -783,6 +783,131 @@ fn opencode_leads_with_roomia_in_its_config_content_and_keeps_its_own_environmen
     Ok(())
 }
 
+/// A fake `opencode` whose `serve` listens in name only: it records its call, says it is ready,
+/// and ends when its stdin closes. A fake `curl` accepts every request.
+#[cfg(unix)]
+fn fake_opencode_server(fixture: &Fixture) -> Result<()> {
+    fixture.fake_with(
+        "opencode",
+        r#"if [ "$1" = serve ]; then
+  printf '%s\n' "$*" > "$HOME/serve.args"
+  /usr/bin/env > "$HOME/serve.env"
+  echo '{"url":"http://127.0.0.1"}'
+  /bin/cat > /dev/null
+  echo ended > "$HOME/serve.ended"
+  exit
+fi
+[ -e "$HOME/serve.ended" ] || echo running > "$HOME/serve.seen""#,
+    )?;
+    fixture.fake_with("curl", "/bin/cat > \"$HOME/curl.stdin\"\nprintf '{}\\n200'")
+}
+
+#[cfg(unix)]
+#[test]
+fn opencode_leads_on_a_private_server_that_ends_with_it() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fake_opencode_server(&fixture)?;
+    let password = "handed-over-password";
+    run(fixture
+        .lead("opencode", &["--model", "x/y"])
+        .env("ROOMIA_OPENCODE_SERVER_PORT", "43123")
+        .env("ROOMIA_OPENCODE_SERVER_PASSWORD", password)
+        .env("ROOMIA_OPENCODE_WAKE_STATUS", fixture.home().join("status")))?;
+
+    let args = fixture.args("opencode");
+    let session = args[1].clone();
+    assert!(session.starts_with("ses_"), "{args:?}");
+    let url = "http://127.0.0.1:43123";
+    assert_eq!(
+        args,
+        ["--session", &session, "--server", url, "--model", "x/y"]
+    );
+    // The session exists before the TUI opens it, so a wake can arrive before the first prompt.
+    let created = fixture.args("curl");
+    assert!(created.contains(&format!(r#"{{"id":"{session}"}}"#)));
+    assert_eq!(created.last().unwrap(), &format!("{url}/api/session"));
+
+    let serve = fs::read_to_string(fixture.home().join("serve.args"))?;
+    assert_eq!(serve, "serve --stdio --hostname 127.0.0.1 --port 43123\n");
+    // The server runs the leader's shell and MCP servers, so it carries the run too.
+    let run_id = fixture.var("serve", "ROOMIA_LEADER_RUN");
+    assert!(run_id.is_some());
+    assert_eq!(run_id, fixture.var("opencode", "ROOMIA_LEADER_RUN"));
+    for cli in ["serve", "opencode"] {
+        assert_eq!(
+            fixture.var(cli, "OPENCODE_SERVER_PASSWORD").as_deref(),
+            Some(password)
+        );
+        for handoff in ["PORT", "PASSWORD"] {
+            let name = format!("ROOMIA_OPENCODE_SERVER_{handoff}");
+            assert_eq!(fixture.var(cli, &name), None, "{cli} {name}");
+        }
+    }
+    assert!(!serve.contains(password));
+    assert!(!args.concat().contains(password));
+    assert!(!created.concat().contains(password));
+
+    assert!(fixture.home().join("serve.seen").exists());
+    assert!(fixture.home().join("serve.ended").exists());
+    assert!(!fixture.home().join("status").exists());
+    // Nothing roomia keeps for the leader holds the password.
+    let mut folders = vec![fixture.home().join("state")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let text = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
+                assert!(!text.contains(password), "{}", path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn opencode_resumes_on_the_private_server_with_one_session_flag() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fake_opencode_server(&fixture)?;
+    run(fixture.lead("opencode", &[]).args(["--resume", "ses_1"]))?;
+    let args = fixture.args("opencode");
+    assert_eq!(args[..3], ["--session", "ses_1", "--server"]);
+    assert_eq!(args.len(), 4);
+    // The session exists already.
+    assert!(!fixture.home().join("curl.args").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn opencode_leads_as_before_when_its_server_cannot_start() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.fake("opencode")?;
+    let status = fixture.home().join("status");
+    run(fixture
+        .lead("opencode", &["--model", "x/y"])
+        .env("OPENCODE_SERVER_PASSWORD", "the-users-own")
+        .env("ROOMIA_OPENCODE_SERVER_PORT", "43123")
+        .env("ROOMIA_OPENCODE_SERVER_PASSWORD", "handed-over-password")
+        .env("ROOMIA_OPENCODE_WAKE_STATUS", &status))?;
+    assert_eq!(fixture.args("opencode"), ["--model", "x/y"]);
+    assert_eq!(
+        fixture
+            .var("opencode", "OPENCODE_SERVER_PASSWORD")
+            .as_deref(),
+        Some("the-users-own")
+    );
+    let env = fs::read_to_string(fixture.home().join("opencode.env"))?;
+    assert!(!env.contains("handed-over-password"));
+    assert_eq!(
+        fs::read_to_string(status)?,
+        "OpenCode wake unavailable: opencode serve ended before it was ready"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn copilot_leads_with_an_additional_mcp_config() -> Result<()> {

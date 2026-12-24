@@ -32,7 +32,9 @@ use super::{
 use crate::{
     state::{
         hardware::{Knobs, ShadowStyle},
-        leader::{self, Launch, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching},
+        leader::{
+            self, Launch, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching, WakeSetup,
+        },
         leader_status::LeaderStatus,
         room::{Leader, RoomDetails},
         settings::ms,
@@ -193,6 +195,8 @@ pub struct LeaderPane {
     pub wake_pending: bool,
     /// Why the wake for the unread mail was given up on; shown until the mail is read.
     pub wake_failure: Option<String>,
+    /// Why this launch cannot be watched at all, such as a private OpenCode server failure.
+    pub wake_unavailable: Option<String>,
     pub status_record: Option<StatusRecord>,
     pub status: Option<LeaderStatus>,
     _events: Subscription,
@@ -478,7 +482,9 @@ impl RoomiaApp {
                 if let Some(pane) = this.leaders.get_mut(&path) {
                     pane.wake_generation = None;
                     pane.wake_pending = false;
+                    pane.wake_unavailable = None;
                 }
+                this.wake.set_opencode(&path, None);
                 if let Some(switch) = this.switching.remove(&path) {
                     let args = leader::handoff_args(&switch.to.program);
                     this.start_leader(&path, &workspace, &switch.to, args, window, cx);
@@ -518,10 +524,10 @@ impl RoomiaApp {
         let config = terminal_config(&self.theme, self.auto.knobs(), cx);
         let started = roomia_core::leaders::directory().and_then(|dir| {
             launch
-                .spawn_with(config.answers(), config.settings, &dir)
+                .spawn_with(config.answers(), config.settings, &dir, &program)
                 .map_err(Into::into)
         });
-        let (session, updates, status_record) = match started {
+        let (session, updates, status_record, wake_setup) = match started {
             Ok(started) => started,
             Err(error) => {
                 self.start_error = Some((room, words::could_not_start_leader(&error.to_string())));
@@ -538,9 +544,11 @@ impl RoomiaApp {
             {
                 let generation = pane.wake_generation.take();
                 pane.wake_pending = false;
+                pane.wake_unavailable = None;
                 pane.exit = Some(exit.clone());
                 pane.status_record = None;
                 pane.status = None;
+                this.wake.set_opencode(&key, None);
                 this.revoke_and_remove_wake_async(&key, generation, cx);
                 cx.notify();
             }
@@ -551,6 +559,13 @@ impl RoomiaApp {
             view.read(cx).focus_handle(cx).focus(window, cx);
         }
         // A restart replaces the exited pane; dropping it reaps its program.
+        let (server, wake_unavailable) = match wake_setup {
+            WakeSetup::OpenCode(server) => (Some(server), None),
+            WakeSetup::Unavailable(reason) => (None, Some(reason)),
+            WakeSetup::Other => (None, None),
+        };
+        let wake_pending = server.is_some();
+        self.wake.set_opencode(&room, server);
         let replaced = self.leaders.insert(
             room.clone(),
             LeaderPane {
@@ -560,8 +575,9 @@ impl RoomiaApp {
                 program,
                 exit: None,
                 wake_generation: None,
-                wake_pending: false,
+                wake_pending,
                 wake_failure: None,
+                wake_unavailable,
                 status_record: Some(status_record),
                 status: None,
                 _events: events,
@@ -627,7 +643,25 @@ impl RoomiaApp {
                 self.apply_wake_generation(room, pid, generation, cx);
             }
             BindState::Pending => self.mark_wake_pending(room, pid, cx),
+            BindState::Unavailable(reason) => self.mark_wake_unavailable(room, pid, reason, cx),
             BindState::Keep => {}
+        }
+    }
+
+    pub(super) fn mark_wake_unavailable(
+        &mut self,
+        room: &Path,
+        pid: u32,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.leaders.get_mut(room)
+            && pane.live()
+            && pane.pid == Some(pid)
+        {
+            pane.wake_pending = false;
+            pane.wake_unavailable = Some(reason);
+            cx.notify();
         }
     }
 
@@ -673,6 +707,7 @@ impl RoomiaApp {
         {
             pane.wake_generation = Some(generation);
             pane.wake_pending = false;
+            pane.wake_unavailable = None;
         } else {
             // The pane exited, closed or was replaced while registration ran off-thread.
             self.revoke_wake_async(room, generation, cx);

@@ -9,6 +9,7 @@ use std::{
     env,
     ffi::OsString,
     io,
+    net::TcpListener,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -25,6 +26,7 @@ use roomia_core::{
     leaders::{self, Grace},
     registry::RoomPaths,
     room::Room,
+    wake_opencode,
 };
 
 use super::room::Leader;
@@ -34,6 +36,24 @@ pub struct StatusRecord {
     pub path: PathBuf,
     pub started: SystemTime,
     _directory: tempfile::TempDir,
+}
+
+/// In-memory connection material for the private server of one app-launched OpenCode leader.
+/// Only the endpoint is later persisted in the wake registration.
+/// No `Debug`, so the password cannot reach a log.
+#[derive(Clone)]
+pub struct OpenCodeWake {
+    pub endpoint: String,
+    pub password: String,
+    /// Where `roomia lead` writes why it runs without the server.
+    pub status: PathBuf,
+}
+
+/// Wake setup prepared before the leader terminal starts.
+pub enum WakeSetup {
+    Other,
+    OpenCode(OpenCodeWake),
+    Unavailable(String),
 }
 
 impl StatusRecord {
@@ -50,6 +70,10 @@ impl StatusRecord {
             started: SystemTime::now(),
             _directory: directory,
         })
+    }
+
+    fn opencode_wake_status(&self) -> PathBuf {
+        self._directory.path().join("opencode-wake-status")
     }
 }
 
@@ -350,16 +374,32 @@ shift 2
         answers: Answers,
         settings: TermSettings,
         status: &StatusRecord,
+        opencode: Option<&OpenCodeWake>,
     ) -> SpawnOptions {
+        let mut env = vec![
+            ("ROOMIA_APP".into(), "1".into()),
+            (
+                "ROOMIA_APP_RECORD".into(),
+                status.path.as_os_str().to_owned(),
+            ),
+        ];
+        if let Some(opencode) = opencode {
+            let port = opencode.endpoint.rsplit(':').next().unwrap_or_default();
+            env.extend([
+                (wake_opencode::PORT_ENV.into(), port.into()),
+                (
+                    wake_opencode::HANDOFF_PASSWORD_ENV.into(),
+                    OsString::from(&opencode.password),
+                ),
+                (
+                    wake_opencode::STATUS_ENV.into(),
+                    opencode.status.as_os_str().to_owned(),
+                ),
+            ]);
+        }
         SpawnOptions {
             cwd: Some(self.workspace.clone()),
-            env: vec![
-                ("ROOMIA_APP".into(), "1".into()),
-                (
-                    "ROOMIA_APP_RECORD".into(),
-                    status.path.as_os_str().to_owned(),
-                ),
-            ],
+            env,
             answers,
             settings,
             size: GridSize::new(120, 36),
@@ -373,7 +413,9 @@ shift 2
         answers: Answers,
         leaders_dir: &Path,
     ) -> io::Result<(Session, Updates, StatusRecord)> {
-        self.spawn_with(answers, TermSettings::default(), leaders_dir)
+        let (session, updates, status, _) =
+            self.spawn_with(answers, TermSettings::default(), leaders_dir, "other")?;
+        Ok((session, updates, status))
     }
 
     /// Like [`Launch::spawn`], with the terminal's scrollback and other tunables.
@@ -382,7 +424,8 @@ shift 2
         answers: Answers,
         settings: TermSettings,
         leaders_dir: &Path,
-    ) -> io::Result<(Session, Updates, StatusRecord)> {
+        program: &str,
+    ) -> io::Result<(Session, Updates, StatusRecord, WakeSetup)> {
         if !self.workspace.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -390,9 +433,29 @@ shift 2
             ));
         }
         let status = StatusRecord::new(leaders_dir)?;
-        let (session, updates) =
-            Session::spawn(&self.program(), &self.options(answers, settings, &status))?;
-        Ok((session, updates, status))
+        let setup = if program == "opencode" {
+            match TcpListener::bind(("127.0.0.1", 0)).and_then(|listener| listener.local_addr()) {
+                Ok(address) => WakeSetup::OpenCode(OpenCodeWake {
+                    endpoint: format!("http://127.0.0.1:{}", address.port()),
+                    password: wake_opencode::new_password(),
+                    status: status.opencode_wake_status(),
+                }),
+                Err(error) => WakeSetup::Unavailable(format!(
+                    "OpenCode wake unavailable: could not reserve a loopback port: {error}"
+                )),
+            }
+        } else {
+            WakeSetup::Other
+        };
+        let opencode = match &setup {
+            WakeSetup::OpenCode(opencode) => Some(opencode),
+            _ => None,
+        };
+        let (session, updates) = Session::spawn(
+            &self.program(),
+            &self.options(answers, settings, &status, opencode),
+        )?;
+        Ok((session, updates, status, setup))
     }
 }
 

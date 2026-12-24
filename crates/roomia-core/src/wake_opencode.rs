@@ -7,18 +7,48 @@
 //! from the wake `delivery_id`, so a retried delivery replays the same id and OpenCode returns
 //! the original item without starting a second turn.
 //!
-//! The server password comes from `OPENCODE_SERVER_PASSWORD` at deliver time and is passed to
-//! curl on stdin through `--config -`; it never appears in argv, logs or error reasons.
+//! The server password is supplied directly by an in-process host, or comes from
+//! `OPENCODE_SERVER_PASSWORD` for a standalone watcher. It is passed to curl on stdin through
+//! `--config -`; it never appears in argv, logs or error reasons.
 
 use std::{path::PathBuf, process::Command, time::Duration};
 
-use crate::wake::{Accepted, ChildEnd, Error, Registration, Transport, run_bounded};
+use crate::{
+    leaders::new_session_uuid,
+    wake::{Accepted, ChildEnd, Error, Registration, Transport, run_bounded},
+};
 
 /// Default wall-clock limit for one curl call; `-m 15` already bounds the HTTP exchange.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Environment variable holding the OpenCode server password, read at deliver time.
-const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
+pub const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
+
+/// App-to-`roomia lead` handoff for the selected loopback port. The value is not a secret.
+pub const PORT_ENV: &str = "ROOMIA_OPENCODE_SERVER_PORT";
+
+/// App-to-`roomia lead` handoff for the server password. It has a name of its own, so a launch
+/// without the private server leaves the user's own [`PASSWORD_ENV`] as it was.
+pub const HANDOFF_PASSWORD_ENV: &str = "ROOMIA_OPENCODE_SERVER_PASSWORD";
+
+/// App-to-`roomia lead` handoff for a private file that receives only a server startup failure.
+/// The file never contains the password.
+pub const STATUS_ENV: &str = "ROOMIA_OPENCODE_WAKE_STATUS";
+
+/// The variables only `roomia lead` reads; it removes them from every CLI it starts.
+pub const HANDOFF_VARS: [&str; 3] = [PORT_ENV, HANDOFF_PASSWORD_ENV, STATUS_ENV];
+
+/// A random password for one server launch.
+pub fn new_password() -> String {
+    format!("{}{}", new_session_uuid(), new_session_uuid()).replace('-', "")
+}
+
+/// Creates the session `session_id` on the server at `endpoint`. The TUI creates it only with the
+/// first prompt, and a wake before that would get a 404. Creating it starts no turn and costs
+/// nothing, and an existing session is returned unchanged (measured on OpenCode 2.5.0).
+pub fn create_session(endpoint: &str, password: &str, session_id: &str) -> Result<(), Error> {
+    OpenCodeTransport::with_password(password).create_session(endpoint, session_id)
+}
 
 /// [`Transport`] that wakes an OpenCode session by posting a synthetic message to its exact
 /// session endpoint over loopback HTTP.
@@ -28,6 +58,8 @@ pub struct OpenCodeTransport {
     /// Wall-clock limit for one delivery. On expiry the child's process group is killed and the
     /// outcome is reported [`Error::Ambiguous`] because the message may already be queued.
     pub timeout: Duration,
+    /// Password held by an in-process watcher. `None` falls back to [`PASSWORD_ENV`].
+    password: Option<String>,
 }
 
 impl Default for OpenCodeTransport {
@@ -35,6 +67,7 @@ impl Default for OpenCodeTransport {
         Self {
             program: PathBuf::from("curl"),
             timeout: DEFAULT_TIMEOUT,
+            password: None,
         }
     }
 }
@@ -52,80 +85,42 @@ impl OpenCodeTransport {
             ..Self::default()
         }
     }
-}
 
-/// Stable per-delivery message id: `msg_` followed by the ASCII alphanumerics of
-/// `delivery_id`, so a retried delivery replays the same id to the same session.
-fn message_id(delivery_id: &str) -> String {
-    let mut id = String::with_capacity(delivery_id.len() + 4);
-    id.push_str("msg_");
-    id.extend(delivery_id.chars().filter(|c| c.is_ascii_alphanumeric()));
-    id
-}
-
-/// Escapes `\` and `"` so the password survives inside the quoted curl config `user` value.
-fn escape_config_value(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// True when `endpoint` is a plain-http loopback URL: `http://` followed by the host
-/// `127.0.0.1` or `localhost` exactly, then an optional numeric port, then end of string, a path
-/// or a query. Everything else is rejected, including `127.0.0.1.example.com`,
-/// `localhost.example.com`, userinfo (`127.0.0.1:x@example.com`) and `https://`, so the server
-/// password is never sent off-box.
-fn is_loopback_http(endpoint: &str) -> bool {
-    let Some(rest) = endpoint.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    let numeric = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-    matches!(host, "127.0.0.1" | "localhost") && port.is_none_or(numeric)
-}
-
-impl Transport for OpenCodeTransport {
-    fn deliver(
-        &self,
-        registration: &Registration,
-        delivery_id: &str,
-        text: &str,
-    ) -> Result<Accepted, Error> {
-        if registration.program != "opencode" {
-            return Err(Error::Permanent(format!(
-                "opencode transport cannot deliver to program {:?}",
-                registration.program
-            )));
+    /// Transport with one in-memory server password. The password is never read from or written
+    /// to process environment by this transport.
+    pub fn with_password(password: impl Into<String>) -> Self {
+        Self {
+            password: Some(password.into()),
+            ..Self::default()
         }
-        let Some(session_id) = registration.session_id.as_deref() else {
-            return Err(Error::Permanent(
-                "opencode registration has no session id".to_string(),
-            ));
-        };
-        let endpoint = registration.endpoint.as_str();
+    }
+
+    fn create_session(&self, endpoint: &str, session_id: &str) -> Result<(), Error> {
+        let body = serde_json::json!({ "id": session_id });
+        match self.post(endpoint, "/api/session", &body)? {
+            200 | 201 => Ok(()),
+            status => Err(Error::Permanent(format!(
+                "opencode server refused to create the session with status {status}"
+            ))),
+        }
+    }
+
+    /// POSTs `body` to `path` on the loopback server at `endpoint`; returns the HTTP status.
+    fn post(&self, endpoint: &str, path: &str, body: &serde_json::Value) -> Result<u16, Error> {
         if !is_loopback_http(endpoint) {
             return Err(Error::Permanent(format!(
                 "opencode endpoint {endpoint:?} is not a loopback http URL"
             )));
         }
-        let password = std::env::var(PASSWORD_ENV)
-            .ok()
+        let password = self
+            .password
+            .clone()
+            .or_else(|| std::env::var(PASSWORD_ENV).ok())
             .filter(|value| !value.is_empty())
             .ok_or_else(|| Error::Permanent(format!("{PASSWORD_ENV} is not set or is empty")))?;
 
-        let url = format!(
-            "{}/api/session/{}/synthetic",
-            endpoint.trim_end_matches('/'),
-            session_id
-        );
-        let body = serde_json::json!({
-            "id": message_id(delivery_id),
-            "text": text,
-            "delivery": "queue",
-        })
-        .to_string();
+        let url = format!("{}{path}", endpoint.trim_end_matches('/'));
+        let body = body.to_string();
         let config = format!("user = \"opencode:{}\"\n", escape_config_value(&password));
 
         let mut cmd = Command::new(&self.program);
@@ -192,22 +187,80 @@ impl Transport for OpenCodeTransport {
                 "curl returned no HTTP status line".to_string(),
             ));
         };
-        let Ok(http_status) = code_line.trim().parse::<u16>() else {
-            return Err(Error::Ambiguous(format!(
+        code_line.trim().parse::<u16>().map_err(|_| {
+            Error::Ambiguous(format!(
                 "could not parse opencode response status {code_line:?}"
-            )));
-        };
+            ))
+        })
+    }
+}
 
-        match http_status {
+/// Stable per-delivery message id: `msg_` followed by the ASCII alphanumerics of
+/// `delivery_id`, so a retried delivery replays the same id to the same session.
+fn message_id(delivery_id: &str) -> String {
+    let mut id = String::with_capacity(delivery_id.len() + 4);
+    id.push_str("msg_");
+    id.extend(delivery_id.chars().filter(|c| c.is_ascii_alphanumeric()));
+    id
+}
+
+/// Escapes `\` and `"` so the password survives inside the quoted curl config `user` value.
+fn escape_config_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// True when `endpoint` is a plain-http loopback URL: `http://` followed by the host
+/// `127.0.0.1` or `localhost` exactly, then an optional numeric port, then end of string, a path
+/// or a query. Everything else is rejected, including `127.0.0.1.example.com`,
+/// `localhost.example.com`, userinfo (`127.0.0.1:x@example.com`) and `https://`, so the server
+/// password is never sent off-box.
+fn is_loopback_http(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let numeric = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    matches!(host, "127.0.0.1" | "localhost") && port.is_none_or(numeric)
+}
+
+impl Transport for OpenCodeTransport {
+    fn deliver(
+        &self,
+        registration: &Registration,
+        delivery_id: &str,
+        text: &str,
+    ) -> Result<Accepted, Error> {
+        if registration.program != "opencode" {
+            return Err(Error::Permanent(format!(
+                "opencode transport cannot deliver to program {:?}",
+                registration.program
+            )));
+        }
+        let Some(session_id) = registration.session_id.as_deref() else {
+            return Err(Error::Permanent(
+                "opencode registration has no session id".to_string(),
+            ));
+        };
+        let body = serde_json::json!({
+            "id": message_id(delivery_id),
+            "text": text,
+            "delivery": "queue",
+        });
+        let path = format!("/api/session/{session_id}/synthetic");
+        match self.post(&registration.endpoint, &path, &body)? {
             200 | 201 => Ok(Accepted),
-            401 | 404 | 409 => Err(Error::Permanent(format!(
-                "opencode server rejected the wake with status {http_status}"
+            status @ (401 | 404 | 409) => Err(Error::Permanent(format!(
+                "opencode server rejected the wake with status {status}"
             ))),
-            500..=599 => Err(Error::Transient(format!(
-                "opencode server returned status {http_status}"
+            status @ 500..=599 => Err(Error::Transient(format!(
+                "opencode server returned status {status}"
             ))),
-            _ => Err(Error::Ambiguous(format!(
-                "opencode server returned unexpected status {http_status}"
+            status => Err(Error::Ambiguous(format!(
+                "opencode server returned unexpected status {status}"
             ))),
         }
     }
@@ -318,6 +371,22 @@ mod tests {
         let id = body["id"].as_str().unwrap();
         assert!(id.starts_with("msg_"));
         assert!(id[4..].chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn in_memory_password_needs_no_process_environment_and_stays_out_of_argv() {
+        let dir = temp_dir("in-memory-password");
+        let (script, argv_file, _) = status_script(&dir, 200);
+        let mut transport = OpenCodeTransport::with_password(PASSWORD);
+        transport.program = script;
+        let reg = registration("opencode", Some(SESSION), ENDPOINT);
+
+        with_server_password(None, || {
+            assert_eq!(transport.deliver(&reg, "d1", TEXT), Ok(Accepted));
+        });
+
+        let argv = fs::read_to_string(argv_file).unwrap();
+        assert!(!argv.contains(PASSWORD));
     }
 
     #[test]
@@ -507,5 +576,32 @@ mod tests {
                 other => panic!("expected permanent, got {other:?}"),
             }
         });
+    }
+
+    #[test]
+    fn create_session_names_the_exact_id_and_keeps_the_password_out_of_argv() {
+        for (status, created) in [(200, true), (400, false)] {
+            let dir = temp_dir(&format!("create-{status}"));
+            let (script, argv_file, data_file) = status_script(&dir, status);
+            let mut transport = OpenCodeTransport::with_password(PASSWORD);
+            transport.program = script;
+
+            let result = transport.create_session(ENDPOINT, SESSION);
+            assert_eq!(result.is_ok(), created, "{result:?}");
+            let argv = fs::read_to_string(argv_file).unwrap();
+            assert!(!argv.contains(PASSWORD));
+            assert!(argv.ends_with("/api/session\n"));
+            let body: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(data_file).unwrap()).unwrap();
+            assert_eq!(body, serde_json::json!({ "id": SESSION }));
+        }
+    }
+
+    #[test]
+    fn passwords_are_random_and_long() {
+        let (first, second) = (new_password(), new_password());
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }
