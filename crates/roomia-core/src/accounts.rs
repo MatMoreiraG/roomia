@@ -89,6 +89,21 @@ pub fn saved_login_env(account: &Account) -> Result<Vec<(String, String)>> {
     if variables.is_empty() {
         return Ok(Vec::new());
     }
+    let secret = read_saved_secret(account)?;
+    Ok(variables
+        .iter()
+        .map(|&variable| (variable.to_owned(), secret.clone()))
+        .collect())
+}
+
+/// Whether the account's saved token or key passes the checks a call makes of it. The value is
+/// dropped here.
+pub(crate) fn saved_secret_usable(account: &Account) -> bool {
+    read_saved_secret(account).is_ok()
+}
+
+/// The account's saved token or key, from a regular private file that is not empty.
+fn read_saved_secret(account: &Account) -> Result<String> {
     let (name, auth) = (&account.name, &account.auth);
     let mut file = open_saved_login(&account.dir).with_context(|| {
         format!(
@@ -109,10 +124,7 @@ pub fn saved_login_env(account: &Account) -> Result<Vec<(String, String)>> {
         !secret.is_empty(),
         "the saved {auth} of account {name} is empty"
     );
-    Ok(variables
-        .iter()
-        .map(|&variable| (variable.to_owned(), secret.to_owned()))
-        .collect())
+    Ok(secret.to_owned())
 }
 
 /// Every registered account. A corrupt or unreadable accounts.json gives none, with a warning

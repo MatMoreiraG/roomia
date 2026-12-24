@@ -178,13 +178,15 @@ fn cache_claude_status_in(
         .iter()
         .position(|session| session.session_id == session_id)
     {
-        let advanced = total_api_duration_ms > sessions.sessions[index].total_api_duration_ms;
-        if advanced {
+        let stored = sessions.sessions[index].total_api_duration_ms;
+        if total_api_duration_ms != stored {
             let mut session = sessions.sessions.remove(index);
             session.total_api_duration_ms = total_api_duration_ms;
             sessions.sessions.push(session);
         }
-        (false, advanced)
+        // A lower total means the counter restarted (a resume or a crash): a new baseline,
+        // treated like a first report.
+        (total_api_duration_ms < stored, total_api_duration_ms > stored)
     } else {
         if sessions.sessions.len() >= MAX_STATUS_SESSIONS {
             let remove = sessions.sessions.len() + 1 - MAX_STATUS_SESSIONS;
@@ -407,6 +409,28 @@ mod tests {
         assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
         assert_eq!(quota.windows[0].resets_at, Some(reset));
         assert_eq!(quota.windows[0].read_at, Some(fresh));
+        Ok(())
+    }
+
+    /// #359: a resumed or crashed session counts its API time from a lower total.
+    #[test]
+    fn a_restarted_session_counter_becomes_the_new_baseline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let room = dir.path().join("room");
+        let now = time("2026-12-01T07:00:00Z");
+        let limits = |used| json!({"seven_day": {"used_percentage": used}});
+        let at = |seconds| now + chrono::TimeDelta::seconds(seconds);
+
+        cache_claude_status_in(&cache, "session", 500, &limits(10), at(0))?;
+        assert!(!cache_claude_status_in(&cache, "session", 20, &limits(99), at(1))?);
+        let quota = read_claude_cached(&cache, &room, at(1));
+        assert_eq!(quota.windows[0].used, Reading::Exact(10.0));
+
+        assert!(cache_claude_status_in(&cache, "session", 21, &limits(30), at(2))?);
+        let quota = read_claude_cached(&cache, &room, at(2));
+        assert_eq!(quota.windows[0].used, Reading::Exact(30.0));
+        assert_eq!(quota.windows[0].read_at, Some(at(2)));
         Ok(())
     }
 

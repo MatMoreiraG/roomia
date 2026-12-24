@@ -114,19 +114,269 @@ fn name(path: &str) -> String {
         .unwrap_or(file)
 }
 
-/// The arguments of a command line: split at blanks outside double quotes.
-fn arguments(line: &str) -> Vec<String> {
-    let mut found = vec![String::new()];
+/// The arguments of a command line, split at blanks outside double quotes, each with the
+/// position where it starts.
+fn spans(line: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let mut start = None;
+    let mut argument = String::new();
     let mut quoted = false;
-    for c in line.chars() {
+    for (index, c) in line.char_indices() {
+        if c.is_whitespace() && !quoted {
+            if let Some(start) = start.take() {
+                found.push((start, std::mem::take(&mut argument)));
+            }
+            continue;
+        }
+        start.get_or_insert(index);
         match c {
             '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => found.push(String::new()),
-            c => found.last_mut().expect("never empty").push(c),
+            c => argument.push(c),
         }
     }
-    found.retain(|argument| !argument.is_empty());
+    if let Some(start) = start {
+        found.push((start, argument));
+    }
+    found.retain(|(_, argument)| !argument.is_empty());
     found
+}
+
+fn arguments(line: &str) -> Vec<String> {
+    spans(line)
+        .into_iter()
+        .map(|(_, argument)| argument)
+        .collect()
+}
+
+/// A word of a shell command and whether it was written in quotes.
+type Word = (String, bool);
+
+/// The commands of a shell payload, each as its words. A quote opens only where a word starts,
+/// so the apostrophe in a folder name does not hide what follows it.
+fn commands(payload: &str) -> Vec<Vec<Word>> {
+    let mut found = vec![Vec::new()];
+    let mut word = Word::default();
+    let mut quote = None;
+    for c in payload.chars() {
+        let separator = quote.is_none() && "&|;\r\n(){}`".contains(c);
+        if let Some(open) = quote {
+            if c == open {
+                quote = None;
+            } else {
+                word.0.push(c);
+            }
+        } else if separator || c.is_whitespace() {
+            if !word.0.is_empty() {
+                found
+                    .last_mut()
+                    .expect("never empty")
+                    .push(std::mem::take(&mut word));
+            }
+            word = Word::default();
+            if separator {
+                found.push(Vec::new());
+            }
+        } else if word.0.is_empty() && (c == '"' || c == '\'') {
+            quote = Some(c);
+            word.1 = true;
+        } else {
+            word.0.push(c);
+        }
+    }
+    if !word.0.is_empty() {
+        found.last_mut().expect("never empty").push(word);
+    }
+    found
+}
+
+/// Whether the program a shell command starts is an agent. Its other words are only its
+/// arguments, such as the folder of `cd C:\src\codex`.
+fn starts_agent(words: &[Word]) -> bool {
+    // Words that run the program named after them.
+    const PREFIXES: &[&str] = &[
+        "call", "exec", "nohup", "time", "command", "start", "env", "npx", "bunx", "saps",
+        "start-process", "iex", "invoke-expression", "source", ".", "then", "do", "else",
+    ];
+    let mut prefixed = false;
+    for (index, (word, quoted)) in words.iter().enumerate() {
+        let word = word.trim_start_matches('@');
+        // A quoted word with blanks is a program only when it is a path, not a sentence.
+        if *quoted
+            && word.contains(char::is_whitespace)
+            && !word
+                .split_whitespace()
+                .next()
+                .is_some_and(|first| first.contains(['\\', '/']))
+        {
+            if prefixed {
+                continue; // the window title of `start`
+            }
+            return false;
+        }
+        let program = name(word);
+        if PREFIXES.contains(&program.as_str()) {
+            prefixed = true;
+            continue;
+        }
+        // Assignments before the program, and the switches and values of a prefix.
+        let assignment = word
+            .split_once('=')
+            .is_some_and(|(variable, _)| !variable.contains(['\\', '/']));
+        let switch = word.starts_with('-')
+            || (prefixed && word.starts_with('/') && !word[1..].contains('/'));
+        if word.is_empty() || assignment || switch {
+            continue;
+        }
+        if AGENTS.contains(&program.as_str()) {
+            return true;
+        }
+        if is_wrapper(&program) {
+            let rest: Vec<_> = words[index + 1..]
+                .iter()
+                .map(|(word, quoted)| {
+                    if *quoted {
+                        format!("\"{word}\"")
+                    } else {
+                        word.clone()
+                    }
+                })
+                .collect();
+            return wraps_agent(&program, &format!("{program} {}", rest.join(" ")));
+        }
+        // `start "title" program`: a quoted word after a prefix may be the title.
+        if !(prefixed && *quoted) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_wrapper(executable: &str) -> bool {
+    matches!(
+        executable,
+        "cmd" | "powershell" | "pwsh" | "sh" | "bash" | "dash" | "zsh" | "node" | "bun" | "env"
+    ) || executable.starts_with("python")
+}
+
+/// Whether the shell or interpreter `executable`, run as `line`, is asked to run an agent.
+fn wraps_agent(executable: &str, line: &str) -> bool {
+    let spans = spans(line);
+    let rest = spans.get(1..).unwrap_or_default();
+    match executable {
+        "cmd" => rest
+            .iter()
+            .find_map(|(start, argument)| {
+                let lower = argument.to_ascii_lowercase();
+                let flag = lower
+                    .starts_with('/')
+                    .then(|| lower.find("/c").or_else(|| lower.find("/k")))??;
+                // The command may be attached to the switch, as in `/cclaude`.
+                let raw = line[*start..].trim_start_matches('"');
+                Some(raw.get(flag + 2..).unwrap_or_default())
+            })
+            .is_some_and(|payload| payload_starts_agent(payload, None)),
+        "powershell" | "pwsh" => powershell_starts_agent(line, rest),
+        "sh" | "bash" | "dash" | "zsh" => {
+            let mut command = false;
+            for (start, argument) in rest {
+                if argument.starts_with('-') || argument.starts_with('+') {
+                    command |= !argument.starts_with("--") && argument.contains('c');
+                    continue;
+                }
+                let single = command.then_some(argument.as_str());
+                return payload_starts_agent(&line[*start..], single);
+            }
+            false
+        }
+        "env" => commands(line).first().is_some_and(|words| starts_agent(words)),
+        _ => script_is_agent(executable, rest),
+    }
+}
+
+fn powershell_starts_agent(line: &str, rest: &[(usize, String)]) -> bool {
+    // Options whose next argument is their value, such as a working directory.
+    const VALUED: &[&str] = &[
+        "executionpolicy",
+        "windowstyle",
+        "workingdirectory",
+        "inputformat",
+        "outputformat",
+        "configurationname",
+        "version",
+        "psconsolefile",
+        "settingsfile",
+        "custompipename",
+        "encodedcommand",
+    ];
+    let mut arguments = rest.iter();
+    while let Some((start, argument)) = arguments.next() {
+        let Some(flag) = argument.strip_prefix(['-', '/']) else {
+            // No `-Command`: the first other argument starts the command or names the script.
+            return payload_starts_agent(&line[*start..], Some(argument));
+        };
+        let flag = flag.trim_start_matches('-').to_ascii_lowercase();
+        if flag.is_empty() {
+            continue;
+        }
+        if "command".starts_with(&flag)
+            || "file".starts_with(&flag)
+            || matches!(flag.as_str(), "cwa" | "commandwithargs")
+        {
+            return arguments.next().is_some_and(|(start, argument)| {
+                payload_starts_agent(&line[*start..], Some(argument))
+            });
+        }
+        if matches!(flag.as_str(), "w" | "v" | "o" | "wd" | "ep" | "ec" | "e" | "if" | "of")
+            || (flag.len() >= 2 && VALUED.iter().any(|option| option.starts_with(&flag)))
+        {
+            arguments.next();
+        }
+    }
+    false
+}
+
+/// Whether a command starts an agent. `payload` is the rest of the command line as written and
+/// `single` its first argument alone. The quotes around a payload may belong to the command line
+/// or to the program's path, so each reading is checked.
+fn payload_starts_agent(payload: &str, single: Option<&str>) -> bool {
+    let payload = payload.trim().replace("\\\"", "\"");
+    let inner = payload
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'));
+    [Some(payload.as_str()), inner, single]
+        .into_iter()
+        .flatten()
+        .any(|text| commands(text).iter().any(|words| starts_agent(words)))
+}
+
+/// Whether the script or module that node, bun or python runs is an agent.
+fn script_is_agent(executable: &str, rest: &[(usize, String)]) -> bool {
+    let python = executable.starts_with("python");
+    let mut arguments = rest.iter().map(|(_, argument)| argument.as_str());
+    while let Some(argument) = arguments.next() {
+        match argument {
+            "-m" if python => {
+                return arguments
+                    .next()
+                    .is_some_and(|module| AGENTS.contains(&name(module).as_str()));
+            }
+            "-c" if python => return false,
+            "-e" | "--eval" | "-p" | "--print" if !python => return false,
+            "-W" | "-X" if python => {
+                arguments.next();
+            }
+            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" | "-C"
+            | "--conditions"
+                if !python =>
+            {
+                arguments.next();
+            }
+            "run" | "x" if executable == "bun" => {}
+            _ if argument.starts_with('-') => {}
+            script => return AGENTS.contains(&name(script).as_str()),
+        }
+    }
+    false
 }
 
 fn is_agent(process: &Process) -> bool {
@@ -153,20 +403,9 @@ fn is_agent(process: &Process) -> bool {
         .iter()
         .any(|folder| text.contains(folder))
     });
-    let wrapper = matches!(
-        executable.as_str(),
-        "cmd" | "powershell" | "pwsh" | "sh" | "bash" | "dash" | "zsh" | "node" | "bun" | "env"
-    ) || executable.starts_with("python");
-    // `cmd /c "claude ..."` holds the whole command in one argument.
-    let wraps_agent = wrapper
-        && arguments
-            .iter()
-            .skip(1)
-            .flat_map(|argument| argument.split_whitespace())
-            .any(|word| AGENTS.contains(&name(word).as_str()));
     AGENTS.contains(&executable.as_str())
         || packaged
-        || wraps_agent
+        || (is_wrapper(&executable) && wraps_agent(&executable, &line))
         // What gives a program without a console one of its own, as `script` does.
         || matches!(executable.as_str(), "script" | "winpty" | "winpty-agent")
         || (executable == "roomia"
@@ -281,6 +520,60 @@ mod tests {
             parent.command_line = line.into();
             let error = verify(&processes).unwrap_err().to_string();
             assert!(error.contains("outside agent"), "{line}: {error}");
+        }
+    }
+
+    fn parent_is(image: &str, line: &str) -> HashMap<u32, Process> {
+        let mut processes = terminal();
+        let parent = processes.get_mut(&20).unwrap();
+        parent.image = image.into();
+        parent.command_line = line.into();
+        processes
+    }
+
+    /// #359: a folder or argument with an agent's name is not the program a wrapper runs.
+    #[test]
+    fn an_agent_name_that_is_only_an_argument_passes() {
+        for (image, line) in [
+            ("cmd.exe", r"cmd.exe /k cd /d C:\src\codex"),
+            ("cmd.exe", r#"cmd /s /k "cd /d "C:\my src\codex"""#),
+            ("cmd.exe", r#"cmd /c "git -C C:\src\claude status && dir codex""#),
+            ("pwsh.exe", r"pwsh.exe -NoExit -WorkingDirectory C:\src\codex"),
+            ("pwsh.exe", r#"pwsh -NoExit -Command "Set-Location C:\src\codex""#),
+            ("powershell.exe", r"powershell -ExecutionPolicy Bypass -File C:\codex\build.ps1"),
+            ("bash.exe", r#"bash -c "cd /c/src/codex && make""#),
+            ("bash.exe", r"bash --login -i"),
+            ("node.exe", r"node C:\src\codex\server.js claude"),
+            ("python.exe", r"python -X utf8 C:\tools\build.py codex"),
+        ] {
+            let result = verify(&parent_is(image, line));
+            assert!(result.is_ok(), "{line}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrapper_that_runs_an_agent_is_refused() {
+        for (image, line) in [
+            ("cmd.exe", "cmd /c claude -p hi"),
+            ("cmd.exe", "cmd.exe /d/cclaude"),
+            ("cmd.exe", r#"cmd /c "C:\Program Files\x\claude.cmd""#),
+            ("cmd.exe", r#"cmd /s /c ""C:\Program Files\x\claude.cmd" -p hi""#),
+            ("cmd.exe", r"cmd /c cd /d C:\work && call codex"),
+            ("cmd.exe", r#"cmd /c start "my title" /b claude"#),
+            ("cmd.exe", "cmd /c npx -y @openai/codex"),
+            ("pwsh.exe", r#"pwsh -NoProfile -Command "& 'C:\a b\claude.ps1' -p""#),
+            ("pwsh.exe", r#"pwsh -c "cd C:\x; codex exec""#),
+            ("powershell.exe", r"powershell -ep Bypass C:\bin\claude.ps1"),
+            ("powershell.exe", r#"powershell -Command "cmd /c claude""#),
+            ("bash.exe", r#"bash -lc "FOO=1 exec claude""#),
+            ("bash.exe", r#"bash -c "cd x; codex" _"#),
+            ("env.exe", "env -i FOO=1 claude"),
+            ("node.exe", r#"node -r x "C:\a b\claude.js""#),
+            ("python.exe", "python -m codex"),
+            ("bun.exe", "bun x opencode"),
+        ] {
+            let result = verify(&parent_is(image, line));
+            assert!(result.is_err(), "{line}");
         }
     }
 
