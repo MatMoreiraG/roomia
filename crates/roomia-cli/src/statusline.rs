@@ -315,22 +315,15 @@ impl Stage {
 /// The colour of a job with a provisional result, apart from running (75) and queued (243).
 const PROVISIONAL: u16 = 80;
 
-/// Read from the job record, as the job summary does not carry it. `status` is the summary's,
-/// so a job whose process died is not provisional any more.
-fn stage(room: &Path, id: &str, status: Status) -> Option<Stage> {
-    let bytes = std::fs::read(room.join("jobs").join(format!("{id}.json"))).ok()?;
-    let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    match status {
-        // The statuses in which core lets a provisional result be read.
-        Status::Running | Status::Waiting | Status::Merging => (record["provisional"].is_object()
-            && record["stopping"] != true)
-            .then_some(Stage::Provisional),
-        Status::Done => matches!(
-            record["merge"]["state"].as_str(),
-            Some("accepted" | "accepted_unverified" | "landed_outside")
-        )
-        .then_some(Stage::Landed),
-        _ => None,
+/// Core decides both when it reads the record. A job closed as accepted, or one that changed
+/// nothing, has no stage: nothing of it landed.
+fn stage(job: &JobSummary) -> Option<Stage> {
+    if job.provisional {
+        Some(Stage::Provisional)
+    } else if job.landed {
+        Some(Stage::Landed)
+    } else {
+        None
     }
 }
 
@@ -363,7 +356,7 @@ fn render(
         visible_jobs(&mut room.jobs, history, now, room.config);
         let settings = room.settings.as_ref().unwrap_or(settings);
         entries.extend(room.jobs.iter().map(|job| {
-            let stage = stage(&room.path, &job.id, job.status);
+            let stage = stage(job);
             let color = match job.status {
                 Status::Queued | Status::Waiting | Status::Review => 243,
                 Status::Running | Status::Handoff | Status::Merging => {
@@ -535,7 +528,10 @@ mod tests {
             "lands",
             2,
             "done",
-            json!({"provisional": provisional, "merge": {"state": "accepted"}}),
+            json!({
+                "provisional": provisional,
+                "merge": {"state": "accepted", "from": "a", "to": "c"},
+            }),
         )?;
         let config = Config {
             text_icons: true,
@@ -553,16 +549,53 @@ mod tests {
         };
         assert_eq!(line(true), "cx #1M 5s (provisional) · cx #2F 20s (landed)");
         assert!(line(false).contains(&format!("\x1b[38;5;{PROVISIONAL}mcx\x1b[0m")));
-        assert_eq!(
-            stage(room.path(), "waits", Status::Running),
-            Some(Stage::Provisional)
-        );
-        assert_eq!(stage(room.path(), "waits", Status::Blocked), None);
-        assert_eq!(stage(room.path(), "waits", Status::Queued), None);
-        write("waits", 1, "running", json!({}))?;
-        assert_eq!(stage(room.path(), "waits", Status::Running), None);
-        write("lands", 2, "done", json!({"merge": {"state": "cancelled"}}))?;
-        assert_eq!(stage(room.path(), "lands", Status::Done), None);
+        let stage_of = |id: &str| {
+            statusline_jobs(room.path())
+                .iter()
+                .find(|job| job.id == id)
+                .and_then(stage)
+        };
+        for (status, extra, expected) in [
+            (
+                "running",
+                json!({"provisional": provisional}),
+                Some(Stage::Provisional),
+            ),
+            (
+                "running",
+                json!({"provisional": provisional, "stopping": true}),
+                None,
+            ),
+            ("running", json!({}), None),
+            ("running", json!({"provisional": null}), None),
+            ("blocked", json!({"provisional": provisional}), None),
+            ("queued", json!({"provisional": provisional}), None),
+        ] {
+            write("waits", 1, status, extra.clone())?;
+            assert_eq!(stage_of("waits"), expected, "{status} {extra}");
+        }
+        for (merge, expected) in [
+            (
+                json!({"state": "accepted_unverified", "from": "a", "to": "c"}),
+                Some(Stage::Landed),
+            ),
+            (
+                json!({
+                    "state": "landed_outside",
+                    "outside": {"commit": "c", "commit_known": true},
+                }),
+                Some(Stage::Landed),
+            ),
+            // `roomia merge close` and the no-change dismissal: accepted, but nothing landed.
+            (json!({"state": "accepted", "reason": "no changes"}), None),
+            // A job that changed nothing.
+            (json!({"state": "accepted", "from": "a", "to": "a"}), None),
+            (json!({"state": "cancelled"}), None),
+        ] {
+            write("lands", 2, "done", json!({"merge": merge}))?;
+            assert_eq!(stage_of("lands"), expected, "{merge}");
+        }
+        assert!(!line(true).contains("landed"), "{}", line(true));
         Ok(())
     }
 

@@ -577,6 +577,11 @@ pub(crate) struct Job {
     /// ran in the account's own folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker: Option<WorkerCall>,
+    /// The process (PID and start time) of a leader's foreground call that waits for this job
+    /// (#359). The leader cannot act while it lives. Not set for background calls and unattended
+    /// callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leader_call: Option<(u32, Option<u64>)>,
 }
 
 // C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
@@ -910,12 +915,7 @@ impl Job {
     /// The room commit that carried the job's work, as its merge outcome says. `None` when the
     /// outcome moved nothing, such as a job closed as accepted or one that changed nothing.
     fn landing_commit(&self) -> Option<String> {
-        if let Some(landing) = self.landed_outside() {
-            return Some(landing.commit);
-        }
-        let merge = self.merge.as_ref()?;
-        let to = merge["to"].as_str()?;
-        (merge["from"].as_str() != Some(to)).then(|| to.to_owned())
+        landing_commit(self.merge.as_ref()?)
     }
 
     /// The leader settled this job, so a merge its dead process left in the queue must not land
@@ -1047,6 +1047,7 @@ impl Job {
             conversation: None,
             conversation_end: None,
             worker: used_worker(config),
+            leader_call: None,
         }
     }
 
@@ -1095,6 +1096,22 @@ impl Job {
             && self.dismissed.is_none()
             && self.chair_freed.is_none()
             && !self.stopping
+    }
+
+    /// The job keeps its chair until the leader acts on it: it waits for leader review, it is
+    /// blocked with a session to resume, or its conversation is open between two turns. Unlike
+    /// the chair of a job that runs or resolves a conflict, this one never comes free by itself.
+    fn holds_chair_for_leader(&self) -> bool {
+        !self.stopping
+            && ((self.status == Status::Review && self.holds_gate_chair())
+                || self.holds_blocked_chair()
+                || (!self.status.pending() && self.holds_conversation_chair()))
+    }
+
+    /// A leader's foreground call waits for this job, so the leader can do nothing else (#359).
+    fn blocks_leader(&self) -> bool {
+        self.leader_call
+            .is_some_and(|(pid, birth)| same_process(pid, birth))
     }
 
     /// A job that only waits to merge keeps no chair from queued jobs (#318). The number is
@@ -1207,12 +1224,9 @@ impl Job {
     /// The provisional result while it is the newest thing to read: the agent stopped, and the
     /// job is still on its way to land or stop. Review and a finished job have their own result.
     fn readable_provisional(&self) -> Option<&Provisional> {
-        self.provisional.as_ref().filter(|_| {
-            matches!(
-                self.status,
-                Status::Running | Status::Waiting | Status::Merging
-            ) && !self.stopping
-        })
+        self.provisional
+            .as_ref()
+            .filter(|_| provisional_readable(self.status, self.stopping))
     }
 
     /// The event log entry for this job: its review request, its provisional result, or its
@@ -1502,6 +1516,38 @@ pub struct JobSummary {
     pub(crate) stopping: bool,
     #[serde(default)]
     pub conversation: Option<Conversation>,
+    /// The agent stopped and its provisional result can be read, by the rule of
+    /// `Job::readable_provisional`. Until `statusline_job` applies that rule, only whether the
+    /// record has one.
+    #[serde(default, deserialize_with = "deserialize_is_object")]
+    pub provisional: bool,
+    /// The job is done and its work reached the room branch, by the rule of
+    /// `Job::landing_commit`. Set by `statusline_job`.
+    #[serde(skip)]
+    pub landed: bool,
+}
+
+/// Whether the value is an object. Any other JSON reads as false, so it never hides the job.
+fn deserialize_is_object<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    Value::deserialize(deserializer).map(|value| value.is_object())
+}
+
+/// The one rule for a landing, shared by [`Job`] and [`JobSummary`]: see
+/// [`Job::landing_commit`].
+fn landing_commit(merge: &Value) -> Option<String> {
+    if let Some(landing) = crate::landed_outside::recorded(merge) {
+        return Some(landing.commit);
+    }
+    let to = merge["to"].as_str()?;
+    (merge["from"].as_str() != Some(to)).then(|| to.to_owned())
+}
+
+/// The one rule for when a provisional result can be read, shared by [`Job`] and
+/// [`JobSummary`]: see [`Job::readable_provisional`].
+fn provisional_readable(status: Status, stopping: bool) -> bool {
+    matches!(status, Status::Running | Status::Waiting | Status::Merging) && !stopping
 }
 
 /// The one rule for an unread result, shared by [`Job`] and [`JobSummary`]: a finished
@@ -1787,6 +1833,10 @@ fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
         job.finished = Some(now);
         job.status = Status::Blocked;
     }
+    // After the status is settled: a job whose process died is not provisional any more.
+    job.provisional &= provisional_readable(job.status, job.stopping);
+    job.landed =
+        job.status == Status::Done && job.merge.as_ref().and_then(landing_commit).is_some();
     Some(job)
 }
 
@@ -1942,6 +1992,9 @@ pub struct Submission {
     /// A read-only call that keeps its chair for follow-up turns (#249): the conversation the
     /// job opens when its first turn finishes `done`.
     pub conversation: Option<Conversation>,
+    /// The leader waits for this job in the submitting process and can do nothing else
+    /// meanwhile (#359): a wait for a chair that only the leader can free ends with an error.
+    pub leader_waits: bool,
 }
 
 struct PlanLink {
@@ -3377,8 +3430,59 @@ impl Jobs {
         Ok(ready)
     }
 
+    /// Ends a wait for a chair that would never end (#359): the leader waits for `job` in the
+    /// foreground, and every chair it could take is held by a job that waits for the leader. Any
+    /// other wait goes on (#349): a job that runs frees its chair by itself, and a leader who does
+    /// not wait can act. The caller holds the jobs lock.
+    fn ensure_chair_can_free(&self, job: &Job) -> Result<()> {
+        // Only the foreground send-back waits in review. A handed-off one is queued.
+        if job.status != Status::Review && !job.blocks_leader() {
+            return Ok(());
+        }
+        let room = self.0.parent().context("missing room")?;
+        let mut held = self.records_cached()?;
+        held.retain(|other| other.id != job.id);
+        for other in &mut held {
+            self.refresh(other)?;
+        }
+        held.retain(Job::holds_chair_for_leader);
+        if held.len() < RoomPolicy::load(room)?.chairs {
+            // The room has a chair, but the agent may not: its own cap, or a call that continues
+            // a session and waits for every other job of the agent (`agent_available_with`).
+            held.retain(|other| other.agent == job.agent);
+            let capped = Settings::load(room)?
+                .chairs(&job.agent)
+                .is_some_and(|cap| held.len() >= cap);
+            let continues = job.status == Status::Queued && job.continues && !held.is_empty();
+            if !capped && !continues {
+                return Ok(());
+            }
+        }
+        held.sort_unstable_by(|left, right| (left.chair, &left.id).cmp(&(right.chair, &right.id)));
+        let holders = held
+            .iter()
+            .map(|other| {
+                let why = match other.status {
+                    Status::Review => REVIEW_PHASE,
+                    Status::Blocked => "blocked",
+                    _ => "open conversation",
+                };
+                format!("{} ({}, {why})", other.id, other.agent)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "no chair can come free for job {} while the leader waits for it: every chair it could \
+             take is held by a job that waits for the leader: {holders}. Decide on one of them \
+             first (approve, send back or reject a review, retry or dismiss a blocked job, end a \
+             conversation), then try again",
+            job.id
+        )
+    }
+
     /// Waits until the job holds a chair, however long that takes: queued time never counts
-    /// against a job (#349). Stops with an error when the job was cancelled or the room closed.
+    /// against a job (#349). Stops with an error when the job was cancelled, the room closed or
+    /// only the leader, who waits for this job, could free a chair (#359).
     fn await_chair(&self, id: &str) -> Result<()> {
         self.await_chair_with(id, thread::sleep)
     }
@@ -3394,14 +3498,14 @@ impl Jobs {
                     "room closed while job {id} waited for a chair"
                 );
                 let _lock = self.lock()?;
-                let mut status = self.read(id)?.status;
-                if status == Status::Queued {
+                let mut job = self.read(id)?;
+                if job.status == Status::Queued {
                     self.schedule(RoomPolicy::load(room)?.chairs, &Settings::load(room)?)?;
-                    status = self.read(id)?.status;
+                    job = self.read(id)?;
                 }
-                match status {
+                match job.status {
                     Status::Running => return Ok(()),
-                    Status::Queued => {}
+                    Status::Queued => self.ensure_chair_can_free(&job)?,
                     _ => bail!("queued job cancelled"),
                 }
             }
@@ -3413,8 +3517,9 @@ impl Jobs {
     /// Waits for a chair for a job that gave its own up and is about to run an agent again,
     /// then saves it with the changes `seated` makes. The job stays in `status` meanwhile, so a
     /// wait that fails loses nothing. The wait has no time limit (#349): it ends when the job
-    /// leaves `status` (cancelled, dismissed) or this process is told to stop, and the
-    /// `wants_chair_since` of a waiter that died holds no chair back.
+    /// leaves `status` (cancelled, dismissed), this process is told to stop or only the leader,
+    /// who waits for this job, could free a chair (#359). The `wants_chair_since` of a waiter
+    /// that died holds no chair back.
     fn take_chair<T>(
         &self,
         id: &str,
@@ -3434,6 +3539,7 @@ impl Jobs {
                 job.wants_chair_since = None;
             }
             let Some(chair) = self.free_chair_for(&job)? else {
+                self.ensure_chair_can_free(&job)?;
                 if !waits {
                     waits = true;
                     job.wants_chair_since = Some(Utc::now());
@@ -3687,6 +3793,7 @@ impl Jobs {
             conversation: None,
             conversation_end: None,
             worker: None,
+            leader_call: None,
         })?;
         Ok(instruction)
     }
@@ -3783,6 +3890,7 @@ impl Jobs {
         job.expected_shell = submission.shell.expected_shell;
         job.shell_free = submission.shell.shell_free;
         job.conversation = submission.conversation;
+        job.leader_call = submission.leader_waits.then(this_process);
         job.role_downgraded = submission.shell.role_downgraded;
         job.shell_undeclared = submission.shell.shell_undeclared;
         if let Some(link) = link {
@@ -4038,6 +4146,8 @@ impl Jobs {
     /// when `holder` has no chair. The caller holds the jobs lock.
     fn lend_chair(&self, holder: &str, borrower: &mut Job) -> Result<bool> {
         let mut lender = self.read(holder)?;
+        // Who waits for the holder waits for this call too.
+        borrower.leader_call = lender.leader_call;
         if !lender.has_seat() {
             return Ok(false);
         }
@@ -6819,6 +6929,7 @@ impl Jobs {
         let (job, pending, diff) =
             self.record_approval(room, selector, receipt, reason, |job, pending| {
                 job.pid = process::id();
+                job.leader_call = Some(this_process());
                 let review = job.reviews.last().context("missing review request")?;
                 pending.worktree.review_diff(&review.base, &review.commit)
             })?;
@@ -6843,6 +6954,7 @@ impl Jobs {
                 job.pid = runner.insert(spawned).id();
                 // Nobody waits for this merge, so its end must reach the leader as a notice.
                 job.background = Some(true);
+                job.leader_call = None;
                 Ok(())
             })?;
         if let Some(runner) = runner {
@@ -6999,6 +7111,7 @@ impl Jobs {
             job.fix_rounds = None;
             job.pid = process::id();
             job.birth = process_birth(job.pid);
+            job.leader_call = Some(this_process());
             Ok(log)
         })?;
         let result = with_output(&id, log, false, || run(&id));
@@ -7051,6 +7164,7 @@ impl Jobs {
         job.seen_at = None;
         // Nobody waits for this run, so its end must reach the leader as a notice.
         job.background = Some(true);
+        job.leader_call = None;
         let runner = self.spawn_review_runner(room, &job.id)?;
         job.pid = runner.id();
         job.birth = process_birth(job.pid);
@@ -7340,6 +7454,7 @@ impl Jobs {
         }
         job.pid = process::id();
         job.birth = process_birth(job.pid);
+        job.leader_call = Some(this_process());
         job.error = None;
         job.seen_at = None;
         job.dismissed = None;
@@ -8899,6 +9014,12 @@ pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u6
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age < RUNNER_START_GRACE)
+}
+
+/// This process, as `Job::leader_call` names it.
+fn this_process() -> (u32, Option<u64>) {
+    let pid = process::id();
+    (pid, process_birth(pid))
 }
 
 pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
@@ -10950,6 +11071,184 @@ mod tests {
         })?;
         assert_eq!(delays.len(), 0);
         assert_eq!(jobs.read("waiting")?.status, Status::Running);
+        Ok(())
+    }
+
+    /// A job that keeps `chair` until the leader acts: in review, or blocked with a session.
+    fn held_for_leader(
+        jobs: &Jobs,
+        id: &str,
+        agent: &str,
+        chair: usize,
+        status: Status,
+    ) -> Result<()> {
+        let mut job = Job::running(id.into(), agent, &Config::default(), "", process::id());
+        job.chair = Some(chair);
+        job.status = status;
+        job.phase = (status == Status::Review).then(|| REVIEW_PHASE.into());
+        job.session = Some("session".into());
+        job.finished = Some(Utc::now());
+        jobs.save(&job)
+    }
+
+    #[test]
+    fn a_wait_ends_when_only_the_leader_who_waits_could_free_a_chair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 2\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        held_for_leader(&jobs, "review1", "codex", 1, Status::Review)?;
+        held_for_leader(&jobs, "blocked1", "opencode", 2, Status::Blocked)?;
+
+        // The leader's foreground call names both jobs and ends as failed.
+        let error = jobs
+            .run_sync_with(
+                "claude",
+                &Config::default(),
+                "",
+                |_| -> Result<()> { panic!("the call got a chair") },
+                |()| Value::Null,
+                Submission {
+                    leader_waits: true,
+                    ..Submission::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "review1 (codex, waiting for leader review), blocked1 (opencode, blocked)"
+            ),
+            "{error}"
+        );
+        let call = jobs
+            .records()?
+            .into_iter()
+            .find(|job| job.agent == "claude")
+            .context("missing call")?;
+        assert_eq!(call.status, Status::Failed);
+
+        // Nobody waits for a background call, and the process that waited for the other died: the
+        // leader can act, so both keep waiting (#349).
+        for (id, leader_call) in [
+            ("detached", None),
+            ("orphan", Some((u32::MAX - 1, Some(1)))),
+        ] {
+            queue(&jobs, id, "claude", &Config::default())?;
+            let mut job = jobs.read(id)?;
+            job.leader_call = leader_call;
+            jobs.save(&job)?;
+            let mut sleeps = 0;
+            let error = jobs
+                .await_chair_with(id, |_| {
+                    sleeps += 1;
+                    TEST_STOP.set(sleeps == 3);
+                })
+                .unwrap_err();
+            TEST_STOP.set(false);
+            assert_eq!((sleeps, error.to_string().as_str()), (3, "job cancelled"));
+            fs::remove_file(jobs.path(id, "json")?)?;
+        }
+
+        // A running job frees its chair by itself, so the foreground call waits for it.
+        fs::remove_file(jobs.path("blocked1", "json")?)?;
+        seated(&jobs, "busy", 2)?;
+        queue(&jobs, "waits", "claude", &Config::default())?;
+        let mut job = jobs.read("waits")?;
+        job.leader_call = Some(this_process());
+        jobs.save(&job)?;
+        let mut sleeps = 0;
+        jobs.await_chair_with("waits", |_| {
+            sleeps += 1;
+            if sleeps == 2 {
+                jobs.finish("busy", Ok(json!({"text": "done"}))).unwrap();
+            }
+        })?;
+        assert_eq!(sleeps, 2);
+        assert_eq!(jobs.read("waits")?.chair, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wait_ends_when_the_leader_holds_up_every_chair_of_the_agent() -> Result<()> {
+        fn never_sleeps(_: Duration) {
+            panic!("the wait went on");
+        }
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("routing.toml"), "[codex]\nchairs = 1\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        held_for_leader(&jobs, "review1", "codex", 1, Status::Review)?;
+        held_for_leader(&jobs, "blocked1", "opencode", 2, Status::Blocked)?;
+        let foreground = |id: &str, agent: &str, continues: bool| -> Result<()> {
+            queue(&jobs, id, agent, &Config::default())?;
+            let mut job = jobs.read(id)?;
+            job.continues = continues;
+            job.leader_call = Some(this_process());
+            jobs.save(&job)
+        };
+
+        // Two chairs are free, but not for codex or a call that continues an opencode session.
+        for (id, agent, continues, holder, other) in [
+            ("capped", "codex", false, "review1", "blocked1"),
+            ("resumes", "opencode", true, "blocked1", "review1"),
+        ] {
+            foreground(id, agent, continues)?;
+            let error = jobs
+                .await_chair_with(id, never_sleeps)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(holder) && !error.contains(other), "{error}");
+            fs::remove_file(jobs.path(id, "json")?)?;
+        }
+        foreground("free", "claude", false)?;
+        jobs.await_chair_with("free", never_sleeps)?;
+
+        // A call that falls back to the capped agent goes back to the queue and stops there.
+        let error = jobs
+            .attempt("free", "codex", &Config::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("review1"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_or_send_back_the_leader_waits_for_ends_its_wait_for_a_chair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 1\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        seated(&jobs, "merger", 1)?;
+        jobs.enter_merge("merger")?;
+        let mut merger = jobs.read("merger")?;
+        merger.leader_call = Some(this_process());
+        jobs.save(&merger)?;
+        held_for_leader(&jobs, "holder", "opencode", 1, Status::Review)?;
+
+        let error = jobs
+            .begin_fix("merger", Rounds::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("holder (opencode"), "{error}");
+        let merger = jobs.read("merger")?;
+        assert_eq!((merger.status, merger.chair), (Status::Merging, None));
+        assert!(merger.wants_chair_since.is_none());
+
+        // `roomia merge send-back` waits in the foreground; the review stays open.
+        held_for_leader(&jobs, "sent", "codex", 1, Status::Review)?;
+        let mut sent = jobs.read("sent")?;
+        sent.chair = None;
+        jobs.save(&sent)?;
+        let error = jobs
+            .run_review_revision("id sent", "Again", |_| panic!("the revision got a chair"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("holder (opencode"), "{error}");
+        assert_eq!(jobs.read("sent")?.status, Status::Review);
         Ok(())
     }
 
