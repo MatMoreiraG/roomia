@@ -8,7 +8,6 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
-    sync::Mutex,
     thread,
     time::Duration,
 };
@@ -83,11 +82,6 @@ pub(crate) struct Worktree {
     branch: String,
     base: String,
     base_ref: String,
-    /// Untracked files the last [`Worktree::seal`] left out of the job commit because the
-    /// call's declared `paths` and `access` did not cover them. They stay in the checkout for
-    /// review.
-    #[serde(skip)]
-    kept: Mutex<Vec<PathBuf>>,
     /// The room's job records, where each seal reads what the call declared. Not saved:
     /// [`Worktree::create_from`] and [`Worktree::load`] set it from their room.
     #[serde(skip)]
@@ -711,7 +705,6 @@ impl Worktree {
                 branch: branch.clone(),
                 base: base.clone(),
                 base_ref: base_ref.clone(),
-                kept: Mutex::new(Vec::new()),
                 jobs: Some(jobs::Jobs::new(room)),
             };
             worktree.save(&worktree.record_path())?;
@@ -852,6 +845,11 @@ impl Worktree {
         WorkspaceDiff::capture(&self.path, None).context("could not snapshot the job worktree")
     }
 
+    /// The checkout as the job got it, for [`Worktree::report`] on everything it changed.
+    pub(crate) fn started(&self) -> WorkspaceDiff {
+        WorkspaceDiff::clean(self.base.clone())
+    }
+
     pub(crate) fn mounts(&self) -> WorktreeMounts {
         let parent = Path::new(&self.branch)
             .parent()
@@ -909,7 +907,7 @@ impl Worktree {
     }
 
     /// Saves the work of a job roomia stopped at a limit (C13), without pushing, merging or
-    /// running the check gate, and keeps the checkout:
+    /// testing it, and keeps the checkout:
     /// 1. lists the changed paths, leaving out `target/`, paths under a nested folder with its
     ///    own `.git` (each such folder goes into `nested_git` and is never added) and ignored
     ///    paths;
@@ -1325,14 +1323,15 @@ impl Worktree {
         // Save the index separately so a partially staged file keeps both versions.
         self.commit_index(&chair_subject(id, true))?;
         worktree_git(&self.path, ["add", "-u", "--", "."])?;
-        let (take, keep): (Vec<PathBuf>, Vec<PathBuf>) = self
+        let take: Vec<PathBuf> = self
             .untracked_files()?
             .into_iter()
             // `git add` would record a repository inside the checkout (listed as `dir/`) as a
             // submodule; it stays a leftover for review instead.
-            .partition(|path| {
+            .filter(|path| {
                 declared.covers(path) && !path.as_os_str().as_encoded_bytes().ends_with(b"/")
-            });
+            })
+            .collect();
         if !take.is_empty() {
             let mut args: Vec<&OsStr> = vec![
                 OsStr::new("--literal-pathspecs"),
@@ -1353,7 +1352,6 @@ impl Worktree {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        self.set_kept(keep);
         self.commit_index(&chair_subject(id, false))
     }
 
@@ -1380,21 +1378,6 @@ impl Worktree {
             ["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
         Ok(nul_paths(&output.stdout))
-    }
-
-    fn set_kept(&self, paths: Vec<PathBuf>) {
-        *self
-            .kept
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = paths;
-    }
-
-    /// The untracked leftovers the last [`Worktree::seal`] kept for review.
-    fn kept_paths(&self) -> Vec<PathBuf> {
-        self.kept
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
     }
 
     /// One line naming the untracked files still in the checkout, or nothing when there are
@@ -1600,14 +1583,6 @@ impl Worktree {
             ],
         )?;
         Ok(nul_paths(&output.stdout))
-    }
-
-    /// Whether the check gate has anything to test on the sealed `head`: the job changed
-    /// something other than documentation. An unreadable change counts as needing it.
-    pub(crate) fn needs_check(&self, head: &str) -> bool {
-        !self.sealed_paths(head).is_ok_and(|changed| {
-            changed.is_empty() || documentation_only(&self.path, &changed, head).unwrap_or(false)
-        })
     }
 
     /// [`documentation_only`] for the merge candidate `commit`, which must be in the project.
@@ -1823,56 +1798,6 @@ impl Worktree {
             kept.push((file.clone(), copy));
         }
         Ok(kept)
-    }
-
-    /// Puts a sealed checkout back to its head after the check ran in it: tracked edits are
-    /// reverted and new untracked files removed, except the leftovers [`Worktree::seal`]
-    /// kept for review and ignored ones (build output). Returns whether anything had to be
-    /// undone.
-    pub(crate) fn discard_check_leftovers(&self) -> Result<bool> {
-        // The check's test commands could write the whole checkout.
-        self.verify_git()?;
-        let kept: BTreeSet<PathBuf> = self.kept_paths().into_iter().collect();
-        let output = status(&self.path, false)?;
-        let mut dirty = false;
-        let mut leftovers = Vec::new();
-        let mut fields = output.split(|byte| *byte == 0).filter(|f| !f.is_empty());
-        while let Some(field) = fields.next() {
-            // A rename or copy entry carries the original path in the next field.
-            if field.first().is_some_and(|x| matches!(*x, b'R' | b'C')) {
-                fields.next();
-            }
-            if field.len() < 4 || field[2] != b' ' {
-                continue;
-            }
-            if field[0] == b'?' && field[1] == b'?' {
-                let path = roomia_platform::fs::path_from_bytes(&field[3..]).into_owned();
-                if !kept.contains(&path) {
-                    leftovers.push(path);
-                }
-            } else {
-                dirty = true;
-            }
-        }
-        if !dirty && leftovers.is_empty() {
-            return Ok(false);
-        }
-        if dirty {
-            worktree_git(&self.path, ["reset", "-q", "--hard", "HEAD"])?;
-        }
-        if !leftovers.is_empty() {
-            let mut args: Vec<&OsStr> = vec![
-                OsStr::new("--literal-pathspecs"),
-                OsStr::new("clean"),
-                OsStr::new("-q"),
-                OsStr::new("-f"),
-                OsStr::new("-d"),
-                OsStr::new("--"),
-            ];
-            args.extend(leftovers.iter().map(|path| path.as_os_str()));
-            worktree_git(&self.path, args)?;
-        }
-        Ok(true)
     }
 
     /// Fast-forwards the room branch to the candidate under the exclusive workspace lock.
@@ -5800,7 +5725,7 @@ mod tests {
             changed,
             [PathBuf::from("seed"), PathBuf::from("src/new.rs")]
         );
-        let mut kept = job.kept_paths();
+        let mut kept = job.untracked_files()?;
         kept.sort();
         assert_eq!(
             kept,
@@ -5858,7 +5783,7 @@ mod tests {
         let mut changed = job.sealed_paths(&head)?;
         changed.sort();
         assert_eq!(changed, [PathBuf::from("exact.txt")]);
-        let mut kept = job.kept_paths();
+        let mut kept = job.untracked_files()?;
         kept.sort();
         assert_eq!(
             kept,
@@ -5956,7 +5881,7 @@ mod tests {
         write_file(&job.path, "later-stray.rs")?;
         let head = job.seal("access", &paths)?;
         assert!(sorted_changes(&job, &head)?.contains(&"src/later.rs".to_owned()));
-        let mut kept = job.kept_paths();
+        let mut kept = job.untracked_files()?;
         kept.sort();
         assert_eq!(
             kept,
@@ -5977,29 +5902,6 @@ mod tests {
             assert!(review.contains(&line), "{review}");
         }
         assert!(!review.contains("build.log"), "{review}");
-        Ok(())
-    }
-
-    #[test]
-    fn check_leftovers_are_discarded_but_kept_files_survive() -> Result<()> {
-        let (_dir, project) = worktree_project()?;
-        let room = Room::init(&project)?;
-        let job = Worktree::create(&room, "leftovers")?;
-        fs::write(job.path.join("keep.toml"), "[x]\n")?;
-        let head = job.seal("leftovers", &["missing".to_owned()])?;
-        assert_eq!(job.kept_paths(), [PathBuf::from("keep.toml")]);
-
-        // What the check gate leaves behind: a tracked edit and a new file.
-        fs::write(job.path.join("seed"), "check edit\n")?;
-        fs::write(job.path.join("coverage.out"), "coverage\n")?;
-        assert!(job.discard_check_leftovers()?);
-        assert_eq!(fs::read_to_string(job.path.join("seed"))?, "shared object");
-        assert!(!job.path.join("coverage.out").exists());
-        assert_eq!(fs::read_to_string(job.path.join("keep.toml"))?, "[x]\n");
-        assert!(only_untracked(&job.path)?);
-        // A second discard finds nothing left to undo.
-        assert!(!job.discard_check_leftovers()?);
-        assert_eq!(job.seal("leftovers", &["missing".to_owned()])?, head);
         Ok(())
     }
 

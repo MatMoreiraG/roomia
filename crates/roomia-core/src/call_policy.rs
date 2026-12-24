@@ -793,12 +793,12 @@ impl TestPolicy {
     }
 }
 
-/// `[check]`: the gate that runs the `[tests]` commands in a job's checkout when its agent
-/// finishes (issue 88). The commands come from `[tests]`; this table only holds the switch and
-/// the limits of the fix rounds.
+/// `[check]`: what follows when the `[tests]` commands fail in the merge queue (issues 88 and
+/// 350). The commands come from `[tests]` and always run there; this table only holds the switch
+/// and the limits of the fix rounds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckPolicy {
-    /// Off unless room.toml turns it on: the check builds and tests in every job checkout.
+    /// Off unless room.toml turns it on: a fix round spends the agent's tokens.
     pub enabled: bool,
     /// Fix rounds (resumes of the agent's session) after the check fails twice in a row.
     pub max_resumes: usize,

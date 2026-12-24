@@ -24,12 +24,14 @@ atomically before each step, so a later process can tell how far a dead holder g
 ## The parts
 
 - `PendingMerge` is a sealed job worktree waiting to be merged: the worktree and the head
-  `seal` returned, plus the optional `PassedCheck` the check gate already ran on that head in
-  the job checkout, so a fast-forward to it lands without running the tests again.
+  `seal` returned.
   `PendingMerge::load` reattaches and seals again for crash recovery and `roomia merge retry`.
 - `process` queues, waits, tests, lands and records; it **never fails** — every problem is a
   `MergeOutcome`, and an outcome that did not land keeps the worktree and carries its recovery
-  text. `approve_review` runs the merge of an approved review and returns the id, commit, diff
+  text. `process_and_fix` is `process` plus the `[check]` fix rounds (#350): after failed tests
+  the job, already out of the queue, takes a chair (`Jobs::begin_fix`), its session resumes with
+  the failure digest and it is queued again; it returns `Settled`. `land` is the same for a job
+  whose own run has ended (approval, retry, salvage) and finishes the job. `approve_review` runs the merge of an approved review and returns the id, commit, diff
   and outcome. `run_handed_off_approval` is the same merge in the detached runner that
   `Jobs::hand_off_approval` starts for the MCP tool. `park_unfinished` parks a job whose agent declared its work unfinished.
 - `MergeOutcome` is what the queue did with one job; `jobs.rs` stores it as an opaque JSON
@@ -90,9 +92,9 @@ take over an entry whose approval was replaced, and blocks an entry that died tw
 
 ```rust
 // adapter.rs, call: after the job's worktree sealed, hand it to the queue
-let pending = PendingMerge::new(worktree, head).checked(checked);
-let outcome = merge_queue::process(room, &jobs, &id, pending);
+let pending = PendingMerge::new(worktree, head);
+let settled = merge_queue::process_and_fix(room, &jobs, &id, pending)?;
 ```
 
-`process` takes `(&Room, &Jobs, &str, PendingMerge)` and returns `MergeOutcome`; `pending` is
-consumed, and the caller reads `outcome.state.landed()` to tell a landing from a block.
+`pending` is consumed, and the caller reads `settled.outcome.state.landed()` to tell a landing
+from a block. An error is one of a fix round itself, such as a timeout or a limit.

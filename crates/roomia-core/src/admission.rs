@@ -189,7 +189,7 @@ pub struct Gate {
     pub policy: Policy,
     /// Most gate commands that may run at once across the room; 0 means no cap.
     pub max_parallel: usize,
-    /// Whether this gate gives way to a waiting one that does not: the check gate yields, the
+    /// Whether this gate gives way to a waiting one that does not: `roomia check` yields, the
     /// merge gate does not (#342). Gates that yield also take turns among themselves, oldest
     /// first.
     pub yields: bool,

@@ -23,7 +23,10 @@ use crate::{
     access::{FileWait, JobAccess},
     adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
     adapters::{agy, claude, codex, opencode},
-    call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode, RoomPolicy},
+    call_policy::{
+        CheckPolicy, Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode, RoomPolicy,
+    },
+    check::{CheckRun, GateState, Limits, Next, Rounds, fix_allowance},
     cost_summary::{self, Comparison},
     estimates::{Estimates, History, dirty_done},
     events,
@@ -319,8 +322,8 @@ impl StageTimes {
     }
 }
 
-/// What a writing job's agent left when it stopped, readable before the check gate and the
-/// merge queue (#350 slice 1b). The reply and diff are kept beside the record, as
+/// What a writing job's agent left when it stopped, readable before the merge queue tests it
+/// (#350 slice 1b). The reply and diff are kept beside the record, as
 /// `ID.provisional.md` and `ID.provisional.diff`. It says nothing about the job's end: the
 /// status, the unread rule and the review receipt do not look at it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -481,6 +484,9 @@ pub(crate) struct Job {
     merge_started: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_seconds: Option<f64>,
+    /// The fix rounds after failed merge queue tests (#350); a leader's send-back starts over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fix_rounds: Option<Rounds>,
     /// Fixed, write-once timestamps for each stage of the job (#350 slice 1a); `started` still
     /// shifts past review and merge waits for runtime and estimate callers.
     #[serde(default, skip_serializing_if = "StageTimes::is_empty")]
@@ -955,6 +961,7 @@ impl Job {
             merge: None,
             merge_started: None,
             merge_seconds: None,
+            fix_rounds: None,
             stages: StageTimes::called(now),
             provisional: None,
             merge_retried: false,
@@ -1114,7 +1121,7 @@ impl Job {
                 at: provisional.at,
                 kind: events::Kind::Provisional,
                 // Once per run of the agent: a send-back adds a review record, a fix round
-                // of the check gate does not.
+                // after failed queue tests does not.
                 key: format!("provisional:{}@{}", self.id, self.reviews.len()),
                 job: Some(self.id.clone()),
                 finished: None,
@@ -3428,6 +3435,7 @@ impl Jobs {
             merge: None,
             merge_started: None,
             merge_seconds: None,
+            fix_rounds: None,
             stages: StageTimes::called(started),
             provisional: None,
             merge_retried: false,
@@ -3693,10 +3701,10 @@ impl Jobs {
         self.run_sync_in(None, agent, config, task, execute, job_result, submission)
     }
 
-    /// Runs a call in the chair `holder` keeps, such as the resolver of its merge conflict. A job
-    /// holds its chair until its check gate passes, so a call that works for it must not wait for
-    /// another one. The chair is handed back before the call is settled. A holder without a chair
-    /// makes this an ordinary [`Jobs::run_sync`].
+    /// Runs a call in the chair `holder` keeps, such as the resolver of its merge conflict: a
+    /// call that works for a job with a chair must not wait for another one. The chair is handed
+    /// back before the call is settled. A holder without a chair makes this an ordinary
+    /// [`Jobs::run_sync`].
     pub(crate) fn run_in_chair_of<T>(
         &self,
         holder: &str,
@@ -3883,7 +3891,6 @@ impl Jobs {
             .filter(|error| {
                 !error.is::<crate::adapter::CallTimeout>()
                     && !error.is::<crate::adapter::WorktreeSealFailed>()
-                    && !error.is::<crate::adapter::CheckBlocked>()
                     && provider_refusal(error).is_none()
                     && !error.is::<crate::quota::LimitReached>()
             })
@@ -3913,9 +3920,6 @@ impl Jobs {
                     // C13: roomia stopped the running job at a limit and saved its work.
                     _ if job.stop.is_some() => Status::StoppedAtLimit,
                     error if error.is::<crate::adapter::CallTimeout>() => Status::Timeout,
-                    // The check gate stopped the job: its checkout and saved result stay, so
-                    // the leader reads the digest and `roomia merge retry` can still land it.
-                    error if error.is::<crate::adapter::CheckBlocked>() => Status::Blocked,
                     error if is_limit(error) => Status::LimitHit,
                     _ => Status::Failed,
                 };
@@ -3932,13 +3936,7 @@ impl Jobs {
                     job.workspace_warning
                         .take_if(|warning| warning.starts_with(RETAINED_PREFIX));
                 }
-                job.error = Some(match error.downcast_ref::<crate::adapter::CheckBlocked>() {
-                    Some(blocked) => format!(
-                        "{blocked}\nThe job checkout is kept: fix it there and run `roomia merge \
-                         retry {id}` to land it."
-                    ),
-                    None => format!("{error:#}"),
-                });
+                job.error = Some(format!("{error:#}"));
                 Ok(())
             }
         };
@@ -4363,7 +4361,7 @@ impl Jobs {
     }
 
     /// Keeps what the agent left when it stopped, sealed as `commit` on `base`, for the leader
-    /// to read before the check gate and the merge queue (#350 slice 1b). The job's status and
+    /// to read before the merge queue tests it (#350 slice 1b). The job's status and
     /// read state do not change.
     pub(crate) fn record_provisional(
         &self,
@@ -5979,6 +5977,154 @@ impl Jobs {
         self.save(&job)
     }
 
+    /// Counts a merge queue test run of the job and decides what follows (#350). Rounds that end
+    /// are saved here with the job's `check` result; a round that starts is saved by
+    /// [`Jobs::begin_fix`], so one that never got a chair does not count.
+    pub(crate) fn after_queue_test(
+        &self,
+        id: &str,
+        policy: &CheckPolicy,
+        cannot_resume: Option<&str>,
+        run: CheckRun,
+    ) -> Result<(Next, Rounds)> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        let mut rounds = job.fix_rounds.take().unwrap_or_default();
+        if rounds.resumes == 0 {
+            let tokens = |name: &str| {
+                job.result
+                    .as_ref()
+                    .and_then(|result| result[name].as_u64())
+                    .unwrap_or_default()
+            };
+            rounds.tokens = tokens("input_tokens").saturating_add(tokens("output_tokens"));
+        }
+        let limits = Limits {
+            max_resumes: policy.max_resumes,
+            stop_without_progress: policy.stop_without_progress,
+            // The rounds get their own allowance; what the first run used never refuses one.
+            budget: policy.token_budget.then(|| fix_allowance(rounds.tokens)),
+        };
+        let next = rounds.after(&limits, cannot_resume, run);
+        if let Next::Ended(outcome) = &next {
+            if outcome.state != GateState::Skipped
+                && let Some(result) = job.result.as_mut().and_then(Value::as_object_mut)
+            {
+                result.insert("check".into(), outcome.to_value());
+            }
+            job.fix_rounds = Some(rounds.clone());
+            self.save(&job)?;
+        }
+        Ok((next, rounds))
+    }
+
+    /// Seats a job whose tests failed in the merge queue and sets it running again for a fix
+    /// round (#350). It has already left the queue, so waiting for the chair holds up no other
+    /// job, and neither the merge nor that wait counts as runtime.
+    pub(crate) fn begin_fix(&self, id: &str, rounds: Rounds) -> Result<()> {
+        self.take_chair(id, Status::Merging, |job| {
+            // The attempt is discarded: its outcome leaves the record and the saved result.
+            let discarded = MergeOutcome {
+                state: MergeState::Accepted,
+                ..MergeOutcome::default()
+            };
+            apply_merge_result(job, &discarded, &Value::Null)?;
+            if let Some(result) = job.result.as_mut().and_then(Value::as_object_mut) {
+                result.remove("merge");
+                result.remove("check");
+            }
+            job.merge = None;
+            finish_merge_timing_at(job, Utc::now());
+            job.finished = None;
+            job.status = Status::Running;
+            job.phase = Some(format!(
+                "fixing round {} ({} tokens spent)",
+                rounds.resumes,
+                rounds.tokens.saturating_add(rounds.fix_tokens)
+            ));
+            job.provisional = None;
+            job.error = None;
+            job.seen_at = None;
+            job.fix_rounds = Some(rounds);
+            if current_id().as_deref() != Some(id) {
+                // As for a review revision: a cancel would signal this process, which does more
+                // than run the job.
+                job.plan = None;
+            }
+            job.pid = process::id();
+            job.birth = process_birth(job.pid);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn add_fix_tokens(&self, id: &str, usage: Usage) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        let rounds = job.fix_rounds.get_or_insert_default();
+        rounds.fix_tokens = rounds
+            .fix_tokens
+            .saturating_add(usage.input_tokens)
+            .saturating_add(usage.output_tokens);
+        self.save(&job)
+    }
+
+    /// What the job has used so far, as its saved result says.
+    pub(crate) fn saved_usage(&self, id: &str) -> Result<Usage> {
+        let result = self.read(id)?.result.unwrap_or_default();
+        let tokens = |name: &str| result[name].as_u64().unwrap_or_default();
+        Ok(Usage {
+            input_tokens: tokens("input_tokens"),
+            cached_tokens: tokens("cached_tokens"),
+            output_tokens: tokens("output_tokens"),
+        })
+    }
+
+    /// Saves the result of a fix round over the one before it, with the tokens and the time of
+    /// both.
+    pub(crate) fn save_fix_result(&self, id: &str, mut round: Value) -> Result<()> {
+        let mut result = {
+            let _lock = self.lock()?;
+            self.read(id)?.result.unwrap_or_else(|| json!({}))
+        };
+        for name in ["input_tokens", "cached_tokens", "output_tokens"] {
+            let tokens = |value: &Value| value[name].as_u64().unwrap_or_default();
+            round[name] = tokens(&result).saturating_add(tokens(&round)).into();
+        }
+        let seconds = |value: &Value| value["seconds"].as_f64().unwrap_or_default();
+        round["seconds"] = (seconds(&result) + seconds(&round)).into();
+        if let (Some(result), Value::Object(round)) = (result.as_object_mut(), round) {
+            result.extend(round);
+        }
+        self.save_merge_result(id, result)
+    }
+
+    /// Ends a job whose fix round failed in a process that is not its own runner.
+    pub(crate) fn finish_failed_fix(&self, id: &str, error: &anyhow::Error) -> Result<()> {
+        self.finish_run(id, Err(error), true)
+    }
+
+    /// Gives a call that goes on with the job's own work the estimate and the time limits the
+    /// job started with.
+    pub(crate) fn keep_limits(&self, id: &str, config: &mut Config) -> Result<()> {
+        let job = self.read(id)?;
+        let limit =
+            |seconds: Option<f64>| seconds.and_then(|s| Duration::try_from_secs_f64(s).ok());
+        config.estimate = job.estimate;
+        config.timeout = limit(job.timeout_seconds).unwrap_or(config.timeout);
+        config.hard_timeout = limit(job.hard_timeout_seconds).unwrap_or(config.hard_timeout);
+        Ok(())
+    }
+
+    /// Runs `run` as part of the job: as it is in the job's own runner, and with the job's log
+    /// open in any other process (an approval, `roomia merge retry`).
+    pub(crate) fn as_job<T>(&self, id: &str, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        if current_id().as_deref() == Some(id) {
+            return run();
+        }
+        let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, true)?;
+        with_output(id, log, false, run)
+    }
+
     pub(crate) fn has_review(&self, id: &str) -> bool {
         self.read(id).is_ok_and(|job| !job.reviews.is_empty())
     }
@@ -6278,6 +6424,7 @@ impl Jobs {
             job.plan = None;
             job.phase = None;
             job.provisional = None;
+            job.fix_rounds = None;
             job.pid = process::id();
             job.birth = process_birth(job.pid);
             Ok(log)
@@ -6327,6 +6474,7 @@ impl Jobs {
         job.plan = None;
         job.phase = None;
         job.provisional = None;
+        job.fix_rounds = None;
         job.seen_at = None;
         // Nobody waits for this run, so its end must reach the leader as a notice.
         job.background = Some(true);
@@ -6387,6 +6535,7 @@ impl Jobs {
         review.verdict = None;
         // A new request time gives the leader a new notice.
         review.requested = now;
+        job.stop_queue_clock(now);
         job.mark_finished(now);
         job.status = Status::Review;
         job.stages.record_waiting_for_review(now);
@@ -10901,9 +11050,14 @@ mod tests {
             Status::Queued,
             process::id(),
         )?;
-        let requested = jobs.read("late")?.reviews[0].requested;
+        let mut job = jobs.read("late")?;
+        let requested = job.reviews[0].requested;
+        job.started = Utc::now() - chrono::TimeDelta::hours(1);
+        jobs.save(&job)?;
         jobs.reopen_review("late", &anyhow::anyhow!("no chair"))?;
         let late = jobs.read("late")?;
+        // The hour it waited for a chair is not runtime (#349).
+        assert_eq!(late.finished, Some(late.started));
         assert_eq!(late.status, Status::Review);
         assert_eq!(late.phase(), Some(REVIEW_PHASE));
         assert!(late.reviews[0].verdict.is_none());

@@ -1,12 +1,12 @@
-//! The check gate (issue 88): a writing job only finishes once the room's check passes in its
-//! own checkout.
+//! The check (issue 88) and what follows when it fails (issue 350).
 //!
-//! The check is the `[tests]` plan for the paths the job changed (fmt, clippy and the tests of
-//! the touched crates, as the room configures them). Roomia runs it itself, outside the agent's
-//! sandbox, under the same test sandbox the merge queue uses. A failing command runs once more
-//! before it counts, because some tests are flaky under load (#39). After two failures in a row
-//! roomia resumes the agent's session with a short digest of the failures, within the `[check]`
-//! limits; any limit hit returns the job blocked with the digest.
+//! The check is the `[tests]` plan for the paths a job changed (fmt, clippy and the tests of the
+//! touched crates, as the room configures them). A finished job is checked once, by the merge
+//! queue, on the exact commit that would land; `roomia check` runs the same plan by hand. A
+//! failing command runs once more before it counts, because some tests are flaky under load
+//! (#39). After two failures in a row the merge attempt is discarded and roomia resumes the
+//! agent's session with a short digest of the failures, within the `[check]` limits
+//! ([`Rounds`]); any limit hit leaves the job blocked with the digest.
 
 use std::{
     collections::BTreeMap,
@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -56,7 +56,7 @@ pub enum CheckRun {
     /// A command hit its time limit; the digest says so and is not a code failure. The agent
     /// is resumed with "run it again" wording instead of a failure digest.
     TimedOut { digest: String },
-    /// The check did not run; the reason says why. The merge queue still tests the job.
+    /// The check did not run; the reason says why.
     Skipped(String),
     /// A command was killed by a signal on its rerun too: not a code failure, so the agent is
     /// not resumed. The text is the reason the gate blocks with.
@@ -86,29 +86,6 @@ pub(crate) fn run_outcome(
     checkout: &Path,
     changed: &[PathBuf],
     cancelled: impl Fn() -> bool,
-) -> TestOutcome {
-    run_outcome_with_progress(room, policy, checkout, changed, cancelled, |_| {})
-}
-
-/// The job check gate's result for a job that changed no tracked file: a pass with no command.
-/// Only the gate uses it; `roomia check` by hand keeps the root command fallback of the plan.
-pub(crate) fn nothing_changed(changed: &[PathBuf]) -> Option<TestOutcome> {
-    changed.is_empty().then(|| TestOutcome {
-        state: TestState::Passed,
-        counts: None,
-        excerpt: String::new(),
-        reason: None,
-        commands: Vec::new(),
-    })
-}
-
-pub(crate) fn run_outcome_with_progress(
-    room: &Room,
-    policy: &RoomPolicy,
-    checkout: &Path,
-    changed: &[PathBuf],
-    cancelled: impl Fn() -> bool,
-    starting: impl Fn(&test_runner::TestCmd),
 ) -> TestOutcome {
     let cmds = test_runner::plan_for_checkout(room, &policy.tests, checkout, changed);
     if cmds.is_empty() {
@@ -145,7 +122,7 @@ pub(crate) fn run_outcome_with_progress(
             .as_ref()
             .map(|wrap| wrap as &dyn Fn(Command) -> Command),
         &cancelled,
-        starting,
+        |_| {},
         waiting_phase(room, crate::jobs::current_id()),
     );
     if cancelled() {
@@ -1011,10 +988,11 @@ pub fn fix_allowance(first_run: u64) -> u64 {
 /// The prompt that resumes the agent for one fix round.
 pub fn fix_prompt(digest: &str, round: usize, max: usize) -> String {
     format!(
-        "Roomia ran the room's check in your checkout after you finished. It failed twice in a \
-         row, so these failures are not flaky. Fix them here and finish again; roomia runs the \
-         check again after you (fix round {round} of {max}). Do not skip or weaken the failing \
-         checks.\n\n{digest}"
+        "Roomia ran the room's check in the merge queue, on your work merged onto the room's \
+         branch. It failed twice in a row, so these failures are not flaky, and nothing landed. \
+         Your checkout holds your own work, not what landed on the branch after you started. Fix \
+         the failures here and finish again; roomia merges and tests your work again after you \
+         (fix round {round} of {max}). Do not skip or weaken the failing checks.\n\n{digest}"
     )
 }
 
@@ -1022,11 +1000,11 @@ pub fn fix_prompt(digest: &str, round: usize, max: usize) -> String {
 /// not a code failure, so the agent runs the check again and only touches code on a repeat.
 pub fn timeout_prompt(digest: &str, round: usize, max: usize) -> String {
     format!(
-        "Roomia ran the room's check in your checkout after you finished. A check command hit \
-         its time limit, which is not a code failure unless the code made it slow. Run the \
-         check again here and finish again; roomia runs the check after you (fix round \
-         {round} of {max}). Only change code if the same command times out again on its own.\n\n\
-         {digest}"
+        "Roomia ran the room's check in the merge queue, on your work merged onto the room's \
+         branch. A check command hit its time limit, which is not a code failure unless the code \
+         made it slow. Nothing landed. Run the check again here if you can and finish again; \
+         roomia merges and tests your work again after you (fix round {round} of {max}). Only \
+         change code if the same command times out again on its own.\n\n{digest}"
     )
 }
 
@@ -1048,13 +1026,6 @@ pub enum GateState {
     Passed,
     Skipped,
     Blocked,
-}
-
-/// The test results the merge queue can reuse on the same commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PassedCheck {
-    pub run: TestOutcome,
-    pub sandboxed: bool,
 }
 
 /// How the gate ended, stored on the job result as `check`.
@@ -1083,8 +1054,6 @@ pub struct GateOutcome {
     /// The block came from a check command's time limit, not a code failure.
     #[serde(skip_serializing_if = "is_false")]
     pub timed_out: bool,
-    #[serde(skip)]
-    pub(crate) passed: Option<PassedCheck>,
 }
 
 impl GateOutcome {
@@ -1102,38 +1071,53 @@ impl GateOutcome {
     }
 }
 
-/// Runs the check until it passes or a limit stops it. `tokens` is what the job used before
-/// the gate; only the fix rounds count against `limits.budget`. `fix` resumes the agent with a prompt and returns the tokens that round used; its
-/// errors (a timeout, a cancellation, a violation) end the job as they would any call.
-pub fn gate(
-    limits: &Limits,
-    cannot_resume: Option<&str>,
-    tokens: u64,
-    mut check: impl FnMut() -> CheckRun,
-    mut fix: impl FnMut(&str) -> Result<u64>,
-) -> Result<GateOutcome> {
-    let mut outcome = GateOutcome {
-        state: GateState::Passed,
-        reason: String::new(),
-        digest: None,
-        runs: 0,
-        resumes: 0,
-        passed_on_retry: false,
-        skipped: Vec::new(),
-        tokens,
-        fix_tokens: 0,
-        budget: limits.budget,
-        timed_out: false,
-        passed: None,
-    };
-    let mut previous: Option<String> = None;
-    loop {
-        outcome.runs += 1;
-        let (digest, timed_out) = match check() {
+/// The queue test runs and fix rounds of one job so far. They live on the job record, so the
+/// limits also count across a leader review, a `roomia merge retry` and a new roomia process.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rounds {
+    /// How often the queue tested the job.
+    pub runs: usize,
+    /// How often the agent's session was resumed.
+    pub resumes: usize,
+    /// Input plus output tokens the job used before its first fix round.
+    pub tokens: u64,
+    /// Input plus output tokens of the fix rounds alone.
+    pub fix_tokens: u64,
+    /// The failures the last fix round was asked to fix.
+    pub digest: Option<String>,
+}
+
+/// What follows a test run: the agent's session resumes with this prompt, or the rounds are over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    Resume(String),
+    Ended(GateOutcome),
+}
+
+impl Rounds {
+    /// Counts one test run and decides what follows: a pass, a skip or a limit ends the rounds,
+    /// any other failure resumes the agent. Only the fix rounds count against `limits.budget`.
+    pub fn after(&mut self, limits: &Limits, cannot_resume: Option<&str>, run: CheckRun) -> Next {
+        self.runs += 1;
+        let mut outcome = GateOutcome {
+            state: GateState::Passed,
+            reason: String::new(),
+            digest: None,
+            runs: self.runs,
+            resumes: self.resumes,
+            passed_on_retry: false,
+            skipped: Vec::new(),
+            tokens: self.tokens.saturating_add(self.fix_tokens),
+            fix_tokens: self.fix_tokens,
+            budget: limits.budget,
+            timed_out: false,
+        };
+        let (digest, timed_out) = match run {
             CheckRun::Skipped(reason) => {
                 outcome.state = GateState::Skipped;
                 outcome.reason = reason;
-                return Ok(outcome);
+                return Next::Ended(outcome);
             }
             CheckRun::Passed {
                 on_retry,
@@ -1147,24 +1131,24 @@ pub fn gate(
                     (0, true) => "passed on the retry".into(),
                     (rounds, _) => format!("passed after {rounds} fix round{}", plural(rounds)),
                 };
-                return Ok(outcome);
+                return Next::Ended(outcome);
             }
             CheckRun::Killed(reason) => {
                 outcome.state = GateState::Blocked;
                 outcome.reason = reason;
-                return Ok(outcome);
+                return Next::Ended(outcome);
             }
             CheckRun::Failed { digest } => (digest, false),
             CheckRun::TimedOut { digest } => (digest, true),
         };
-        let (resumes, spent) = (outcome.resumes, outcome.fix_tokens);
+        let (resumes, spent) = (self.resumes, self.fix_tokens);
         let stop = if let Some(why) = cannot_resume {
             Some(if timed_out {
                 format!("the check hit its time limit and the agent cannot try again ({why})")
             } else {
                 format!("the check failed twice in a row and the agent cannot fix it ({why})")
             })
-        } else if limits.stop_without_progress && previous.as_deref() == Some(digest.as_str()) {
+        } else if limits.stop_without_progress && self.digest.as_deref() == Some(digest.as_str()) {
             Some(format!(
                 "no progress: the same {} after fix round {resumes} \
                  (stop_without_progress)",
@@ -1203,18 +1187,16 @@ pub fn gate(
             outcome.reason = reason;
             outcome.digest = Some(digest);
             outcome.timed_out = timed_out;
-            return Ok(outcome);
+            return Next::Ended(outcome);
         }
-        outcome.resumes += 1;
+        self.resumes += 1;
         let prompt = if timed_out {
-            timeout_prompt(&digest, outcome.resumes, limits.max_resumes)
+            timeout_prompt(&digest, self.resumes, limits.max_resumes)
         } else {
-            fix_prompt(&digest, outcome.resumes, limits.max_resumes)
+            fix_prompt(&digest, self.resumes, limits.max_resumes)
         };
-        previous = Some(digest);
-        let used = fix(&prompt)?;
-        outcome.tokens = outcome.tokens.saturating_add(used);
-        outcome.fix_tokens = outcome.fix_tokens.saturating_add(used);
+        self.digest = Some(digest);
+        Next::Resume(prompt)
     }
 }
 
@@ -1228,7 +1210,7 @@ fn is_false(value: &bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::VecDeque, time::Duration};
+    use std::time::Duration;
 
     use super::*;
     use crate::test_runner::{TestCmd, TestCommandOutcome};
@@ -1261,20 +1243,18 @@ mod tests {
         cannot_resume: Option<&str>,
         runs: Vec<CheckRun>,
     ) -> (GateOutcome, Vec<String>) {
-        let runs = RefCell::new(VecDeque::from(runs));
+        let mut rounds = Rounds::default();
         let mut prompts = Vec::new();
-        let outcome = gate(
-            limits,
-            cannot_resume,
-            0,
-            || runs.borrow_mut().pop_front().expect("an extra check run"),
-            |prompt| {
-                prompts.push(prompt.to_owned());
-                Ok(100)
-            },
-        )
-        .unwrap();
-        (outcome, prompts)
+        for run in runs {
+            match rounds.after(limits, cannot_resume, run) {
+                Next::Resume(prompt) => {
+                    prompts.push(prompt);
+                    rounds.fix_tokens += 100;
+                }
+                Next::Ended(outcome) => return (outcome, prompts),
+            }
+        }
+        panic!("the rounds did not end: {rounds:?}");
     }
 
     fn outcome(state: TestState, command: &str, excerpt: &str) -> TestOutcome {
@@ -1492,27 +1472,24 @@ mod tests {
         assert!(prompts.is_empty());
     }
 
-    /// Runs the gate with `first` tokens before it and every fix round costing `round`.
+    /// Plays the runs with `first` tokens before them and every fix round costing `round`.
     fn play_tokens(
         limits: &Limits,
         first: u64,
         round: u64,
         runs: Vec<CheckRun>,
     ) -> (GateOutcome, usize) {
-        let runs = RefCell::new(VecDeque::from(runs));
-        let mut rounds = 0;
-        let outcome = gate(
-            limits,
-            None,
-            first,
-            || runs.borrow_mut().pop_front().expect("an extra check run"),
-            |_| {
-                rounds += 1;
-                Ok(round)
-            },
-        )
-        .unwrap();
-        (outcome, rounds)
+        let mut rounds = Rounds {
+            tokens: first,
+            ..Rounds::default()
+        };
+        for run in runs {
+            match rounds.after(limits, None, run) {
+                Next::Resume(_) => rounds.fix_tokens += round,
+                Next::Ended(outcome) => return (outcome, rounds.resumes),
+            }
+        }
+        panic!("the rounds did not end: {rounds:?}");
     }
 
     #[test]
@@ -1627,17 +1604,23 @@ mod tests {
         assert_eq!(outcome.digest.as_deref(), Some("- tests::a"));
     }
 
+    /// The rounds come back from the job record, so a retry in another process does not start
+    /// the count, or the search for progress, again.
     #[test]
-    fn a_fix_round_error_ends_the_gate_with_that_error() {
-        let error = gate(
-            &limits(2),
-            None,
-            0,
-            || failed("- a"),
-            |_| anyhow::bail!("timed out"),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("timed out"));
+    fn saved_rounds_keep_their_limits() -> Result<()> {
+        let mut rounds = Rounds::default();
+        assert!(matches!(
+            rounds.after(&limits(2), None, failed("- a")),
+            Next::Resume(_)
+        ));
+        let mut saved: Rounds = serde_json::from_value(serde_json::to_value(&rounds)?)?;
+        assert_eq!(saved, rounds);
+        let Next::Ended(outcome) = saved.after(&limits(2), None, failed("- a")) else {
+            panic!("the same failures resumed the agent again");
+        };
+        assert_eq!((outcome.runs, outcome.resumes), (2, 1));
+        assert!(outcome.reason.contains("no progress"), "{}", outcome.reason);
+        Ok(())
     }
 
     #[test]
@@ -1676,19 +1659,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_that_changed_nothing_runs_no_command_and_does_not_fail() {
-        let run = nothing_changed(&[]).expect("an empty change runs nothing");
-        assert!(run.commands.is_empty());
-        assert!(run.is_passed());
-        assert!(matches!(
-            from_outcome(&run, 3, Duration::from_secs(600)),
-            CheckRun::Passed { commands: 0, .. }
-        ));
-        assert!(nothing_changed(&[PathBuf::from("a.rs")]).is_none());
-    }
-
-    #[test]
-    fn a_skipped_check_lets_the_merge_queue_decide() {
+    fn a_skipped_check_does_not_resume_the_agent() {
         let (outcome, _) = play(
             &limits(2),
             None,

@@ -3,7 +3,7 @@
 The adapter layer: the shared machinery every agent CLI goes through on its way to a call, and
 the `Adapter` trait the per-program adapters (`adapters/<program>.rs`) implement. It turns a
 prompt into a child process run under the room's role policy, sandbox and locks, measures what
-the agent spent, seals the job's worktree when there is one, runs the check gate, and hands the
+the agent spent, seals the job's worktree when there is one, and hands the
 sealed job to the merge queue. Per-program behaviour (flags, quota readers, login checks) lives
 in `adapters/<program>.rs`; this module stays neutral and dispatches by adapter name.
 
@@ -28,11 +28,14 @@ in `adapters/<program>.rs`; this module stays neutral and dispatches by adapter 
   outcome and `shell_commands`; `Turn::result` builds the JSON the job records, `from_job_result`
   rebuilds a turn from a finished job's result.
 - `call(adapter, room, config, prompt, run)` is the entry: `run_call` does the setup, runs
-  `run` (the adapter's own call), seals the worktree (`harvest_outbox` first, then
-  `worktree.seal`, `WorktreeSealFailed` on failure), runs the check gate when enabled
-  (`check_gate`, `CheckBlocked` when it stops the job), then `call` enters the merge queue
-  (`PendingMerge::new(worktree, head).checked(checked)`, `park_unfinished` when the agent
-  declared its work unfinished, else `merge_queue::process`) and sets `worktree_merge_blocked`.
+  `run` (the adapter's own call), seals the worktree (`seal_turn`: `harvest_outbox` first, then
+  `worktree.seal`, `WorktreeSealFailed` on failure), then `call` enters the merge queue
+  (`PendingMerge::new(worktree, head)`, `park_unfinished` when the agent
+  declared its work unfinished, else `merge_queue::process_and_fix`) and sets
+  `worktree_merge_blocked`.
+- Fix rounds (#350): when the queue's tests fail it calls `fix_failed_merge`, which resumes the
+  job's session through the adapter's own `call`; `MERGE_FIX` makes `call` take the short path
+  `fix_call` / `fix_round` instead of `run_call`. `cannot_fix` says why a session cannot resume.
 - Review and conflict rounds: `send_back_for_review` sends the leader's note back to the job's
   author in its checkout and waits; `hand_off_send_back` leaves that to a detached runner
   (`run_handed_off_send_back`) and returns at once; `resolve_merge_conflict` / `resolve_merge_conflict_with` call the
@@ -51,7 +54,7 @@ in `adapters/<program>.rs`; this module stays neutral and dispatches by adapter 
   `merge_warning`, `checkout_call_config`, `mark_interrupted` / `read_interrupted`,
   `worktree_unavailable` (the Git checks that make a job fall back to the shared checkout).
 
-The rest — `SessionRun`, `StoppedRun`, `GateCall` and the session-resume
+The rest — `SessionRun`, `StoppedRun`, `FixCall` and the session-resume
 helpers inside `run_call` — are the state one call carries; read them when a session id or a
 stop-at-limit does not land where you expect.
 
@@ -65,7 +68,7 @@ fall back to the shared checkout with a warning), locks the workspace for the jo
 level, checks account limits and quota before the child starts, then runs the adapter's call.
 On the way out it records the call and cost, marks the session interrupted when the call timed
 out or a limit stopped it, saves the session id as soon as the CLI reports it
-(`SessionRun::set_observed`), seals the worktree, runs the check gate, and returns the turn with
+(`SessionRun::set_observed`), seals the worktree, and returns the turn with
 the sealed head so `call` can queue the merge.
 
 ## What it refuses, and why
@@ -76,7 +79,7 @@ that cannot edit files cannot run in the conflict checkout; a role that forbids 
 continuation refuses `Continue`. Effort above the role's ceiling is refused, and an adapter
 that takes no effort for the model drops it. `check_sandbox_settings` refuses flags that need an
 enforced sandbox (`--trust`, `--allow-all-tools`) when the mode is not `Required`. A send-back
-note asking the agent to run tests is refused because the check gate runs them. `from_saved`
+note asking the agent to run tests is refused because the merge queue runs them. `from_saved`
 without a job checkout is refused: the saved work stays on its branch.
 
 ## Example caller

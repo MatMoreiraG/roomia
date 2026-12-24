@@ -3,7 +3,7 @@
 //! - `intern` reads the workspace and writes its own report under `deliverables/`; no edits
 //!   elsewhere, no shell.
 //! - `junior` also edits files in its own disposable copy; no shell, so it
-//!   runs no tests (the check gate and the merge queue do).
+//!   runs no tests (the merge queue does).
 //! - `senior` is a junior with a shell: it builds and tests inside its copy.
 //!
 //! No called role commits, pushes or lands: roomia commits the job's diff, the merge queue tests
@@ -68,7 +68,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # env = {}  # extra environment for tests
 # [tests.folders]  # folder (relative to the workspace) -> command
 # "crates/roomia-core" = "cargo test -p roomia-core"
-# [check]  # run the [tests] commands in each job checkout before the job finishes
+# [check]  # resume the agent when the [tests] commands fail in the merge queue
 # enabled = false
 # max_resumes = 2  # fix rounds: the agent's session resumed with the failure digest
 # stop_without_progress = true  # stop when a fix round leaves the same failures

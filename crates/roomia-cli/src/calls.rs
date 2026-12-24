@@ -2960,12 +2960,9 @@ pub fn remove_worktree(room: &Room, id: &str, yes: bool) -> Result<()> {
 pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
     let jobs = Jobs::new(room);
     let (id, pending) = jobs.begin_merge_retry(room, id)?;
-    let outcome = merge_queue::process(room, &jobs, &id, pending);
-    if outcome.state != merge_queue::MergeState::WaitingForReview {
-        jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
-    }
+    let outcome = merge_queue::land(room, &jobs, &id, pending);
     crate::plan::advance(room, &id);
-    Ok(json!({"id": id, "merge": outcome}))
+    Ok(json!({"id": id, "merge": outcome?}))
 }
 
 /// `merge_close` / `roomia merge close`: close a parked or blocked job as accepted, with a reason.
@@ -3018,17 +3015,14 @@ pub fn send_back_review(room: &Room, id: &str, note: &str) -> Result<Value> {
 }
 
 /// `job_salvage` / `roomia merge salvage` (comms C12): land what a job that died mid-work left
-/// in its kept checkout, through the same gate and merge queue as a finished job. To let the
+/// in its kept checkout, through the same merge queue as a finished job. To let the
 /// agent finish instead, call it again with `continue` set to the job ID.
 pub fn salvage(room: &Room, id: &str) -> Result<Value> {
     let jobs = Jobs::new(room);
     let (id, pending) = jobs.begin_salvage(room, id)?;
-    let outcome = merge_queue::process(room, &jobs, &id, pending);
-    if outcome.state != merge_queue::MergeState::WaitingForReview {
-        jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
-    }
+    let outcome = merge_queue::land(room, &jobs, &id, pending);
     crate::plan::advance(room, &id);
-    Ok(json!({"id": id, "salvaged": true, "merge": outcome}))
+    Ok(json!({"id": id, "salvaged": true, "merge": outcome?}))
 }
 
 /// Runs the job, or the review decision its record holds, then lets its plan start the task

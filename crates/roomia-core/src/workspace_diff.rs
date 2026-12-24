@@ -47,6 +47,14 @@ pub(crate) struct WorkspaceDiff {
 }
 
 impl WorkspaceDiff {
+    /// A checkout of commit `head` without any edit.
+    pub(crate) fn clean(head: String) -> Self {
+        Self {
+            head: Some(head),
+            files: Vec::new(),
+        }
+    }
+
     pub(crate) fn capture(workspace: &Path, state: Option<&Path>) -> io::Result<Self> {
         if output(git(workspace).args(["rev-parse", "--is-inside-work-tree"]))
             .is_some_and(|bytes| bytes == b"true\n")
