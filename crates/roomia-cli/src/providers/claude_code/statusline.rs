@@ -25,21 +25,34 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
     let home = env::var_os("HOME").map(PathBuf::from);
     // The leader's own reading is account data, not room data: save it from any folder, even one
     // without a room, so room_status and the leader briefing see it.
-    if let Some(limits) = input.get("rate_limits")
-        && (home.is_some()
-            || env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute()))
+    if let (Some(limits), Some(session_id), Some(total_api_duration_ms)) = (
+        input.get("rate_limits"),
+        input["session_id"].as_str().filter(|id| !id.is_empty()),
+        input["cost"]["total_api_duration_ms"].as_u64(),
+    ) && (home.is_some()
+        || env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute()))
     {
         // Keyed by the account the session runs on (an interactive `~/.claude-NAME` session
         // feeds account NAME), so its quota and the leader briefing see the reading.
         let (_, dir) = session_account("claude");
         let base = home.as_deref().unwrap_or_else(|| Path::new(""));
-        let _ = cache_claude_status(base, dir.as_deref(), limits, now);
-        // And in the account's reading history, for the leader's burn rate.
-        let saved = roomia_core::quota::read_claude_saved(base, dir.as_deref(), now);
-        let _ = roomia_core::burn::record(
-            &roomia_core::burn::path(base, "claude", dir.as_deref()),
-            &saved,
-        );
+        if cache_claude_status(
+            base,
+            dir.as_deref(),
+            session_id,
+            total_api_duration_ms,
+            limits,
+            now,
+        )
+        .unwrap_or(false)
+        {
+            // And in the account's reading history, for the leader's burn rate.
+            let saved = roomia_core::quota::read_claude_saved(base, dir.as_deref(), now);
+            let _ = roomia_core::burn::record(
+                &roomia_core::burn::path(base, "claude", dir.as_deref()),
+                &saved,
+            );
+        }
     }
     report_session(&input);
     record_leader_usage(&input, home.as_deref(), now);
