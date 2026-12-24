@@ -824,7 +824,11 @@ mod tests {
                 "--plugin-dir".into(),
                 full.path().display().to_string(),
                 "--plugin-dir".into(),
-                path("plugins/two"),
+                full.path()
+                    .join("plugins")
+                    .join("two")
+                    .display()
+                    .to_string(),
                 "--mcp-config".into(),
                 path(MCP),
                 "--strict-mcp-config".into(),

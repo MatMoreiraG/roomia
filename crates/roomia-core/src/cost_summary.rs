@@ -182,7 +182,7 @@ impl Comparison {
 
     pub(crate) fn median_ratios(&self) -> Option<MedianComparison> {
         let (input, output, seconds) = self.median;
-        let compare = |value: f64, median| (median > 0.0).then(|| value / median);
+        let compare = |value: f64, median| (median > 0.0).then_some(value / median);
         (self.history > 0).then(|| MedianComparison {
             earlier_jobs: self.history,
             input_ratio: compare(self.cost.input as f64, input),
