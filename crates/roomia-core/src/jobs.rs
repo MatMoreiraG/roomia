@@ -10478,6 +10478,37 @@ mod tests {
         Ok(())
     }
 
+    /// The process of a merging job can die between the recorded landing and `finish_merge`, when
+    /// its queue entry is already gone and no recovery comes by.
+    #[test]
+    fn a_recorded_landing_ends_the_job_without_its_own_process() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for (id, state, status) in [
+            ("landed", "accepted", Status::Done),
+            ("untested", "accepted_unverified", Status::Done),
+            ("failed", "tests_failed", Status::Merging),
+        ] {
+            seated(&jobs, id, 1)?;
+            jobs.enter_merge(id)?;
+            jobs.record_merge(id, json!({"state": state}))?;
+            assert_eq!(jobs.read(id)?.status, status, "{id}");
+        }
+
+        let mut dead = jobs.read("landed")?;
+        dead.pid = u32::MAX;
+        jobs.save(&dead)?;
+        jobs.reconcile()?;
+
+        let landed = jobs.read("landed")?;
+        assert_eq!(landed.status, Status::Done);
+        assert_eq!(landed.error, None);
+        assert!(landed.finished.is_some());
+        Ok(())
+    }
+
     #[test]
     fn recovery_finishes_a_dead_runners_job_with_its_saved_reply() -> Result<()> {
         let temp = tempfile::tempdir()?;

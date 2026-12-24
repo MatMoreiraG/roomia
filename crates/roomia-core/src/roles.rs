@@ -62,6 +62,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # max_parallel_gates = 2  # gates running at once, including the integration checkout; at least 1
 # gate_test_threads = 2  # unset by default; sets RUST_TEST_THREADS and CARGO_BUILD_JOBS for gate commands when not already set
 # sandbox_tests = true  # unavailable sandbox means unverified
+# batch = false  # true: test up to four queued jobs in one run and land them as one merge commit
 # [tests]
 # command = ""  # root command; empty and no folders means accepted, unverified
 # always = []  # folders always tested, e.g. ["."]

@@ -358,6 +358,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Run project tests inside the sandbox.",
     },
     RoomField {
+        key: "merge.batch",
+        section: "merge",
+        label: "Batch merges",
+        kind: FieldKind::Bool,
+        applies: Applies::Live,
+        default: DefaultValue::Bool(false),
+        help: "Test up to four queued jobs that fit together in one run and land them as one merge commit. Off, every job merges alone.",
+    },
+    RoomField {
         key: "tests.command",
         section: "tests",
         label: "Test command",

@@ -17,7 +17,8 @@ the room branch to exactly the tree that was tested.
 `seq` holds the last sequence number handed out, changed only under `queue.lock`. `queue.lock`
 is held briefly to append or remove an entry. `turn.lock` is held by the one process working on
 the head entry (its own, or a dead holder's during recovery) and records the holder's PID;
-waiting processes poll it so the wait can be cancelled. One file per job,
+waiting processes poll it so the wait can be cancelled. The Git command that moves the branch holds
+it too, so a killed holder's turn stays locked until that Git exits. One file per job,
 `<seq>-<room key>-<id>.json`, ordered by the zero-padded sequence; its state is rewritten
 atomically before each step, so a later process can tell how far a dead holder got. `batch.json`
 is the saved record of a batch, while there is one.
@@ -49,8 +50,13 @@ is the saved record of a batch, while there is one.
 - Renames: `guard_rename` fences appending and the turn during a managed move, `prepare_rename`
   rewrites legacy room paths in entry files while the FIFO is frozen.
 - `MergeLog` is `jobs/<id>.merge.log`: every step stamped, and the output of each test command.
+- `clean_up_landed` ends every landing that moved the branch, also in a recovery: it keeps the
+  checkout when it holds a newer commit than the one that landed (`kept_for_newer_work`), copies
+  ignored deliverables to the room and then removes the checkout. A problem there is a warning.
+- `on_branch` says whether a commit landed. It reads the job's target branch, never `HEAD`, which can
+  be detached.
 - `run_batch` tests and lands the head entry together with up to three entries behind it (#350 slices
-  5b and 6b). `find_batch` collects them in queue order and stops at the first that does not fit
+  5b and 6b), when `[merge] batch` is on; it is off by default. `find_batch` collects them in queue order and stops at the first that does not fit
   (`next_member`, `fits_a_batch`: same room, same branch, a clean merge); it changes nothing about
   them. `test_and_land` runs the tests and moves the branch. `record_batch` gives every job its
   outcome; `MergeOutcome::batch` names the other jobs. `Batched` says whether there was a batch,
@@ -96,13 +102,15 @@ instead of rerun), and reports `queued behind <id>` as the job phase. While it w
 the entry in front can land this job in a batch with its own. The wait then ends with the outcome
 that process recorded (`Waited::Landed`).
 
-With the turn, `run_batch` first tries the entries behind this one. Those that can join are tested
+With the turn and `[merge] batch` on, `run_batch` first tries the entries behind this one. Those that can join are tested
 with it as one merge commit (`workspace::batch_candidate`) with the test commands of all, each run
 once, and `Worktree::land_batch` moves the branch. When a test command failed, `Batch::split` marks the
 entries: the job the failure points to goes alone behind the others, which stay together; without a
 name each half stays together. After any other end every entry is marked `alone`. The process then
 frees the turn and goes back to `wait_turn`, because another job may be first now. A job that has
-nobody to share a run with goes on in the same turn with `run_entry`, which loops: detect a landing outside the queue first, refuse a fixture-only change,
+nobody to share a run with goes on in the same turn with `run_entry`. It first takes over the commit
+the checkout holds now (`Step::adopt_head`); one that is not the queued commit goes through the review
+rule again, also when the job needed no review before. Then it loops: detect a landing outside the queue first, refuse a fixture-only change,
 build the candidate on the room head (`Candidate::UpToDate` short-circuits), handle conflicts
 by policy (`OnConflict::AskLeader` stops, `SameAgent`/`Resolver` call the agent through
 `resolve_conflict`, which writes no conflict markers and leaves the merge commit to roomia),
@@ -111,7 +119,7 @@ mark the entry `Testing`, run the test commands in the integration checkout thro
 cancellation and review, then mark `Landing` and call `Worktree::land_with_deliverables`. A
 `HeadMoved` during tests rebuilds and retests up to `[merge] max_retests`. `finish` turns every
 error into an outcome, adds the common fields (`head`, `source`, `log`, `recovery` when nothing
-landed), records it with `Jobs::record_merge`, releases build output and returns; the
+landed), records it with `Jobs::record_merge`, which also marks a landed job done, releases build output and returns; the
 `EntryGuard` removes the entry once its outcome is recorded.
 
 ## What it refuses, and why

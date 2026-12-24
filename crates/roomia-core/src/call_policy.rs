@@ -706,6 +706,10 @@ pub struct MergePolicy {
     pub excerpt_lines: usize,
     pub land_when_dirty: LandWhenDirty,
     pub sandbox_tests: bool,
+    /// `[merge] batch`: queued jobs that fit together are tested once and land as one merge commit
+    /// (#350). Off, every job merges alone.
+    #[serde(default)]
+    pub batch: bool,
     /// `[merge] max_parallel_gates`: most gates that run at once, counting the integration
     /// checkout (issue 245). At least 1.
     #[serde(default = "default_max_parallel_gates")]
@@ -732,6 +736,7 @@ impl Default for MergePolicy {
             excerpt_lines: 40,
             land_when_dirty: LandWhenDirty::IfDisjoint,
             sandbox_tests: true,
+            batch: false,
             max_parallel_gates: default_max_parallel_gates(),
             gate_test_threads: None,
         }
@@ -752,6 +757,7 @@ impl MergePolicy {
         policy.land_when_dirty =
             parsed(table, "land_when_dirty")?.unwrap_or(policy.land_when_dirty);
         policy.sandbox_tests = field(table, "sandbox_tests")?.unwrap_or(policy.sandbox_tests);
+        policy.batch = field(table, "batch")?.unwrap_or(policy.batch);
         policy.max_parallel_gates =
             field(table, "max_parallel_gates")?.unwrap_or(policy.max_parallel_gates);
         ensure!(
@@ -1840,6 +1846,7 @@ hide = [
         assert_eq!(policy.merge.excerpt_lines, 40);
         assert_eq!(policy.merge.land_when_dirty, LandWhenDirty::IfDisjoint);
         assert!(policy.merge.sandbox_tests);
+        assert!(!policy.merge.batch);
         assert_eq!(policy.tests.command, "");
         assert!(policy.tests.always.is_empty());
         assert!(policy.tests.env.is_empty());
@@ -1989,6 +1996,7 @@ max_retests = 5
 excerpt_lines = 12
 land_when_dirty = "never"
 sandbox_tests = false
+batch = true
 gate_test_threads = 2
 [tests]
 command = "cargo test --workspace"
@@ -2006,6 +2014,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
         assert_eq!(policy.merge.excerpt_lines, 12);
         assert_eq!(policy.merge.land_when_dirty, LandWhenDirty::Never);
         assert!(!policy.merge.sandbox_tests);
+        assert!(policy.merge.batch);
         assert_eq!(policy.merge.gate_test_threads, Some(2));
         assert!(error("[merge]\ngate_test_threads = 0").contains("gate_test_threads"));
         assert_eq!(policy.tests.command, "cargo test --workspace");

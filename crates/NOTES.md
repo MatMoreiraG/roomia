@@ -492,8 +492,8 @@ call's declared `paths`, from MCP, plan tasks or `call --path`, or inside an `ac
 `job_review_diff` ends with the files left out and why; any other untracked file stays in
 the checkout, the job ends `blocked` naming it, and the leader commits or deletes it there before
 `roomia merge retry`; the merge record's `tests_run` is 0 when no tests ran), releases the chair and the agent lock, and queues the
-job in the workspace's merge queue. The queue merges each job onto the current branch (up to four at
-once when they can share a test run, see Batches below), runs the
+job in the workspace's merge queue. The queue merges each job onto the current branch (with `[merge] batch`
+on, up to four at once when they can share a test run, see Batches below), runs the
 `[tests]` commands in a separate integration checkout (sandboxed unless `[merge] sandbox_tests =
 false`), and fast-forwards the branch only when they pass. A job that conflicts, fails its tests
 (after its fix rounds when `[check]` is on, see Check below) or
@@ -515,11 +515,16 @@ waits. In every mode a job replayed without a parent that did not land waits (se
 work). A job that already has a review stays in review. After an approval, the commit of a fix
 round (`fix_head`) waits only when what it changed since the approved commit is outside the
 declaration; any other new commit waits. A conflict resolution on a job with no review is checked
-against the room head it was resolved on.
+against the room head it was resolved on. The rule reads every commit the queue takes over, also for
+a job that needed no review before (`Step::adopt_head`): when the checkout no longer holds the queued
+commit at the job's turn, before a retest or in a recovery, the new commit lands only if the rule
+lets it.
 
 `[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. A merging job holds no chair, so the queue first waits for one (queued jobs leave it the next free one), lends it to the resolver and frees it again. No chair wait has a time limit (#349): a queued job, a conflict resolution and a send-back wait until a chair is free, the job is cancelled or the process is stopped. Queued time is not elapsed time, never counts against an estimate or limit and records no overrun; a queued job whose process died is marked failed.
 
 At most eight jobs of a room are unfinished at once (`MAX_UNFINISHED` in `jobs.rs`, #350), because a merging job holds no chair. Running, fixing and merging jobs count, also while they wait for the merge queue or a chair to fix; jobs in leader review, blocked, parked, finished or waiting for a job they started from do not. At the cap a new call stays queued even with a free chair, with the reason as its `phase` in `room_status` and `job_status`, and starts when the count drops. The cap never holds a fix round, an approved review, a send-back, a job that moves to a fallback agent or a conflict resolver (`uncapped` on the queued record), so the count can pass eight for a while.
+
+`[merge] batch` (`crates/roomia-core/src/call_policy.rs`, default `false`) lets queued jobs share a test run and land as one merge commit, see Batches below. With it off every job is tested and lands alone. It is read when a job gets the turn, so a change counts from the next one. A batch that a dead process left behind is recovered in both cases.
 
 `[merge] max_parallel_gates` (`crates/roomia-core/src/call_policy.rs`, `crates/roomia-core/src/merge_queue.rs`) limits how many test gates run at once, counting the integration checkout. It defaults to 2 and refuses 0 (must be at least 1); when that many gates are already running, `hold_gate_slot` waits in phase `waiting for a gate slot`. `[merge] gate_test_threads` (`crates/roomia-core/src/test_runner.rs`) is an optional integer (at least 1, unset by default); when set, gate check commands receive `RUST_TEST_THREADS=N` and `CARGO_BUILD_JOBS=N` unless the command environment already sets them.
 
@@ -678,9 +683,28 @@ A replay moves the job branch, the pin and `worktree.json`, in that order, with 
 first (`replay` in the record). `PendingMerge::load` finishes or takes back one whose process died
 (`Worktree::resume_replay`). Nothing is replayed while the room checkout is on another branch.
 
-Batches (#350 slices 5b and 6b, `run_batch` in `merge_queue.rs`). With the turn, the first job looks
-at the entries right behind it in queue order (`find_batch`, which changes nothing) and takes up to
-three of them. Each one joins when: it comes from the same room and targets the same branch, its
+Landing, for one job and for a batch (`Worktree::land_members`, #350 slice 6c):
+
+- The last look for a cancel or close and the `git merge --ff-only` run under the jobs lock, which
+  every cancel and close takes. One that came first stops the landing, a later one finds the job
+  merged.
+- That Git command gets the locked `turn.lock` file as its standard input
+  (`worktree_git_holding`). When the process that lands is killed, the turn stays locked until Git
+  exits, so a recovery never puts a job back that Git is still landing. This holds on Unix, where the
+  lock belongs to the open file both share.
+- Whether a commit landed is read from the job's target branch (`on_branch`), never from `HEAD`: the
+  room checkout can be detached on the candidate or on another branch.
+- Before the checkout goes, `clean_up_landed` checks that it still holds the commit that landed and
+  copies the ignored files of `deliverables/`, and declared files Git ignores, to the room. A
+  checkout with a newer commit, or whose files could not be copied, stays, with a warning. Every
+  recovery does the same. Ignored files in a declared folder are not copied, because they are mostly
+  build output.
+- `Jobs::record_merge` marks a merging job done in the same save as its landing. The process of a job
+  can die right after its entry went, and no recovery would find it.
+
+Batches (#350 slices 5b and 6b, `run_batch` in `merge_queue.rs`) form only with `[merge] batch = true`
+(off by default). With the turn, the first job looks at the entries right behind it in queue order
+(`find_batch`, which changes nothing) and takes up to three of them. Each one joins when: it comes from the same room and targets the same branch, its
 process is alive, it holds exactly the commit it was queued with, it does not wait for a review, was
 not cancelled or closed, left no untracked files, and merges cleanly on the room head after the ones
 before it. The first entry that does not fit ends the batch, so no job is passed over. With nobody
@@ -692,7 +716,8 @@ a line on which the jobs were merged one after the other, each with its usual `M
 first job that starts at the room head), so `attribution.rs` still reads each job from the history.
 The commits on that line are not tested on their own. The test commands are those for the changed
 paths of all its jobs together, each once. `Worktree::land_batch` checks again under the workspace
-lock that no member was cancelled or closed and that every checkout still holds the tested commit.
+lock that every checkout still holds the tested commit, and under the jobs lock that no member was
+cancelled or closed.
 Every job then gets an outcome with the same `from`, `to` and tests, and `batch` names the others.
 The process with the turn records all of them; the process of each other job waits in `wait_turn`,
 sees its entry go, and ends its job with the recorded outcome (`Waited::Landed`).
@@ -765,8 +790,8 @@ runs no tests and moves no branch:
   split a failed batch leaves the record in `testing` too, because the record goes only after every
   entry has its mark. One that died later left no record: the entries say how each job goes on.
 - `landing` or `landed` with the candidate on the branch: every member not recorded yet is recorded
-  as accepted (or `accepted_unverified`) and done, its checkout is removed and its entry goes. A
-  checkout with a newer commit than the one that landed is kept, with a warning.
+  as accepted (or `accepted_unverified`) and done, its deliverables are kept, its checkout is removed
+  and its entry goes. A checkout with a newer commit than the one that landed is kept, with a warning.
 - The record cannot be read, Git gives no answer, or a `landed` candidate is no longer on the
   branch: the merge that found it ends `blocked` with the file and what to do, and so does every
   later merge in the workspace until the record is repaired or moved away. A job record that cannot
@@ -777,8 +802,8 @@ What `run_batch` calls: `Member::new` and `Batch::create`, `start_tests`, `start
 puts the members back to merge alone when the batch did not land for another reason. `start_tests`
 refuses a candidate that lacks a member's sealed head. `start_landing` refuses a member that was
 cancelled, closed or left the queue, or whose approval changed. A cancel can still arrive after it,
-so `Worktree::land_batch` checks for one again under the workspace lock, as `land_with_deliverables`
-does for a single job. A folder rename is refused while a record exists.
+so `Worktree::land_batch` checks for one again under the jobs lock, as `land_with_deliverables` does
+for a single job. A folder rename is refused while a record exists.
 
 Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace
 paths it may touch, separate from `paths` (which still only names new files a job checkout may

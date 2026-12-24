@@ -61,7 +61,10 @@ creating anything.
   landing changes (`MainDirty`), when an untracked file stands in the way (`Untracked`), when
   the checkout switched branches (`BranchSwitched`), when Git is busy there (`Busy`), on
   conflicts (`Conflict`), or when the job was cancelled (`Cancelled`). `LandError::Failed`
-  wraps any other error; `Landed { from, to }` says what moved.
+  wraps any other error; `Landed { from, to }` says what moved. The last look for a cancel and the
+  fast-forward run under the jobs lock, so a cancel comes before both or after both. Git gets the
+  merge queue's `turn.lock` as standard input (`worktree_git_holding`) and keeps it locked until it
+  exits, also when roomia is killed meanwhile.
 - `batch_candidate` builds the one merge commit that lands several sealed jobs (#350), or `None` when
   they do not merge cleanly one after the other. `land_batch` lands it with the same checks as `land`,
   and refuses when any of the jobs was cancelled, closed or changed.
@@ -69,7 +72,9 @@ creating anything.
   (`HeadMoved` retries up to twice without a queue), keep deliverables, land, cleanup.
 - `cleanup` / `cleanup_with_deliverables` remove the worktree, its private Git directory and
   the pin, after copying the room's deliverables with `keep_deliverables`; a failure returns
-  the manual steps instead of failing silently.
+  the manual steps instead of failing silently. `deliverable_paths` lists the files to copy for a job
+  that landed no commit, `landed_deliverables` for one that did: it leaves out declared folders, where
+  only build output is still untracked.
 - Saved work: `save_stop` (a job stopped at a limit, C13) stages the changed paths, scans the
   staged diff for secrets, email addresses and foreign home paths (`scan_saved_diff`), commits
   as roomia, imports the head, writes `<room>/saved/<id>.patch` (`SAVED_DIR`), and returns

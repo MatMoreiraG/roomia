@@ -4285,7 +4285,7 @@ fn worktree_git(
 /// As [`worktree_git`]. With `lock`, a file this process has locked, Git gets it as its standard
 /// input, which it does not read. On Unix the lock belongs to the open file both share, so it
 /// stays held until Git exits, even when this process is killed first.
-fn worktree_git_holding(
+pub(crate) fn worktree_git_holding(
     path: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     lock: Option<&File>,
