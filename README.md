@@ -108,7 +108,7 @@ The Project tab of the desktop app does that lookup for you. It shows the reposi
 
 ### Tested before it lands
 
-The merge queue tests every job once, on the commit that would land. There is one queue per workspace, first in, first out.
+The merge queue tests every job on the commit that would land. There is one queue per workspace, first in, first out. When the first two jobs in it come from the same room and merge cleanly together, they share one test run and land as one merge commit, `Merge roomia chair jobs <id> and <id>`, with each job's own commit inside. If that run fails or one of the two is cancelled, neither lands that way: each is tested again on its own.
 
 Before the queue, a job waits for leader review only when it left what it declared: it changed or left behind a file outside its declared paths, declared none, ran a shell command outside `expected_shell`, or had a shell whose commands roomia cannot tell (`shell_free`, or an agent whose commands it does not see). A job that already has a review stays in review. The job result and `job_status` say why in `review_reason`. Under `[merge]` in `room.toml`, `review = "always"` holds every job that changed something and `review = "none"` holds none, except a job whose starting work never landed (see below).
 

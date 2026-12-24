@@ -601,6 +601,12 @@ pub(crate) fn merge_subject(id: &str) -> String {
     format!("{MERGE_SUBJECT}{id}")
 }
 
+/// The subject of the merge commit that lands the jobs `ids` together (#350).
+/// [`parse_job_subject`] reads no job from it: each job has its own commits inside.
+fn batch_subject(ids: &[&str]) -> String {
+    format!("Merge roomia chair jobs {}", ids.join(" and "))
+}
+
 /// What a commit subject written by [`chair_subject`] or [`merge_subject`] says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JobSubject<'a> {
@@ -2046,6 +2052,49 @@ impl Worktree {
         candidate: &Candidate,
         deliverables: &[PathBuf],
     ) -> Result<Landed, LandError> {
+        self.land_unless(room, candidate, deliverables, &|| Ok(()))
+    }
+
+    /// Lands `commit`, the [`batch_candidate`] of the sealed `members` (#350), as
+    /// [`Worktree::land`] does. Under the workspace lock it also refuses when any member was
+    /// cancelled or closed, or its checkout no longer holds exactly the commit it was sealed at.
+    pub(crate) fn land_batch(
+        room: &Room,
+        members: &[(&Self, &str)],
+        commit: &str,
+    ) -> Result<Landed, LandError> {
+        let (first, _) = members.first().context("a batch without jobs")?;
+        first.land_unless(room, &Candidate::Merge(commit.into()), &[], &|| {
+            for (worktree, head) in members {
+                if worktree.sealed_head()? != *head {
+                    return Err(anyhow::anyhow!(
+                        "the commit of job {} changed during the merge",
+                        worktree.id
+                    )
+                    .into());
+                }
+                worktree.ensure_no_untracked_files(&[])?;
+            }
+            // Last, because the checks above take time in which a cancel can arrive.
+            let gone = members.iter().any(|(worktree, _)| {
+                jobs::cancelled_record(room.path(), &worktree.id)
+                    || jobs::closed_record(room.path(), &worktree.id)
+            });
+            if gone {
+                return Err(LandError::Cancelled);
+            }
+            Ok(())
+        })
+    }
+
+    /// `refuse` runs next to this job's own cancel checks, under the workspace lock.
+    fn land_unless(
+        &self,
+        room: &Room,
+        candidate: &Candidate,
+        deliverables: &[PathBuf],
+        refuse: &dyn Fn() -> Result<(), LandError>,
+    ) -> Result<Landed, LandError> {
         if let Candidate::Conflict(paths) = candidate {
             return Err(LandError::Conflict(paths.clone()));
         }
@@ -2060,6 +2109,7 @@ impl Worktree {
         if cancelled() {
             return Err(LandError::Cancelled);
         }
+        refuse()?;
         let allowed = if *candidate == Candidate::UpToDate {
             deliverables
         } else {
@@ -2116,6 +2166,7 @@ impl Worktree {
         if cancelled() {
             return Err(LandError::Cancelled);
         }
+        refuse()?;
         worktree_git(
             project,
             [
@@ -3708,6 +3759,56 @@ fn merge_commit(
         ],
     )?;
     Ok(Ok(merged))
+}
+
+/// Builds the one merge commit that lands the sealed `members` on the room commit `parent` (#350),
+/// without touching any checkout. Its first parent is `parent`; its second is a line on which the
+/// jobs were merged one after the other, each with the merge commit it gets when it lands alone,
+/// so the history still says which job made which change. `None` when one of them does not merge
+/// cleanly, or adds nothing.
+pub(crate) fn batch_candidate(
+    parent: &str,
+    members: &[(&Worktree, &str)],
+) -> Result<Option<String>> {
+    let mut line: Option<String> = None;
+    for (worktree, head) in members {
+        // On the room commit itself first: a job that waits for others or conflicts there would
+        // not land alone either.
+        let alone = match worktree.candidate_for(parent, Some(head))? {
+            Candidate::FastForward(commit) | Candidate::Merge(commit) => commit,
+            Candidate::UpToDate | Candidate::Conflict(_) => return Ok(None),
+        };
+        let Some(tip) = line else {
+            line = Some(alone);
+            continue;
+        };
+        let project = &worktree.project;
+        if holds_job_work(project, &worktree.base, head, &tip)?.is_some() {
+            return Ok(None);
+        }
+        match merge_commit(project, &tip, head, &merge_subject(&worktree.id))? {
+            Ok(commit) => line = Some(commit),
+            Err(_) => return Ok(None),
+        }
+    }
+    let (Some(tip), Some((first, _))) = (line, members.first()) else {
+        return Ok(None);
+    };
+    let ids: Vec<&str> = members.iter().map(|(worktree, _)| worktree.id()).collect();
+    git_text(
+        &first.project,
+        &[
+            "commit-tree",
+            &format!("{tip}^{{tree}}"),
+            "-p",
+            parent,
+            "-p",
+            &tip,
+            "-m",
+            &batch_subject(&ids),
+        ],
+    )
+    .map(Some)
 }
 
 /// The tree of the room commit `onto` with the change between `base` and `head` applied to it,

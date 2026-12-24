@@ -522,6 +522,10 @@ pub(crate) struct Job {
     provisional: Option<Provisional>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_retried: bool,
+    /// The job was in a merge batch that did not land (#350): it only merges alone from then on,
+    /// also after a fix round or a retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    merge_alone: bool,
     /// Why roomia stopped the job at a limit (C13). Facts only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop: Option<Stop>,
@@ -1020,6 +1024,7 @@ impl Job {
             stages: StageTimes::called(now),
             provisional: None,
             merge_retried: false,
+            merge_alone: false,
             stop: None,
             work: None,
             from_saved: None,
@@ -2753,7 +2758,14 @@ impl Jobs {
             && !job.status.pending()
             && (job.dismissed.is_some() || job.status != Status::Blocked || job.review_rejected());
         let changes = landed
-            .and_then(|merge| Some((merge["from"].as_str()?, merge["to"].as_str()?)))
+            .and_then(|merge| {
+                if merge["batch"].is_null() {
+                    return Some((merge["from"].as_str()?, merge["to"].as_str()?));
+                }
+                // One commit landed several jobs (#350): only its own commits say what this one
+                // changed.
+                Some((merge["source"]["base"].as_str()?, merge["head"].as_str()?))
+            })
             .filter(|(base, end)| base != end)
             .map(|(base, end)| {
                 changed_paths(&workspace, Some(base), Some(end), &Default::default())
@@ -3643,6 +3655,7 @@ impl Jobs {
             stages: StageTimes::called(started),
             provisional: None,
             merge_retried: false,
+            merge_alone: false,
             stop: None,
             work: None,
             from_saved: None,
@@ -5513,6 +5526,41 @@ impl Jobs {
             return None;
         }
         serde_json::from_value(job.merge?).ok()
+    }
+
+    /// The recorded outcome of a job whose work landed, also before its own process has marked
+    /// the job done.
+    pub(crate) fn recorded_landing(&self, id: &str) -> Option<MergeOutcome> {
+        let job = self.read(id).ok()?;
+        if !job.merge_landed() {
+            return None;
+        }
+        serde_json::from_value(job.merge?).ok()
+    }
+
+    /// Whether the job may only merge alone, see [`Job::merge_alone`]. So may one without a
+    /// record, which cannot say whether it needs a review.
+    pub(crate) fn merges_alone(&self, id: &str) -> bool {
+        self.read(id).map_or(true, |job| job.merge_alone)
+    }
+
+    /// Keeps the job out of every later merge batch.
+    pub(crate) fn merge_alone(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if !job.merge_alone {
+            job.merge_alone = true;
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the sealed job still has to wait for the leader before it may land. Changes
+    /// nothing, unlike [`Jobs::request_merge_review`].
+    pub(crate) fn needs_merge_review(&self, id: &str, pending: &PendingMerge) -> Result<bool> {
+        let _lock = self.lock()?;
+        let job = self.read(id)?;
+        Ok(job.status == Status::Review || self.review_reason(&job, pending, None)?.is_some())
     }
 
     fn merges_from(jobs: &[Job]) -> crate::merge_queue::MergeRecords {

@@ -62,6 +62,9 @@ creating anything.
   the checkout switched branches (`BranchSwitched`), when Git is busy there (`Busy`), on
   conflicts (`Conflict`), or when the job was cancelled (`Cancelled`). `LandError::Failed`
   wraps any other error; `Landed { from, to }` says what moved.
+- `batch_candidate` builds the one merge commit that lands several sealed jobs (#350), or `None` when
+  they do not merge cleanly one after the other. `land_batch` lands it with the same checks as `land`,
+  and refuses when any of the jobs was cancelled, closed or changed.
 - `finish` seals, then `integrate` loops: rebuild the candidate while the branch moves
   (`HeadMoved` retries up to twice without a queue), keep deliverables, land, cleanup.
 - `cleanup` / `cleanup_with_deliverables` remove the worktree, its private Git directory and

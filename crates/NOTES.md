@@ -492,7 +492,8 @@ call's declared `paths`, from MCP, plan tasks or `call --path`, or inside an `ac
 `job_review_diff` ends with the files left out and why; any other untracked file stays in
 the checkout, the job ends `blocked` naming it, and the leader commits or deletes it there before
 `roomia merge retry`; the merge record's `tests_run` is 0 when no tests ran), releases the chair and the agent lock, and queues the
-job in the workspace's merge queue. The queue merges each job onto the current branch, runs the
+job in the workspace's merge queue. The queue merges each job onto the current branch (two at once
+when they can share a test run, see Batches of two below), runs the
 `[tests]` commands in a separate integration checkout (sandboxed unless `[merge] sandbox_tests =
 false`), and fast-forwards the branch only when they pass. A job that conflicts, fails its tests
 (after its fix rounds when `[check]` is on, see Check below) or
@@ -677,8 +678,33 @@ A replay moves the job branch, the pin and `worktree.json`, in that order, with 
 first (`replay` in the record). `PendingMerge::load` finishes or takes back one whose process died
 (`Worktree::resume_replay`). Nothing is replayed while the room checkout is on another branch.
 
-Batch record (#350 slice 5a, `mod batch` in `merge_queue.rs`). No batch is formed yet: slice 5b will
-test queued jobs as one merge commit and land them together. The process with the turn saves the
+Batches of two (#350 slice 5b, `run_batch` in `merge_queue.rs`). With the turn, the first job looks
+at the entry right behind it (`find_pairing`, which changes nothing) and tests and lands both as one
+merge commit when: both come from the same room and target the same branch, the other job's process
+is alive, both hold exactly the commit they were queued with, neither waits for a review, was
+cancelled or closed, or left untracked files, and they merge cleanly on the room head one after the
+other. Otherwise the first job runs alone as before. Only the next entry is looked at, so no job is
+passed over. A recovery of a dead process's entry never forms a batch.
+
+`workspace::batch_candidate` builds the commit, `Merge roomia chair jobs A and B`. Its first parent
+is the room head, so the branch moves by one commit. Its second parent is a line on which the jobs
+were merged one after the other, each with its usual `Merge roomia chair job ID` commit (none for a
+first job that starts at the room head), so `attribution.rs` still reads each job from the history.
+The commits on that line are not tested on their own. The test commands are those for the changed
+paths of both jobs together, each once. `Worktree::land_batch` checks again under the workspace lock
+that no member was cancelled or closed and that both checkouts still hold the tested commits. Both
+jobs then get an outcome with the same `from`, `to` and tests, and `batch` names the other one. The
+process with the turn records both; the other job's process waits in `wait_turn`, sees its entry go,
+and ends its job with the recorded outcome (`Waited::Landed`).
+
+When the tests do not pass, a member is cancelled, closed or changed, the branch moved, or the
+landing is refused, nothing of the batch lands. Both entries go back, the first job is tested alone
+in the same turn, and the other one in its own, so a conflict, a fix round or a parked merge works as
+for any single job. Neither job joins a batch again: `alone` on the queue entry and `merge_alone` on
+the job record, which also holds after a fix round or a retry. A cancel of the waiting job removes
+its entry at once, except while the batch is landing: then it waits for how that ends.
+
+Batch record (#350 slice 5a, `mod batch` in `merge_queue.rs`). The process with the turn saves the
 batch as `batch.json` in the queue folder, at most one per workspace: the owner process, the target
 branch, the room head it is built on, the candidate commit, the stage, and each member (2 to 4) with
 its queue entry, room, job, sealed head, approval time (none when it was queued without a review)
@@ -702,11 +728,11 @@ runs no tests and moves no branch:
   later merge in the workspace until the record is repaired or moved away. A job record that cannot
   be written stops the queue the same way, and the next merge tries again.
 
-What 5b calls: `Member::new` and `Batch::create`, `start_tests`, `start_landing`, `landed`, `settle`
-for each job after its outcome is recorded, and `close`, which puts the members back when the batch
+What `run_batch` calls: `Member::new` and `Batch::create`, `start_tests`, `start_landing`, `landed`,
+`settle` for each job after its outcome is recorded, and `close`, which puts the members back when the batch
 did not land. `start_tests` refuses a candidate that lacks a member's sealed head. `start_landing`
 refuses a member that was cancelled, closed or left the queue, or whose approval changed. A cancel
-can still arrive after it, so the landing has to check for one again under the workspace lock, as
+can still arrive after it, so `Worktree::land_batch` checks for one again under the workspace lock, as
 `land_with_deliverables` does for a single job. A folder rename is refused while a record exists.
 
 Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace

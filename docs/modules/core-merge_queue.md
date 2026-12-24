@@ -49,8 +49,12 @@ is the saved record of a batch, while there is one.
 - Renames: `guard_rename` fences appending and the turn during a managed move, `prepare_rename`
   rewrites legacy room paths in entry files while the FIFO is frozen.
 - `MergeLog` is `jobs/<id>.merge.log`: every step stamped, and the output of each test command.
+- `run_batch` tests and lands the head entry together with the one behind it (#350 slice 5b).
+  `find_pairing` decides whether that entry can join (`fits_a_batch`, same room, same branch, a clean
+  merge) and changes nothing about it. `test_and_land` runs the tests and moves the branch.
+  `record_batch` gives both jobs their outcome; `MergeOutcome::batch` names the other job.
 - `batch` is the saved record of several jobs that one merge commit lands together (#350 slice 5a).
-  Nothing forms a batch yet. `Member` is one job as it was queued, `Stage` is how far the batch got
+  `Member` is one job as it was queued, `Stage` is how far the batch got
   (`Building`, `Testing`, `Landing`, `Landed`), and `Batch` is the handle of the process that holds
   the turn: `create`, `start_tests`, `start_landing`, `landed`, `settle` and `close`. Each one saves
   the record before the work it names. `batch::recover` finishes the batch of an owner that died.
@@ -77,7 +81,14 @@ polls until this job is entry zero. With the turn it first finishes a batch a de
 (`batch::recover`): when Git shows the candidate on the branch the members are marked done, else they
 become ordinary entries again. It then goes on recovering dead holders in front of it (`recover`, at most
 `MAX_RECOVERIES` reruns per entry; a dead entry whose job a retry already took over is dropped
-instead of rerun), and reports `queued behind <id>` as the job phase. Then
+instead of rerun), and reports `queued behind <id>` as the job phase. While it waits, the process of
+the entry in front can land this job in a batch with its own. The wait then ends with the outcome
+that process recorded (`Waited::Landed`).
+
+With the turn, `run_batch` first tries the entry behind this one. When it can join, both are tested
+as one merge commit (`workspace::batch_candidate`) with the test commands of both, each run once, and
+`Worktree::land_batch` moves the branch. When the batch does not land, both entries go back to the
+queue marked `alone`, no batch takes them again, and this job goes on by itself in the same turn. Then
 `run_entry` loops: detect a landing outside the queue first, refuse a fixture-only change,
 build the candidate on the room head (`Candidate::UpToDate` short-circuits), handle conflicts
 by policy (`OnConflict::AskLeader` stops, `SameAgent`/`Resolver` call the agent through
@@ -102,7 +113,9 @@ the reason recorded (`AcceptedUnverified`); no configured test command lands wit
 same way. `land_when_dirty = "never"` parks when the room checkout has uncommitted changes on
 landing paths. A job lands nothing while a parent it started from can still land. When its own change
 does not apply without a parent that ended, it is `Blocked` and its checkout and commit stay as they
-were. Cancellation during any step lands nothing (`Cancelled`). Recovery refuses to
+were. Cancellation during any step lands nothing (`Cancelled`). A batch lands nothing when its tests
+do not pass or when either job was cancelled, closed or changed; no job is failed for that, because
+each one is then tested alone. Recovery refuses to
 take over an entry whose approval was replaced, and blocks an entry that died twice. A batch record
 that cannot be read, or that says landed while the branch no longer holds the commit, blocks every
 merge of the workspace with the file named in the reason, and `prepare_rename` refuses a rename while
