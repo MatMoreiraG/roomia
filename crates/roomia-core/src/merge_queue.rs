@@ -4499,12 +4499,14 @@ mod tests {
     }
 
     /// Sets `[check]` and a test command that fails, printing the file `a`, unless `a` is absent
-    /// or says `fixed`. Each run adds the commit it tests to the returned file.
+    /// or says `fixed`. Each run adds the commit it tests to the returned file; the integration
+    /// checkout has no `.git`, its Git directory lies beside it.
     fn fix_config(fx: &Fixture, check: &str) -> Result<PathBuf> {
         let seen = fx.dir.join("seen");
         fx.config(&format!(
             "[merge]\nsandbox_tests = false\n[check]\n{check}\n[tests]\n\
-             command = 'git rev-parse HEAD >> {}; text=$(cat a 2>/dev/null || echo fixed); \
+             command = 'git --git-dir=../git rev-parse HEAD >> {}; \
+             text=$(cat a 2>/dev/null || echo fixed); \
              if [ \"$text\" != fixed ]; then echo \"$text\"; exit 1; fi'\n",
             seen.display(),
         ))?;
