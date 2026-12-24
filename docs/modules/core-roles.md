@@ -113,7 +113,9 @@ The role a call runs with, plus sandbox protection:
 - `trusted: bool`
 - `senior_enabled: bool`
 - `capabilities: Capabilities` — possibly modified (e.g., `delegate = false` for instances).
-- `protection: Protection` — from `audit::Protection::new`.
+- `protection: Protection` — from `audit::Protection::new`. `keep_read_only` adds paths outside the
+  room that the sandbox binds read-only, and the room's `workers` folder is read-only for every role.
+  See [worker-folders](worker-folders.md).
 
 Methods:
 - `preapproves_cargo() -> bool` — senior with workspace scope and unrestricted shell (Claude asks before cargo; senior edits workspace and builds/tests without asking).

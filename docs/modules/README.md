@@ -31,3 +31,4 @@ One short note per module for a maintainer who is new to the project: what it is
 - [core-workspace](core-workspace.md)
 - [plugin-broker](plugin-broker.md)
 - [room-format](room-format.md)
+- [worker-folders](worker-folders.md)

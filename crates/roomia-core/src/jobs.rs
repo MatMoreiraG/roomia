@@ -43,6 +43,7 @@ use crate::{
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
     view::{JobView, Options},
+    worker_folders::WorkerCall,
     workspace::{Parent, SavedStart, SavedWork},
 };
 
@@ -572,6 +573,10 @@ pub(crate) struct Job {
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation: Option<Conversation>,
+    /// The worker login and worker folder of the last attempt (#330). Older jobs have none: they
+    /// ran in the account's own folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker: Option<WorkerCall>,
 }
 
 // C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
@@ -1041,6 +1046,7 @@ impl Job {
             review_reason: None,
             conversation: None,
             conversation_end: None,
+            worker: used_worker(config),
         }
     }
 
@@ -1413,6 +1419,14 @@ fn remember_ahead(ahead: &mut Vec<(String, JobAccess, bool)>, job: &Job) {
 fn starts_isolated(room: &Room, agent: &str, config: &Config, access: Option<&JobAccess>) -> bool {
     access.is_some()
         && crate::adapter::stays_out_of_room_checkout(room, agent, config).unwrap_or(false)
+}
+
+/// What a job records about the worker part of its call: nothing when there is nothing to say.
+fn used_worker(config: &Config) -> Option<WorkerCall> {
+    config
+        .worker
+        .clone()
+        .filter(|worker| worker.record().is_some())
 }
 
 fn session_owner(mut job: Job, cost_account: Option<&str>) -> Job {
@@ -3672,6 +3686,7 @@ impl Jobs {
             review_reason: None,
             conversation: None,
             conversation_end: None,
+            worker: None,
         })?;
         Ok(instruction)
     }
@@ -4475,9 +4490,31 @@ impl Jobs {
                 role: job.role,
                 model: job.model,
                 effort: job.effort,
+                // The session is in the folder the job ran with, also when the worker login was
+                // signed in since.
+                worker: Some(job.worker.unwrap_or_default()),
                 ..Config::default()
             },
         ))
+    }
+
+    /// The worker login folder the CLI saved `session` in, from the newest job that ran it.
+    /// `None` is the account's own folder.
+    pub fn session_login(&self, session: &str) -> Result<Option<PathBuf>> {
+        let mut newest = None;
+        for id in self.ids()? {
+            let Some(job) = self.scanned(&id) else {
+                continue;
+            };
+            if job.session.as_deref() != Some(session) {
+                continue;
+            }
+            let time = job.session_at.or(job.finished).unwrap_or(job.started);
+            if newest.as_ref().is_none_or(|(prev, _)| time > *prev) {
+                newest = Some((time, job.worker.and_then(|worker| worker.login)));
+            }
+        }
+        Ok(newest.and_then(|(_, login)| login))
     }
 
     pub(crate) fn wait_for_workspace(&self, id: &str, holder: &str) -> Result<()> {
@@ -4779,6 +4816,8 @@ impl Jobs {
         if job.agent != agent
             || job.account.as_deref() != Some(account)
             || job.config_dir != config_dir
+            || job.worker.as_ref().and_then(|worker| worker.login.as_deref())
+                != config.worker_login()
         {
             job.session = None;
             job.session_at = None;
@@ -4791,6 +4830,7 @@ impl Jobs {
         job.model = model;
         job.effort = config.effort;
         job.model_row = config.model_row;
+        job.worker = used_worker(config);
         job.estimate = config.estimate;
         job.timeout_seconds = Some(config.timeout.as_secs_f64());
         job.hard_timeout_seconds = Some(config.hard_timeout.as_secs_f64());
@@ -6224,6 +6264,9 @@ impl Jobs {
             }
             if let Some(reason) = &job.outside_plan_reason {
                 result["reason"] = reason.as_str().into();
+            }
+            if let Some(worker) = job.worker.as_ref().and_then(WorkerCall::record) {
+                result["worker"] = worker;
             }
             if result["account"].is_null() && !job.handoff {
                 result["account"] = job.account.as_deref().unwrap_or(&job.agent).into();
@@ -7812,6 +7855,9 @@ impl Jobs {
         }
         if let Some(row) = job.model_row {
             view["model_row"] = json!(row);
+        }
+        if let Some(worker) = job.worker.as_ref().and_then(WorkerCall::record) {
+            view["worker"] = worker;
         }
         if let Some(deviations) = &job.shell_deviations {
             view["shell_deviations"] = json!(deviations);

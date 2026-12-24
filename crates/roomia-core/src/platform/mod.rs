@@ -94,6 +94,7 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".config/opencode",
     ".cache/opencode",
     ".config/roomia/accounts",
+    ".config/roomia/worker-logins",
     ".aws",
     ".azure",
     ".config/gcloud",
@@ -142,6 +143,7 @@ pub(crate) fn is_device(path: &Path) -> bool {
 /// The agents' state folders under XDG folders the user moved: (variable, folder in it).
 const MOVED_STATE: &[(&str, &str)] = &[
     ("XDG_CACHE_HOME", "claude-tmp"),
+    ("XDG_CONFIG_HOME", "roomia/worker-logins"),
     ("XDG_CONFIG_HOME", "cursor"),
     ("XDG_CONFIG_HOME", "Cursor"),
     ("XDG_DATA_HOME", "devin"),
@@ -368,7 +370,9 @@ fn build_vars_in(
 /// `~/.grok/downloads/agent-host-…`; agy keeps its shims in `bin`, `builtin` and
 /// `plugin_cli_shims`; Copilot imports a newer `pkg/*/index.js` and its plugins; Claude its
 /// `local` install and `plugins`; OpenCode installs packages and ripgrep and loads every
-/// `plugin`/`tool` script of its config. Rows are (CLI, state folder, names): the state folder is
+/// `plugin`/`tool` script of its config. In a worker login, Codex reads its global instructions
+/// and command rules, which every later call would follow, so those are files or folders here too
+/// (`worker_folders` makes them). Rows are (CLI, state folder, names): the state folder is
 /// the CLI's own (the first writable one, a second account's included) when empty, every
 /// writable folder when `*`, else the one of that name. A missing name is not bound, so the CLI's
 /// adapter makes empty the ones it loads once present (Copilot's `pkg`, Devin's `plugins_cache`,
@@ -376,6 +380,11 @@ fn build_vars_in(
 const STATE_CODE: &[(&str, &str, &[&str])] = &[
     ("agy", "", &["bin", "builtin", "plugin_cli_shims"]),
     ("claude", "", &["local", "plugins"]),
+    (
+        "codex-worker",
+        "",
+        &["AGENTS.md", "AGENTS.override.md", "rules"],
+    ),
     ("copilot", "", &["installed-plugins", "pkg"]),
     ("cursor", ".cursor", &["extensions"]),
     (
@@ -545,7 +554,7 @@ pub(crate) fn installed_program_mounts(
                 link_refused(above, "the CLI runs code from it")?;
             }
             link_refused(&folder, "the CLI runs code from it")?;
-            if folder.is_dir() {
+            if folder.exists() {
                 pinned.extend(above.map(Path::to_path_buf));
                 read_only.insert(folder);
             }

@@ -51,7 +51,7 @@ pub use claude::{cache_claude_status, read_claude, read_claude_account, read_cla
 pub(crate) use claude::{claude_cache_dir, claude_info, write_claude_cache};
 
 pub use codex::{cache_codex_rates, read_codex, read_codex_account};
-pub(crate) use codex::{codex_sessions, rollouts};
+pub(crate) use codex::{codex_sessions, rollouts, worker_sessions};
 #[cfg(test)]
 pub(crate) use codex::{read_codex_in, write_codex_cache};
 

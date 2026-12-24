@@ -31,6 +31,12 @@ has windows) and merging their errors. `limit_for(window)` finds the limit that 
 narrows multi-family windows (agy's `5 h Claude` and `5 h Gemini`) to the family of the named
 model, falling back to the tightest (lowest remaining) family when the model is unknown.
 
+## The Codex reader and worker logins
+
+Codex writes its quota readings into its session files. Calls with a worker login save theirs in that
+login folder, so the reader looks at the account's own `sessions` folder and at the worker login's,
+and the newest reading wins. See [worker-folders](worker-folders.md).
+
 ## The Devin reader
 
 Devin shows `/usage` only in its interactive screen, so `devin` runs on a pseudo-terminal. It loads

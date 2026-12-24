@@ -12,7 +12,7 @@ use roomia_core::{
         PresetOverrides, RoomPolicy, Runner, check_call_default, effort_above_default,
         model_verdict, timeout_above_role_limit,
     },
-    instances::{self, Instance},
+    instances::{self, Instance, LoginCheck},
     jobs::{self, Conversation, Jobs, ReviewWork, Submission},
     merge_queue,
     prompt_checks::asks_to_run_tests,
@@ -24,6 +24,7 @@ use roomia_core::{
         AboveDefault, AboveModes, ApprovalTimeout, CallDefault, Settings as GeneralSettings,
         SettingsFile,
     },
+    worker_folders::{self, WorkerCall},
     workspace::{self, LeftoverState},
 };
 use serde_json::{Value, json};
@@ -281,6 +282,8 @@ pub struct Options {
     /// Read-only call that keeps its chair for follow-up turns (#249): with `continue` naming
     /// a job it is one turn of that job's open conversation, without it the call opens one.
     pub conversation: bool,
+    /// The worker folder a Claude or Codex call runs with (#330); `None` is `default`.
+    pub worker: Option<String>,
     /// Additional warnings from the caller (such as calling the leader's own account) attached to
     /// the job and its receipt.
     pub extra_warnings: Vec<String>,
@@ -348,6 +351,7 @@ impl DryRun {
                 "effort": attempt.config.effort.map(Effort::name),
                 "read_only": attempt.config.read_only,
                 "fallback_only_on_limit": attempt.limit_only,
+                "worker": attempt.config.worker.as_ref().and_then(WorkerCall::record),
             })).collect::<Vec<_>>(),
             "warnings": warnings,
             "note": "Dry run: no job was created, no agent ran and no quota was spent.",
@@ -524,6 +528,7 @@ impl Attempt {
             "limit_only": self.limit_only,
             "model_warning": self.model_warning,
             "model_row": self.config.model_row,
+            "worker": self.config.worker,
         })
     }
 
@@ -583,6 +588,7 @@ impl Attempt {
                     .unwrap_or_default(),
                 from_saved: value["from_saved"].as_str().map(str::to_owned),
                 model_row: serde_json::from_value(value["model_row"].clone())?,
+                worker: serde_json::from_value(value["worker"].clone())?,
                 ..Config::default()
             },
         })
@@ -815,6 +821,10 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         // With `continue` naming a job this is a follow-up turn on its open conversation: the
         // agent re-runs on the same job record, so no new attempts, role or model choice.
         if let Some(Continue::Job(selector)) = options.continuation.clone() {
+            ensure!(
+                options.worker.is_none(),
+                "a conversation keeps the worker folder it started with; drop worker"
+            );
             if options.dry_run {
                 return cx.jobs.conversation_turn_check(&selector);
             }
@@ -841,7 +851,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     }
     let mut dry = options.dry_run.then(DryRun::default);
     // An invalid continuation still leaves a named target whose policy we can preview.
-    let agents = match choose_agents(&cx, name, &mut options) {
+    let mut agents = match choose_agents(&cx, name, &mut options) {
         Err(error) if name != "auto" && matches!(options.continuation, Some(Continue::Job(_))) => {
             let Some(dry) = dry.as_mut() else {
                 return Err(error);
@@ -851,6 +861,13 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         }
         result => result?,
     };
+    if cx.auto && options.worker.is_some() {
+        agents.retain(|agent| worker_folders::supports(agent.adapter().name()));
+        ensure!(
+            !agents.is_empty(),
+            "worker folders are for Claude and Codex, and neither can take this call"
+        );
+    }
     if options.conversation
         && let Some(primary) = agents.first()
     {
@@ -1356,6 +1373,21 @@ fn plan_attempts(
             call_defaults,
         );
         instance.configure(&mut config);
+        match worker_folders::for_call(
+            instance.adapter(),
+            &config,
+            room,
+            cx.roles.trusted,
+            options.worker.as_deref(),
+            LoginCheck::UseCache,
+        ) {
+            Ok(worker) => config.worker = worker,
+            Err(_) if index != 0 => continue,
+            Err(error) => match dry.as_mut() {
+                Some(dry) => dry.refuse(&error),
+                None => return Err(error),
+            },
+        }
         let mut default = choose_model_row(
             &mut config,
             instance,

@@ -101,6 +101,7 @@ impl Claude {
         if let Some(id) = &session.resume {
             cmd.args(["--resume", id]);
         }
+        cmd.args(self.0.worker_args());
         cmd.args(&self.0.args);
         adapter::add_draft_dir(&mut cmd, room, role);
         self.0.model_arg(&mut cmd, "--model");
@@ -1061,6 +1062,24 @@ mod tests {
             "prompt",
         ];
         assert_eq!(&args[args.len() - expected.len()..], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_options_come_before_the_routing_args() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let config = Config {
+            args: vec!["--routing".into()],
+            worker: Some(crate::worker_folders::WorkerCall {
+                args: vec!["--worker".into()],
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let cmd = Claude(config).headless_cmd(&room, &SessionRun::default(), "prompt", None, true);
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["--worker", "--routing"]));
         Ok(())
     }
 

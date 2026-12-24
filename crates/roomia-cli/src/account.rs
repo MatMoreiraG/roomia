@@ -10,9 +10,12 @@ pub use roomia_core::accounts::{
     AUTH_VARS, Account, all, canonical, conventional_dir, find, preference, raw, store,
 };
 use roomia_core::{
+    adapter::Config,
+    instances::{Agent, LoginCheck, LoginState},
     names::Names,
     room::Room,
     route::{Settings, register_instance, resolve_config_dir},
+    worker_folders::{self, WorkerCall},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -231,23 +234,118 @@ fn confirm(yes: bool) -> Result<()> {
 }
 
 fn login_command(account: &Account, dir: PathBuf) -> Command {
-    let service = account.service.to_uppercase();
-    let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{service}"))
-        .unwrap_or_else(|_| account.service.clone());
+    cli_login(
+        &account.service,
+        Config {
+            config_dir: Some(dir),
+            ..Default::default()
+        },
+    )
+}
+
+/// The login of `service`'s own CLI, in the folder `config` names.
+fn cli_login(service: &str, mut config: Config) -> Command {
+    let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
+        .unwrap_or_else(|_| service.to_owned());
     let mut cmd = Command::new(program);
-    match account.service.as_str() {
+    match service {
         "codex" => cmd.args(codex::account::LOGIN_ARGS),
         // Claude Code and OpenCode.
         _ => cmd.args(["auth", "login"]),
     };
     // Login runs with the directory only; never with a stored secret.
-    roomia_core::adapter::Config {
-        config_dir: Some(dir),
-        env_remove: AUTH_VARS.iter().map(|key| (*key).into()).collect(),
-        ..Default::default()
-    }
-    .env_args(&mut cmd, &account.service);
+    config.env_remove = AUTH_VARS.iter().map(|key| (*key).into()).collect();
+    config.env_args(&mut cmd, service);
     cmd
+}
+
+/// The Claude or Codex account `name`, which may be a built-in agent, by the id its worker login
+/// folder has.
+fn worker_account(name: &str) -> Result<(String, Agent)> {
+    if let Some(account) = find(name)? {
+        ensure!(
+            worker_folders::supports(&account.service),
+            "worker logins are for Claude and Codex accounts, and {name} is a {} account",
+            account.service
+        );
+        return Ok((account.name, Agent::parse(&account.service)?));
+    }
+    let id = Names::load().id(name).to_owned();
+    ensure!(
+        worker_folders::supports(&id),
+        "no Claude or Codex account named {name}"
+    );
+    let agent = Agent::parse(&id)?;
+    Ok((
+        worker_folders::login_account(&id, None).unwrap_or(id),
+        agent,
+    ))
+}
+
+fn worker_state(account: &str, agent: Agent) -> Result<LoginState> {
+    let dir = worker_folders::login_dir(account)?;
+    Ok(agent.login_state_in(&dir, &env::current_dir()?, LoginCheck::ForceRefresh))
+}
+
+/// Run the CLI's own login in the folder that the called agents of account `name` use (#330).
+pub fn worker_login(name: &str) -> Result<()> {
+    let (account, agent) = worker_account(name)?;
+    let dir = worker_folders::login_dir(&account)?;
+    os::fs::create_private_dir(&dir)?;
+    let default = worker_folders::ensure_default()?;
+    println!(
+        "Sign in with account {name}: its called agents will use this login. If the browser is \
+         signed in to another account, copy the URL into a private window."
+    );
+    let config = Config {
+        worker: Some(WorkerCall::login_only(dir)),
+        ..Default::default()
+    };
+    let status = cli_login(agent.name(), config)
+        .status()
+        .with_context(|| format!("could not start the {} CLI", agent.name()))?;
+    ensure!(
+        status.success(),
+        "login did not finish; run `roomia worker login {name}` to retry"
+    );
+    ensure!(
+        worker_state(&account, agent)? == LoginState::LoggedIn,
+        "the {} CLI does not report a login in this folder; run `roomia worker login {name}` to \
+         retry",
+        agent.name()
+    );
+    println!(
+        "Called agents of {name} now use this login and the worker folder {}.",
+        default.display()
+    );
+    Ok(())
+}
+
+/// List the Claude and Codex accounts and whether their worker login is signed in.
+pub fn worker_logins() -> Result<()> {
+    let names = Names::load();
+    let mut seen = Vec::new();
+    for name in ["claude", "codex"].map(str::to_owned).into_iter().chain(
+        all()
+            .into_iter()
+            .filter(|account| worker_folders::supports(&account.service))
+            .map(|account| account.name),
+    ) {
+        let (account, agent) = worker_account(&name)?;
+        if seen.contains(&account) {
+            continue;
+        }
+        let state = match worker_state(&account, agent)? {
+            LoginState::LoggedIn => "signed in".to_owned(),
+            LoginState::LoggedOut => {
+                format!("not signed in, run `roomia worker login {account}`")
+            }
+            LoginState::Unknown => format!("could not ask the {} CLI", agent.name()),
+        };
+        println!("{}: {state}", names.show(&account));
+        seen.push(account);
+    }
+    Ok(())
 }
 
 pub fn login(name: &str) -> Result<()> {
@@ -407,6 +505,12 @@ pub fn remove(name: &str) -> Result<()> {
         )
         && dir.starts_with(&own)
         && dir != own
+    {
+        fs::remove_dir_all(&dir)?;
+    }
+    // A later account of the same name must not find this one's worker login.
+    if let Ok(dir) = worker_folders::login_dir(name)
+        && dir.is_dir()
     {
         fs::remove_dir_all(&dir)?;
     }

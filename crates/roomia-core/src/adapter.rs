@@ -35,6 +35,7 @@ use crate::{
     room::{CostEntry, Room, atomic_write},
     route::Settings,
     vault::Vault,
+    worker_folders::{self, WorkerCall},
     workspace::{self, Access, Workspace, Worktree},
 };
 
@@ -141,8 +142,16 @@ fn resolve_resume_session(
     }
 }
 
+/// Whether `session` was saved under another login folder than the one this call uses, so the CLI
+/// cannot find it.
+fn login_changed(jobs: &Jobs, adapter: &str, config: &Config, session: &str) -> Result<bool> {
+    Ok(worker_folders::supports(adapter)
+        && jobs.session_login(session)?.as_deref() != config.worker_login())
+}
+
 /// Check whether a `continue` call for `adapter` with `config` will start a fresh session because
-/// the target session's last context passed `max_context`.
+/// the target session was saved under another login folder, or because its last context passed
+/// `max_context`.
 pub fn max_context_fresh_warning(
     room: &Room,
     jobs: &Jobs,
@@ -150,12 +159,18 @@ pub fn max_context_fresh_warning(
     config: &Config,
 ) -> Option<String> {
     let options = &config.sessions;
-    if options.continuation == Continue::Latest(false) || options.max_context == 0 {
+    if options.continuation == Continue::Latest(false) {
         return None;
     }
     let costs = room.costs().ok()?;
     let agent = config.agent(adapter);
     let resume = resolve_resume_session(jobs, agent, adapter, config, &costs).ok()??;
+    if login_changed(jobs, adapter, config, &resume).ok()? {
+        return Some(worker_folders::LOGIN_CHANGED.into());
+    }
+    if options.max_context == 0 {
+        return None;
+    }
     let account_dir = config.account_dir(adapter);
     let last_context = costs
         .iter()
@@ -357,6 +372,9 @@ impl Turn {
         if let Some(row) = config.model_row {
             result["model_row"] = json!(row);
         }
+        if let Some(worker) = config.worker.as_ref().and_then(WorkerCall::record) {
+            result["worker"] = worker;
+        }
         if let (Some(result), Value::Object(metrics)) =
             (result.as_object_mut(), json!(self.metrics))
         {
@@ -484,6 +502,9 @@ pub struct Config {
     pub from_saved: Option<String>,
     /// The row of the OpenCode model list this call took because it named no model.
     pub model_row: Option<ModelRow>,
+    /// The worker login and worker folder of a Claude or Codex call (#330). `config_dir` stays
+    /// the account the call counts for.
+    pub worker: Option<WorkerCall>,
 }
 
 /// Which row of an account's default models a call that named no model uses.
@@ -526,6 +547,7 @@ impl Default for Config {
             hidden_account_dirs: Vec::new(),
             from_saved: None,
             model_row: None,
+            worker: None,
         }
     }
 }
@@ -898,6 +920,18 @@ impl Config {
         quota::account_dir(adapter, self.config_dir.as_deref())
     }
 
+    /// The worker login folder the call signs in with, when it uses one.
+    pub fn worker_login(&self) -> Option<&Path> {
+        self.worker.as_ref()?.login.as_deref()
+    }
+
+    /// The CLI options that give the call its worker folder.
+    pub(crate) fn worker_args(&self) -> &[String] {
+        self.worker
+            .as_ref()
+            .map_or(&[], |worker| worker.args.as_slice())
+    }
+
     pub fn matches_account(&self, adapter: &str, job: &jobs::SessionJob) -> bool {
         job.account.as_deref().unwrap_or(adapter) == self.account_name(adapter)
             && job
@@ -914,7 +948,8 @@ impl Config {
                     && entry.agent == adapter)
     }
 
-    pub(crate) fn interactive_session(&self, room: &Room, adapter: &str) -> Option<String> {
+    /// The session `roomia open` resumes for this agent.
+    pub fn interactive_session(&self, room: &Room, adapter: &str) -> Option<String> {
         let agent = self.agent(adapter);
         let session = room.session(agent);
         if self.instance.is_some() && session.is_some() {
@@ -1053,24 +1088,36 @@ impl Config {
         let names: Vec<&str> = names.iter().chain(ROOMIA_VARS).copied().collect();
         // Another account's directory gets none of the provider variables of the session roomia
         // runs in, only what the account sets in `env` below. No directory gets a login from
-        // the session ([`names_a_login`]).
-        let other_account = self.config_dir.as_deref().is_some_and(|dir| {
-            let dir = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
-            quota::primary_dir(adapter).as_deref() != Some(dir.as_path())
-        });
+        // the session ([`names_a_login`]). A worker login is one of its own.
+        let worker = self.worker_login();
+        let other_account = worker.is_some()
+            || self.config_dir.as_deref().is_some_and(|dir| {
+                let dir = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+                quota::primary_dir(adapter).as_deref() != Some(dir.as_path())
+            });
         restrict_env(cmd, if other_account { &[] } else { prefixes }, &names);
         for key in &self.env_remove {
             cmd.env_remove(key);
         }
         for (key, value) in &self.env.0 {
-            cmd.env(key, value);
+            // A token saved for the account's own folder would take the place of the sign-in in
+            // the worker login.
+            if worker.is_none() || !crate::accounts::AUTH_VARS.contains(&key.as_str()) {
+                cmd.env(key, value);
+            }
+        }
+        if worker.is_some() {
+            for key in crate::accounts::AUTH_VARS {
+                cmd.env_remove(key);
+            }
         }
         // A called agent is never the leader `roomia lead` named.
         cmd.env_remove("ROOMIA_LEADER");
-        if self.config_dir.is_none() {
+        let dir = worker.or(self.config_dir.as_deref());
+        if dir.is_none() {
             primary_env(cmd, adapter, quota::session_dir(adapter));
         }
-        if let Some(dir) = &self.config_dir {
+        if let Some(dir) = dir {
             match adapter {
                 "codex" => {
                     cmd.env("CODEX_HOME", dir);
@@ -1671,6 +1718,30 @@ fn call_lock(room: &Room, name: &str, access: Access) -> Result<crate::state::Un
     Ok(crate::state::UnlockOnDrop(lock))
 }
 
+/// What the sandbox binds read-only for the worker part of a call: the global worker folders, and
+/// the user's own CLI folders where the sandbox would otherwise leave them writable, which is
+/// with a worker login in a trusted room whose `[sandbox] home` is `real`. The other modes do
+/// not show those folders.
+fn worker_read_only(
+    adapter: &str,
+    room: &Room,
+    config: &Config,
+    trusted: bool,
+) -> Result<Vec<PathBuf>> {
+    let mut paths: Vec<_> = worker_folders::global_dir().into_iter().collect();
+    if config.worker_login().is_some()
+        && trusted
+        && crate::call_policy::sandbox_home(room.path())?.0 == SandboxHome::Real
+    {
+        paths.extend(
+            [".claude", ".claude.json", ".codex", ".agents"].map(|name| config.home.join(name)),
+        );
+        paths.extend(quota::primary_dir(adapter));
+        paths.extend(config.account_dir(adapter));
+    }
+    Ok(paths)
+}
+
 /// Reads the quota of the call's account.
 fn quota_reader(
     adapter: &str,
@@ -1785,6 +1856,7 @@ fn run_call(
         role.capabilities.restrict_to_read_only();
     }
     config.apply_role(adapter, &role.name, &role.capabilities)?;
+    worker_folders::bind(&mut config, adapter, room, role_policy.trusted)?;
     // A `from_saved` job without saved work is refused before the call waits for a chair:
     // waiting cannot give it saved work, and every chair may be held by finished jobs.
     if let Some(parent) = config.from_saved.as_deref() {
@@ -2003,6 +2075,16 @@ fn run_call(
     {
         bail!("{reason}");
     }
+    let other_login = resume
+        .as_deref()
+        .map(|session| login_changed(&jobs, adapter, &config, session))
+        .transpose()?
+        .unwrap_or(false);
+    anyhow::ensure!(
+        !(other_login && (resolving || revising)),
+        "the session of this job was saved under another login folder of its account, and its CLI \
+         cannot resume it from this one"
+    );
     let worktree = conflict_checkout.as_ref().or(worktree.as_ref());
     let isolated_room = if let Some(worktree) = worktree {
         role.protection.use_worktree(worktree);
@@ -2051,26 +2133,32 @@ fn run_call(
         ));
     }
     let last_context = previous().find_map(|entry| entry.metrics.context_end);
-    if options.max_context > 0 && last_context.is_some_and(|size| size > options.max_context) {
+    let mut fresh_warning = None;
+    if other_login {
+        fresh_warning = Some(worker_folders::LOGIN_CHANGED.to_owned());
+    } else if options.max_context > 0 && last_context.is_some_and(|size| size > options.max_context)
+    {
         let compact_available = options.on_max_context == OnMaxContext::Compact
             && can_compact(room, adapter, options.max_context, &config);
         if let Some(fresh) = check_max_context(last_context, options, compact_available) {
-            let warning = fresh.warning();
-            note = Some(note.map_or_else(|| warning.clone(), |note| format!("{note} {warning}")));
             jobs.record_fresh_session(&job, fresh.fresh)?;
-            jobs.append_warning(&job, warning)?;
-            if let Some((id, previous_session)) =
-                previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
-            {
-                let summary = jobs.previous_task(id, previous_session)?;
-                prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
-            }
+            fresh_warning = Some(fresh.warning());
         } else {
             session.compact = Some(options.max_context);
             session.resume.clone_from(&resume);
         }
     } else {
         session.resume.clone_from(&resume);
+    }
+    if let Some(warning) = fresh_warning {
+        note = Some(note.map_or_else(|| warning.clone(), |note| format!("{note} {warning}")));
+        jobs.append_warning(&job, warning)?;
+        if let Some((id, previous_session)) =
+            previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
+        {
+            let summary = jobs.previous_task(id, previous_session)?;
+            prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
+        }
     }
     let marker = room.path().join(format!(".{agent}.interrupted"));
     let interrupted = read_interrupted(&marker)?;
@@ -2179,6 +2267,19 @@ fn run_call(
         ));
     }
     jobs::update_cli(|cli| *cli = Default::default());
+    if scope == roles::EditScope::Workspace || role.capabilities.room_writes {
+        role.protection.reserve_worker_folders()?;
+    }
+    role.protection
+        .keep_read_only(worker_read_only(adapter, room, &config, role.trusted)?);
+    // Only the CLI needs the options of the worker folder, built for the checkout it runs in.
+    let mut call_config = config.clone();
+    worker_folders::prepare(
+        &mut call_config,
+        adapter,
+        &run_room.workspace(),
+        role.trusted,
+    )?;
     let before = Audit::capture(&role)?;
     let read_only_call = (!writes_workspace)
         .then(|| workspace::ReadOnlyCall::start(room))
@@ -2200,7 +2301,7 @@ fn run_call(
             quota.as_ref(),
             quota_checked_at,
         );
-        run(run_room, &config, &role, &mut session, &prompt)
+        run(run_room, &call_config, &role, &mut session, &prompt)
             .map_err(|error| explain_timeout(agent, error))
     };
     let seconds = started.elapsed().as_secs_f64();
@@ -2607,6 +2708,8 @@ fn fix_call(
         config.args.clear();
     }
     config.apply_role(adapter, &role.name, &role.capabilities)?;
+    worker_folders::bind(&mut config, adapter, room, role.trusted)?;
+    worker_folders::prepare(&mut config, adapter, &worktree.path, role.trusted)?;
     let agent = config.agent(adapter);
     // Shared: the fix rounds of other jobs resume other sessions and run side by side, while a
     // call that continues a stored session of this agent could pick this one.
@@ -2625,6 +2728,8 @@ fn fix_call(
                 .or_else(|| entry.job.is_none().then(|| entry.usage()))
         });
     role.protection.use_worktree(&worktree);
+    role.protection
+        .keep_read_only(worker_read_only(adapter, room, &config, role.trusted)?);
     let run_room = room.in_worktree(&worktree.path);
     let vault = Vault::at(room.path(), &room.workspace()).fenced(room.fence());
     let call = FixCall {
@@ -3017,6 +3122,11 @@ pub(crate) fn role_command_with(
             .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
     );
     hide.extend(config.hidden_account_dirs.iter().cloned());
+    let worker_login = config.worker_login();
+    if worker_login.is_some() && agent == "codex" {
+        // Codex reads the user's own skills from here, whatever its home folder is.
+        hide.push(".agents/skills".into());
+    }
     config.env_args(&mut cmd, agent);
     if let Some(id) = jobs::current_id() {
         cmd.env("ROOMIA_JOB", id)
@@ -3078,7 +3188,11 @@ pub(crate) fn role_command_with(
             hooks: Some(&hooks),
             native: !matches!(agent, "opencode" | "copilot" | "cursor" | "devin" | "local"),
             keyring,
-            cli: Some(agent),
+            cli: Some(if worker_login.is_some() && agent == "codex" {
+                "codex-worker"
+            } else {
+                agent
+            }),
         },
         sandbox,
         HomeMounts {
@@ -3087,10 +3201,10 @@ pub(crate) fn role_command_with(
             hide: &hide,
         },
         move || {
-            let mut dirs = match &config.config_dir {
+            let mut dirs = match worker_login.or(config.config_dir.as_deref()) {
                 // OpenCode's account keeps its XDG folders below it (see `env_args`).
                 Some(dir) if agent == "opencode" => crate::adapters::opencode::account_state(dir)?,
-                Some(dir) => vec![dir.clone()],
+                Some(dir) => vec![dir.to_owned()],
                 None => writable()?,
             };
             for dir in additional_writable()? {
@@ -5891,6 +6005,109 @@ mod tests {
             json!({"last_context": 121_425, "max_context": 120_000})
         );
         assert_eq!(record["warnings"], json!([preflight_warning]));
+        Ok(())
+    }
+
+    fn worker_config(login: &Path) -> Config {
+        Config {
+            worker: Some(WorkerCall {
+                login: Some(login.to_owned()),
+                args: vec!["--worker-option".into()],
+                ..WorkerCall::default()
+            }),
+            ..Config::default()
+        }
+    }
+
+    /// #330: the worker login takes the place of the account's folder and of its saved token.
+    #[test]
+    fn a_worker_login_replaces_the_account_folder_and_its_token() {
+        for (adapter, variable) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
+            let config = Config {
+                config_dir: Some("/accounts/two".into()),
+                env: SecretEnv(vec![
+                    ("CLAUDE_CODE_OAUTH_TOKEN".into(), "saved".into()),
+                    ("OPENAI_API_KEY".into(), "saved".into()),
+                    ("OTHER".into(), "kept".into()),
+                ]),
+                ..worker_config(Path::new("/logins/two"))
+            };
+            let mut cmd = Command::new(adapter);
+            config.env_args(&mut cmd, adapter);
+            let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            let value = |name: &str| env.get(OsStr::new(name)).copied().flatten();
+            assert_eq!(value(variable), Some(OsStr::new("/logins/two")));
+            assert_eq!(value("CLAUDE_CODE_OAUTH_TOKEN"), None);
+            assert_eq!(value("OPENAI_API_KEY"), None);
+            assert_eq!(value("OTHER"), Some(OsStr::new("kept")));
+            assert_eq!(
+                config.account_dir(adapter),
+                Some(PathBuf::from("/accounts/two"))
+            );
+        }
+    }
+
+    /// #330: a session saved under one login folder is not resumed from another, in either
+    /// direction, and the job says so.
+    #[test]
+    fn a_session_of_another_login_folder_starts_fresh() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = |worker: bool, continuation: Continue| Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            sessions: SessionOptions {
+                continuation,
+                max_context: 0,
+                ..SessionOptions::default()
+            },
+            ..if worker {
+                worker_config(Path::new("/logins/codex"))
+            } else {
+                Config::default()
+            }
+        };
+        let run = |config: &Config, id: &str| -> Result<(Option<String>, String)> {
+            let mut seen = (None, String::new());
+            call("codex", &room, config, "Task", |_, _, _, session, prompt| {
+                seen = (session.resume.clone(), prompt.to_owned());
+                turn(Some(id), Some("Reply"), Usage::default())
+            })?;
+            Ok(seen)
+        };
+        let newest = || -> Result<String> {
+            room.costs()?
+                .into_iter()
+                .next_back()
+                .and_then(|entry| entry.job)
+                .context("job id")
+        };
+
+        run(&config(false, Continue::Latest(false)), "old-1")?;
+        let changed = config(true, Continue::Job(newest()?));
+        assert_eq!(
+            max_context_fresh_warning(&room, &jobs, "codex", &changed).as_deref(),
+            Some(worker_folders::LOGIN_CHANGED)
+        );
+        let (resume, prompt) = run(&changed, "new-1")?;
+        assert_eq!(resume, None);
+        assert!(prompt.contains("Previous task\nTask"), "{prompt}");
+        let result = jobs.result(&format!("id {}", newest()?))?;
+        assert_eq!(result["warnings"], json!([worker_folders::LOGIN_CHANGED]));
+        assert_eq!(result["worker"]["login"], "worker");
+
+        // The same login folder resumes it.
+        let same = config(true, Continue::Job(newest()?));
+        assert_eq!(
+            max_context_fresh_warning(&room, &jobs, "codex", &same),
+            None
+        );
+        assert_eq!(run(&same, "new-1")?.0.as_deref(), Some("new-1"));
+
+        // Back in the account's own folder, it is out of reach again.
+        let back = config(false, Continue::Job(newest()?));
+        assert_eq!(run(&back, "old-2")?.0, None);
         Ok(())
     }
 

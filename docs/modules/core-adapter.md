@@ -73,6 +73,11 @@ out or a limit stopped it, saves the session id as soon as the CLI reports it
 (`SessionRun::set_observed`), seals the worktree, and returns the turn with
 the sealed head so `call` can queue the merge.
 
+For Claude and Codex, `Config::worker` holds the worker login and worker folder of the call. When the
+login is in use, `env_args` points the CLI at it instead of the account's folder, `run_call` binds the
+worker folders read-only, and a session saved under another login folder starts fresh with a warning.
+See [worker-folders](worker-folders.md).
+
 ## What it refuses, and why
 
 A called agent is never the leader `roomia lead` named (`ROOMIA_LEADER` is removed from the
