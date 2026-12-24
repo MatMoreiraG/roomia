@@ -256,7 +256,7 @@ fn queued_path(dir: &Path, pid: u32) -> PathBuf {
 }
 
 /// When a waiter arrived; a lower number is older.
-fn arrival_now() -> u64 {
+pub fn arrival_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -360,7 +360,8 @@ fn would_delay(
 }
 
 /// Why a gate that yields and arrived at `arrived` must wait for others: first a waiting gate
-/// that does not yield, then the yielding ones that arrived before it.
+/// that does not yield, then the yielding ones that arrived before it. Marks that cannot be
+/// scanned count as none, so the caller still records what it admits.
 fn turn_refusal(
     gate: &Gate,
     snapshot: Option<&Snapshot>,
@@ -368,7 +369,7 @@ fn turn_refusal(
     cost: &Cost,
     running: usize,
     arrived: u64,
-) -> io::Result<Option<String>> {
+) -> Option<String> {
     let delays = |ahead_mb, ahead_slots| {
         would_delay(
             ahead_mb,
@@ -381,36 +382,36 @@ fn turn_refusal(
             gate.max_parallel,
         )
     };
-    let merge_mb = live_marks(&gate.dir, WAITING, birth)?
+    let merge_mb = live_marks(&gate.dir, WAITING, birth)
+        .unwrap_or_default()
         .iter()
         .map(|mark| mark.peak_mb)
         .max();
     if let Some(peak_mb) = merge_mb
         && delays(peak_mb, 1)
     {
-        return Ok(Some(
-            "waiting for the merge gate, which is waiting to start".to_owned(),
-        ));
+        return Some("waiting for the merge gate, which is waiting to start".to_owned());
     }
     let me = (arrived, std::process::id());
-    let older: Vec<u64> = live_marks(&gate.dir, QUEUED, birth)?
+    let older: Vec<u64> = live_marks(&gate.dir, QUEUED, birth)
+        .unwrap_or_default()
         .iter()
         .filter(|mark| mark.arrived.is_some_and(|then| (then, mark.pid) < me))
         .map(|mark| mark.peak_mb)
         .collect();
     if older.is_empty() {
-        return Ok(None);
+        return None;
     }
     let ahead_mb = older
         .iter()
         .fold(merge_mb.unwrap_or(0), |sum, mb| sum.saturating_add(*mb));
     let ahead_slots = older.len() + usize::from(merge_mb.is_some());
-    Ok(delays(ahead_mb, ahead_slots).then(|| {
+    delays(ahead_mb, ahead_slots).then(|| {
         format!(
             "waiting for its turn: {} older job gates wait to start",
             older.len()
         )
-    }))
+    })
 }
 
 /// The sum and count of live ledger entries. Entries for dead or reused pids are deleted.
@@ -513,19 +514,20 @@ fn try_admit(
     {
         Some(reason)
     } else if *yields {
-        turn_refusal(gate, snapshot, reserved_mb, cost, running, arrived)?
+        turn_refusal(gate, snapshot, reserved_mb, cost, running, arrived)
     } else {
         None
     };
     let pid = std::process::id();
     if let Some(reason) = refusal {
         let record = own_record(cost.peak_mb);
-        if *yields {
+        // Best effort: an error here would read as an unusable ledger and admit the gate.
+        let _ = if *yields {
             let record = format!("{} {arrived}\n", record.trim_end());
-            fs::write(queued_path(dir, pid), record)?;
+            fs::write(queued_path(dir, pid), record)
         } else {
-            fs::write(mark_path(dir, pid), record)?;
-        }
+            fs::write(mark_path(dir, pid), record)
+        };
         return Ok(Err(reason));
     }
     let path = dir.join(pid.to_string());
@@ -542,8 +544,9 @@ fn try_admit(
 /// memory. The caller picks the cost: [`default_cost`] of [`command_language`], or what the room
 /// learned (`admission_costs::cost_for`).
 ///
-/// Gates that yield are admitted in the order they called this: a younger one starts first only
-/// when it and every older waiter fit together.
+/// Gates that yield are admitted in the order of `arrived` ([`arrival_now`], taken once per run
+/// so its later commands keep the run's place): a younger one starts first only when it and
+/// every older waiter fit together.
 ///
 /// Each refusal is passed to `waiting` (the job phase); the wait between asks doubles from
 /// `backoff.0` up to `backoff.1`. `cancelled` is checked while waiting. A host without a
@@ -551,6 +554,7 @@ fn try_admit(
 pub fn acquire(
     gate: &Gate,
     cost: &Cost,
+    arrived: u64,
     snapshot: impl Fn() -> io::Result<Snapshot>,
     waiting: impl Fn(&str),
     cancelled: impl Fn() -> bool,
@@ -561,7 +565,6 @@ pub fn acquire(
     let _place = gate.yields.then(|| Reservation {
         path: queued_path(&gate.dir, std::process::id()),
     });
-    let arrived = arrival_now();
     let mut delay = backoff.0;
     loop {
         if cancelled() {
@@ -951,6 +954,7 @@ mod tests {
         let admission = acquire(
             &check,
             &default_cost("rust"),
+            arrival_now(),
             roomy,
             |_| {
                 let text = fs::read_to_string(&own).unwrap();
@@ -1032,6 +1036,7 @@ mod tests {
             let admission = acquire(
                 &merge,
                 &default_cost("rust"),
+                arrival_now(),
                 roomy,
                 |_| {
                     marked.lock().unwrap().push(fs::read_to_string(&mark).ok());
@@ -1098,6 +1103,29 @@ mod tests {
         assert!(waiting_guard(&check_gate(dir.path())).is_none());
     }
 
+    /// A folder where the mark would be written makes the write fail; the gate stays refused.
+    #[test]
+    fn a_refusal_stands_when_its_mark_cannot_be_written() {
+        for yields in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let gate = Gate {
+                yields,
+                ..gate(dir.path())
+            };
+            let (child, _entry) = other_gate(&gate, 4096);
+            let pid = std::process::id();
+            fs::create_dir(if yields {
+                queued_path(&gate.dir, pid)
+            } else {
+                mark_path(&gate.dir, pid)
+            })
+            .unwrap();
+            let asked = try_admit(&gate, Some(&roomy().unwrap()), &default_cost("rust"), 100);
+            end(child);
+            assert!(matches!(asked, Ok(Err(_))), "{asked:?}");
+        }
+    }
+
     /// A live process other than the test, to own a ledger entry.
     fn other_gate(gate: &Gate, reserved_mb: u64) -> (Child, PathBuf) {
         let child = Command::new("sleep").arg("30").spawn().unwrap();
@@ -1129,6 +1157,7 @@ mod tests {
         let admission = acquire(
             &gate,
             &default_cost("rust"),
+            arrival_now(),
             roomy,
             |reason| waits.lock().unwrap().push(reason.to_owned()),
             || false,
@@ -1207,6 +1236,7 @@ mod tests {
         let admission = acquire(
             &gate,
             &default_cost("rust"),
+            arrival_now(),
             roomy,
             |reason| waits.lock().unwrap().push(reason.to_owned()),
             || false,
@@ -1231,7 +1261,15 @@ mod tests {
         let (mut child, entry) = other_gate(&gate, 100_000);
         child.kill().unwrap();
         child.wait().unwrap();
-        let admission = acquire(&gate, &default_cost("rust"), roomy, |_| {}, || false, FAST);
+        let admission = acquire(
+            &gate,
+            &default_cost("rust"),
+            arrival_now(),
+            roomy,
+            |_| {},
+            || false,
+            FAST,
+        );
         assert!(matches!(admission, Admission::Admitted(Some(_))));
         assert!(!entry.exists());
     }
@@ -1245,6 +1283,7 @@ mod tests {
         let admission = acquire(
             &gate,
             &default_cost("rust"),
+            arrival_now(),
             roomy,
             |_| {},
             || asked.fetch_add(1, Ordering::SeqCst) >= 5,
@@ -1265,6 +1304,7 @@ mod tests {
         let admission = acquire(
             &gate,
             &default_cost("rust"),
+            arrival_now(),
             unreadable,
             |_| {},
             || false,

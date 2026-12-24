@@ -10,6 +10,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -123,13 +124,29 @@ pub(crate) fn run_outcome(
             .map(|wrap| wrap as &dyn Fn(Command) -> Command),
         &cancelled,
         |_| {},
-        waiting_phase(room, crate::jobs::current_id()),
+        waiting_phase(
+            room,
+            phase_job(room, crate::jobs::current_id(), |name| std::env::var_os(name)),
+        ),
     );
     if cancelled() {
         outcome.state = TestState::Unverified;
         outcome.reason = Some("cancelled during the check".into());
     }
     outcome
+}
+
+/// The job whose phase shows the check's wait: the one this thread runs, else (`roomia check`
+/// in a process of its own) the one `ROOMIA_JOB` names, when `ROOMIA_JOB_ROOM` is this room.
+fn phase_job(
+    room: &Room,
+    current: Option<String>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Option<String> {
+    current.or_else(|| {
+        let job = env("ROOMIA_JOB")?.into_string().ok()?;
+        (Path::new(&env("ROOMIA_JOB_ROOM")?) == room.path()).then_some(job)
+    })
 }
 
 /// Shows why a command of the check waits to start as the phase of `job`, as the merge gate
@@ -1361,6 +1378,29 @@ mod tests {
         waiting_phase(&room, Some("abcde".into()))(reason);
         let job: Value = serde_json::from_slice(&std::fs::read(record.join("abcde.json"))?)?;
         assert_eq!(job["phase"], reason);
+        Ok(())
+    }
+
+    /// `roomia check` has no job on its thread, so the job comes from the call's variables.
+    #[test]
+    fn a_check_outside_the_job_process_takes_the_job_from_its_environment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let env = |job_room: PathBuf| {
+            move |name: &str| match name {
+                "ROOMIA_JOB" => Some(OsString::from("abcde")),
+                "ROOMIA_JOB_ROOM" => Some(job_room.clone().into_os_string()),
+                _ => None,
+            }
+        };
+        let own = env(room.path().to_owned());
+        assert_eq!(phase_job(&room, None, &own).as_deref(), Some("abcde"));
+        assert_eq!(
+            phase_job(&room, Some("fghij".into()), &own).as_deref(),
+            Some("fghij")
+        );
+        assert_eq!(phase_job(&room, None, env(dir.path().join("other"))), None);
+        assert_eq!(phase_job(&room, None, |_| None), None);
         Ok(())
     }
 

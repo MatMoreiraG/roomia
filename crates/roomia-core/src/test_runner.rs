@@ -1104,6 +1104,8 @@ pub(crate) fn run_with_progress(
         return TestOutcome::unverified("no test command configured or detected");
     }
 
+    // One place in the admission queue for the whole run, not one per command.
+    let arrived = admission::arrival_now();
     let commands: Vec<TestCommandOutcome> = cmds
         .iter()
         .take_while(|_| !cancelled())
@@ -1113,6 +1115,7 @@ pub(crate) fn run_with_progress(
                 Some(gate) => match admission::acquire(
                     gate,
                     &command_cost(checkout, cmd, opts, gate),
+                    arrived,
                     admission::Snapshot::read,
                     &waiting,
                     &cancelled,
@@ -2043,6 +2046,52 @@ mod tests {
         assert_eq!(outcome.state, TestState::Unverified);
         assert!(outcome.commands.is_empty());
         assert!(!mark.exists());
+        Ok(())
+    }
+
+    /// Another gate holds the only slot before each command, so both commands queue.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_keeps_its_admission_place_across_commands() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gate = admission::Gate {
+            dir: dir.path().join("admission"),
+            policy: admission::Policy::default(),
+            max_parallel: 1,
+            yields: true,
+        };
+        fs::create_dir_all(&gate.dir)?;
+        let mut holder = Command::new("sleep").arg("30").spawn()?;
+        let entry = gate.dir.join(holder.id().to_string());
+        let queued = gate.dir.join(format!("{}.queued", std::process::id()));
+        let hold = || fs::write(&entry, "1 0\n").unwrap();
+        let places = std::cell::RefCell::new(Vec::new());
+        let mut options = opts(Duration::from_secs(5), false, 40);
+        options.admission = Some(gate);
+        hold();
+
+        let outcome = run_with_progress(
+            dir.path(),
+            &[cmd("", "true"), cmd("", "true")],
+            &options,
+            None,
+            || false,
+            |_| hold(),
+            |_| {
+                let mark = fs::read_to_string(&queued).unwrap();
+                let arrived = mark.split_whitespace().nth(3).map(str::to_owned);
+                places.borrow_mut().push(arrived);
+                fs::remove_file(&entry).unwrap();
+            },
+        );
+        holder.kill()?;
+        holder.wait()?;
+
+        assert_eq!(outcome.state, TestState::Passed);
+        let places = places.borrow();
+        assert_eq!(places.len(), 2);
+        assert!(places[0].is_some());
+        assert_eq!(places[0], places[1]);
         Ok(())
     }
 
