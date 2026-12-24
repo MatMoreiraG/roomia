@@ -814,6 +814,7 @@ pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[&str], names: &[&str])
 pub(crate) fn restrict_for(cmd: &mut Command, adapter: &str) {
     let (prefixes, names) = adapter_env_allow(adapter);
     restrict_env(cmd, prefixes, names);
+    cmd.env_remove(crate::wake_opencode::PASSWORD_ENV);
 }
 
 /// Whether `a` and `b` name the same variable. Windows ignores case in variable names (its own
@@ -1113,6 +1114,8 @@ impl Config {
         }
         // A called agent is never the leader `roomia lead` named.
         cmd.env_remove("ROOMIA_LEADER");
+        // Nor does it get the password of an OpenCode leader's private server.
+        cmd.env_remove(crate::wake_opencode::PASSWORD_ENV);
         let dir = worker.or(self.config_dir.as_deref());
         if dir.is_none() {
             primary_env(cmd, adapter, quota::session_dir(adapter));
@@ -6126,10 +6129,16 @@ mod tests {
         };
         let run = |config: &Config, id: &str| -> Result<(Option<String>, String)> {
             let mut seen = (None, String::new());
-            call("codex", &room, config, "Task", |_, _, _, session, prompt| {
-                seen = (session.resume.clone(), prompt.to_owned());
-                turn(Some(id), Some("Reply"), Usage::default())
-            })?;
+            call(
+                "codex",
+                &room,
+                config,
+                "Task",
+                |_, _, _, session, prompt| {
+                    seen = (session.resume.clone(), prompt.to_owned());
+                    turn(Some(id), Some("Reply"), Usage::default())
+                },
+            )?;
             Ok(seen)
         };
         let newest = || -> Result<String> {

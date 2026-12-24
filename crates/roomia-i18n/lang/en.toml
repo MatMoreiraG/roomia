@@ -96,6 +96,7 @@
 "center.wake_failed" = "wake failed"
 "center.wake_failed_tip" = "Mail is waiting and the leader could not be woken: {reason}"
 "center.wake_pending" = "wake pending"
+"center.wake_unavailable" = "wake unavailable"
 "center.yes" = "yes"
 "chat.activity.denied" = "Denied: {command}"
 "chat.activity.failed" = "Failed: {verb} {text}"

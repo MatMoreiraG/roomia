@@ -169,6 +169,9 @@ mod words {
     pub fn wake_failed() -> &'static str {
         t("center.wake_failed", "wake failed")
     }
+    pub fn wake_unavailable() -> &'static str {
+        t("center.wake_unavailable", "wake unavailable")
+    }
     pub fn wake_failed_tip(reason: &str) -> String {
         t(
             "center.wake_failed_tip",
@@ -845,7 +848,9 @@ impl RoomiaApp {
                             if let Some(pane) = this.leaders.get_mut(&room) {
                                 pane.wake_generation = None;
                                 pane.wake_pending = false;
+                                pane.wake_unavailable = None;
                             }
+                            this.wake.set_opencode(&room, None);
                             this.center.close_prompt = None;
                             this.close_pane(&room, window, cx);
                         }
@@ -2015,24 +2020,35 @@ impl RoomiaApp {
                                 c.muted.alpha(theme.opacity.pill_soft),
                             ))
                         })
-                        .when_some(pane.wake_failure.as_deref(), |el, reason| {
-                            let id = format!("wake-failed-{}", selected.display());
-                            el.child(
-                                pill(
-                                    &theme,
-                                    words::wake_failed(),
-                                    c.bad,
-                                    c.bad.alpha(theme.opacity.pill_soft),
+                        .when_some(
+                            match (&pane.wake_unavailable, &pane.wake_failure) {
+                                (Some(reason), _) => {
+                                    Some((words::wake_unavailable(), reason.clone()))
+                                }
+                                (None, Some(reason)) => {
+                                    Some((words::wake_failed(), words::wake_failed_tip(reason)))
+                                }
+                                (None, None) => None,
+                            },
+                            |el, (label, tip)| {
+                                let id = format!("wake-failed-{}", selected.display());
+                                el.child(
+                                    pill(
+                                        &theme,
+                                        label,
+                                        c.bad,
+                                        c.bad.alpha(theme.opacity.pill_soft),
+                                    )
+                                    .id(SharedString::from(id))
+                                    .tooltip(wrapped_tip(
+                                        tip.into(),
+                                        theme.clone(),
+                                        self.fonts.ui.clone(),
+                                        s.chair_tooltip_width,
+                                    )),
                                 )
-                                .id(SharedString::from(id))
-                                .tooltip(wrapped_tip(
-                                    words::wake_failed_tip(reason).into(),
-                                    theme.clone(),
-                                    self.fonts.ui.clone(),
-                                    s.chair_tooltip_width,
-                                )),
-                            )
-                        })
+                            },
+                        )
                 } else if elsewhere {
                     el.child(pill(
                         &theme,

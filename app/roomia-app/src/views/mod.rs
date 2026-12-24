@@ -992,7 +992,7 @@ impl RoomiaApp {
                     continue;
                 }
                 let wake_bg = wake.clone();
-                let (next_stamp, next_checked, registered, pending, failures) = cx
+                let (next_stamp, next_checked, registered, pending, unavailable, failures) = cx
                     .background_executor()
                     .spawn(async move {
                         let leaders_dir = leaders::directory().ok();
@@ -1009,6 +1009,7 @@ impl RoomiaApp {
 
                         let mut newly_registered = Vec::new();
                         let mut pending_panes = Vec::new();
+                        let mut unavailable_panes = Vec::new();
                         let mut tick_rooms = Vec::new();
                         let mut shown_failures = Vec::new();
                         for (room, pid, current_generation, was_pending, shown) in panes {
@@ -1045,6 +1046,9 @@ impl RoomiaApp {
                                                 pending_panes.push((room.clone(), pid));
                                             }
                                         }
+                                        Ok(crate::state::wake::BindState::Unavailable(reason)) => {
+                                            unavailable_panes.push((room.clone(), pid, reason));
+                                        }
                                         Ok(crate::state::wake::BindState::Keep) => {}
                                         Err(error) => {
                                             eprintln!(
@@ -1078,19 +1082,27 @@ impl RoomiaApp {
                             checked_panes,
                             newly_registered,
                             pending_panes,
+                            unavailable_panes,
                             changed_failures,
                         )
                     })
                     .await;
                 last_leaders_stamp = next_stamp;
                 checked_panes = next_checked;
-                if !registered.is_empty() || !pending.is_empty() || !failures.is_empty() {
+                if !registered.is_empty()
+                    || !pending.is_empty()
+                    || !unavailable.is_empty()
+                    || !failures.is_empty()
+                {
                     let alive = this.update(cx, |app, cx| {
                         for (room, pid, generation) in registered {
                             app.apply_wake_generation(&room, pid, generation, cx);
                         }
                         for (room, pid) in pending {
                             app.mark_wake_pending(&room, pid, cx);
+                        }
+                        for (room, pid, reason) in unavailable {
+                            app.mark_wake_unavailable(&room, pid, reason, cx);
                         }
                         for (room, pid, failure) in failures {
                             app.set_wake_failure(&room, pid, failure, cx);

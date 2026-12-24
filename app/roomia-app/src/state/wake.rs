@@ -3,8 +3,8 @@
 //! Owns one `Watcher` per room that has a live leader pane in this window, loads persisted state
 //! with `Watcher::load`, registers a leader only once its `leaders::Record` carries an exact
 //! provider session id (using `Registry::highest_generation + 1` as the monotonic launch
-//! generation, an empty endpoint and a Codex leader's `CODEX_HOME`), revokes by generation on every exit/close path, ticks with
-//! the app's transport set (`CodexTransport` wired; other programs still unanswered), and
+//! generation, the app-owned OpenCode endpoint and a Codex leader's `CODEX_HOME`), revokes by
+//! generation on every exit/close path, ticks with the app's Codex and OpenCode transports, and
 //! reconciles persisted registrations against `leaders::running_for` on app start.
 //!
 //! A Codex leader has no session id at launch: `roomia lead` cannot pick one for a new session.
@@ -19,7 +19,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
 
@@ -34,9 +34,10 @@ use roomia_core::{
         Registry, Transport, Transports, Watcher,
     },
     wake_codex::{self, CodexTransport},
+    wake_opencode::OpenCodeTransport,
 };
 
-use super::existing;
+use super::{existing, leader::OpenCodeWake};
 
 /// Empty wake transport table kept for tests: no client process is started.
 #[cfg(test)]
@@ -50,17 +51,79 @@ impl Transports for EmptyTransports {
     }
 }
 
-/// The app's wake transport set: Codex deliveries run `codex queue` through
-/// [`CodexTransport`]; programs without a wired adapter stay unanswered until their slice lands.
-#[derive(Default)]
+/// The OpenCode server of each room's leader, as of its last launch from this window. The passwords
+/// exist only here and in the environments of the leader's own processes. It has a lock of its
+/// own, held only for a lookup, so the UI thread never waits for a delivery (which holds the
+/// host's lock) and a late revocation of the former leader cannot drop the next one's entry.
+#[derive(Clone, Default)]
+struct OpenCodeServers(Arc<Mutex<HashMap<PathBuf, OpenCodeWake>>>);
+
+impl OpenCodeServers {
+    fn lock(&self) -> MutexGuard<'_, HashMap<PathBuf, OpenCodeWake>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn get(&self, room: &Path) -> Option<OpenCodeWake> {
+        self.lock().get(room).cloned()
+    }
+
+    fn set(&self, room: &Path, server: Option<OpenCodeWake>) {
+        match server {
+            Some(server) => self.lock().insert(room.to_path_buf(), server),
+            None => self.lock().remove(room),
+        };
+    }
+
+    /// Whether the leader of `room` still waits for its session id or runs without the server;
+    /// `None` when this window started no OpenCode leader there.
+    fn wait_state(&self, room: &Path) -> Option<BindState> {
+        let server = self.get(room)?;
+        Some(match std::fs::read_to_string(&server.status) {
+            Ok(reason) if !reason.trim().is_empty() => {
+                BindState::Unavailable(reason.trim().to_owned())
+            }
+            Ok(_) => BindState::Pending,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BindState::Pending,
+            Err(error) => BindState::Unavailable(format!(
+                "OpenCode wake unavailable: could not read the server status: {error}"
+            )),
+        })
+    }
+}
+
+/// Posts to the server the registered leader was started with, and to no other endpoint.
+struct AppOpenCodeTransport(OpenCodeServers);
+
+impl Transport for AppOpenCodeTransport {
+    fn deliver(
+        &self,
+        registration: &Registration,
+        delivery_id: &str,
+        text: &str,
+    ) -> std::result::Result<wake::Accepted, wake::Error> {
+        let server = self
+            .0
+            .get(&registration.room)
+            .filter(|server| server.endpoint == registration.endpoint)
+            .ok_or_else(|| {
+                wake::Error::Permanent("the leader's OpenCode server was not started here".into())
+            })?;
+        OpenCodeTransport::with_password(server.password).deliver(registration, delivery_id, text)
+    }
+}
+
+/// The app's wake transport set: Codex deliveries run `codex queue`; OpenCode deliveries post to
+/// the launch's private loopback server with its in-memory password.
 pub struct AppTransports {
     codex: CodexTransport,
+    opencode: AppOpenCodeTransport,
 }
 
 impl Transports for AppTransports {
     fn transport_for(&self, program: &str) -> Option<&dyn Transport> {
         match program {
             "codex" => Some(&self.codex),
+            "opencode" => Some(&self.opencode),
             _ => None,
         }
     }
@@ -140,7 +203,7 @@ pub fn decide_registration(
 }
 
 /// Outcome of one leader-pane registration attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindState {
     /// Keep the pane's current generation: nothing registered and nothing pending (no matching
     /// record, a superseded generation, or a program whose session id is simply absent).
@@ -148,6 +211,9 @@ pub enum BindState {
     /// The provider session id is not bound yet; keep polling. A Codex leader learns its thread
     /// id only after its first turn, so this is a visible pending state, not a silent skip.
     Pending,
+    /// This launch cannot be watched. The pane shows the reason through the normal wake failure
+    /// state while the leader continues without the private server.
+    Unavailable(String),
     /// The pane is registered at this launch generation (newly or already present).
     Bound(u64),
 }
@@ -283,14 +349,20 @@ pub struct WakeHost {
     failures: HashMap<PathBuf, String>,
     /// Transport set used by `tick_room`; tests swap in [`EmptyTransports`].
     transports: Box<dyn Transports + Send>,
+    opencode: OpenCodeServers,
 }
 
 impl Default for WakeHost {
     fn default() -> Self {
+        let opencode = OpenCodeServers::default();
         Self {
             watchers: HashMap::new(),
             failures: HashMap::new(),
-            transports: Box::new(AppTransports::default()),
+            transports: Box::new(AppTransports {
+                codex: CodexTransport::default(),
+                opencode: AppOpenCodeTransport(opencode.clone()),
+            }),
+            opencode,
         }
     }
 }
@@ -319,6 +391,11 @@ impl WakeHost {
         record: &leaders::Record,
         current_generation: Option<u64>,
     ) -> Result<BindState> {
+        if record.program == "opencode"
+            && let Some(BindState::Unavailable(reason)) = self.opencode.wait_state(room)
+        {
+            return Ok(BindState::Unavailable(reason));
+        }
         let has_session = record
             .session
             .as_deref()
@@ -354,9 +431,18 @@ impl WakeHost {
                 ..record.clone()
             };
             &bound
+        } else if record.program == "opencode" && self.opencode.get(room).is_some() {
+            return Ok(BindState::Pending);
         } else {
             return Ok(BindState::Keep);
         };
+        let opencode = self
+            .opencode
+            .get(room)
+            .filter(|_| record.program == "opencode");
+        if record.program == "opencode" && opencode.is_none() {
+            return Ok(BindState::Keep);
+        }
         let watcher = self.ensure_watcher(room)?;
         watcher.reload()?;
         match decide_registration(room, record, current_generation, watcher.registry()) {
@@ -365,6 +451,8 @@ impl WakeHost {
             RegisterAction::Register(mut registration) => {
                 if registration.program == "codex" {
                     registration.codex_home = wake_codex::codex_home(record)?;
+                } else if let Some(server) = opencode {
+                    registration.endpoint = server.endpoint;
                 }
                 let generation = registration.generation;
                 match watcher.register(registration) {
@@ -392,7 +480,7 @@ impl WakeHost {
         let own = existing::own_processes(&[pane_pid]);
         let running = leaders::running_for(leaders_dir, room);
         let Some(record) = match_pane_record(&running, &own) else {
-            return Ok(BindState::Keep);
+            return Ok(self.opencode.wait_state(room).unwrap_or(BindState::Keep));
         };
         self.register_from_record(room, record, current_generation)
     }
@@ -430,6 +518,7 @@ impl WakeHost {
             }
         }
         self.watchers.clear();
+        self.opencode.lock().clear();
     }
 
     /// Why the last wake of `room`'s leader was given up on, as of the last [`Self::tick_room`].
@@ -527,9 +616,20 @@ fn reconcile_watcher(watcher: &mut Watcher, leaders_dir: &Path) -> Result<Vec<u6
 }
 
 /// Shared handle to `WakeHost` for background tasks and exit hooks.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WakeHostHandle {
     inner: Arc<Mutex<WakeHost>>,
+    opencode: OpenCodeServers,
+}
+
+impl Default for WakeHostHandle {
+    fn default() -> Self {
+        let host = WakeHost::default();
+        Self {
+            opencode: host.opencode.clone(),
+            inner: Arc::new(Mutex::new(host)),
+        }
+    }
 }
 
 impl WakeHostHandle {
@@ -539,6 +639,12 @@ impl WakeHostHandle {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         f(&mut host)
+    }
+
+    /// Sets the OpenCode server of the leader just started in `room`, or clears it when that
+    /// leader ended or another program leads. Never waits for a delivery.
+    pub fn set_opencode(&self, room: &Path, server: Option<OpenCodeWake>) {
+        self.opencode.set(room, server);
     }
 
     pub fn register_for_pane(
@@ -954,6 +1060,69 @@ mod tests {
         let persisted = Registry::load(room.path())?;
         assert!(persisted.active(LEADER_RECIPIENT).is_none());
         assert_eq!(persisted.highest_generation(), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_binds_only_the_app_launch_target_and_never_persists_its_password() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let status = room.path().join("private-status");
+        let password = "only-in-memory-password";
+        let endpoint = "http://127.0.0.1:43123";
+        let mut host = WakeHost {
+            transports: Box::new(EmptyTransports),
+            ..WakeHost::default()
+        };
+        let server = OpenCodeWake {
+            endpoint: endpoint.into(),
+            password: password.into(),
+            status: status.clone(),
+        };
+        host.opencode.set(room.path(), Some(server.clone()));
+
+        let pending = sample_record(room.path(), "opencode", 20, 19, None);
+        assert_eq!(
+            host.register_from_record(room.path(), &pending, None)?,
+            BindState::Pending
+        );
+        assert!(!wake::dir(room.path()).exists());
+
+        let bound = sample_record(room.path(), "opencode", 20, 19, Some("ses_this_launch"));
+        assert_eq!(
+            host.register_from_record(room.path(), &bound, None)?,
+            BindState::Bound(1)
+        );
+        let registration = host
+            .watcher(room.path())
+            .and_then(|watcher| watcher.registry().active(LEADER_RECIPIENT))
+            .expect("active registration");
+        assert_eq!(registration.session_id.as_deref(), Some("ses_this_launch"));
+        assert_eq!(registration.endpoint, endpoint);
+        let persisted = std::fs::read_to_string(wake::registry_path(room.path()))?;
+        assert!(!persisted.contains(password));
+
+        // A registration of another launch never gets this launch's password.
+        let transport = AppOpenCodeTransport(host.opencode.clone());
+        let mut other = registration.clone();
+        other.endpoint = "http://127.0.0.1:1".into();
+        assert!(matches!(
+            transport.deliver(&other, "d", "text"),
+            Err(wake::Error::Permanent(_))
+        ));
+
+        // The former leader's revocation may run after the next launch, whose server stays.
+        host.revoke_and_remove(room.path(), Some(1))?;
+        assert!(host.opencode.get(room.path()).is_some());
+        host.revoke_all(&[]);
+        assert!(host.opencode.get(room.path()).is_none());
+
+        let mut failed = WakeHost::default();
+        failed.opencode.set(room.path(), Some(server));
+        std::fs::write(&status, "OpenCode wake unavailable: server stopped")?;
+        assert_eq!(
+            failed.register_from_record(room.path(), &pending, None)?,
+            BindState::Unavailable("OpenCode wake unavailable: server stopped".into())
+        );
         Ok(())
     }
 
