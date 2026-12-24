@@ -10,12 +10,14 @@
 //!   a very long line cut) and contiguous classed spans over that text. The view maps the classes
 //!   to colours; this module knows no colour.
 //! - [`GoTo`] is the small line-number input behind the `l` key.
+//! - [`ImageSlot`] says when the decoded copy of the open image is released.
 
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read},
     ops::Range,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use super::{
@@ -62,10 +64,69 @@ pub struct Loaded {
     pub open: OpenFile,
     /// Lines, for text and the shown part of a huge file.
     pub data: Option<FileData>,
-    /// The real path of an image, for the renderer.
-    pub image: Option<PathBuf>,
+    /// The image file, for the renderer.
+    pub image: Option<ImageFile>,
     /// Width and height in pixels, when the header says (PNG).
     pub image_size: Option<(u32, u32)>,
+}
+
+/// One version of an image file, as it was on disk when it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageFile {
+    /// The real path.
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub modified: Option<SystemTime>,
+}
+
+/// The open image and the cache `C` of its decoded copy. Dropping a `C` frees that copy, so each
+/// call that drops one returns the path it was for.
+#[derive(Debug)]
+pub struct ImageSlot<C> {
+    file: Option<ImageFile>,
+    cache: Option<C>,
+}
+
+impl<C> Default for ImageSlot<C> {
+    fn default() -> Self {
+        Self {
+            file: None,
+            cache: None,
+        }
+    }
+}
+
+impl<C> ImageSlot<C> {
+    pub fn file(&self) -> Option<&ImageFile> {
+        self.file.as_ref()
+    }
+
+    pub fn cache(&self) -> Option<&C> {
+        self.cache.as_ref()
+    }
+
+    /// Another image was opened, this one changed on disk, or it was closed (`None`). The same
+    /// version keeps its cache.
+    pub fn set(&mut self, file: Option<ImageFile>) -> Option<PathBuf> {
+        if self.file == file {
+            return None;
+        }
+        let released = self.release();
+        self.file = file;
+        released
+    }
+
+    /// The image is off screen or its file is gone, but it is still the open one.
+    pub fn release(&mut self) -> Option<PathBuf> {
+        self.cache.take()?;
+        self.file.as_ref().map(|file| file.path.clone())
+    }
+
+    /// The path and cache to draw with. The cache is made on the first draw and then kept.
+    pub fn draw(&mut self, new: impl FnOnce() -> C) -> Option<(&Path, &C)> {
+        let file = self.file.as_ref()?;
+        Some((&file.path, self.cache.get_or_insert_with(new)))
+    }
 }
 
 /// The pixel size in a PNG's header (`IHDR` comes first), `None` for any other bytes.
@@ -355,9 +416,9 @@ pub fn load_preview(root: &Path, relative: &str) -> Result<Preview, String> {
 pub fn load(root: &Path, relative: &str, limits: Limits) -> Result<Loaded, String> {
     let real = open_external::resolve_in(root, relative)?;
     let path = relative.to_owned();
-    let bytes = std::fs::metadata(&real)
-        .map_err(|error| format!("Could not read {relative}: {error}"))?
-        .len();
+    let metadata = std::fs::metadata(&real)
+        .map_err(|error| format!("Could not read {relative}: {error}"))?;
+    let bytes = metadata.len();
     let extension = real
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
@@ -371,7 +432,11 @@ pub fn load(root: &Path, relative: &str, limits: Limits) -> Result<Loaded, Strin
         return Ok(Loaded {
             open: OpenFile::Image { path, bytes },
             data: None,
-            image: Some(real),
+            image: Some(ImageFile {
+                path: real,
+                bytes,
+                modified: metadata.modified().ok(),
+            }),
             image_size,
         });
     }
@@ -867,6 +932,63 @@ mod tests {
         assert_eq!(shown_lines as u64, small.max_bytes / 100 + 1);
         let data = capped.data.unwrap();
         assert!(data.text.len() as u64 <= small.max_bytes);
+    }
+
+    #[test]
+    fn image_slot_releases_the_copy_that_is_no_longer_shown() {
+        fn drawn(slot: &mut ImageSlot<u32>, new: u32) -> u32 {
+            *slot.draw(|| new).unwrap().1
+        }
+        let version = |path: &str, bytes: u64| {
+            Some(ImageFile {
+                path: path.into(),
+                bytes,
+                modified: None,
+            })
+        };
+        let released = |path: &str| Some(PathBuf::from(path));
+        let mut slot = ImageSlot::default();
+
+        assert_eq!(slot.set(version("a.png", 1)), None);
+        assert_eq!(drawn(&mut slot, 1), 1);
+        // Later frames and the same version keep the cache.
+        assert_eq!(drawn(&mut slot, 2), 1);
+        assert_eq!(slot.set(version("a.png", 1)), None);
+        assert_eq!(slot.cache(), Some(&1));
+        // Another file opened.
+        assert_eq!(slot.set(version("b.png", 1)), released("a.png"));
+        assert_eq!(drawn(&mut slot, 3), 3);
+        // Changed on disk.
+        assert_eq!(slot.set(version("b.png", 2)), released("b.png"));
+        assert_eq!(drawn(&mut slot, 4), 4);
+        // Off screen or removed: still the open file, loaded again when drawn.
+        assert_eq!(slot.release(), released("b.png"));
+        assert_eq!(slot.release(), None);
+        assert!(slot.file().is_some());
+        assert_eq!(drawn(&mut slot, 5), 5);
+        // Closed.
+        assert_eq!(slot.set(None), released("b.png"));
+        assert!(slot.draw(|| 6).is_none());
+        // Never drawn, so there is nothing to release.
+        assert_eq!(slot.set(version("a.png", 1)), None);
+        assert_eq!(slot.set(None), None);
+    }
+
+    #[test]
+    fn load_tells_a_rewritten_image_from_the_one_on_screen() {
+        fn image(root: &Path) -> Result<Option<ImageFile>, String> {
+            Ok(load(root, "a.svg", limits())?.image)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("a.svg");
+        fs::write(&path, "<svg/>").unwrap();
+        let first = image(root).unwrap();
+        assert_eq!(image(root).unwrap(), first);
+        fs::write(&path, "<svg></svg>").unwrap();
+        assert_ne!(image(root).unwrap(), first);
+        fs::remove_file(&path).unwrap();
+        assert!(image(root).is_err());
     }
 
     #[test]
