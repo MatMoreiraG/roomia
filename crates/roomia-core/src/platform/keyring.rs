@@ -71,8 +71,8 @@ pub(crate) fn runtime_dir() -> PathBuf {
 /// doesn't count.
 ///
 /// Where there is a session bus, a missing xdg-dbus-proxy is an error for agy, rather than a
-/// call that fails as logged out. Copilot's login can also come from `secret-tool` or a plain
-/// file, so its calls run without the keyring, and [`Proxy::start`] warns.
+/// call that fails as logged out. Copilot's login can also come from outside the keyring proxy,
+/// so its calls run without the keyring, and [`Proxy::start`] warns.
 pub(crate) fn needs_proxy(agent: &str) -> Result<bool> {
     keyring_use(agent, session_bus().is_some(), proxy_program().is_some())
 }
