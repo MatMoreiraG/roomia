@@ -37,8 +37,8 @@ impl LeaderStatus {
         .then_some(status)
     }
 
-    /// The meter's figure: what is left of the auto-compact window when it is known, else the
-    /// share of the model's context window in use.
+    /// The meter's figure: what is left of the window when `context` is measured against the
+    /// auto-compact one (see `compact_window`), else the share of the model's window in use.
     pub fn context_text(&self) -> Option<String> {
         let percent = self.context?.percent;
         Some(if self.compact_window {
@@ -65,7 +65,7 @@ fn compact_window_usage(input: &Value) -> Option<Usage> {
             .flatten();
     };
     let mut window = window.as_u64()?;
-    iflet Some(size) = context["context_window_size"].as_u64() {
+    if let Some(size) = context["context_window_size"].as_u64() {
         window = window.min(size);
     }
     let tokens = context["total_input_tokens"].as_u64()?;
