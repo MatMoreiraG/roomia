@@ -40,7 +40,7 @@ pub use crate::{
     merge_queue::{
         MergeQueueView, OutsideMerge, ParkedMerge, QueueHead, QueuedMerge, QueuedState, job_changes,
     },
-    workspace::{ChangedFile, Holds},
+    workspace::{ChangedFile, Holds, Parent},
 };
 pub use index::{RoomEntry, RoomsIndex, RunningLeader};
 pub use plans::saved_plans;
@@ -175,6 +175,10 @@ pub struct JobView {
     /// A queued job waiting only for the files of another job (#227).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_wait: Option<FileWait>,
+    /// The pending jobs whose sealed commits the job's checkout started from, oldest first; it
+    /// lands after them (#350).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<Parent>,
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,

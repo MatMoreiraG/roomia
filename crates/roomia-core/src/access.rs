@@ -172,7 +172,7 @@ fn shown(path: String, folder: bool) -> String {
 
 /// Whether a normalized path names a hot file: one of [`SHARED_FILES`] by path, or any
 /// file named `mod.rs`.
-fn is_shared(path: &str) -> bool {
+pub(crate) fn is_shared(path: &str) -> bool {
     SHARED_FILES.iter().any(|shared| {
         if *shared == "mod.rs" {
             path.rsplit('/').next() == Some("mod.rs")

@@ -517,7 +517,7 @@ against the room head it was resolved on.
 
 `[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. A merging job holds no chair, so the queue first waits for one (queued jobs leave it the next free one), lends it to the resolver and frees it again. No chair wait has a time limit (#349): a queued job, a conflict resolution and a send-back wait until a chair is free, the job is cancelled or the process is stopped. Queued time is not elapsed time, never counts against an estimate or limit and records no overrun; a queued job whose process died is marked failed.
 
-At most eight jobs of a room are unfinished at once (`MAX_UNFINISHED` in `jobs.rs`, #350), because a merging job holds no chair. Running, fixing and merging jobs count, also while they wait for the merge queue or a chair to fix; jobs in leader review, blocked, parked or finished do not. At the cap a new call stays queued even with a free chair, with the reason as its `phase` in `room_status` and `job_status`, and starts when the count drops. The cap never holds a fix round, an approved review, a send-back, a job that moves to a fallback agent or a conflict resolver (`uncapped` on the queued record), so the count can pass eight for a while.
+At most eight jobs of a room are unfinished at once (`MAX_UNFINISHED` in `jobs.rs`, #350), because a merging job holds no chair. Running, fixing and merging jobs count, also while they wait for the merge queue or a chair to fix; jobs in leader review, blocked, parked, finished or waiting for a job they started from do not. At the cap a new call stays queued even with a free chair, with the reason as its `phase` in `room_status` and `job_status`, and starts when the count drops. The cap never holds a fix round, an approved review, a send-back, a job that moves to a fallback agent or a conflict resolver (`uncapped` on the queued record), so the count can pass eight for a while.
 
 `[merge] max_parallel_gates` (`crates/roomia-core/src/call_policy.rs`, `crates/roomia-core/src/merge_queue.rs`) limits how many test gates run at once, counting the integration checkout. It defaults to 2 and refuses 0 (must be at least 1); when that many gates are already running, `hold_gate_slot` waits in phase `waiting for a gate slot`. `[merge] gate_test_threads` (`crates/roomia-core/src/test_runner.rs`) is an optional integer (at least 1, unset by default); when set, gate check commands receive `RUST_TEST_THREADS=N` and `CARGO_BUILD_JOBS=N` unless the command environment already sets them.
 
@@ -618,6 +618,29 @@ lands `accepted_unverified` with `tests_run` 0 and a reason saying
 why. A file whose name is inside an `include_str!`, `include_bytes!` or `include!` of any `*.rs`
 file is tested as usual. Reads at run time are not detected. `roomia check` run by hand
 still keeps the root command fallback.
+
+Start from pending work (#350 slice 4a, `Jobs::pin_parents` in `jobs.rs`, `pin_parents`, `stack` and
+`Worktree::create_with` in `workspace.rs`): a fresh call starts its checkout from the room branch
+plus the sealed commits of the pending jobs that changed a file it declared it writes (`paths`,
+`access.edit`, `access.move`), oldest first. Pending means `review`, `merging` or `blocked` (parked,
+conflict, failed tests, interrupted merge) with a sealed checkout; a rejected, dismissed or landed
+job, a revision that stopped halfway and a job that ended any other way are left out. Reads and the
+hot files (`SHARED_FILES`) never make a parent. A pending job that stands on work that is no longer
+pending is left out too. When the commits do not merge cleanly the job starts from the room branch
+alone, with a warning. The job keeps its parents (`parents`: job, commit, base) on its record and in
+`worktree.json`, and `job_status` and `room_status` show them. The start commit is the job's `base`,
+so its diff, review, declared-file check and saved patch leave the parents' files out.
+
+A child never lands before its parents. `wait_parents` in `merge_queue.rs` holds it before it gets a
+queue entry, with the reason as `phase` and `parent_wait` (`waiting for job X: the leader rejected
+it`), until Git shows each pinned commit, or the same file contents, on the room branch. A job record
+that says accepted is not enough. The wait has no time limit and ends early only by `roomia job cancel`;
+the child holds no chair, no files and no place under `MAX_UNFINISHED` meanwhile, so a parent that
+was sent back can run again on the same files. It can be reviewed before its parents land.
+`candidate_for` and `land_with_deliverables` check the same again, so a retry or a recovery cannot
+land pending work either. `continue` still starts from the room branch. `from_saved` adds no parents,
+but keeps those of the saved job, because the saved commit holds their work. Not done yet: replaying
+the child's own patch when a parent changes or fails (4b) and removing the file wait (4c).
 
 Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace
 paths it may touch, separate from `paths` (which still only names new files a job checkout may

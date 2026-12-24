@@ -32,6 +32,13 @@ creating anything.
   `.roomia-outbox` (`OUTBOX`) in the checkout and lists it in the Git `info/exclude` there.
   `create_from` also takes `saved: Option<&SavedStart>` so a job can start from another job's
   saved work (`from_saved`, C13) and keep that job's base.
+- Pending parents (#350): `pin_parents` picks the pending jobs whose sealed commits changed a file
+  the new job declared it writes and imports those commits; `create_with` (which `create_from`
+  calls with none) merges them into the start with `stack`, oldest first, or starts from the room
+  branch alone when they do not merge cleanly. `base` is that merged start, so every diff of the
+  job leaves the parents' work out; `room_base` is the room commit under it. `Parent` names the
+  job, its commit and its base, and `unlanded_parents` tells which of them the room branch does
+  not hold yet.
 - `require_git_repository` is the gate: `roomia init` never runs `git init` (the desktop app's
   New room does, in an empty folder only), and worktree mode needs the workspace to be the
   checkout root on a checked-out branch with a commit.
@@ -84,7 +91,7 @@ above use; read them when a command misbehaves.
 
 ## Order of events in the main flow
 
-`create_from` pins the starting commit, clones, checks out the job branch, prepares the outbox
+`create_with` pins the starting commit, clones, checks out the job branch, prepares the outbox
 and saves the record; the agent works in the checkout; `seal` verifies admin and objects,
 commits tracked work plus declared untracked files; `candidate` imports the head and computes
 the merge; `land` locks the workspace, re-checks the branch, merges `--ff-only` and returns
@@ -102,7 +109,9 @@ operation (`ensure_idle` checks `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
 `rebase-apply`, `rebase-merge`, `sequencer`), nested `.git` folders at cleanup
 (`ensure_no_nested_git`), symlinked deliverable folders (`plain_dirs`), redirects of the
 deliverable or checkout path, changed object alternates, a branch that no longer descends from
-its starting commit, and secrets or personal data in a saved diff (`blocked_by_scan`). Before
+its starting commit, and secrets or personal data in a saved diff (`blocked_by_scan`).
+`candidate_for` and `land_with_deliverables` refuse a job while one of its parents is not on the
+room branch, because landing the job would land that work with it. Before
 landing it refuses untracked leftovers the seal kept (`ensure_no_untracked_files`) and dirty
 tracked paths in the room checkout (`main_dirty_paths` with `land_when_dirty = "never"`).
 

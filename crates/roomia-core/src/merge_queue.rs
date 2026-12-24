@@ -46,7 +46,7 @@ use crate::{
     state::{self, UnlockOnDrop},
     test_runner::{self, RunOpts, TestCmd, TestOutcome, TestState},
     trust,
-    workspace::{self, Candidate, LandError, MergeSource, Worktree},
+    workspace::{self, Candidate, LandError, MergeSource, Parent, Worktree},
 };
 
 /// The excerpt sent to the leader never exceeds this many characters, whatever
@@ -59,6 +59,8 @@ const DOCUMENTATION_ONLY: &str = "tests skipped: the job changes only documentat
 const LOG_TAIL_LINES: usize = 5000;
 /// How often a waiting process looks at the queue again.
 const POLL: Duration = Duration::from_millis(50);
+/// How often a job that waits for a job it started from looks at the room branch again (#350).
+const PARENT_POLL: Duration = Duration::from_secs(1);
 /// How long a gate held for low memory sleeps before it looks again (issue 245).
 const MEM_HOLD_SLEEP: Duration = Duration::from_secs(5);
 /// The longest a gate is held for low memory in total; after that it starts anyway.
@@ -851,6 +853,16 @@ fn queue_and_run(
         let outcome = finish_unchanged(room, jobs, id, pending, log, cancel);
         return Ok(finish(jobs, log, pending, cancel, outcome, false));
     }
+    if !wait_parents(room, jobs, &pending.worktree, log, cancel)? {
+        if let Some(outcome) = jobs.finished_landing(id) {
+            return Ok(outcome);
+        }
+        let outcome = MergeOutcome::new(
+            MergeState::Cancelled,
+            "cancelled while waiting for the job it started from; nothing landed",
+        );
+        return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
+    }
     let pid = process::id();
     let entry = Entry {
         room: EntryRoom::for_room(room)?,
@@ -912,6 +924,54 @@ fn queue_and_run(
     // Keep the entry until its outcome has been recorded.
     drop(guard);
     Ok(outcome)
+}
+
+/// Waits until the room branch holds the work of every pending job this one started from (#350),
+/// with the reason in the job's phase. Returns `false` once the job was cancelled or closed. The
+/// job has no queue entry meanwhile, so it holds nobody back. There is no time limit: a parent
+/// that is reviewed, fixed or retried later still lets this job land.
+fn wait_parents(
+    room: &Room,
+    jobs: &Jobs,
+    worktree: &Worktree,
+    log: &MergeLog,
+    cancel: &Cancel<'_>,
+) -> Result<bool> {
+    if worktree.parents().is_empty() {
+        return Ok(true);
+    }
+    let mut seen: Option<String> = None;
+    let mut missing: Option<Parent> = None;
+    let mut shown: Option<String> = None;
+    loop {
+        if cancel.requested() || jobs::closed_record(cancel.room, cancel.id) {
+            return Ok(false);
+        }
+        let head = project_head(room)?;
+        if seen.as_ref() != Some(&head) {
+            missing = worktree
+                .unlanded_parents(&head)?
+                .first()
+                .map(|parent| (*parent).clone());
+            seen = Some(head);
+        }
+        let Some(parent) = &missing else {
+            // A job without a record has no phase.
+            let _ = jobs.set_parent_wait(cancel.id, None);
+            return Ok(true);
+        };
+        let reason = format!(
+            "waiting for job {}: {}",
+            parent.job,
+            jobs.parent_state(parent)
+        );
+        if shown.as_ref() != Some(&reason) {
+            let _ = jobs.set_parent_wait(cancel.id, Some(&reason));
+            log.line(&reason);
+            shown = Some(reason);
+        }
+        thread::sleep(PARENT_POLL);
+    }
 }
 
 /// Ends a job that changed no tracked file, outside the queue: keeps its deliverables and

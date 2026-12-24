@@ -1828,17 +1828,45 @@ fn run_call(
         jobs::update_cli(|cli| *cli = Default::default());
         let unavailable = match worktree_unavailable(room)? {
             Some(reason) => Some(reason),
-            None => match Worktree::create_from(room, &job, saved.as_ref()) {
-                Ok(created) => {
-                    *worktree = Some(created);
-                    None
+            None => {
+                // Only a fresh call starts from the pending work on its files (#350): saved work
+                // has its own start, and a continued session starts from the room branch.
+                let parents = if saved.is_some() || continues {
+                    Vec::new()
+                } else {
+                    jobs.pin_parents(room, &job).unwrap_or_else(|error| {
+                        eprintln!("roomia: could not look for pending work: {error:#}");
+                        Vec::new()
+                    })
+                };
+                match Worktree::create_with(room, &job, saved.as_ref(), &parents) {
+                    Ok(created) => {
+                        let used = created.parents().to_vec();
+                        *worktree = Some(created);
+                        jobs.record_parents(&job, &used)?;
+                        if used.is_empty()
+                            && let Some(parent) = parents.first()
+                        {
+                            jobs.append_warning(
+                                &job,
+                                format!(
+                                    "the job started from the room branch without the pending \
+                                     work of job {} on its files: it landed meanwhile or does \
+                                     not merge cleanly",
+                                    parent.job
+                                ),
+                            )?;
+                        }
+                        None
+                    }
+                    // The leader can change the checkout between checking it and creating the
+                    // worktree.
+                    Err(error) => match worktree_unavailable(room)? {
+                        Some(reason) if saved.is_none() => Some(reason),
+                        _ => return Err(error),
+                    },
                 }
-                // The leader can change the checkout between checking it and creating the worktree.
-                Err(error) => match worktree_unavailable(room)? {
-                    Some(reason) if saved.is_none() => Some(reason),
-                    _ => return Err(error),
-                },
-            },
+            }
         };
         fallback_warning = unavailable
             .filter(|_| requested.is_some())
@@ -1972,6 +2000,19 @@ fn run_call(
     if let Some(line) = &saved_line {
         prompt.to_mut().push_str("\n\n");
         prompt.to_mut().push_str(line);
+    }
+    if let Some(worktree) = worktree.filter(|_| !resolving && !revising)
+        && !worktree.parents().is_empty()
+    {
+        let pending: Vec<String> = worktree
+            .parents()
+            .iter()
+            .map(|parent| format!("job {} at commit {}", parent.job, parent.commit))
+            .collect();
+        prompt.to_mut().push_str(&format!(
+            "\n\nYour checkout starts from the room branch plus work on your files that is not on it yet: {}. Build on it and do not undo it. Your own change lands only after that work landed.",
+            pending.join(", ")
+        ));
     }
     let last_context = previous().find_map(|entry| entry.metrics.context_end);
     if options.max_context > 0 && last_context.is_some_and(|size| size > options.max_context) {

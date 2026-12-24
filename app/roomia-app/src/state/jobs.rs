@@ -573,6 +573,7 @@ mod tests {
             shell_deviations: None,
             access: None,
             file_wait: None,
+            parents: Vec::new(),
             conversation: None,
         }
     }

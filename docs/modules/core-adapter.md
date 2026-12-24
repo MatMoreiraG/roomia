@@ -63,8 +63,10 @@ stop-at-limit does not land where you expect.
 `call` resolves the instance and role (`settings.resolve_adapter_role`, the contract refusal
 check), applies role caps, takes the agent lock — shared for fresh calls, exclusive while a
 call continues a stored session, which also holds `.<agent>.session.lock` — creates the job's
-worktree when the role writes the workspace and the room asks for worktrees (`create_from`, or
-fall back to the shared checkout with a warning), locks the workspace for the job's access
+worktree when the role writes the workspace and the room asks for worktrees (`create_with`, or
+fall back to the shared checkout with a warning; a fresh call without `from_saved` or `continue`
+starts from the pending work `Jobs::pin_parents` finds on its files, records it as `parents` and
+tells the agent in the prompt), locks the workspace for the job's access
 level, checks account limits and quota before the child starts, then runs the adapter's call.
 On the way out it records the call and cost, marks the session interrupted when the call timed
 out or a limit stopped it, saves the session id as soon as the CLI reports it

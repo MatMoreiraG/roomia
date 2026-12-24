@@ -80,12 +80,39 @@ pub(crate) struct Worktree {
     project: PathBuf,
     target: String,
     branch: String,
+    /// The commit the job's own diff is computed from: the room commit it started on, merged
+    /// with the pinned commits of its `parents` when it has any.
     base: String,
     base_ref: String,
+    /// The room commit under `base` when `base` holds the work of `parents`; without it `base`
+    /// is a room commit itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    room_base: Option<String>,
+    /// The pending jobs whose commits `base` holds, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parents: Vec<Parent>,
     /// The room's job records, where each seal reads what the call declared. Not saved:
     /// [`Worktree::create_from`] and [`Worktree::load`] set it from their room.
     #[serde(skip)]
     jobs: Option<jobs::Jobs>,
+}
+
+/// A pending job whose sealed commit another job's checkout started from (#350). That job must
+/// not land before this commit's work is on the room branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parent {
+    pub job: String,
+    pub commit: String,
+    /// The commit the pending job started from, so `base..commit` is its own work.
+    pub base: String,
+}
+
+impl Parent {
+    /// Whether `current` holds this work. Read from Git only: a job record can say accepted
+    /// when nothing landed.
+    fn landed(&self, project: &Path, current: &str) -> Result<bool> {
+        Ok(holds_job_work(project, &self.base, &self.commit, current)?.is_some())
+    }
 }
 
 /// Where a seal may take new files from: anything inside `folders` and exactly the `files`.
@@ -95,6 +122,32 @@ struct Declared {
 }
 
 impl Declared {
+    fn new(project: &Path, paths: &[String], access: Option<&crate::access::JobAccess>) -> Self {
+        let mut declared = Self {
+            folders: declared_areas(project, paths),
+            files: Vec::new(),
+        };
+        // `shared` holds the declared edits of hot files (`mod.rs`, `crates/NOTES.md`...).
+        let written = access.into_iter().flat_map(|access| {
+            access
+                .edit
+                .iter()
+                .chain(&access.moved)
+                .chain(&access.shared)
+        });
+        for raw in written {
+            let Ok(area) = crate::plan::Area::parse(project, raw) else {
+                continue;
+            };
+            if raw.ends_with('/') || area.parts().is_empty() {
+                declared.folders.push(area);
+            } else {
+                declared.files.push(area.parts().iter().collect());
+            }
+        }
+        declared
+    }
+
     fn covers(&self, path: &Path) -> bool {
         inside_areas(path, &self.folders) || self.files.iter().any(|file| file == path)
     }
@@ -581,13 +634,27 @@ impl Worktree {
     /// Like [`Worktree::create`], but with `saved` the checkout starts from the saved work of an
     /// earlier job (`from_saved`, C13): the branch starts at `saved.commit` and the job keeps
     /// that job's `saved.base` as its starting commit, so the merge queue lands both jobs' work.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn create_from(room: &Room, id: &str, saved: Option<&SavedStart>) -> Result<Self> {
+        Self::create_with(room, id, saved, &[])
+    }
+
+    /// Like [`Worktree::create_from`], but without `saved` the checkout starts from the room
+    /// branch merged with the pinned commits of `parents` (see [`pin_parents`]), oldest first.
+    /// When they do not merge cleanly it starts from the room branch alone, with no parents.
+    /// With `saved` the job inherits that job's parents, whose work its commit holds.
+    pub(crate) fn create_with(
+        room: &Room,
+        id: &str,
+        saved: Option<&SavedStart>,
+        parents: &[Parent],
+    ) -> Result<Self> {
         let project = roomia_platform::fs::canonicalize(room.workspace())?;
         ensure_checkout_root(&project)?;
         let target = git_text(&project, &["symbolic-ref", "HEAD"])
             .context("worktree mode needs a checked-out branch")?;
         let head = git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-        let (base, start) = match saved {
+        let (base, start, room_base, parents) = match saved {
             Some(saved) => {
                 ensure!(
                     is_commit_id(&saved.base) && is_commit_id(&saved.commit),
@@ -606,15 +673,28 @@ impl Worktree {
                 .ok()
                 .filter(|commit| *commit == saved.commit)
                 .with_context(|| format!("job {} has no saved work", saved.job))?;
+                // A start that holds pending work is not on the room branch before that lands.
+                let room_base = if saved.parents.is_empty() {
+                    None
+                } else {
+                    Some(git_text(&project, &["merge-base", &saved.base, &head])?)
+                };
                 ensure!(
-                    is_ancestor(&project, &saved.base, &head)?
+                    is_ancestor(&project, room_base.as_ref().unwrap_or(&saved.base), &head)?
                         && is_ancestor(&project, &saved.base, &commit)?,
                     "the saved work of job {} no longer starts from the room branch",
                     saved.job
                 );
-                (saved.base.clone(), commit)
+                (saved.base.clone(), commit, room_base, saved.parents.clone())
             }
-            None => (head.clone(), head),
+            None => match stack(room, &project, id, &head, parents) {
+                Ok(Some((start, parents))) => (start.clone(), start, Some(head), parents),
+                Ok(None) => (head.clone(), head, None, Vec::new()),
+                Err(error) => {
+                    eprintln!("roomia: job {id} starts without the pending work: {error:#}");
+                    (head.clone(), head, None, Vec::new())
+                }
+            },
         };
         ensure_untracked_room(room, &project, &base)?;
         let (shared_git_dir, shared_objects) = shared_git(&project)?;
@@ -705,6 +785,8 @@ impl Worktree {
                 branch: branch.clone(),
                 base: base.clone(),
                 base_ref: base_ref.clone(),
+                room_base,
+                parents,
                 jobs: Some(jobs::Jobs::new(room)),
             };
             worktree.save(&worktree.record_path())?;
@@ -729,10 +811,32 @@ impl Worktree {
         &self.id
     }
 
-    /// The room commit the job started from.
+    /// The commit the job started from, with the work of its [`Worktree::parents`].
     #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
     pub(crate) fn base(&self) -> &str {
         &self.base
+    }
+
+    /// The pending jobs whose work the checkout started from, oldest first.
+    pub(crate) fn parents(&self) -> &[Parent] {
+        &self.parents
+    }
+
+    /// The room commit the job started from.
+    fn from_room(&self) -> &str {
+        self.room_base.as_ref().unwrap_or(&self.base)
+    }
+
+    /// Those of [`Worktree::parents`] whose work the room commit `current` does not hold yet.
+    /// While there is one, landing this job would land that work with it.
+    pub(crate) fn unlanded_parents(&self, current: &str) -> Result<Vec<&Parent>> {
+        let mut unlanded = Vec::new();
+        for parent in &self.parents {
+            if !parent.landed(&self.project, current)? {
+                unlanded.push(parent);
+            }
+        }
+        Ok(unlanded)
     }
 
     pub(crate) fn merge_source(&self) -> MergeSource {
@@ -892,6 +996,17 @@ impl Worktree {
                 .strip_prefix("refs/heads/")
                 .unwrap_or(&self.target),
         );
+        let pending: String = self
+            .parents
+            .iter()
+            .map(|parent| {
+                format!(
+                    "\nThe branch also holds the work of job {} at {}: merge it only once that \
+                     job has landed.",
+                    parent.job, parent.commit
+                )
+            })
+            .collect();
         format!(
             "Job worktree retained at {worktree} on {branch}.\n\
              Inspect it with `git -C {worktree} status`.\n\
@@ -901,7 +1016,7 @@ impl Worktree {
              and `git -C {project} -c fetch.fsckObjects=true fetch --no-tags -- {private_git} {branch}:{branch}` \
              and `git -C {project} merge --no-autostash --no-overwrite-ignore -- {branch}`. \
              Resolve any conflicts before removing the worktree. Once recovered, release the starting \
-             commit with `git -C {project} update-ref -d {base_ref} {}`.",
+             commit with `git -C {project} update-ref -d {base_ref} {}`.{pending}",
             self.base,
         )
     }
@@ -1269,33 +1384,11 @@ impl Worktree {
     /// What the call declared it writes: `paths`, and the job's `access.edit` and
     /// `access.move`, where only an entry with a trailing `/` (or `.`) is a folder.
     fn declared(&self, paths: &[String]) -> Declared {
-        let mut declared = Declared {
-            folders: declared_areas(&self.project, paths),
-            files: Vec::new(),
-        };
         let access = self
             .jobs
             .as_ref()
             .and_then(|jobs| jobs.declared_access(&self.id));
-        // `shared` holds the declared edits of hot files (`mod.rs`, `crates/NOTES.md`...).
-        let written = access.iter().flat_map(|access| {
-            access
-                .edit
-                .iter()
-                .chain(&access.moved)
-                .chain(&access.shared)
-        });
-        for raw in written {
-            let Ok(area) = crate::plan::Area::parse(&self.project, raw) else {
-                continue;
-            };
-            if raw.ends_with('/') || area.parts().is_empty() {
-                declared.folders.push(area);
-            } else {
-                declared.files.push(area.parts().iter().collect());
-            }
-        }
-        declared
+        Declared::new(&self.project, paths, access.as_ref())
     }
 
     /// The committing half of [`Worktree::seal`]: commits tracked changes and the untracked
@@ -1479,68 +1572,35 @@ impl Worktree {
             ],
         )?;
         ensure!(
-            is_ancestor(project, &self.base, &current)?,
+            is_ancestor(project, self.from_room(), &current)?,
             "the room branch moved away from the job's starting commit"
         );
         if head == self.base || head == current {
             return Ok(Candidate::UpToDate);
         }
         self.import_head(&head)?;
+        // The merge queue waits for this; the check here keeps every other way in safe. It
+        // comes before the comparison below, which would take a job that undoes its parent's
+        // change for landed work.
+        if let Some(parent) = self.unlanded_parents(&current)?.first() {
+            anyhow::bail!(
+                "the job started from commit {} of job {}, which is not on the room branch; \
+                 nothing landed",
+                parent.commit,
+                parent.job
+            );
+        }
         if holds_job_work(project, &self.base, &head, &current)?.is_some() {
             return Ok(Candidate::UpToDate);
         }
         if is_ancestor(project, &current, &head)? {
             return Ok(Candidate::FastForward(head));
         }
-        // Compute the merge without modifying either checkout or introducing conflict files.
-        let output = git_command(project)
-            .args([
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                "--no-messages",
-                "-z",
-                &current,
-                &head,
-            ])
-            .output()
-            .context("could not run git")?;
-        let mut fields = output.stdout.split(|byte| *byte == 0);
-        let tree = String::from_utf8_lossy(fields.next().unwrap_or_default())
-            .trim()
-            .to_owned();
-        match output.status.code() {
-            Some(0) => {}
-            Some(1) => {
-                let mut paths = Vec::new();
-                for path in fields.filter(|path| !path.is_empty()) {
-                    let path = String::from_utf8_lossy(path).into_owned();
-                    if !paths.contains(&path) {
-                        paths.push(path);
-                    }
-                }
-                return Ok(Candidate::Conflict(paths));
-            }
-            _ => anyhow::bail!(
-                "git merge-tree failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        }
-        ensure!(is_commit_id(&tree), "git merge-tree returned no tree");
-        let merged = git_text(
-            project,
-            &[
-                "commit-tree",
-                &tree,
-                "-p",
-                &current,
-                "-p",
-                &head,
-                "-m",
-                &merge_subject(&self.id),
-            ],
-        )?;
-        Ok(Candidate::Merge(merged))
+        let merged = merge_commit(project, &current, &head, &merge_subject(&self.id))?;
+        Ok(match merged {
+            Ok(commit) => Candidate::Merge(commit),
+            Err(paths) => Candidate::Conflict(paths),
+        })
     }
 
     /// Paths the job changed since it started (`base..head`). `head` must be in the project,
@@ -1874,8 +1934,10 @@ impl Worktree {
             Candidate::UpToDate => {
                 // Nothing moves, but the job's work must still be on the branch.
                 let head = self.branch_head()?;
-                if head == current
-                    || holds_job_work(project, &self.base, &head, &current)?.is_some()
+                if head == self.base
+                    || head == current
+                    || (self.unlanded_parents(&current)?.is_empty()
+                        && holds_job_work(project, &self.base, &head, &current)?.is_some())
                 {
                     return Ok(unchanged);
                 }
@@ -1884,10 +1946,11 @@ impl Worktree {
             // The landed tree is the candidate's tree, so a branch that only moved along the
             // candidate's history still lands exactly what was tested. A branch reset below
             // the job's starting commit would bring dropped room commits back, so that counts
-            // as moved.
+            // as moved, and so does one that no longer holds a parent's work.
             Candidate::FastForward(sha) => {
-                if !is_ancestor(project, &self.base, &current)?
+                if !is_ancestor(project, self.from_room(), &current)?
                     || !is_ancestor(project, &current, sha)?
+                    || !self.unlanded_parents(&current)?.is_empty()
                 {
                     return Err(LandError::HeadMoved(current));
                 }
@@ -3190,6 +3253,9 @@ pub struct SavedStart {
     pub job: String,
     pub commit: String,
     pub base: String,
+    /// The pending jobs whose work `base` holds, which the new job must wait for too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<Parent>,
 }
 
 /// The branch a stopped job's work is saved on.
@@ -3467,6 +3533,178 @@ fn ensure_visible_index(path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+/// Writes an unreferenced merge commit of `ours` (first parent) and `theirs` in the project,
+/// without modifying any checkout or introducing conflict files. The inner error names the
+/// paths Git could not merge.
+fn merge_commit(
+    project: &Path,
+    ours: &str,
+    theirs: &str,
+    message: &str,
+) -> Result<Result<String, Vec<String>>> {
+    let output = git_command(project)
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            ours,
+            theirs,
+        ])
+        .output()
+        .context("could not run git")?;
+    let mut fields = output.stdout.split(|byte| *byte == 0);
+    let tree = String::from_utf8_lossy(fields.next().unwrap_or_default())
+        .trim()
+        .to_owned();
+    match output.status.code() {
+        Some(0) => {}
+        Some(1) => {
+            let mut paths = Vec::new();
+            for path in fields.filter(|path| !path.is_empty()) {
+                let path = String::from_utf8_lossy(path).into_owned();
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            return Ok(Err(paths));
+        }
+        _ => anyhow::bail!(
+            "git merge-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+    ensure!(is_commit_id(&tree), "git merge-tree returned no tree");
+    let merged = git_text(
+        project,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            ours,
+            "-p",
+            theirs,
+            "-m",
+            message,
+        ],
+    )?;
+    Ok(Ok(merged))
+}
+
+/// The commits a new job on files `paths` and `access` starts from besides the room branch
+/// (#350): for each job of `pending` (oldest first) that sealed a change to a file the new job
+/// declared it writes, that job's own unlanded parents and its sealed head, imported into the
+/// project. Hot files ([`crate::access::SHARED_FILES`]) and declared reads count for nothing,
+/// as in the file wait. A job that cannot be read, is not sealed, was queued for another branch
+/// or stands on work that is no longer pending is left out.
+pub(crate) fn pin_parents(
+    room: &Room,
+    pending: &[String],
+    paths: &[String],
+    access: Option<&crate::access::JobAccess>,
+) -> Result<Vec<Parent>> {
+    let project = roomia_platform::fs::canonicalize(room.workspace())?;
+    let declared = Declared::new(&project, paths, access);
+    if declared.folders.is_empty() && declared.files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target = git_text(&project, &["symbolic-ref", "HEAD"])?;
+    let head = git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    // Every pending sealed head so far, whether the new job needs it or not.
+    let mut sealed: Vec<Parent> = Vec::new();
+    let mut parents: Vec<Parent> = Vec::new();
+    for id in pending {
+        let Ok(worktree) = Worktree::load(room, id) else {
+            continue;
+        };
+        if worktree.target != target {
+            continue;
+        }
+        let found = (|| -> Result<Vec<Parent>> {
+            // Its commit would bring back room commits that were dropped since, and cannot land.
+            ensure!(
+                is_ancestor(&project, worktree.from_room(), &head)?,
+                "the room branch moved away from its starting commit"
+            );
+            let this = Parent {
+                job: id.clone(),
+                commit: worktree.sealed_head()?,
+                base: worktree.base.clone(),
+            };
+            let mut found: Vec<Parent> = worktree
+                .unlanded_parents(&head)?
+                .into_iter()
+                .cloned()
+                .collect();
+            if found.iter().any(|parent| !sealed.contains(parent)) {
+                return Ok(Vec::new());
+            }
+            sealed.push(this.clone());
+            let overlaps = worktree.sealed_paths(&this.commit)?.iter().any(|path| {
+                declared.covers(path)
+                    && !path
+                        .to_str()
+                        .is_some_and(|path| crate::access::is_shared(&path.replace('\\', "/")))
+            });
+            if !overlaps {
+                return Ok(Vec::new());
+            }
+            worktree.import_head(&this.commit)?;
+            found.push(this);
+            Ok(found)
+        })();
+        match found {
+            Ok(found) => {
+                for parent in found {
+                    if !parents.contains(&parent) {
+                        parents.push(parent);
+                    }
+                }
+            }
+            Err(error) => eprintln!("roomia: not starting from pending job {id}: {error:#}"),
+        }
+    }
+    Ok(parents)
+}
+
+/// The commit job `id` starts from: the room commit `head` with those of `parents` it does not
+/// hold yet merged in, in order, and these parents. `None` when there are none or one does not
+/// merge cleanly.
+fn stack(
+    room: &Room,
+    project: &Path,
+    id: &str,
+    head: &str,
+    parents: &[Parent],
+) -> Result<Option<(String, Vec<Parent>)>> {
+    let mut start = head.to_owned();
+    let mut used = Vec::new();
+    for parent in parents {
+        if parent.landed(project, head)? {
+            continue;
+        }
+        used.push(parent.clone());
+        if is_ancestor(project, &parent.commit, &start)? {
+            continue;
+        }
+        start = if is_ancestor(project, &start, &parent.commit)? {
+            parent.commit.clone()
+        } else {
+            let message = format!("Start job {id} from pending job {}", parent.job);
+            match merge_commit(project, &start, &parent.commit, &message)? {
+                Ok(merged) => merged,
+                Err(_) => return Ok(None),
+            }
+        };
+    }
+    if used.is_empty() {
+        return Ok(None);
+    }
+    ensure_untracked_room(room, project, &start)?;
+    Ok(Some((start, used)))
 }
 
 pub(crate) fn is_ancestor(path: &Path, older: &str, newer: &str) -> Result<bool> {
@@ -6641,6 +6879,7 @@ mod tests {
             job: "parent".into(),
             commit: work.commit.clone().unwrap(),
             base: work.base.clone(),
+            parents: Vec::new(),
         };
         // The room branch moves on; the saved work still starts from an ancestor of it.
         commit_file(&project, "room.rs", "room\n")?;
@@ -6677,6 +6916,69 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("job parent has no saved work"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_checkout_on_pending_work_lands_only_after_it() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let parent = Worktree::create(&room, "parent")?;
+        fs::write(parent.path.join("seed"), "parent")?;
+        let pinned = parent.seal("parent", &[])?;
+        let current = commit_file(&project, "room.rs", "room\n")?;
+
+        let pending = ["parent".to_owned()];
+        let unrelated = pin_parents(&room, &pending, &["other.rs".into()], None)?;
+        assert!(unrelated.is_empty());
+        let parents = pin_parents(&room, &pending, &["seed".into()], None)?;
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0].commit, pinned);
+
+        // The start holds both sides, and the job's own changes hold neither.
+        let child = Worktree::create_with(&room, "child", None, &parents)?;
+        assert_eq!(fs::read_to_string(child.path.join("seed"))?, "parent");
+        assert!(child.path.join("room.rs").is_file());
+        assert_eq!(child.from_room(), current);
+        fs::write(child.path.join("child.rs"), "child")?;
+        let head = child.seal("child", &[".".into()])?;
+        assert_eq!(child.sealed_paths(&head)?, [PathBuf::from("child.rs")]);
+        // A third job on the child's file needs the parent's commit first.
+        let both = ["parent".to_owned(), "child".to_owned()];
+        let chain = pin_parents(&room, &both, &["child.rs".into()], None)?;
+        let chain: Vec<&str> = chain.iter().map(|parent| parent.job.as_str()).collect();
+        assert_eq!(chain, ["parent", "child"]);
+
+        // No way in lands the parent's change through the child.
+        let child = Worktree::load(&room, "child")?;
+        let error = child.candidate(&current).unwrap_err().to_string();
+        assert!(error.contains("of job parent"), "{error}");
+        let forced = child.land(&room, &Candidate::FastForward(head));
+        assert!(matches!(forced, Err(LandError::HeadMoved(_))), "{forced:?}");
+        assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, current);
+
+        assert!(parent.finish(&room, "parent")?.is_none());
+        assert!(child.finish(&room, "child")?.is_none());
+        assert_eq!(fs::read_to_string(project.join("seed"))?, "parent");
+        assert_eq!(fs::read_to_string(project.join("child.rs"))?, "child");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_work_that_does_not_merge_cleanly_is_left_out() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let parent = Worktree::create(&room, "parent")?;
+        fs::write(parent.path.join("seed"), "parent")?;
+        parent.seal("parent", &[])?;
+        let current = commit_file(&project, "seed", "room")?;
+        let parents = pin_parents(&room, &["parent".into()], &["seed".into()], None)?;
+        assert_eq!(parents.len(), 1);
+
+        let child = Worktree::create_with(&room, "child", None, &parents)?;
+        assert!(child.parents().is_empty());
+        assert_eq!(child.base, current);
+        assert_eq!(fs::read_to_string(child.path.join("seed"))?, "room");
         Ok(())
     }
 

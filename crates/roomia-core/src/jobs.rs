@@ -43,7 +43,7 @@ use crate::{
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
     view::{JobView, Options},
-    workspace::{SavedStart, SavedWork},
+    workspace::{Parent, SavedStart, SavedWork},
 };
 
 const RECENT_HANDOFFS: usize = 20;
@@ -516,6 +516,13 @@ pub(crate) struct Job {
     /// The `from_saved` jobs before this one, oldest first; its depth is the length.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     chain: Vec<String>,
+    /// The pending jobs whose sealed commits this job's checkout started from, oldest first
+    /// (#350). It does not land before they did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parents: Vec<Parent>,
+    /// Why the sealed job waits for one of its `parents`, while it is `Merging`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_wait: Option<String>,
     /// The shell command patterns a senior call expects to run (#247).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     expected_shell: Vec<String>,
@@ -987,6 +994,8 @@ impl Job {
             work: None,
             from_saved: None,
             chain: Vec::new(),
+            parents: Vec::new(),
+            parent_wait: None,
             expected_shell: Vec::new(),
             shell_free: None,
             role_downgraded: None,
@@ -1071,9 +1080,33 @@ impl Job {
     }
 
     /// Counts towards [`MAX_UNFINISHED`]: running, in a fix round, or in or on its way to the
-    /// merge queue. A job that waits for the leader does not, so an unread review stops no work.
+    /// merge queue. A job that waits for the leader does not, so an unread review stops no work,
+    /// and neither does one that waits for a job it started from.
     fn unfinished(&self) -> bool {
-        self.status.seated() || self.status == Status::Merging
+        self.status.seated() || (self.status == Status::Merging && self.parent_wait.is_none())
+    }
+
+    /// Whether queued jobs on the declared files of this one wait for it (#227). A merging job's
+    /// changes are not on the room branch yet, so its files stay declared although it holds no
+    /// chair. One that waits for a parent holds none: the parent may have to run again on the
+    /// same files, and a rejected parent never lands.
+    fn holds_files(&self) -> bool {
+        self.occupies_chair() || (self.merges_without_chair() && self.parent_wait.is_none())
+    }
+
+    /// The job's work is sealed, not on the room branch and not settled by the leader, so a new
+    /// job on the same files may start from it (#350): in leader review, on its way through the
+    /// merge queue, or blocked or parked. A revision that stopped halfway is not sealed. The
+    /// checkout has the last word (see [`crate::workspace::pin_parents`]).
+    fn seals_pending_work(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Review | Status::Merging | Status::Blocked
+        ) && self.dismissed.is_none()
+            && !self.stopping
+            && !self.merge_landed()
+            && !self.review_rejected()
+            && self.error.as_deref() != Some(REVISION_INTERRUPTED_ERROR)
     }
 
     /// The leader sent the job back and its revision is queued or running.
@@ -3104,7 +3137,7 @@ impl Jobs {
         let mut jobs = self.records_cached()?;
         let mut occupied = HashSet::new();
         let mut active_agents = HashMap::new();
-        // The declared access of the jobs that hold a chair (#227).
+        // The declared access of the jobs that hold their files (#227).
         let mut working: Vec<(String, JobAccess)> = Vec::new();
         let mut unfinished = 0;
         for job in &mut jobs {
@@ -3114,9 +3147,7 @@ impl Jobs {
                 occupied.extend(job.chair);
                 *active_agents.entry(job.agent.clone()).or_insert(0) += 1;
             }
-            // A merging job's changes are not on the room branch yet, so its files stay
-            // declared although it holds no chair.
-            if (job.occupies_chair() || job.merges_without_chair())
+            if job.holds_files()
                 && let Some(access) = &job.access
             {
                 working.push((job.id.clone(), access.clone()));
@@ -3572,6 +3603,8 @@ impl Jobs {
             work: None,
             from_saved: None,
             chain: Vec::new(),
+            parents: Vec::new(),
+            parent_wait: None,
             expected_shell: Vec::new(),
             shell_free: None,
             role_downgraded: None,
@@ -4760,6 +4793,7 @@ impl Jobs {
                 job: id.clone(),
                 commit,
                 base: work.base.clone(),
+                parents: job.parents.clone(),
             })
         });
         saved.with_context(|| format!("job {id} has no saved work"))
@@ -4780,6 +4814,72 @@ impl Jobs {
         job.chain.push(parent.to_owned());
         self.save(&job)?;
         Ok(work)
+    }
+
+    /// The commits job `id` starts from besides the room branch: those of the pending jobs that
+    /// changed a file it declared it writes, oldest first (#350).
+    pub(crate) fn pin_parents(&self, room: &Room, id: &str) -> Result<Vec<Parent>> {
+        let new = self.read(id)?;
+        let mut pending = self.records_cached()?;
+        let now = Utc::now();
+        for job in &mut pending {
+            project(job, &self.0, now);
+        }
+        pending.retain(|job| job.id != id && job.seals_pending_work());
+        pending.sort_unstable_by(|left, right| {
+            (left.stages.called.unwrap_or(left.started), &left.id)
+                .cmp(&(right.stages.called.unwrap_or(right.started), &right.id))
+        });
+        let pending: Vec<String> = pending.into_iter().map(|job| job.id).collect();
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::workspace::pin_parents(room, &pending, &new.paths, new.access.as_ref())
+    }
+
+    /// Records the pending jobs whose commits the checkout of job `id` started from (#350).
+    pub(crate) fn record_parents(&self, id: &str, parents: &[Parent]) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.parents != parents {
+            job.parents = parents.to_vec();
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    /// Shows why a sealed job waits for one of its parents as its phase, or with `None` that the
+    /// wait is over. The job is not in the merge queue meanwhile, so no stage is recorded.
+    pub(crate) fn set_parent_wait(&self, id: &str, reason: Option<&str>) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.status != Status::Merging || job.parent_wait.as_deref() == reason {
+            return Ok(());
+        }
+        job.phase = Some(reason.unwrap_or("queued").into());
+        job.parent_wait = reason.map(str::to_owned);
+        self.save(&job)
+    }
+
+    /// Where a parent that is not on the room branch stands, in a few words.
+    pub(crate) fn parent_state(&self, parent: &Parent) -> &'static str {
+        let Ok(job) = self.projected(&parent.job, Utc::now()) else {
+            return "its record is gone";
+        };
+        if job.review_rejected() {
+            return "the leader rejected it";
+        }
+        if job.merge_landed() {
+            return "it ended without landing the commit this job started from";
+        }
+        match job.status {
+            Status::Review => "it waits for leader review",
+            Status::Merging if job.parent_wait.is_some() => "it waits for a job it started from",
+            Status::Merging => "it is in the merge queue",
+            Status::Queued | Status::Running | Status::Waiting => "its agent is changing it",
+            Status::Blocked if job.dismissed.is_none() => "its merge is blocked",
+            _ => "it ended without landing",
+        }
     }
 
     /// A continued job (`continue: ID`) whose earlier job has saved work it does not start
@@ -5028,6 +5128,7 @@ impl Jobs {
             landed_outside: job.landed_outside(),
             access: job.access,
             file_wait: job.file_wait,
+            parents: job.parents,
             conversation: job.conversation,
             shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
@@ -5469,6 +5570,9 @@ impl Jobs {
         }
         if let Some(conversation) = job.conversation {
             entry["conversation"] = json!(conversation);
+        }
+        if !job.parents.is_empty() {
+            entry["parents"] = json!(job.parents);
         }
         entry
     }
@@ -7533,6 +7637,14 @@ impl Jobs {
         }
         if let Some(conversation) = job.conversation {
             view["conversation"] = json!(conversation);
+        }
+        if !job.parents.is_empty() {
+            view["parents"] = json!(job.parents);
+        }
+        if job.status == Status::Merging
+            && let Some(reason) = &job.parent_wait
+        {
+            view["parent_wait"] = reason.as_str().into();
         }
         add_stop_facts(&mut view, job);
         Ok(view)
@@ -12712,6 +12824,151 @@ mod tests {
         let job = jobs.read("inside")?;
         assert!(job.reviews.is_empty());
         assert!(job.stages.entered_merge_queue.is_some());
+        Ok(())
+    }
+
+    /// A running junior job that declared `seed.txt` and `own.txt`.
+    fn declares_both(jobs: &Jobs, id: &str) -> Result<()> {
+        seated(jobs, id, 2)?;
+        let mut job = jobs.read(id)?;
+        job.role = Some("junior".into());
+        job.access = Some(JobAccess {
+            edit: vec!["seed.txt".into(), "own.txt".into()],
+            ..JobAccess::default()
+        });
+        jobs.save(&job)
+    }
+
+    /// A job started from the pending work on its files, as a call starts it, whose checkout
+    /// wrote only `own.txt`.
+    fn child_job(room: &Room, id: &str) -> Result<PendingMerge> {
+        let jobs = Jobs::new(room);
+        declares_both(&jobs, id)?;
+        let parents = jobs.pin_parents(room, id)?;
+        let worktree = crate::workspace::Worktree::create_with(room, id, None, &parents)?;
+        jobs.record_parents(id, worktree.parents())?;
+        fs::write(worktree.path.join("own.txt"), "child\n")?;
+        let head = worktree.seal(id, &[])?;
+        jobs.enter_merge(id)?;
+        Ok(PendingMerge::new(worktree, head))
+    }
+
+    /// The job once its phase contains `text`, or as it is after a minute.
+    fn job_in_phase(jobs: &Jobs, id: &str, text: &str) -> Result<Job> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let job = jobs.read(id)?;
+            let reached = job
+                .phase
+                .as_deref()
+                .is_some_and(|phase| phase.contains(text));
+            if reached || Instant::now() >= deadline {
+                return Ok(job);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn project_git(room: &Room, args: &[&str]) -> Result<String> {
+        let out = crate::test_git(&room.workspace()).args(args).output()?;
+        ensure!(out.status.success(), "git {args:?} failed");
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    }
+
+    #[test]
+    fn a_job_starts_from_pending_work_on_its_files_and_lands_after_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let project = room.workspace();
+        crate::trust::set(&project, true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let parent = sealed_job(&room, "parent", &["seed.txt"], |_| {})?;
+        let child = child_job(&room, "child")?;
+        let checkout = child.worktree.path.clone();
+        assert_eq!(fs::read_to_string(checkout.join("seed.txt"))?, "changed\n");
+        let job = jobs.read("child")?;
+        assert_eq!(job.parents.len(), 1);
+        assert_eq!(job.parents[0].job, "parent");
+        assert_eq!(job.parents[0].commit, parent.head);
+        assert_eq!(jobs.view(&job, 100)?["parents"][0]["job"], "parent");
+
+        // Its own diff leaves the parent's file out, so it needs no review for it.
+        assert_eq!(
+            child.worktree.sealed_paths(&child.head)?,
+            [PathBuf::from("own.txt")]
+        );
+        let base = child.worktree.review_base();
+        let diff = child.worktree.review_diff(base, &child.head)?;
+        assert!(
+            diff.contains("own.txt") && !diff.contains("seed.txt"),
+            "{diff}"
+        );
+        assert_eq!(waits(&jobs, "child", &child)?, None);
+
+        let (outcome, waited) = thread::scope(|scope| {
+            // The parent lands only once the child waits for it.
+            let landing = scope.spawn(|| -> Result<(Job, String)> {
+                let job = job_in_phase(&jobs, "child", "waiting for job parent");
+                let head = project_git(&room, &["rev-parse", "HEAD"]);
+                project_git(&room, &["merge", "--quiet", "--ff-only", &parent.head])?;
+                Ok((job?, head?))
+            });
+            let outcome = crate::merge_queue::process(&room, &jobs, "child", child);
+            (outcome, landing.join().expect("landing thread"))
+        });
+        let (job, head) = waited?;
+        assert!(job.parent_wait.is_some(), "{:?}", job.phase);
+        assert!(!job.unfinished() && !job.holds_files());
+        assert_eq!(head, start, "the child landed before its parent");
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert_eq!(fs::read_to_string(project.join("seed.txt"))?, "changed\n");
+        assert_eq!(fs::read_to_string(project.join("own.txt"))?, "child\n");
+        assert!(jobs.read("child")?.parent_wait.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_rejected_parent_keeps_its_child_waiting() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let parent = sealed_job(&room, "parent", &["seed.txt", ".gitignore"], |_| {})?;
+        assert!(waits(&jobs, "parent", &parent)?.is_some());
+        let child = child_job(&room, "child")?;
+        assert_eq!(jobs.read("child")?.parents.len(), 1);
+        jobs.reject_review(&room, "parent", "not wanted")?;
+
+        // Neither the rejected work nor the child that stands on it is a start for new jobs.
+        declares_both(&jobs, "other")?;
+        assert!(jobs.pin_parents(&room, "other")?.is_empty());
+
+        let (outcome, waited) = thread::scope(|scope| {
+            // Nothing else ends the wait, so the test cancels the child.
+            let cancel = scope.spawn(|| -> Result<Job> {
+                let job = job_in_phase(&jobs, "child", "the leader rejected it");
+                jobs.cancel("id child")?;
+                job
+            });
+            let outcome = crate::merge_queue::process(&room, &jobs, "child", child);
+            (outcome, cancel.join().expect("cancelling thread"))
+        });
+        let job = waited?;
+        let reason = "waiting for job parent: the leader rejected it";
+        assert_eq!(job.phase.as_deref(), Some(reason));
+        assert_eq!(jobs.view(&job, 100)?["parent_wait"], reason);
+        assert_eq!(outcome.state, MergeState::Cancelled, "{outcome:?}");
+        assert_eq!(project_git(&room, &["rev-parse", "HEAD"])?, start);
+        // The child's work stays, and the recovery steps name what its branch also holds.
+        let kept = crate::workspace::Worktree::load(&room, "child")?;
+        assert_eq!(fs::read_to_string(kept.path.join("own.txt"))?, "child\n");
+        assert!(kept.recovery().contains("the work of job parent"));
         Ok(())
     }
 
