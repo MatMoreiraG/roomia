@@ -34,6 +34,7 @@
 "center.chairs_working" = "{count} chairs are working"
 "center.clear_chair_tip" = "Clear this result from the chair"
 "center.close_pane" = "Close pane"
+"center.compact_window_left" = "{left}% left to compact window"
 "center.current_leader" = "current"
 "center.drop_above" = "Above"
 "center.drop_below" = "Below"

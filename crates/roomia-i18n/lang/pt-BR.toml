@@ -436,6 +436,7 @@
 "center.chairs_working" = "{count} cadeiras estão trabalhando"
 "center.clear_chair_tip" = "Limpar este resultado da cadeira"
 "center.close_pane" = "Fechar painel"
+"center.compact_window_left" = "faltam {left}% da janela de compactação"
 "center.current_leader" = "atual"
 "center.drop_above" = "Acima"
 "center.drop_below" = "Abaixo"

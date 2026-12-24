@@ -22,7 +22,7 @@ impl LeaderStatus {
             compact_window: against_window.is_some(),
             context: against_window
                 .or_else(|| Usage::from_json(&input["context_window"]["used_percentage"])),
-            five_hour:Usage::from_json(&input["rate_limits"]["five_hour"]["used_percentage"]),
+            five_hour: Usage::from_json(&input["rate_limits"]["five_hour"]["used_percentage"]),
         };
         (status.model.is_some()
             || status.effort.is_some()
@@ -36,7 +36,11 @@ impl LeaderStatus {
     pub fn context_text(&self) -> Option<String> {
         let percent = self.context?.percent;
         Some(if self.compact_window {
-            format!("{}% left to compact window", (100 - percent).max(0))
+            roomia_i18n::t(
+                "center.compact_window_left",
+                "{left}% left to compact window",
+            )
+            .replace("{left}", &(100 - percent).max(0).to_string())
         } else {
             format!("{percent}%")
         })
