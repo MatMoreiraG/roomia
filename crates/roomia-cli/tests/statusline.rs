@@ -111,6 +111,38 @@ fn app_statusline_records_raw_input_and_saves_the_leaders_reading() -> Result<()
 }
 
 #[test]
+fn app_statusline_record_names_a_configured_compact_window() -> Result<()> {
+    let root = roomia_core::canonical_tempdir()?;
+    let home = root.path();
+    let record = home.join("app-status.json");
+    let payload = json!({"context_window": {"total_input_tokens": 90000}}).to_string();
+    let report = |vars: &[(&str, &str)]| -> Result<Vec<u8>> {
+        let mut app = roomia(home);
+        app.env("ROOMIA_APP", "1")
+            .env("ROOMIA_APP_RECORD", &record)
+            .envs(vars.iter().copied());
+        run_statusline(app, &["statusline", "--no-color"], payload.as_bytes())?;
+        Ok(fs::read(&record)?)
+    };
+
+    let window = ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "300000");
+    let saved: serde_json::Value = serde_json::from_slice(&report(&[window])?)?;
+    assert_eq!(saved["roomia_auto_compact_window"], 300000);
+    assert_eq!(saved["context_window"]["total_input_tokens"], 90000);
+
+    for vars in [
+        &[][..],
+        &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "auto")],
+        &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "5000")],
+        &[window, ("DISABLE_AUTO_COMPACT", "1")],
+        &[window, ("DISABLE_COMPACT", "true")],
+    ] {
+        assert_eq!(report(vars)?, payload.as_bytes(), "{vars:?}");
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn app_statusline_still_updates_the_leaders_session() -> Result<()> {
     use roomia_core::leaders::{self, Record};

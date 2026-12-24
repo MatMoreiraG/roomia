@@ -7,17 +7,22 @@ pub struct LeaderStatus {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub context: Option<Usage>,
+    /// `context` is measured against the configured auto-compact window, not the model's.
+    pub compact_window: bool,
     pub five_hour: Option<Usage>,
 }
 
 impl LeaderStatus {
     pub fn parse(json: &[u8]) -> Option<Self> {
         let input: Value = serde_json::from_slice(json).ok()?;
+        let against_window = compact_window_usage(&input);
         let status = Self {
             model: text(&input["model"]["display_name"]),
             effort: text(&input["effort"]["level"]),
-            context: Usage::from_json(&input["context_window"]["used_percentage"]),
-            five_hour: Usage::from_json(&input["rate_limits"]["five_hour"]["used_percentage"]),
+            compact_window: against_window.is_some(),
+            context: against_window
+                .or_else(|| Usage::from_json(&input["context_window"]["used_percentage"])),
+            five_hour:Usage::from_json(&input["rate_limits"]["five_hour"]["used_percentage"]),
         };
         (status.model.is_some()
             || status.effort.is_some()
@@ -25,6 +30,29 @@ impl LeaderStatus {
             || status.five_hour.is_some())
         .then_some(status)
     }
+
+    /// The meter's figure: what is left of the auto-compact window when it is known, else the
+    /// share of the model's context window in use.
+    pub fn context_text(&self) -> Option<String> {
+        let percent = self.context?.percent;
+        Some(if self.compact_window {
+            format!("{}% left to compact window", (100 - percent).max(0))
+        } else {
+            format!("{percent}%")
+        })
+    }
+}
+
+/// The context tokens as a share of the auto-compact window `roomia statusline` adds to the
+/// report. Claude Code's own `used_percentage` is against the model's whole window.
+fn compact_window_usage(input: &Value) -> Option<Usage> {
+    let mut window = input["roomia_auto_compact_window"].as_u64()?;
+    let context = &input["context_window"];
+    if let Some(size) = context["context_window_size"].as_u64() {
+        window = window.min(size);
+    }
+    let tokens = context["total_input_tokens"].as_u64()?;
+    (window > 0).then(|| Usage::rounded(tokens as f64 * 100.0 / window as f64))
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -46,11 +74,14 @@ pub enum Level {
 
 impl Usage {
     fn from_json(value: &Value) -> Option<Self> {
-        let used = value.as_f64()?;
-        Some(Self {
+        value.as_f64().map(Self::rounded)
+    }
+
+    fn rounded(used: f64) -> Self {
+        Self {
             // Match printf "%.0f", including ties.
             percent: used.round_ties_even() as i64,
-        })
+        }
     }
 
     pub fn level(self) -> Level {
@@ -101,6 +132,53 @@ mod tests {
         for input in ["", "{}", "{", "null", r#"{"model":{"display_name":123}}"#] {
             assert_eq!(LeaderStatus::parse(input.as_bytes()), None);
         }
+    }
+
+    #[test]
+    fn a_known_compact_window_replaces_the_share_of_the_whole_window() {
+        let parse = |extra: &str| {
+            let report = format!(
+                r#"{{{extra}"context_window": {{
+                    "total_input_tokens": 292116,
+                    "context_window_size": 1000000,
+                    "used_percentage": 29
+                }}}}"#
+            );
+            LeaderStatus::parse(report.as_bytes()).unwrap()
+        };
+
+        let unknown = parse("");
+        assert!(!unknown.compact_window);
+        assert_eq!(unknown.context_text().as_deref(), Some("29%"));
+
+        let known = parse(r#""roomia_auto_compact_window": 300000,"#);
+        assert!(known.compact_window);
+        assert_eq!(known.context, Some(Usage { percent: 97 }));
+        assert_eq!(
+            known.context_text().as_deref(),
+            Some("3% left to compact window")
+        );
+
+        let past = parse(r#""roomia_auto_compact_window": 200000,"#);
+        assert_eq!(
+            past.context_text().as_deref(),
+            Some("0% left to compact window")
+        );
+
+        // A window over the model's cannot put compaction further away.
+        let larger = parse(r#""roomia_auto_compact_window": 2000000,"#);
+        assert_eq!(larger.context, Some(Usage { percent: 29 }));
+    }
+
+    #[test]
+    fn a_window_without_a_token_count_keeps_the_reported_share() {
+        let status = LeaderStatus::parse(
+            br#"{"roomia_auto_compact_window": 300000,
+                "context_window": {"used_percentage": 29}}"#,
+        )
+        .unwrap();
+        assert!(!status.compact_window);
+        assert_eq!(status.context_text().as_deref(), Some("29%"));
     }
 
     #[test]

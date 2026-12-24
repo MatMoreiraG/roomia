@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     env,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -91,11 +92,43 @@ fn read_input() -> Option<Value> {
         stdin.read_to_end(&mut raw).ok()?;
         // The pane can end while a hook is still running. Keep the normal hook updates
         // even if its record directory has already been removed.
-        let _ = write_app_record(Path::new(&path), &raw);
+        let record = with_compact_window(&raw, configured_compact_window());
+        let _ = write_app_record(Path::new(&path), &record);
         serde_json::from_slice(&raw).ok()
     } else {
         serde_json::from_reader(stdin).ok()
     }
+}
+
+/// The auto-compact window set in Claude Code's environment, which this hook inherits. The
+/// status report itself does not carry it. A window set only in Claude Code's settings or with
+/// `--autocompact` is not seen.
+fn configured_compact_window() -> Option<u64> {
+    let off = |name| {
+        env::var_os(name).is_some_and(|value| !matches!(value.to_str(), Some("" | "0" | "false")))
+    };
+    if off("DISABLE_COMPACT") || off("DISABLE_AUTO_COMPACT") {
+        return None;
+    }
+    env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+        .ok()?
+        .parse()
+        .ok()
+        // Claude Code asks for at least 100000 tokens; what it does with less is not known.
+        .filter(|window| *window >= 100_000)
+}
+
+/// The app's copy of the report: as received, unless there is a window to tell the app about.
+fn with_compact_window(raw: &[u8], window: Option<u64>) -> Cow<'_, [u8]> {
+    if let Some(window) = window
+        && let Ok(Value::Object(mut report)) = serde_json::from_slice(raw)
+    {
+        report.insert("roomia_auto_compact_window".into(), window.into());
+        if let Ok(record) = serde_json::to_vec(&report) {
+            return Cow::Owned(record);
+        }
+    }
+    Cow::Borrowed(raw)
 }
 
 fn write_app_record(path: &Path, raw: &[u8]) -> io::Result<()> {

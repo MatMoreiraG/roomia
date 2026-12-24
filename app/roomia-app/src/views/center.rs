@@ -3303,10 +3303,10 @@ fn leader_status(theme: &Theme, status: Option<&LeaderStatus>) -> Div {
                     .bg(hsla(c.line_soft))
                     .child(div().w(gpui::relative(fill)).h_full().bg(colour)),
             )
-            .child(
-                div()
-                    .text_color(colour)
-                    .child(format!("{}%", usage.percent)),
+            .children(
+                status
+                    .context_text()
+                    .map(|text| div().text_color(colour).child(text)),
             )
     });
     let five_hour = status.five_hour.map(|usage| {
