@@ -327,19 +327,28 @@ fn a_signed_in_codex_call_uses_its_worker_login_folder_and_quota() -> Result<()>
     assert!(!fixture.ran("access")?.contains("changed"));
     assert!(!fixture.ran("access")?.contains("added"));
 
-    // The quota readings of these calls are in the worker login folder.
+    // The only quota readings are in the worker login folder. A capped account needs a reading, so
+    // the first call shows that they are found and the second that the cap applies to them.
+    fs::write(fixture.config("budgets"), "codex 70 50\n")?;
     let sessions = login.join("sessions");
     fs::create_dir_all(&sessions)?;
-    let now = Utc::now();
-    let limits = json!({"primary": {"used_percent": 100, "resets_at": now + Duration::hours(3)}});
-    fs::write(
-        sessions.join("rollout-fixture.jsonl"),
-        json!({"timestamp": now, "rate_limits": limits}).to_string(),
-    )?;
+    let read = |used: u8| -> Result<()> {
+        let now = Utc::now();
+        let window = |n: u8| json!({"used_percent": n, "resets_at": now + Duration::hours(3)});
+        let limits = json!({"primary": window(used), "secondary": window(10)});
+        fs::write(
+            sessions.join("rollout-fixture.jsonl"),
+            json!({"timestamp": now, "rate_limits": limits}).to_string(),
+        )?;
+        Ok(())
+    };
+    read(10)?;
+    fixture.called("codex", &[])?;
+    read(60)?;
     let refused = fixture.call("codex", &[])?;
-    assert!(!refused.status.success());
     let err = String::from_utf8(refused.stderr)?;
-    assert!(err.contains("quota"), "{err}");
+    assert!(!refused.status.success(), "{err}");
+    assert!(err.contains("cap reached"), "{err}");
     Ok(())
 }
 
