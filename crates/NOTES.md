@@ -111,7 +111,7 @@ code exists but was not run against the real CLI here.
 | Codex | `roomia statusline --standalone` with `ROOMIA_LEADER` (Codex rollouts); not verified as a footer | no; the `inbox` footer on tool replies, `inbox` and `awaitmail` only. `codex queue --message` (0.167.0) can message an existing session; not used by roomia and not verified live | `roomia account add codex`: the CLI's own login only; accounts set up earlier with a saved key keep working | `roomia lead`, `-c mcp_servers.roomia.*` |
 | OpenCode | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `OPENCODE_CONFIG_CONTENT`; not verified against the real CLI |
 | Copilot | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `--additional-mcp-config`; not verified against the real CLI |
-| agy | `--standalone` only (agy cache); not verified | no | no (one instance only, Antigravity terms) | `roomia lead` writes or updates `mcpServers.roomia` in `~/.gemini/config/mcp_config.json` before starting |
+| agy | `--standalone` only (agy cache); not verified | no | no (one instance only, Antigravity terms) | `roomia lead` runs `agy mcp add` for `roomia` before starting |
 | Devin | not verified | no; a Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin | no (`account add` refuses) | `roomia lead`, `--process-model in-process` (attach MCP with `devin mcp add`; not verified against the real CLI) |
 | Cursor, local | not verified | no | no (`account add` refuses) | no (`roomia lead` refuses) |
 
@@ -303,11 +303,11 @@ file itself (`account remove` deletes the account's whole folder, as for any acc
 environment (no `AUTH_VARS` removed, no `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`MCP_TOOL_TIMEOUT`).
 OpenCode gets `mcp.roomia` (`type = "local"`, `command` array, `environment`) merged into
 `OPENCODE_CONFIG_CONTENT`, the variable its adapter already uses; Copilot gets
-`--additional-mcp-config` with an `mcpServers.roomia` object. agy reads MCP servers only from
-`~/.gemini/config/mcp_config.json` (section below): every `lead agy` launch writes or updates the
-roomia server for that room before starting agy, preserving other servers and refreshing
-`ROOMIA_LEADER_RUN`. An empty file is treated as an empty config; invalid JSON stops the launch
-without overwriting the file. Devin runs with `--process-model in-process`, leaves permission mode
+`--additional-mcp-config` with an `mcpServers.roomia` object. For agy, every `lead agy` launch
+runs `agy mcp add --env KEY=value ... roomia -- <roomia> --room <room> mcp` (add or update) before
+starting agy, refreshing `ROOMIA_LEADER_RUN`. agy writes its own MCP config; roomia never opens
+it, since it can hold other servers' keys. If the command fails or agy is missing, the launch stops
+and shows the command to run by hand. Devin runs with `--process-model in-process`, leaves permission mode
 to the user's own settings (never passing `dangerous`), and does not edit Devin's `mcp_config.json`
 (attach roomia with `devin mcp add`). Every server block (Codex too, as `mcp_servers.roomia.env.ROOMIA_LEADER`)
 carries `ROOMIA_LEADER`, since a CLI may start MCP servers with only a few of its variables. Tested with fake executables
@@ -1039,8 +1039,8 @@ In `~/.gemini/settings.json`, set `timeout` in milliseconds.
 Gemini CLI appends MCP server instructions to its system instructions.
 [Gemini CLI MCP instructions](https://geminicli.com/docs/tools/mcp-server/#instructions)
 
-`roomia lead agy` registers the server in `~/.gemini/config/mcp_config.json` with
-`"timeoutSeconds": 660`. Antigravity’s default MCP mode caches the instructions on disk and puts the
+`roomia lead agy` registers the server with `agy mcp add`. That command has no timeout flag that
+we know of, so roomia no longer sets `timeoutSeconds` (it was 660). Antigravity’s default MCP mode caches the instructions on disk and puts the
 cache directory in the model’s prompt. Roomia passes a private session directory through `--add-dir`
 with one `always_on` rule per instruction section. Antigravity injects those rules on each turn,
 including after compaction, subject to its shared budget for all active rules. Roomia removes the

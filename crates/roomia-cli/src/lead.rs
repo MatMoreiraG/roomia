@@ -279,7 +279,7 @@ fn configure(
         "codex" => providers::codex::lead::configure(&mut cmd, &server, lead),
         "opencode" => providers::opencode::lead::configure(&mut cmd, &server)?,
         "copilot" => providers::copilot::lead::configure(&mut cmd, &server),
-        "agy" => providers::agy::lead::setup(home, &server)?,
+        "agy" => providers::agy::lead::setup(base(lead), &server)?,
         "devin" => {
             // Devin reads MCP servers from `mcp_config.json` under XDG_CONFIG_HOME; this launch
             // gets a scratch config home that links the user's entries and adds roomia's.
