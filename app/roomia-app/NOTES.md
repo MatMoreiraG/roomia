@@ -37,7 +37,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/dropdown.rs` | no | which top card's dropdown is open and the rows each one lists |
 | `src/state/closing.rs` | no | closing with running jobs: rooms to ask about, jobs to cancel, the cancel and wait |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
-| `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report. Claude Code reports context use against the model's whole window and no compaction point. When `roomia statusline` added `roomia_auto_compact_window` (from `CLAUDE_CODE_AUTO_COMPACT_WINDOW`), the meter shows what is left of that window instead |
+| `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report. When `roomia statusline` added `roomia_auto_compact_window` (from `CLAUDE_CODE_AUTO_COMPACT_WINDOW`), the meter shows what is left of that window. Without it, a report from Claude Code 2.1.336 or newer has `used_percentage` against the auto-compact window (the model's when auto-compact is off), and the meter shows what is left as to the compaction window; older or unversioned reports show the share of the model's window |
 | `src/state/existing.rs` | no | leaders running elsewhere, take-over arguments, ending one before a resume |
 | `src/views/existing.rs` | yes | the "already running" control, take-over confirmation and flow |
 | `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
