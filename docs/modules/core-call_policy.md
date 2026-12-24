@@ -94,7 +94,9 @@ Settings from `[check]`: `enabled`, `max_resumes`, `stop_without_progress`, `tok
 Settings from `[admission]`: `enabled`, `policy` (memory/CPU limits). `gate(room)` returns a `Gate` or `None`.
 
 ### `LeaderPolicy`
-Settings from `[leader]`: `require_model_reason`, `max_unread`, `card_read_minutes`.
+Settings from `[leader]`: `require_model_reason`, `max_unread`, `card_read_minutes`. The room's
+`[leader] view` (the app's leader pane view) is checked here too and read by
+`settings::room_leader_view`.
 
 ### `auto_chairs(ram_bytes, threads)` / `auto_min_free_mem(ram_bytes)`
 Defaults for `[room] chairs` and `min_free_mem`.

@@ -63,6 +63,9 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
     // A read-only view leaves this empty; the quota card shows the local agent from it.
     view.local = view::local_view(&room);
     let mut details = RoomDetails::from_view(&view, now);
+    details.leader_view = std::fs::read_to_string(view.room.join("room.toml"))
+        .ok()
+        .and_then(|text| roomia_core::settings::room_leader_view(&text));
     if let Ok(costs) = room.cost_history() {
         let free = super::free_tokens::free_names(&view.quotas);
         details.free_tokens = super::free_tokens::by_agent(&costs, &free);

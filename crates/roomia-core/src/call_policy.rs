@@ -1146,6 +1146,8 @@ impl RoomPolicy {
         policy.leader.card_read_minutes = field(&mut leader, "card_read_minutes")
             .context("[leader]")?
             .unwrap_or(policy.leader.card_read_minutes);
+        // Read by the app (`settings::room_leader_view`); checked here with the other keys.
+        parsed::<crate::settings::LeaderViewMode>(&mut leader, "view").context("[leader]")?;
         known_fields(&leader, "leader")?;
         Ok(policy)
     }

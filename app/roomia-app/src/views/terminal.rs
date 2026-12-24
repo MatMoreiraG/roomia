@@ -545,6 +545,8 @@ impl RoomiaApp {
                 cx.notify();
             }
         });
+        // The former session's transcript is not this one's.
+        self.leader_chats.forget(&room);
         if self.shell.selected() == Some(room.as_path()) && self.shown_tab() == Tab::Leader {
             view.read(cx).focus_handle(cx).focus(window, cx);
         }
@@ -567,6 +569,10 @@ impl RoomiaApp {
         );
         if let Some(old_generation) = replaced.and_then(|pane| pane.wake_generation) {
             self.revoke_wake_async(&room, old_generation, cx);
+        }
+        // A pane that opens as a chat takes the keyboard off its terminal.
+        if self.shows_leader_chat(&room) {
+            self.focus_pending = true;
         }
         if let Some(pid) = pid {
             self.sync_wake_registration(&room, pid, cx);
@@ -924,7 +930,7 @@ impl RoomiaApp {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(
+                .child(self.leader_chat_body(room, cx).unwrap_or_else(|| {
                     div()
                         .flex_1()
                         .min_w_0()
@@ -933,8 +939,9 @@ impl RoomiaApp {
                         .rounded(px(theme.radii.row))
                         .overflow_hidden()
                         .bg(hsla(theme.terminal.background))
-                        .child(pane.view.clone()),
-                )
+                        .child(pane.view.clone())
+                        .into_any_element()
+                }))
                 .when_some(restart_error.filter(|_| pane.live()), |el, error| {
                     el.child(
                         div()

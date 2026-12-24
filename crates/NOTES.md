@@ -149,6 +149,10 @@ signals the parent inherited as ignored stay ignored for the CLI. The exit code 
   (unless the user's own arguments after `--` choose the session). For Claude Code the status line
   (`roomia statusline`, when set up for that account) also reports `session_id` and
   `transcript_path`, so `/clear` and `/resume` inside the session update the record.
+- **Chat view** (app, `leader.view` or room.toml `[leader] view`): a read-only mirror of a Claude
+  Code leader, read from the reported `transcript_path` alone, and only when it is named
+  `<session_id>.jsonl`. No status line record, no chat. The terminal is not drawn meanwhile and
+  takes no keys.
 - **Last session.** A separate record under `leaders/last/` in the same state directory keeps
   the latest session per room and account. It includes the starting folder and time last used.
   `roomia lead` saves it at launch and updates the time on exit. A Claude Code status report

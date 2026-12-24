@@ -561,7 +561,7 @@ pub fn settings_key_sub_tab(key: &str) -> SubTab {
         || key.starts_with("close.")
         || matches!(
             key,
-            "language" | "profile.default" | "editor.command" | "project_editor"
+            "language" | "profile.default" | "editor.command" | "project_editor" | "leader.view"
         )
     {
         SubTab::AppAndRooms

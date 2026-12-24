@@ -220,6 +220,30 @@ impl ChatState {
         changed
     }
 
+    /// Whether no item was read.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Drops the thinking markers something else followed, which would draw as gaps and keep
+    /// commands from folding; without `keep_newest`, the newest one too. Returns whether any
+    /// was dropped.
+    pub fn drop_thinking(&mut self, keep_newest: bool) -> bool {
+        let newest = self
+            .items
+            .iter()
+            .rposition(|item| !matches!(item.kind, ChatKind::Usage { .. }))
+            .filter(|_| keep_newest);
+        let before = self.items.len();
+        let mut index = 0;
+        self.items.retain(|item| {
+            let keep = !matches!(item.kind, ChatKind::Thinking) || Some(index) == newest;
+            index += 1;
+            keep
+        });
+        before != self.items.len()
+    }
+
     /// Sets the jobs and revisions of the session.
     pub fn set_history(&mut self, entries: Vec<HistoryEntry>) {
         self.history = entries;
@@ -979,6 +1003,30 @@ mod tests {
         assert!(s.is_thinking());
         s.apply(read(vec![agent("a", "hi")]));
         assert!(!s.is_thinking());
+    }
+
+    #[test]
+    fn old_thinking_markers_are_dropped() {
+        let thinking = |id: &str| ChatItem {
+            event_id: Some(id.into()),
+            ..plain(ChatKind::Thinking)
+        };
+        let mut s = state();
+        assert!(s.is_empty());
+        s.apply(read(vec![
+            thinking("t1"),
+            cmd("c1", "ls", CommandStatus::Completed, false),
+            thinking("t2"),
+            cmd("c2", "ls", CommandStatus::Completed, false),
+            thinking("t3"),
+        ]));
+        assert!(s.drop_thinking(true));
+        assert!(s.is_thinking());
+        assert_eq!(s.rows().len(), 2);
+        assert!(!s.drop_thinking(true));
+        assert!(s.drop_thinking(false));
+        assert!(!s.is_thinking());
+        assert_eq!(s.rows().len(), 1);
     }
 
     #[test]

@@ -1,0 +1,453 @@
+//! The chat view of a leader pane: a read-only mirror of the leader's Claude Code conversation,
+//! read from the transcript the session's status line reported. The CLI keeps running in its
+//! terminal, which is not drawn while the chat is. Reads run on the background executor, and only
+//! while a chat view is on screen.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
+
+use gpui::{
+    AnyElement, Context, IntoElement, ParentElement, ScrollHandle, StatefulInteractiveElement,
+    Styled, Task, Window, div, prelude::FluentBuilder, px,
+};
+use roomia_core::settings::LeaderViewMode;
+
+use super::{
+    RoomiaApp, Tab, hsla,
+    widgets::{
+        Icon,
+        chat::{ChatCtx, ChatEvent, Emit, chat_body, hide_content_toggle, report_scroll},
+        icon,
+    },
+};
+use crate::state::{
+    Details,
+    chat::ChatState,
+    leader_chat::{CHAT_PROGRAM, LEADER_JOB, TailRead, TranscriptTail, view_mode},
+};
+
+/// Base beat of the transcript read, before the hardware throttling of `poll_every`.
+const POLL_MS: u64 = 500;
+
+/// The chat of one pane.
+struct Follow {
+    state: ChatState,
+    scroll: ScrollHandle,
+    /// The transcript the session reported, `None` until it has.
+    path: Option<PathBuf>,
+    /// The reader of `path`. Only the background executor locks it.
+    tail: Option<Arc<Mutex<TranscriptTail>>>,
+    /// Tells this reader apart from an earlier one of the same room.
+    generation: u64,
+    /// The start of a long transcript was not read.
+    truncated: bool,
+    /// The last read failed.
+    failed: bool,
+}
+
+/// The chat views of the leader panes.
+#[derive(Default)]
+pub(super) struct LeaderChats {
+    /// The panes whose chat is on screen, by room.
+    panes: HashMap<PathBuf, Follow>,
+    /// The header button's choice, by room. It lasts until the app closes.
+    chosen: HashMap<PathBuf, LeaderViewMode>,
+    /// The transcript each pane's session last reported.
+    transcripts: HashMap<PathBuf, PathBuf>,
+    /// Window width at the last render, for the bubble widths.
+    window_width: f32,
+    next_generation: u64,
+    /// The reading task is alive.
+    running: bool,
+    task: Option<Task<()>>,
+}
+
+impl LeaderChats {
+    /// Drops what belonged to the former session of the pane of `room`.
+    pub(super) fn forget(&mut self, room: &Path) {
+        self.panes.remove(room);
+        self.transcripts.remove(room);
+    }
+
+    pub(super) fn set_hide_content(&mut self, hide: bool) {
+        for follow in self.panes.values_mut() {
+            follow.state.hide_content = hide;
+        }
+    }
+
+    /// The readers to run in one beat.
+    fn jobs(&self) -> Vec<(PathBuf, u64, Arc<Mutex<TranscriptTail>>)> {
+        self.panes
+            .iter()
+            .filter_map(|(room, follow)| {
+                let tail = follow.tail.clone()?;
+                Some((room.clone(), follow.generation, tail))
+            })
+            .collect()
+    }
+}
+
+impl RoomiaApp {
+    /// Whether the pane of `room` shows the chat view instead of its terminal.
+    pub(super) fn shows_leader_chat(&self, room: &Path) -> bool {
+        let Some(pane) = self.leaders.get(room) else {
+            return false;
+        };
+        let of_room = match self.pane_details(room) {
+            Some(Details::Ready(details)) => details.leader_view,
+            _ => None,
+        };
+        view_mode(
+            &pane.program,
+            self.leader_chats.chosen.get(room).copied(),
+            of_room,
+            &self.settings.leader.view,
+        ) == LeaderViewMode::Chat
+    }
+
+    /// Matches the readers to the chat views on screen. Returns whether any remains.
+    fn sync_leader_chats(&mut self) -> bool {
+        for (room, pane) in &self.leaders {
+            if let Some(path) = pane.status.as_ref().and_then(|s| s.transcript.as_ref())
+                && self.leader_chats.transcripts.get(room) != Some(path)
+            {
+                self.leader_chats
+                    .transcripts
+                    .insert(room.clone(), path.clone());
+            }
+        }
+        self.leader_chats
+            .transcripts
+            .retain(|room, _| self.leaders.contains_key(room));
+        // The chair chat covers the panes.
+        let wanted: Vec<PathBuf> = if self.shown_tab() == Tab::Leader && self.chat.is_none() {
+            self.visible_pane_rooms()
+                .into_iter()
+                .filter(|room| self.shows_leader_chat(room))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Back to the terminal: it takes the keyboard again.
+        if let Some(room) = self.shell.selected()
+            && self.leader_chats.panes.contains_key(room)
+            && !self.shows_leader_chat(room)
+        {
+            self.focus_pending = true;
+        }
+        self.leader_chats
+            .panes
+            .retain(|room, _| wanted.contains(room));
+        for room in wanted {
+            let path = self.leader_chats.transcripts.get(&room);
+            let followed = self.leader_chats.panes.get(&room);
+            if followed.is_some_and(|follow| follow.path.as_ref() == path) {
+                continue;
+            }
+            self.leader_chats.next_generation += 1;
+            let follow = Follow {
+                state: self.previews.new_state(&room, LEADER_JOB, ""),
+                scroll: ScrollHandle::new(),
+                path: path.cloned(),
+                tail: path.map(|path| Arc::new(Mutex::new(TranscriptTail::new(path)))),
+                generation: self.leader_chats.next_generation,
+                truncated: false,
+                failed: false,
+            };
+            let selected = self.shell.selected() == Some(room.as_path());
+            if self.leader_chats.panes.insert(room, follow).is_none() && selected {
+                // The terminal left the screen: the keyboard leaves it too.
+                self.focus_pending = true;
+            }
+        }
+        !self.leader_chats.panes.is_empty()
+    }
+
+    /// Starts the reading task when a chat view is on screen and none runs. Called on render;
+    /// with no chat view nothing is read.
+    pub(super) fn drive_leader_chats(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.leader_chats.window_width = f32::from(window.viewport_size().width);
+        if !self.sync_leader_chats() || self.leader_chats.running {
+            return;
+        }
+        self.leader_chats.running = true;
+        self.leader_chats.task = Some(cx.spawn(async move |this, cx| {
+            let mut first = true;
+            loop {
+                if !first {
+                    let Ok(every) = this.read_with(cx, |app, _| app.poll_every(POLL_MS)) else {
+                        return;
+                    };
+                    cx.background_executor().timer(every).await;
+                }
+                first = false;
+                let jobs = this.update(cx, |app, _| {
+                    let any = app.sync_leader_chats();
+                    app.leader_chats.running = any;
+                    any.then(|| app.leader_chats.jobs())
+                });
+                let Ok(Some(jobs)) = jobs else {
+                    return;
+                };
+                for (room, generation, tail) in jobs {
+                    let read = cx
+                        .background_executor()
+                        .spawn(async move {
+                            tail.lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .read()
+                        })
+                        .await;
+                    let applied = this.update(cx, |app, cx| {
+                        if app.apply_leader_read(&room, generation, read) {
+                            cx.notify();
+                        }
+                    });
+                    if applied.is_err() {
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Applies one read, unless its reader is gone. Returns whether the view changed.
+    fn apply_leader_read(&mut self, room: &Path, generation: u64, read: TailRead) -> bool {
+        let live = self.leader_state(room) == Some(true);
+        let Some(follow) = self
+            .leader_chats
+            .panes
+            .get_mut(room)
+            .filter(|follow| follow.generation == generation)
+        else {
+            return false;
+        };
+        let before = (follow.truncated, follow.failed);
+        if read.outcome.reset {
+            follow.truncated = false;
+        }
+        follow.truncated |= read.skipped;
+        follow.failed = read.failed;
+        let mut changed = follow.state.apply(read.outcome);
+        // An ended leader thinks no more.
+        changed |= follow.state.drop_thinking(live);
+        changed || before != (follow.truncated, follow.failed)
+    }
+
+    /// The chat view of the pane of `room`, `None` while it shows the terminal.
+    pub(super) fn leader_chat_body(
+        &self,
+        room: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pane = self.leaders.get(room)?;
+        let follow = self.leader_chats.panes.get(room)?;
+        if !self.shows_leader_chat(room) {
+            return None;
+        }
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let sidebar = if self.sidebar_open {
+            s.sidebar_width
+        } else {
+            0.0
+        };
+        let pane_width =
+            (self.leader_chats.window_width - sidebar).max(0.0) * self.pane_share(room);
+        // Less the margins of the canvas, the pane and the chat box.
+        let width = pane_width
+            - 2.0 * (s.gap + s.tiny)
+            - 2.0 * (s.pad_small + s.tiny)
+            - 2.0 * s.pad_small;
+        let this = cx.entity().downgrade();
+        let key = room.to_owned();
+        let emit: Emit = Rc::new(move |event, _, app| {
+            let _ = this.update(app, |app, cx| app.leader_chat_event(&key, event, cx));
+        });
+        let ctx = ChatCtx {
+            theme,
+            fonts: &self.fonts,
+            usable_width: width.max(0.0),
+            agent_name: &pane.launch.account,
+            prompt_name: Some(words::you()),
+            frame: self.motion_frame.clone(),
+            emit,
+        };
+        let note = |text: &'static str| {
+            div()
+                .flex_none()
+                .px(px(s.pad))
+                .py(px(s.tiny))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child(text)
+        };
+        let bar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .py(px(s.tiny))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(words::read_only()),
+            )
+            .child(hide_content_toggle(&ctx, follow.state.hide_content));
+        let body = if follow.path.is_none() {
+            note(words::waiting()).into_any_element()
+        } else if !follow.state.is_empty() {
+            chat_body(&ctx, &follow.state, &follow.scroll)
+        } else if follow.failed {
+            div().into_any_element()
+        } else {
+            note(words::empty()).into_any_element()
+        };
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(bar)
+                .when(follow.truncated, |el| el.child(note(words::older_hidden())))
+                .when(follow.failed, |el| el.child(note(words::unreadable())))
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
+    fn leader_chat_event(&mut self, room: &Path, event: ChatEvent, cx: &mut Context<Self>) {
+        if event == ChatEvent::ToggleHideContent {
+            self.toggle_hide_content();
+            cx.notify();
+            return;
+        }
+        let Some(follow) = self.leader_chats.panes.get_mut(room) else {
+            return;
+        };
+        match event {
+            ChatEvent::ToggleRow(id) => {
+                follow.state.toggle(&id);
+                cx.notify();
+            }
+            ChatEvent::ScrollToBottom => {
+                follow.state.follow();
+                follow.scroll.scroll_to_bottom();
+                cx.notify();
+            }
+            ChatEvent::Scrolled => {
+                let before = (follow.state.follow_tail, follow.state.new_messages);
+                report_scroll(&mut follow.state, &follow.scroll);
+                if before != (follow.state.follow_tail, follow.state.new_messages) {
+                    cx.notify();
+                }
+            }
+            // Nothing else is drawn in a read-only view.
+            _ => {}
+        }
+    }
+
+    /// The pane header's switch between the terminal and the chat view.
+    pub(super) fn leader_view_button(
+        &self,
+        room: &Path,
+        program: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let supported = program == CHAT_PROGRAM;
+        let (label, glyph) = if !supported {
+            (words::claude_only(), Icon::Chat)
+        } else if self.shows_leader_chat(room) {
+            (words::show_terminal(), Icon::Code)
+        } else {
+            (words::show_chat(), Icon::Chat)
+        };
+        let button = self.pane_header_button(
+            "leader-view",
+            label,
+            icon(glyph, theme.sizes.icon_small, theme.colors.faint),
+            supported,
+        );
+        if !supported {
+            return button.into_any_element();
+        }
+        let room = room.to_owned();
+        button
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_leader_view(&room, window, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn toggle_leader_view(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if self.shows_leader_chat(room) {
+            LeaderViewMode::Terminal
+        } else {
+            LeaderViewMode::Chat
+        };
+        self.leader_chats.chosen.insert(room.to_owned(), next);
+        if self.shell.selected() == Some(room) {
+            self.focus_leader_pane(window, cx);
+        }
+        cx.notify();
+    }
+}
+
+mod words {
+    use roomia_i18n::t;
+
+    pub fn read_only() -> &'static str {
+        t(
+            "leader_chat.read_only",
+            "Read-only mirror. The CLI runs in its terminal: type and answer its prompts there.",
+        )
+    }
+    pub fn waiting() -> &'static str {
+        t(
+            "leader_chat.waiting",
+            "Waiting for Claude Code to report this session. The chat needs `roomia statusline` as its status line.",
+        )
+    }
+    pub fn empty() -> &'static str {
+        t("leader_chat.empty", "No messages yet")
+    }
+    pub fn unreadable() -> &'static str {
+        t(
+            "leader_chat.unreadable",
+            "The conversation transcript cannot be read",
+        )
+    }
+    pub fn older_hidden() -> &'static str {
+        t("leader_chat.older_hidden", "Older messages are not shown")
+    }
+    pub fn you() -> &'static str {
+        t("leader_chat.you", "You")
+    }
+    pub fn show_chat() -> &'static str {
+        t("leader_chat.show_chat", "Show as chat")
+    }
+    pub fn show_terminal() -> &'static str {
+        t("leader_chat.show_terminal", "Show the terminal")
+    }
+    pub fn claude_only() -> &'static str {
+        t(
+            "leader_chat.claude_only",
+            "The chat view works only with Claude Code in this version",
+        )
+    }
+}

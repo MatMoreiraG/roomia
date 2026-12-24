@@ -995,3 +995,14 @@
 "plugin_log.outcome_denied" = "negado"
 "plugin_log.outcome_error" = "erro"
 "plugin_log.missing_log_dir" = "Não foi possível localizar o log do plugin"
+
+# Chat view of the leader pane
+"leader_chat.claude_only" = "A visão em chat funciona apenas com o Claude Code nesta versão"
+"leader_chat.empty" = "Ainda não há mensagens"
+"leader_chat.older_hidden" = "Mensagens anteriores não são mostradas"
+"leader_chat.read_only" = "Espelho somente leitura. A CLI roda no terminal dela: digite e responda às perguntas dela lá."
+"leader_chat.show_chat" = "Mostrar como chat"
+"leader_chat.show_terminal" = "Mostrar o terminal"
+"leader_chat.unreadable" = "Não foi possível ler a transcrição da conversa"
+"leader_chat.waiting" = "Aguardando o Claude Code informar esta sessão. O chat precisa do `roomia statusline` como linha de status."
+"leader_chat.you" = "Você"

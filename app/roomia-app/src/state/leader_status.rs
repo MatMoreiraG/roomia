@@ -1,9 +1,13 @@
 //! The parts of a Claude Code status report shown in the leader pane.
 
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LeaderStatus {
+    /// The conversation file of the reporting session (see [`session_transcript`]).
+    pub transcript: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub context: Option<Usage>,
@@ -17,6 +21,7 @@ impl LeaderStatus {
         let input: Value = serde_json::from_slice(json).ok()?;
         let against_window = compact_window_usage(&input);
         let status = Self {
+            transcript: session_transcript(&input),
             model: text(&input["model"]["display_name"]),
             effort: text(&input["effort"]["level"]),
             compact_window: against_window.is_some(),
@@ -24,7 +29,8 @@ impl LeaderStatus {
                 .or_else(|| Usage::from_json(&input["context_window"]["used_percentage"])),
             five_hour: Usage::from_json(&input["rate_limits"]["five_hour"]["used_percentage"]),
         };
-        (status.model.is_some()
+        (status.transcript.is_some()
+            || status.model.is_some()
             || status.effort.is_some()
             || status.context.is_some()
             || status.five_hour.is_some())
@@ -57,6 +63,16 @@ fn compact_window_usage(input: &Value) -> Option<Usage> {
     }
     let tokens = context["total_input_tokens"].as_u64()?;
     (window > 0).then(|| Usage::rounded(tokens as f64 * 100.0 / window as f64))
+}
+
+/// The only file the chat view follows: the `transcript_path` of the report, when it is an
+/// absolute `SESSION.jsonl` named after the report's own `session_id`. Any other path, such as
+/// another file of the CLI's account folder, is refused.
+fn session_transcript(input: &Value) -> Option<PathBuf> {
+    let session = input["session_id"].as_str().filter(|id| !id.is_empty())?;
+    let path = Path::new(input["transcript_path"].as_str()?);
+    let named = path.file_name()?.to_str()?.strip_suffix(".jsonl")? == session;
+    (path.is_absolute() && named).then(|| path.to_owned())
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -183,6 +199,34 @@ mod tests {
         .unwrap();
         assert!(!status.compact_window);
         assert_eq!(status.context_text().as_deref(), Some("29%"));
+    }
+
+    #[test]
+    fn only_the_reporting_sessions_own_transcript_is_followed() {
+        let transcript = |session: &str, path: &str| {
+            session_transcript(&serde_json::json!({
+                "session_id": session,
+                "transcript_path": path,
+            }))
+        };
+        assert_eq!(
+            transcript("s-1", "/home/u/.claude/projects/p/s-1.jsonl"),
+            Some(PathBuf::from("/home/u/.claude/projects/p/s-1.jsonl"))
+        );
+        for (session, path) in [
+            ("s-1", "/home/u/.claude/projects/p/s-2.jsonl"),
+            ("s-1", "/home/u/.claude/.credentials.json"),
+            ("s-1", "/home/u/.claude/history.jsonl"),
+            ("s-1", "s-1.jsonl"),
+            ("s-1", "/home/u/.claude/projects/p/s-1"),
+            ("", "/home/u/.claude/projects/p/.jsonl"),
+            ("s-1", ""),
+        ] {
+            assert_eq!(transcript(session, path), None, "{session} {path}");
+        }
+        let status =
+            LeaderStatus::parse(br#"{"session_id":"a","transcript_path":"/t/a.jsonl"}"#).unwrap();
+        assert_eq!(status.transcript, Some(PathBuf::from("/t/a.jsonl")));
     }
 
     #[test]

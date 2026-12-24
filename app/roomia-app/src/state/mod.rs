@@ -35,6 +35,7 @@ pub mod job_read;
 pub mod jobs;
 pub mod last_crash;
 pub mod leader;
+pub mod leader_chat;
 pub mod leader_status;
 pub mod line_input;
 pub mod login;

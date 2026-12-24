@@ -13,6 +13,7 @@ use roomia_core::{
     jobs::Status,
     leaders::LastSession,
     quota::{FreeAllowance, Limit, ProviderState, Reading, Window},
+    settings::LeaderViewMode,
     view::{AccountQuota, Conversation, JobView, LeaderView, LocalView, RoomView},
 };
 
@@ -125,6 +126,8 @@ pub struct RoomDetails {
     pub existing: Vec<super::existing::ExistingLeader>,
     pub last_session: Option<LastSession>,
     pub merge: MergeSummary,
+    /// The room's `[leader] view` override of the general setting; filled by `read::room`.
+    pub leader_view: Option<LeaderViewMode>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1007,6 +1010,7 @@ impl RoomDetails {
             existing: Vec::new(),
             last_session: None,
             merge,
+            leader_view: None,
         }
     }
 

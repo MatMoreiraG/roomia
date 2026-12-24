@@ -885,7 +885,7 @@ impl RoomiaApp {
         self.select_room(room, tab, cx);
     }
 
-    fn pane_details(&self, room: &Path) -> Option<&Details> {
+    pub(super) fn pane_details(&self, room: &Path) -> Option<&Details> {
         if self.shell.selected() == Some(room) {
             let details = self.shell.details();
             if details == Some(&Details::Loading) {
@@ -959,9 +959,42 @@ impl RoomiaApp {
         });
     }
 
+    /// The rooms of the panes on screen; minimized ones are not.
+    pub(super) fn visible_pane_rooms(&self) -> Vec<PathBuf> {
+        self.center
+            .layout
+            .iter()
+            .flat_map(|layout| &layout.panes)
+            .map(|pane| pane.room.clone())
+            .collect()
+    }
+
+    /// The share of the region's width the pane of `room` has.
+    pub(super) fn pane_share(&self, room: &Path) -> f32 {
+        self.center
+            .layout
+            .as_ref()
+            .filter(|layout| layout.split == Split::Horizontal)
+            .and_then(|layout| {
+                let index = layout.panes.iter().position(|pane| pane.room == room)?;
+                layout.ratios.get(index).copied()
+            })
+            .unwrap_or(1.0)
+    }
+
     pub(super) fn focus_leader_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown_tab() == Tab::Leader && self.center.layout.is_none() {
             window.blur(cx);
+            return;
+        }
+        // The chat view draws no terminal, so keys must not reach the one behind it.
+        if self.shown_tab() == Tab::Leader
+            && self
+                .shell
+                .selected()
+                .is_some_and(|room| self.shows_leader_chat(room))
+        {
+            self.center.focus.focus(window, cx);
             return;
         }
         self.focus_selected_terminal(window, cx);
@@ -1794,7 +1827,7 @@ impl RoomiaApp {
         }
     }
 
-    fn pane_header_button(
+    pub(super) fn pane_header_button(
         &self,
         id: &'static str,
         label: &'static str,
@@ -2047,6 +2080,9 @@ impl RoomiaApp {
             .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
             .text_size(px(s.text_small))
             .child(head_content)
+            .when_some(terminal.map(|pane| pane.program.as_str()), |el, program| {
+                el.child(self.leader_view_button(selected, program, cx))
+            })
             .when(split, |el| {
                 el.child(
                     self.pane_header_button(

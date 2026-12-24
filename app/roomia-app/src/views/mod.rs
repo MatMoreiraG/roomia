@@ -10,6 +10,7 @@ mod fps_overlay;
 mod globe;
 mod graph_scene;
 mod jobs;
+mod leader_chat;
 mod login;
 mod marquee;
 mod memory;
@@ -337,6 +338,8 @@ pub struct RoomiaApp {
     chat_generation: u64,
     /// The small readers of the busy chairs on screen (`views::chat`).
     previews: chat::PreviewStore,
+    /// The chat views of the leader panes (`views::leader_chat`).
+    leader_chats: leader_chat::LeaderChats,
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
@@ -572,6 +575,7 @@ impl RoomiaApp {
             chat: None,
             chat_generation: 0,
             previews: chat::PreviewStore::default(),
+            leader_chats: leader_chat::LeaderChats::default(),
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
@@ -2105,6 +2109,7 @@ impl Render for RoomiaApp {
             self.sync_project(cx);
         }
         self.drive_previews(cx);
+        self.drive_leader_chats(window, cx);
         let frame_started = self.fps.is_some().then_some(render_started);
         let level = self.hardware.effective_level();
         motion::apply(

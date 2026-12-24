@@ -105,6 +105,8 @@ pub struct ChatCtx<'a> {
     pub usable_width: f32,
     /// Name of the agent shown on compact bubbles.
     pub agent_name: &'a str,
+    /// Name shown on compact prompt bubbles; "Task" when `None`.
+    pub prompt_name: Option<&'a str>,
     pub frame: Rc<MotionFrame>,
     pub emit: Emit,
 }
@@ -231,7 +233,7 @@ pub fn bubble(ctx: &ChatCtx, leader: bool, text: &str, final_: bool) -> AnyEleme
         theme.agent_bubble()
     };
     let who = if leader {
-        words::who_leader()
+        ctx.prompt_name.unwrap_or(words::who_leader())
     } else {
         ctx.agent_name
     };
@@ -633,6 +635,24 @@ pub struct HeaderInfo<'a> {
     pub elapsed_secs: u64,
 }
 
+/// The labelled "Hide content" switch.
+pub fn hide_content_toggle(ctx: &ChatCtx, on: bool) -> AnyElement {
+    let theme = ctx.theme;
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(theme.sizes.icon_gap))
+        .text_size(px(theme.sizes.text_small))
+        .text_color(hsla(theme.colors.muted))
+        .child(words::hide_content())
+        .child(
+            super::toggle(theme, "chat-hide-content", on)
+                .on_click(ctx.click(ChatEvent::ToggleHideContent)),
+        )
+        .into_any_element()
+}
+
 /// Back arrow, title, elapsed time, "Stop job" and the "Hide content" toggle.
 pub fn chat_header(ctx: &ChatCtx, state: &ChatState, info: &HeaderInfo) -> AnyElement {
     let theme = ctx.theme;
@@ -686,20 +706,7 @@ pub fn chat_header(ctx: &ChatCtx, state: &ChatState, info: &HeaderInfo) -> AnyEl
                 .text_color(hsla(c.faint))
                 .child(SharedString::from(format_elapsed(info.elapsed_secs))),
         )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(theme.sizes.icon_gap))
-                .text_size(px(theme.sizes.text_small))
-                .text_color(hsla(c.muted))
-                .child(words::hide_content())
-                .child(
-                    super::toggle(theme, "chat-hide-content", state.hide_content)
-                        .on_click(ctx.click(ChatEvent::ToggleHideContent)),
-                ),
-        )
+        .child(hide_content_toggle(ctx, state.hide_content))
         .child(
             super::button(theme, "chat-stop-job", words::stop_job(), false)
                 .on_click(ctx.click(ChatEvent::StopJob)),

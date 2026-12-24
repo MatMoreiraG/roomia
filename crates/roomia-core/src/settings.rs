@@ -361,6 +361,37 @@ pub struct Close {
 #[serde(default)]
 pub struct Leader {
     pub end_grace_ms: u64,
+    /// `terminal` or `chat`: how the app shows a leader pane. A room's `[leader] view` wins.
+    pub view: String,
+}
+
+/// How the app shows a leader pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeaderViewMode {
+    #[default]
+    Terminal,
+    Chat,
+}
+
+const LEADER_VIEWS: &[&str] = &["terminal", "chat"];
+
+impl std::str::FromStr for LeaderViewMode {
+    type Err = anyhow::Error;
+
+    fn from_str(word: &str) -> Result<Self> {
+        match word {
+            "terminal" => Ok(Self::Terminal),
+            "chat" => Ok(Self::Chat),
+            _ => anyhow::bail!("the leader view must be one of {}", LEADER_VIEWS.join(", ")),
+        }
+    }
+}
+
+/// The `[leader] view` override in a room.toml's text. `None` when the room sets none, or what it
+/// holds cannot be read, so the general setting applies.
+pub fn room_leader_view(room_toml: &str) -> Option<LeaderViewMode> {
+    let root = toml::from_str::<toml::Table>(room_toml).ok()?;
+    root.get("leader")?.get("view")?.as_str()?.parse().ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,7 +612,10 @@ impl Default for Close {
 
 impl Default for Leader {
     fn default() -> Self {
-        Self { end_grace_ms: 1500 }
+        Self {
+            end_grace_ms: 1500,
+            view: "terminal".into(),
+        }
     }
 }
 
@@ -901,6 +935,14 @@ pub const FIELDS: &[Field] = &[
         applies: Applies::Live,
         help: "When closing jobs from the close dialog, this is how long the app waits for cancellation before closing the window anyway. Increase it for slow cancellations; the default is `35` seconds (30 s per-job cancellation plus a final check).",
         advanced: true,
+    },
+    Field {
+        key: "leader.view",
+        label: "Leader pane view",
+        kind: Kind::Choice(LEADER_VIEWS),
+        applies: Applies::Live,
+        help: "Choose how a leader pane shows its session: `terminal` (the default) is the CLI itself; `chat` is a read-only chat mirror of the conversation, for Claude Code leaders whose status line runs `roomia statusline`. Typing still goes to the terminal, and the button in the pane header switches on the spot. A room can override it with `view` under `[leader]` in its room.toml.",
+        advanced: false,
     },
     Field {
         key: "leader.end_grace_ms",
@@ -3694,6 +3736,35 @@ report = false
                 }
                 _ => assert!(field(key).is_some(), "{key}"),
             }
+        }
+    }
+
+    #[test]
+    fn leader_view_defaults_to_the_terminal_and_a_room_can_override_it() {
+        let default = Settings::default().leader.view;
+        assert_eq!(
+            default.parse::<LeaderViewMode>().ok(),
+            Some(LeaderViewMode::Terminal)
+        );
+        for word in LEADER_VIEWS {
+            assert!(word.parse::<LeaderViewMode>().is_ok(), "{word}");
+        }
+        assert_eq!(
+            room_leader_view("[leader]\nview = \"chat\"\n"),
+            Some(LeaderViewMode::Chat)
+        );
+        assert_eq!(
+            room_leader_view("[leader]\nview = \"terminal\"\n"),
+            Some(LeaderViewMode::Terminal)
+        );
+        for none in [
+            "",
+            "[leader]\nmax_unread = 1\n",
+            "[leader]\nview = \"split\"\n",
+            "[leader]\nview = 1\n",
+            "not toml [",
+        ] {
+            assert_eq!(room_leader_view(none), None, "{none}");
         }
     }
 
