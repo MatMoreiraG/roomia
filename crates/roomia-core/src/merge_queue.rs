@@ -1393,11 +1393,13 @@ fn wait_turn(
             // A dead owner's batch says what its entries mean, so it goes before any of them.
             batch::recover(queue, &turn, room)?;
             loop {
-                let entries = queue.line()?;
-                if !entries.iter().any(|path| path == mine) {
+                if !mine.try_exists()? {
                     break;
                 }
-                let head = &entries[0];
+                let Some((head, _)) = queue.first()? else {
+                    break;
+                };
+                let head = &head;
                 if head == mine {
                     return Ok(Waited::Turn(turn));
                 }
@@ -1438,11 +1440,11 @@ fn wait_turn(
             continue;
         }
         let blocker = queue
-            .line()
+            .first()
             .ok()
-            .and_then(|entries| entries.into_iter().next())
-            .filter(|head| head != mine)
-            .and_then(|head| read_entry(&head).ok().flatten())
+            .flatten()
+            .filter(|(head, _)| head != mine)
+            .and_then(|(_, entry)| entry)
             .map(|entry| entry.id);
         if behind != blocker {
             let phase = blocker
@@ -3374,8 +3376,6 @@ impl Drop for Turn {
 }
 
 impl Queue {
-    /// The queue of the room's workspace, next to the workspace lock (same state directory
-    /// and key as `Workspace::lock`).
     /// Whether an entry of job `id` of this room is queued, its holder alive or dead.
     fn has_entry(&self, room: &Room, id: &str) -> Result<bool> {
         let room_key = registry::storage_key(&registry::directory()?, room)?;
@@ -3386,6 +3386,8 @@ impl Queue {
             .any(|path| file_name(path).ends_with(&suffix)))
     }
 
+    /// The queue of the room's workspace, next to the workspace lock (same state directory
+    /// and key as `Workspace::lock`).
     fn open(room: &Room) -> Result<Self> {
         let directory = state::directory("workspaces")?;
         state::external(&directory, room)?;
@@ -3478,18 +3480,8 @@ impl Queue {
             .into_iter()
             .map(|path| {
                 let name = file_name(&path);
-                let last = read_entry(&path)
-                    .ok()
-                    .flatten()
-                    .and_then(|entry| entry.blamed)
-                    .and_then(|blamed| {
-                        blamed
-                            .after
-                            .into_iter()
-                            .filter(|other| *other > name && names.contains(other))
-                            .max()
-                    });
-                match last {
+                let entry = read_entry(&path).ok().flatten();
+                match Self::deferred_to(&name, entry.as_ref(), &names) {
                     Some(last) => (last, true, path),
                     None => (name, false, path),
                 }
@@ -3497,6 +3489,45 @@ impl Queue {
             .collect();
         line.sort();
         Ok(line.into_iter().map(|(_, _, path)| path).collect())
+    }
+
+    /// The entry that the one called `name` waits behind in [`Queue::line`], if any.
+    fn deferred_to(name: &str, entry: Option<&Entry>, names: &BTreeSet<String>) -> Option<String> {
+        entry?
+            .blamed
+            .as_ref()?
+            .after
+            .iter()
+            .filter(|other| other.as_str() > name && names.contains(other.as_str()))
+            .max()
+            .cloned()
+    }
+
+    /// The first entry of [`Queue::line`], with what it holds if it can be read. It reads entry
+    /// files only up to the first that waits behind no other, so a waiting process can poll it.
+    fn first(&self) -> Result<Option<(PathBuf, Option<Entry>)>> {
+        let entries = self.entries()?;
+        let names: BTreeSet<String> = entries.iter().map(|path| file_name(path)).collect();
+        // The earliest of the entries seen so far that wait behind a later one.
+        let mut deferred: Option<(String, PathBuf, Option<Entry>)> = None;
+        for path in entries {
+            let name = file_name(&path);
+            // No entry from here on can come before it: none sorts ahead of its own name.
+            if deferred.as_ref().is_some_and(|(last, ..)| *last < name) {
+                break;
+            }
+            let entry = read_entry(&path).ok().flatten();
+            let Some(last) = Self::deferred_to(&name, entry.as_ref(), &names) else {
+                return Ok(Some((path, entry)));
+            };
+            if deferred
+                .as_ref()
+                .is_none_or(|(best, other, _)| (&last, &path) < (best, other))
+            {
+                deferred = Some((last, path, entry));
+            }
+        }
+        Ok(deferred.map(|(_, path, entry)| (path, entry)))
     }
 
     /// Entry files by sequence number. [`Queue::line`] is the order they are worked on.
@@ -4479,6 +4510,50 @@ mod tests {
 
     const FLOOR: u64 = test_runner::GATE_MEM_FLOOR;
     const SEC: Duration = Duration::from_secs(1);
+
+    /// The short cut a waiting job polls with agrees with the full order, for every way four
+    /// entries can wait behind one another, readable or not.
+    #[test]
+    fn the_first_entry_is_the_first_of_the_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::with_key(dir.path(), "key");
+        fs::create_dir_all(&queue.dir)?;
+        assert!(queue.first()?.is_none());
+        let names: Vec<String> = (1..=4)
+            .map(|seq| format!("{seq:020}-room-job{seq}.json"))
+            .collect();
+        // Three bits for each entry: which of the other three it waits behind.
+        for mask in 0..1_u32 << 12 {
+            for (index, name) in names.iter().enumerate() {
+                let after: Vec<&String> = names
+                    .iter()
+                    .filter(|other| *other != name)
+                    .enumerate()
+                    .filter(|(bit, _)| mask & (1 << (index * 3 + bit)) != 0)
+                    .map(|(_, other)| other)
+                    .collect();
+                let mut entry = json!({
+                    "room": "/room",
+                    "id": format!("job{}", index + 1),
+                    "pid": 1,
+                    "birth": null,
+                    "state": "queued",
+                    "head": "head",
+                });
+                if !after.is_empty() {
+                    entry["blamed"] = json!({"batch": [], "after": after, "why": ""});
+                }
+                fs::write(queue.dir.join(name), serde_json::to_vec(&entry)?)?;
+            }
+            let first = queue.first()?.map(|(path, _)| path);
+            assert_eq!(first.as_ref(), queue.line()?.first(), "mask {mask:#x}");
+        }
+        fs::write(queue.dir.join(&names[0]), "not an entry")?;
+        let first = queue.first()?.context("no first entry")?;
+        assert_eq!(first.0, queue.dir.join(&names[0]));
+        assert!(first.1.is_none());
+        Ok(())
+    }
 
     #[test]
     fn a_gate_is_held_only_for_low_memory_beside_another_gate() {
