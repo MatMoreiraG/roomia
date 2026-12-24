@@ -644,18 +644,15 @@ fn process_and_fix_with(
                 check,
             })
         };
-        let Some(run) = outcome
-            .check
-            .take()
-            .filter(|_| failed || outcome.state.landed())
-        else {
+        let run = outcome.check.take();
+        // A landed run was counted in the save that recorded the landing (`finish`).
+        if outcome.state.landed() {
+            return settled(outcome, turn, jobs.passed_check(id));
+        }
+        let Some(run) = run.filter(|_| failed) else {
             return settled(outcome, turn, None);
         };
-        let why = if failed {
-            (fixer.cannot_resume)(room, id)
-        } else {
-            None
-        };
+        let why = (fixer.cannot_resume)(room, id);
         let next = RoomPolicy::load(room.path())
             .and_then(|policy| jobs.after_queue_test(id, &policy.check, why.as_deref(), run));
         let (prompt, rounds) = match next {
@@ -936,9 +933,8 @@ fn queue_and_run(
     loop {
         let turn = match wait_turn(&queue, room, &path, &entry.head, jobs, cancel)? {
             Waited::Turn(turn) => turn,
-            Waited::Landed(mut outcome) => {
+            Waited::Landed(outcome) => {
                 log.line("another queue process landed and recorded this job");
-                outcome.check = check_of_landing(room, &outcome);
                 return Ok(*outcome);
             }
             Waited::Cancelled => {
@@ -1317,7 +1313,23 @@ fn finish(
     if let Some(warning) = &outcome.warning {
         log.line(format!("warning: {warning}"));
     }
-    if let Err(error) = jobs.record_merge(cancel.id, outcome.to_value()) {
+    // The run `[check]` reads goes into the same save as the outcome. One that passed but did
+    // not land (a parked merge, say) is not counted.
+    let run = outcome
+        .check
+        .clone()
+        .filter(|_| {
+            outcome.state.landed()
+                || matches!(outcome.state, MergeState::TestsFailed | MergeState::Conflict)
+        })
+        .and_then(|run| match RoomPolicy::load(cancel.room) {
+            Ok(policy) => Some((policy.check, run)),
+            Err(error) => {
+                log.line(format!("could not count the test run: {error:#}"));
+                None
+            }
+        });
+    if let Err(error) = jobs.record_queue_run(cancel.id, outcome.to_value(), run) {
         log.line(format!(
             "could not record the outcome on the job: {error:#}"
         ));
@@ -2263,18 +2275,6 @@ fn landing_after(tested: &Tested) -> (MergeState, String) {
             },
         ),
     }
-}
-
-/// The test run of a job that another process landed, as `[check]` reads it. A recovery ran none
-/// for it.
-fn check_of_landing(room: &Room, outcome: &MergeOutcome) -> Option<CheckRun> {
-    let ran = !outcome.recovered && !outcome.tests.is_empty();
-    let enabled = || RoomPolicy::load(room.path()).is_ok_and(|policy| policy.check.enabled);
-    (ran && enabled()).then(|| CheckRun::Passed {
-        on_retry: outcome.passed_on_retry,
-        commands: outcome.tests.len(),
-        skipped: Vec::new(),
-    })
 }
 
 /// `job a`, `jobs a and b` or `jobs a, b and c`.
@@ -7772,6 +7772,41 @@ mod tests {
 
     fn no_fix(_: &Room, _: &str, _: &str) -> Result<adapter::Turn> {
         bail!("the agent must not be resumed")
+    }
+
+    /// #355: a landed job read `done` before its `check` was saved.
+    #[test]
+    fn the_check_result_is_saved_with_the_merge_outcome() -> Result<()> {
+        let fx = Fixture::new()?;
+        fix_config(&fx, "enabled = true")?;
+        let jobs = Jobs::new(&fx.room);
+        for (content, status, check) in [
+            ("broken\n", "merging", "blocked"),
+            ("fixed\n", "done", "passed"),
+        ] {
+            jobs.run_sync(
+                "codex",
+                &Config::default(),
+                "edit",
+                |id| {
+                    let pending = fx.pending(id, "a", content)?;
+                    jobs.save_reply(id, "reply")?;
+                    jobs.save_merge_result(id, json!({}))?;
+                    jobs.enter_merge(id)?;
+                    // The queue alone: what it saved is what a reader sees, or a crash leaves,
+                    // before `process_and_fix` goes on.
+                    let outcome = fx.process(id, pending);
+                    let record = fx.room.path().join("jobs").join(format!("{id}.json"));
+                    let job: Value = serde_json::from_slice(&fs::read(record)?)?;
+                    assert_eq!(job["status"], status, "{outcome:?}");
+                    assert_eq!(job["result"]["check"]["state"], check, "{job}");
+                    jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
+                    Ok(())
+                },
+                |_| json!({"text": "reply"}),
+            )?;
+        }
+        Ok(())
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::{
     call_policy::{
         CheckPolicy, Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode, RoomPolicy,
     },
-    check::{CheckRun, GateState, Limits, Next, Rounds, fix_allowance},
+    check::{CheckRun, GateOutcome, GateState, Limits, Next, Rounds, fix_allowance},
     cost_summary::{self, Comparison},
     estimates::{Estimates, History, dirty_done},
     events,
@@ -6540,9 +6540,10 @@ impl Jobs {
         self.save(&job)
     }
 
-    /// Counts a merge queue test run of the job and decides what follows (#350). Rounds that end
-    /// are saved here with the job's `check` result; a round that starts is saved by
-    /// [`Jobs::begin_fix`], so one that never got a chair does not count.
+    /// Counts a failed merge queue test run of the job and decides what follows (#350). Rounds
+    /// that end are saved here with the job's `check` result; a round that starts is saved by
+    /// [`Jobs::begin_fix`], so one that never got a chair does not count. A run that landed is
+    /// counted by [`Jobs::record_queue_run`].
     pub(crate) fn after_queue_test(
         &self,
         id: &str,
@@ -6552,33 +6553,20 @@ impl Jobs {
     ) -> Result<(Next, Rounds)> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        let mut rounds = job.fix_rounds.take().unwrap_or_default();
-        if rounds.resumes == 0 {
-            let tokens = |name: &str| {
-                job.result
-                    .as_ref()
-                    .and_then(|result| result[name].as_u64())
-                    .unwrap_or_default()
-            };
-            rounds.tokens = tokens("input_tokens").saturating_add(tokens("output_tokens"));
-        }
-        let limits = Limits {
-            max_resumes: policy.max_resumes,
-            stop_without_progress: policy.stop_without_progress,
-            // The rounds get their own allowance; what the first run used never refuses one.
-            budget: policy.token_budget.then(|| fix_allowance(rounds.tokens)),
-        };
-        let next = rounds.after(&limits, cannot_resume, run);
-        if let Next::Ended(outcome) = &next {
-            if outcome.state != GateState::Skipped
-                && let Some(result) = job.result.as_mut().and_then(Value::as_object_mut)
-            {
-                result.insert("check".into(), outcome.to_value());
-            }
+        let (next, rounds) = count_queue_test(&mut job, policy, cannot_resume, run);
+        if matches!(next, Next::Ended(_)) {
             job.fix_rounds = Some(rounds.clone());
             self.save(&job)?;
         }
         Ok((next, rounds))
+    }
+
+    /// The `check` result saved on a job whose test run passed.
+    pub(crate) fn passed_check(&self, id: &str) -> Option<GateOutcome> {
+        let check = self.read(id).ok()?.result?.get("check")?.clone();
+        serde_json::from_value::<GateOutcome>(check)
+            .ok()
+            .filter(|check| check.state == GateState::Passed)
     }
 
     /// Seats a job whose tests failed in the merge queue and sets it running again for a fix
@@ -7382,6 +7370,20 @@ impl Jobs {
     /// the same save: its process can die before it calls `finish_merge`, and nothing would
     /// finish the job later. So is a recovered entry, which has no original runner left.
     pub fn record_merge(&self, id: &str, merge: Value) -> Result<()> {
+        self.record_queue_run(id, merge, None)
+    }
+
+    /// [`Jobs::record_merge`] with the test run `[check]` reads, for a run that landed or failed:
+    /// `check` goes into the same save as the outcome, so no reader and no crash finds the job
+    /// finished without it. A landed run is counted here. For a failed one
+    /// [`Jobs::after_queue_test`] still decides what follows; until it has, `check` says the agent
+    /// was not resumed, which stays true if this process dies first.
+    pub(crate) fn record_queue_run(
+        &self,
+        id: &str,
+        merge: Value,
+        run: Option<(CheckPolicy, CheckRun)>,
+    ) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         if job.landed_outside().is_some() {
@@ -7391,6 +7393,14 @@ impl Jobs {
         if let Ok(outcome) = serde_json::from_value::<MergeOutcome>(merge.clone()) {
             let landed = outcome.state.landed();
             apply_merge_result(&mut job, &outcome, &merge)?;
+            if let Some((policy, run)) = run {
+                let unresumed = (!landed).then_some("roomia did not resume it");
+                let (_, rounds) = count_queue_test(&mut job, &policy, unresumed, run);
+                // A failed run is counted by `after_queue_test`.
+                if landed {
+                    job.fix_rounds = Some(rounds);
+                }
+            }
             // A stop can arrive after the fast-forward but before the outcome is written.
             let cancelled_after_landing = landed
                 && job.status == Status::Failed
@@ -8018,6 +8028,40 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     }
     changed |= project_landed_outside(job, jobs_dir, now);
     changed
+}
+
+/// Counts one merge queue test run of `job` and, when that ends the rounds, puts the `check`
+/// result on its saved result. The caller keeps the returned rounds and saves the job.
+fn count_queue_test(
+    job: &mut Job,
+    policy: &CheckPolicy,
+    cannot_resume: Option<&str>,
+    run: CheckRun,
+) -> (Next, Rounds) {
+    let mut rounds = job.fix_rounds.clone().unwrap_or_default();
+    if rounds.resumes == 0 {
+        let tokens = |name: &str| {
+            job.result
+                .as_ref()
+                .and_then(|result| result[name].as_u64())
+                .unwrap_or_default()
+        };
+        rounds.tokens = tokens("input_tokens").saturating_add(tokens("output_tokens"));
+    }
+    let limits = Limits {
+        max_resumes: policy.max_resumes,
+        stop_without_progress: policy.stop_without_progress,
+        // The rounds get their own allowance; what the first run used never refuses one.
+        budget: policy.token_budget.then(|| fix_allowance(rounds.tokens)),
+    };
+    let next = rounds.after(&limits, cannot_resume, run);
+    if let Next::Ended(outcome) = &next
+        && outcome.state != GateState::Skipped
+        && let Some(result) = job.result.as_mut().and_then(Value::as_object_mut)
+    {
+        result.insert("check".into(), outcome.to_value());
+    }
+    (next, rounds)
 }
 
 /// Puts a merge outcome into the job's warning and saved result (`merge`,
