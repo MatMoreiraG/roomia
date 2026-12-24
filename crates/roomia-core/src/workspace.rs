@@ -1712,7 +1712,7 @@ impl Worktree {
         let head = self.sealed_head()?;
         ensure!(
             expected.is_none_or(|expected| expected == head),
-            "the reviewed job commit changed during the merge"
+            "the job commit changed during the merge"
         );
         let project = &self.project;
         let current = git_text(
@@ -1963,11 +1963,29 @@ impl Worktree {
     /// Untracked regular files, including ignored ones, in `deliverables/` or the call's
     /// declared files and directories.
     pub(crate) fn deliverable_paths(&self, paths: &[String]) -> Result<Vec<PathBuf>> {
-        let named: Vec<PathBuf> = declared_areas(&self.project, paths)
+        self.untracked_in(&self.named_paths(paths))
+    }
+
+    /// As [`Worktree::deliverable_paths`], for a job that landed a commit. A declared directory
+    /// then holds source next to build output, and only the ignored files are left untracked in
+    /// it, so of the declared paths only those of files count.
+    pub(crate) fn landed_deliverables(&self, paths: &[String]) -> Result<Vec<PathBuf>> {
+        let mut named = self.named_paths(paths);
+        named.retain(|path| !self.path.join(path).is_dir());
+        self.untracked_in(&named)
+    }
+
+    /// The call's declared files and directories, without one that is the whole workspace.
+    fn named_paths(&self, paths: &[String]) -> Vec<PathBuf> {
+        declared_areas(&self.project, paths)
             .iter()
             .filter(|area| !area.parts().is_empty())
             .map(|area| area.parts().iter().collect())
-            .collect();
+            .collect()
+    }
+
+    /// Untracked regular files in `deliverables/` and at or below the paths of `named`.
+    fn untracked_in(&self, named: &[PathBuf]) -> Result<Vec<PathBuf>> {
         let mut args: Vec<&OsStr> = ["--literal-pathspecs", "ls-files", "--others", "-z", "--"]
             .iter()
             .map(OsStr::new)
@@ -2066,73 +2084,74 @@ impl Worktree {
         } else {
             Vec::new()
         };
-        self.land_with_deliverables(room, candidate, &deliverables)
+        self.land_with_deliverables(room, candidate, &deliverables, None)
     }
 
+    /// `turn` is the lock file of the merge queue's turn. The Git command that moves the branch
+    /// keeps it locked until it exits, also when this process is killed meanwhile.
     pub(crate) fn land_with_deliverables(
         &self,
         room: &Room,
         candidate: &Candidate,
         deliverables: &[PathBuf],
+        turn: Option<&File>,
     ) -> Result<Landed, LandError> {
-        self.land_unless(room, candidate, deliverables, &|| Ok(()))
+        self.land_members(room, candidate, deliverables, &[], turn)
     }
 
     /// Lands `commit`, the [`batch_candidate`] of the sealed `members` (#350), as
-    /// [`Worktree::land`] does. Under the workspace lock it also refuses when any member was
-    /// cancelled or closed, or its checkout no longer holds exactly the commit it was sealed at.
+    /// [`Worktree::land_with_deliverables`] does. Under the workspace lock it also refuses when
+    /// any member was cancelled or closed, or its checkout no longer holds exactly the commit it
+    /// was sealed at.
     pub(crate) fn land_batch(
         room: &Room,
         members: &[(&Self, &str)],
         commit: &str,
+        turn: &File,
     ) -> Result<Landed, LandError> {
         let (first, _) = members.first().context("a batch without jobs")?;
-        first.land_unless(room, &Candidate::Merge(commit.into()), &[], &|| {
-            for (worktree, head) in members {
-                if worktree.sealed_head()? != *head {
-                    return Err(anyhow::anyhow!(
-                        "the commit of job {} changed during the merge",
-                        worktree.id
-                    )
-                    .into());
-                }
-                worktree.ensure_no_untracked_files(&[])?;
-            }
-            // Last, because the checks above take time in which a cancel can arrive.
-            let gone = members.iter().any(|(worktree, _)| {
-                jobs::cancelled_record(room.path(), &worktree.id)
-                    || jobs::closed_record(room.path(), &worktree.id)
-            });
-            if gone {
-                return Err(LandError::Cancelled);
-            }
-            Ok(())
-        })
+        let candidate = Candidate::Merge(commit.into());
+        first.land_members(room, &candidate, &[], members, Some(turn))
     }
 
-    /// `refuse` runs next to this job's own cancel checks, under the workspace lock.
-    fn land_unless(
+    /// `members` are the jobs of a batch, this one included, with their sealed commits.
+    fn land_members(
         &self,
         room: &Room,
         candidate: &Candidate,
         deliverables: &[PathBuf],
-        refuse: &dyn Fn() -> Result<(), LandError>,
+        members: &[(&Self, &str)],
+        turn: Option<&File>,
     ) -> Result<Landed, LandError> {
         if let Candidate::Conflict(paths) = candidate {
             return Err(LandError::Conflict(paths.clone()));
         }
         // Shared-checkout writers and backlog verification use the same lock.
         let _lock = Workspace::lock(room, Access::Exclusive)?;
+        // Closed counts too: while this landing waited for the workspace lock (#343).
+        let gone = |id: &str| {
+            jobs::cancelled_record(room.path(), id) || jobs::closed_record(room.path(), id)
+        };
         let cancelled = || {
-            jobs::cancelled_record(room.path(), &self.id)
-                // Closed while this landing waited for the workspace lock (#343).
-                || jobs::closed_record(room.path(), &self.id)
+            gone(&self.id)
+                || members.iter().any(|(worktree, _)| gone(&worktree.id))
                 || (jobs::cancellable() && jobs::check_cancelled().is_err())
+        };
+        let ensure_sealed = || -> Result<()> {
+            for (worktree, head) in members {
+                ensure!(
+                    worktree.sealed_head()? == *head,
+                    "the commit of job {} changed during the merge",
+                    worktree.id
+                );
+                worktree.ensure_no_untracked_files(&[])?;
+            }
+            Ok(())
         };
         if cancelled() {
             return Err(LandError::Cancelled);
         }
-        refuse()?;
+        ensure_sealed()?;
         let allowed = if *candidate == Candidate::UpToDate {
             deliverables
         } else {
@@ -2186,22 +2205,27 @@ impl Worktree {
             return Ok(unchanged);
         }
         self.ensure_landable(&current, merged)?;
-        if cancelled() {
-            return Err(LandError::Cancelled);
-        }
-        refuse()?;
-        worktree_git(
-            project,
-            [
+        ensure_sealed()?;
+        // Under the jobs lock, which every cancel and close takes: one that came first is seen
+        // here, and a later one finds the branch already moved.
+        jobs::Jobs::new(room).locked(|| {
+            if cancelled() {
+                return Ok(Err(LandError::Cancelled));
+            }
+            let args = [
                 "merge",
                 "--ff-only",
                 "--no-autostash",
                 "--no-overwrite-ignore",
                 "--no-squash",
+                // Nobody may be left to read what Git prints.
+                "--quiet",
                 "--",
                 merged,
-            ],
-        )?;
+            ];
+            worktree_git_holding(project, args, turn)?;
+            Ok(Ok(()))
+        })??;
         if git_text(project, &["symbolic-ref", "HEAD"])? != self.target
             || git_text(project, &["rev-parse", "HEAD"])? != merged
         {
@@ -4255,10 +4279,25 @@ fn worktree_git(
     path: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<process::Output> {
+    worktree_git_holding(path, args, None)
+}
+
+/// As [`worktree_git`]. With `lock`, a file this process has locked, Git gets it as its standard
+/// input, which it does not read. On Unix the lock belongs to the open file both share, so it
+/// stays held until Git exits, even when this process is killed first.
+fn worktree_git_holding(
+    path: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    lock: Option<&File>,
+) -> Result<process::Output> {
     let mut args = args.into_iter();
     let operation = args.next().context("missing Git operation")?;
     let mut cmd = git_command(path);
     cmd.arg(operation.as_ref()).args(args);
+    if let Some(lock) = lock {
+        let lock = lock.try_clone().context("could not share the lock file")?;
+        cmd.stdin(Stdio::from(lock));
+    }
     if matches!(operation.as_ref().to_str(), Some("commit" | "commit-tree")) {
         cmd.env("GIT_AUTHOR_NAME", "Roomia")
             .env("GIT_AUTHOR_EMAIL", "roomia@localhost")

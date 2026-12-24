@@ -7302,8 +7302,9 @@ impl Jobs {
         self.save(&job)
     }
 
-    /// Stores the merge queue's outcome on the job and finishes recovered entries, which
-    /// have no original runner left to call `finish_merge`.
+    /// Stores the merge queue's outcome on the job. A merging job whose work landed is done with
+    /// the same save: its process can die before it calls `finish_merge`, and nothing would
+    /// finish the job later. So is a recovered entry, which has no original runner left.
     pub fn record_merge(&self, id: &str, merge: Value) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
@@ -7323,9 +7324,10 @@ impl Jobs {
             // the queue recovery that finishes the entry later still decides the outcome.
             let interrupted = job.status == Status::Blocked
                 && job.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR);
-            if (outcome.recovered && (job.status == Status::Merging || interrupted))
-                || (outcome.outside.is_some()
-                    && matches!(job.status, Status::Merging | Status::Blocked))
+            let merging = job.status == Status::Merging;
+            if (merging && landed)
+                || (outcome.recovered && (merging || interrupted))
+                || (outcome.outside.is_some() && (merging || job.status == Status::Blocked))
                 || cancelled_after_landing
             {
                 self.complete_merge(&mut job, landed, outcome.reason);
