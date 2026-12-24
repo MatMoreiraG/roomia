@@ -1469,6 +1469,21 @@ fn check_text(run: roomia_core::check::CheckRun) -> (String, i32) {
     }
 }
 
+/// [`check_text`] followed by one line per configured command the plan left out.
+fn check_report(
+    (run, covered): (
+        roomia_core::check::CheckRun,
+        Vec<roomia_core::test_runner::CoveredCmd>,
+    ),
+) -> (String, i32) {
+    let (mut text, code) = check_text(run);
+    for skipped in covered {
+        text.push('\n');
+        text.push_str(&skipped.line());
+    }
+    (text, code)
+}
+
 fn trust_path(path: Option<PathBuf>, room_path: Option<&Path>) -> Result<PathBuf> {
     match (path, room_path) {
         (Some(path), _) => Ok(path),
@@ -3104,7 +3119,7 @@ fn languages_command(action: Option<LanguagesAction>, room_path: &Path) -> Resul
 
 fn check_command(dir: Option<PathBuf>, base: Option<String>, room_path: &Path) -> Result<()> {
     let room = Room::open(room_path)?;
-    let (text, code) = check_text(roomia_core::check::run_in(
+    let (text, code) = check_report(roomia_core::check::run_in(
         &room,
         dir.as_deref(),
         base.as_deref(),

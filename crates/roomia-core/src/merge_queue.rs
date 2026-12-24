@@ -51,7 +51,7 @@ use crate::{
     room_identity::RoomId,
     room_locator,
     state::{self, UnlockOnDrop},
-    test_runner::{self, RunOpts, TestCmd, TestOutcome, TestState},
+    test_runner::{self, CoveredCmd, RunOpts, TestCmd, TestOutcome, TestState},
     trust,
     workspace::{self, Candidate, DroppedParent, LandError, MergeSource, Parent, Worktree},
 };
@@ -234,6 +234,9 @@ pub struct MergeOutcome {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
     pub tests: Vec<TestSummary>,
+    /// Configured folder commands that did not run because the root command runs them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<CoveredCmd>,
     /// Test totals over every command whose runner's output roomia reads (`test_output`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counts: Option<String>,
@@ -2024,10 +2027,11 @@ impl Step<'_> {
             ));
         }
         let changed = self.changed_paths()?;
-        if self
-            .pending
-            .worktree
-            .candidate_documentation_only(&changed, sha)?
+        if policy.merge.skip_docs_tests
+            && self
+                .pending
+                .worktree
+                .candidate_documentation_only(&changed, sha)?
         {
             return Ok(Tested::Unverified(DOCUMENTATION_ONLY.into()));
         }
@@ -2040,7 +2044,7 @@ impl Step<'_> {
         }
         let checkout = workspace::integration_checkout(self.room)?;
         checkout.checkout(sha)?;
-        let (cmds, closure_note) =
+        let (cmds, closure_note, covered) =
             test_runner::plan_with_closure(self.room, &policy.tests, checkout.path(), &changed);
         if cmds.is_empty() {
             return Ok(Tested::Unverified(
@@ -2072,6 +2076,9 @@ impl Step<'_> {
                 .map(|note| format!("; {note}"))
                 .unwrap_or_default(),
         ));
+        for skipped in &covered {
+            self.line(skipped.line());
+        }
         let admission = policy.admission.gate(self.room.path());
         if let Some(gate) = &admission {
             self.hold_gate_slot(gate, policy.merge.max_parallel_gates);
@@ -2086,7 +2093,7 @@ impl Step<'_> {
             admission,
             gate_test_threads: policy.merge.gate_test_threads,
         };
-        let run = test_runner::run_with_progress(
+        let mut run = test_runner::run_with_progress(
             checkout.path(),
             &cmds,
             &opts,
@@ -2097,6 +2104,7 @@ impl Step<'_> {
             |cmd| self.phase(&testing_phase(cmd)),
             |reason| self.phase(reason),
         );
+        run.covered = covered;
         self.phase("merging");
         for command in &run.commands {
             if let Some(first) = &command.first_failure {
@@ -2175,6 +2183,7 @@ impl Step<'_> {
                 ));
             }
             outcome.sandboxed = *sandboxed;
+            outcome.skipped.clone_from(&run.covered);
             outcome.tests = run
                 .commands
                 .iter()
@@ -4536,6 +4545,7 @@ mod tests {
                 excerpt: String::new(),
                 counts: None,
             }],
+            covered: Vec::new(),
         }
     }
 
@@ -5031,7 +5041,10 @@ mod tests {
     #[test]
     fn a_documentation_change_lands_without_tests_and_says_so() -> Result<()> {
         let fx = Fixture::new()?;
-        fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = \"exit 1\"\n")?;
+        fx.config(
+            "[merge]\nsandbox_tests = false\nskip_docs_tests = true\n\
+             [tests]\ncommand = \"exit 1\"\n",
+        )?;
 
         let outcome = fx.process("doc", fx.pending("doc", "notes.md", "# Notes\n")?);
 
@@ -5052,6 +5065,20 @@ mod tests {
         let source = format!("const DOC: &str = {}!(\"notes.md\");\n", "include_str");
         commit(&fx.project, "lib.rs", &source)?;
         fx.config(
+            "[merge]\nsandbox_tests = false\nretry_failed_test = false\nskip_docs_tests = true\n\
+             [tests]\ncommand = \"exit 1\"\n",
+        )?;
+
+        let outcome = fx.process("doc", fx.pending("doc", "notes.md", "# Notes\n")?);
+
+        assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_documentation_change_is_tested_unless_the_room_skips_it() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config(
             "[merge]\nsandbox_tests = false\nretry_failed_test = false\n\
              [tests]\ncommand = \"exit 1\"\n",
         )?;
@@ -5059,6 +5086,50 @@ mod tests {
         let outcome = fx.process("doc", fx.pending("doc", "notes.md", "# Notes\n")?);
 
         assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
+        assert_eq!(outcome.tests.len(), 1);
+        assert_eq!(fx.head()?, fx.base);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_merge_record_names_the_folder_command_the_root_one_covers() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = Fixture::new()?;
+        let bin = fx.dir.join("bin");
+        fs::create_dir(&bin)?;
+        let cargo = bin.join("cargo");
+        fs::write(&cargo, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\n[tests]\ncommand = 'cargo test --workspace'\n\
+             always = ['.']\n[tests.env]\nPATH = {bin:?}\n\
+             [tests.folders]\n'member' = 'cargo test'\n"
+        ))?;
+        fs::create_dir(fx.project.join("member"))?;
+        commit(
+            &fx.project,
+            "member/Cargo.toml",
+            "[package]\nname = 'member'\n",
+        )?;
+        commit(
+            &fx.project,
+            "Cargo.toml",
+            "[workspace]\nmembers = ['member']\n",
+        )?;
+
+        let outcome = fx.process("m", fx.pending("m", "member/a.rs", "pub fn a() {}\n")?);
+
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(outcome.tests.len(), 1, "{outcome:?}");
+        let value = outcome.to_value();
+        assert_eq!(value["skipped"][0]["folder"], "member", "{value}");
+        assert_eq!(value["skipped"][0]["command"], "cargo test", "{value}");
+        let reason = value["skipped"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("cargo test --workspace"), "{reason}");
+        let log = fx.log("m")?;
+        assert!(log.contains("skipped `cargo test` in member"), "{log}");
         Ok(())
     }
 

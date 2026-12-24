@@ -7,7 +7,7 @@ This module reads test results and decides what follows a failure (issues 88 and
 ## How Parts Fit Together
 
 - `CheckRun` is one execution of the check: `Passed` (with `on_retry`, command count, skipped notes), `Failed` (with digest), `TimedOut` (with digest), `Skipped` (reason), `Killed` (SIGKILL twice → memory pressure, not code failure).
-- `run`/`run_outcome` execute the check: build commands via `test_runner::plan_for_checkout`, verify workspace trust, optionally wrap in test sandbox, run with `test_runner::run_with_progress` (retry_failed=true).
+- `run`/`run_outcome` execute the check: build commands via `test_runner::plan_with_closure` (folder commands the root command covers are kept in `TestOutcome::covered` and printed by `roomia check`), verify workspace trust, optionally wrap in test sandbox, run with `test_runner::run_with_progress` (retry_failed=true).
 - `from_outcome` converts `TestOutcome` → `CheckRun`: passed/skipped map directly; failed checks `killed()` → `Killed`; failed → `Failed{digest}`; timed out → `TimedOut{timeout_digest}`.
 - `digest` extracts ≤10 failures, ≤3 lines each, ≤1500 chars total from command output. Understands Cargo, rustc, pytest, go test, jest, vitest, mocha, maven, gradle, ctest, dotnet test formats.
 - `Rounds::after` counts one test run and returns `Next`: `Resume(prompt)` (from `fix_prompt` or `timeout_prompt`) or `Ended(GateOutcome)`, within `max_resumes`, `stop_without_progress` and `budget` from `fix_allowance`. `Rounds` is saved on the job record as `fix_rounds`; the loop itself is `merge_queue::process_and_fix`.
@@ -26,9 +26,9 @@ This module reads test results and decides what follows a failure (issues 88 and
 ## Public Types & Functions Maintainers Need
 
 - `CheckRun` — `Passed { on_retry, commands, skipped }`, `Failed { digest }`, `TimedOut { digest }`, `Skipped(String)`, `Killed(String)`.
-- `run(room, policy, checkout, changed, error_lines, cancelled)` → `CheckRun`.
+- `run(room, policy, checkout, changed, error_lines, cancelled)` → `(CheckRun, Vec<CoveredCmd>)`.
 - `run_outcome(room, policy, checkout, changed, cancelled)` → `TestOutcome` (pub(crate)).
-- `run_in(room, dir, base)` → `Result<CheckRun>` (CLI `roomia check` entry).
+- `run_in(room, dir, base)` → `Result<(CheckRun, Vec<CoveredCmd>)>` (CLI `roomia check` entry).
 - `from_outcome(outcome, error_lines, timeout)` → `CheckRun`.
 - `timeout_digest(outcome, timeout)` → `String` (one line per timed-out command).
 - `skip_notes(outcome)` → `Vec<String>` (commands with "skipping"/"skipped" lines, ≤5).

@@ -628,13 +628,19 @@ checkout jobs (`worktrees = false`) are not tested. Progress shows as the job's 
 No change and documentation only (#350): a job whose `base..head` changes no tracked file skips
 the merge queue (`finish_unchanged` in `merge_queue.rs`: deliverables kept,
 checkout removed, `accepted`), unless it left a queue entry behind; so does a job whose fix round
-reverted every change. A change of documentation only
+reverted every change. A change of documentation only is tested like any other, unless the room
+sets `[merge] skip_docs_tests = true` (#359, default `false`). With it on, such a change
 (`documentation_only` in `workspace.rs`: `*.md`/`*.markdown`, pages and pictures under the root
 `docs/`, nothing in `test`, `tests`, `fixtures` or `testdata` folders)
 lands `accepted_unverified` with `tests_run` 0 and a reason saying
 why. A file whose name is inside an `include_str!`, `include_bytes!` or `include!` of any `*.rs`
 file is tested as usual. Reads at run time are not detected. `roomia check` run by hand
-still keeps the root command fallback.
+ignores the setting and keeps the root command fallback.
+
+Covered folder commands (#359, `drop_covered` in `test_runner.rs`): a `[tests.folders]` or
+detected `cargo test` that the planned root `cargo test --workspace` already runs is left out.
+The merge record names each one in `skipped` (`folder`, `command`, `reason`), the merge log
+and `roomia check` print the same line.
 
 Start from pending work (#350 slice 4a, `Jobs::pin_parents` in `jobs.rs`, `pin_parents`, `stack` and
 `Worktree::create_with` in `workspace.rs`): a fresh call starts its checkout from the room branch

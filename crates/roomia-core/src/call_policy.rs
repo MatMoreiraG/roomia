@@ -706,6 +706,10 @@ pub struct MergePolicy {
     pub excerpt_lines: usize,
     pub land_when_dirty: LandWhenDirty,
     pub sandbox_tests: bool,
+    /// `[merge] skip_docs_tests`: a change of documentation only lands without tests (#359).
+    /// Off, it is tested like any other change.
+    #[serde(default)]
+    pub skip_docs_tests: bool,
     /// `[merge] batch`: queued jobs that fit together are tested once and land as one merge commit
     /// (#350). Off, every job merges alone.
     #[serde(default)]
@@ -736,6 +740,7 @@ impl Default for MergePolicy {
             excerpt_lines: 40,
             land_when_dirty: LandWhenDirty::IfDisjoint,
             sandbox_tests: true,
+            skip_docs_tests: false,
             batch: false,
             max_parallel_gates: default_max_parallel_gates(),
             gate_test_threads: None,
@@ -757,6 +762,7 @@ impl MergePolicy {
         policy.land_when_dirty =
             parsed(table, "land_when_dirty")?.unwrap_or(policy.land_when_dirty);
         policy.sandbox_tests = field(table, "sandbox_tests")?.unwrap_or(policy.sandbox_tests);
+        policy.skip_docs_tests = field(table, "skip_docs_tests")?.unwrap_or(policy.skip_docs_tests);
         policy.batch = field(table, "batch")?.unwrap_or(policy.batch);
         policy.max_parallel_gates =
             field(table, "max_parallel_gates")?.unwrap_or(policy.max_parallel_gates);
@@ -1847,6 +1853,12 @@ hide = [
         assert_eq!(policy.merge.land_when_dirty, LandWhenDirty::IfDisjoint);
         assert!(policy.merge.sandbox_tests);
         assert!(!policy.merge.batch);
+        assert!(!policy.merge.skip_docs_tests);
+        assert!(
+            RoomPolicy::parse("[merge]\nskip_docs_tests = true")?
+                .merge
+                .skip_docs_tests
+        );
         assert_eq!(policy.tests.command, "");
         assert!(policy.tests.always.is_empty());
         assert!(policy.tests.env.is_empty());

@@ -138,7 +138,10 @@ fail, time out or are killed by SIGKILL land nothing (`TestsFailed`, with out-of
 when memory was low); a sandbox that cannot start parks the merge instead of landing untested
 (`SandboxUnavailable`). An untrusted workspace lands without tests rather than refusing, with
 the reason recorded (`AcceptedUnverified`); no configured test command lands without tests the
-same way. `land_when_dirty = "never"` parks when the room checkout has uncommitted changes on
+same way. A change of documentation only is tested like any other unless `[merge]
+skip_docs_tests = true` (default false), which lands it untested (`AcceptedUnverified`). The merge
+record's `skipped` names each folder command left out because the root `cargo test --workspace`
+runs it, with the reason. `land_when_dirty = "never"` parks when the room checkout has uncommitted changes on
 landing paths. A job lands nothing while a parent it started from can still land. When its own change
 does not apply without a parent that ended, it is `Blocked` and its checkout and commit stay as they
 were. Cancellation during any step before `Landing` lands nothing (`Cancelled`); from then on a cancel

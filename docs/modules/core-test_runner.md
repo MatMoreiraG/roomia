@@ -16,11 +16,14 @@ when memory is tight.
 - Selection: `plan` takes the root `command`, the `always` folders, explicit `folders`
   from `[tests.folders]` in `room.toml`, `detected` commands and the changed paths, and
   returns the `TestCmd` list; a configured folder wins over a detected one.
-- `plan_for_checkout` / `plan_with_closure` are the merge queue's entry points. When the
+- `plan_with_closure` is the entry point of the merge queue and the check. When the
   root command is `cargo test --workspace`, a change in a nested Cargo workspace gets a
   command for it, and `crate_closure` follows path dependencies so a change in a base
   crate also covers its dependents, including dependents in another Cargo workspace.
   `plan_with_closure` returns a note naming the added dependents for the gate log.
+  A folder `cargo test` that the root `cargo test --workspace` already runs is left out
+  (`drop_covered`) and returned as a `CoveredCmd` (folder, command, reason). It ends up in
+  `TestOutcome::covered`, the merge record's `skipped`, the merge log and `roomia check` output.
 - `cargo_root` gives the folder cargo's relative paths start at for a command's folder; the merge
   queue uses it to read which file a failed batch names (see [core-culprit](core-culprit.md)).
 - `detect` / `detect_with` find commands by marker files at the workspace root and up to
@@ -91,11 +94,13 @@ fn gate_checkout(
     checkout: &Path,
     changed: &[PathBuf],
 ) -> Result<TestOutcome> {
-    let (cmds, note) = plan_with_closure(room, policy, checkout, changed);
+    let (cmds, note, covered) = plan_with_closure(room, policy, checkout, changed);
     if let Some(note) = note {
         eprintln!("test plan: {note}");
     }
     let opts = RunOpts::default();
-    Ok(run(checkout, &cmds, &opts))
+    let mut outcome = run(checkout, &cmds, &opts);
+    outcome.covered = covered;
+    Ok(outcome)
 }
 ```
