@@ -223,8 +223,8 @@ fn attribute(
 
 /// The failures in one command's output, or why the output cannot be trusted.
 fn read(output: &str) -> Result<Vec<Failure>, &'static str> {
-    let cut_block = output.trim_start().starts_with("failures:")
-        && output.len() > FAILURES_BYTES - CUT_MARGIN;
+    let cut_block =
+        output.trim_start().starts_with("failures:") && output.len() > FAILURES_BYTES - CUT_MARGIN;
     if cut_block || output.lines().count() >= LOG_TAIL_LINES {
         return Err("the output was cut");
     }
@@ -240,9 +240,7 @@ fn read(output: &str) -> Result<Vec<Failure>, &'static str> {
     for line in text.lines() {
         let line = line.trim_end();
         if line.contains("process didn't exit successfully") {
-            return Err(
-                "a test program or build step stopped without naming what failed",
-            );
+            return Err("a test program or build step stopped without naming what failed");
         }
         if line == "failures:" {
             failures.extend(current.take());
