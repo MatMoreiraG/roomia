@@ -4714,8 +4714,12 @@ mod tests {
             .and_then(|path| read_entry(&path).ok().flatten())
     }
 
-    fn wait_until(what: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+    fn wait_until(what: &str, ready: impl FnMut() -> bool) -> Result<()> {
+        wait_within(Duration::from_secs(60), what, ready)
+    }
+
+    fn wait_within(limit: Duration, what: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
+        let deadline = Instant::now() + limit;
         while !ready() {
             ensure!(Instant::now() < deadline, "timed out waiting for {what}");
             thread::sleep(Duration::from_millis(20));
@@ -5608,10 +5612,18 @@ mod tests {
         let b = fx.pending("b", "b", "b\n")?;
         let queue = fx.queue()?;
         let child = fork_merge(fx, "b", b)?;
-        wait_until("the recovery to test the dead entry", || {
-            entry_of(&queue, INTERRUPTED)
-                .is_some_and(|entry| entry.recovered == 1 && entry.state == EntryState::Testing)
-        })?;
+        // Waits as long as the child lives, however loaded the machine is: its alarm ends it
+        // after `CHILD_LIMIT`.
+        while !entry_of(&queue, INTERRUPTED)
+            .is_some_and(|entry| entry.recovered == 1 && entry.state == EntryState::Testing)
+        {
+            let status = waitpid(child, Some(WaitPidFlag::WNOHANG))?;
+            ensure!(
+                status == WaitStatus::StillAlive,
+                "the merge child ended before the recovery tested the dead entry: {status:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
 
         let jobs = Jobs::new(&fx.room);
         let (_, pending) = jobs.begin_merge_retry(&fx.room, INTERRUPTED)?;
@@ -5620,7 +5632,7 @@ mod tests {
         let dir = queue.dir.clone();
         let release = thread::spawn(move || -> Result<()> {
             let suffix = format!("-{INTERRUPTED}.json");
-            wait_until("the entry of the retry", || {
+            let queued = wait_within(CHILD_LIMIT, "the entry of the retry", || {
                 fs::read_dir(&dir).is_ok_and(|items| {
                     items
                         .flatten()
@@ -5628,8 +5640,11 @@ mod tests {
                         .count()
                         == 2
                 })
-            })?;
-            Ok(fs::write(&go, "")?)
+            });
+            // Release the test runs even after a timeout, so no run waits for a file that
+            // never comes. The error still fails the test.
+            fs::write(&go, "")?;
+            queued
         });
         let outcome = finish_retry(fx, &jobs, pending)?;
         release.join().expect("release thread")?;
