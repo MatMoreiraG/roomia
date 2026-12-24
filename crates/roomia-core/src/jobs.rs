@@ -1095,18 +1095,15 @@ impl Job {
     }
 
     /// The job's work is sealed, not on the room branch and not settled by the leader, so a new
-    /// job on the same files may start from it (#350): in leader review, on its way through the
-    /// merge queue, or blocked or parked. A revision that stopped halfway is not sealed. The
+    /// job on the same files may start from it (#350): in leader review or on its way through the
+    /// merge queue. A blocked or parked job may never land, so none starts from it. The
     /// checkout has the last word (see [`crate::workspace::pin_parents`]).
     fn seals_pending_work(&self) -> bool {
-        matches!(
-            self.status,
-            Status::Review | Status::Merging | Status::Blocked
-        ) && self.dismissed.is_none()
+        matches!(self.status, Status::Review | Status::Merging)
+            && self.dismissed.is_none()
             && !self.stopping
             && !self.merge_landed()
             && !self.review_rejected()
-            && self.error.as_deref() != Some(REVISION_INTERRUPTED_ERROR)
     }
 
     /// The leader sent the job back and its revision is queued or running.

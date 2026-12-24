@@ -622,9 +622,9 @@ still keeps the root command fallback.
 Start from pending work (#350 slice 4a, `Jobs::pin_parents` in `jobs.rs`, `pin_parents`, `stack` and
 `Worktree::create_with` in `workspace.rs`): a fresh call starts its checkout from the room branch
 plus the sealed commits of the pending jobs that changed a file it declared it writes (`paths`,
-`access.edit`, `access.move`), oldest first. Pending means `review`, `merging` or `blocked` (parked,
-conflict, failed tests, interrupted merge) with a sealed checkout; a rejected, dismissed or landed
-job, a revision that stopped halfway and a job that ended any other way are left out. Reads and the
+`access.edit`, `access.move`), oldest first. Pending means `review` or `merging` with a sealed checkout;
+a blocked or parked job may never land, so it is left out, as are rejected, dismissed and landed
+jobs. Reads and the
 hot files (`SHARED_FILES`) never make a parent. A pending job that stands on work that is no longer
 pending is left out too. When the commits do not merge cleanly the job starts from the room branch
 alone, with a warning. The job keeps its parents (`parents`: job, commit, base) on its record and in
