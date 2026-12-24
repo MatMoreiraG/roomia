@@ -704,6 +704,27 @@ for any single job. Neither job joins a batch again: `alone` on the queue entry 
 the job record, which also holds after a fix round or a retry. A cancel of the waiting job removes
 its entry at once, except while the batch is landing: then it waits for how that ends.
 
+Naming the job that broke a batch (#350 slice 6a, `culprit.rs`, `say_culprit` in `merge_queue.rs`).
+When a test command of a batch fails, both merge logs get one line: the job the failure points to
+and why, or why it points to none. It is information only; 6b will act on it. `find_culprit` is a
+function of the failed commands' output, the checkout path, the Cargo root of each command's folder
+(`test_runner::cargo_root`) and, per job, the files of `base..head` and the tests its diff adds
+(`added_tests`: a new `fn` line under `#[test]` or `#[...::test]`). It reads compile errors (every
+`-->` and `:::` of a diagnostic, warnings left out), the panic places and names of failing tests and
+failing doctests. Relative paths start at the Cargo workspace around the command's folder, absolute
+ones must be inside the checkout. A test name fits an added test when it is the module path of its
+file, at most one `tests` module and the function name, and the panic is in the same crate and not
+in another integration test.
+
+It names a job only when every failure points to that one job. It names none when: two jobs match;
+a failure matches no job; a command is not plain `cargo` steps (`make test`, `cd`, `-C`, another
+`--manifest-path`), timed out, was killed or ran out of memory; a test program crashed; the output
+was cut (line or `failures:` block limit, failing test names that do not match their blocks or the
+totals, fewer compile errors than cargo counted); or the first run and its retry disagree. A file
+match means the job changed the file, not that its lines broke it: a test in a changed file that
+fails because of the other job's library change still names the file's job. 6b has to retest the
+rest and not take the name as proof.
+
 Batch record (#350 slice 5a, `mod batch` in `merge_queue.rs`). The process with the turn saves the
 batch as `batch.json` in the queue folder, at most one per workspace: the owner process, the target
 branch, the room head it is built on, the candidate commit, the stage, and each member (2 to 4) with

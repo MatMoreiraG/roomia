@@ -1014,6 +1014,35 @@ fn cargo_workspace(text: &str) -> bool {
         .is_some()
 }
 
+/// The folder cargo's relative paths start at for a command run in `folder`: the root of the
+/// Cargo workspace around it, relative to `checkout`. `folder` itself when no workspace holds it,
+/// or the one above excludes it.
+pub(crate) fn cargo_root(checkout: &Path, folder: &Path) -> PathBuf {
+    let folder = normalize(folder);
+    let holds = |dir: &&Path| {
+        let Ok(text) = fs::read_to_string(checkout.join(dir).join("Cargo.toml")) else {
+            return false;
+        };
+        let excluded = toml::from_str::<toml::Value>(&text)
+            .ok()
+            .and_then(|value| value.get("workspace")?.get("exclude")?.as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.as_str().map(|entry| normalize(Path::new(entry))))
+            .any(|entry| {
+                folder
+                    .strip_prefix(dir)
+                    .is_ok_and(|inside| inside.starts_with(entry))
+            });
+        cargo_workspace(&text) && !excluded
+    };
+    folder
+        .ancestors()
+        .find(holds)
+        .unwrap_or(&folder)
+        .to_path_buf()
+}
+
 fn package_has_test(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()
@@ -1489,7 +1518,7 @@ fn execute(
 
 /// Bytes of cargo's `failures:` block kept per execution. Callers cut the excerpt much shorter;
 /// this only bounds memory when a suite prints a lot after a failure.
-const FAILURES_BYTES: usize = 64 * 1024;
+pub(crate) const FAILURES_BYTES: usize = 64 * 1024;
 
 /// Appends `line` to the `failures:` block once it has started, up to [`FAILURES_BYTES`].
 fn collect_failures(failures: &mut Option<String>, line: &str) {
@@ -1760,6 +1789,22 @@ mod tests {
             closure.note(),
             "dependents of crates/base also covered: workspace-wide command"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_paths_start_at_the_workspace_around_the_folder() -> Result<()> {
+        let dir = fake_workspace(&[("base", &[])])?;
+        fs::create_dir_all(dir.path().join("app/gui"))?;
+        let root = |folder: &str| cargo_root(dir.path(), Path::new(folder));
+        assert_eq!(root(""), PathBuf::new());
+        assert_eq!(root("crates/base"), PathBuf::new());
+        // `app` is excluded from the root workspace and holds its own.
+        assert_eq!(root("app"), PathBuf::from("app"));
+        assert_eq!(root("app/gui"), PathBuf::from("app"));
+        // Excluded and without a workspace of its own.
+        fs::write(dir.path().join("app/Cargo.toml"), "[package]\n")?;
+        assert_eq!(root("app"), PathBuf::from("app"));
         Ok(())
     }
 

@@ -9,6 +9,7 @@ One short note per module for a maintainer who is new to the project: what it is
 - [core-attribution](core-attribution.md)
 - [core-call_policy](core-call_policy.md)
 - [core-check](core-check.md)
+- [core-culprit](core-culprit.md)
 - [core-languages](core-languages.md)
 - [core-leaders](core-leaders.md)
 - [core-merge_queue](core-merge_queue.md)

@@ -17,6 +17,7 @@ pub mod chat;
 pub mod check;
 pub mod contract;
 pub mod cost_summary;
+mod culprit;
 pub mod estimates;
 pub mod estimates_backtest;
 pub mod events;

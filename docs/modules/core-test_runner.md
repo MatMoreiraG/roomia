@@ -21,6 +21,8 @@ when memory is tight.
   command for it, and `crate_closure` follows path dependencies so a change in a base
   crate also covers its dependents, including dependents in another Cargo workspace.
   `plan_with_closure` returns a note naming the added dependents for the gate log.
+- `cargo_root` gives the folder cargo's relative paths start at for a command's folder; the merge
+  queue uses it to read which file a failed batch names (see [core-culprit](core-culprit.md)).
 - `detect` / `detect_with` find commands by marker files at the workspace root and up to
   two levels below; `detect_config` renders them and, with `write`, adds them to
   `room.toml` and stores unapproved language-file commands as proposals.

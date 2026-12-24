@@ -41,6 +41,7 @@ use crate::{
     adapter, admission,
     call_policy::{LandWhenDirty, MergePolicy, OnConflict, ReviewMode, RoomPolicy},
     check::{self, CheckRun, GateOutcome, GateState, Next},
+    culprit::{self, Culprit},
     jobs::{self, Jobs, ParentState},
     landed_outside::{self, OutsideLanding},
     platform, registry,
@@ -60,7 +61,7 @@ pub const EXCERPT_CHARS: usize = 2000;
 const DOCUMENTATION_ONLY: &str = "tests skipped: the job changes only documentation (Markdown \
      and docs/ pages) that no Rust source includes at compile time; landed without tests";
 /// Lines of output kept per test command for the merge log.
-const LOG_TAIL_LINES: usize = 5000;
+pub(crate) const LOG_TAIL_LINES: usize = 5000;
 /// How often a waiting process looks at the queue again.
 const POLL: Duration = Duration::from_millis(50);
 /// How often a job that waits for a job it started from looks at the room branch again (#350).
@@ -2286,6 +2287,9 @@ fn test_and_land(
     );
     let unverified = match &tested {
         Tested::Ran { run, .. } => {
+            if !run.is_passed() {
+                say_culprit(step, partner, run);
+            }
             ensure!(run.is_passed(), "a test command did not pass");
             None
         }
@@ -2319,6 +2323,48 @@ fn test_and_land(
         Err(error) => bail!("{error}"),
     };
     Ok((tested, landed))
+}
+
+/// Writes to both merge logs which job of a failed batch the test output points to, or why it
+/// points to none (#350 slice 6a). Information only: what lands and what is retried stay as
+/// they are.
+fn say_culprit(step: &Step<'_>, partner: &Partner, run: &TestOutcome) {
+    let jobs = [
+        (step.entry.id.as_str(), &*step.pending),
+        (partner.entry.id.as_str(), &partner.pending),
+    ];
+    step.line(match batch_culprit(step.room, &jobs, run) {
+        Ok(Culprit::Member { index, why }) => {
+            format!("the failure points to job {}: {why}", jobs[index].0)
+        }
+        Ok(Culprit::Unknown(why)) => format!("the failure points to no single job: {why}"),
+        Err(error) => format!("could not tell which job broke the batch: {error:#}"),
+    });
+}
+
+/// The [`culprit`] reading of a batch's test run; `jobs` are the batch's members in order.
+fn batch_culprit(
+    room: &Room,
+    jobs: &[(&str, &PendingMerge)],
+    run: &TestOutcome,
+) -> Result<Culprit> {
+    let mut members = Vec::new();
+    for (_, pending) in jobs {
+        let worktree = &pending.worktree;
+        members.push(culprit::Member {
+            files: worktree.changed_paths(&pending.head)?,
+            tests: culprit::added_tests(&worktree.rust_diff(&pending.head)?),
+        });
+    }
+    // The test step let go of the checkout; it still holds the batch's commit.
+    let checkout = workspace::integration_checkout(room)?;
+    let root = |folder: &Path| test_runner::cargo_root(checkout.path(), folder);
+    Ok(culprit::find_culprit(
+        &run.commands,
+        checkout.path(),
+        root,
+        &members,
+    ))
 }
 
 /// Gives both jobs of a landed batch their outcome and removes their checkouts and entries. The
@@ -6042,6 +6088,40 @@ mod tests {
         assert_eq!(failed["status"], "blocked", "{failed}");
         assert_eq!(failed["merge"]["state"], "tests_failed", "{failed}");
         assert!(Worktree::load(&fx.room, BATCHED[1]).is_ok());
+        assert_queue_is_clean(&fx)
+    }
+
+    #[test]
+    fn a_failed_batch_says_in_both_logs_which_job_it_points_to() -> Result<()> {
+        let fx = Fixture::new()?;
+        let bin = fx.dir.join("bin");
+        fs::create_dir(&bin)?;
+        // A cargo that fails to compile the file `bad`.
+        let cargo = bin.join("cargo");
+        fs::write(
+            &cargo,
+            "#!/bin/sh\n[ -e bad ] || exit 0\nprintf '%s\\n' \
+             'error[E0425]: cannot find value `x` in this scope' ' --> bad:1:1' \
+             'error: could not compile `calc` (lib) due to 1 previous error'\nexit 101\n",
+        )?;
+        crate::make_test_program(&cargo)?;
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\nretry_failed_test = false\n[tests]\n\
+             command = 'cargo test'\n[tests.env]\nPATH = {bin:?}\n"
+        ))?;
+
+        let (heads, children) = queue_two(&fx, [("good", "1\n"), ("bad", "2\n")])?;
+
+        // What lands and what is retried do not change.
+        assert_eq!(exit_code(children[0])?, 0, "the good job lands");
+        assert_eq!(exit_code(children[1])?, code_of(MergeState::TestsFailed));
+        assert_eq!(fx.head()?, heads[0]);
+        for id in BATCHED {
+            let log = fx.log(id)?;
+            let points = format!("the failure points to job {}", BATCHED[1]);
+            assert!(log.contains(&points), "{log}");
+            assert!(log.contains("at bad:1:1"), "{log}");
+        }
         assert_queue_is_clean(&fx)
     }
 

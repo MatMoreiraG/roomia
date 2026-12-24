@@ -1779,6 +1779,29 @@ impl Worktree {
             .collect())
     }
 
+    /// The job's change to Rust files (`base..head`) as a unified diff. `head` must be in the
+    /// project, as for [`Worktree::changed_paths`].
+    pub(crate) fn rust_diff(&self, head: &str) -> Result<String> {
+        let output = worktree_git(
+            &self.project,
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--unified=3",
+                &self.base,
+                head,
+                "--",
+                "*.rs",
+            ],
+        )?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     /// Paths the job changed since it started, read in the job's own checkout, where a sealed
     /// head exists before the merge queue imports it into the project.
     pub(crate) fn sealed_paths(&self, head: &str) -> Result<Vec<PathBuf>> {

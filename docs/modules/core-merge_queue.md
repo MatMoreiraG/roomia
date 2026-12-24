@@ -53,6 +53,10 @@ is the saved record of a batch, while there is one.
   `find_pairing` decides whether that entry can join (`fits_a_batch`, same room, same branch, a clean
   merge) and changes nothing about it. `test_and_land` runs the tests and moves the branch.
   `record_batch` gives both jobs their outcome; `MergeOutcome::batch` names the other job.
+- `say_culprit` writes to both merge logs of a batch whose test command failed which job the output
+  points to, or why it points to none (#350 slice 6a). It changes nothing about what lands or what
+  is retried. `batch_culprit` collects what each job changed and calls `culprit::find_culprit`
+  (`culprit.rs`), which names a job only when every compile error and failing test points to it.
 - `batch` is the saved record of several jobs that one merge commit lands together (#350 slice 5a).
   `Member` is one job as it was queued, `Stage` is how far the batch got
   (`Building`, `Testing`, `Landing`, `Landed`), and `Batch` is the handle of the process that holds
@@ -88,7 +92,8 @@ that process recorded (`Waited::Landed`).
 With the turn, `run_batch` first tries the entry behind this one. When it can join, both are tested
 as one merge commit (`workspace::batch_candidate`) with the test commands of both, each run once, and
 `Worktree::land_batch` moves the branch. When the batch does not land, both entries go back to the
-queue marked `alone`, no batch takes them again, and this job goes on by itself in the same turn. Then
+queue marked `alone`, no batch takes them again, and this job goes on by itself in the same turn. When
+it was a test command that failed, both logs first say which job the failure points to. Then
 `run_entry` loops: detect a landing outside the queue first, refuse a fixture-only change,
 build the candidate on the room head (`Candidate::UpToDate` short-circuits), handle conflicts
 by policy (`OnConflict::AskLeader` stops, `SameAgent`/`Resolver` call the agent through
