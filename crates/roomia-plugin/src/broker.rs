@@ -421,12 +421,14 @@ impl CommonCapabilities {
                 .is_granted(&self.manifest, permission, Utc::now())
     }
 
-    /// `has_grant` for one call. A storage call is also refused once the plugin is installed
+    /// `has_grant` for one call. Every capability is also refused once the plugin is installed
     /// from another origin, even if something granted the old one again.
     fn may_call(&self, permission: &str) -> bool {
-        self.has_grant(permission)
-            && (permission != "storage"
-                || !install::origin_replaced(&self.paths.plugins, &self.manifest))
+        self.has_grant(permission) && !self.origin_replaced()
+    }
+
+    fn origin_replaced(&self) -> bool {
+        install::origin_replaced(&self.paths.plugins, &self.manifest)
     }
 
     /// Capabilities the user has granted, also while their lease is expired.
@@ -559,10 +561,15 @@ impl Broker {
 
     fn effective(&mut self) -> Result<BTreeSet<Capability>> {
         self.common.grants.refresh()?;
-        Ok(CAPABILITIES
+        let mut effective: BTreeSet<_> = CAPABILITIES
             .into_iter()
             .filter(|capability| self.common.has_grant(capability.permission()))
-            .collect())
+            .collect();
+        // One check for the whole set, as it reads the installed versions from disk.
+        if !effective.is_empty() && self.common.origin_replaced() {
+            effective.clear();
+        }
+        Ok(effective)
     }
 
     fn import(&mut self, call: Import, output: &mut impl Write) -> Result<()> {
@@ -672,7 +679,7 @@ impl Broker {
             None => granted,
             Some(ApprovalDecision::Deny) => false,
             Some(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession) => {
-                refresh.is_ok() && self.common.has_grant(permission)
+                refresh.is_ok() && self.common.may_call(permission)
             }
         };
         let decision = approval.map(|decision| {
@@ -712,9 +719,11 @@ impl Broker {
                     .ok_or(HostError::Unavailable(Capability::Net))?;
                 let grants = &self.common.grants.path;
                 let config = grants.parent().unwrap_or(Path::new("."));
+                let plugins = &self.common.paths.plugins;
                 let live = || {
                     Grants::read(grants)
                         .is_ok_and(|grants| grants.is_granted(manifest, permission, Utc::now()))
+                        && !install::origin_replaced(plugins, manifest)
                 };
                 let result =
                     self.net
@@ -1909,6 +1918,79 @@ mod tests {
             .records;
         assert_eq!(records[0].result, NET_STARTED);
         assert_eq!(records[1].decision, Some(Decision::Denied));
+    }
+
+    /// Install a later version of `hello` from another origin, as an adoption does. The grants
+    /// of the running plugin's origin stay, like ones made again afterwards.
+    fn install_from_another_origin(paths: &Paths) {
+        let dir = paths.plugins.join("hello/0.2.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(manifest::FILE_NAME),
+            MANIFEST.replace("version = \"0.1.0\"", "version = \"0.2.0\""),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".roomia-pin.toml"),
+            format!(
+                "commit = '{}'\nmodule_sha256 = '{}'\norigin = 'folder-{}'\n",
+                "b".repeat(40),
+                "a".repeat(64),
+                "c".repeat(64),
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_replaced_origin_is_refused_every_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = recording_approver(&mut broker);
+        assert_eq!(call(&mut broker, Import::TimerClear(1)), TIMER_OK);
+        assert!(!broker.effective().unwrap().is_empty());
+
+        install_from_another_origin(&broker.common.paths);
+        assert_eq!(
+            post(&mut broker),
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
+        );
+        assert!(approver.requests.lock().unwrap().is_empty());
+        assert_eq!(
+            call(&mut broker, Import::TimerClear(1)),
+            Request::ImportResult(Err(HostError::Denied(Capability::Timer)))
+        );
+        // No timer or settings events either.
+        assert!(broker.effective().unwrap().is_empty());
+        broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn replacing_the_origin_during_a_fetch_denies_it() {
+        thread_local! {
+            static PATHS: RefCell<Option<Paths>> = RefCell::default();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        PATHS.set(Some(broker.common.paths.clone()));
+        // The lookup runs inside the fetch, after every check that comes before it.
+        broker.net = net::Client::with_resolver(|_, _| {
+            PATHS.with_borrow(|paths| install_from_another_origin(paths.as_ref().unwrap()));
+            Vec::new()
+        });
+        assert_eq!(
+            call(
+                &mut broker,
+                Import::NetFetch(NetRequest {
+                    method: "GET".into(),
+                    url: "https://example.test/".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            ),
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
+        );
+        broker.log.close().unwrap();
     }
 
     #[test]
