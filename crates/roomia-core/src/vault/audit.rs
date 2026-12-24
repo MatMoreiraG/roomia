@@ -210,8 +210,9 @@ impl Vault {
         let out = self.vault_git().args(args).output()?;
         ensure!(
             out.status.success(),
-            "vault git {:?}: {}",
+            "vault git {:?} ({}): {}",
             args,
+            out.status,
             String::from_utf8_lossy(&out.stderr)
         );
         Ok(out.stdout)
