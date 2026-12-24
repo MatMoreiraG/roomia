@@ -1,21 +1,18 @@
-//! `roomia lead` for agy: before starting agy, keep roomia registered in
-//! `~/.gemini/config/mcp_config.json`.
+//! `roomia lead` for agy: before starting agy, keep roomia registered with `agy mcp add`.
 
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::SystemTime,
 };
 
-use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use anyhow::Result;
+use roomia_core::{instances::LEADER_VAR, leaders::RUN_VAR};
+use serde_json::Value;
 
 use crate::lead::{McpServer, Resume, SessionArgs};
-
-/// Where agy reads its MCP servers (`crates/NOTES.md`, Gemini CLI and Antigravity).
-const MCP_CONFIG: &str = ".gemini/config/mcp_config.json";
 
 pub(crate) fn session_store(home: &Path) -> PathBuf {
     home.join(".gemini/antigravity-cli/conversations")
@@ -86,63 +83,71 @@ pub(crate) fn detect_session_id(
     })
 }
 
-/// Keep roomia registered for this room before agy starts.
-pub(crate) fn setup(home: &Path, server: &McpServer) -> Result<()> {
-    let file = home.join(MCP_CONFIG);
-    let text = match fs::read_to_string(&file) {
-        Ok(text) if text.trim().is_empty() => None,
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", file.display()));
-        }
+/// Keep roomia registered for this room before agy starts, with `agy mcp add` (add or update).
+/// agy writes its own MCP config; roomia never opens it, since it can hold other servers' keys.
+/// `agy` is the agy command with no arguments yet.
+pub(crate) fn setup(mut agy: Command, server: &McpServer) -> Result<()> {
+    let args = add_args(server);
+    agy.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    // agy's stderr goes straight to the terminal; roomia does not capture it.
+    let failure = match agy.status() {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => status.to_string(),
+        Err(error) => error.to_string(),
     };
-    let mut config = match text {
-        Some(text) => serde_json::from_str::<Value>(&text)
-            .with_context(|| format!("{} is not valid JSON", file.display()))?,
-        None => json!({}),
-    };
-    let config_object = config
-        .as_object_mut()
-        .with_context(|| format!("{} must contain a JSON object", file.display()))?;
-    let servers = config_object
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}));
-    let servers = servers
-        .as_object_mut()
-        .with_context(|| format!("{} has a non-object mcpServers value", file.display()))?;
-    let entry = json!({
-        "command": server.exe, "args": server.args, "env": server.env, "timeoutSeconds": 660,
-    });
+    let program = agy.get_program().to_string_lossy().into_owned();
+    anyhow::bail!(
+        "could not register roomia with agy: `agy mcp add` failed ({failure}). \
+         Fix the problem, or run it by hand:\n  {}",
+        shown_command(&program, &args)
+    )
+}
 
-    if let Some(existing) = servers.get("roomia") {
-        if existing.get("args") != Some(&server.args) {
-            eprintln!(
-                "roomia: replacing agy MCP server for a different room in {}",
-                file.display()
-            );
-        }
-        if existing == &entry {
-            return Ok(());
+/// `mcp add --env KEY=value ... roomia -- EXE ARGS...`: agy wants its flags before the name, and
+/// `--` before a command whose arguments begin with `-`.
+fn add_args(server: &McpServer) -> Vec<String> {
+    let mut args = vec!["mcp".to_owned(), "add".to_owned()];
+    for (key, value) in server.env.as_object().into_iter().flatten() {
+        if let Some(value) = value.as_str() {
+            args.push("--env".to_owned());
+            args.push(format!("{key}={value}"));
         }
     }
-    servers.insert("roomia".into(), entry);
+    args.extend(["roomia".to_owned(), "--".to_owned(), server.exe.clone()]);
+    let server_args = server.args.as_array().into_iter().flatten();
+    args.extend(server_args.filter_map(Value::as_str).map(str::to_owned));
+    args
+}
 
-    let parent = file
-        .parent()
-        .with_context(|| format!("{} has no parent directory", file.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
-    let mut contents = serde_json::to_vec_pretty(&config)?;
-    contents.push(b'\n');
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("could not create a temporary file in {}", parent.display()))?;
-    temporary
-        .write_all(&contents)
-        .with_context(|| format!("could not write {}", file.display()))?;
-    temporary
-        .persist(&file)
-        .with_context(|| format!("could not atomically write {}", file.display()))?;
-    Ok(())
+/// The command as typed in a shell. Only roomia's own env values are shown; any other could be
+/// a secret.
+fn shown_command(program: &str, args: &[String]) -> String {
+    let mut words = vec![quoted(program)];
+    let mut env_value = false;
+    for arg in args {
+        let hidden = env_value
+            .then(|| arg.split_once('='))
+            .flatten()
+            .filter(|(key, _)| *key != LEADER_VAR && *key != RUN_VAR);
+        match hidden {
+            Some((key, _)) => words.push(format!("{key}=<value>")),
+            None => words.push(quoted(arg)),
+        }
+        env_value = arg == "--env";
+    }
+    words.join(" ")
+}
+
+/// `word` as one shell word.
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
 }
 
 /// The session part of an agy launch (`roomia_core::adapters::agy::LEAD_SESSIONS`): nothing for
