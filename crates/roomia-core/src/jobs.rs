@@ -6397,7 +6397,17 @@ impl Jobs {
         base: Option<&str>,
     ) -> Result<bool> {
         let _lock = self.lock()?;
-        let mut job = self.read(id)?;
+        let mut job = match self.read(id) {
+            Ok(job) => job,
+            // With nothing to review, a missing record holds nothing up.
+            Err(_)
+                if pending.worktree.sealed_paths(&pending.head)?.is_empty()
+                    && pending.worktree.left_out_files(&[])?.is_empty() =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         let Some(reason) = self.review_reason(&job, pending, base)? else {
             return Ok(false);
         };
