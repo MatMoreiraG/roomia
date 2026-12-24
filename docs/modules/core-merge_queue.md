@@ -49,19 +49,26 @@ is the saved record of a batch, while there is one.
 - Renames: `guard_rename` fences appending and the turn during a managed move, `prepare_rename`
   rewrites legacy room paths in entry files while the FIFO is frozen.
 - `MergeLog` is `jobs/<id>.merge.log`: every step stamped, and the output of each test command.
-- `run_batch` tests and lands the head entry together with the one behind it (#350 slice 5b).
-  `find_pairing` decides whether that entry can join (`fits_a_batch`, same room, same branch, a clean
-  merge) and changes nothing about it. `test_and_land` runs the tests and moves the branch.
-  `record_batch` gives both jobs their outcome; `MergeOutcome::batch` names the other job.
-- `say_culprit` writes to both merge logs of a batch whose test command failed which job the output
-  points to, or why it points to none (#350 slice 6a). It changes nothing about what lands or what
-  is retried. `batch_culprit` collects what each job changed and calls `culprit::find_culprit`
-  (`culprit.rs`), which names a job only when every compile error and failing test points to it.
+- `run_batch` tests and lands the head entry together with up to three entries behind it (#350 slices
+  5b and 6b). `find_batch` collects them in queue order and stops at the first that does not fit
+  (`next_member`, `fits_a_batch`: same room, same branch, a clean merge); it changes nothing about
+  them. `test_and_land` runs the tests and moves the branch. `record_batch` gives every job its
+  outcome; `MergeOutcome::batch` names the other jobs. `Batched` says whether there was a batch,
+  whether it landed, or whether its jobs went back to the queue.
+- `name_culprit` gives the job a failed batch's test output points to, and writes that, or why it
+  points to none, to every merge log of the batch. `batch_culprit` collects what each job changed and
+  calls `culprit::find_culprit` (`culprit.rs`), which names a job only when every compile error and
+  failing test points to it.
+- `Entry` keeps what a failed batch decided: `alone` (no batch takes the job again), `part` (it shares
+  a run only with entries of the same part) and `blamed` (`Blamed`: the batch it was taken out of and
+  why). `Queue::line` is the order entries are worked on: by sequence, with a `blamed` entry right
+  behind the last job of its batch that is still queued.
 - `batch` is the saved record of several jobs that one merge commit lands together (#350 slice 5a).
   `Member` is one job as it was queued, `Stage` is how far the batch got
   (`Building`, `Testing`, `Landing`, `Landed`), and `Batch` is the handle of the process that holds
-  the turn: `create`, `start_tests`, `start_landing`, `landed`, `settle` and `close`. Each one saves
-  the record before the work it names. `batch::recover` finishes the batch of an owner that died.
+  the turn: `create`, `start_tests`, `start_landing`, `landed`, `settle`, `split` and `close`. Each
+  stage is saved before the work it names. `split` reduces a batch whose tests failed. `batch::recover`
+  finishes the batch of an owner that died.
 
 The rest — `MergeRecords`, `OutsideMerge` bookkeeping, `snapshot_dir`, `checkout_branch`,
 `previous_outcome`, `state_name`, `testing_phase`, `describe`, `valid_id`, `unmerged_paths`,
@@ -89,12 +96,13 @@ instead of rerun), and reports `queued behind <id>` as the job phase. While it w
 the entry in front can land this job in a batch with its own. The wait then ends with the outcome
 that process recorded (`Waited::Landed`).
 
-With the turn, `run_batch` first tries the entry behind this one. When it can join, both are tested
-as one merge commit (`workspace::batch_candidate`) with the test commands of both, each run once, and
-`Worktree::land_batch` moves the branch. When the batch does not land, both entries go back to the
-queue marked `alone`, no batch takes them again, and this job goes on by itself in the same turn. When
-it was a test command that failed, both logs first say which job the failure points to. Then
-`run_entry` loops: detect a landing outside the queue first, refuse a fixture-only change,
+With the turn, `run_batch` first tries the entries behind this one. Those that can join are tested
+with it as one merge commit (`workspace::batch_candidate`) with the test commands of all, each run
+once, and `Worktree::land_batch` moves the branch. When a test command failed, `Batch::split` marks the
+entries: the job the failure points to goes alone behind the others, which stay together; without a
+name each half stays together. After any other end every entry is marked `alone`. The process then
+frees the turn and goes back to `wait_turn`, because another job may be first now. A job that has
+nobody to share a run with goes on in the same turn with `run_entry`, which loops: detect a landing outside the queue first, refuse a fixture-only change,
 build the candidate on the room head (`Candidate::UpToDate` short-circuits), handle conflicts
 by policy (`OnConflict::AskLeader` stops, `SameAgent`/`Resolver` call the agent through
 `resolve_conflict`, which writes no conflict markers and leaves the merge commit to roomia),
@@ -119,8 +127,8 @@ same way. `land_when_dirty = "never"` parks when the room checkout has uncommitt
 landing paths. A job lands nothing while a parent it started from can still land. When its own change
 does not apply without a parent that ended, it is `Blocked` and its checkout and commit stay as they
 were. Cancellation during any step lands nothing (`Cancelled`). A batch lands nothing when its tests
-do not pass or when either job was cancelled, closed or changed; no job is failed for that, because
-each one is then tested alone. Recovery refuses to
+do not pass or when any of its jobs was cancelled, closed or changed. No job is failed for that, also
+not the one the output points to: only a run of the job by itself can fail it. Recovery refuses to
 take over an entry whose approval was replaced, and blocks an entry that died twice. A batch record
 that cannot be read, or that says landed while the branch no longer holds the commit, blocks every
 merge of the workspace with the file named in the reason, and `prepare_rename` refuses a rename while

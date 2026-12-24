@@ -522,8 +522,8 @@ pub(crate) struct Job {
     provisional: Option<Provisional>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_retried: bool,
-    /// The job was in a merge batch that did not land (#350): it only merges alone from then on,
-    /// also after a fix round or a retry.
+    /// The job was in a merge batch that did not land and was left by itself (#350): it only
+    /// merges alone from then on, also after a fix round or a retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_alone: bool,
     /// Why roomia stopped the job at a limit (C13). Facts only.
