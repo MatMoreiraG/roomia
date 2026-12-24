@@ -13,7 +13,7 @@
 //!
 //! Devin loads project configuration from the folder it starts in (for example MCP server
 //! commands in `.devin/mcp_config.json`), so it never starts in a workspace: it starts in
-//! `devin-quota-cwd` in roomia's cache folder, private to the user and emptied before each run.
+//! `devin-quota-cwd` in roomia's cache folder, private to the user and empty at each start.
 //! If the screen mentions trust, nothing is typed and the read fails: roomia never answers a
 //! folder trust question.
 //!
@@ -40,7 +40,10 @@ use super::{
     Quota, cache_dir,
     cli_usage::{self, Spec, Usage, UsageWindow, strip_ansi},
 };
-use crate::adapters::devin::{CLI, quota as unknown};
+use crate::{
+    adapters::devin::{CLI, quota as unknown},
+    leaders::new_run_id,
+};
 
 /// How long a reading is used before `roomia quota` reads it again: starting devin takes a few
 /// seconds, so this is minutes, not seconds.
@@ -100,7 +103,9 @@ fn usage_from(cache: &Path, mut cmd: Command) -> Result<Usage> {
 }
 
 /// The folder devin starts in: a real folder (not a link), private to the user, with nothing in
-/// it. Whatever an earlier run left there is removed.
+/// it. Its path stays the same, so a trust answer for it can last. Nothing is deleted: a folder
+/// that is not empty is moved aside, so a linked ancestor or a swapped folder cannot make roomia
+/// remove files.
 fn empty_folder(cache: &Path) -> Result<PathBuf> {
     let folder = cache.join(FOLDER);
     let context = || format!("could not prepare {}", folder.display());
@@ -112,18 +117,17 @@ fn empty_folder(cache: &Path) -> Result<PathBuf> {
         "{} must be a folder, not a link",
         folder.display()
     );
-    // Fails for a folder another user owns.
+    // Through a handle that refuses a link, so a swap since the check cannot redirect the
+    // change. Fails for a folder another user owns.
     if let Some(private) = roomia_platform::fs::private_dir_permissions() {
-        fs::set_permissions(&folder, private).with_context(context)?;
+        roomia_platform::fs::open_dir_nofollow(&folder)
+            .and_then(|handle| handle.set_permissions(private))
+            .with_context(context)?;
     }
-    for entry in fs::read_dir(&folder).with_context(context)? {
-        let entry = entry.with_context(context)?;
-        // The type of the entry itself: a link is removed, never followed.
-        if entry.file_type().with_context(context)?.is_dir() {
-            fs::remove_dir_all(entry.path()).with_context(context)?;
-        } else {
-            fs::remove_file(entry.path()).with_context(context)?;
-        }
+    if fs::read_dir(&folder).with_context(context)?.next().is_some() {
+        let aside = cache.join(format!("{FOLDER}-old-{}", new_run_id()));
+        fs::rename(&folder, aside).with_context(context)?;
+        roomia_platform::fs::create_private_dir(&folder).with_context(context)?;
     }
     Ok(folder)
 }
@@ -501,7 +505,7 @@ mod tests {
         windows,
         ignore = "pseudo-terminals need ConPTY, not ported to Windows yet"
     )]
-    fn devin_starts_in_an_emptied_private_folder() {
+    fn devin_starts_in_an_empty_private_folder() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("cache");
         let folder = cache.join(FOLDER);
@@ -549,6 +553,48 @@ mod tests {
         let error = empty_folder(dir.path()).unwrap_err().to_string();
         assert!(error.contains("not a link"), "{error}");
         assert!(target.join("keep").exists());
+    }
+
+    /// The folders in `cache` that `empty_folder` moved aside.
+    #[cfg(unix)]
+    fn moved_aside(cache: &Path) -> Vec<PathBuf> {
+        fs::read_dir(cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("devin-quota-cwd-old-"))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_ancestor_gets_nothing_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        fs::create_dir_all(target.join(FOLDER).join("sub")).unwrap();
+        fs::write(target.join(FOLDER).join("sub/keep"), "data").unwrap();
+        let cache = dir.path().join("cache");
+        std::os::unix::fs::symlink(&target, &cache).unwrap();
+        let folder = empty_folder(&cache).unwrap();
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+        let aside = moved_aside(&target);
+        assert_eq!(aside.len(), 1);
+        assert_eq!(fs::read_to_string(aside[0].join("sub/keep")).unwrap(), "data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_folder_is_reused_and_made_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(FOLDER);
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        let before = fs::metadata(&folder).unwrap().ino();
+        assert_eq!(empty_folder(dir.path()).unwrap(), folder);
+        let after = fs::metadata(&folder).unwrap();
+        assert_eq!(after.ino(), before);
+        assert_eq!(after.mode() & 0o777, 0o700);
+        assert!(moved_aside(dir.path()).is_empty());
     }
 
     #[test]
