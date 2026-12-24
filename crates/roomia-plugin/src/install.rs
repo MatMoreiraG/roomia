@@ -3291,12 +3291,10 @@ pub(crate) mod tests {
     fn remove_refuses_when_the_installed_state_changed_after_the_warning() -> Result<()> {
         let fixture = installed_with_state()?;
         let plan = removal_plan(&fixture.paths, "hello")?;
-        let InstallOutcome::NeedsAdoption(adoption) =
-            Package::open(fixture.second.path().as_os_str())?.install(
-                &fixture.paths,
-                By::Terminal,
-                &[],
-            )?
+        let InstallOutcome::NeedsAdoption(adoption) = Package::open(
+            fixture.second.path().as_os_str(),
+        )?
+        .install(&fixture.paths, By::Terminal, &[])?
         else {
             bail!("expected adoption request");
         };

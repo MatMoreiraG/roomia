@@ -6705,7 +6705,8 @@ impl Jobs {
         // before a reset can start from a room commit the branch lost.
         let last = match job.reviews.last().map(|review| review.base.as_str()) {
             Some(base)
-                if !pending.worktree.replayed_from(base) && !pending.worktree.discarded(base)? =>
+                if !pending.worktree.replayed_from(base)
+                    && !pending.worktree.discarded(base)? =>
             {
                 Some(base)
             }

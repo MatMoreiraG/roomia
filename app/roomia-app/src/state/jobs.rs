@@ -687,7 +687,12 @@ mod tests {
         for status in [Status::Running, Status::Waiting, Status::Merging] {
             assert_eq!(Stage::of(status, waiting), Some(Stage::Provisional));
         }
-        for status in [Status::Queued, Status::Review, Status::Done, Status::Blocked] {
+        for status in [
+            Status::Queued,
+            Status::Review,
+            Status::Done,
+            Status::Blocked,
+        ] {
             assert_eq!(Stage::of(status, waiting), None, "status: {status:?}");
         }
         let stopping = br#"{"provisional":{},"stopping":true}"#;

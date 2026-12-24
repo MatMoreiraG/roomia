@@ -1,7 +1,13 @@
 //! The graph scene: what is on screen for a frame, built from the graph state and painted.
 
 use std::{
-    borrow::Cow, cell::RefCell, cmp::Reverse, collections::BTreeMap, path::Path, rc::Rc, sync::Arc,
+    borrow::Cow,
+    cell::RefCell,
+    cmp::Reverse,
+    collections::BTreeMap,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -397,7 +403,10 @@ impl SceneCache {
         let edges: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
         [
             ("scene_nodes", scene.nodes.len()),
-            ("scene_labels", scene.labels.len() + scene.region_labels.len()),
+            (
+                "scene_labels",
+                scene.labels.len() + scene.region_labels.len(),
+            ),
             ("scene_edges", edges),
             ("scene_cables", scene.cables.len()),
             ("scene_lands", scene.lands.len()),
@@ -2143,7 +2152,10 @@ mod tests {
         assert_eq!(log.presented(at(16), at(18), cpu), None);
         let line = log.stopped().expect("one interval");
         assert!(line.contains("2 moving frames"), "{line}");
-        assert!(line.contains("present-to-present 16.00/16.00/16.00"), "{line}");
+        assert!(
+            line.contains("present-to-present 16.00/16.00/16.00"),
+            "{line}"
+        );
         // The still time before the next movement is not an interval.
         assert_eq!(log.presented(at(500), at(502), cpu), None);
         assert_eq!(log.stopped(), None);

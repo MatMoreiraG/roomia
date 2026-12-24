@@ -2,9 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bindings::roomia::plugin::{
-    host, net, room_status, settings, storage, timer, types,
-};
+use crate::bindings::roomia::plugin::{host, net, room_status, settings, storage, timer, types};
 use crate::frames::{
     API_VERSION, Activity, Capability, HostError, Import, ImportValue, Level, Limit, Load, Log,
     MAX_LOG_MESSAGE_BYTES, MAX_LOGS_PER_CALL, MAX_NET_HEAD_BYTES, MAX_NET_REQUEST_BODY_BYTES,

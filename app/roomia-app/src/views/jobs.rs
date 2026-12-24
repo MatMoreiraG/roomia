@@ -181,9 +181,7 @@ impl RoomiaApp {
                             .rounded(px(theme.radii.row))
                             .bg(hsla(c.accent.alpha(theme.opacity.pill)))
                     })
-                    .when(!pill, |el| {
-                        el.text_color(hsla(c.faint))
-                    })
+                    .when(!pill, |el| el.text_color(hsla(c.faint)))
                     .child(state_text);
                 div()
                     .id(ElementId::NamedInteger("job".into(), ix as u64))

@@ -201,7 +201,12 @@ fn git(folder: &Path, args: &[&str]) -> Result<Output, NewRoomError> {
     let mut command: Command = roomia_platform::programs::git();
     command
         .current_dir(folder)
-        .args(["-c", "commit.gpgSign=false", "-c", "user.useConfigOnly=true"])
+        .args([
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "user.useConfigOnly=true",
+        ])
         .args(args)
         .stdin(Stdio::null())
         // The "not a git repository" answer is read below.
@@ -266,13 +271,7 @@ fn start_repository(folder: &Path) -> Result<(), NewRoomError> {
                 return Err(NewRoomError::NoGitIdentity(said(&output)));
             }
         }
-        run(&[
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            "Initial commit",
-        ])
+        run(&["commit", "--quiet", "--allow-empty", "-m", "Initial commit"])
     })();
     if committed.is_err() {
         // Made just above, in a folder that was empty.
@@ -590,9 +589,8 @@ mod tests {
 
     #[test]
     fn an_empty_folder_gets_a_repository_a_commit_and_a_room() {
-        if isolated(
-            "state::new_room::tests::an_empty_folder_gets_a_repository_a_commit_and_a_room",
-        ) {
+        if isolated("state::new_room::tests::an_empty_folder_gets_a_repository_a_commit_and_a_room")
+        {
             return;
         }
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());

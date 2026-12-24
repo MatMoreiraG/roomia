@@ -88,9 +88,7 @@ pub(crate) fn detect_session_id(
 /// `agy` is the agy command with no arguments yet.
 pub(crate) fn setup(mut agy: Command, server: &McpServer) -> Result<()> {
     let args = add_args(server);
-    agy.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
+    agy.args(&args).stdin(Stdio::null()).stdout(Stdio::null());
     // agy's stderr goes straight to the terminal; roomia does not capture it.
     let failure = match agy.status() {
         Ok(status) if status.success() => return Ok(()),
