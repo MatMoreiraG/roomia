@@ -206,7 +206,10 @@ cleanup; slice 3 adds the app dialog; issue 324 removed the secrets steps)
      `new_key`, and staged payload fields `id`, `version`, `staged`, `by`, `permissions`) before
      anything moves. A crash from here on is finished by the next plugin command, so no stage is
      left without an owner.
-  4. Rename `plugin-data/<old_key>` to `plugin-data/<new_key>` if present.
+  4. Before anything moves, revoke every grant of `old_key` inside `Grants::update`. A running
+     broker holds the grants file for the whole of a storage call, so no later call can recreate
+     the old folder, also after a crash. Then rename `plugin-data/<old_key>` to
+     `plugin-data/<new_key>` if present.
   5. Rename `plugins/<old_key>.toml` to `plugins/<new_key>.toml` if present.
   6. Inside `Grants::update`, re-key the `old_key` entry to `new_key` (`Grants::rekey`), revoke
      every grant in it, common ones included, apply the confirmed permissions, and atomically
@@ -223,6 +226,9 @@ cleanup; slice 3 adds the app dialog; issue 324 removed the secrets steps)
   acquires `.install.lock`, replays any remaining steps (each step checks existence first), and
   deletes the marker. A replay that fails reports it and keeps the marker. For same-path local
   reinstall (`old_key == new_key`), state stays in place with no rename or marker needed.
+- **Running plugins**: the broker refuses every capability to a running plugin once an installed
+  version of its id has another origin, or an unfinished adoption marker names its key as
+  `old_key`, even if something granted it again. A marker that cannot be read counts as naming it.
 - **`roomia plugin remove ID [--yes]`**: deletes everything the plugin owns: the installed
   versions, `plugin-data/<key>` and the settings file for each state key of an installed version
   (`Manifest::state_key`, matched exactly, never by prefix) and its grants. It first prints what
