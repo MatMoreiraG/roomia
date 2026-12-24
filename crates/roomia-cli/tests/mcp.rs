@@ -3250,7 +3250,7 @@ case "$*" in
   *cancel-me*)
     /usr/bin/flock --no-fork cancel-child.lock /bin/sh -c '
       printf "%s\n" "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Child ready\"}}"
-      exec /bin/sleep 120
+      exec /bin/sleep 600
     ' &
     wait ;;
   *timeout-me*)
@@ -3282,14 +3282,19 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         let response = mcp("job_status", json!({"id": id}))?;
         Ok(data(&response))
     };
+    // A finished job cannot change state, so that fails at once; the deadline is only a backstop
+    // for a loaded machine.
     let until = |id: &str, accept: &dyn Fn(&Value) -> bool| -> Result<Value> {
-        let deadline = Instant::now() + Wait::from_secs(30);
+        let deadline = Instant::now() + Wait::from_secs(120);
         loop {
             let state = status(id)?;
             if accept(&state) {
                 return Ok(state);
             }
-            anyhow::ensure!(Instant::now() < deadline, "unexpected job state: {state}");
+            anyhow::ensure!(
+                state["finished"].is_null() && Instant::now() < deadline,
+                "unexpected job state: {state}"
+            );
             thread::sleep(Wait::from_millis(20));
         }
     };
@@ -3379,7 +3384,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "--until",
         "all",
         "--timeout",
-        "30s",
+        "120s",
     ])?;
     assert!(
         several.status.success(),
@@ -3394,7 +3399,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let first = cli(&["job", "wait", prefix, id, "--until", "first"])?;
     assert!(first.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&first.stdout)?, several);
-    let waited = cli(&["job", "wait", prefix, "--timeout", "30s"])?;
+    let waited = cli(&["job", "wait", prefix, "--timeout", "120s"])?;
     assert!(
         waited.status.success(),
         "{}",
@@ -3465,7 +3470,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "codex",
         "timeout-me",
         "--timeout",
-        "2s",
+        // The fake must print its events before this idle limit, also on a loaded machine.
+        "5s",
         "--estimate",
         "3",
     ])?;
@@ -3612,7 +3618,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "failed"
     );
     assert_eq!(status(cancel_id)?["error"], "cancelled");
-    let deadline = Instant::now() + Wait::from_secs(30);
+    // Well under the child's own sleep, so only the cancel can free the lock in time.
+    let deadline = Instant::now() + Wait::from_secs(120);
     loop {
         match child_lock.try_lock_file() {
             Ok(()) => break,
@@ -3629,7 +3636,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     // The cancel confirms itself, so its job is already seen; the wait must not change that.
     let seen_by_cancel = status(cancel_id)?["seen_at"].clone();
     assert!(!seen_by_cancel.is_null());
-    let finished = cli(&["jobs", "--wait-finish", cancel_id, "--timeout", "30s"])?;
+    let finished = cli(&["jobs", "--wait-finish", cancel_id, "--timeout", "120s"])?;
     assert!(
         finished.status.success(),
         "{}",
