@@ -305,26 +305,6 @@ mod words {
     pub fn grants_none() -> String {
         t("plugin_adopt.grants_none", "Grants: none").to_owned()
     }
-    pub fn secrets_moved(count: usize, old: &str, new: &str) -> String {
-        t(
-            "plugin_adopt.secrets_moved",
-            "Keyring secrets: {count} entry(ies) of {old} moved to {new}, each old entry deleted only after its copy is stored",
-        )
-        .replace("{count}", &count.to_string())
-        .replace("{old}", old)
-        .replace("{new}", new)
-    }
-    pub fn secrets_in_place(count: usize, key: &str) -> String {
-        t(
-            "plugin_adopt.secrets_in_place",
-            "Keyring secrets: {count} entry(ies) (kept under {key}); this plugin can read the ones it declares",
-        )
-        .replace("{count}", &count.to_string())
-        .replace("{key}", key)
-    }
-    pub fn secrets_none() -> String {
-        t("plugin_adopt.secrets_none", "Keyring secrets: none").to_owned()
-    }
 }
 
 /// What My plugins shows: a row per readable plugin and the ones that cannot be read.
@@ -498,9 +478,7 @@ pub fn confirm_adoption(adoption: Adoption, paths: &Paths, permissions: &[String
 }
 
 /// The facts the adoption dialog shows, in the order the CLI prints them before its prompt:
-/// the old and new source, version, commit and module SHA-256, what moves, and the keyring
-/// count. Keyring entries are named by state key here, because the core's service name is
-/// crate-private.
+/// the old and new source, version, commit and module SHA-256, and what moves.
 pub fn adoption_facts(info: &AdoptionInfo) -> Vec<String> {
     let none = words::none();
     let heading = if info.same_path_local {
@@ -542,11 +520,6 @@ pub fn adoption_facts(info: &AdoptionInfo) -> Vec<String> {
         (true, true) => words::grants_in_place(moves.grant_count),
         (true, false) => words::grants_moved(moves.grant_count),
     });
-    facts.push(match (moves.secrets_count, moves.in_place) {
-        (0, _) => words::secrets_none(),
-        (count, true) => words::secrets_in_place(count, &info.new_key),
-        (count, false) => words::secrets_moved(count, &info.old_key, &info.new_key),
-    });
     facts
 }
 
@@ -580,10 +553,6 @@ pub fn scope_text(manifest: &Manifest, name: &str) -> Option<String> {
             .files
             .as_ref()
             .map(|files| files.paths.join(", ")),
-        "secrets" => manifest
-            .secrets
-            .as_ref()
-            .map(|secrets| secrets.names.keys().cloned().collect::<Vec<_>>().join(", ")),
         _ => None,
     }
 }
@@ -1771,7 +1740,6 @@ folders = ["docs"]
                 has_grants: true,
                 grant_count: 3,
                 in_place: false,
-                secrets_count: 2,
             },
         }
     }
@@ -1794,7 +1762,6 @@ folders = ["docs"]
                 "Storage records: 2 record(s) (plugin-data/hello -> plugin-data/hello-new)",
                 "Settings file: none",
                 "Grants: 3 grant(s) re-keyed in grants.toml (dangerous permissions require re-confirmation)",
-                "Keyring secrets: 2 entry(ies) of hello moved to hello-new, each old entry deleted only after its copy is stored",
             ]
         );
     }
@@ -1811,7 +1778,6 @@ folders = ["docs"]
             has_grants: true,
             grant_count: 2,
             in_place: true,
-            secrets_count: 0,
         };
         let facts = adoption_facts(&info);
         assert_eq!(
@@ -1830,13 +1796,6 @@ folders = ["docs"]
                 &"Grants: 2 existing grant(s) (dangerous permissions require re-confirmation)"
                     .to_owned()
             )
-        );
-        assert!(facts.contains(&"Keyring secrets: none".to_owned()));
-
-        info.moves.secrets_count = 1;
-        assert_eq!(
-            adoption_facts(&info).last().unwrap(),
-            "Keyring secrets: 1 entry(ies) (kept under hello-new); this plugin can read the ones it declares"
         );
     }
 
@@ -1857,7 +1816,6 @@ folders = ["docs"]
             has_grants: false,
             grant_count: 0,
             in_place: false,
-            secrets_count: 0,
         };
         let facts = adoption_facts(&info);
         assert_eq!(
@@ -1869,6 +1827,5 @@ folders = ["docs"]
         assert!(facts.contains(&"Storage records: none".to_owned()));
         assert!(facts.contains(&"Settings file: none".to_owned()));
         assert!(facts.contains(&"Grants: none".to_owned()));
-        assert!(facts.contains(&"Keyring secrets: none".to_owned()));
     }
 }

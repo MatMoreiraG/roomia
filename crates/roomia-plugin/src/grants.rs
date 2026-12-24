@@ -15,7 +15,8 @@ use tempfile::NamedTempFile;
 use toml_edit::{Document, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::manifest::{
-    COMMON, DANGEROUS, DEFAULT_LEASE_DAYS, LEGACY_ORIGIN, Manifest, valid_id, valid_origin,
+    COMMON, DANGEROUS, DEFAULT_LEASE_DAYS, LEGACY_ORIGIN, Manifest, REMOVED_SECRETS, valid_id,
+    valid_origin,
 };
 
 pub const FILE_NAME: &str = "grants.toml";
@@ -49,7 +50,6 @@ enum ScopeValue {
     Text(String),
     Number(i64),
     List(Vec<String>),
-    Labels(BTreeMap<String, String>),
 }
 
 impl ScopeValue {
@@ -67,13 +67,6 @@ impl ScopeValue {
             | "max_per_day"
             | "min_width"
             | "min_height" => value.as_integer().filter(|v| *v > 0).map(Self::Number),
-            "names" => Some(Self::Labels(
-                value
-                    .as_inline_table()?
-                    .iter()
-                    .map(|(name, label)| Some((name.to_owned(), label.as_str()?.to_owned())))
-                    .collect::<Option<_>>()?,
-            )),
             _ => Some(Self::Text(value.as_str()?.to_owned())),
         }
     }
@@ -83,12 +76,6 @@ impl ScopeValue {
             Self::Text(text) => Value::from(text.as_str()),
             Self::Number(number) => Value::from(*number),
             Self::List(items) => Value::Array(items.iter().map(String::as_str).collect()),
-            Self::Labels(labels) => Value::InlineTable(
-                labels
-                    .iter()
-                    .map(|(name, label)| (name.as_str(), label.as_str()))
-                    .collect(),
-            ),
         }
     }
 }
@@ -111,7 +98,6 @@ fn scope_keys(permission: &str) -> &[&str] {
         "notes" => &["folders"],
         "jobs" => &["agents", "max_per_day"],
         "files" => &["paths"],
-        "secrets" => &["names"],
         "surface" => &["title", "min_width", "min_height"],
         "data" => &["theme", "icons", "planet", "continents"],
         _ => &[],
@@ -119,10 +105,7 @@ fn scope_keys(permission: &str) -> &[&str] {
 }
 
 fn available(permission: &str) -> bool {
-    matches!(
-        permission,
-        "settings" | "storage" | "timer" | "room-status" | "secrets" | "net"
-    )
+    matches!(permission, "settings" | "storage" | "timer" | "room-status" | "net")
 }
 
 pub fn declared(manifest: &Manifest, permission: &str) -> bool {
@@ -140,26 +123,18 @@ pub fn declared(manifest: &Manifest, permission: &str) -> bool {
 
 fn manifest_scope(manifest: &Manifest, permission: &str) -> Scope {
     let mut scope = BTreeMap::new();
-    match permission {
-        "net" => {
-            if let Some(net) = &manifest.permissions.net {
-                scope.insert("hosts".into(), ScopeValue::List(net.hosts.clone()));
-                scope.insert(
-                    "requests_per_minute".into(),
-                    ScopeValue::Number(net.requests_per_minute as i64),
-                );
-                scope.insert(
-                    "megabytes_per_day".into(),
-                    ScopeValue::Number(net.megabytes_per_day as i64),
-                );
-            }
-        }
-        "secrets" => {
-            if let Some(secrets) = &manifest.secrets {
-                scope.insert("names".into(), ScopeValue::Labels(secrets.names.clone()));
-            }
-        }
-        _ => {}
+    if permission == "net"
+        && let Some(net) = &manifest.permissions.net
+    {
+        scope.insert("hosts".into(), ScopeValue::List(net.hosts.clone()));
+        scope.insert(
+            "requests_per_minute".into(),
+            ScopeValue::Number(net.requests_per_minute as i64),
+        );
+        scope.insert(
+            "megabytes_per_day".into(),
+            ScopeValue::Number(net.megabytes_per_day as i64),
+        );
     }
     Scope(scope)
 }
@@ -547,11 +522,21 @@ impl Source<'_> {
 
     fn plugin(&self, table: &Table, offset: Option<usize>) -> Result<PluginGrants> {
         let mut grants = BTreeMap::new();
+        // An earlier Roomia could grant plugin secrets. Such a record is read past and the next
+        // write drops it; only its time still counts for a table without lease data.
+        let mut removed_at = None;
         for (permission, item) in table.iter() {
             if LEASE_KEYS.contains(&permission) {
                 continue;
             }
             let at = key_offset(table, permission);
+            if permission == REMOVED_SECRETS {
+                let grant = item
+                    .as_table()
+                    .ok_or_else(|| self.error(at, "expected a permission table"))?;
+                removed_at = Some(self.timestamp(grant, "at", at)?);
+                continue;
+            }
             if !COMMON.contains(&permission) && !DANGEROUS.contains(&permission) {
                 return Err(self.error(at, format!("unknown permission or key {permission:?}")));
             }
@@ -580,6 +565,7 @@ impl Source<'_> {
             let first = grants
                 .values()
                 .map(|grant| grant.at)
+                .chain(removed_at)
                 .min()
                 .ok_or_else(|| self.error(offset, "expected lease or grant data"))?;
             Lease::new(first, DEFAULT_LEASE_DAYS).map_err(|err| self.error(offset, err))?
@@ -773,6 +759,28 @@ megabytes_per_day = 2
         assert_eq!(grants.lease(&manifest()).unwrap().lease_days, 3);
         assert!(!grants.lease_expired(&manifest(), time() + TimeDelta::days(2)));
         assert!(grants.lease_expired(&manifest(), time() + TimeDelta::days(3)));
+    }
+
+    #[test]
+    fn a_secrets_grant_from_an_earlier_roomia_is_dropped_and_blocks_nothing() {
+        let record = |permission: &str, scope: &str| {
+            format!(
+                "[hello.{permission}]\n{scope}module_sha256 = \"{}\"\n\
+                 at = \"2026-12-12T10:04:00Z\"\nby = \"terminal\"\n",
+                "a".repeat(64),
+            )
+        };
+        let secrets = record("secrets", "scope = { names = { api_key = \"API key\" } }\n");
+        let text = format!("{secrets}{}", record("timer", ""));
+        let grants = Grants::parse(Path::new(FILE_NAME), &text).unwrap();
+        assert_eq!(grants.grant_count("hello"), 1);
+        assert!(grants.is_granted(&manifest(), "timer", time()));
+        assert!(!grants.is_granted(&manifest(), "secrets", time()));
+        assert!(!grants.to_toml().contains("secrets"));
+
+        let alone = Grants::parse(Path::new(FILE_NAME), &secrets).unwrap();
+        assert_eq!(alone.grant_count("hello"), 0);
+        assert!(!alone.to_toml().contains("secrets"));
     }
 
     #[test]

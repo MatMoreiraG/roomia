@@ -160,7 +160,7 @@ Changed 2026-12-13
   URL, or a local folder or archive.
 - The installer records the origin in `.roomia-pin.toml`. It uses the source kind and a SHA-256
   digest of the canonical local path or the requested HTTPS URL without its fragment.
-- Secrets, plugin data (`plugin-data/`), settings and grants use a key formed by joining the ID
+- Plugin data (`plugin-data/`), settings and grants use a key formed by joining the ID
   and origin with a dot. An installed package without a recorded origin uses `legacy` and keeps
   its existing ID-only state names and grants.
 - An install whose id already exists under another origin, a legacy install adopting its first real
@@ -169,8 +169,8 @@ Changed 2026-12-13
 
 ### Origin adoption
 
-Changed 2026-12-21 (issue 153 point 3, slice 1: core move and CLI prompt; slice 2: keyring
-secrets and `remove` data cleanup; slice 3 adds the app dialog)
+Changed 2026-12-23 (issue 153 point 3, slice 1: core move and CLI prompt; slice 2: `remove` data
+cleanup; slice 3 adds the app dialog; issue 324 removed the secrets steps)
 
 - **Triggers (checked under `.install.lock`)**: `Package::install` and
   `Package::install_with_permissions` return `InstallOutcome::NeedsAdoption(Box<Adoption>)` when:
@@ -178,19 +178,17 @@ secrets and `remove` data cleanup; slice 3 adds the app dialog)
   2. an installed legacy package (`.roomia-pin.toml` has no `origin`) adopts its first real origin,
      or
   3. a local origin (`folder-` or `archive-`, still keyed by canonical path rather than a content
-     hash) already has state on disk (`plugin-data/<key>`, `plugins/<key>.toml`, or active grants),
-     or keyring entries when it declares secrets, that do not belong to `id`'s current pin (for
-     example, reinstalling a different local package at the same path after its folder was
-     deleted by hand; `remove` itself deletes the state, see below). Nothing moves in this case,
-     but the new package could read the secrets, so the prompt counts them. Where the keyring
-     cannot list entries, each declared name is looked up instead.
+     hash) already has state on disk (`plugin-data/<key>`, `plugins/<key>.toml`, or active grants)
+     that does not belong to `id`'s current pin (for example, reinstalling a different local
+     package at the same path after its folder was deleted by hand; `remove` itself deletes the
+     state, see below). Nothing moves in this case, but the new package could read that state.
 - **Pre-prompt refusals**: before any prompt, installation refuses when the installed and incoming
   manifests declare disjoint non-empty `authors` sets or an empty set versus a non-empty set
   (`manifest::authors_compatible`), or when the target key already has state during an origin move.
   URL origins continue to require `https` (`validate_url` and `curl --proto =https --proto-redir =https`).
 - **CLI consent (`cli.rs`)**: the terminal prompt shows the old and new source (kind and digest of
   each origin), version, commit and module SHA-256 of both, and the list of what moves (storage
-  records, settings file, grants, and the number of keyring secrets).
+  records, settings file and grants).
   Cancel drops the adoption request and leaves every file byte-identical. Confirming ALWAYS asks to
   re-confirm every declared dangerous permission, even when `module_sha256` is unchanged; in
   `adopt_with_permissions`, all existing grants are cleared before applying the confirmed ones.
@@ -202,49 +200,47 @@ secrets and `remove` data cleanup; slice 3 adds the app dialog)
      already written) without renaming it into place.
   2. Refuse if `new_key` already has storage, settings or active grants.
   3. Atomically write `$XDG_DATA_HOME/roomia/plugins/.adopt-origin.toml` (`schema = 1`, `old_key`,
-     `new_key`, `secrets`, and staged payload fields `id`, `version`, `staged`, `by`,
-     `permissions`) before the first secret is copied. A crash from here on is finished by the
-     next plugin command, so no copy or stage is left without an owner.
-  4. If the plugin declares secrets (or entries were found), store a copy of every keyring entry
-     of service `roomia-plugin-<old_key>` under `roomia-plugin-<new_key>` and read each back.
-     An unreadable or unstorable entry, or an existing one with a different value, refuses the
-     adoption here: the copies are undone, the marker and staging directory are removed (or, if
-     removing the marker fails, the next plugin command retries the adoption), and every old entry
-     stays.
-  5. Move the secrets: delete each old entry only after its copy is stored, then check by listing
-     again; a failure keeps the marker and stops before anything else moves.
-  6. Rename `plugin-data/<old_key>` to `plugin-data/<new_key>` if present.
-  7. Rename `plugins/<old_key>.toml` to `plugins/<new_key>.toml` if present.
-  8. Inside `Grants::update`, re-key the `old_key` entry to `new_key` (`Grants::rekey`), revoke
+     `new_key`, and staged payload fields `id`, `version`, `staged`, `by`, `permissions`) before
+     anything moves. A crash from here on is finished by the next plugin command, so no stage is
+     left without an owner.
+  4. Rename `plugin-data/<old_key>` to `plugin-data/<new_key>` if present.
+  5. Rename `plugins/<old_key>.toml` to `plugins/<new_key>.toml` if present.
+  6. Inside `Grants::update`, re-key the `old_key` entry to `new_key` (`Grants::rekey`), revoke
      every grant in it, common ones included, apply the confirmed permissions, and atomically
      write `grants.toml`. The confirmed list is complete: a permission left off in the dialog is
      off after the adoption, and only the lease carries over. A same-path local reinstall does
      the same in place. `Grants::revoke_id` continues to match both bare legacy and
      origin-scoped keys.
-  9. Replace old-origin version directories under `plugins/<id>/` with the staged payload, mark it
+  7. Replace old-origin version directories under `plugins/<id>/` with the staged payload, mark it
      read-only, and remove the staging directory.
-  10. Delete `.adopt-origin.toml`.
+  8. Delete `.adopt-origin.toml`.
 - **Idempotent replay**: at the start of `install::list`, `install`, `adopt`, `remove` and
-  `install::current` (used by `roomia plugin settings`, `secret set`, `grant` and `run`, and by the
-  app's run and permission switch, which stop if the replay fails), if `.adopt-origin.toml`
-  exists, Roomia acquires `.install.lock`, replays any remaining steps (each step checks
-  existence first; the secrets step accepts copies that are already stored with the same value
-  and deletes only what is left of the old entries), and deletes the marker. A replay that fails,
-  for example on a keyring error, reports it and keeps the marker. For same-path local
+  `install::current` (used by `roomia plugin settings`, `grant` and `run`, and by the app's run and
+  permission switch, which stop if the replay fails), if `.adopt-origin.toml` exists, Roomia
+  acquires `.install.lock`, replays any remaining steps (each step checks existence first), and
+  deletes the marker. A replay that fails reports it and keeps the marker. For same-path local
   reinstall (`old_key == new_key`), state stays in place with no rename or marker needed.
-- **Keyring support**: Linux uses `secret-tool` and lists entries by the exact service attribute.
-  Windows target names hash the entry name, so entries cannot be listed by name there; moving or
-  clearing the secrets of a plugin that declares them returns an "unsupported" error instead of
-  doing nothing. Plugins that declare no secrets are never searched.
 - **`roomia plugin remove ID [--yes]`**: deletes everything the plugin owns: the installed
   versions, `plugin-data/<key>` and the settings file for each state key of an installed version
-  (`Manifest::state_key`, matched exactly, never by prefix), its grants and its keyring entries.
-  It first prints what will go (counts and paths, never secret values) and asks for confirmation;
-  `--yes` skips the question and the terminal requirement but not the refusal inside a Roomia call.
-  Keyring entries are cleared first, so a failure leaves the plugin installed and the command can
-  be repeated; the command prints `Removed plugin ID.` only when everything succeeded. On a
-  platform that cannot list entries the warning says so, the files are still removed, and the
-  command ends with an error saying which keyring services must be cleaned by hand.
+  (`Manifest::state_key`, matched exactly, never by prefix) and its grants. It first prints what
+  will go (counts and paths) and asks for confirmation; `--yes` skips the question and the
+  terminal requirement but not the refusal inside a Roomia call. The command prints
+  `Removed plugin ID.` only when everything succeeded. It does not use the keyring.
+
+### Plugin secrets, removed
+
+Changed 2026-12-23 (issue 324)
+
+Roomia never reads or keeps a login, key or token, so plugins cannot ask the user for one. There is
+no `secrets` permission, `[secrets]` table, `secrets` interface or `roomia plugin secret` command.
+
+- A manifest that lists `secrets` in its permissions or has a `[secrets]` table is refused, and the
+  message says plugin secrets were removed from Roomia.
+- A package installed by an earlier version that asks for secrets is listed as broken and does not
+  run. It can still be removed, or replaced by a version that does not ask for them.
+- Secret grants left in `grants.toml` are ignored and dropped on the next write.
+- Keyring entries stored by earlier versions (service `roomia-plugin-<key>`) are not read, moved or
+  deleted. The user can delete them with the OS keyring tool.
 
 Called agents already get the roomia config folder read-only in the Linux role sandbox
 (crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Like
@@ -289,7 +285,7 @@ Denied calls and traps:
 Changed 2026-12-13
 
 - Every function of `settings`, `storage`, `timer` and `room-status` returns a `result` with
-  `error`, as `secrets` and `net` already do. A call that is denied, or whose grant was revoked,
+  `error`, as `net` already does. A call that is denied, or whose grant was revoked,
   returns `denied` and never traps; the plugin keeps running.
 - Traps stay for faults the plugin cannot handle in its own code: fuel, deadline, memory, call
   depth, and protocol faults (a frame the broker or runtime cannot decode or does not expect).
@@ -297,7 +293,7 @@ Changed 2026-12-13
   the `Reply` type and `capability_error`). `wit/roomia-plugin/plugin.wit` already has the result
   types shown below.
 - Milestones 1 to 8 of section 11 have landed: manifest, WIT and SDK, runtime process, broker and
-  grants, activity log, install with storage and secrets, `net.fetch`, and the `bwrap` sandbox.
+  grants, activity log, install with storage, `net.fetch`, and the `bwrap` sandbox.
 
 ### Core, always linked, not a permission
 
@@ -366,20 +362,7 @@ interface room-status {   // permission: room-status. Read only, no task text, n
   jobs: func(limit: u16) -> result<list<job>, error>;
   quotas: func() -> result<list<quota>, error>;
 }
-
-interface secrets {    // permission: secrets. The plugin's own secrets, declared by name.
-  use types.{error};
-  get: func(name: string) -> result<string, error>;
-}
 ```
-
-Changed 2026-12-13
-
-`secrets` reads values the user typed into the app for this plugin. They live in the OS keyring
-through the `keyring` crate, service `roomia-plugin-ID` where `ID` is the origin plus id key
-(section 3), one entry per declared name. Values are
-never written to the activity log; the record holds the name only. This is not access to agent
-logins, which have no API at all.
 
 `storage` is a host-managed store under `plugin-data/ID/`, not file access. The plugin chooses
 keys, the broker chooses file names (hex of the key's SHA-256).
@@ -498,7 +481,6 @@ interface ui {   // permissions: ui.tab, ui.command, ui.status
 | `storage` | private key-value store, 10 MiB | common | none | 0 |
 | `timer` | periodic events, 1 s minimum | common | none | 0 |
 | `room-status` | job ids, agents, states, quota percents, chair counts | common | none | 0 |
-| `secrets` | read its own named secrets | common | `names` | 0 |
 | `data` | ship themes, icons, planet and continents | common | `[provides]` | 1 |
 | `surface` | draw on a surface | common | `[surface]` | 2 |
 | `ui.tab` | add a tab with a surface | common | none | 3 |
@@ -546,10 +528,9 @@ automatically; the update waits in the app until the user answers.
 
 Changed 2026-12-13
 
-For an unverified plugin, a changed origin or a new module hash resets its dangerous grants and
-its access to its secrets. The stored secret values are not handed to the new module until the
-user grants `secrets` again. Grants are keyed by origin plus id (section 3), so a grant never
-carries over to the same id from another origin.
+For an unverified plugin, a changed origin or a new module hash resets its dangerous grants.
+Grants are keyed by origin plus id (section 3), so a grant never carries over to the same id from
+another origin.
 
 `grants.toml` example:
 
@@ -595,7 +576,6 @@ The file may be at most 64 KiB.
 | `[permissions.notes]` | with `notes` | `folders` |
 | `[permissions.jobs]` | with `jobs` | `agents`, `max_per_day` |
 | `[permissions.files]` | with `files` | `paths`, folders relative to the workspace |
-| `[secrets]` | with `secrets` | `names`, each with a label shown in the app |
 | `[limits]` | no | `memory_mib` (default 64, max 256), `call_ms` (default 50, max 1000) |
 | `[settings]` | no | every key with its default value; this is the settings schema |
 | `[data]` | no | `files`, list of data files shipped in the folder |
@@ -689,7 +669,7 @@ Record fields, in this order (the order is part of the hash input):
 | `kind` | `call`, `export`, `grant`, `revoke`, `load`, `refuse`, `limit`, `quarantine`, `anchor` |
 | `call` | `interface.function`, such as `net.fetch` |
 | `decision` | `allowed`, `denied`, `asked-yes`, `asked-no`, `asked-session`, `unavailable` |
-| `args` | short summary: for `net.fetch` method, host, path, request bytes; for `files.write` path and bytes; secrets by name only |
+| `args` | short summary: for `net.fetch` method, host, path, request bytes; for `files.write` path and bytes |
 | `args_sha256` | SHA-256 of the full argument bytes |
 | `result` | `ok` or the error variant; `started` on the `call` record the broker writes and flushes before a `net.fetch` runs, followed by the final record |
 | `bytes_in`, `bytes_out` | bytes across the boundary |
@@ -915,7 +895,7 @@ WASI: Rust's `wasm32-wasip2` target imports WASI interfaces even for code that n
 files, so the SDK targets `wasm32-unknown-unknown`. `not built yet`: the runtime has no WASI, it
 links no `wasmtime-wasi` and refuses every `wasi:` import, so a component may import only the
 `roomia:plugin` interfaces its manifest declares (`host` always, plus `settings`, `timer`,
-`storage`, `secrets`, `room-status` and `net` as declared, and the shared `types` interface, which
+`storage`, `room-status` and `net` as declared, and the shared `types` interface, which
 may export only types; `check_imports` in `crates/roomia-plugin-host/src/lib.rs`). The design is a
 `wasmtime-wasi` context with no preopened folders, no environment, no arguments, no sockets, stdin
 empty, and stdout and stderr sent to `host.log`, allowing `wasi:cli/*`, `wasi:clocks/*`,
@@ -982,7 +962,7 @@ broker the prompt is a terminal question.
 Step 0: the system, end to end.
 
 - Ships: manifest and `roomia plugin check`, the runtime process, the broker, core and common
-  capabilities (`host`, `settings`, `storage`, `timer`, `room-status`, `secrets`), the `net`
+  capabilities (`host`, `settings`, `storage`, `timer`, `room-status`), the `net`
   capability with its limits, the consent dialog, grants and revocation, ask-each-time mode, the
   activity log and `log verify`, install from folder, archive and URL, export, quarantine, the
   revocation list, the verified index client (empty index), the build service, `bwrap` on Linux,
@@ -1045,9 +1025,9 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 5. Activity log (M). Records, chain, head, anchors, rotation, `log show`, `log verify`,
    `log export`. Done: editing, deleting, reordering or truncating any record makes `verify`
    exit 1 naming the first bad `seq`; a clean log exits 0.
-6. Install, export, settings, storage, secrets, room-status (M). Folder, archive and URL installs,
+6. Install, export, settings, storage, room-status (M). Folder, archive and URL installs,
    hash pinning, archive limits, `export`, settings file with defaults and `--print-defaults`,
-   storage quota, keyring secrets. Done: a URL install shows the warning and permission list and
+   storage quota. Done: a URL install shows the warning and permission list and
    pins the commit; a tampered archive is refused; a settings typo is reported with line and
    suggestion.
 7. Network (M). `net.fetch` in the broker with host list, address checks after DNS, redirects,
@@ -1103,9 +1083,7 @@ Sizes are rough: S under 800 lines, M 800 to 2,500, L more. Each milestone lands
 7. The brief says "Plugins are version front p4". I read this as: the plugin system is the p4
    milestone of the app (front end) roadmap. I am not sure. Recommended: confirm, and keep the
    `roomia:plugin` API version separate from that label.
-8. Plugin secrets (`secrets`) are classed as common, because they are values the user typed for
-   that plugin and can only leave through granted hosts. Recommended: keep them common, but show
-   in the install dialog which secrets a plugin with `net` can send out.
+8. Dropped. Plugin secrets were removed (section 3, "Plugin secrets, removed").
 9. Resolved. Grants carry a lease of about 3 days, and a reinstall of the same version is
    refused (`install.rs`), so install alone could not renew it. Now an explicit grant (`Grants::grant`,
    used by `roomia plugin grant` and the app switch) renews the lease from the time of the grant, by
@@ -1131,5 +1109,5 @@ Answers to section 12 and changes that follow from them.
 - Q5: the signing key is kept outside the build service. The build service publishes static files and never holds the key.
 - Q6: grants for dangerous permissions are leases. At boot the app fetches the revocation list. With a fresh list, a plugin that is not on it has its lease renewed without a prompt. Without internet the app counts from the date of the last good check. When `lease_days` (default 3, the user can lower it) have passed, a window opens at boot: it says the user is at their own risk, names the plugins with dangerous permissions and what they touch (network, and later notes, jobs, files), and says how many days have passed since the last check. If the user authorizes, everything runs as normal until the next check. Nothing pauses on its own. The same test runs while the app stays open, when a lease runs out. Verified and unverified plugins follow the same rule. Common permissions are not affected.
 - Q7: confirmed. Plugins are a product front: versions p4.x.y. The `roomia:plugin` API version stays separate.
-- Q8: secrets stay common. The install dialog shows which secrets a plugin with `net` could send out.
+- Q8: superseded on 2026-12-23. Plugin secrets were removed (issue 324).
 - Q6, scope in step 0: only `net` is live, and a plugin with `net` can fetch the list, so the window would almost never open. Build the data in step 0: `last_check`, `lease_days` and the lease expiry in `grants.toml`, the renewal on a fresh list, and the boot check. Build the window itself (and its test) in the same change that turns on the first dangerous capability that works offline (`notes`, `files` or `jobs`).

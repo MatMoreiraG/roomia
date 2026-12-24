@@ -97,12 +97,6 @@ interface room-status {
   quotas: func() -> result<list<quota>, error>;
 }
 
-interface secrets {
-  use types.{error};
-
-  get: func(name: string) -> result<string, error>;
-}
-
 interface net {
   use types.{error};
 

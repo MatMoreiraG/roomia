@@ -3,7 +3,7 @@ use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bindings::roomia::plugin::{
-    host, net, room_status, secrets, settings, storage, timer, types,
+    host, net, room_status, settings, storage, timer, types,
 };
 use crate::frames::{
     API_VERSION, Activity, Capability, HostError, Import, ImportValue, Level, Limit, Load, Log,
@@ -210,18 +210,6 @@ impl storage::Host for Host {
             return Ok(Err(error));
         }
         self.call(Import::StorageList(prefix), keys)
-    }
-}
-
-impl secrets::Host for Host {
-    fn get(&mut self, name: String) -> Reply<String> {
-        if let Some(error) = too_long(&name, MAX_STRING_BYTES, "secret name") {
-            return Ok(Err(error));
-        }
-        self.call(Import::SecretGet(name), |value| match value {
-            ImportValue::Secret(secret) => Some(secret.0),
-            _ => None,
-        })
     }
 }
 
