@@ -4,8 +4,9 @@
 //! to a FIFO under `$STATE/roomia/workspaces/<workspace key>.queue/`, waits until it is the head
 //! entry, tests the candidate merge commit in the integration checkout, and fast-forwards the room
 //! branch only when the tests passed and the branch has not moved since the candidate was built.
-//! When the entry behind the head can join it, both are tested and landed as one merge commit
-//! ([`run_batch`], #350).
+//! When the entries behind the head can join it, up to four jobs are tested once and landed as one
+//! merge commit ([`run_batch`], #350). A batch that fails is reduced until the job that broke it
+//! is tested by itself.
 //!
 //! Queue layout:
 //! - `seq`: the last sequence number handed out, changed only under `queue.lock`.
@@ -216,6 +217,10 @@ pub struct MergeOutcome {
     /// command ran, or a command was killed.
     #[serde(skip)]
     pub(crate) check: Option<CheckRun>,
+    /// For a job whose tests failed after a batch failure had pointed to it (#350): that batch,
+    /// for the prompt of the fix round. `reason` says it too.
+    #[serde(skip)]
+    pub(crate) batch_note: Option<String>,
     /// The room branch before and after landing (equal when nothing had to move).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -406,7 +411,7 @@ pub(crate) fn snapshot_with_records(
     let mut length = 0;
     let mut testing = None;
     let mut entries = Vec::new();
-    for path in queue.entries()? {
+    for path in queue.line()? {
         if let Some(entry) = read_entry(&path)? {
             if !valid_id(&entry.id) {
                 length += 1;
@@ -441,7 +446,7 @@ pub(crate) fn snapshot_with_records(
                 }
             }
             length += 1;
-            // Two entries can be under test together; the first one's process runs the tests.
+            // Several entries can be under test together; the first one's process runs the tests.
             if entry.state == EntryState::Testing && alive && testing.is_none() {
                 testing = Some(QueueHead {
                     id: entry.id.clone(),
@@ -653,7 +658,11 @@ fn process_and_fix_with(
         let next = RoomPolicy::load(room.path())
             .and_then(|policy| jobs.after_queue_test(id, &policy.check, why.as_deref(), run));
         let (prompt, rounds) = match next {
-            Ok((Next::Resume(prompt), rounds)) => (prompt, rounds),
+            // The note stays out of the digest: the next failure is compared with that one.
+            Ok((Next::Resume(prompt), rounds)) => match outcome.batch_note.take() {
+                Some(note) => (format!("{prompt}\n\n{note}"), rounds),
+                None => (prompt, rounds),
+            },
             Ok((Next::Ended(check), _)) => {
                 if check.state == GateState::Blocked {
                     outcome.reason = Some(blocked_reason(id, outcome.reason.as_deref(), &check));
@@ -903,6 +912,8 @@ fn queue_and_run(
         resolution: None,
         recovered: 0,
         alone: jobs.merges_alone(id),
+        part: None,
+        blamed: None,
     };
     let path = queue.append(room, &entry)?;
     let guard = EntryGuard {
@@ -913,59 +924,72 @@ fn queue_and_run(
     // A job that needed no review enters the queue here; this records that stage. A job
     // without a record has none.
     let _ = jobs.set_phase(id, "queued");
-    let turn = match wait_turn(&queue, room, &path, &entry.head, jobs, cancel)? {
-        Waited::Turn(turn) => turn,
-        Waited::Landed(mut outcome) => {
-            log.line("another queue process landed and recorded this job");
-            outcome.check = check_of_landing(room, &outcome);
-            return Ok(*outcome);
-        }
-        Waited::Cancelled => {
-            let previous = previous_outcome(jobs, id, entry.state.as_str());
-            let outcome = landed_outside::detect(
-                room,
-                id,
-                &entry.head,
-                entry.source.as_ref(),
-                Some(&previous),
-            )
-            .map(|landing| landing.outcome(&entry.head))
-            .unwrap_or_else(|| {
-                MergeOutcome::new(
-                    MergeState::Cancelled,
-                    "cancelled while waiting in the merge queue; nothing landed",
+    // Each pass after the first follows a batch that did not land. Such a batch leaves every job
+    // in it to merge alone or in a smaller part, so the passes end.
+    loop {
+        let turn = match wait_turn(&queue, room, &path, &entry.head, jobs, cancel)? {
+            Waited::Turn(turn) => turn,
+            Waited::Landed(mut outcome) => {
+                log.line("another queue process landed and recorded this job");
+                outcome.check = check_of_landing(room, &outcome);
+                return Ok(*outcome);
+            }
+            Waited::Cancelled => {
+                let previous = previous_outcome(jobs, id, entry.state.as_str());
+                let outcome = landed_outside::detect(
+                    room,
+                    id,
+                    &entry.head,
+                    entry.source.as_ref(),
+                    Some(&previous),
                 )
-            });
-            return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
+                .map(|landing| landing.outcome(&entry.head))
+                .unwrap_or_else(|| {
+                    MergeOutcome::new(
+                        MergeState::Cancelled,
+                        "cancelled while waiting in the merge queue; nothing landed",
+                    )
+                });
+                return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
+            }
+        };
+        log.line("first in the queue");
+        // Recovering the entry of this job's dead process can show that its work had landed.
+        if let Some(outcome) = jobs.finished_landing(id) {
+            return Ok(outcome);
         }
-    };
-    log.line("first in the queue");
-    // Recovering the entry of this job's dead process can show that its work had landed.
-    if let Some(outcome) = jobs.finished_landing(id) {
+        // A batch it was in may have failed meanwhile, which its entry says.
+        match read_entry(&path) {
+            Ok(Some(current)) => {
+                entry.alone |= current.alone;
+                entry.part = current.part;
+                entry.blamed = current.blamed;
+            }
+            // A batch could not mark this entry, so it would be formed again and again.
+            _ => entry.alone = true,
+        }
+        let mut step = Step {
+            room,
+            pending: &mut *pending,
+            log,
+            cancel,
+            path: &path,
+            entry: entry.clone(),
+            partners: Vec::new(),
+            resolve,
+        };
+        match run_batch(&queue, &turn, &mut step, jobs)? {
+            Batched::Landed(outcome) => return Ok(*outcome),
+            // Another job may be next now, so the turn goes free.
+            Batched::Again => continue,
+            Batched::No => {}
+        }
+        let outcome = run_entry(step);
+        let outcome = finish(jobs, log, pending, cancel, outcome, false);
+        // Keep the entry until its outcome has been recorded.
+        drop(guard);
         return Ok(outcome);
     }
-    // A batch it waited in may have failed meanwhile, which its entry says.
-    if let Ok(Some(current)) = read_entry(&path) {
-        entry.alone |= current.alone;
-    }
-    let mut step = Step {
-        room,
-        pending: &mut *pending,
-        log,
-        cancel,
-        path: &path,
-        entry,
-        partner: None,
-        resolve,
-    };
-    if let Some(outcome) = run_batch(&queue, &turn, &mut step, jobs)? {
-        return Ok(outcome);
-    }
-    let outcome = run_entry(step);
-    let outcome = finish(jobs, log, pending, cancel, outcome, false);
-    // Keep the entry until its outcome has been recorded.
-    drop(guard);
-    Ok(outcome)
 }
 
 /// How the wait for the jobs a job started from ended.
@@ -1291,7 +1315,7 @@ fn wait_turn(
             // A dead owner's batch says what its entries mean, so it goes before any of them.
             batch::recover(queue, &turn, room)?;
             loop {
-                let entries = queue.entries()?;
+                let entries = queue.line()?;
                 if !entries.iter().any(|path| path == mine) {
                     break;
                 }
@@ -1336,7 +1360,7 @@ fn wait_turn(
             continue;
         }
         let blocker = queue
-            .entries()
+            .line()
             .ok()
             .and_then(|entries| entries.into_iter().next())
             .filter(|head| head != mine)
@@ -1571,7 +1595,7 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry, location: &Path) -> Res
         cancel: &cancel,
         path,
         entry,
-        partner: None,
+        partners: Vec::new(),
         resolve: &adapter::resolve_merge_conflict,
     });
     // A retry can start while this run is under way and waits behind it. Recording a failure
@@ -1608,12 +1632,12 @@ struct Step<'a> {
     cancel: &'a Cancel<'a>,
     path: &'a Path,
     entry: Entry,
-    /// The job tested and landed together with this one, while there is one.
-    partner: Option<Partner>,
+    /// The jobs tested and landed together with this one, in queue order; none outside a batch.
+    partners: Vec<Partner>,
     resolve: &'a ResolveConflict<'a>,
 }
 
-/// The second job of a batch (#350), from the same room as the first. Its own process waits in
+/// A later job of a batch (#350), from the same room as the first. Its own process waits in
 /// [`wait_turn`] meanwhile.
 struct Partner {
     pending: PendingMerge,
@@ -1623,6 +1647,11 @@ struct Partner {
 }
 
 impl Partner {
+    /// Its checkout with the commit it was queued with.
+    fn sealed(&self) -> (&Worktree, &str) {
+        (&self.pending.worktree, self.entry.head.as_str())
+    }
+
     fn cancel<'a>(&'a self, room: &'a Room) -> Cancel<'a> {
         Cancel {
             room: room.path(),
@@ -1802,41 +1831,48 @@ impl Step<'_> {
 
     fn phase(&self, phase: &str) {
         let jobs = Jobs::new(self.room);
-        let _ = jobs.set_phase(&self.entry.id, phase);
-        if let Some(partner) = &self.partner {
-            let _ = jobs.set_phase(&partner.entry.id, phase);
+        for id in self.ids() {
+            let _ = jobs.set_phase(id, phase);
         }
     }
 
-    /// Adds a line to the merge log of the job, and of the one it is in a batch with.
+    /// The job and those it is in a batch with, in queue order.
+    fn ids(&self) -> Vec<&str> {
+        let partners = self.partners.iter().map(|partner| &*partner.entry.id);
+        std::iter::once(&*self.entry.id).chain(partners).collect()
+    }
+
+    /// Adds a line to the merge log of the job, and of those it is in a batch with.
     fn line(&self, text: impl AsRef<str>) {
         let text = text.as_ref();
         self.log.line(text);
-        if let Some(partner) = &self.partner {
+        for partner in &self.partners {
             partner.log.line(text);
         }
     }
 
     fn raw(&self, text: &str) {
         self.log.raw(text);
-        if let Some(partner) = &self.partner {
+        for partner in &self.partners {
             partner.log.raw(text);
         }
     }
 
-    /// The job was cancelled, or the one it is in a batch with was, or that one left the queue.
+    /// The job was cancelled, or one it is in a batch with was, or left the queue.
     fn stopped(&self) -> bool {
         self.cancel.requested()
-            || self.partner.as_ref().is_some_and(|partner| {
+            || self.partners.iter().any(|partner| {
                 partner.cancel(self.room).requested() || !partner.path.exists()
             })
     }
 
-    /// The paths changed by the job, and by the one it is in a batch with.
+    /// The paths changed by the job, and by those it is in a batch with.
     fn changed_paths(&self) -> Result<Vec<PathBuf>> {
         let mut changed = self.pending.worktree.changed_paths(&self.pending.head)?;
-        if let Some(Partner { pending, .. }) = &self.partner {
+        for Partner { pending, .. } in &self.partners {
             changed.extend(pending.worktree.changed_paths(&pending.head)?);
+        }
+        if !self.partners.is_empty() {
             changed.sort();
             changed.dedup();
         }
@@ -2118,9 +2154,18 @@ fn check_of_landing(room: &Room, outcome: &MergeOutcome) -> Option<CheckRun> {
     })
 }
 
-/// A queued job that can share the test run of the first one, and the commit that lands both.
-struct Pairing {
-    partner: Partner,
+/// `job a`, `jobs a and b` or `jobs a, b and c`.
+fn job_list(ids: &[&str]) -> String {
+    match ids {
+        [] => "no job".into(),
+        [only] => format!("job {only}"),
+        [first @ .., last] => format!("jobs {} and {last}", first.join(", ")),
+    }
+}
+
+/// The queued jobs that can share the test run of the first one, and the commit that lands all.
+struct FoundBatch {
+    partners: Vec<Partner>,
     policy: RoomPolicy,
     /// The room head the commit is built on.
     parent: String,
@@ -2145,154 +2190,214 @@ fn fits_a_batch(room: &Room, jobs: &Jobs, entry: &Entry, pending: &PendingMerge)
         && worktree.fixture_only_change()?.is_none())
 }
 
-/// Looks at the entry right behind the first one, without changing anything about it. Only that
-/// one: taking a later entry would pass over a job that has waited longer. It must come from the
-/// same room, whose settings and test commands then hold for both.
-fn find_pairing(queue: &Queue, step: &Step<'_>, jobs: &Jobs) -> Result<Option<Pairing>> {
-    let (room, own) = (step.room, &step.entry);
-    let entries = queue.entries()?;
-    let mut from_own = entries.iter().skip_while(|path| *path != step.path);
-    let Some(path) = from_own.nth(1) else {
-        return Ok(None);
-    };
-    let Some(entry) = read_entry(path)? else {
-        return Ok(None);
-    };
-    if entry.state != EntryState::Queued
-        || entry.recovered > 0
-        || !valid_id(&entry.id)
-        || entry.id == own.id
-        || entry.room.path(path)? != room.path()
-        || !entry.holder_alive(room.path())
+/// Collects the entries right behind the first one that can share its test run, in queue order,
+/// without changing anything about them. It stops at the first that does not fit: taking a later
+/// one would pass over a job that has waited longer. All come from the same room, whose settings
+/// and test commands then hold for each of them.
+fn find_batch(queue: &Queue, step: &Step<'_>, jobs: &Jobs) -> Result<Option<FoundBatch>> {
+    let room = step.room;
+    let line = queue.line()?;
+    let mut behind = line
+        .iter()
+        .skip_while(|path| *path != step.path)
+        .skip(1)
+        .peekable();
+    if behind.peek().is_none()
         || step.cancel.requested()
-        || !fits_a_batch(room, jobs, own, step.pending)?
+        || !fits_a_batch(room, jobs, &step.entry, step.pending)?
     {
-        return Ok(None);
-    }
-    let pending = PendingMerge::new(Worktree::load(room, &entry.id)?, entry.head.clone());
-    if !fits_a_batch(room, jobs, &entry, &pending)? {
         return Ok(None);
     }
     let worktree = &step.pending.worktree;
     let target = worktree.merge_source().target;
     let policy = RoomPolicy::load(room.path())?;
     let parent = project_head(room)?;
-    if pending.worktree.merge_source().target != target
-        || landed_outside::branch_head(&room.workspace(), &target).as_ref() != Some(&parent)
+    if landed_outside::branch_head(&room.workspace(), &target).as_ref() != Some(&parent)
         || (policy.merge.land_when_dirty == LandWhenDirty::Never
             && !worktree.main_dirty_paths()?.is_empty())
     {
         return Ok(None);
     }
-    let members = [
-        (worktree, own.head.as_str()),
-        (&pending.worktree, entry.head.as_str()),
-    ];
-    let Some(commit) = workspace::batch_candidate(&parent, &members)? else {
-        step.log.line(format!(
-            "no batch with job {}: the two do not merge cleanly together, or one adds nothing",
-            entry.id
-        ));
-        return Ok(None);
-    };
-    let log = MergeLog::new(room, &entry.id);
-    Ok(Some(Pairing {
-        partner: Partner {
-            pending,
-            path: path.clone(),
-            entry,
-            log,
-        },
+    let mut partners = Vec::new();
+    let mut commit = None;
+    for path in behind.take(batch::MAX_MEMBERS - 1) {
+        match next_member(step, jobs, path, &partners, &target, &parent) {
+            Ok(Some((partner, merged))) => {
+                partners.push(partner);
+                commit = Some(merged);
+            }
+            Ok(None) => break,
+            // The jobs before it can still share a run.
+            Err(error) => {
+                step.log.line(format!(
+                    "no batch with entry {}: {error:#}",
+                    file_name(path)
+                ));
+                break;
+            }
+        }
+    }
+    Ok(commit.map(|commit| FoundBatch {
+        partners,
         policy,
         parent,
         commit,
     }))
 }
 
-/// Tests the first entry together with the one behind it and lands both as one merge commit
-/// (#350). `None` when there was no batch or it did not land: the entry is then worked on alone,
-/// still in this turn, and the other job waits for its own. An error means the queue could not be
-/// put in order again.
-fn run_batch(
-    queue: &Queue,
-    turn: &Turn,
-    step: &mut Step<'_>,
+/// The job of the entry at `path` when it fits behind the first one and `partners`, with the
+/// commit on `parent` that lands them all.
+fn next_member(
+    step: &Step<'_>,
     jobs: &Jobs,
-) -> Result<Option<MergeOutcome>> {
-    let started = find_pairing(queue, step, jobs).and_then(|found| {
+    path: &Path,
+    partners: &[Partner],
+    target: &str,
+    parent: &str,
+) -> Result<Option<(Partner, String)>> {
+    let (room, own) = (step.room, &step.entry);
+    let Some(entry) = read_entry(path)? else {
+        return Ok(None);
+    };
+    if entry.state != EntryState::Queued
+        || entry.recovered > 0
+        || !valid_id(&entry.id)
+        || entry.part != own.part
+        || entry.id == own.id
+        || partners.iter().any(|other| other.entry.id == entry.id)
+        || entry.room.path(path)? != room.path()
+        || !entry.holder_alive(room.path())
+    {
+        return Ok(None);
+    }
+    let pending = PendingMerge::new(Worktree::load(room, &entry.id)?, entry.head.clone());
+    if pending.worktree.merge_source().target != target
+        || !fits_a_batch(room, jobs, &entry, &pending)?
+    {
+        return Ok(None);
+    }
+    let mut members = vec![(&step.pending.worktree, own.head.as_str())];
+    members.extend(partners.iter().map(Partner::sealed));
+    members.push((&pending.worktree, entry.head.as_str()));
+    let Some(commit) = workspace::batch_candidate(parent, &members)? else {
+        step.log.line(format!(
+            "no batch with job {}: it does not merge cleanly with what is before it, or one of \
+             them adds nothing",
+            entry.id
+        ));
+        return Ok(None);
+    };
+    let partner = Partner {
+        pending,
+        path: path.to_owned(),
+        log: MergeLog::new(room, &entry.id),
+        entry,
+    };
+    Ok(Some((partner, commit)))
+}
+
+/// What [`run_batch`] did with the first entry.
+enum Batched {
+    /// There is no batch: the entry is worked on alone, still in this turn.
+    No,
+    /// The batch landed, and every job in it has its outcome.
+    Landed(Box<MergeOutcome>),
+    /// The batch did not land. Its jobs are back in the queue, marked with how each goes on, and
+    /// another one may be first now.
+    Again,
+}
+
+/// Tests the first entry together with those behind it that fit and lands them as one merge
+/// commit (#350). When the tests fail, the entries say what follows: the job the failure points to
+/// is tested by itself after the others, which stay together; without such a job the batch is cut
+/// in half. After any other end each job merges alone. An error means the queue could not be put
+/// in order again.
+fn run_batch(queue: &Queue, turn: &Turn, step: &mut Step<'_>, jobs: &Jobs) -> Result<Batched> {
+    let started = find_batch(queue, step, jobs).and_then(|found| {
         let Some(found) = found else {
             return Ok(None);
         };
-        let partner = &found.partner;
-        let members = vec![
-            batch::Member::new(step.path, &step.entry, step.pending)?,
-            batch::Member::new(&partner.path, &partner.entry, &partner.pending)?,
-        ];
+        let mut members = vec![batch::Member::new(step.path, &step.entry, step.pending)?];
+        for partner in &found.partners {
+            members.push(batch::Member::new(
+                &partner.path,
+                &partner.entry,
+                &partner.pending,
+            )?);
+        }
         let running = batch::Batch::create(step.room, queue, turn, &found.parent, members)?;
         Ok(Some((running, found)))
     });
     let (mut running, found) = match started {
         Ok(Some(started)) => started,
-        Ok(None) => return Ok(None),
+        Ok(None) => return Ok(Batched::No),
         Err(error) => {
             step.log
-                .line(format!("no batch with the next job: {error:#}"));
-            return Ok(None);
+                .line(format!("no batch with the next jobs: {error:#}"));
+            return Ok(Batched::No);
         }
     };
-    let Pairing {
-        partner,
+    let FoundBatch {
+        partners,
         policy,
         parent,
         commit,
     } = found;
-    let both = format!("{} and {}", step.entry.id, partner.entry.id);
-    step.partner = Some(partner);
+    step.partners = partners;
+    let names = job_list(&step.ids());
     step.line(format!(
-        "batch of {both} on {parent}: merge commit {commit}"
+        "batch of {names} on {parent}: merge commit {commit}"
     ));
     step.phase("merging");
     match test_and_land(&mut running, step, &policy, &parent, &commit) {
-        Ok((tested, landed)) => {
+        Ok(BatchRun::Landed(tested, landed)) => {
             let outcome = record_batch(running, step, jobs, &policy, &tested, &landed);
-            Ok(Some(outcome))
+            return Ok(Batched::Landed(Box::new(outcome)));
+        }
+        Ok(BatchRun::Failed(run)) => {
+            step.line(format!(
+                "the batch of {names} did not land: a test command did not pass"
+            ));
+            running.split(name_culprit(step, &run))?;
         }
         Err(error) => {
             step.line(format!(
-                "the batch of {both} did not land ({error:#}); each job is merged alone"
+                "the batch of {names} did not land ({error:#}); each job is merged alone"
             ));
-            step.partner = None;
-            step.entry.alone = true;
             running.close()?;
-            Ok(None)
         }
     }
+    Ok(Batched::Again)
+}
+
+/// How far [`test_and_land`] got.
+enum BatchRun {
+    Landed(Tested, workspace::Landed),
+    /// The tests ran and did not pass.
+    Failed(TestOutcome),
 }
 
 /// Tests the batch's `commit`, built on `parent`, and moves the room branch to it. After an error
-/// the branch does not hold it.
+/// or a failed run the branch does not hold it.
 fn test_and_land(
     running: &mut batch::Batch<'_>,
     step: &Step<'_>,
     policy: &RoomPolicy,
     parent: &str,
     commit: &str,
-) -> Result<(Tested, workspace::Landed)> {
-    let partner = step.partner.as_ref().context("the batch has one job")?;
+) -> Result<BatchRun> {
     running.start_tests(commit)?;
     let tested = step.test(policy, commit)?;
     ensure!(
         !step.stopped(),
         "one of the jobs was cancelled or closed, or left the queue"
     );
+    let tested = match tested {
+        Tested::Ran { run, .. } if !run.is_passed() => return Ok(BatchRun::Failed(run)),
+        tested => tested,
+    };
     let unverified = match &tested {
-        Tested::Ran { run, .. } => {
-            if !run.is_passed() {
-                say_culprit(step, partner, run);
-            }
-            ensure!(run.is_passed(), "a test command did not pass");
-            None
-        }
+        Tested::Ran { .. } => None,
         Tested::Unverified(reason) => Some(reason.as_str()),
         Tested::SandboxUnavailable(reason) => bail!("{reason}"),
         Tested::Nothing => bail!("there was nothing to test"),
@@ -2306,10 +2411,8 @@ fn test_and_land(
         );
     }
     running.start_landing(unverified)?;
-    let members = [
-        (&step.pending.worktree, step.entry.head.as_str()),
-        (&partner.pending.worktree, partner.entry.head.as_str()),
-    ];
+    let mut members = vec![(&step.pending.worktree, step.entry.head.as_str())];
+    members.extend(step.partners.iter().map(Partner::sealed));
     let landed = match Worktree::land_batch(step.room, &members, commit) {
         Ok(landed) => landed,
         // Git can report a failure after it moved the branch. What landed is never taken back.
@@ -2322,34 +2425,38 @@ fn test_and_land(
         }
         Err(error) => bail!("{error}"),
     };
-    Ok((tested, landed))
+    Ok(BatchRun::Landed(tested, landed))
 }
 
-/// Writes to both merge logs which job of a failed batch the test output points to, or why it
-/// points to none (#350 slice 6a). Information only: what lands and what is retried stay as
-/// they are.
-fn say_culprit(step: &Step<'_>, partner: &Partner, run: &TestOutcome) {
-    let jobs = [
-        (step.entry.id.as_str(), &*step.pending),
-        (partner.entry.id.as_str(), &partner.pending),
-    ];
-    step.line(match batch_culprit(step.room, &jobs, run) {
+/// The job of a failed batch the test output points to, by its position, and what points at it
+/// (#350). Every merge log of the batch gets that, or why it points to none. It is no proof: a
+/// match only means that the job changed the file.
+fn name_culprit(step: &Step<'_>, run: &TestOutcome) -> Option<(usize, String)> {
+    let mut pending = vec![&*step.pending];
+    pending.extend(step.partners.iter().map(|partner| &partner.pending));
+    match batch_culprit(step.room, &pending, run) {
         Ok(Culprit::Member { index, why }) => {
-            format!("the failure points to job {}: {why}", jobs[index].0)
+            let id = step.ids()[index];
+            step.line(format!("the failure points to job {id}: {why}"));
+            Some((index, why))
         }
-        Ok(Culprit::Unknown(why)) => format!("the failure points to no single job: {why}"),
-        Err(error) => format!("could not tell which job broke the batch: {error:#}"),
-    });
+        Ok(Culprit::Unknown(why)) => {
+            step.line(format!("the failure points to no single job: {why}"));
+            None
+        }
+        Err(error) => {
+            step.line(format!(
+                "could not tell which job broke the batch: {error:#}"
+            ));
+            None
+        }
+    }
 }
 
 /// The [`culprit`] reading of a batch's test run; `jobs` are the batch's members in order.
-fn batch_culprit(
-    room: &Room,
-    jobs: &[(&str, &PendingMerge)],
-    run: &TestOutcome,
-) -> Result<Culprit> {
+fn batch_culprit(room: &Room, jobs: &[&PendingMerge], run: &TestOutcome) -> Result<Culprit> {
     let mut members = Vec::new();
-    for (_, pending) in jobs {
+    for pending in jobs {
         let worktree = &pending.worktree;
         members.push(culprit::Member {
             files: worktree.changed_paths(&pending.head)?,
@@ -2367,7 +2474,7 @@ fn batch_culprit(
     ))
 }
 
-/// Gives both jobs of a landed batch their outcome and removes their checkouts and entries. The
+/// Gives every job of a landed batch its outcome and removes their checkouts and entries. The
 /// work is on the room branch, so no error here may turn into a failed merge: whatever could not
 /// be saved stays in the batch record, and the next process with the turn records it.
 fn record_batch(
@@ -2394,21 +2501,22 @@ fn record_batch(
         );
         running.settle(path)
     };
-    let outcome = |pending: &PendingMerge, other: &str| {
+    let outcome = |pending: &PendingMerge, id: &str| {
+        let mut others = step.ids();
+        others.retain(|other| *other != id);
         let (state, reason) = landing_after(tested);
-        let reason = format!("{reason} (in one merge commit with job {other})");
+        let reason = format!("{reason} (in one merge commit with {})", job_list(&others));
         let mut outcome = step.tested(state, reason, tested, policy);
         outcome.tested = Some(landed.to.clone());
         outcome.from = Some(landed.from.clone());
         outcome.to = Some(landed.to.clone());
-        outcome.batch = vec![other.to_owned()];
+        outcome.batch = others.into_iter().map(str::to_owned).collect();
         outcome.warning = pending.worktree.cleanup();
         outcome
     };
-    let mut other = "";
-    if let Some(partner) = &step.partner {
-        other = &partner.entry.id;
-        let done = outcome(&partner.pending, &step.entry.id);
+    for partner in &step.partners {
+        let id = &partner.entry.id;
+        let done = outcome(&partner.pending, id);
         // Its own process marks the job done. When that one died, the outcome has to do it.
         let orphaned = !partner.entry.holder_alive(step.room.path());
         let cancel = partner.cancel(step.room);
@@ -2420,9 +2528,9 @@ fn record_batch(
             Ok(done),
             orphaned,
         );
-        note(settle(other, &partner.path));
+        note(settle(id, &partner.path));
     }
-    let done = outcome(step.pending, other);
+    let done = outcome(step.pending, &step.entry.id);
     let done = finish(jobs, step.log, step.pending, step.cancel, Ok(done), false);
     note(settle(&step.entry.id, step.path));
     note(running.close());
@@ -2668,6 +2776,11 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             } else {
                 "a test command failed on the candidate; nothing landed".into()
             };
+            let note = step.entry.blamed.as_ref().map(Blamed::note);
+            let reason = match &note {
+                Some(note) => format!("{reason}. {note}"),
+                None => reason,
+            };
             let mut outcome = if let Some(paths) = &step.entry.resolution {
                 let mut outcome = step.tested(
                     MergeState::Conflict,
@@ -2680,6 +2793,7 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             } else {
                 step.tested(MergeState::TestsFailed, reason, &tested, &policy)
             };
+            outcome.batch_note = note;
             outcome.tested = commit;
             outcome.retests = retests;
             return Ok(outcome);
@@ -3025,9 +3139,41 @@ struct Entry {
     /// How often another process took this entry over after its holder died.
     #[serde(default)]
     recovered: u32,
-    /// The job was in a batch that did not land, so no batch takes it again.
+    /// The job was in a batch that did not land and was left by itself, so no batch takes it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     alone: bool,
+    /// The part of a failed batch the job is in (#350 slice 6b): it shares a test run only with
+    /// jobs that have the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part: Option<String>,
+    /// The failed batch the job was taken out of, because the failure pointed to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blamed: Option<Blamed>,
+}
+
+/// Why a job was taken out of a failed batch. Its own test run, after the other jobs', decides
+/// whether it failed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Blamed {
+    /// The other jobs of the batch.
+    batch: Vec<String>,
+    /// Their queue entries, by file name. This job waits behind them, see [`Queue::line`].
+    after: Vec<String>,
+    /// What pointed at the job.
+    why: String,
+}
+
+impl Blamed {
+    /// For the leader and the job's agent, once the job failed its own tests too.
+    fn note(&self) -> String {
+        let batch: Vec<&str> = self.batch.iter().map(String::as_str).collect();
+        format!(
+            "Before that, the job failed in a merge batch with {}, where the test output pointed \
+             to this job: {}",
+            job_list(&batch),
+            self.why
+        )
+    }
 }
 
 impl Entry {
@@ -3173,7 +3319,38 @@ impl Queue {
         Ok(path)
     }
 
-    /// Entry files in FIFO order.
+    /// Entry files in the order they are worked on: first in, first out, except that a job taken
+    /// out of a failed batch ([`Entry::blamed`]) comes right behind the last job of that batch
+    /// that is still queued.
+    fn line(&self) -> Result<Vec<PathBuf>> {
+        let entries = self.entries()?;
+        let names: BTreeSet<String> = entries.iter().map(|path| file_name(path)).collect();
+        let mut line: Vec<(String, bool, PathBuf)> = entries
+            .into_iter()
+            .map(|path| {
+                let name = file_name(&path);
+                let last = read_entry(&path)
+                    .ok()
+                    .flatten()
+                    .and_then(|entry| entry.blamed)
+                    .and_then(|blamed| {
+                        blamed
+                            .after
+                            .into_iter()
+                            .filter(|other| *other > name && names.contains(other))
+                            .max()
+                    });
+                match last {
+                    Some(last) => (last, true, path),
+                    None => (name, false, path),
+                }
+            })
+            .collect();
+        line.sort();
+        Ok(line.into_iter().map(|(_, _, path)| path).collect())
+    }
+
+    /// Entry files by sequence number. [`Queue::line`] is the order they are worked on.
     fn entries(&self) -> Result<Vec<PathBuf>> {
         let mut entries = Vec::new();
         let directory = match fs::read_dir(&self.dir) {
@@ -3500,7 +3677,15 @@ mod batch {
     const FILE: &str = "batch.json";
     const VERSION: u32 = 1;
     /// The most jobs one batch holds.
-    const MAX_MEMBERS: usize = 4;
+    pub(super) const MAX_MEMBERS: usize = 4;
+
+    /// What a batch that did not land leaves on the entry of one of its jobs. The default is a
+    /// job that merges alone from then on.
+    #[derive(Clone, Default)]
+    struct Mark {
+        part: Option<String>,
+        blamed: Option<Blamed>,
+    }
 
     /// How far a batch got. Each one is saved before the work it names, except `Landed`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3704,26 +3889,49 @@ mod batch {
             })
         }
 
-        /// Makes every member an ordinary waiting entry again, which no batch takes any more. One
+        /// Marks that let every member merge alone.
+        fn all_alone(&self) -> Vec<Mark> {
+            vec![Mark::default(); self.members.len()]
+        }
+
+        /// Makes every member an ordinary waiting entry again, with its mark of `marks`. One
         /// whose entry is gone stays out: its own process has ended that merge and recorded how.
-        fn put_back(&self, queue: &Queue, why: &str) -> Result<()> {
-            for member in &self.members {
+        fn put_back(&self, queue: &Queue, why: &str, marks: &[Mark]) -> Result<()> {
+            for (member, mark) in self.members.iter().zip(marks) {
+                let alone = mark.part.is_none();
                 let back = queue.rewrite(&queue.dir.join(&member.entry), |entry| {
                     entry.state = EntryState::Queued;
                     entry.candidate = None;
                     entry.tested_parent = None;
                     entry.unverified = None;
-                    entry.alone = true;
+                    entry.alone |= alone;
+                    entry.part.clone_from(&mark.part);
+                    // One an interrupted split already wrote stays: it is still true.
+                    if mark.blamed.is_some() {
+                        entry.blamed.clone_from(&mark.blamed);
+                    }
                     true
                 })?;
                 if back && let Ok(room) = member.open_room(queue) {
                     let log = MergeLog::new(&room, &member.id);
-                    log.line(format!(
-                        "{why}; nothing landed, back in the queue to be merged alone"
-                    ));
+                    let next = if alone {
+                        "to be merged alone".to_owned()
+                    } else {
+                        let with: Vec<&str> = self
+                            .members
+                            .iter()
+                            .zip(marks)
+                            .filter(|(other, theirs)| {
+                                theirs.part == mark.part && other.entry != member.entry
+                            })
+                            .map(|(other, _)| other.id.as_str())
+                            .collect();
+                        format!("to be tested again with {}", job_list(&with))
+                    };
+                    log.line(format!("{why}; nothing landed, back in the queue {next}"));
                     let jobs = Jobs::new(&room);
                     // The entry goes with this merge; a fix round or a retry queues a new one.
-                    if let Err(error) = jobs.merge_alone(&member.id) {
+                    if alone && let Err(error) = jobs.merge_alone(&member.id) {
                         log.line(format!(
                             "could not note on the job that it merges alone: {error:#}"
                         ));
@@ -3886,7 +4094,8 @@ mod batch {
                 record.pid,
                 record.stage.as_str()
             );
-            record.put_back(queue, &why)?;
+            // Also when the owner died while it split the batch: some entries may be marked already.
+            record.put_back(queue, &why, &record.all_alone())?;
             return remove(queue);
         }
         if record.stage == Stage::Landing {
@@ -4063,8 +4272,55 @@ mod batch {
                     "the batch with this job ended in stage {}",
                     self.record.stage.as_str()
                 );
-                self.record.put_back(self.queue, &why)?;
+                self.record
+                    .put_back(self.queue, &why, &self.record.all_alone())?;
             }
+            remove(self.queue)
+        }
+
+        /// Ends a batch whose tests failed. The member `culprit` names, by its position and with
+        /// what points at it, is tested by itself behind the others, which stay together. Without
+        /// a name the first half stays together and so does the second. A job left by itself
+        /// merges alone, so every split leads to smaller test runs. When this fails or the
+        /// process dies in it, the record is still there and [`recover`] lets each job merge
+        /// alone.
+        pub(super) fn split(self, culprit: Option<(usize, String)>) -> Result<()> {
+            self.ensure_stage(Stage::Testing)?;
+            let members = &self.record.members;
+            let named = culprit.as_ref().map(|(index, _)| *index);
+            let half = members.len().div_ceil(2);
+            let second = |index: usize| named.map_or(index >= half, |named| index == named);
+            let candidate = self.record.candidate.as_deref().unwrap_or_default();
+            let mut marks = self.record.all_alone();
+            for (index, mark) in marks.iter_mut().enumerate() {
+                let part = second(index);
+                let size = (0..members.len())
+                    .filter(|other| second(*other) == part)
+                    .count();
+                if size > 1 {
+                    // The failed commit makes the name new, so nobody else can have it.
+                    mark.part = Some(format!("{candidate}/{}", if part { 2 } else { 1 }));
+                }
+            }
+            if let Some((index, why)) = culprit {
+                let others = || {
+                    members
+                        .iter()
+                        .enumerate()
+                        .filter(move |(other, _)| *other != index)
+                        .map(|(_, member)| member)
+                };
+                let mark = marks
+                    .get_mut(index)
+                    .context("the named job is not in the batch")?;
+                mark.blamed = Some(Blamed {
+                    batch: others().map(|member| member.id.clone()).collect(),
+                    after: others().map(|member| member.entry.clone()).collect(),
+                    why,
+                });
+            }
+            let why = "the tests of the batch with this job failed";
+            self.record.put_back(self.queue, why, &marks)?;
             remove(self.queue)
         }
 
@@ -4297,6 +4553,8 @@ mod tests {
                 resolution: None,
                 recovered,
                 alone: false,
+                part: None,
+                blamed: None,
             }
         }
     }
@@ -5594,9 +5852,12 @@ mod tests {
 
     /// The jobs of the batch tests.
     const BATCHED: [&str; 2] = ["r2abc", "r3abc"];
+    /// The same two and the jobs behind them.
+    const QUEUED: [&str; 5] = ["r2abc", "r3abc", "r4abc", "r5abc", "r6abc"];
 
-    /// Two queued jobs whose processes died, and a merge commit that holds both.
+    /// Queued jobs whose processes died, and a merge commit that holds all of them.
     struct Pair {
+        ids: Vec<&'static str>,
         queue: Queue,
         entries: Vec<PathBuf>,
         heads: Vec<String>,
@@ -5605,12 +5866,16 @@ mod tests {
 
     impl Pair {
         fn new(fx: &Fixture) -> Result<Self> {
+            Self::of(fx, &BATCHED)
+        }
+
+        fn of(fx: &Fixture, ids: &[&'static str]) -> Result<Self> {
             let queue = fx.queue()?;
             let records = fx.room.path().join("jobs");
             fs::create_dir_all(&records)?;
             let mut candidate = fx.base.clone();
             let (mut entries, mut heads) = (Vec::new(), Vec::new());
-            for id in BATCHED {
+            for &id in ids {
                 let pending = fx.pending(id, id, "job work\n")?;
                 let entry = fx.dead_entry(id, EntryState::Queued, &pending.head, 0);
                 entries.push(queue.append(&fx.room, &entry)?);
@@ -5630,6 +5895,7 @@ mod tests {
                 heads.push(pending.head);
             }
             Ok(Self {
+                ids: ids.to_vec(),
                 queue,
                 entries,
                 heads,
@@ -5697,7 +5963,7 @@ mod tests {
 
         fn assert_landed_and_done(&self, fx: &Fixture) -> Result<()> {
             let jobs = Jobs::new(&fx.room);
-            for (id, head) in BATCHED.iter().zip(&self.heads) {
+            for (id, head) in self.ids.iter().zip(&self.heads) {
                 assert!(fx.landed(head)?, "{id}");
                 let job = jobs.status(Some(&format!("id {id}")))?;
                 assert_eq!(job["status"], "done", "{job}");
@@ -5995,14 +6261,19 @@ mod tests {
         }
     }
 
-    /// Queues a job for each of [`BATCHED`], changing the given file, while nobody can have the
-    /// turn, so that the first one finds the second behind it. Returns their commits and their
-    /// processes, which go on once this returns.
+    /// Queues a job for each of [`BATCHED`], see [`queue_jobs`].
     fn queue_two(fx: &Fixture, files: [(&str, &str); 2]) -> Result<(Vec<String>, Vec<Pid>)> {
+        queue_jobs(fx, &files)
+    }
+
+    /// Queues a job for each file, changing it, with the ids of [`QUEUED`] in that order, while
+    /// nobody can have the turn, so that the first one finds the others behind it. Returns their
+    /// commits and their processes, which go on once this returns.
+    fn queue_jobs(fx: &Fixture, files: &[(&str, &str)]) -> Result<(Vec<String>, Vec<Pid>)> {
         let queue = fx.queue()?;
         let turn = queue.try_turn()?.context("the turn is taken")?;
         let (mut heads, mut children) = (Vec::new(), Vec::new());
-        for (id, (file, content)) in BATCHED.into_iter().zip(files) {
+        for (id, &(file, content)) in QUEUED.into_iter().zip(files) {
             let pending = fx.pending(id, file, content)?;
             heads.push(pending.head.clone());
             children.push(fork_job(fx, id, pending)?);
@@ -6091,28 +6362,320 @@ mod tests {
         assert_queue_is_clean(&fx)
     }
 
-    #[test]
-    fn a_failed_batch_says_in_both_logs_which_job_it_points_to() -> Result<()> {
-        let fx = Fixture::new()?;
+    /// Sets a `cargo test` that adds the files of the commit it tests, as one line, to the
+    /// returned file, then runs the shell lines `check`. There `broken FILE` ends the run with a
+    /// compile error in that file.
+    fn fake_cargo(fx: &Fixture, check: &str) -> Result<PathBuf> {
+        let runs = fx.dir.join("runs");
         let bin = fx.dir.join("bin");
         fs::create_dir(&bin)?;
-        // A cargo that fails to compile the file `bad`.
         let cargo = bin.join("cargo");
         fs::write(
             &cargo,
-            "#!/bin/sh\n[ -e bad ] || exit 0\nprintf '%s\\n' \
-             'error[E0425]: cannot find value `x` in this scope' ' --> bad:1:1' \
-             'error: could not compile `calc` (lib) due to 1 previous error'\nexit 101\n",
+            format!(
+                "#!/bin/sh\necho * >> '{}'\nbroken() {{\nprintf '%s\\n' \
+                 'error[E0425]: cannot find value `x` in this scope' \" --> $1:1:1\" \
+                 'error: could not compile `calc` (lib) due to 1 previous error'\nexit 101\n}}\n\
+                 {check}\nexit 0\n",
+                runs.display()
+            ),
         )?;
         crate::make_test_program(&cargo)?;
         fx.config(&format!(
             "[merge]\nsandbox_tests = false\nretry_failed_test = false\n[tests]\n\
              command = 'cargo test'\n[tests.env]\nPATH = {bin:?}\n"
         ))?;
+        Ok(runs)
+    }
+
+    /// The files of each tested commit, one line per run, from a command that is not cargo and
+    /// fails when `bad` is one of them.
+    fn plain_command(fx: &Fixture) -> Result<PathBuf> {
+        let runs = fx.dir.join("runs");
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\nretry_failed_test = false\n[tests]\n\
+             command = 'echo * >> {}; test ! -e bad'\n",
+            runs.display()
+        ))?;
+        Ok(runs)
+    }
+
+    fn merge_of(fx: &Fixture, id: &str) -> Value {
+        Jobs::new(&fx.room)
+            .merge_value(id)
+            .expect("the merge outcome")
+    }
+
+    #[test]
+    fn up_to_four_queued_jobs_are_tested_once_and_a_fifth_waits() -> Result<()> {
+        let fx = Fixture::new()?;
+        let runs = plain_command(&fx)?;
+
+        let files = ["a", "b", "c", "d", "e"].map(|file| (file, "1\n"));
+        let (heads, children) = queue_jobs(&fx, &files)?;
+        for child in children {
+            assert_eq!(exit_code(child)?, 0);
+        }
+
+        assert_eq!(
+            fs::read_to_string(&runs)?,
+            "a b c d seed\na b c d e seed\n",
+            "one run for the first four"
+        );
+        let jobs = Jobs::new(&fx.room);
+        for (id, head) in QUEUED.into_iter().zip(&heads) {
+            assert!(fx.landed(head)?, "{id}");
+            assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "done");
+        }
+        let landed = merge_of(&fx, QUEUED[0]);
+        assert_eq!(landed["from"], fx.base.as_str(), "{landed}");
+        for (index, id) in QUEUED[..4].iter().enumerate() {
+            let mut others = QUEUED[..4].to_vec();
+            others.remove(index);
+            let merge = merge_of(&fx, id);
+            assert_eq!(merge["batch"], json!(others), "{merge}");
+            assert_eq!(merge["to"], landed["to"], "{merge}");
+        }
+        assert!(merge_of(&fx, QUEUED[4])["batch"].is_null());
+        assert_queue_is_clean(&fx)
+    }
+
+    #[test]
+    fn the_job_a_failed_batch_points_to_is_tested_alone_after_the_rest_landed() -> Result<()> {
+        for culprit in 0..3 {
+            let fx = Fixture::new()?;
+            let runs = fake_cargo(&fx, "[ -e bad ] && broken bad")?;
+            let mut files = vec![("one", "1\n"), ("two", "2\n")];
+            files.insert(culprit, ("bad", "3\n"));
+
+            let (heads, children) = queue_jobs(&fx, &files)?;
+
+            for (index, child) in children.into_iter().enumerate() {
+                let expected = if index == culprit {
+                    code_of(MergeState::TestsFailed)
+                } else {
+                    0
+                };
+                assert_eq!(exit_code(child)?, expected, "job {index}");
+                assert_eq!(fx.landed(&heads[index])?, index != culprit);
+            }
+            // All, the rest in one run, then the named job on the new head.
+            assert_eq!(
+                fs::read_to_string(&runs)?,
+                "bad one seed two\none seed two\nbad one seed two\n",
+                "culprit {culprit}"
+            );
+            let mut rest = QUEUED[..3].to_vec();
+            let id = rest.remove(culprit);
+            assert_eq!(merge_of(&fx, rest[0])["batch"], json!([rest[1]]));
+            let failed = Jobs::new(&fx.room).status(Some(&format!("id {id}")))?;
+            assert_eq!(failed["status"], "blocked", "{failed}");
+            assert_eq!(failed["merge"]["state"], "tests_failed", "{failed}");
+            let reason = failed["merge"]["reason"].as_str().unwrap_or_default();
+            let batch = format!("in a merge batch with jobs {} and {}", rest[0], rest[1]);
+            assert!(reason.contains(&batch), "{reason}");
+            assert!(reason.contains("at bad:1:1"), "{reason}");
+            assert!(Worktree::load(&fx.room, id).is_ok());
+            assert_queue_is_clean(&fx)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_named_by_mistake_still_lands() -> Result<()> {
+        let fx = Fixture::new()?;
+        // `breaker` is at fault, but the error shows up in `named` while that file is there.
+        let runs = fake_cargo(
+            &fx,
+            "[ -e breaker ] || exit 0\n[ -e named ] && broken named\nbroken breaker",
+        )?;
+
+        let files = ["named", "breaker", "good"].map(|file| (file, "1\n"));
+        let (heads, children) = queue_jobs(&fx, &files)?;
+
+        assert_eq!(exit_code(children[0])?, 0, "the named job lands");
+        assert_eq!(exit_code(children[1])?, code_of(MergeState::TestsFailed));
+        assert_eq!(exit_code(children[2])?, 0, "the good job lands");
+        assert_eq!(
+            fs::read_to_string(&runs)?,
+            "breaker good named seed\nbreaker good seed\ngood seed\nbreaker good seed\n\
+             good named seed\n"
+        );
+        assert!(fx.landed(&heads[0])? && fx.landed(&heads[2])?);
+        assert!(!fx.landed(&heads[1])?);
+        let log = fx.log(QUEUED[0])?;
+        assert!(
+            log.contains("the failure points to job r2abc"),
+            "it was named: {log}"
+        );
+        assert!(!log.contains("outcome: tests_failed"), "{log}");
+        assert_eq!(merge_of(&fx, QUEUED[0])["state"], "accepted");
+        assert_queue_is_clean(&fx)
+    }
+
+    #[test]
+    fn a_failed_batch_that_points_to_no_job_is_cut_in_half() -> Result<()> {
+        let fx = Fixture::new()?;
+        let runs = plain_command(&fx)?;
+
+        let files = ["one", "two", "three", "bad"].map(|file| (file, "1\n"));
+        let (heads, children) = queue_jobs(&fx, &files)?;
+
+        for (index, child) in children.into_iter().enumerate() {
+            let expected = if index == 3 {
+                code_of(MergeState::TestsFailed)
+            } else {
+                0
+            };
+            assert_eq!(exit_code(child)?, expected, "job {index}");
+            assert_eq!(fx.landed(&heads[index])?, index != 3);
+        }
+        // All, the first half, the second half on top of it, then each job of that half.
+        assert_eq!(
+            fs::read_to_string(&runs)?,
+            "bad one seed three two\none seed two\nbad one seed three two\n\
+             one seed three two\nbad one seed three two\n"
+        );
+        assert_eq!(merge_of(&fx, QUEUED[0])["batch"], json!([QUEUED[1]]));
+        assert!(merge_of(&fx, QUEUED[2])["batch"].is_null());
+        // The jobs that were not left alone are not kept out of a later batch.
+        let jobs = Jobs::new(&fx.room);
+        assert_eq!(
+            QUEUED[..4]
+                .iter()
+                .map(|id| jobs.merges_alone(id))
+                .collect::<Vec<_>>(),
+            [false, false, true, true]
+        );
+        assert_queue_is_clean(&fx)
+    }
+
+    #[test]
+    fn a_job_that_does_not_fit_ends_the_batch_and_is_not_passed_over() -> Result<()> {
+        let fx = Fixture::new()?;
+        let runs = plain_command(&fx)?;
+
+        let files = [("a", "1\n"), ("b", "1\n"), ("a", "2\n"), ("c", "1\n")];
+        let (_, children) = queue_jobs(&fx, &files)?;
+
+        let expected = [0, 0, code_of(MergeState::Conflict), 0];
+        for (child, expected) in children.into_iter().zip(expected) {
+            assert_eq!(exit_code(child)?, expected);
+        }
+        // The last job would fit, but the conflicting one is before it.
+        assert_eq!(fs::read_to_string(&runs)?, "a b seed\na b c seed\n");
+        let log = fx.log(QUEUED[0])?;
+        assert!(log.contains("no batch with job r4abc"), "{log}");
+        assert_eq!(merge_of(&fx, QUEUED[0])["batch"], json!([QUEUED[1]]));
+        assert_queue_is_clean(&fx)
+    }
+
+    #[test]
+    fn a_partly_reduced_batch_is_recovered_and_every_job_lands() -> Result<()> {
+        // The owner died after it took a job out of the batch, or while it did.
+        for interrupted in [false, true] {
+            let fx = Fixture::new()?;
+            let runs = plain_command(&fx)?;
+            let three = Pair::of(&fx, &["r2abc", "r3abc", "r4abc"])?;
+            {
+                let turn = three.turn()?;
+                let mut running = three.batch(&fx, &turn)?;
+                running.start_tests(&three.candidate)?;
+                let record = fs::read(batch::path(&three.queue))?;
+                let last = fs::read(&three.entries[2])?;
+                running.split(Some((0, "the failing test x".into())))?;
+                if interrupted {
+                    fs::write(batch::path(&three.queue), record)?;
+                    fs::write(&three.entries[2], last)?;
+                }
+            }
+            let behind = [1, 2, 0].map(|index: usize| three.entries[index].clone());
+            assert_eq!(three.queue.line()?, behind, "the named job is last");
+
+            three.recover(&fx)?;
+
+            assert!(!batch::path(&three.queue).exists());
+            if interrupted {
+                three.assert_back_in_the_queue()?;
+            } else {
+                let rest = [1, 2].map(|index: usize| {
+                    let entry = read_entry(&three.entries[index]).ok().flatten();
+                    entry.expect("the entry")
+                });
+                assert!(rest.iter().all(|job| !job.alone && job.part.is_some()));
+                assert_eq!(rest[0].part, rest[1].part);
+            }
+
+            let child = fork_merge(&fx, "c", fx.pending("c", "c", "c\n")?)?;
+            assert_eq!(exit_code(child)?, 0, "job c lands");
+            assert_eq!(
+                fs::read_to_string(&runs)?,
+                "r3abc seed\nr3abc r4abc seed\nr2abc r3abc r4abc seed\n\
+                 c r2abc r3abc r4abc seed\n",
+                "interrupted: {interrupted}"
+            );
+            three.assert_landed_and_done(&fx)?;
+        }
+        Ok(())
+    }
+
+    /// The fix round of a job that a failed batch pointed to: its prompt names that batch, and
+    /// the same failure after the round still counts as no progress.
+    #[test]
+    fn the_prompt_of_a_job_taken_out_of_a_batch_names_the_batch() -> Result<()> {
+        let fx = Fixture::new()?;
+        fix_config(&fx, "enabled = true")?;
+        let queue = fx.queue()?;
+        let turn = queue.try_turn()?.context("the turn is taken")?;
+        // What a failed batch leaves on the entry, written before the job gets the turn.
+        let marks = Queue {
+            dir: queue.dir.clone(),
+        };
+        let marker = thread::spawn(move || -> Result<()> {
+            wait_until("the queue entry", || {
+                marks.entries().is_ok_and(|entries| !entries.is_empty())
+            })?;
+            let marked = marks.rewrite(&marks.entries()?[0], |entry| {
+                entry.alone = true;
+                entry.blamed = Some(Blamed {
+                    batch: vec!["r8abc".into(), "r9abc".into()],
+                    after: Vec::new(),
+                    why: "the failing test x".into(),
+                });
+                true
+            })?;
+            ensure!(marked, "the entry was not marked");
+            drop(turn);
+            Ok(())
+        });
+        let prompts = std::cell::RefCell::new(Vec::new());
+        let (_, settled) = merge_with_fixes(&fx, "broken\n", None, &|_, _, prompt| {
+            prompts.borrow_mut().push(prompt.to_owned());
+            fix_turn()
+        })?;
+        marker.join().expect("marker thread")?;
+
+        let prompts = prompts.into_inner();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("broken"), "{}", prompts[0]);
+        assert!(
+            prompts[0].contains("in a merge batch with jobs r8abc and r9abc"),
+            "{}",
+            prompts[0]
+        );
+        assert_eq!(settled.outcome.state, MergeState::TestsFailed);
+        let reason = settled.outcome.reason.unwrap_or_default();
+        assert!(reason.contains("no progress"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_batch_says_in_both_logs_which_job_it_points_to() -> Result<()> {
+        let fx = Fixture::new()?;
+        fake_cargo(&fx, "[ -e bad ] && broken bad")?;
 
         let (heads, children) = queue_two(&fx, [("good", "1\n"), ("bad", "2\n")])?;
 
-        // What lands and what is retried do not change.
         assert_eq!(exit_code(children[0])?, 0, "the good job lands");
         assert_eq!(exit_code(children[1])?, code_of(MergeState::TestsFailed));
         assert_eq!(fx.head()?, heads[0]);

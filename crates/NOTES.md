@@ -492,8 +492,8 @@ call's declared `paths`, from MCP, plan tasks or `call --path`, or inside an `ac
 `job_review_diff` ends with the files left out and why; any other untracked file stays in
 the checkout, the job ends `blocked` naming it, and the leader commits or deletes it there before
 `roomia merge retry`; the merge record's `tests_run` is 0 when no tests ran), releases the chair and the agent lock, and queues the
-job in the workspace's merge queue. The queue merges each job onto the current branch (two at once
-when they can share a test run, see Batches of two below), runs the
+job in the workspace's merge queue. The queue merges each job onto the current branch (up to four at
+once when they can share a test run, see Batches below), runs the
 `[tests]` commands in a separate integration checkout (sandboxed unless `[merge] sandbox_tests =
 false`), and fast-forwards the branch only when they pass. A job that conflicts, fails its tests
 (after its fix rounds when `[check]` is on, see Check below) or
@@ -678,37 +678,58 @@ A replay moves the job branch, the pin and `worktree.json`, in that order, with 
 first (`replay` in the record). `PendingMerge::load` finishes or takes back one whose process died
 (`Worktree::resume_replay`). Nothing is replayed while the room checkout is on another branch.
 
-Batches of two (#350 slice 5b, `run_batch` in `merge_queue.rs`). With the turn, the first job looks
-at the entry right behind it (`find_pairing`, which changes nothing) and tests and lands both as one
-merge commit when: both come from the same room and target the same branch, the other job's process
-is alive, both hold exactly the commit they were queued with, neither waits for a review, was
-cancelled or closed, or left untracked files, and they merge cleanly on the room head one after the
-other. Otherwise the first job runs alone as before. Only the next entry is looked at, so no job is
-passed over. A recovery of a dead process's entry never forms a batch.
+Batches (#350 slices 5b and 6b, `run_batch` in `merge_queue.rs`). With the turn, the first job looks
+at the entries right behind it in queue order (`find_batch`, which changes nothing) and takes up to
+three of them. Each one joins when: it comes from the same room and targets the same branch, its
+process is alive, it holds exactly the commit it was queued with, it does not wait for a review, was
+not cancelled or closed, left no untracked files, and merges cleanly on the room head after the ones
+before it. The first entry that does not fit ends the batch, so no job is passed over. With nobody
+to join, the first job runs alone. A recovery of a dead process's entry never forms a batch.
 
-`workspace::batch_candidate` builds the commit, `Merge roomia chair jobs A and B`. Its first parent
-is the room head, so the branch moves by one commit. Its second parent is a line on which the jobs
-were merged one after the other, each with its usual `Merge roomia chair job ID` commit (none for a
+`workspace::batch_candidate` builds the commit, `Merge roomia chair jobs A and B` (`A and B and C`
+for more). Its first parent is the room head, so the branch moves by one commit. Its second parent is
+a line on which the jobs were merged one after the other, each with its usual `Merge roomia chair job ID` commit (none for a
 first job that starts at the room head), so `attribution.rs` still reads each job from the history.
 The commits on that line are not tested on their own. The test commands are those for the changed
-paths of both jobs together, each once. `Worktree::land_batch` checks again under the workspace lock
-that no member was cancelled or closed and that both checkouts still hold the tested commits. Both
-jobs then get an outcome with the same `from`, `to` and tests, and `batch` names the other one. The
-process with the turn records both; the other job's process waits in `wait_turn`, sees its entry go,
-and ends its job with the recorded outcome (`Waited::Landed`).
+paths of all its jobs together, each once. `Worktree::land_batch` checks again under the workspace
+lock that no member was cancelled or closed and that every checkout still holds the tested commit.
+Every job then gets an outcome with the same `from`, `to` and tests, and `batch` names the others.
+The process with the turn records all of them; the process of each other job waits in `wait_turn`,
+sees its entry go, and ends its job with the recorded outcome (`Waited::Landed`).
 
-When the tests do not pass, a member is cancelled, closed or changed, the branch moved, or the
-landing is refused, nothing of the batch lands. Both entries go back, the first job is tested alone
-in the same turn, and the other one in its own, so a conflict, a fix round or a parked merge works as
-for any single job. Neither job joins a batch again: `alone` on the queue entry and `merge_alone` on
-the job record, which also holds after a fix round or a retry. A cancel of the waiting job removes
-its entry at once, except while the batch is landing: then it waits for how that ends.
+When a member is cancelled, closed or changed, the branch moved, the landing is refused or the test
+sandbox cannot start, nothing of the batch lands and each job merges alone in its own turn, so a
+conflict, a fix round or a parked merge works as for any single job. Such a job never joins a batch
+again: `alone` on the queue entry and `merge_alone` on the job record, which also holds after a fix
+round or a retry. A cancel of a waiting job removes its entry at once, except while the batch is
+landing: then it waits for how that ends.
 
-Naming the job that broke a batch (#350 slice 6a, `culprit.rs`, `say_culprit` in `merge_queue.rs`).
-When a test command of a batch fails, both merge logs get one line: the job the failure points to
-and why, or why it points to none. It is information only; 6b will act on it. `find_culprit` is a
-function of the failed commands' output, the checkout path, the Cargo root of each command's folder
-(`test_runner::cargo_root`) and, per job, the files of `base..head` and the tests its diff adds
+When a test command of the batch did not pass, nothing lands either, and `Batch::split` reduces the
+batch (slice 6b):
+
+- The failure points to one job: that job merges alone behind the others, and the others are tested
+  again as a smaller batch (alone when one is left). The name is no proof, so nothing fails yet. The
+  named job's own run, on the room head the others left, decides: it lands when it passes, and else
+  takes the ordinary path of a failed job (`tests_failed`, fix rounds, digest). Its reason and the
+  prompt of its first fix round then name the batch and what pointed to the job (`Blamed::note`). The
+  note is not part of the digest, so `stop_without_progress` compares failures only.
+- It points to none, also after a timeout or a kill: the first half is tested, then the second. A
+  part of one job merges alone.
+
+The split is written on the queue entries, not kept in the process that ran the batch: `part` (only
+entries with the same one share a run), `alone`, and `blamed` (the other jobs, their entries and the
+reason). `Queue::line` is the order entries are worked on: by sequence number, with a `blamed` entry
+right behind the last entry of its batch that is still queued. The process then frees the turn and
+waits again (`Batched::Again`), and every next step is an ordinary turn of the job that is first. Each
+split makes the parts smaller and a job alone never joins again, so a batch of four ends after at
+most three failed shared runs. Jobs started from a member have no queue entry; they wait for it as
+for any parent.
+
+Naming the job that broke a batch (#350 slice 6a, `culprit.rs`, `name_culprit` in `merge_queue.rs`).
+When a test command of a batch fails, every merge log of the batch gets one line: the job the failure
+points to and why, or why it points to none. `find_culprit` is a function of the failed commands'
+output, the checkout path, the Cargo root of each command's folder (`test_runner::cargo_root`) and,
+per job, the files of `base..head` and the tests its diff adds
 (`added_tests`: a new `fn` line under `#[test]` or `#[...::test]`). It reads compile errors (every
 `-->` and `:::` of a diagnostic, warnings left out), the panic places and names of failing tests and
 failing doctests. Relative paths start at the Cargo workspace around the command's folder, absolute
@@ -722,8 +743,8 @@ a failure matches no job; a command is not plain `cargo` steps (`make test`, `cd
 was cut (line or `failures:` block limit, failing test names that do not match their blocks or the
 totals, fewer compile errors than cargo counted); or the first run and its retry disagree. A file
 match means the job changed the file, not that its lines broke it: a test in a changed file that
-fails because of the other job's library change still names the file's job. 6b has to retest the
-rest and not take the name as proof.
+fails because of the other job's library change still names the file's job. That is why the named job
+is tested by itself before it fails.
 
 Batch record (#350 slice 5a, `mod batch` in `merge_queue.rs`). The process with the turn saves the
 batch as `batch.json` in the queue folder, at most one per workspace: the owner process, the target
@@ -740,7 +761,9 @@ runs no tests and moves no branch:
 
 - `building` or `testing`, or `landing` with the candidate not on the target branch: nothing landed.
   Every member becomes an ordinary `queued` entry again and is tested on its own. A member whose
-  entry is gone stays out, because its own process ended that merge.
+  entry is gone stays out, because its own process ended that merge. An owner that died while it
+  split a failed batch leaves the record in `testing` too, because the record goes only after every
+  entry has its mark. One that died later left no record: the entries say how each job goes on.
 - `landing` or `landed` with the candidate on the branch: every member not recorded yet is recorded
   as accepted (or `accepted_unverified`) and done, its checkout is removed and its entry goes. A
   checkout with a newer commit than the one that landed is kept, with a warning.
@@ -750,11 +773,12 @@ runs no tests and moves no branch:
   be written stops the queue the same way, and the next merge tries again.
 
 What `run_batch` calls: `Member::new` and `Batch::create`, `start_tests`, `start_landing`, `landed`,
-`settle` for each job after its outcome is recorded, and `close`, which puts the members back when the batch
-did not land. `start_tests` refuses a candidate that lacks a member's sealed head. `start_landing`
-refuses a member that was cancelled, closed or left the queue, or whose approval changed. A cancel
-can still arrive after it, so `Worktree::land_batch` checks for one again under the workspace lock, as
-`land_with_deliverables` does for a single job. A folder rename is refused while a record exists.
+`settle` for each job after its outcome is recorded, `split` after failed tests, and `close`, which
+puts the members back to merge alone when the batch did not land for another reason. `start_tests`
+refuses a candidate that lacks a member's sealed head. `start_landing` refuses a member that was
+cancelled, closed or left the queue, or whose approval changed. A cancel can still arrive after it,
+so `Worktree::land_batch` checks for one again under the workspace lock, as `land_with_deliverables`
+does for a single job. A folder rename is refused while a record exists.
 
 Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace
 paths it may touch, separate from `paths` (which still only names new files a job checkout may

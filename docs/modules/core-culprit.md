@@ -3,8 +3,8 @@
 ## Purpose
 
 When the merge queue's test run of a batch fails, this module says which job of the batch the
-output points to, from the failing file or test (#350 slice 6a). Today the answer only goes to the
-merge logs of the batch's jobs; nothing lands or is retried differently because of it.
+output points to, from the failing file or test (#350 slice 6a). The queue takes that job out of the
+batch and tests the others again first (slice 6b).
 
 ## How the parts fit together
 
@@ -15,7 +15,7 @@ merge logs of the batch's jobs; nothing lands or is retried differently because 
   `#[...::test]`.
 - The answer is a `Culprit`: `Member` with the job's index and what points at it, or `Unknown` with
   the reason.
-- `merge_queue.rs` calls it from `say_culprit`.
+- `merge_queue.rs` calls it from `name_culprit`.
 
 ## Order of events in the main flow
 
@@ -27,14 +27,14 @@ added that test. All failures must end at the same single job.
 
 ## What it refuses and why
 
-A wrong name would send a job back to fix a failure it did not cause, so any doubt gives
-`Unknown`: two jobs match; a failure matches no job; a command is not made of plain `cargo` steps,
+A wrong name costs a test run and puts a job behind others for a failure it did not cause, so any
+doubt gives `Unknown`: two jobs match; a failure matches no job; a command is not made of plain `cargo` steps,
 so its relative paths have no known start; it timed out, was killed or ran out of memory; a test
 program crashed; the output was cut; or the first run and the retry point to different jobs.
 Warnings are not failures and are left out.
 
 A match on a file means that the job changed the file, not that its change is the broken one. The
-caller has to test the other jobs again before it relies on the answer.
+queue therefore fails the named job only when its own test run, after the other jobs', fails.
 
 ## Example caller
 
