@@ -50,6 +50,9 @@ const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
 const QUEUE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_QUEUE_INTERVAL: Duration = Duration::from_secs(2);
+/// The most jobs of a room that run, are fixed or merge at once (#350): a merging job holds no
+/// chair, so chairs alone would let sealed jobs pile up behind the merge queue.
+const MAX_UNFINISHED: usize = 8;
 const OWED_IDS: usize = 3;
 const CANCELLED_ERROR: &str = "cancelled";
 /// How long a Gemini handoff waits for its result file before it counts as failed.
@@ -346,9 +349,14 @@ pub(crate) struct Job {
     /// The chair a job gave up to the queue when it began to wait for its merge, and when (#318).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     yielded_chair: Option<(usize, DateTime<Utc>)>,
-    /// The runner waits to run an agent for this job again: queued jobs leave it a chair.
+    /// Since when the runner waits to run an agent for this job again: its place among the jobs
+    /// that get a chair before the queued ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wants_chair_since: Option<DateTime<Utc>>,
+    /// Queued to go on with work that already counts (a send-back, a fallback agent, a conflict
+    /// resolver): [`MAX_UNFINISHED`] never holds it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    wants_chair: bool,
+    uncapped: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopping: bool,
     /// How the job's last conversation ended (#249): its round trips and why, for the vault note.
@@ -904,7 +912,8 @@ impl Job {
             chair: None,
             vacated_chairs: BTreeMap::new(),
             yielded_chair: None,
-            wants_chair: false,
+            wants_chair_since: None,
+            uncapped: false,
             stopping: false,
             stale: false,
             agent: config.agent(agent).into(),
@@ -1029,6 +1038,7 @@ impl Job {
     /// A job that only waits to merge keeps no chair from queued jobs (#318). The number is
     /// remembered, so the job can go back to it.
     fn yield_chair(&mut self) {
+        self.wants_chair_since = None;
         if let Some(chair) = self.chair.take() {
             self.vacated_chairs.insert(chair, self.started);
             self.yielded_chair = Some((chair, Utc::now()));
@@ -1038,6 +1048,20 @@ impl Job {
     /// In review or the merge queue with no chair.
     fn merges_without_chair(&self) -> bool {
         matches!(self.status, Status::Review | Status::Merging) && self.chair.is_none()
+    }
+
+    /// A live process waits for a chair to run an agent for this job again. A dead one keeps no
+    /// place.
+    fn awaits_chair(&self) -> bool {
+        self.wants_chair_since.is_some()
+            && self.merges_without_chair()
+            && same_process(self.pid, self.birth)
+    }
+
+    /// Counts towards [`MAX_UNFINISHED`]: running, in a fix round, or in or on its way to the
+    /// merge queue. A job that waits for the leader does not, so an unread review stops no work.
+    fn unfinished(&self) -> bool {
+        self.status.seated() || self.status == Status::Merging
     }
 
     /// The leader sent the job back and its revision is queued or running.
@@ -1438,7 +1462,12 @@ fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
 }
 
 fn active_phase(status: Status, phase: Option<&str>) -> Option<&str> {
-    phase.filter(|_| matches!(status, Status::Running | Status::Review | Status::Merging))
+    phase.filter(|_| {
+        matches!(
+            status,
+            Status::Queued | Status::Running | Status::Review | Status::Merging
+        )
+    })
 }
 
 impl JobSummary {
@@ -3065,18 +3094,13 @@ impl Jobs {
         let mut active_agents = HashMap::new();
         // The declared access of the jobs that hold a chair (#227).
         let mut working: Vec<(String, JobAccess)> = Vec::new();
-        // Jobs whose runner waits for a chair to run an agent again (#318).
-        let mut wanted = 0;
+        let mut unfinished = 0;
         for job in &mut jobs {
             self.refresh(job)?;
+            unfinished += usize::from(job.unfinished());
             if job.occupies_chair() {
                 occupied.extend(job.chair);
                 *active_agents.entry(job.agent.clone()).or_insert(0) += 1;
-            } else if job.wants_chair
-                && job.merges_without_chair()
-                && same_process(job.pid, job.birth)
-            {
-                wanted += 1;
             }
             // A merging job's changes are not on the room branch yet, so its files stay
             // declared although it holds no chair.
@@ -3086,6 +3110,19 @@ impl Jobs {
                 working.push((job.id.clone(), access.clone()));
             }
         }
+        // Older runners with no assigned chair still count against the room limit.
+        let running = active_agents.values().sum::<usize>();
+        // Jobs that wait to run an agent again come before the queue (#318, #350): the chair and
+        // the agent of each one that could start are kept for it.
+        let wanted = self
+            .ready_waiters(
+                &jobs,
+                Self::chair_waiters(&jobs),
+                &mut active_agents,
+                settings,
+                caps,
+            )?
+            .len();
 
         let mut queue: Vec<_> = jobs
             .iter_mut()
@@ -3096,8 +3133,6 @@ impl Jobs {
         });
         let mut free = (1..=capacity).filter(|chair| !occupied.contains(chair));
         let mut chair = free.next();
-        // Older runners with no assigned chair still count against the room limit.
-        let running = active_agents.values().sum::<usize>();
         let mut remaining = capacity.saturating_sub(running + wanted);
         // Memory admission (comms C12): below `[room] min_free_mem` no further chair is taken,
         // but a room with nothing running still starts one job, so the queue never stalls on
@@ -3135,6 +3170,19 @@ impl Jobs {
             } else if job.file_wait.take().is_some() {
                 self.save(job)?;
             }
+            // So is the cap, which status shows as the job's phase.
+            let phase = (unfinished >= MAX_UNFINISHED && !job.uncapped).then(|| {
+                format!("at the cap of {MAX_UNFINISHED} unfinished jobs; starts when one ends")
+            });
+            let capped = phase.is_some();
+            if job.phase != phase {
+                job.phase = phase;
+                self.save(job)?;
+            }
+            if capped {
+                // It keeps no turn on its files: only jobs the cap never holds can start now.
+                continue;
+            }
             let Some(seat) = chair.filter(|_| remaining > 0) else {
                 remember_ahead(&mut ahead, job);
                 continue;
@@ -3165,9 +3213,56 @@ impl Jobs {
             *active += 1;
             remaining -= 1;
             busy += 1;
+            unfinished += 1;
             chair = free.next();
         }
         Ok(())
+    }
+
+    /// The jobs whose runner waits for a chair to run an agent again, longest wait first.
+    fn chair_waiters(jobs: &[Job]) -> Vec<&Job> {
+        let mut waiting: Vec<_> = jobs.iter().filter(|job| job.awaits_chair()).collect();
+        waiting.sort_unstable_by(|left, right| {
+            (left.wants_chair_since, &left.id).cmp(&(right.wants_chair_since, &right.id))
+        });
+        waiting
+    }
+
+    /// The jobs of `waiting`, in order, that only lack a chair, each added to `active` (the jobs
+    /// per agent). One held back by its agent or by the files of a running job is left out, so it
+    /// keeps no chair from the others. Sealed work of a merging job holds nobody back here: two
+    /// merging jobs would wait for each other.
+    fn ready_waiters<'a>(
+        &self,
+        jobs: &'a [Job],
+        waiting: Vec<&'a Job>,
+        active: &mut HashMap<String, usize>,
+        settings: &Settings,
+        caps: &BTreeMap<String, usize>,
+    ) -> Result<Vec<&'a Job>> {
+        let mut working: Vec<&JobAccess> = jobs
+            .iter()
+            .filter(|job| job.status == Status::Running || job.stopping)
+            .filter_map(|job| job.access.as_ref())
+            .collect();
+        let mut ready = Vec::new();
+        for job in waiting {
+            let held = job.access.as_ref().is_some_and(|access| {
+                working
+                    .iter()
+                    .any(|other| access.conflicts(other).is_some())
+            });
+            let active = active.entry(job.agent.clone()).or_default();
+            if held || !self.agent_available_with(&job.agent, *active, false, settings, caps)? {
+                continue;
+            }
+            *active += 1;
+            if let Some(access) = &job.access {
+                working.push(access);
+            }
+            ready.push(job);
+        }
+        Ok(ready)
     }
 
     /// Waits until the job holds a chair, however long that takes: queued time never counts
@@ -3207,7 +3302,7 @@ impl Jobs {
     /// then saves it with the changes `seated` makes. The job stays in `status` meanwhile, so a
     /// wait that fails loses nothing. The wait has no time limit (#349): it ends when the job
     /// leaves `status` (cancelled, dismissed) or this process is told to stop, and the
-    /// `wants_chair` of a waiter that died holds no chair back.
+    /// `wants_chair_since` of a waiter that died holds no chair back.
     fn take_chair<T>(
         &self,
         id: &str,
@@ -3216,14 +3311,20 @@ impl Jobs {
     ) -> Result<T> {
         let mut interval = QUEUE_INTERVAL;
         let mut seated = Some(seated);
+        let mut waits = false;
         let mut attempt = || -> Result<Option<T>> {
             check_cancelled()?;
             let _lock = self.lock()?;
             let mut job = self.read(id)?;
             ensure!(job.status == status, "job {id} no longer waits for a chair");
+            if !waits {
+                // The place in line of an earlier wait, whose process died, is not this one's.
+                job.wants_chair_since = None;
+            }
             let Some(chair) = self.free_chair_for(&job)? else {
-                if !job.wants_chair {
-                    job.wants_chair = true;
+                if !waits {
+                    waits = true;
+                    job.wants_chair_since = Some(Utc::now());
                     job.pid = process::id();
                     job.birth = process_birth(job.pid);
                     if status == Status::Merging {
@@ -3235,7 +3336,7 @@ impl Jobs {
             };
             job.chair = Some(chair);
             job.yielded_chair = None;
-            job.wants_chair = false;
+            job.wants_chair_since = None;
             let value = seated.take().context("job was already seated")?(&mut job)?;
             self.save(&job)?;
             Ok(Some(value))
@@ -3251,14 +3352,14 @@ impl Jobs {
         };
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        if job.wants_chair {
-            job.wants_chair = false;
+        if job.wants_chair_since.take().is_some() {
             self.save(&job)?;
         }
         Err(error)
     }
 
-    /// The chair `job` can run in now, if any. The caller holds the jobs lock.
+    /// The chair `job` can run in now, if any, after the jobs that have waited longer for one.
+    /// The caller holds the jobs lock.
     fn free_chair_for(&self, job: &Job) -> Result<Option<usize>> {
         if job.chair.is_some() {
             return Ok(job.chair);
@@ -3271,19 +3372,34 @@ impl Jobs {
         } else {
             Some(registry::lock_chairs()?)
         };
+        let mut others = self.records()?;
+        others.retain(|other| other.id != job.id);
+        let mut occupied = HashSet::new();
+        let mut active = HashMap::new();
+        for other in &mut others {
+            self.refresh(other)?;
+            if other.occupies_chair() {
+                occupied.extend(other.chair);
+                *active.entry(other.agent.clone()).or_insert(0) += 1;
+            }
+        }
+        // A job that does not wait yet goes behind all that do.
+        let mut waiting = Self::chair_waiters(&others);
+        waiting.retain(|other| {
+            job.wants_chair_since.is_none()
+                || (other.wants_chair_since, &other.id) < (job.wants_chair_since, &job.id)
+        });
+        waiting.push(job);
+        let ready = self.ready_waiters(&others, waiting, &mut active, &settings, &caps)?;
+        let free = (1..=RoomPolicy::load(room)?.chairs)
+            .filter(|chair| !occupied.contains(chair))
+            .count();
+        if ready.last().is_none_or(|last| last.id != job.id) || free < ready.len() {
+            return Ok(None);
+        }
         let mut preferred = job.clone();
         preferred.chair = job.yielded_chair.map(|(chair, _)| chair);
-        let Some(chair) = self.retry_chair(&preferred)? else {
-            return Ok(None);
-        };
-        let active = self
-            .records()?
-            .iter()
-            .filter(|other| other.agent == job.agent && other.occupies_chair())
-            .count();
-        Ok(self
-            .agent_available_with(&job.agent, active, false, &settings, &caps)?
-            .then_some(chair))
+        self.retry_chair(&preferred)
     }
 
     /// Seats a merging job before its conflict is resolved: the resolver borrows the chair.
@@ -3378,7 +3494,8 @@ impl Jobs {
             chair: None,
             vacated_chairs: BTreeMap::new(),
             yielded_chair: None,
-            wants_chair: false,
+            wants_chair_since: None,
+            uncapped: false,
             stopping: false,
             stale: false,
             agent: "agy".into(),
@@ -3639,6 +3756,9 @@ impl Jobs {
         if let Some(access) = &job.access {
             receipt["access"] = json!(access);
         }
+        if let Some(phase) = job.phase() {
+            receipt["phase"] = phase.into();
+        }
         Ok(receipt)
     }
 
@@ -3759,6 +3879,8 @@ impl Jobs {
             }
             let mut job = Job::queued(id.clone(), agent, config, task, process::id());
             Self::apply_submission(&mut job, submission, link.as_ref());
+            // The merge queue waits for a resolver, so the jobs behind it could never make room.
+            job.uncapped = holder.is_some();
             let lent = match holder {
                 Some(holder) => self
                     .lend_chair(holder, &mut job)
@@ -4535,6 +4657,7 @@ impl Jobs {
                     job.vacated_chairs.insert(chair, job.started);
                 }
                 job.status = Status::Queued;
+                job.uncapped = true;
                 job.started = Utc::now();
             }
         }
@@ -6455,6 +6578,8 @@ impl Jobs {
         let mut verdict = review_verdict(ReviewAction::SentBack, note)?;
         let _lock = self.lock()?;
         let mut job = self.revisable_job(selector)?;
+        job.wants_chair_since = None;
+        job.uncapped = true;
         let chair = self.free_chair_for(&job)?;
         verdict.log_offset = fs::metadata(self.path(&job.id, "log")?)
             .ok()
@@ -6469,7 +6594,6 @@ impl Jobs {
         };
         job.chair = chair;
         job.yielded_chair = None;
-        job.wants_chair = false;
         job.finished = None;
         job.plan = None;
         job.phase = None;
@@ -9526,7 +9650,7 @@ mod tests {
             let wait = scope.spawn(move || {
                 waiter.take_chair("merger", Status::Merging, |_| Ok(()))
             });
-            while !jobs.read("merger")?.wants_chair {
+            while jobs.read("merger")?.wants_chair_since.is_none() {
                 assert!(!wait.is_finished(), "the wait ended without a chair");
                 thread::sleep(Duration::from_millis(10));
             }
@@ -9537,7 +9661,7 @@ mod tests {
             wait.join().expect("waiter panicked")
         })?;
         assert_eq!(jobs.read("merger")?.chair, Some(1));
-        assert!(!jobs.read("merger")?.wants_chair);
+        assert!(jobs.read("merger")?.wants_chair_since.is_none());
 
         // Given up again, the chair goes to the queue, and back to the job once it is free.
         jobs.unseat_resolver("merger")?;
@@ -9554,6 +9678,160 @@ mod tests {
         jobs.enter_merge("alone")?;
         jobs.finish_merge("alone", true, None)?;
         assert_eq!(jobs.read("alone")?.chair, Some(1));
+        Ok(())
+    }
+
+    /// A job out of the merge queue whose live process has waited `seconds` for a chair.
+    fn waits_to_fix(jobs: &Jobs, id: &str, agent: &str, seconds: i64) -> Result<()> {
+        let mut job = Job::running(id.into(), agent, &Config::default(), "", process::id());
+        job.status = Status::Merging;
+        job.phase = Some("waiting for a chair".into());
+        job.wants_chair_since = Some(Utc::now() - chrono::TimeDelta::seconds(seconds));
+        jobs.save(&job)
+    }
+
+    #[test]
+    fn a_fix_round_passes_queued_calls_and_fix_rounds_keep_their_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 1\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let schedule =
+            || jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default());
+        let chair = |id: &str| jobs.free_chair_for(&jobs.read(id)?);
+        waits_to_fix(&jobs, "second", "codex", 10)?;
+        waits_to_fix(&jobs, "first", "opencode", 20)?;
+        queue(&jobs, "new", "claude", &Config::default())?;
+
+        // The chair is free, and only the fix round that waited longest may take it.
+        schedule()?;
+        assert_eq!(jobs.read("new")?.status, Status::Queued);
+        assert_eq!(chair("second")?, None);
+        assert_eq!(chair("first")?, Some(1));
+
+        // One that its agent's lock holds back lets the next one go.
+        let agent_lock = File::create(room.path().join(".opencode.lock"))?;
+        agent_lock.lock_file()?;
+        assert_eq!(chair("first")?, None);
+        assert_eq!(chair("second")?, Some(1));
+        agent_lock.unlock_file()?;
+        assert_eq!(chair("second")?, None);
+
+        // A dead process loses its place.
+        let mut dead = jobs.read("first")?;
+        dead.pid = u32::MAX - 1;
+        dead.birth = Some(1);
+        jobs.save(&dead)?;
+        schedule()?;
+        assert_eq!(jobs.read("first")?.status, Status::Blocked);
+        assert_eq!(jobs.read("new")?.status, Status::Queued);
+        jobs.begin_fix("second", Rounds::default())?;
+        schedule()?;
+        let second = jobs.read("second")?;
+        assert_eq!((second.status, second.chair), (Status::Running, Some(1)));
+        assert!(second.wants_chair_since.is_none());
+        assert_eq!(jobs.read("new")?.status, Status::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn a_fix_round_that_waits_for_files_keeps_no_chair_from_others() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 2\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let schedule =
+            || jobs.schedule_with(2, &Settings::default(), &BTreeMap::new(), Memory::default());
+        seated(&jobs, "editor", 1)?;
+        waits_to_fix(&jobs, "fix", "opencode", 20)?;
+        for id in ["editor", "fix"] {
+            let mut job = jobs.read(id)?;
+            job.access = Some(JobAccess {
+                edit: vec!["a.rs".into()],
+                ..JobAccess::default()
+            });
+            jobs.save(&job)?;
+        }
+        queue(&jobs, "new", "claude", &Config::default())?;
+        assert_eq!(jobs.free_chair_for(&jobs.read("fix")?)?, None);
+        schedule()?;
+        assert_eq!(jobs.read("new")?.chair, Some(2));
+
+        // The files are free again: the next chair is the fix round's.
+        jobs.finish("editor", Ok(json!({"text": "done"})))?;
+        queue(&jobs, "later", "claude", &Config::default())?;
+        schedule()?;
+        assert_eq!(jobs.read("later")?.status, Status::Queued);
+        assert_eq!(jobs.free_chair_for(&jobs.read("fix")?)?, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_call_waits_at_the_cap_of_unfinished_jobs_until_one_ends() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 2\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let schedule =
+            || jobs.schedule_with(2, &Settings::default(), &BTreeMap::new(), Memory::default());
+        for n in 1..MAX_UNFINISHED {
+            let id = format!("merge{n}");
+            seated(&jobs, &id, 1)?;
+            jobs.enter_merge(&id)?;
+        }
+        // Jobs that wait for the leader or have ended do not count.
+        for (id, status) in [
+            ("review", Status::Review),
+            ("blocked", Status::Blocked),
+            ("done", Status::Done),
+        ] {
+            let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+            job.status = status;
+            jobs.save(&job)?;
+        }
+        queue(&jobs, "eighth", "opencode", &Config::default())?;
+        schedule()?;
+        assert_eq!(jobs.read("eighth")?.chair, Some(1));
+
+        // Chair 2 is free, but the room is at the cap, and both status views say so.
+        queue(&jobs, "new", "opencode", &Config::default())?;
+        schedule()?;
+        let new = jobs.read("new")?;
+        assert_eq!(new.status, Status::Queued);
+        let reason = new.phase().context("the cap is not shown")?.to_owned();
+        assert!(reason.contains("cap of 8 unfinished jobs"), "{reason}");
+        assert_eq!(jobs.status(Some("id new"))?["phase"], reason);
+        let overview = jobs.overview()?;
+        let shown = overview.iter().find(|job| job["id"] == "new");
+        assert_eq!(shown.context("new is not listed")?["phase"], reason);
+
+        // A send-back passes the cap.
+        let mut sent_back = Job::queued(
+            "sentback".into(),
+            "opencode",
+            &Config::default(),
+            "",
+            process::id(),
+        );
+        sent_back.uncapped = true;
+        jobs.save(&sent_back)?;
+        schedule()?;
+        assert_eq!(jobs.read("sentback")?.chair, Some(2));
+        jobs.finish("sentback", Ok(json!({"text": "done"})))?;
+
+        // So does a fix round. The new call starts when that job has ended.
+        jobs.begin_fix("merge1", Rounds::default())?;
+        assert_eq!(jobs.read("merge1")?.chair, Some(2));
+        schedule()?;
+        assert_eq!(jobs.read("new")?.phase(), Some(reason.as_str()));
+        jobs.finish("merge1", Ok(json!({"text": "done"})))?;
+        schedule()?;
+        let new = jobs.read("new")?;
+        assert_eq!((new.status, new.chair), (Status::Running, Some(2)));
+        assert_eq!(new.phase(), None);
         Ok(())
     }
 

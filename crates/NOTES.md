@@ -502,6 +502,8 @@ checkout.
 
 `[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. A merging job holds no chair, so the queue first waits for one (queued jobs leave it the next free one), lends it to the resolver and frees it again. No chair wait has a time limit (#349): a queued job, a conflict resolution and a send-back wait until a chair is free, the job is cancelled or the process is stopped. Queued time is not elapsed time, never counts against an estimate or limit and records no overrun; a queued job whose process died is marked failed.
 
+At most eight jobs of a room are unfinished at once (`MAX_UNFINISHED` in `jobs.rs`, #350), because a merging job holds no chair. Running, fixing and merging jobs count, also while they wait for the merge queue or a chair to fix; jobs in leader review, blocked, parked or finished do not. At the cap a new call stays queued even with a free chair, with the reason as its `phase` in `room_status` and `job_status`, and starts when the count drops. The cap never holds a fix round, an approved review, a send-back, a job that moves to a fallback agent or a conflict resolver (`uncapped` on the queued record), so the count can pass eight for a while.
+
 `[merge] max_parallel_gates` (`crates/roomia-core/src/call_policy.rs`, `crates/roomia-core/src/merge_queue.rs`) limits how many test gates run at once, counting the integration checkout. It defaults to 2 and refuses 0 (must be at least 1); when that many gates are already running, `hold_gate_slot` waits in phase `waiting for a gate slot`. `[merge] gate_test_threads` (`crates/roomia-core/src/test_runner.rs`) is an optional integer (at least 1, unset by default); when set, gate check commands receive `RUST_TEST_THREADS=N` and `CARGO_BUILD_JOBS=N` unless the command environment already sets them.
 
 Set `worktrees = false` under `[workspace]` in `room.toml` to turn this off for a room; writing
@@ -557,8 +559,10 @@ on. Two failures in a row give a digest: per failing command its line, then per 
 `Diff in`, each with at most `error_lines` lines, at most 10 failures and 1500 characters.
 The merge attempt is discarded and roomia resumes the agent's session with the digest
 (`process_and_fix` in `merge_queue.rs`, `fix_failed_merge` and `fix_round` in `adapter.rs`). The
-job has left the queue by then: `Jobs::begin_fix` waits for a chair the normal way, without a time
-limit, the agent works in the job's checkout, and `enter_merge` frees the chair and puts the job at
+job has left the queue by then: `Jobs::begin_fix` waits for a chair without a time
+limit and gets the next free one before any queued call (`wants_chair_since` on the job record,
+longest wait first; a dead process keeps no place). A waiter whose agent is busy, or whose declared
+files a running job holds, keeps no chair from the others (`Jobs::ready_waiters`). The agent works in the job's checkout, and `enter_merge` frees the chair and puts the job at
 the back of the queue. A call, an approved review, `roomia merge retry` and `merge salvage` all go
 through it (the last three by `merge_queue::land`); the recovery of a dead process's entry does
 not. The counts live on the job record (`fix_rounds`, `check::Rounds`), so the limits hold across
