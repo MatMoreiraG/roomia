@@ -531,6 +531,15 @@ pub(crate) struct Job {
     /// Shell commands the agent ran outside `expected_shell`, where the adapter sees them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shell_deviations: Option<crate::expected_shell::ShellDeviations>,
+    /// The shell commands of the agent's last turn were seen; a fix round starts it over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shell_seen: bool,
+    /// The sealed commit of the newest fix round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fix_head: Option<String>,
+    /// Why the job waits, or last waited, for leader review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_reason: Option<String>,
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation: Option<Conversation>,
@@ -983,6 +992,9 @@ impl Job {
             role_downgraded: None,
             shell_undeclared: None,
             shell_deviations: None,
+            shell_seen: false,
+            fix_head: None,
+            review_reason: None,
             conversation: None,
             conversation_end: None,
         }
@@ -3565,6 +3577,9 @@ impl Jobs {
             role_downgraded: None,
             shell_undeclared: None,
             shell_deviations: None,
+            shell_seen: false,
+            fix_head: None,
+            review_reason: None,
             conversation: None,
             conversation_end: None,
         })?;
@@ -4777,19 +4792,20 @@ impl Jobs {
         ))
     }
 
-    /// Compares the shell commands the adapter saw with the job's `expected_shell` and keeps
-    /// the ones outside it (#247). Only for a job with a list; record only, never a refusal.
+    /// Notes that the adapter saw the turn's shell commands, and keeps the ones outside the
+    /// job's `expected_shell` (#247). Only a job with a list is compared; record only, never a
+    /// refusal.
     pub(crate) fn record_shell_commands(&self, id: &str, ran: &[String]) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        let Some(found) = crate::expected_shell::deviations(&job.expected_shell, ran)
+        job.shell_seen = true;
+        if let Some(found) = crate::expected_shell::deviations(&job.expected_shell, ran)
             .filter(|_| !job.expected_shell.is_empty())
-        else {
-            return Ok(());
-        };
-        match &mut job.shell_deviations {
-            Some(existing) => existing.merge(found),
-            None => job.shell_deviations = Some(found),
+        {
+            match &mut job.shell_deviations {
+                Some(existing) => existing.merge(found),
+                None => job.shell_deviations = Some(found),
+            }
         }
         self.save(&job)
     }
@@ -5872,6 +5888,9 @@ impl Jobs {
                     let review = job.reviews.last().context("missing review request")?;
                     result["merge"] = json!({"state": "waiting_for_review", "head": review.commit});
                     result["warning"] = format!("Waiting for leader review. {REVIEW_HINT}").into();
+                    if let Some(reason) = &job.review_reason {
+                        result["review_reason"] = reason.as_str().into();
+                    }
                     if let Some(result) = result.as_object_mut() {
                         result.remove("worktree_merge_blocked");
                     }
@@ -6059,8 +6078,9 @@ impl Jobs {
         Ok(())
     }
 
-    /// Whether `job` still needs leader review before it enters the merge queue.
-    fn needs_leader_review(&self, job: &Job, head: Option<&str>) -> bool {
+    /// Whether `job` may still wait for leader review, so it has not entered the merge queue
+    /// yet. [`Jobs::review_reason`] decides once its commit is sealed.
+    fn may_wait_for_review(&self, job: &Job, head: Option<&str>) -> bool {
         let approved = job.reviews.last().is_some_and(|review| {
             head.is_none_or(|head| review.commit == head)
                 && review
@@ -6076,7 +6096,113 @@ impl Jobs {
                 .0
                 .parent()
                 .and_then(|room| RoomPolicy::load(room).ok())
-                .is_some_and(|policy| policy.merge.review == ReviewMode::Leader)
+                .is_some_and(|policy| policy.merge.review != ReviewMode::None)
+    }
+
+    /// The one place that decides whether a sealed job waits for leader review before the merge
+    /// queue, and why, in one short line. `from` is the room head a conflict was resolved on;
+    /// without it the job's changes are read from its starting commit.
+    fn review_reason(
+        &self,
+        job: &Job,
+        pending: &PendingMerge,
+        from: Option<&str>,
+    ) -> Result<Option<String>> {
+        let room = self.0.parent().context("missing room")?;
+        let mode = RoomPolicy::load(room)?.merge.review;
+        let worktree = &pending.worktree;
+        let shown = |files: &[PathBuf]| {
+            let names = files.iter().map(|file| file.display().to_string());
+            first_few(names, files.len())
+        };
+        if let Some(review) = job.reviews.last() {
+            let approved = review
+                .verdict
+                .as_ref()
+                .is_some_and(|verdict| verdict.action == ReviewAction::Approved);
+            if !approved {
+                return Ok(Some(
+                    "it already has a review, and a send-back stays in review".into(),
+                ));
+            }
+            if review.commit == pending.head {
+                return Ok(None);
+            }
+            if mode == ReviewMode::Leader && job.fix_head.as_ref() == Some(&pending.head) {
+                let changed = worktree.paths_between(&review.commit, &pending.head)?;
+                let mut outside = worktree.undeclared(&job.paths, changed);
+                outside.extend(worktree.left_out_files(&job.paths)?);
+                return Ok((!outside.is_empty()).then(|| {
+                    format!(
+                        "after the approval a fix round changed, outside the declaration: {}",
+                        shown(&outside)
+                    )
+                }));
+            }
+            return Ok(Some("the commit changed after the approval".into()));
+        }
+        if mode == ReviewMode::None {
+            return Ok(None);
+        }
+        let from = from.unwrap_or_else(|| worktree.review_base());
+        let changed = worktree.paths_between(from, &pending.head)?;
+        if mode == ReviewMode::Always {
+            return Ok((!changed.is_empty()).then(|| "review is set to always".into()));
+        }
+        let left_out = worktree.left_out_files(&job.paths)?;
+        if changed.is_empty() && left_out.is_empty() {
+            return Ok(None);
+        }
+        if job.paths.is_empty() && job.access.as_ref().is_none_or(JobAccess::is_empty) {
+            return Ok(Some("no declared files to compare its changes with".into()));
+        }
+        let mut outside = worktree.undeclared(&job.paths, changed);
+        outside.extend(left_out);
+        if !outside.is_empty() {
+            return Ok(Some(format!(
+                "changed outside the declaration: {}",
+                shown(&outside)
+            )));
+        }
+        if let Some(found) = job
+            .shell_deviations
+            .as_ref()
+            .filter(|found| found.count > 0)
+        {
+            return Ok(Some(format!(
+                "ran commands outside expected_shell: {}",
+                first_few(found.commands.iter().cloned(), found.count)
+            )));
+        }
+        // Only these two roles have no shell; a job without a recorded role may have had one.
+        if matches!(job.role.as_deref(), Some("intern" | "junior")) {
+            return Ok(None);
+        }
+        Ok(if job.shell_free.is_some() {
+            Some("shell_free: roomia cannot tell what its shell ran".into())
+        } else if job.expected_shell.is_empty() {
+            Some("it had a shell and no expected_shell list to compare with".into())
+        } else if !job.shell_seen {
+            Some(format!(
+                "it had a shell and roomia did not see its commands ({})",
+                job.agent
+            ))
+        } else {
+            None
+        })
+    }
+
+    pub(crate) fn review_reason_of(&self, id: &str) -> Option<String> {
+        self.read(id).ok()?.review_reason
+    }
+
+    /// Keeps the sealed commit of a fix round: after an approval, only what a fix round changed
+    /// outside the declaration brings the job back to review.
+    pub(crate) fn note_fix_head(&self, id: &str, head: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.fix_head = Some(head.into());
+        self.save(&job)
     }
 
     /// Moves the job into the merge queue and frees its chair for queued jobs (#318).
@@ -6093,7 +6219,7 @@ impl Jobs {
         job.status = Status::Merging;
         job.phase = Some("queued".into());
         job.merge_started = Some(now);
-        if !self.needs_leader_review(&job, None) {
+        if !self.may_wait_for_review(&job, None) {
             job.stages.record_entered_merge_queue(now);
         }
         job.yield_chair();
@@ -6157,6 +6283,7 @@ impl Jobs {
                 result.remove("check");
             }
             job.merge = None;
+            job.shell_seen = false;
             finish_merge_timing_at(job, Utc::now());
             job.finished = None;
             job.status = Status::Running;
@@ -6271,15 +6398,9 @@ impl Jobs {
     ) -> Result<bool> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        if job.reviews.last().is_some_and(|review| {
-            review.commit == pending.head
-                && review
-                    .verdict
-                    .as_ref()
-                    .is_some_and(|verdict| verdict.action == ReviewAction::Approved)
-        }) {
+        let Some(reason) = self.review_reason(&job, pending, base)? else {
             return Ok(false);
-        }
+        };
         ensure!(
             matches!(job.status, Status::Merging | Status::Review)
                 || (job.status == Status::Blocked
@@ -6288,6 +6409,7 @@ impl Jobs {
             job.label()
         );
         if job.status != Status::Review {
+            job.review_reason = Some(reason);
             self.open_review(&mut job, pending, base)?;
         }
         Ok(true)
@@ -6886,7 +7008,7 @@ impl Jobs {
         job.phase = Some("queued".into());
         // The checkout may have been fixed by hand since the agent stopped.
         job.provisional = None;
-        if !self.needs_leader_review(&job, Some(&pending.head)) {
+        if !self.may_wait_for_review(&job, Some(&pending.head)) {
             job.stages.record_entered_merge_queue(now);
         }
         job.pid = process::id();
@@ -7379,6 +7501,11 @@ impl Jobs {
         if let Some(review) = job.reviews.last() {
             view["review"] = json!({"commit": review.commit, "verdict": review.verdict});
         }
+        if job.status == Status::Review
+            && let Some(reason) = &job.review_reason
+        {
+            view["review_reason"] = reason.as_str().into();
+        }
         if !job.warnings.is_empty() {
             view["warnings"] = json!(job.warnings);
         }
@@ -7399,6 +7526,21 @@ impl Jobs {
         }
         add_stop_facts(&mut view, job);
         Ok(view)
+    }
+}
+
+/// The first three of `total` items on one short line, and how many more there are.
+fn first_few(items: impl Iterator<Item = String>, total: usize) -> String {
+    let shown: Vec<String> = items
+        .take(3)
+        .map(|item| {
+            let line = item.split_whitespace().collect::<Vec<_>>().join(" ");
+            line.chars().take(60).collect()
+        })
+        .collect();
+    match total.saturating_sub(shown.len()) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
     }
 }
 
@@ -12398,6 +12540,242 @@ mod tests {
         fs::write(worktree.path.join("seed.txt"), body)?;
         let head = worktree.seal(id, &[])?;
         Ok(PendingMerge::new(worktree, head))
+    }
+
+    /// A junior job that declared `seed.txt`, changed by `setup`, in the merge queue with a
+    /// checkout that wrote `files`.
+    fn sealed_job(
+        room: &Room,
+        id: &str,
+        files: &[&str],
+        setup: fn(&mut Job),
+    ) -> Result<PendingMerge> {
+        let jobs = Jobs::new(room);
+        seated(&jobs, id, 1)?;
+        let mut job = jobs.read(id)?;
+        job.role = Some("junior".into());
+        job.access = Some(JobAccess {
+            edit: vec!["seed.txt".into()],
+            ..JobAccess::default()
+        });
+        setup(&mut job);
+        jobs.save(&job)?;
+        jobs.enter_merge(id)?;
+        let worktree = crate::workspace::Worktree::create(room, id)?;
+        for file in files {
+            let path = worktree.path.join(file);
+            fs::create_dir_all(path.parent().context("parent")?)?;
+            fs::write(path, "changed\n")?;
+        }
+        let head = worktree.seal(id, &job.paths)?;
+        Ok(PendingMerge::new(worktree, head))
+    }
+
+    /// Why the job waits for review, or `None` when it goes to the queue.
+    fn waits(jobs: &Jobs, id: &str, pending: &PendingMerge) -> Result<Option<String>> {
+        Ok(jobs
+            .request_merge_review(id, pending, None)?
+            .then(|| jobs.review_reason_of(id).unwrap_or_default()))
+    }
+
+    fn senior(job: &mut Job) {
+        job.role = Some("senior".into());
+        job.expected_shell = vec!["cargo fmt*".into()];
+    }
+
+    #[test]
+    fn a_job_waits_for_review_only_when_it_left_what_it_declared() -> Result<()> {
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            fn(&mut Job),
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        // ID, files written, what the job declared, a command it ran, why it waits.
+        let cases: [Case; 11] = [
+            ("inside", &["seed.txt"], |_| {}, None, None),
+            (
+                "deliver",
+                &["seed.txt", "deliverables/report.md"],
+                |_| {},
+                None,
+                None,
+            ),
+            ("idle", &[], |job| job.access = None, None, None),
+            (
+                "tracked",
+                &[".gitignore"],
+                |_| {},
+                None,
+                Some("outside the declaration: .gitignore"),
+            ),
+            (
+                "leftover",
+                &["extra.txt"],
+                |_| {},
+                None,
+                Some("outside the declaration: extra.txt"),
+            ),
+            (
+                "bare",
+                &["seed.txt"],
+                |job| job.access = None,
+                None,
+                Some("no declared files"),
+            ),
+            (
+                "folder",
+                &["src/new.rs"],
+                |job| {
+                    job.access = None;
+                    job.paths = vec!["src/".into()];
+                },
+                None,
+                None,
+            ),
+            (
+                "listed",
+                &["seed.txt"],
+                senior,
+                Some("cargo fmt --all"),
+                None,
+            ),
+            (
+                "strayed",
+                &["seed.txt"],
+                senior,
+                Some("rm -rf target"),
+                Some("outside expected_shell: rm -rf target"),
+            ),
+            (
+                "unseen",
+                &["seed.txt"],
+                senior,
+                None,
+                Some("did not see its commands (codex)"),
+            ),
+            (
+                "free",
+                &["seed.txt"],
+                |job| {
+                    job.role = Some("senior".into());
+                    job.shell_free = Some("bisect a failure".into());
+                },
+                Some("git log"),
+                Some("shell_free"),
+            ),
+        ];
+        for (id, files, setup, command, why) in cases {
+            let pending = sealed_job(&room, id, files, setup)?;
+            if let Some(command) = command {
+                jobs.record_shell_commands(id, &[command.into()])?;
+            }
+            let found = waits(&jobs, id, &pending)?;
+            match why {
+                Some(why) => assert!(
+                    found.as_deref().is_some_and(|found| found.contains(why)),
+                    "{id}: {found:?}"
+                ),
+                None => assert_eq!(found, None, "{id}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_that_stayed_inside_lands_without_review() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(room.path().parent().context("project")?, true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+
+        let pending = sealed_job(&room, "inside", &["seed.txt"], |_| {})?;
+        let outcome = crate::merge_queue::process(&room, &jobs, "inside", pending);
+
+        assert!(outcome.state.landed(), "{outcome:?}");
+        let job = jobs.read("inside")?;
+        assert!(job.reviews.is_empty());
+        assert!(job.stages.entered_merge_queue.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn review_mode_and_an_approval_decide_the_rest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let review = |mode: &str| -> Result<()> {
+            let path = room.path().join("room.toml");
+            let mut table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+            table
+                .entry("merge")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .context("[merge] is a table")?
+                .insert("review".into(), mode.into());
+            fs::write(path, toml::to_string(&table)?)?;
+            Ok(())
+        };
+        // Approves the job's first review and returns the checkout.
+        let approve = |id: &str| -> Result<PendingMerge> {
+            let pending = sealed_job(&room, id, &[".gitignore"], |_| {})?;
+            assert!(waits(&jobs, id, &pending)?.is_some());
+            let receipt = jobs.review_diff(&room, id)?["receipt"]
+                .as_str()
+                .context("receipt")?
+                .to_owned();
+            let (_, pending, _) = jobs.approve_review(&room, id, &receipt, "looks good")?;
+            assert_eq!(waits(&jobs, id, &pending)?, None);
+            Ok(pending)
+        };
+        let commit = |id: &str, pending: &mut PendingMerge, file: &str| -> Result<()> {
+            fs::write(pending.worktree.path.join(file), "again\n")?;
+            pending.head = pending.worktree.seal(id, &[])?;
+            Ok(())
+        };
+
+        review("none")?;
+        let pending = sealed_job(&room, "off", &["seed.txt"], |job| job.access = None)?;
+        assert_eq!(waits(&jobs, "off", &pending)?, None);
+        review("always")?;
+        let pending = sealed_job(&room, "all", &["seed.txt"], |_| {})?;
+        assert_eq!(
+            waits(&jobs, "all", &pending)?.as_deref(),
+            Some("review is set to always")
+        );
+        review("leader")?;
+
+        let mut pending = approve("edited")?;
+        commit("edited", &mut pending, "seed.txt")?;
+        assert_eq!(
+            waits(&jobs, "edited", &pending)?.as_deref(),
+            Some("the commit changed after the approval")
+        );
+
+        let mut pending = approve("fixed")?;
+        commit("fixed", &mut pending, "seed.txt")?;
+        jobs.note_fix_head("fixed", &pending.head)?;
+        assert_eq!(waits(&jobs, "fixed", &pending)?, None);
+        commit("fixed", &mut pending, ".gitignore")?;
+        jobs.note_fix_head("fixed", &pending.head)?;
+        let why = waits(&jobs, "fixed", &pending)?.context("a review")?;
+        assert!(why.contains("fix round"), "{why}");
+        assert!(why.contains(".gitignore"), "{why}");
+        assert_eq!(jobs.view(&jobs.read("fixed")?, 100)?["review_reason"], why);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_list_of_names_stays_on_one_short_line() {
+        let names = ["a", "b\nc", "d", "e", "f"].map(str::to_owned);
+        assert_eq!(first_few(names.into_iter(), 5), "a, b c, d and 2 more");
     }
 
     #[test]

@@ -7,8 +7,8 @@
 //! - `senior` is a junior with a shell: it builds and tests inside its copy.
 //!
 //! No called role commits, pushes or lands: roomia commits the job's diff, the merge queue tests
-//! and lands it, and the leader reviews. The leader is not one of these roles and keeps the
-//! user's own CLI permissions.
+//! and lands it, and the leader reviews a job that left what it declared (`[merge] review`). The
+//! leader is not one of these roles and keeps the user's own CLI permissions.
 //!
 //! Each agent has one setting, its highest role (`role` in routing.toml, the ceiling). A call may
 //! ask for a role above it: the leader's call waits while the user approves or denies it in the

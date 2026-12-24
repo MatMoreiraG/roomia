@@ -1570,6 +1570,11 @@ impl Worktree {
     /// Paths the job changed since it started, read in the job's own checkout, where a sealed
     /// head exists before the merge queue imports it into the project.
     pub(crate) fn sealed_paths(&self, head: &str) -> Result<Vec<PathBuf>> {
+        self.paths_between(&self.base, head)
+    }
+
+    /// Paths changed from `from` to `head`, read in the job's own checkout.
+    pub(crate) fn paths_between(&self, from: &str, head: &str) -> Result<Vec<PathBuf>> {
         let output = worktree_git(
             &self.path,
             [
@@ -1578,11 +1583,26 @@ impl Worktree {
                 "-z",
                 "--no-renames",
                 "--name-only",
-                &self.base,
+                from,
                 head,
             ],
         )?;
         Ok(nul_paths(&output.stdout))
+    }
+
+    /// Those of `files` that neither `paths` nor the job's declared `access` covers.
+    pub(crate) fn undeclared(&self, paths: &[String], mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+        let declared = self.declared(paths);
+        files.retain(|file| !declared.covers(file));
+        files
+    }
+
+    /// Untracked files the seal left out of the commit, kept deliverables aside.
+    pub(crate) fn left_out_files(&self, paths: &[String]) -> Result<Vec<PathBuf>> {
+        let deliverables = self.deliverable_paths(paths)?;
+        let mut files = self.untracked_files()?;
+        files.retain(|file| !deliverables.contains(file));
+        Ok(files)
     }
 
     /// [`documentation_only`] for the merge candidate `commit`, which must be in the project.

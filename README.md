@@ -65,7 +65,7 @@ The second question is whether a cheap model gets to run commands on your machin
 - `junior` can also edit files in its own disposable copy of the repository. It has no shell, so it runs no tests. The merge queue runs them.
 - `senior` is a junior with a shell. It builds and tests inside its copy.
 
-No called role commits, pushes or lands anything. roomia commits the job's diff, the merge queue tests it and lands it, and the leader reviews it.
+No called role commits, pushes or lands anything. roomia commits the job's diff, and the merge queue tests it and lands it. The leader reviews a job first only when it left what it declared: see [Tested before it lands](#tested-before-it-lands).
 
 Each agent has one setting, its highest role (`role` in `routing.toml`). The defaults:
 
@@ -109,6 +109,8 @@ The Project tab of the desktop app does that lookup for you. It shows the reposi
 ### Tested before it lands
 
 The merge queue tests every job once, on the commit that would land. There is one queue per workspace, first in, first out.
+
+Before the queue, a job waits for leader review only when it left what it declared: it changed or left behind a file outside its declared paths, declared none, ran a shell command outside `expected_shell`, or had a shell whose commands roomia cannot tell (`shell_free`, or an agent whose commands it does not see). A job that already has a review stays in review. The job result and `job_status` say why in `review_reason`. Under `[merge]` in `room.toml`, `review = "always"` holds every job that changed something and `review = "none"` holds none.
 
 1. The job's sealed head joins the queue and waits until it is first.
 2. roomia builds the merge commit in an integration checkout and runs the `[tests]` commands for the folders the job touched there.

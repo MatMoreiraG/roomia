@@ -674,8 +674,11 @@ impl FromStr for LandWhenDirty {
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
     None,
+    /// Review a job only when it left the files or shell commands it declared.
     #[default]
     Leader,
+    /// Review every job that changed something.
+    Always,
 }
 
 impl FromStr for ReviewMode {
@@ -685,7 +688,8 @@ impl FromStr for ReviewMode {
         match value {
             "none" => Ok(Self::None),
             "leader" => Ok(Self::Leader),
-            _ => bail!("review must be none or leader"),
+            "always" => Ok(Self::Always),
+            _ => bail!("review must be none, leader or always"),
         }
     }
 }
@@ -1925,7 +1929,15 @@ hide = [
                 .review,
             ReviewMode::Leader
         );
-        assert!(error("[merge]\nreview = 'owner'").contains("review must be none or leader"));
+        assert!(
+            error("[merge]\nreview = 'owner'").contains("review must be none, leader or always")
+        );
+        assert_eq!(
+            RoomPolicy::parse("[merge]\nreview = 'always'")?
+                .merge
+                .review,
+            ReviewMode::Always
+        );
         for (value, expected) in [
             ("ask_leader", OnConflict::AskLeader),
             ("same_agent", OnConflict::SameAgent),
