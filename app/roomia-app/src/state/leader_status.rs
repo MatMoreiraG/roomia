@@ -203,16 +203,16 @@ mod tests {
 
     #[test]
     fn only_the_reporting_sessions_own_transcript_is_followed() {
+        // A path without a drive is not absolute on Windows.
+        let root = if cfg!(windows) { "C:" } else { "" };
         let transcript = |session: &str, path: &str| {
             session_transcript(&serde_json::json!({
                 "session_id": session,
                 "transcript_path": path,
             }))
         };
-        assert_eq!(
-            transcript("s-1", "/home/u/.claude/projects/p/s-1.jsonl"),
-            Some(PathBuf::from("/home/u/.claude/projects/p/s-1.jsonl"))
-        );
+        let own = format!("{root}/home/u/.claude/projects/p/s-1.jsonl");
+        assert_eq!(transcript("s-1", &own), Some(PathBuf::from(&own)));
         for (session, path) in [
             ("s-1", "/home/u/.claude/projects/p/s-2.jsonl"),
             ("s-1", "/home/u/.claude/.credentials.json"),
@@ -222,11 +222,17 @@ mod tests {
             ("", "/home/u/.claude/projects/p/.jsonl"),
             ("s-1", ""),
         ] {
-            assert_eq!(transcript(session, path), None, "{session} {path}");
+            let path = if path.starts_with('/') {
+                format!("{root}{path}")
+            } else {
+                path.to_owned()
+            };
+            assert_eq!(transcript(session, &path), None, "{session} {path}");
         }
-        let status =
-            LeaderStatus::parse(br#"{"session_id":"a","transcript_path":"/t/a.jsonl"}"#).unwrap();
-        assert_eq!(status.transcript, Some(PathBuf::from("/t/a.jsonl")));
+        let followed = format!("{root}/t/a.jsonl");
+        let input = serde_json::json!({"session_id": "a", "transcript_path": followed});
+        let status = LeaderStatus::parse(input.to_string().as_bytes()).unwrap();
+        assert_eq!(status.transcript, Some(PathBuf::from(&followed)));
     }
 
     #[test]

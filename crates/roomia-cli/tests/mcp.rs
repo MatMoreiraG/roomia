@@ -6643,7 +6643,7 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
     let fixture = WorktreeFixture::new(true, "off")?;
     let room = &fixture.room;
     let path = room.path().join("room.toml");
-    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'always'");
     fs::write(&path, text)?;
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))
@@ -6766,7 +6766,7 @@ fn leader_approval_returns_before_the_gate_ends_and_lands_afterwards() -> Result
     let room = &fixture.room;
     let (testing, release) = fixture.gate_tests()?;
     let path = room.path().join("room.toml");
-    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'always'");
     fs::write(&path, text)?;
     let started = fixture.call(&["chair-a", "dirty", "--background"])?;
     let id = started["id"].as_str().context("missing job ID")?;
@@ -6852,7 +6852,7 @@ fn leader_review_send_back_reuses_the_job_and_rejection_keeps_saved_work() -> Re
     let fixture = WorktreeFixture::new(true, "off")?;
     let room = &fixture.room;
     let path = room.path().join("room.toml");
-    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'always'");
     fs::write(&path, text.replace("chairs = 4", "chairs = 1"))?;
     let started = fixture.call(&["chair-a", "dirty", "--background"])?;
     let id = started["id"].as_str().context("missing job ID")?;

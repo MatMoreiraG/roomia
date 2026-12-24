@@ -1983,9 +1983,10 @@ impl Step<'_> {
     /// The job was cancelled, or one it is in a batch with was, or left the queue.
     fn stopped(&self) -> bool {
         self.cancel.requested()
-            || self.partners.iter().any(|partner| {
-                partner.cancel(self.room).requested() || !partner.path.exists()
-            })
+            || self
+                .partners
+                .iter()
+                .any(|partner| partner.cancel(self.room).requested() || !partner.path.exists())
     }
 
     /// The paths changed by the job, and by those it is in a batch with.
@@ -6086,7 +6087,9 @@ mod tests {
         assert!(queue.try_turn()?.is_none(), "Git still runs");
 
         fs::write(&go, "")?;
-        wait_until("the turn", || queue.try_turn().is_ok_and(|turn| turn.is_some()))
+        wait_until("the turn", || {
+            queue.try_turn().is_ok_and(|turn| turn.is_some())
+        })
     }
 
     /// The jobs lock went free with the owner, so only the turn says that the branch may still
@@ -6126,7 +6129,9 @@ mod tests {
 
         // Git ends without moving the branch, so nothing lands the job any more.
         fs::write(&go, "")?;
-        wait_until("the turn", || queue.try_turn().is_ok_and(|turn| turn.is_some()))?;
+        wait_until("the turn", || {
+            queue.try_turn().is_ok_and(|turn| turn.is_some())
+        })?;
         assert!(close()?.is_some());
         Ok(())
     }
@@ -6257,7 +6262,11 @@ mod tests {
                 fx.project.display(),
                 fx.base
             );
-            config(if during_tests { reset.as_str() } else { "false" })?;
+            config(if during_tests {
+                reset.as_str()
+            } else {
+                "false"
+            })?;
             let jobs = Jobs::new(&fx.room);
             let pending = fx.pending(INTERRUPTED, "feature", "job work\n")?;
             let checkout = pending.worktree.path.clone();

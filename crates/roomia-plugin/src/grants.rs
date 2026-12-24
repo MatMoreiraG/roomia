@@ -105,7 +105,10 @@ fn scope_keys(permission: &str) -> &[&str] {
 }
 
 fn available(permission: &str) -> bool {
-    matches!(permission, "settings" | "storage" | "timer" | "room-status" | "net")
+    matches!(
+        permission,
+        "settings" | "storage" | "timer" | "room-status" | "net"
+    )
 }
 
 pub fn declared(manifest: &Manifest, permission: &str) -> bool {

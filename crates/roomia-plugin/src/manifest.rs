@@ -926,7 +926,10 @@ impl<'a, 'p> Fields<'a, 'p> {
                 continue;
             };
             if value == REMOVED_SECRETS
-                && matches!(path.as_str(), "permissions.common" | "permissions.dangerous")
+                && matches!(
+                    path.as_str(),
+                    "permissions.common" | "permissions.dangerous"
+                )
             {
                 if !self.previous {
                     self.issue_at(

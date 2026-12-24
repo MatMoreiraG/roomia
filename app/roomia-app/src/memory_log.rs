@@ -148,8 +148,8 @@ fn process_numbers() -> Value {
     let rss = platform_crash::process_memory_text()
         .zip(platform_crash::page_bytes().ok())
         .and_then(|(statm, page)| crash::parse_statm_rss_kib(&statm, page));
-    let available = platform_crash::system_memory_text()
-        .and_then(|text| crash::parse_mem_available_kib(&text));
+    let available =
+        platform_crash::system_memory_text().and_then(|text| crash::parse_mem_available_kib(&text));
     let out = json!({
         "rss_kib": rss,
         "rss_anon_kib": anon,
@@ -185,7 +185,11 @@ fn gpu_numbers() -> Value {
     let mut fds = 0u64;
     let mut gpu_fds: BTreeMap<&str, u64> = BTreeMap::new();
     let mut clients = BTreeMap::new();
-    for entry in fs::read_dir("/proc/self/fd").into_iter().flatten().flatten() {
+    for entry in fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         fds += 1;
         let Ok(target) = fs::read_link(entry.path()) else {
             continue;
@@ -344,7 +348,13 @@ GPU 00000000:01:00.0
 
     #[test]
     fn a_line_holds_every_section() {
-        let text = line("t", 9, &[("graph_nodes", 3)], json!({"rss_kib": 1}), json!({}));
+        let text = line(
+            "t",
+            9,
+            &[("graph_nodes", 3)],
+            json!({"rss_kib": 1}),
+            json!({}),
+        );
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["uptime_s"], 9);
         assert_eq!(value["app"]["graph_nodes"], 3);

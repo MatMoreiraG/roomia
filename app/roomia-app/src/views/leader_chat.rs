@@ -260,10 +260,8 @@ impl RoomiaApp {
         let pane_width =
             (self.leader_chats.window_width - sidebar).max(0.0) * self.pane_share(room);
         // Less the margins of the canvas, the pane and the chat box.
-        let width = pane_width
-            - 2.0 * (s.gap + s.tiny)
-            - 2.0 * (s.pad_small + s.tiny)
-            - 2.0 * s.pad_small;
+        let width =
+            pane_width - 2.0 * (s.gap + s.tiny) - 2.0 * (s.pad_small + s.tiny) - 2.0 * s.pad_small;
         let this = cx.entity().downgrade();
         let key = room.to_owned();
         let emit: Emit = Rc::new(move |event, _, app| {
