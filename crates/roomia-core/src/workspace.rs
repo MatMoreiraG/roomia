@@ -3577,7 +3577,7 @@ fn has_foreign_home_path(line: &str, allowed: &[PathBuf]) -> bool {
     })
 }
 
-fn is_commit_id(text: &str) -> bool {
+pub(crate) fn is_commit_id(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 

@@ -19,7 +19,8 @@ is held briefly to append or remove an entry. `turn.lock` is held by the one pro
 the head entry (its own, or a dead holder's during recovery) and records the holder's PID;
 waiting processes poll it so the wait can be cancelled. One file per job,
 `<seq>-<room key>-<id>.json`, ordered by the zero-padded sequence; its state is rewritten
-atomically before each step, so a later process can tell how far a dead holder got.
+atomically before each step, so a later process can tell how far a dead holder got. `batch.json`
+is the saved record of a batch, while there is one.
 
 ## The parts
 
@@ -48,6 +49,11 @@ atomically before each step, so a later process can tell how far a dead holder g
 - Renames: `guard_rename` fences appending and the turn during a managed move, `prepare_rename`
   rewrites legacy room paths in entry files while the FIFO is frozen.
 - `MergeLog` is `jobs/<id>.merge.log`: every step stamped, and the output of each test command.
+- `batch` is the saved record of several jobs that one merge commit lands together (#350 slice 5a).
+  Nothing forms a batch yet. `Member` is one job as it was queued, `Stage` is how far the batch got
+  (`Building`, `Testing`, `Landing`, `Landed`), and `Batch` is the handle of the process that holds
+  the turn: `create`, `start_tests`, `start_landing`, `landed`, `settle` and `close`. Each one saves
+  the record before the work it names. `batch::recover` finishes the batch of an owner that died.
 
 The rest — `MergeRecords`, `OutsideMerge` bookkeeping, `snapshot_dir`, `checkout_branch`,
 `previous_outcome`, `state_name`, `testing_phase`, `describe`, `valid_id`, `unmerged_paths`,
@@ -67,9 +73,11 @@ limit: it ends when the parents landed, when none of those still missing can lan
 the job is cancelled (`Parents`). In the second case `replay_patch` applies the job's own change to
 the room head with `Worktree::replay`, and the new commit goes through the review rule again: a job
 with a dropped parent always waits for the leader, any other goes on. Then the job appends the entry (`Queue::append` hands out `seq`), then `wait_turn`
-polls until this job is entry zero — recovering dead holders in front of it (`recover`, at most
+polls until this job is entry zero. With the turn it first finishes a batch a dead owner left
+(`batch::recover`): when Git shows the candidate on the branch the members are marked done, else they
+become ordinary entries again. It then goes on recovering dead holders in front of it (`recover`, at most
 `MAX_RECOVERIES` reruns per entry; a dead entry whose job a retry already took over is dropped
-instead of rerun) — and reports `queued behind <id>` as the job phase. Then
+instead of rerun), and reports `queued behind <id>` as the job phase. Then
 `run_entry` loops: detect a landing outside the queue first, refuse a fixture-only change,
 build the candidate on the room head (`Candidate::UpToDate` short-circuits), handle conflicts
 by policy (`OnConflict::AskLeader` stops, `SameAgent`/`Resolver` call the agent through
@@ -95,7 +103,10 @@ same way. `land_when_dirty = "never"` parks when the room checkout has uncommitt
 landing paths. A job lands nothing while a parent it started from can still land. When its own change
 does not apply without a parent that ended, it is `Blocked` and its checkout and commit stay as they
 were. Cancellation during any step lands nothing (`Cancelled`). Recovery refuses to
-take over an entry whose approval was replaced, and blocks an entry that died twice.
+take over an entry whose approval was replaced, and blocks an entry that died twice. A batch record
+that cannot be read, or that says landed while the branch no longer holds the commit, blocks every
+merge of the workspace with the file named in the reason, and `prepare_rename` refuses a rename while
+any batch record exists.
 
 ## Example caller
 

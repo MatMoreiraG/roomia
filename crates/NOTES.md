@@ -677,6 +677,38 @@ A replay moves the job branch, the pin and `worktree.json`, in that order, with 
 first (`replay` in the record). `PendingMerge::load` finishes or takes back one whose process died
 (`Worktree::resume_replay`). Nothing is replayed while the room checkout is on another branch.
 
+Batch record (#350 slice 5a, `mod batch` in `merge_queue.rs`). No batch is formed yet: slice 5b will
+test queued jobs as one merge commit and land them together. The process with the turn saves the
+batch as `batch.json` in the queue folder, at most one per workspace: the owner process, the target
+branch, the room head it is built on, the candidate commit, the stage, and each member (2 to 4) with
+its queue entry, room, job, sealed head, approval time (none when it was queued without a review)
+and parents. Each stage is written before its work starts: `building`, `testing`, `landing` (the
+branch may move at any time), and `landed` once Git shows the candidate on the branch. The members
+keep their queue entries, marked `testing` and `landing` with the candidate, until their landing is
+recorded, so `merge close` and the queue view read them as they read a single job.
+
+A record found with the turn free belongs to an owner that stopped. `wait_turn` calls
+`batch::recover` before it looks at any entry; with no record that is one failed file read. Recovery
+runs no tests and moves no branch:
+
+- `building` or `testing`, or `landing` with the candidate not on the target branch: nothing landed.
+  Every member becomes an ordinary `queued` entry again and is tested on its own. A member whose
+  entry is gone stays out, because its own process ended that merge.
+- `landing` or `landed` with the candidate on the branch: every member not recorded yet is recorded
+  as accepted (or `accepted_unverified`) and done, its checkout is removed and its entry goes. A
+  checkout with a newer commit than the one that landed is kept, with a warning.
+- The record cannot be read, Git gives no answer, or a `landed` candidate is no longer on the
+  branch: the merge that found it ends `blocked` with the file and what to do, and so does every
+  later merge in the workspace until the record is repaired or moved away. A job record that cannot
+  be written stops the queue the same way, and the next merge tries again.
+
+What 5b calls: `Member::new` and `Batch::create`, `start_tests`, `start_landing`, `landed`, `settle`
+for each job after its outcome is recorded, and `close`, which puts the members back when the batch
+did not land. `start_tests` refuses a candidate that lacks a member's sealed head. `start_landing`
+refuses a member that was cancelled, closed or left the queue, or whose approval changed. A cancel
+can still arrive after it, so the landing has to check for one again under the workspace lock, as
+`land_with_deliverables` does for a single job. A folder rename is refused while a record exists.
+
 Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace
 paths it may touch, separate from `paths` (which still only names new files a job checkout may
 commit). `roomia call` takes repeatable `--edit`, `--move` and `--read`; MCP `call_agent` takes an
