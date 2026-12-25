@@ -194,17 +194,20 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
     let sockets = super::keyring::bus_sockets();
     last_mounts(&mut mounts, policy, program, &writable, sockets)?;
     // `git_hooks` makes git ignore the user's config for a role without an unrestricted shell,
-    // and a role without network must not get one through the gate.
+    // and a role without network must not get one through the gate. roomia's own run of a CLI has
+    // no role and needs no login of the user's Git.
     let (copies, gate, gated_urls) = match (home_mode, policy.role) {
         (SandboxHome::Real, _) => (Copies::default(), None, false),
-        (_, Some(role))
-            if !role.capabilities.unrestricted_shell() || !role.capabilities.network =>
+        (_, role)
+            if role.is_none_or(|role| {
+                !role.capabilities.unrestricted_shell() || !role.capabilities.network
+            }) =>
         {
             let copies = clean_git_config(&mut mounts, home_dir, workspace, Cover::Always)?;
             (copies, None, false)
         }
         (_, role) => {
-            let push = role.is_none_or(|role| role.capabilities.can.contains(&Action::Push));
+            let push = role.is_some_and(|role| role.capabilities.can.contains(&Action::Push));
             let set = set_value(program, CARGO_GIT_CLI).map(OsStr::to_owned);
             let set = set.or_else(|| std::env::var_os(CARGO_GIT_CLI));
             let urls = cargo_may_use_git(set.as_deref(), home_dir, workspace);

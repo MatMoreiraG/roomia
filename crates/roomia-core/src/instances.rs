@@ -549,7 +549,13 @@ impl Instance {
         model: Option<&str>,
         now: DateTime<Utc>,
     ) -> Quota {
-        let mut config = Config::default();
+        let mut config = Config {
+            hidden_account_dirs: settings
+                .agents()
+                .filter_map(|name| settings.config_dir(name).map(Path::to_owned))
+                .collect(),
+            ..Config::default()
+        };
         self.configure(&mut config);
         let mut quota = match self.adapter {
             Agent::Codex => quota::read_codex_account(&config.home, self.dir.as_deref(), now),
@@ -943,7 +949,10 @@ pub fn learn_opencode_providers(instances: &[Instance]) {
             continue;
         }
         seen.push(instance.quota_key());
-        let mut config = Config::default();
+        let mut config = Config {
+            hidden_account_dirs: instances.iter().filter_map(|i| i.dir.clone()).collect(),
+            ..Config::default()
+        };
         instance.configure(&mut config);
         quota::learn_opencode_providers(&config);
     }

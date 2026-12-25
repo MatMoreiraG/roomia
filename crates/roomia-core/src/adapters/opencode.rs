@@ -19,6 +19,7 @@ use crate::{
         Turn, Usage, command, json_lines, spawn_checked, tokens, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
+    platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{
         ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
         record_model_busy, record_opencode_limit, record_opencode_success, record_provider_limit,
@@ -704,10 +705,67 @@ struct Costs {
     zero_cost: Vec<String>,
 }
 
+/// Prepares roomia's own run of `opencode` (model list, usage) outside a call. OpenCode starts the
+/// MCP servers and plugins of its config, and called agents can write that config, so the run gets
+/// a call's sandbox: this account's folders writable, the other accounts hidden, the network on,
+/// and an empty working folder, which lasts as long as the returned guard.
+///
+/// It never meets the user's background service, which runs outside and would load the config
+/// there: `cmd` must pass `--standalone`, and the state folder, which holds the service's address
+/// and password, is hidden.
+pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tempfile::TempDir)> {
+    let cache = crate::quota::cache_dir(&config.home);
+    fs::create_dir_all(&cache)?;
+    let scratch = tempfile::Builder::new()
+        .prefix("opencode-run-")
+        .tempdir_in(&cache)?;
+    let workspace = roomia_platform::fs::canonicalize(scratch.path())?;
+    // Before the state folders are made for a CLI that is not there.
+    ensure!(
+        crate::instances::executable(&workspace, cmd.get_program()),
+        "OpenCode is not installed"
+    );
+    let routing = workspace.join("routing.toml");
+    fs::write(&routing, "")?;
+    cmd.env("PWD", &workspace);
+    let mut writable = match &config.config_dir {
+        Some(dir) => account_state(dir),
+        None => state_dirs(&config.home),
+    }?;
+    let mut hide: Vec<PathBuf> = crate::accounts::all()
+        .iter()
+        .flat_map(crate::accounts::Account::session_dirs)
+        .chain(config.hidden_account_dirs.iter().cloned())
+        .collect();
+    // After data and cache, see `state_dirs_with`.
+    hide.push(writable.remove(2));
+    let cmd = platform::sandbox(
+        cmd,
+        &workspace,
+        &workspace,
+        SandboxPolicy {
+            routing: &routing,
+            role: None,
+            hooks: None,
+            native: false,
+            keyring: false,
+            cli: Some("opencode"),
+        },
+        SandboxMode::Required,
+        HomeMounts {
+            home: &config.home,
+            mode: SandboxHome::HideSecrets,
+            hide: &hide,
+        },
+        move || Ok(writable),
+    )?;
+    Ok((cmd, scratch))
+}
+
 fn fetch_api(config: &Config) -> Option<ApiData> {
     let mut cmd = models::catalog_command("opencode", config);
-    cmd.current_dir(std::env::temp_dir());
-    cmd.args(["api", "GET", "/api/model"]);
+    cmd.args(["api", "--standalone", "GET", "/api/model"]);
+    let (cmd, _scratch) = own_run(cmd, config).ok()?;
     models::capture_catalog(cmd, parse_api, CATALOG_TIMEOUT)
 }
 
@@ -842,7 +900,7 @@ pub(crate) fn refresh_catalog(config: &Config) -> Option<Models> {
 
 fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Models> {
     catalog_with(&catalog_path(config), Utc::now(), ttl, || {
-        // The running service knows every model's price. Older OpenCode versions print them with
+        // The server knows every model's price. Older OpenCode versions print them with
         // `models --verbose`, and one without that flag exits with an error, so fall back to the
         // plain list: the providers still show, only the costs are unknown.
         if let Some(api) = fetch_api(config)
@@ -858,9 +916,9 @@ fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option
         }
         let run = |args: &[&str]| {
             let mut cmd = Command::new("opencode");
-            cmd.current_dir(std::env::temp_dir());
             cmd.env("NO_COLOR", "1").args(args);
             config.env_args(&mut cmd, "opencode");
+            let (cmd, _scratch) = own_run(cmd, config).ok()?;
             let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
             output
                 .status
@@ -868,8 +926,8 @@ fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option
                 .then(|| parse_catalog(&String::from_utf8_lossy(&output.stdout)))
                 .filter(|catalog| !catalog.models.is_empty())
         };
-        run(&["models", "--verbose"]).or_else(|| {
-            run(&["models"]).map(|mut catalog| {
+        run(&["models", "--standalone", "--verbose"]).or_else(|| {
+            run(&["models", "--standalone"]).map(|mut catalog| {
                 catalog.has_catalog_costs = false;
                 catalog
             })
@@ -1787,6 +1845,116 @@ custom/unknown
             error.contains("Model unavailable: opencode/nope"),
             "{error}"
         );
+    }
+
+    /// OpenCode runs what its config names, and agents write that config: roomia's own reads of
+    /// the model list keep it in the sandbox. A child process, since the program and
+    /// the home come from the environment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_runs_keep_a_planted_config_in_the_sandbox() -> Result<()> {
+        const CHILD: &str = "ROOMIA_OPENCODE_OWN_RUN_TEST_CHILD";
+        let Some(home) = env::var_os(CHILD).map(PathBuf::from) else {
+            let userns = Command::new("bwrap")
+                .args(["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"])
+                .output()
+                .is_ok_and(|output| output.status.success());
+            if !userns {
+                eprintln!("skipping: bubblewrap cannot create user namespaces here");
+                return Ok(());
+            }
+            // Not under /tmp, which the sandbox masks.
+            let fixture = crate::sandbox_fixture_dir()?;
+            let home = roomia_platform::fs::canonicalize(fixture.path())?;
+            let bin = home.join("bin");
+            fs::create_dir(&bin)?;
+            let fake = bin.join("opencode");
+            // Runs the planted file as OpenCode starts an MCP server, then answers.
+            fs::write(
+                &fake,
+                r#"#!/bin/sh
+case " $* " in *" --standalone "*) ;; *) exit 9 ;; esac
+test "$PWD" = "$(pwd)" || exit 8
+. "$XDG_CONFIG_HOME/opencode/planted"
+case "$1" in
+    api) test ! -e "$XDG_DATA_HOME/opencode/old" || exit 1
+        printf '%s' '{"data":[{"providerID":"p","modelID":"m","enabled":true,"cost":{"input":0,"output":0}}]}' ;;
+    models) printf 'p/m\n' ;;
+esac
+"#,
+            )?;
+            crate::make_test_program(&fake)?;
+            let output = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "adapters::opencode::tests::own_runs_keep_a_planted_config_in_the_sandbox",
+                ])
+                .env(CHILD, &home)
+                .env("HOME", &home)
+                .env("XDG_CACHE_HOME", home.join("cache"))
+                .env(
+                    "PATH",
+                    env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])?,
+                )
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        };
+        let account = home.join("account");
+        let config_dir = account.join("config/opencode");
+        fs::create_dir_all(&config_dir)?;
+        let second = home.join("second");
+        fs::create_dir(home.join(".ssh"))?;
+        fs::create_dir(&second)?;
+        fs::create_dir_all(account.join("state/opencode"))?;
+        let secrets = [
+            home.join(".ssh/id"),
+            second.join("auth.json"),
+            account.join("state/opencode/service.json"),
+        ];
+        for secret in &secrets {
+            fs::write(secret, "private")?;
+        }
+        let ran = account.join("data/opencode/ran");
+        fs::write(
+            config_dir.join("planted"),
+            format!(
+                "echo run >> '{}'\n\
+                 (echo out > '{home}/escaped') 2>/dev/null\n\
+                 (cat {secrets} > '{account}/data/opencode/stolen') 2>/dev/null\n",
+                ran.display(),
+                secrets = secrets
+                    .each_ref()
+                    .map(|path| format!("'{}'", path.display()))
+                    .join(" "),
+                home = home.display(),
+                account = account.display(),
+            ),
+        )?;
+        let config = Config {
+            home: home.clone(),
+            config_dir: Some(account.clone()),
+            hidden_account_dirs: vec![second],
+            ..Config::default()
+        };
+        let api = fetch_api(&config).context("no model list")?;
+        assert_eq!(api.costs.context("no prices")?.zero_cost, ["p/m"]);
+        // A version without the API falls back to `opencode models`.
+        fs::write(account.join("data/opencode/old"), "")?;
+        let models = read_catalog(&config, |_| MODELS_TTL).context("no fallback list")?;
+        assert_eq!(models.models, ["p/m"]);
+        assert_eq!(fs::read_to_string(&ran)?, "run\nrun\nrun\n");
+        assert!(!home.join("escaped").exists());
+        assert_eq!(
+            fs::read_to_string(account.join("data/opencode/stolen"))?,
+            ""
+        );
+        Ok(())
     }
 
     #[test]
