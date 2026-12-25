@@ -385,6 +385,11 @@ impl Settings {
         self.0.get(agent)?.config_dir.as_deref()
     }
 
+    /// Every account folder the room sets, for a sandbox to hide.
+    pub fn config_dirs(&self) -> impl Iterator<Item = PathBuf> {
+        self.0.values().filter_map(|entry| entry.config_dir.clone())
+    }
+
     pub fn account_limits(
         &self,
         room: &Path,

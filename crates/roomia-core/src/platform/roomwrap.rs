@@ -179,10 +179,11 @@ pub(super) fn prepare_sandbox<W: FnOnce() -> Result<Vec<PathBuf>>>(
         mounts.hide(dir);
     }
     if home_mode != SandboxHome::Real {
-        // `git_hooks` makes git ignore these files for a role without an unrestricted shell.
+        // `git_hooks` makes git ignore these files for a role without an unrestricted shell, and
+        // roomia's own run of a CLI (no role) needs no login of the user's Git.
         let cover = match policy.role {
-            Some(role) if !role.capabilities.unrestricted_shell() => Cover::Always,
-            _ => Cover::Never,
+            Some(role) if role.capabilities.unrestricted_shell() => Cover::Never,
+            _ => Cover::Always,
         };
         hide_git_config(&mut mounts, home_dir, workspace, cover);
     }

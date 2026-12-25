@@ -1,6 +1,5 @@
 use roomia_platform::fs::FileLock as _;
 use std::{
-    env,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -333,9 +332,8 @@ fn day(now: DateTime<Utc>) -> NaiveDate {
 fn stats(config: &Config, since: NaiveDate, now: DateTime<Utc>) -> Option<u64> {
     // Keep the start day fixed so differences cancel usage preceding each hit.
     let days = (day(now) - since).num_days().saturating_add(1).max(1);
-    let cwd = env::temp_dir();
     let mut cmd = Command::new("opencode");
-    cmd.current_dir(&cwd).env("PWD", &cwd).args([
+    cmd.args([
         "stats",
         "--json",
         "--days",
@@ -343,6 +341,7 @@ fn stats(config: &Config, since: NaiveDate, now: DateTime<Utc>) -> Option<u64> {
         "--standalone",
     ]);
     config.env_args(&mut cmd, "opencode");
+    let (cmd, _scratch) = crate::adapters::opencode::own_run(cmd, config).ok()?;
     let output = capture(cmd, Duration::from_secs(5)).ok()?;
     let data: Value = serde_json::from_slice(&output.stdout).ok()?;
     output

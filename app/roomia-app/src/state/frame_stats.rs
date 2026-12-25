@@ -79,7 +79,7 @@ impl FrameStats {
             .fold((0.0_f32, 0_u32), |(sum, count), frame| {
                 (sum + frame.ms, count + 1)
             });
-        (count > 0).then(|| sum / count as f32)
+        (count > 0).then_some(sum / count as f32)
     }
 
     /// The slowest frame of the last second; `None` with no frame in it.

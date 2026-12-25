@@ -270,7 +270,7 @@ On Windows the senior role runs inside [roomwrap](https://github.com/MatMoreiraG
 
 5. Install and sign in to at least one agent CLI (see "The agent CLIs"), then go to "First run".
 
-The first senior call on a machine can take a while, because roomwrap grants its sandbox read access to your profile once. Programs installed outside your home and Windows' own folders are not visible inside the sandbox.
+The first senior call, or OpenCode model list or usage reading, on a machine can take a while, because roomwrap grants its sandbox read access to your profile once. Programs installed outside your home and Windows' own folders are not visible inside the sandbox.
 
 ## Running the app
 

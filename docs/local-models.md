@@ -104,7 +104,7 @@ fails:
 - `no local server found (tried LM Studio on :1234, llama.cpp on :8080 and :8085)`, or
   `no local server answers at <url>` when `url` is set;
 - ``OpenCode has no `local` provider; see docs/local-models.md``;
-- ``OpenCode is not installed or `opencode models` failed; see docs/local-models.md``;
+- ``OpenCode or its sandbox is not installed, or `opencode models` failed; see docs/local-models.md``;
 - `on battery`.
 
 The leader's briefing shows the same line.

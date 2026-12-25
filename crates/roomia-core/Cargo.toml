@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-test-support = ["dep:tempfile"]
+test-support = []
 
 [dependencies]
 anyhow.workspace = true
@@ -21,7 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 syn = { version = "2", features = ["full"] }
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 toml = "1.2"
 toml_edit = "0.25"
 
@@ -30,9 +30,3 @@ nix = { workspace = true, features = ["fs", "poll", "term"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["fs", "inotify", "poll", "term"] }
-
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
-tempfile.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
