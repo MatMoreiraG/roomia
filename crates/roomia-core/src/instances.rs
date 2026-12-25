@@ -550,10 +550,7 @@ impl Instance {
         now: DateTime<Utc>,
     ) -> Quota {
         let mut config = Config {
-            hidden_account_dirs: settings
-                .agents()
-                .filter_map(|name| settings.config_dir(name).map(Path::to_owned))
-                .collect(),
+            hidden_account_dirs: settings.config_dirs().collect(),
             ..Config::default()
         };
         self.configure(&mut config);
@@ -932,7 +929,7 @@ pub fn quotas(
     settings: &Settings,
     instances: &[Instance],
 ) -> Result<Vec<AccountQuota>> {
-    learn_opencode_providers(instances);
+    learn_opencode_providers(settings, instances);
     let budgets = Budgets::load(Some(path));
     let mut groups = group_quotas(instances, |instance| {
         instance.quota(path, settings, &budgets)
@@ -942,7 +939,7 @@ pub fn quotas(
 }
 
 /// Refreshes the OpenCode catalog for each selected account.
-pub fn learn_opencode_providers(instances: &[Instance]) {
+pub fn learn_opencode_providers(settings: &Settings, instances: &[Instance]) {
     let mut seen = Vec::new();
     for instance in instances {
         if instance.adapter != Agent::Opencode || seen.contains(&instance.quota_key()) {
@@ -950,7 +947,7 @@ pub fn learn_opencode_providers(instances: &[Instance]) {
         }
         seen.push(instance.quota_key());
         let mut config = Config {
-            hidden_account_dirs: instances.iter().filter_map(|i| i.dir.clone()).collect(),
+            hidden_account_dirs: settings.config_dirs().collect(),
             ..Config::default()
         };
         instance.configure(&mut config);

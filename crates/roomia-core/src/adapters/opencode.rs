@@ -707,12 +707,13 @@ struct Costs {
 
 /// Prepares roomia's own run of `opencode` (model list, usage) outside a call. OpenCode starts the
 /// MCP servers and plugins of its config, and called agents can write that config, so the run gets
-/// a call's sandbox: this account's folders writable, the other accounts hidden, the network on,
-/// and an empty working folder, which lasts as long as the returned guard.
+/// a call's sandbox: this account's folders writable, the other accounts hidden (the registered
+/// ones and `config.hidden_account_dirs`), the network on, and an empty working folder, which
+/// lasts as long as the returned guard.
 ///
 /// It never meets the user's background service, which runs outside and would load the config
-/// there: `cmd` must pass `--standalone`, and the state folder, which holds the service's address
-/// and password, is hidden.
+/// there: `cmd` must pass `--standalone`, and the account's state folder, which holds the
+/// service's address and password, is hidden. The run keeps its state in the working folder.
 pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tempfile::TempDir)> {
     let cache = crate::quota::cache_dir(&config.home);
     fs::create_dir_all(&cache)?;
@@ -727,7 +728,7 @@ pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tem
     );
     let routing = workspace.join("routing.toml");
     fs::write(&routing, "")?;
-    cmd.env("PWD", &workspace);
+    cmd.env("PWD", &workspace).env("XDG_STATE_HOME", &workspace);
     let mut writable = match &config.config_dir {
         Some(dir) => account_state(dir),
         None => state_dirs(&config.home),
@@ -738,7 +739,13 @@ pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tem
         .chain(config.hidden_account_dirs.iter().cloned())
         .collect();
     // After data and cache, see `state_dirs_with`.
-    hide.push(writable.remove(2));
+    let state = writable.remove(2);
+    ensure!(
+        !writable.iter().any(|dir| state.starts_with(dir)),
+        "OpenCode's state folder is inside another of its folders: {}",
+        state.display()
+    );
+    hide.push(state);
     let cmd = platform::sandbox(
         cmd,
         &workspace,
@@ -1856,7 +1863,8 @@ custom/unknown
         const CHILD: &str = "ROOMIA_OPENCODE_OWN_RUN_TEST_CHILD";
         let Some(home) = env::var_os(CHILD).map(PathBuf::from) else {
             let userns = Command::new("bwrap")
-                .args(["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"])
+                .args(["--unshare-user", "--disable-userns", "--unshare-pid"])
+                .args(["--ro-bind", "/", "/", "--", "/bin/true"])
                 .output()
                 .is_ok_and(|output| output.status.success());
             if !userns {
@@ -1874,7 +1882,7 @@ custom/unknown
                 &fake,
                 r#"#!/bin/sh
 case " $* " in *" --standalone "*) ;; *) exit 9 ;; esac
-test "$PWD" = "$(pwd)" || exit 8
+test "$PWD" = "$(pwd)" && mkdir -p "$XDG_STATE_HOME/opencode" || exit 8
 . "$XDG_CONFIG_HOME/opencode/planted"
 case "$1" in
     api) test ! -e "$XDG_DATA_HOME/opencode/old" || exit 1
@@ -1914,11 +1922,12 @@ esac
         fs::create_dir_all(account.join("state/opencode"))?;
         let secrets = [
             home.join(".ssh/id"),
-            second.join("auth.json"),
+            second.join("login"),
             account.join("state/opencode/service.json"),
+            home.join(".gitconfig"),
         ];
         for secret in &secrets {
-            fs::write(secret, "private")?;
+            fs::write(secret, "[http]\n\textraHeader = private\n")?;
         }
         let ran = account.join("data/opencode/ran");
         fs::write(
@@ -1950,10 +1959,12 @@ esac
         assert_eq!(models.models, ["p/m"]);
         assert_eq!(fs::read_to_string(&ran)?, "run\nrun\nrun\n");
         assert!(!home.join("escaped").exists());
-        assert_eq!(
-            fs::read_to_string(account.join("data/opencode/stolen"))?,
-            ""
-        );
+        let stolen = fs::read_to_string(account.join("data/opencode/stolen"))?;
+        assert!(!stolen.contains("private"), "{stolen}");
+        // A state folder inside a writable one can't be hidden, so nothing runs.
+        fs::remove_dir_all(account.join("state"))?;
+        std::os::unix::fs::symlink(account.join("data"), account.join("state"))?;
+        assert!(own_run(Command::new("opencode"), &config).is_err());
         Ok(())
     }
 

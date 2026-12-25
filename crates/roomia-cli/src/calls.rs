@@ -3165,6 +3165,7 @@ fn execute(
         let (result, retry_safe) = match available {
             Ok(()) => {
                 instance.bind_login(&mut config)?;
+                config.hidden_account_dirs.extend(settings.config_dirs());
                 let adapter = agent.adapter(config.clone());
                 let result = adapter.call(room, task);
                 let retry_safe = result

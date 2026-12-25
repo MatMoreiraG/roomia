@@ -3563,7 +3563,7 @@ fn quota_command(
         .as_ref()
         .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
     instances::refresh_quotas(path, &workspace, &settings, &selected)?;
-    core_instances::learn_opencode_providers(&selected);
+    core_instances::learn_opencode_providers(&settings, &selected);
     if refresh {
         for line in instances::refresh_accounts(
             path,

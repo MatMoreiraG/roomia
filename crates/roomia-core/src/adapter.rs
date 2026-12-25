@@ -1539,6 +1539,7 @@ fn checkout_call_config(
     config.hidden_account_dirs = crate::accounts::all()
         .iter()
         .flat_map(crate::accounts::Account::session_dirs)
+        .chain(settings.config_dirs())
         .collect();
     Ok((instance, config))
 }
@@ -2916,11 +2917,7 @@ pub(crate) fn role_command_with(
     let settings = Settings::load(room.path())?;
     let sandbox = settings.sandbox_mode(config.agent(agent), role.trusted);
     let (mut mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
-    hide.extend(
-        settings
-            .agents()
-            .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
-    );
+    hide.extend(settings.config_dirs());
     hide.extend(config.hidden_account_dirs.iter().cloned());
     config.env_args(&mut cmd, agent);
     if let Some(id) = jobs::current_id() {
