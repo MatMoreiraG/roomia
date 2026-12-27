@@ -1220,7 +1220,13 @@ mod tests {
             Some(bin.as_os_str()),
             &[file],
         )?;
-        assert_eq!(state, StateMounts::default());
+        assert_eq!(
+            state,
+            StateMounts {
+                read_only: vec![root.join(".claude.json")],
+                ..StateMounts::default()
+            }
+        );
         // Claude's shell snapshots and the like are its own per sandboxed run, in whatever folder
         // its account keeps (a second account's `claude2`), and its plugins are read-only.
         let claude = root.join("claude2");

@@ -3554,7 +3554,14 @@ pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<O
 /// environment still selects the login, but the CLI must not discover a project in the
 /// caller's working directory or in a shared temporary directory.
 pub(crate) fn probe_directory(cmd: &mut Command) -> Result<tempfile::TempDir> {
-    let dir = tempfile::Builder::new().prefix("roomia-probe-").tempdir()?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("roomia-probe-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir()?;
     cmd.current_dir(dir.path()).env("PWD", dir.path());
     Ok(dir)
 }
