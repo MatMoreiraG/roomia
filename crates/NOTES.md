@@ -602,8 +602,8 @@ Retention: `[workspace] build_retention_days` (default 7, 0 is off) lets `sweep`
 job whose record ended (`finished`) that many days ago without being queued or running (blocked,
 failed, timed out), through the same `release` checks. Low disk: `workspace::disk_warning` adds a
 warning to a call that uses a worktree when `roomia_platform::fs::available_space` of the
-worktrees folder is below `workspace::LOW_DISK_BYTES` (10 GiB); no value (Windows) means no
-warning. Setting the environment variable `ROOMIA_MIN_FREE_DISK=0` turns the warning off; the CLI test fixtures set it because the test disk is smaller than 10 GiB.
+worktrees folder is below `workspace::LOW_DISK_BYTES` (10 GiB); no value means no
+warning. The app uses the same threshold for the crash folder's volume (#224). Setting the environment variable `ROOMIA_MIN_FREE_DISK=0` turns the warning off; the CLI test fixtures set it because the test disk is smaller than 10 GiB.
 
 Check (#88, #350, `roomia-core/src/check.rs`). The merge queue is the only automatic test run: a
 finished job is never tested in its own checkout, and nothing lands without passing on the exact
@@ -1600,6 +1600,12 @@ the job lands, stops or enters leader review, `job_result` returns them with `pr
 agent run, dropped from `inbox` once the job moves on; the job's own notice still follows. Mail
 that only holds provisional results does not hold back the leader's next tool call. Jobs in the
 shared checkout finish when their agent does, so they have none.
+
+Stage times (#350, `StageTimes` in `jobs.rs`, `stages` in a job view): each is written once. `commit_sealed`
+is the first seal of the agent's own checkout (`provisional.at` moves and is cleared).
+`entered_merge_queue` is the first queue entry. `gate_memory_granted` is when admission first let a
+merge gate command start, and stays empty without admission. `test_commands` lists each merge gate
+command with `started` and `finished`, one entry per gate run; the `check` gate is not in it.
 
 MCP call and result replies show previews for long agent text, workspace warnings and failures.
 Use `job_result {id, full: true}` for the full text and warnings, or read the job files on disk.

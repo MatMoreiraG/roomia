@@ -96,7 +96,7 @@ creating anything.
   `overlapped` and `unchanged`, so a job is blamed only for changes no other running job and
   no leader write can explain. `Ledger` and `Participant` are the state behind it.
 - Disk: `checkout_estimate`, `CheckoutEstimate::notice` (shown once per room via
-  `first_checkout_notice`), `LOW_DISK_BYTES` and `disk_warning`.
+  `first_checkout_notice`), `LOW_DISK_BYTES`, `low_disk`, `disk_warning_off` and `disk_warning`.
 - `IntegrationCheckout` / `integration_checkout` give the merge queue one detached checkout per
   workspace, outside the user's folder, holding a lock for its lifetime.
 

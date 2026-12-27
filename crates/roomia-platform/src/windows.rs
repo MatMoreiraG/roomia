@@ -855,9 +855,29 @@ pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-/// Free space is not read on Windows; callers show no low-space warning.
-pub(crate) fn available_space(_path: &Path) -> Option<u64> {
-    None
+/// Bytes this user can still write on the volume holding the folder `path`; `None` when
+/// unknown.
+pub(crate) fn available_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return None;
+    }
+    name.push(0);
+    let mut free = 0u64;
+    // SAFETY: `name` is NUL-terminated UTF-16 and `free` is a valid out pointer, both live
+    // through the call; the two totals are optional and not asked for.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
 }
 
 pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
@@ -1047,6 +1067,13 @@ pub(crate) fn unlock_byte(file: &File) -> io::Result<()> {
 
 #[cfg(test)]
 mod boot_tests {
+    #[test]
+    fn available_space_reads_an_existing_folder_only() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(super::available_space(temp.path()).is_some());
+        assert_eq!(super::available_space(&temp.path().join("missing")), None);
+    }
+
     #[test]
     fn the_system_process_keeps_its_creation_time() {
         // Read twice from the system, not through the cache of `boot_id`.

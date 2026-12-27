@@ -1119,9 +1119,19 @@ pub(crate) fn run_cancellable(
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: impl Fn() -> bool,
 ) -> TestOutcome {
-    run_with_progress(checkout, cmds, opts, sandbox, cancelled, |_| {}, |_| {})
+    run_with_progress(
+        checkout,
+        cmds,
+        opts,
+        sandbox,
+        cancelled,
+        |_| {},
+        |_| {},
+        |_| {},
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_progress(
     checkout: &Path,
     cmds: &[TestCmd],
@@ -1129,6 +1139,7 @@ pub(crate) fn run_with_progress(
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: impl Fn() -> bool,
     starting: impl Fn(&TestCmd),
+    finished: impl Fn(&TestCmd),
     waiting: impl Fn(&str),
 ) -> TestOutcome {
     // Remove any waiting mark left before the run (e.g. by `hold_gate_slot`) even when the run
@@ -1170,7 +1181,9 @@ pub(crate) fn run_with_progress(
                 gate_test_threads: opts.gate_test_threads.or(share),
                 ..opts.clone()
             };
-            Some(run_one(checkout, cmd, &opts, sandbox, &cancelled))
+            let outcome = run_one(checkout, cmd, &opts, sandbox, &cancelled);
+            finished(cmd);
+            Some(outcome)
         })
         .collect();
     // A cancel that skipped commands must not read as a pass for the ones that never ran.
@@ -2315,6 +2328,7 @@ mod tests {
         let queued = gate.dir.join(format!("{}.queued", std::process::id()));
         let hold = || fs::write(&entry, "1 0\n").unwrap();
         let places = std::cell::RefCell::new(Vec::new());
+        let ended = std::cell::Cell::new(0);
         let mut options = opts(Duration::from_secs(5), false, 40);
         options.admission = Some(gate);
         hold();
@@ -2326,6 +2340,7 @@ mod tests {
             None,
             || false,
             |_| hold(),
+            |_| ended.set(ended.get() + 1),
             |_| {
                 let mark = fs::read_to_string(&queued).unwrap();
                 let arrived = mark.split_whitespace().nth(3).map(str::to_owned);
@@ -2341,6 +2356,7 @@ mod tests {
         assert_eq!(places.len(), 2);
         assert!(places[0].is_some());
         assert_eq!(places[0], places[1]);
+        assert_eq!(ended.get(), 2);
         Ok(())
     }
 
