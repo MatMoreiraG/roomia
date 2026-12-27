@@ -13,11 +13,11 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Font, HighlightStyle, Hsla,
-    ImageCache, ImageCacheError, ImageCacheItem, IntoElement, ListHorizontalSizingBehavior,
-    ObjectFit, ParentElement, Render, RenderImage, Resource, ScrollStrategy, SharedString, Styled,
-    StyledImage, StyledText, Task, UniformListScrollHandle, Window, canvas, div, img, point,
-    prelude::*, px, relative, uniform_list,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Font, FontWeight,
+    HighlightStyle, Hsla, ImageCache, ImageCacheError, ImageCacheItem, IntoElement,
+    ListHorizontalSizingBehavior, ObjectFit, ParentElement, Render, RenderImage, Resource,
+    ScrollStrategy, SharedString, Styled, StyledImage, StyledText, Task, UniformListScrollHandle,
+    Window, canvas, div, img, point, prelude::*, px, relative, uniform_list,
 };
 use roomia_core::{
     attribution::{Attributor, JobFactsCache, Origin},
@@ -31,7 +31,7 @@ use roomia_term::element::{CellMetrics, terminal_font};
 use super::{
     project_issues::ProjectIssues,
     project_preview::ProjectPreview,
-    widgets::{Icon, button, hsla, icon},
+    widgets::{Icon, button, hsla, icon, pill},
 };
 
 mod words {
@@ -206,6 +206,9 @@ use crate::{
     state::{
         editor,
         highlight::{Token, TokenClass, class_color},
+        line_claims::{
+            self, EvidenceStatus, LineClaim, LineClaimsLoad, LineClaimsState, LineEvidence,
+        },
         open_external::{self, ProcessSpawner, Spawner},
         project::{Action, BlameState, Key, OpenFile, ProjectTab},
         project_file::{self, FileData, GoTo, GoToKey, ImageSlot, Limits, Loaded},
@@ -217,6 +220,7 @@ use crate::{
 
 /// What the Project pane takes from the app's settings and hardware level.
 pub(super) struct ProjectConfig {
+    pub room: Option<PathBuf>,
     pub every: Duration,
     pub file_cap: usize,
     /// `editor.command`, used when `project_editor` is empty.
@@ -510,6 +514,7 @@ fn hunk_starts_at(hunk: &BlameHunk, line: u32) -> bool {
 
 pub(super) struct ProjectView {
     source: ProjectSource,
+    room: Option<PathBuf>,
     theme: Arc<Theme>,
     listing: ProjectTab,
     read: Option<Result<ProjectRead, String>>,
@@ -539,6 +544,8 @@ pub(super) struct ProjectView {
     blame_work: Option<BlameWork>,
     attribution: BlameAttribution,
     blame_save: Option<Task<()>>,
+    claims: LineClaimsState,
+    claims_task: Option<Task<()>>,
     /// Why the last file could not be opened, or what the last `o` / `c` did.
     notice: Option<String>,
     goto: Option<GoTo>,
@@ -549,6 +556,7 @@ impl ProjectView {
     pub(super) fn new(theme: Arc<Theme>, cx: &mut Context<Self>) -> Self {
         Self {
             source: ProjectSource::NoRoom,
+            room: None,
             listing: ProjectTab::new(theme.layout.project_blame),
             read: None,
             scroll: UniformListScrollHandle::new(),
@@ -573,6 +581,8 @@ impl ProjectView {
             blame_work: None,
             attribution: HashMap::new(),
             blame_save: None,
+            claims: LineClaimsState::default(),
+            claims_task: None,
             notice: None,
             goto: None,
             frames: std::env::var_os("ROOMIA_FRAME_STATS")
@@ -590,6 +600,7 @@ impl ProjectView {
         cx: &mut Context<Self>,
     ) {
         let ProjectConfig {
+            room,
             every,
             file_cap,
             editor,
@@ -597,6 +608,8 @@ impl ProjectView {
             limits,
         } = config;
         let layout_changed = theme.layout.project_blame != self.theme.layout.project_blame;
+        let room_changed = self.room != room;
+        self.room = room;
         self.theme = theme.clone();
         self.every = every;
         self.editor = editor;
@@ -615,6 +628,10 @@ impl ProjectView {
             self.preview = ProjectPreview::default();
             self.loading = None;
             self.notice = None;
+        } else if room_changed {
+            self.claims.clear();
+            self.claims_task = None;
+            self.preview.clear_claims();
         }
         if self.file_cap != file_cap {
             self.file_cap = file_cap;
@@ -856,6 +873,75 @@ impl ProjectView {
         self.goto = None;
         self.blame_work = None;
         self.attribution.clear();
+        self.claims.clear();
+        self.claims_task = None;
+    }
+
+    fn room_dir(&self, root: &Path) -> PathBuf {
+        self.room.clone().unwrap_or_else(|| root.join(".roomia"))
+    }
+
+    fn load_claims(&mut self, file: String, line: usize, cx: &mut Context<Self>) {
+        let ProjectSource::Workspace(root) = &self.source else {
+            return;
+        };
+        let room = self.room_dir(root);
+        let workspace = root.clone();
+        let generation = self.claims.open(file.clone(), line);
+        self.claims_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { line_claims::read(&room, &workspace, &file, line) })
+                .await;
+            this.update(cx, |view, cx| {
+                if view.claims.finish(generation, result) {
+                    view.claims_task = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn clear_claims(&mut self, cx: &mut Context<Self>) {
+        self.claims.clear();
+        self.claims_task = None;
+        cx.notify();
+    }
+
+    pub(super) fn select_preview_line(
+        &mut self,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus(window, cx);
+        let ProjectSource::Workspace(root) = &self.source else {
+            return;
+        };
+        let Some(file) = self.preview.path().map(str::to_owned) else {
+            return;
+        };
+        let room = self.room_dir(root);
+        let workspace = root.clone();
+        let generation = self.preview.claims.open(file.clone(), line);
+        self.preview.claims_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { line_claims::read(&room, &workspace, &file, line) })
+                .await;
+            this.update(cx, |view, cx| {
+                if view.preview.claims.finish(generation, result) {
+                    view.preview.claims_task = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn clear_preview_claims(&mut self, cx: &mut Context<Self>) {
+        self.preview.clear_claims();
+        cx.notify();
     }
 
     /// Reads `path` off the UI thread; the file shows when it is ready. A newer request or any
@@ -907,7 +993,7 @@ impl ProjectView {
         let Some((generation, request)) = prepare_blame(&mut self.listing, root) else {
             return;
         };
-        let room = root.join(".roomia");
+        let room = self.room_dir(root);
         let cancel = BlameCancel::new();
         let token = cancel.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -1011,6 +1097,18 @@ impl ProjectView {
             return;
         }
         let mods = stroke.modifiers;
+        if stroke.key == "escape" && !mods.modified() {
+            if self.listing.file().is_some() && self.claims.is_open() {
+                self.clear_claims(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.listing.file().is_none() && self.preview.claims.is_open() {
+                self.clear_preview_claims(cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         let alt_only = mods
             == gpui::Modifiers {
                 alt: true,
@@ -1591,6 +1689,9 @@ impl ProjectView {
                         if view.listing.blame_on() {
                             view.listing.show_card(number);
                         }
+                        if let Some(path) = view.listing.file().map(|file| file.path().to_owned()) {
+                            view.load_claims(path, number as usize, cx);
+                        }
                         cx.notify();
                     }))
                     .into_any_element()
@@ -1871,6 +1972,17 @@ impl ProjectView {
                             )
                     }))
                     .children(self.blame_card(cx))
+                    .children(render_claims_panel(
+                        &self.claims,
+                        &theme,
+                        &self.code.font,
+                        "project-claims",
+                        |view, window, cx| {
+                            view.focus(window, cx);
+                            view.clear_claims(cx);
+                        },
+                        cx,
+                    ))
                     .into_any_element()
             }
             OpenFile::Binary { bytes, path } => {
@@ -1934,6 +2046,237 @@ impl ProjectView {
             }
             _ => None,
         }
+    }
+}
+
+/// Bottom panel listing the claims that quote the clicked code line.
+pub(super) fn render_claims_panel(
+    claims: &LineClaimsState,
+    theme: &Theme,
+    code_font: &Font,
+    id_prefix: &'static str,
+    on_close: impl Fn(&mut ProjectView, &mut Window, &mut Context<ProjectView>) + 'static,
+    cx: &mut Context<ProjectView>,
+) -> Option<Div> {
+    let (file, line) = claims.target()?;
+    let s = &theme.sizes;
+    let c = &theme.colors;
+    let header = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(s.pad_small))
+        .px(px(s.pad))
+        .py(px(s.tiny))
+        .border_b_1()
+        .border_color(hsla(c.line_soft))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(c.text))
+                .child(line_claims::words::title(file, line)),
+        )
+        .child(
+            div()
+                .id((id_prefix, 0usize))
+                .flex_none()
+                .px(px(s.pad_small))
+                .py(px(s.tiny))
+                .rounded(px(theme.radii.row))
+                .cursor_pointer()
+                .text_color(hsla(c.muted))
+                .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                .child(line_claims::words::close())
+                .on_click(cx.listener(move |view, _, window, cx| on_close(view, window, cx))),
+        );
+    let body = div()
+        .id((id_prefix, 1usize))
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(s.pad))
+        .py(px(s.pad_small))
+        .flex()
+        .flex_col()
+        .gap(px(s.pad_small));
+    let body = match claims.load() {
+        LineClaimsLoad::Loading => body.child(
+            div()
+                .text_color(hsla(c.muted))
+                .child(line_claims::words::loading()),
+        ),
+        LineClaimsLoad::Failed(error) => body.child(
+            div()
+                .text_color(hsla(c.warn))
+                .child(line_claims::words::failed(error)),
+        ),
+        LineClaimsLoad::Ready(snapshot) if snapshot.is_empty() => body.child(
+            div()
+                .text_color(hsla(c.muted))
+                .child(line_claims::words::none()),
+        ),
+        LineClaimsLoad::Ready(snapshot) => body
+            .children(
+                snapshot
+                    .claims
+                    .iter()
+                    .map(|claim| claim_item(claim, theme, code_font)),
+            )
+            .children(snapshot.unreadable.iter().map(|bad| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(s.pad_small))
+                    .p(px(s.pad_small))
+                    .rounded(px(theme.radii.row))
+                    .bg(hsla(c.bar))
+                    .border_1()
+                    .border_color(hsla(c.warn.fade(0.45)))
+                    .child(pill(
+                        theme,
+                        line_claims::words::needs_look(),
+                        c.warn,
+                        c.warn.alpha(theme.opacity.pill_soft),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(hsla(c.warn))
+                            .child(line_claims::words::unreadable(&bad.id, &bad.error)),
+                    )
+            })),
+    };
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .max_h(px(260.))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .bg(hsla(c.raised))
+            .text_size(px(s.text_small))
+            .line_height(px(s.text_small * 1.4))
+            .text_color(hsla(c.text))
+            .child(header)
+            .child(body),
+    )
+}
+
+fn claim_item(claim: &LineClaim, theme: &Theme, code_font: &Font) -> Div {
+    let s = &theme.sizes;
+    let c = &theme.colors;
+    let badge = if claim.needs_look {
+        pill(
+            theme,
+            line_claims::words::needs_look(),
+            c.warn,
+            c.warn.alpha(theme.opacity.pill_soft),
+        )
+    } else {
+        pill(
+            theme,
+            line_claims::words::current(),
+            c.good,
+            c.good.alpha(theme.opacity.pill_soft),
+        )
+    };
+    let meta: Vec<&str> = [
+        Some(claim.id.as_str()),
+        Some(claim.writer.as_str()),
+        claim.job.as_deref(),
+        Some(claim.created.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .collect();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(s.tiny))
+        .p(px(s.pad_small))
+        .rounded(px(theme.radii.row))
+        .bg(hsla(c.bar))
+        .border_1()
+        .border_color(hsla(if claim.needs_look {
+            c.warn.fade(0.45)
+        } else {
+            c.line_soft
+        }))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(s.pad_small))
+                .child(badge)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(hsla(c.text))
+                        .child(claim.text.clone()),
+                ),
+        )
+        .when(!meta.is_empty(), |el| {
+            el.child(div().text_color(hsla(c.faint)).child(meta.join(" · ")))
+        })
+        .children(
+            claim
+                .evidence
+                .iter()
+                .map(|evidence| evidence_item(evidence, theme, code_font)),
+        )
+}
+
+fn evidence_item(evidence: &LineEvidence, theme: &Theme, code_font: &Font) -> Div {
+    let s = &theme.sizes;
+    let c = &theme.colors;
+    match &evidence.status {
+        EvidenceStatus::Current {
+            file,
+            line,
+            end_line,
+        } => div()
+            .text_color(hsla(c.muted))
+            .child(line_claims::place_range(
+                file,
+                *line,
+                *end_line,
+                evidence.symbol.as_deref(),
+            )),
+        EvidenceStatus::NeedsLook { reason } => div()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .child(
+                div()
+                    .text_color(hsla(c.warn))
+                    .child(line_claims::words::needs_look_reason(reason)),
+            )
+            .child(
+                div()
+                    .text_color(hsla(c.faint))
+                    .child(line_claims::quoted_from(evidence)),
+            )
+            .when(!evidence.excerpt.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px(px(s.pad_small))
+                        .py(px(s.tiny))
+                        .rounded(px(theme.radii.row))
+                        .bg(hsla(c.base))
+                        .border_1()
+                        .border_color(hsla(c.line_soft))
+                        .font(code_font.clone())
+                        .text_color(hsla(c.muted))
+                        .child(evidence.excerpt.clone()),
+                )
+            }),
     }
 }
 

@@ -37,6 +37,7 @@ pub mod last_crash;
 pub mod leader;
 pub mod leader_chat;
 pub mod leader_status;
+pub mod line_claims;
 pub mod line_input;
 pub mod login;
 pub mod map_level;
