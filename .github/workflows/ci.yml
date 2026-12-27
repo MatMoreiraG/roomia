@@ -52,7 +52,7 @@ jobs:
           # when the installer or this workflow changed.
           install=true
           if [ "$EVENT" = pull_request ] && [ -s "$RUNNER_TEMP/changed" ] &&
-            ! tr '\0' '\n' < "$RUNNER_TEMP/changed" | grep -qE '^(packaging/windows/|\.github/workflows/ci\.yml$)'; then
+            ! grep -qzE '^(packaging/windows/|\.github/workflows/ci\.yml$)' "$RUNNER_TEMP/changed"; then
             install=false
           fi
           echo "install=$install" | tee -a "$GITHUB_OUTPUT"
@@ -247,8 +247,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path app/Cargo.toml --locked --no-fail-fast
 
-  # Runs the Windows installer from a clean folder, as a user would, then again as an upgrade.
-  # roomwrap is skipped while its repository is private. Not a required check.
+  # Runs the Windows installer from a clean folder, as a user would, then again as an upgrade:
+  # roomia, the plugin host and the app from this checkout, roomwrap from its public repository
+  # with no GitHub login. Not a required check.
   windows-install:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.install != 'false') }}
@@ -262,25 +263,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-install
+          workspaces: |
+            . -> target-install
+            app -> target-install
       - name: Install twice and check what it left
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'roomia-root'
           $env:CARGO_INSTALL_ROOT = $root
+          # One build folder for both runs and the cache, so the second run is an upgrade build.
+          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target-install'
+          # No GitHub login: roomwrap must come from its public repository.
+          Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
           $bin = Join-Path $root 'bin'
           $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'roomia.lnk'
           foreach ($run in 1, 2) {
-            powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\install.ps1 -SkipLoopback -SkipRoomwrap
-            if ($LASTEXITCODE -ne 0) { Write-Error "install run $run failed with $LASTEXITCODE"; exit 1 }
-            foreach ($name in 'roomia.exe', 'roomia-plugin-host.exe', 'roomia-app.exe') {
-              if (-not (Test-Path -LiteralPath (Join-Path $bin $name) -PathType Leaf)) { Write-Error "run $run left no $name"; exit 1 }
+            powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\install.ps1 -SkipLoopback
+            if ($LASTEXITCODE -ne 0) { Write-Error "install run $run failed with $LASTEXITCODE" }
+            foreach ($name in 'roomia.exe', 'roomwrap.exe', 'roomia-plugin-host.exe', 'roomia-app.exe') {
+              if (-not (Test-Path -LiteralPath (Join-Path $bin $name) -PathType Leaf)) { Write-Error "run $run left no $name" }
             }
             & (Join-Path $bin 'roomia.exe') --version
-            if ($LASTEXITCODE -ne 0) { Write-Error 'roomia --version failed'; exit 1 }
+            if ($LASTEXITCODE -ne 0) { Write-Error 'roomia --version failed' }
             $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-            if ($shortcut.TargetPath -ne (Join-Path $bin 'roomia-app.exe') -or $shortcut.Arguments) {
-              Write-Error "run $run: the shortcut points at '$($shortcut.TargetPath)' '$($shortcut.Arguments)'"; exit 1
+            if ($shortcut.TargetPath -ne (Join-Path $bin 'roomia-app.exe') -or $shortcut.Arguments -or $shortcut.WorkingDirectory -ne $env:USERPROFILE) {
+              Write-Error "run ${run}: the shortcut is '$($shortcut.TargetPath)' '$($shortcut.Arguments)' in '$($shortcut.WorkingDirectory)'"
             }
             # The second run must replace a shortcut that carries other arguments.
             $shortcut.Arguments = '--roomia C:\elsewhere.exe'
