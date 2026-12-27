@@ -19,6 +19,7 @@
 //! A note without `writer` belongs to the user: code reads it and never writes into it. Notes
 //! code files are named by a slug of their summary and never renamed afterwards.
 
+pub mod affects;
 mod audit;
 pub mod claims;
 mod config;

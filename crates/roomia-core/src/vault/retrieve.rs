@@ -579,7 +579,7 @@ impl Vault {
 
 /// A standing rule: an old `rule`, or a `decision` the leader accepted, with `scope: room`. A
 /// proposed (or rejected) decision is never a rule.
-fn is_room_rule(note: &Note) -> bool {
+pub(super) fn is_room_rule(note: &Note) -> bool {
     !note.belongs_to_user()
         && note.scope() == Some("room")
         && match note.note_type() {
