@@ -255,7 +255,7 @@ const REFRESH_PROMPT: &str = "ok";
 
 /// The cheapest bare call: no tools, MCP servers, user settings, slash commands or saved session.
 fn refresh_cmd(config: &Config) -> Command {
-    let mut cmd = Command::new("claude");
+    let mut cmd = roomia_platform::cli::command("claude");
     for (key, _) in env::vars_os() {
         if claude_session_var(&key) {
             cmd.env_remove(key);

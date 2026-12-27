@@ -10,7 +10,7 @@
 //! Reading is cache-only; [`refresh_cursor`] runs the CLI at most every [`READ_INTERVAL`] and
 //! [`refresh_cursor_forced`] always.
 
-use std::{path::Path, process::Command, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, TimeZone, Utc};
@@ -77,7 +77,7 @@ pub fn refresh_cursor_forced(home: &Path) -> Result<()> {
 }
 
 fn usage() -> Result<Usage> {
-    let mut cmd = Command::new(CLI);
+    let mut cmd = roomia_platform::cli::command(CLI);
     cmd.arg("usage")
         .env("NO_COLOR", "1")
         .env_remove("CURSOR_API_KEY");

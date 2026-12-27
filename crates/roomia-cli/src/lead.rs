@@ -123,7 +123,7 @@ fn base(lead: &Lead) -> Command {
             "devin" => roomia_core::adapters::devin::CLI.to_owned(),
             _ => service.to_owned(),
         });
-    let mut cmd = Command::new(program);
+    let mut cmd = roomia_platform::cli::command(program);
     // Only Claude and Codex have accounts in their own config dir; the others keep theirs.
     if let Some(variable) = quota::dir_variable(service) {
         for variable in account::AUTH_VARS {

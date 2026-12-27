@@ -90,7 +90,7 @@ pub fn refresh_devin_forced(home: &Path, _workspace: &Path) -> Result<()> {
 }
 
 fn usage(cache: &Path) -> Result<Usage> {
-    let mut cmd = Command::new(CLI);
+    let mut cmd = roomia_platform::cli::command(CLI);
     // In-process keeps the agent loop in this process, so killing it leaves no daemon behind.
     cmd.args(["--process-model", "in-process"])
         .env("TERM", "xterm-256color")

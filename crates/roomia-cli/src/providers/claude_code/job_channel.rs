@@ -94,7 +94,7 @@ impl From<bool> for Channel {
 /// room.
 pub(crate) fn prepare(base: &Command, server: &McpServer, wanted: bool, home: &Path) -> Channel {
     let version = if wanted {
-        version(base.get_program())
+        version(base)
     } else {
         None
     };
@@ -128,10 +128,11 @@ pub(crate) fn prepare(base: &Command, server: &McpServer, wanted: bool, home: &P
     }
 }
 
-fn version(program: &OsStr) -> Option<(u32, u32, u32)> {
+fn version(base: &Command) -> Option<(u32, u32, u32)> {
     // The research preview flags are deliberately hidden from Claude Code's help.
-    let mut probe = Command::new(program);
-    probe.arg("--version");
+    let mut probe = Command::new(base.get_program());
+    // `base` has no arguments of its own, only those that start the program (an npm shim's).
+    probe.args(base.get_args()).arg("--version");
     let output = capture(probe, Duration::from_secs(3)).ok()?;
     if !output.status.success() {
         return None;
@@ -667,7 +668,7 @@ pub(crate) fn run_claude(
     if let Some(dir) = base.get_current_dir() {
         cmd.current_dir(dir);
     }
-    cmd.args(args);
+    cmd.args(base.get_args()).args(args);
     capture(cmd, MCP_COMMAND_TIMEOUT).map_err(|error| {
         format!(
             "`claude {}` did not run: {error}",
