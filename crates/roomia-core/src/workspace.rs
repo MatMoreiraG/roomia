@@ -1451,7 +1451,6 @@ impl Worktree {
     }
 
     /// [`Worktree::cleanup_with_deliverables`] for the commit the job branch holds now.
-    #[cfg(test)]
     pub(crate) fn cleanup(&self) -> Option<String> {
         match self.branch_head() {
             Ok(head) => self.cleanup_with_deliverables(&head, &[]),
