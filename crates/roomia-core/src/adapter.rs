@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -3545,130 +3545,6 @@ pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<O
         },
         |_| Ok(()),
     )
-}
-
-/// The sandbox of roomia's own run of a CLI outside a call (a login, a login check, a quota or model
-/// list reading). An agent can write in the CLI's folder, so a hook, MCP server, plugin or setting
-/// it left there must not run with the user's rights. Like a call, the run has the folders it needs
-/// writable, every other login hidden and the network on. It works in an empty folder.
-pub(crate) struct OwnRun {
-    scratch: tempfile::TempDir,
-    pub(crate) workspace: PathBuf,
-    program: PathBuf,
-    home: PathBuf,
-}
-
-impl OwnRun {
-    /// Refuses a `cmd` that is not installed.
-    pub(crate) fn new(home: &Path, cmd: &Command) -> Result<Self> {
-        let cache = quota::cache_dir(home);
-        fs::create_dir_all(&cache)?;
-        let scratch = tempfile::Builder::new()
-            .prefix("own-run-")
-            .tempdir_in(&cache)?;
-        let workspace = roomia_platform::fs::canonicalize(scratch.path())?;
-        let name = cmd.get_program();
-        let program = crate::instances::executable_path(&workspace, name)
-            .with_context(|| format!("{} is not installed", name.to_string_lossy()))?;
-        Ok(Self {
-            workspace,
-            program: roomia_platform::fs::canonicalize(&program)?,
-            scratch,
-            home: home.to_owned(),
-        })
-    }
-
-    /// `cmd` in the sandbox, and the guard of its working folder. `hide` adds to the registered
-    /// accounts and the user's own Claude and Codex folders.
-    pub(crate) fn command(
-        self,
-        mut cmd: Command,
-        cli: &str,
-        writable: Vec<PathBuf>,
-        mut hide: Vec<PathBuf>,
-    ) -> Result<(Command, tempfile::TempDir)> {
-        let routing = self.workspace.join("routing.toml");
-        fs::write(&routing, "")?;
-        cmd.current_dir(&self.workspace).env("PWD", &self.workspace);
-        hide.extend(
-            crate::accounts::all()
-                .iter()
-                .flat_map(crate::accounts::Account::session_dirs),
-        );
-        hide.extend(
-            ["claude", "codex"]
-                .into_iter()
-                .filter_map(quota::primary_dir),
-        );
-        // `bwrap` exits with 1 for a program it can't see, which a login check reads as signed out.
-        let secrets = platform::SECRET_PATHS
-            .iter()
-            .map(|path| self.home.join(path));
-        for dir in secrets
-            .chain(platform::extra_secret_paths())
-            .chain(hide.iter().cloned())
-        {
-            ensure!(
-                !self.program.starts_with(crate::accounts::canonical(&dir))
-                    || writable.iter().any(|dir| self.program.starts_with(dir)),
-                "{} is installed in {}, which the sandbox hides",
-                self.program.display(),
-                dir.display()
-            );
-        }
-        let cmd = platform::sandbox(
-            cmd,
-            &self.workspace,
-            &self.workspace,
-            SandboxPolicy {
-                routing: &routing,
-                role: None,
-                hooks: None,
-                native: false,
-                keyring: false,
-                cli: Some(cli),
-            },
-            SandboxMode::Required,
-            HomeMounts {
-                home: &self.home,
-                mode: SandboxHome::HideSecrets,
-                hide: &hide,
-            },
-            move || Ok(writable),
-        )?;
-        Ok((cmd, self.scratch))
-    }
-}
-
-/// [`OwnRun`] for Claude, Codex or OpenCode in `config`'s worker login or extra account folder.
-/// Any other CLI, and the user's own folder, runs as it is.
-pub fn account_run(
-    cmd: Command,
-    agent: &str,
-    config: &Config,
-) -> Result<(Command, Option<tempfile::TempDir>)> {
-    if agent == "opencode" && config.config_dir.is_some() {
-        let (cmd, scratch) = crate::adapters::opencode::own_run(cmd, config)?;
-        return Ok((cmd, Some(scratch)));
-    }
-    let worker = config.worker_login();
-    let Some(dir) = worker.or(config.config_dir.as_deref()).filter(|dir| {
-        worker_folders::supports(agent)
-            && quota::primary_dir(agent).as_deref() != Some(&crate::accounts::canonical(dir))
-            // Claude's login is in the Keychain there, which the sandbox hides (#362).
-            && !(cfg!(target_os = "macos") && agent == "claude")
-    }) else {
-        return Ok((cmd, None));
-    };
-    let cli = if worker.is_some() && agent == "codex" {
-        "codex-worker"
-    } else {
-        agent
-    };
-    let hide = config.hidden_account_dirs.clone();
-    let run = OwnRun::new(&config.home, &cmd)?;
-    let (cmd, scratch) = run.command(cmd, cli, vec![dir.to_owned()], hide)?;
-    Ok((cmd, Some(scratch)))
 }
 
 /// Starts a CLI login check with only [`BASE_ENV`] and the session bus, where a login may sit in

@@ -7931,12 +7931,7 @@ fn untrusted_codex_review_refuses_an_unregistered_config_dir() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "an account's login needs the sandbox"
-)]
 fn isolated_login_and_call_preserve_the_default_home() -> Result<()> {
-    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;

@@ -246,10 +246,7 @@ fn refresh_accounts_with(
         } else if !stale.iter().any(|s| s.name() == instance.name()) {
             lines.push(format!("{name}: shares an account refreshed above"));
         } else {
-            let mut config = Config {
-                hidden_account_dirs: settings.config_dirs().collect(),
-                ..Config::default()
-            };
+            let mut config = Config::default();
             instance.configure(&mut config);
             let result = instance.bind_login(&mut config).and_then(|()| {
                 if instance.adapter() == Agent::Codex {

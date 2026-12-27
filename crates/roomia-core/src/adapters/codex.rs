@@ -868,7 +868,6 @@ pub fn refresh_quota(config: &Config) -> Result<()> {
     let mut cmd = command("codex", &std::env::temp_dir());
     config.env_args(&mut cmd, "codex");
     cmd.arg("app-server");
-    let (mut cmd, _scratch) = crate::adapter::account_run(cmd, "codex", config)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

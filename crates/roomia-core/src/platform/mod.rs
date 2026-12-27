@@ -915,7 +915,7 @@ pub(crate) fn sandbox(
     let result: Result<Box<dyn FnOnce(Command) -> Command>> = {
         let _ = (room, workspace, policy, home, writable_dirs);
         Err(anyhow::anyhow!(
-            "the CLI sandbox requires Linux, Windows or macOS"
+            "the OpenCode sandbox requires Linux, Windows or macOS"
         ))
     };
     let best_effort = mode == SandboxMode::BestEffort;
@@ -923,7 +923,7 @@ pub(crate) fn sandbox(
         Ok(wrap) => Ok(wrap(cmd)),
         Err(error) if best_effort && !is_refusal(&error) => Ok(cmd),
         Err(error) if policy.native => Err(error.context("provider role sandbox unavailable")),
-        Err(error) => Err(error.context("CLI sandbox unavailable")),
+        Err(error) => Err(error.context("OpenCode sandbox unavailable")),
     }
 }
 
@@ -1562,7 +1562,11 @@ mod tests {
             unavailable,
         )
         .unwrap_err();
-        assert!(required.to_string().contains("CLI sandbox unavailable"));
+        assert!(
+            required
+                .to_string()
+                .contains("OpenCode sandbox unavailable")
+        );
         let fallback = sandbox(
             Command::new("opencode"),
             room,

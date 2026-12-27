@@ -10,7 +10,7 @@ pub use roomia_core::accounts::{
     AUTH_VARS, Account, all, canonical, conventional_dir, find, preference, raw, store,
 };
 use roomia_core::{
-    adapter::{Config, account_run},
+    adapter::Config,
     instances::{Agent, LoginCheck, LoginState},
     names::Names,
     room::Room,
@@ -24,7 +24,6 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use tempfile::TempDir;
 
 use roomia_core::platform::os;
 
@@ -234,7 +233,7 @@ fn confirm(yes: bool) -> Result<()> {
     Ok(())
 }
 
-fn login_command(account: &Account, dir: PathBuf) -> Result<(Command, Option<TempDir>)> {
+fn login_command(account: &Account, dir: PathBuf) -> Command {
     cli_login(
         &account.service,
         Config {
@@ -244,10 +243,8 @@ fn login_command(account: &Account, dir: PathBuf) -> Result<(Command, Option<Tem
     )
 }
 
-/// The login of `service`'s own CLI, in the folder `config` names and in the sandbox, with the
-/// guard to keep while it runs. The CLI prints its sign-in address when it can't open the browser
-/// from there.
-fn cli_login(service: &str, mut config: Config) -> Result<(Command, Option<TempDir>)> {
+/// The login of `service`'s own CLI, in the folder `config` names.
+fn cli_login(service: &str, mut config: Config) -> Command {
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
         .unwrap_or_else(|_| service.to_owned());
     let mut cmd = Command::new(program);
@@ -259,7 +256,7 @@ fn cli_login(service: &str, mut config: Config) -> Result<(Command, Option<TempD
     // Login runs with the directory only; never with a stored secret.
     config.env_remove = AUTH_VARS.iter().map(|key| (*key).into()).collect();
     config.env_args(&mut cmd, service);
-    account_run(cmd, service, &config)
+    cmd
 }
 
 /// The Claude or Codex account `name`, which may be a built-in agent, by the id its worker login
@@ -304,8 +301,7 @@ pub fn worker_login(name: &str) -> Result<()> {
         worker: Some(WorkerCall::login_only(dir)),
         ..Default::default()
     };
-    let (mut login, _scratch) = cli_login(agent.name(), config)?;
-    let status = login
+    let status = cli_login(agent.name(), config)
         .status()
         .with_context(|| format!("could not start the {} CLI", agent.name()))?;
     ensure!(
@@ -371,11 +367,11 @@ fn sign_in(account: &Account) -> Result<()> {
         check_service(&account.service)?;
     }
     println!(
-        "Open the address the login prints and sign in with the account you want. If your browser \
-         is signed in to another one, use a private window (or another browser profile)."
+        "The login opens your default browser, which may be signed in to another account. If it \
+         is the wrong one, copy the URL printed below into a private window (or another browser \
+         profile) and sign in with the account you want."
     );
-    let (mut login, _scratch) = login_command(account, dir)?;
-    let status = login
+    let status = login_command(account, dir)
         .status()
         .with_context(|| format!("could not start the {} CLI", account.service))?;
     ensure!(
@@ -605,17 +601,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn add_creates_private_dir_and_runs_login_with_isolated_env() {
-        if !roomia_core::nested_bwrap_works() {
-            return;
-        }
         with_home(
             "add_creates_private_dir_and_runs_login_with_isolated_env",
             |home| {
+                let out = home.join("login.txt");
                 let fake = home.join("claude");
                 fs::write(
                     &fake,
                     r#"#!/bin/sh
-printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$CLAUDE_CONFIG_DIR/login.txt"
+printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
 "#,
                 )
                 .unwrap();
@@ -630,7 +624,7 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$CLAUDE_CONFIG_DIR/login.txt"
                     std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
                     0o700
                 );
-                let line = fs::read_to_string(account.dir.join("login.txt")).unwrap();
+                let line = fs::read_to_string(out).unwrap();
                 assert!(line.starts_with(&account.dir.display().to_string()));
                 assert!(line.contains("auth login"));
                 assert_eq!(env(&account).unwrap()[0].0, "CLAUDE_CONFIG_DIR");
@@ -712,16 +706,13 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$CLAUDE_CONFIG_DIR/login.txt"
     #[cfg(unix)]
     #[test]
     fn login_switches_a_saved_account() {
-        if !roomia_core::nested_bwrap_works() {
-            return;
-        }
         with_home("login_switches_a_saved_account", |home| {
             let fake = home.join("claude");
             fs::write(
                 &fake,
                 r#"#!/bin/sh
 test -e "$HOME/cancel" && exit 1
-printf '%s %s' "${ANTHROPIC_API_KEY-none}" "$*" > "$CLAUDE_CONFIG_DIR/login.txt"
+printf '%s %s' "${ANTHROPIC_API_KEY-none}" "$*" > "$HOME/login.txt"
 "#,
             )
             .unwrap();
@@ -739,7 +730,7 @@ printf '%s %s' "${ANTHROPIC_API_KEY-none}" "$*" > "$CLAUDE_CONFIG_DIR/login.txt"
 
             fs::remove_file(home.join("cancel")).unwrap();
             login("claude2").unwrap();
-            let ran = fs::read_to_string(account.dir.join("login.txt")).unwrap();
+            let ran = fs::read_to_string(home.join("login.txt")).unwrap();
             assert_eq!(ran, "none auth login");
             assert_eq!(fs::read_to_string(&file).unwrap(), "sk-fake-saved");
             // The file is still there, but the account no longer reads it.
