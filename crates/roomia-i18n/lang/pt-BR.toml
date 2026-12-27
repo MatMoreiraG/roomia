@@ -846,6 +846,7 @@
 "wiki_parts.age_hours" = "{count}h"
 "wiki_parts.age_days" = "{count}d"
 "wiki_parts.total" = "Marcadas: {count} partes, ~{tokens} tokens"
+"wiki_parts.coverage" = "Explicadas: {done}/{total} partes"
 "wiki_parts.no_agent" = "Nenhum agente instalado e habilitado"
 "wiki_parts.generate" = "Gerar"
 "wiki_parts.stop" = "Parar"
