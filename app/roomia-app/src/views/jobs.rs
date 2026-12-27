@@ -1169,7 +1169,17 @@ impl RoomiaApp {
                 });
         }
         if status != Status::Review {
-            return block;
+            // Its own row, after everything that was there, so nothing moves.
+            return block.when(review.revertible, |el| {
+                let command = idle.then_some(ReviewCommand::Revert);
+                el.child(row().child(self.command_button(
+                    id,
+                    "job-revert",
+                    text::revert(),
+                    command,
+                    cx,
+                )))
+            });
         }
 
         let typed = self.jobs.note.text().trim().to_owned();
@@ -1733,6 +1743,10 @@ mod text {
 
     pub fn ask_leader() -> &'static str {
         t("jobs.review.ask_leader", "Send to leader review")
+    }
+
+    pub fn revert() -> &'static str {
+        t("jobs.review.revert", "Revert")
     }
 
     pub fn sent_to_leader() -> &'static str {

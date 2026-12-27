@@ -781,6 +781,8 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
                 "params": {"content": content},
             })));
         }
+        // `[merge] unanswered_review`; a failure leaves the reviews waiting for the next poll.
+        let _ = jobs.answer_unanswered(room, chrono::Utc::now(), None);
         if let Ok(inbox) = jobs.poll_inbox(&mut poll) {
             if let Some(inbox) = inbox {
                 unread = inbox.unread;

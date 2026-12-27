@@ -53,6 +53,8 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # worktrees = true  # each writing job gets its own Git checkout; false shares this one under locks
 # [merge]
 # approver = "any"  # user: only the user can approve a job that waits for review
+# unanswered_review = "wait"  # nobody answers a review: wait, land (tagged not reviewed) or park
+# unanswered_after = "30m"  # how long it waits before land or park; unset applies it at once
 # on_conflict = "ask_leader"  # park, resume the job's session (same_agent), or call resolver_agent (resolver) once
 # resolver_agent = ""  # required when on_conflict = "resolver"
 # test_timeout = "10m"  # per command

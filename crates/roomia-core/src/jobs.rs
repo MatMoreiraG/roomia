@@ -23,7 +23,7 @@ mod reviewed;
 
 pub use reviewed::{
     Decision, Findings, NextStep, NoDiff, ReviewState, ReviewTags, Reviewer, Verdict, findings,
-    review_state,
+    review_state, standing_revert,
 };
 
 use crate::{
@@ -32,7 +32,7 @@ use crate::{
     adapters::{agy, claude, codex, opencode},
     call_policy::{
         Approver, CheckPolicy, Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode,
-        RoomPolicy,
+        RoomPolicy, UnansweredReview,
     },
     check::{CheckRun, GateOutcome, GateState, Limits, Next, Rounds, fix_allowance},
     cost_summary::{self, Comparison},
@@ -641,6 +641,12 @@ pub(crate) struct Job {
     /// callers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     leader_call: Option<(u32, Option<u64>)>,
+    /// The landed job this one takes back (#170): roomia wrote its commit, no agent ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverts: Option<String>,
+    /// The newest job made to revert this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverted_by: Option<String>,
 }
 
 // C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
@@ -1110,6 +1116,8 @@ impl Job {
             conversation_end: None,
             worker: used_worker(config),
             leader_call: None,
+            reverts: None,
+            reverted_by: None,
         }
     }
 
@@ -3881,6 +3889,8 @@ impl Jobs {
             conversation_end: None,
             worker: None,
             leader_call: None,
+            reverts: None,
+            reverted_by: None,
         })?;
         Ok(instruction)
     }
@@ -7220,15 +7230,7 @@ impl Jobs {
         review.verdict = Some(verdict);
         // An approval is a review of the diff whose receipt it gave.
         job.marks.set(by, &review.commit, approved_at);
-        let now = Utc::now();
-        if let Some(finished) = job.finished.take() {
-            job.started += (now - finished).max(chrono::Duration::zero());
-        }
-        job.merge_started = Some(now);
-        job.status = Status::Merging;
-        job.phase = Some("queued".into());
-        job.stages.record_review_approved(approved_at);
-        job.stages.record_entered_merge_queue(now);
+        start_approved_merge(&mut job, approved_at);
         let assigned = assign(&mut job, &pending)?;
         if let Some((whole, names)) = partial {
             let worktree = &pending.worktree;
@@ -7276,13 +7278,17 @@ impl Jobs {
     /// the process the record names may act on it.
     pub fn review_work(&self, id: &str) -> Result<Option<ReviewWork>> {
         // A new job's runner must take its runner lock at once, not wait here for the jobs lock.
-        if !self.has_review(id) {
+        if !self.has_review(id) && !self.is_revert(id) {
             return Ok(None);
         }
         let _lock = self.lock()?;
         let job = self.read(id)?;
         if job.pid != process::id() || job.birth != process_birth(job.pid) {
             return Ok(None);
+        }
+        // A revert has no agent to run: its runner only merges it.
+        if job.reverts.is_some() && job.reviews.is_empty() {
+            return Ok((job.status == Status::Merging).then_some(ReviewWork::Merge));
         }
         let in_revision = job.in_revision();
         let verdict = job
@@ -8316,6 +8322,20 @@ fn first_few(items: impl Iterator<Item = String>, total: usize) -> String {
         0 => shown.join(", "),
         more => format!("{} and {more} more", shown.join(", ")),
     }
+}
+
+/// Moves an approved job from review into the merge queue. The wait for the review is not
+/// runtime.
+fn start_approved_merge(job: &mut Job, approved_at: DateTime<Utc>) {
+    let now = Utc::now();
+    if let Some(finished) = job.finished.take() {
+        job.started += (now - finished).max(chrono::Duration::zero());
+    }
+    job.merge_started = Some(now);
+    job.status = Status::Merging;
+    job.phase = Some("queued".into());
+    job.stages.record_review_approved(approved_at);
+    job.stages.record_entered_merge_queue(now);
 }
 
 fn review_verdict(action: ReviewAction, reason: &str) -> Result<ReviewVerdict> {

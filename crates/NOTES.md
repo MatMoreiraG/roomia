@@ -559,6 +559,22 @@ picks one (app buttons, `roomia merge next-step ID redo|stronger|effort|later|le
 when the user rejected, in the app). The choice goes to the leader's mailbox, and the leader places
 the call; `later` sends nothing. Roomia starts no call by itself and locks no tool.
 
+Revert (#170, `jobs/reviewed.rs`). `roomia merge revert ID` (the user from their own terminal, or
+the leader) and "Revert" in the Jobs tab take back a landed job. The revert is a job of its own
+(agent `roomia`, role junior, `paths` the reverted files, `reverts` / `reverted_by` on the records)
+with one new commit that reverses only that job's own changes (from `own_start`,
+`Worktree::commit_revert`), and it goes through the merge queue and its review rules like any job.
+Later changes that overlap it refuse it before any job is made; a conflict that appears in the queue
+parks it, and no agent resolves it. History is never rewritten.
+
+Nobody answers (#226). `[merge] unanswered_review` is `wait` (default), `land` or `park`, and
+`unanswered_after` (unset: at once) how long a review waits first. No daemon applies it
+(`Jobs::answer_unanswered`): the leader's MCP server on each reply and in the Claude channel watch,
+the app for the selected room and `roomia jobs` from the user's terminal do. `land` writes the
+approval with no party's mark, so the job reads "not reviewed"; it never lands a review held for
+dropped parents or discarded room changes. `park` frees the chair as a parked merge, and
+`roomia merge retry ID` opens the review again.
+
 Approval in part and line notes (#170, `workspace/hunks.rs`). A waiting job's diff is split into
 changes numbered from 1: one per hunk, or a whole file for a new, deleted, binary, mode-changed,
 link or type-changed one, and one change for both sides of a rename or of a file swapped with a

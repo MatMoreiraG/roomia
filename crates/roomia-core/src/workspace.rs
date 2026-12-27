@@ -1452,7 +1452,6 @@ impl Worktree {
     }
 
     /// [`Worktree::cleanup_with_deliverables`] for the commit the job branch holds now.
-    #[cfg(test)]
     pub(crate) fn cleanup(&self) -> Option<String> {
         match self.branch_head() {
             Ok(head) => self.cleanup_with_deliverables(&head, &[]),
@@ -1891,6 +1890,36 @@ impl Worktree {
             ],
         )?;
         Ok(nul_paths(&output.stdout))
+    }
+
+    /// Commits in this fresh checkout the reverse of what the landed commit `head` of the
+    /// project adds itself (see [`own_start`]), as a new commit on the checkout's start, and
+    /// returns the files it changes: none when that work is no longer there. The inner error
+    /// names the paths where the reverse does not apply, and then nothing was committed.
+    pub(crate) fn commit_revert(
+        &self,
+        from: &str,
+        head: &str,
+        base: Option<&str>,
+        subject: &str,
+    ) -> Result<Result<Vec<PathBuf>, Vec<String>>> {
+        let start = own_start(&self.project, from, head, base)?;
+        let current = git_text(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        // The reverse is the change from `head` back to `start`, applied to the room branch.
+        let tree = match replayed_tree(&self.path, head, &start, &current)? {
+            Ok(tree) => tree,
+            Err(paths) => return Ok(Err(paths)),
+        };
+        if tree == git_text(&self.path, &["rev-parse", "--verify", "HEAD^{tree}"])? {
+            return Ok(Ok(Vec::new()));
+        }
+        let commit = git_text(
+            &self.path,
+            &["commit-tree", &tree, "-p", &current, "-m", subject],
+        )?;
+        // The checkout was just made, so it holds nothing to lose.
+        worktree_git(&self.path, ["reset", "-q", "--hard", &commit])?;
+        Ok(Ok(self.paths_between(&current, &commit)?))
     }
 
     /// Those of `files` that neither `paths` nor the job's declared `access` covers.

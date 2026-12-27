@@ -5,6 +5,7 @@
 //! screen, and core records the receipt and the decision.
 
 use std::{
+    collections::HashSet,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -38,20 +39,42 @@ fn open(path: &Path) -> Result<Room, String> {
 pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
     let room = open(path)?;
     let jobs = view::job_history(&room, Utc::now()).map_err(|error| format!("{error:#}"))?;
-    Ok(jobs
+    let mut reverted = HashSet::new();
+    let mut rows: Vec<JobRow> = jobs
         .iter()
         .map(|job| {
             let record = view::job_file(&room, &job.id, "json")
                 .ok()
                 .and_then(|path| std::fs::read(path).ok());
             let record = record.as_deref();
+            reverted.extend(record.and_then(|record| jobs::standing_revert(record, job.status)));
             JobRow {
                 stage: record.and_then(|record| Stage::of(job.status, record)),
                 review: record.and_then(|record| jobs::review_state(record, job.status)),
                 ..JobRow::from_view(job)
             }
         })
-        .collect())
+        .collect();
+    for row in &mut rows {
+        if let Some(review) = &mut row.review
+            && reverted.contains(&row.id)
+        {
+            review.revertible = false;
+        }
+    }
+    Ok(rows)
+}
+
+/// Applies `[merge] unanswered_review` to the room at `path` as the app sees time pass. A landing
+/// runs in a `job-run` process of `binary`, never of the app itself, so without one it waits.
+pub fn answer_unanswered(binary: Result<PathBuf, String>, path: &Path) {
+    let Some(binary) = binary.ok().and_then(|path| std::path::absolute(path).ok()) else {
+        return;
+    };
+    if let Ok(room) = Room::open(path) {
+        // A job that could not be answered keeps waiting, and the list shows it.
+        let _ = Jobs::new(&room).answer_unanswered(&room, Utc::now(), Some(&binary));
+    }
 }
 
 /// The diff of job `id`, waiting for review or landed, split into lines. Core records its
@@ -94,6 +117,7 @@ pub enum ReviewCommand {
     Reject { reason: String },
     AskLeader { reason: String },
     Next { step: NextStep },
+    Revert,
 }
 
 /// Runs `command` on job `id` as the user. An approval or send-back returns once core has handed
@@ -136,6 +160,9 @@ pub fn review(
         }
         ReviewCommand::AskLeader { reason } => jobs.ask_leader_review(&room, &selector, &reason),
         ReviewCommand::Next { step } => jobs.choose_next_step(&room, &selector, step),
+        ReviewCommand::Revert => {
+            jobs.hand_off_revert(&room, &selector, Reviewer::User, Some(&program()?))
+        }
     };
     done.map(drop).map_err(|error| format!("{error:#}"))
 }

@@ -253,6 +253,7 @@
 "jobs.review.open_diff" = "Open diff"
 "jobs.review.open_first" = "Open the diff first."
 "jobs.review.reject" = "Reject"
+"jobs.review.revert" = "Revert"
 "jobs.review.send_back" = "Send back"
 "jobs.review.sent_to_leader" = "Sent to the leader's mailbox."
 "jobs.review.user_marked" = "You marked this job reviewed."

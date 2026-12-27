@@ -861,6 +861,13 @@ impl RoomiaApp {
                     });
                 }
                 if let Some(path) = selected {
+                    let Ok(binary) = this.read_with(cx, |app, _| app.roomia.clone()) else {
+                        break;
+                    };
+                    let swept = path.clone();
+                    cx.background_executor()
+                        .spawn(async move { job_read::answer_unanswered(binary, &swept) })
+                        .await;
                     Self::read_room(this.clone(), path, cx).await;
                 }
                 Self::read_other_panes(this.clone(), cx).await;
