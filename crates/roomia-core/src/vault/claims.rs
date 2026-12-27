@@ -252,7 +252,34 @@ pub struct ClaimsAt {
     pub unreadable: Vec<(String, String)>,
 }
 
+/// The claims that stopped being current, by id, each with its check.
+#[derive(Debug, Default)]
+pub struct StaleClaims {
+    pub claims: Vec<(Claim, ClaimCheck)>,
+    /// Records that could not be read, so nothing is known about whether they hold.
+    pub unreadable: Vec<(String, String)>,
+}
+
 impl Vault {
+    /// The claims that need a look in the working tree as it is now, for after a landing and for
+    /// when the room is opened. A claim stays listed until its evidence holds again, so a change
+    /// made while nothing was running is listed too. No model is called and the wiki setting does
+    /// not matter. Takes the vault lock: do not call it while holding it.
+    pub fn stale_claims(&self) -> Result<StaleClaims> {
+        let stored = self.claims()?;
+        let checks = self.check_claims(&stored.claims);
+        let claims = stored
+            .claims
+            .into_iter()
+            .zip(checks)
+            .filter(|(_, check)| !check.is_current())
+            .collect();
+        Ok(StaleClaims {
+            claims,
+            unreadable: stored.unreadable,
+        })
+    }
+
     /// Quotes lines `first` to `last` (1-based, inclusive) of a workspace file as evidence.
     ///
     /// Refused when the check could not find them again for certain (the same lines appear twice

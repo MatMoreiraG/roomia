@@ -560,6 +560,57 @@ fn a_line_leads_to_the_claims_that_quote_it_after_it_moved() {
 }
 
 #[test]
+fn claims_that_stopped_being_current_are_listed_on_opening_and_after_a_landing() {
+    let fixture = Fixture::new();
+    let room = fixture.workspace.join(".roomia");
+    fs::write(room.join("room.toml"), "[vault]\nwiki = false\n").expect("room.toml");
+    let held = fixture
+        .vault
+        .file_claim(NoteActor::User, "The lock waits", vec![fixture.quote()])
+        .expect("file claim");
+    let other = fixture.vault.quote("src/other.rs", 1, 1).expect("quote");
+    fixture
+        .vault
+        .file_claim(NoteActor::User, "Other does nothing", vec![other])
+        .expect("file claim");
+    assert!(
+        fixture
+            .vault
+            .stale_claims()
+            .expect("stale")
+            .claims
+            .is_empty()
+    );
+
+    // Changed with nothing running; a handle opened afterwards sees it.
+    fixture.write("src/lock.rs", "// Gone.\n");
+    let reopened = Vault::at(&room, &fixture.workspace);
+    let found = reopened.stale_claims().expect("stale");
+    assert_eq!(found.claims.len(), 1);
+    assert_eq!(found.claims[0].0.id, held.id);
+    assert_eq!(found.claims[0].1.label(), "needs a look");
+    assert!(found.unreadable.is_empty());
+
+    let broken = fixture.vault.root().join("claims/broken.toml");
+    fs::write(broken, "text = ").expect("write");
+    let paths = ["src/lock.rs".to_owned()];
+    let landed = fixture
+        .vault
+        .after_landing(&crate::vault::Landing {
+            job: "j4x9z",
+            paths: &paths,
+            at: chrono::Local::now().fixed_offset(),
+        })
+        .expect("after landing");
+    assert_eq!(landed.stale_claims, [held.id]);
+    assert_eq!(landed.warnings.len(), 1, "{:?}", landed.warnings);
+
+    // Put back: the claim holds again and leaves the list.
+    fixture.write("src/lock.rs", &lock_file());
+    assert!(reopened.stale_claims().expect("stale").claims.is_empty());
+}
+
+#[test]
 fn quotes_that_cannot_be_kept_are_refused() {
     let fixture = Fixture::new();
     fixture.write(

@@ -173,6 +173,8 @@ pub(crate) struct Landed {
     pub scaffold: Option<crate::scaffold::Report>,
     /// Notes found stale, by vault path.
     pub stale: Vec<String>,
+    /// Ids of the claims that need a look, whether this landing or an earlier change did it.
+    pub stale_claims: Vec<String>,
     /// Queue entries that were new or moved up.
     pub queued: usize,
     /// `main.rs` or `mcp.rs` changed: the commands in the inventory are only refreshed by
@@ -605,12 +607,31 @@ impl Vault {
     ///    outdated` or `anchor lost` are queued as stale.
     /// 3. Notes the person or the leader marked wrong or outdated since the last landing are
     ///    queued first.
+    /// 4. Claims that need a look are listed ([`Vault::stale_claims`]); none is rewritten.
     pub(crate) fn after_landing(&self, landing: &Landing<'_>) -> Result<Landed> {
         let mut landed = Landed::default();
         if !self.exists() {
             return Ok(landed);
         }
         let room = self.root.parent().context("missing room directory")?;
+        // Before the lock below: checking claims takes it.
+        match self.stale_claims() {
+            Ok(found) => {
+                landed.stale_claims = found
+                    .claims
+                    .into_iter()
+                    .map(|(claim, _)| claim.id)
+                    .collect();
+                for (id, why) in found.unreadable {
+                    landed
+                        .warnings
+                        .push(format!("could not read claim {id}: {why}"));
+                }
+            }
+            Err(error) => landed
+                .warnings
+                .push(format!("could not check the claims: {error:#}")),
+        }
         let _lock = self.lock()?;
         let at = landing.at.to_rfc3339();
         let job = Some(landing.job);

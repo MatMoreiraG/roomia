@@ -1215,6 +1215,9 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   - `Vault::claims_at(file, line)` (`roomia vault claim at FILE:LINE`) checks every claim and
     returns those whose lines are there now, including lines found moved or in another symbol.
     Lines not found for certain lead to no claim.
+  - `Vault::stale_claims()` lists every claim that needs a look, with its check. It stores no list
+    of its own, so changes made while the app was closed are in it. `after_landing` calls it and
+    `jobs.rs` prints the ids; the app does not show it yet.
   - `Vault::select_facts(checkout, task, paths)` (`vault/select.rs`, slice 3.2; `adapter.rs` adds
     its text to every called agent's prompt except conflict resolution, with the job's declared
     paths and own checkout; a failure only warns on the job) picks the facts of one call: claims checked in `checkout`, only current ones, served by a

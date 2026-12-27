@@ -3166,6 +3166,14 @@ impl Jobs {
                         for warning in &done.warnings {
                             eprintln!("Warning: vault after job {}: {warning}", job.id);
                         }
+                        if !done.stale_claims.is_empty() {
+                            eprintln!(
+                                "Note: after job {}, claims that need a look: {}; see \
+                                 `roomia vault claim check`.",
+                                job.id,
+                                done.stale_claims.join(", ")
+                            );
+                        }
                         if done.commands_stale {
                             eprintln!(
                                 "Note: job {} changed the CLI commands or MCP tools; run \
