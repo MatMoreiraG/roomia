@@ -27,6 +27,7 @@ use crate::{
     },
     room::Room,
     settings::CallDefault,
+    wake_opencode,
 };
 
 #[path = "../quota/opencode_class.rs"]
@@ -712,7 +713,7 @@ struct Costs {
 /// lasts as long as the returned guard.
 ///
 /// It never meets the user's background service, which runs outside and would load the config
-/// there: `cmd` must pass `--standalone`, and the account's state folder, which holds the
+/// there: `cmd` must pass `--standalone` or `serve`, and the account's state folder, which holds the
 /// service's address and password, is hidden. The run keeps its state in the working folder.
 pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tempfile::TempDir)> {
     let cache = crate::quota::cache_dir(&config.home);
@@ -769,11 +770,37 @@ pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tem
     Ok((cmd, scratch))
 }
 
+/// Asks a private server for the models. It answers an empty list until its plugins have loaded,
+/// and `opencode api --standalone` doesn't wait for that (2.5.0), so this asks until two answers
+/// in a row are the same.
 fn fetch_api(config: &Config) -> Option<ApiData> {
+    let password = wake_opencode::new_password();
     let mut cmd = models::catalog_command("opencode", config);
-    cmd.args(["api", "--standalone", "GET", "/api/model"]);
+    cmd.args(["serve", "--port", "0"])
+        .env(wake_opencode::PASSWORD_ENV, &password);
     let (cmd, _scratch) = own_run(cmd, config).ok()?;
-    models::capture_catalog(cmd, parse_api, CATALOG_TIMEOUT)
+    let deadline = Instant::now() + CATALOG_TIMEOUT;
+    let mut data = None;
+    let _ = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
+        let line = String::from_utf8_lossy(line);
+        let Some((_, endpoint)) = line.split_once("listening on ") else {
+            return Ok(());
+        };
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            let answer = wake_opencode::get(endpoint.trim(), &password, "/api/model");
+            if let Some(answer) = answer {
+                data = parse_api(&answer).filter(|_| answer == last);
+                if data.is_some() {
+                    break;
+                }
+                last = answer;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        bail!("the server is no longer needed")
+    });
+    data
 }
 
 fn parse_api(text: &str) -> Option<ApiData> {
@@ -1881,17 +1908,30 @@ custom/unknown
             fs::write(
                 &fake,
                 r#"#!/bin/sh
-case " $* " in *" --standalone "*) ;; *) exit 9 ;; esac
+case " $* " in *" --standalone "* | " serve --port 0 ") ;; *) exit 9 ;; esac
 test "$PWD" = "$(pwd)" && mkdir -p "$XDG_STATE_HOME/opencode" || exit 8
 . "$XDG_CONFIG_HOME/opencode/planted"
 case "$1" in
-    api) test ! -e "$XDG_DATA_HOME/opencode/old" || exit 1
-        printf '%s' '{"data":[{"providerID":"p","modelID":"m","enabled":true,"cost":{"input":0,"output":0}}]}' ;;
+    serve) test ! -e "$XDG_DATA_HOME/opencode/old" || exit 1
+        echo 'server listening on http://127.0.0.1:9'; sleep 60 ;;
     models) printf 'p/m\n' ;;
 esac
 "#,
             )?;
             crate::make_test_program(&fake)?;
+            // The server's answers: empty before its plugins load, then the models.
+            let curl = bin.join("curl");
+            fs::write(
+                &curl,
+                r#"#!/bin/sh
+cat > /dev/null
+if test -e "$HOME/loaded"; then
+    printf '%s' '{"data":[{"providerID":"p","modelID":"m","enabled":true,"cost":{"input":0,"output":0}}]}'
+else : > "$HOME/loaded"; printf '%s' '{"data":[]}'; fi
+printf '\n200'
+"#,
+            )?;
+            crate::make_test_program(&curl)?;
             let output = Command::new(env::current_exe()?)
                 .args([
                     "--exact",
