@@ -2239,6 +2239,20 @@ mod tests {
         );
     }
 
+    /// Once the old leader (200) has exited, its child belongs to init, so the parent chain no
+    /// longer shows where it came from. The app's text for `Other` must allow for that.
+    #[test]
+    fn filter_process_table_lists_a_reparented_child_as_other() {
+        let table = vec![(201, 1, "sh".into()), (202, 201, "sleep".into())];
+        let result = filter_process_table(&table, 100, 200);
+        assert_eq!(result.len(), 2);
+        assert!(
+            result
+                .iter()
+                .all(|process| process.reason == LeftoverReason::Other)
+        );
+    }
+
     #[test]
     fn filter_process_table_handles_cycles_and_missing_pids() {
         let table = vec![

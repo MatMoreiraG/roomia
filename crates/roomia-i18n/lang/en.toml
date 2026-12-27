@@ -163,7 +163,7 @@
 "existing.leftover_title" = "The other leader exited"
 "existing.leftovers_jobs" = "jobs running in this room (left alone):"
 "existing.leftovers_old_leader" = "started by the old leader:"
-"existing.leftovers_other" = "other:"
+"existing.leftovers_other" = "from the old leader's session, parent already exited:"
 "existing.leftovers_replaced" = "older roomia processes (replaced by an install)"
 "existing.picker_note" = "{program} does not report its session id, so it will show its own list of this folder's sessions to pick from."
 "existing.process_pid" = "{name} (PID {pid})"

@@ -199,7 +199,10 @@ mod text {
             .replace("{pid}", &pid.to_string())
     }
     pub fn leftovers_other() -> &'static str {
-        t("existing.leftovers_other", "other:")
+        t(
+            "existing.leftovers_other",
+            "from the old leader's session, parent already exited:",
+        )
     }
     pub fn leftovers_jobs() -> &'static str {
         t(

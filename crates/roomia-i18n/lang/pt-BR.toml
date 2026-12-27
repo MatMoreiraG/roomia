@@ -723,7 +723,7 @@
 "existing.failed_title" = "Não retomado"
 "existing.leftovers_old_leader" = "iniciados pelo líder antigo:"
 "existing.process_pid" = "{name} (PID {pid})"
-"existing.leftovers_other" = "outros:"
+"existing.leftovers_other" = "da sessão do líder antigo, com o processo pai já encerrado:"
 "existing.leftovers_jobs" = "tarefas em execução nesta sala (mantidas):"
 "existing.leftovers_replaced" = "processos antigos do roomia (substituídos por uma instalação)"
 "existing.cancel" = "Cancelar"
