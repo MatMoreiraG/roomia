@@ -18,6 +18,7 @@ use crate::{
     call_policy::RoomPolicy,
     instances::{self, Agent, Instance},
     jobs::{Jobs, Status},
+    leader_usage,
     merge_queue,
     names::Names,
     posture::Rules,
@@ -89,6 +90,9 @@ pub struct RoomView {
     pub quotas: Vec<AccountQuota>,
     pub leader: Option<LeaderView>,
     pub leader_issue: Option<String>,
+    /// The leader's own recorded session tokens in this room.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leader_usage: Option<leader_usage::RoomUsage>,
     /// Accounts and instances a read-only view left out because they could not be resolved
     /// (for example, a config folder that is gone). Always empty in refresh mode, which fails
     /// instead.
@@ -415,6 +419,14 @@ impl RoomView {
             ),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
+        // Without HOME, `path` still resolves an absolute XDG_CACHE_HOME.
+        let usage_path = leader_usage::path(home.as_deref().unwrap_or_else(|| Path::new("")));
+        let leader_usage = usage_path
+            .is_absolute()
+            .then(|| leader_usage::load(&usage_path))
+            .and_then(|entries| {
+                leader_usage::room_usage(&entries, &leader_usage::room_key(path), now)
+            });
         let busy = jobs.iter().filter(|job| job.has_seat()).count();
         let project = project_name(&workspace);
         let outside_plan_reasons = jobs
@@ -449,6 +461,7 @@ impl RoomView {
             quotas,
             leader,
             leader_issue,
+            leader_usage,
             account_issues,
             local: local.map(LocalView::from),
             worker: worker.map(|status| WorkerView {

@@ -2439,6 +2439,17 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
             "{} ({}/{} chairs busy)",
             view.project, view.chairs.busy, view.chairs.total
         );
+        if let Some(usage) = view.leader_usage {
+            println!("Leader tokens, latest session: {}", usage.session.summary());
+            println!(
+                "Leader tokens, sessions active today (UTC): {}",
+                usage.today.summary()
+            );
+            println!(
+                "Leader tokens, sessions active in 7 days: {}",
+                usage.week.summary()
+            );
+        }
         for (agent, reservation) in roomia_core::pin::reservations(&room) {
             println!("{agent}: {}", reservation.reason);
         }
