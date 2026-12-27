@@ -174,6 +174,49 @@ pub fn total(parts: &[Part], chosen: &BTreeSet<String>) -> u64 {
         .sum()
 }
 
+/// The currently listed explainable parts of `workspace` that `paths` (workspace-relative paths a
+/// landed job changed, added or removed) belong to. Files the writers never read, and parts with
+/// no explainable source left in `workspace`, are skipped.
+pub fn changed(
+    workspace: &Path,
+    paths: &[String],
+    options: &inventory::Options,
+) -> Result<BTreeSet<String>> {
+    if paths.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let split = ranges::split(workspace, options)?;
+    let crates = crate_roots(&split.ranges);
+    let listed: BTreeSet<&str> = split
+        .ranges
+        .iter()
+        .map(|range| part_of(&range.file, &crates))
+        .collect();
+    if listed.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let langs = options.languages.clone().unwrap_or_else(|| {
+        Arc::new(match options.room.as_deref() {
+            Some(room) => LanguageSet::load(Some(room)),
+            None => LanguageSet::built_in(),
+        })
+    });
+    let ignores = inventory::compile_ignore_patterns(&options.ignore);
+    let mut out = BTreeSet::new();
+    for raw in paths {
+        let normalized = raw.replace('\\', "/");
+        let path = normalized.trim().trim_start_matches("./").trim_matches('/');
+        if path.is_empty() || inventory::ignored(path, &ignores, &langs).is_some() {
+            continue;
+        }
+        let part = part_of(path, &crates);
+        if listed.contains(part) {
+            out.insert(part.to_owned());
+        }
+    }
+    Ok(out)
+}
+
 fn load(records: &Path) -> Result<BTreeMap<String, Written>> {
     let data = match fs::read(records) {
         Ok(data) => data,
@@ -462,6 +505,35 @@ mod tests {
             )
         );
         assert!(matches!(states[4], ("docs", State::OutOfDate { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn changed_names_only_the_explainable_parts_a_landing_touched() -> Result<()> {
+        let temp = repository()?;
+        let options = inventory::Options::default();
+        let paths = vec![
+            "crates/one/src/lib.rs".to_owned(),
+            "crates/two/Cargo.lock".to_owned(),
+            "pictures/logo.png".to_owned(),
+            "gone/removed.rs".to_owned(),
+            "./README.md".to_owned(),
+        ];
+        assert_eq!(
+            changed(temp.path(), &paths, &options)?,
+            BTreeSet::from([ROOT_PART.to_owned(), "crates/one".to_owned()])
+        );
+        assert!(
+            changed(
+                temp.path(),
+                &[
+                    "crates/two/Cargo.lock".to_owned(),
+                    "pictures/logo.png".to_owned()
+                ],
+                &options
+            )?
+            .is_empty()
+        );
         Ok(())
     }
 }

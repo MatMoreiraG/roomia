@@ -178,6 +178,15 @@ impl RunLog {
     /// saved, so that a later refresh asks about them again.
     pub fn forget(&mut self, ranges: &[SourceRange]) -> Result<()> {
         let files: BTreeSet<&str> = ranges.iter().map(|range| range.file.as_str()).collect();
+        self.forget_files(&files)
+    }
+
+    /// Drops what the log holds about `files`, so changed files are asked about again even when a
+    /// stopped run still holds an earlier answer of the same size.
+    pub fn forget_files(&mut self, files: &BTreeSet<&str>) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
         for entry in &mut self.entries {
             entry
                 .ranges

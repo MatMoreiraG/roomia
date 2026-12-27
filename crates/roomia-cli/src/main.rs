@@ -909,7 +909,7 @@ enum VaultAction {
     Explain {
         /// A part as the app lists it: a crate folder, a top folder, or `.` for the files at the
         /// root. May be repeated.
-        #[arg(long = "part", value_name = "PART", required = true)]
+        #[arg(long = "part", value_name = "PART", required_unless_present = "auto")]
         parts: Vec<String>,
         /// Call the agent and write the pages.
         #[arg(long, requires = "agent")]
@@ -923,6 +923,14 @@ enum VaultAction {
         /// Stop after the running call once a line or the end arrives on standard input.
         #[arg(long = "stop-on-stdin", hide = true)]
         stop_on_stdin: bool,
+        /// Refresh the parts queued by landed jobs, using `[vault] wiki_agent` (or the default
+        /// cheap agent). Does nothing while `[vault] wiki` or `[vault] wiki_auto_update` is off.
+        #[arg(
+            long,
+            hide = true,
+            conflicts_with_all = ["parts", "apply", "agent", "stop_on_stdin"]
+        )]
+        auto: bool,
     },
     /// Look a term up in the vault: up to 5 notes with path, type, status, staleness, markers,
     /// summary and the start of their first section, at most 600 bytes. Notes the term names
@@ -3608,14 +3616,21 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             agent,
             language,
             stop_on_stdin,
-        } => vault::explain(
-            &room,
-            &parts,
-            agent.as_deref(),
-            language.as_deref(),
-            apply,
-            stop_on_stdin,
-        )?,
+            auto,
+        } => {
+            if auto {
+                vault::explain_auto(&room, language.as_deref())?;
+            } else {
+                vault::explain(
+                    &room,
+                    &parts,
+                    agent.as_deref(),
+                    language.as_deref(),
+                    apply,
+                    stop_on_stdin,
+                )?;
+            }
+        }
         VaultAction::Garden {
             plan: _,
             apply,

@@ -39,7 +39,19 @@ pub enum WikiRead {
     On {
         listing: Listing,
         agents: Vec<ReviewAgent>,
+        /// `[vault] wiki_auto_update`: each landed job refreshes its parts.
+        auto_update: bool,
+        /// `[vault] wiki_agent`, the writer the user picked for this room.
+        saved_agent: Option<String>,
     },
+}
+
+/// A wiki setting of the room that the screen writes to room.toml.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WikiChange {
+    Wiki(bool),
+    AutoUpdate(bool),
+    Agent(String),
 }
 
 /// What the app and the thread running `roomia vault explain` share.
@@ -193,19 +205,26 @@ impl WikiParts {
         self.request
     }
 
-    /// Keeps the checked rows and the agent that are still listed. Without such an agent the
-    /// cheap one is picked, as the note review does.
+    /// Keeps the checked rows that are still listed. The agent saved for the room wins; else
+    /// the one picked stays while listed; else the cheap one, as the note review does.
     pub fn finish(&mut self, request: u64, read: Result<WikiRead, String>) {
         if request != self.request {
             return;
         }
-        if let Ok(WikiRead::On { listing, agents }) = &read {
+        if let Ok(WikiRead::On {
+            listing,
+            agents,
+            saved_agent,
+            ..
+        }) = &read
+        {
             self.chosen
                 .retain(|name| listing.parts.iter().any(|part| part.name == *name));
-            if !agents
-                .iter()
-                .any(|agent| Some(&agent.agent) == self.agent.as_ref())
-            {
+            let listed =
+                |name: &Option<String>| agents.iter().any(|a| Some(&a.agent) == name.as_ref());
+            if listed(saved_agent) {
+                self.agent.clone_from(saved_agent);
+            } else if !listed(&self.agent) {
                 self.agent = cheap_reviewer(agents).map(|index| agents[index].agent.clone());
             }
         }
@@ -284,7 +303,21 @@ mod tests {
                     ..ReviewAgent::default()
                 })
                 .collect(),
+            auto_update: false,
+            saved_agent: None,
         })
+    }
+
+    #[test]
+    fn the_saved_agent_of_the_room_is_picked() {
+        let mut wiki = WikiParts::default();
+        let mut saved = read(&[("a", 10)], &["one", "two"]);
+        if let Ok(WikiRead::On { saved_agent, .. }) = &mut saved {
+            *saved_agent = Some("two".to_owned());
+        }
+        let request = wiki.start();
+        wiki.finish(request, saved);
+        assert_eq!(wiki.agent(), Some("two"));
     }
 
     #[test]

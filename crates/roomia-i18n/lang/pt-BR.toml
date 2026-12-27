@@ -834,6 +834,7 @@
 "memory.view_wiki" = "Wiki"
 "wiki_parts.title" = "Partes da wiki"
 "wiki_parts.switch_label" = "Wiki neste room"
+"wiki_parts.auto_update" = "Atualizar depois de cada job entregue (gasta cota)"
 "wiki_parts.off" = "A wiki está desligada. A memória continua funcionando."
 "wiki_parts.listing" = "Listando as partes (nenhum agente é chamado)..."
 "wiki_parts.no_parts" = "Não há código para explicar neste projeto."
