@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     explain, inventory, output, project_git,
-    ranges::{self, Split},
+    ranges::{self, SourceRange, Split},
     text,
 };
 use crate::{languages::LanguageSet, room::atomic_write};
@@ -71,7 +71,7 @@ pub fn list(workspace: &Path, records: &Path, options: &inventory::Options) -> R
     let head = output(project_git(workspace).args(["rev-parse", "--verify", "-q", "HEAD"]))
         .map(|out| text(&out));
     let split = ranges::split(workspace, options)?;
-    let crates = crate_roots(&split);
+    let crates = crate_roots(&split.ranges);
 
     let mut splits: BTreeMap<String, Split> = BTreeMap::new();
     for range in split.ranges {
@@ -186,17 +186,18 @@ fn load(records: &Path) -> Result<BTreeMap<String, Written>> {
 }
 
 /// The folders below the root with a `Cargo.toml` that is explained.
-fn crate_roots(split: &Split) -> BTreeSet<String> {
-    split
-        .ranges
-        .iter()
+pub(super) fn crate_roots<'a>(
+    ranges: impl IntoIterator<Item = &'a SourceRange>,
+) -> BTreeSet<String> {
+    ranges
+        .into_iter()
         .filter_map(|range| range.file.strip_suffix("/Cargo.toml"))
         .map(str::to_owned)
         .collect()
 }
 
 /// The part of a path: its nearest crate, else its top folder.
-fn part_of<'a>(path: &'a str, crates: &BTreeSet<String>) -> &'a str {
+pub(super) fn part_of<'a>(path: &'a str, crates: &BTreeSet<String>) -> &'a str {
     let mut folder = path;
     while let Some((parent, _)) = folder.rsplit_once('/') {
         if crates.contains(parent) {

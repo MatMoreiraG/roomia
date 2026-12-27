@@ -8,6 +8,7 @@
 use std::{collections::BTreeMap, fmt, fs, io, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 
 use super::{
     inventory::{self, Ignored},
@@ -21,7 +22,7 @@ pub const RANGE_BYTES: usize = 32 << 10;
 pub const FILE_BYTES: u64 = 1 << 20;
 
 /// Consecutive lines of one file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceRange {
     /// Relative to the workspace.
     pub file: String,
