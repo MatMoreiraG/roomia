@@ -7061,8 +7061,7 @@ impl Jobs {
         assign: impl FnOnce(&mut Job, &PendingMerge) -> Result<T>,
     ) -> Result<(Job, PendingMerge, T)> {
         ensure!(
-            by == Reviewer::User
-                || RoomPolicy::load(room.path())?.merge.approver != Approver::User,
+            by == Reviewer::User || RoomPolicy::load(room.path())?.merge.approver != Approver::User,
             USER_ONLY
         );
         let verdict = review_verdict(ReviewAction::Approved, reason)?;
@@ -7104,7 +7103,9 @@ impl Jobs {
         id: &str,
         program: Option<&Path>,
     ) -> Result<SpawnedRunner> {
-        let current = program.map(Path::to_owned).or_else(|| env::current_exe().ok());
+        let current = program
+            .map(Path::to_owned)
+            .or_else(|| env::current_exe().ok());
         let runner = runner_path(current.as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, true)?;
@@ -9142,7 +9143,11 @@ pub(crate) fn current_boot() -> Option<u64> {
 
 /// The first 64 bits of a boot id written as a UUID.
 fn parse_boot(id: &str) -> Option<u64> {
-    let digits: String = id.chars().filter(char::is_ascii_hexdigit).take(16).collect();
+    let digits: String = id
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(16)
+        .collect();
     u64::from_str_radix(&digits, 16).ok()
 }
 

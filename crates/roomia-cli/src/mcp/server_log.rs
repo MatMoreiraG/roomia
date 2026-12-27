@@ -241,7 +241,10 @@ mod tests {
             "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
             "2026-12-19T14:08:53Z pid 20 start parent 9 oom_score_adj 200\n",
         );
-        assert!(!killed_in(log, None, |pid| pid == 20), "a live newer server");
+        assert!(
+            !killed_in(log, None, |pid| pid == 20),
+            "a live newer server"
+        );
         let exited = concat!(
             "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
             "2026-12-19T14:08:53Z pid 20 start parent 9 oom_score_adj 200\n",

@@ -318,7 +318,11 @@ impl RoomiaApp {
                     .when(kind == LineKind::File, |el| {
                         el.font_weight(FontWeight::SEMIBOLD)
                     })
-                    .child(if line.is_empty() { " ".to_owned() } else { line })
+                    .child(if line.is_empty() {
+                        " ".to_owned()
+                    } else {
+                        line
+                    })
                     .into_any_element()
             })
             .collect()
@@ -829,13 +833,7 @@ impl RoomiaApp {
                 .text_color(hsla(c.faint))
                 .child(text)
         };
-        let row = || {
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(s.small))
-        };
+        let row = || div().flex().flex_wrap().items_center().gap(px(s.small));
 
         let can_open = review.no_diff.is_none();
         let open = review_button(&theme, "job-open-diff", text::open_diff(), can_open)

@@ -144,7 +144,7 @@ impl Default for Settings {
 pub enum AboveDefault {
     /// The default is fixed: the call is refused and no card opens.
     Deny,
-    /// An approval card; with no answer the card's `approvals.*` setting decides.
+    /// Ask the user unless a standing account policy decides.
     #[default]
     Ask,
     /// A written reason authorizes the call with no card; the reason is kept with the job.
@@ -235,7 +235,7 @@ mod accounts_wrapper {
 
 /// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
 /// rows.
-pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or a lower effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (cancelled if denied; with no answer the `approvals.call_default` setting decides, `allow` by default); without `model_reason` it is refused. A call that names an effort above the account's default effort must add `--effort-reason` (MCP `effort_reason`) instead: it opens the same approval card, with the same 60 s wait and the same `approvals.call_default` outcome when nobody answers; without `effort_reason` it is refused. An account with no default effort accepts any effort. Models listed in `approved_models` skip `model_reason` and the approval card when called at the account's default effort (or no effort). Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"provider/model\", \"provider/model#variant\"]}}`: a call that names no model takes the first one whose provider is available.";
+pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or a lower effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval unless an account policy decides. Silence refuses the call; without `model_reason` it is refused. A call that names an effort above the account's default effort must add `--effort-reason` (MCP `effort_reason`) instead: it opens the same approval card, with the same 60 s wait; without `effort_reason` it is refused. An account with no default effort accepts any effort. Models listed in `approved_models` skip `model_reason` and the approval card when called at the account's default effort (or no effort). Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"provider/model\", \"provider/model#variant\"]}}`: a call that names no model takes the first one whose provider is available.";
 
 /// The ordered model list of OpenCode, the only `call_defaults` value that is not text.
 pub const OPENCODE_MODELS_KEY: &str = "call_defaults.opencode.models";
@@ -492,62 +492,38 @@ pub struct Garden {
     pub max_parallel: usize,
 }
 
-/// What an approval card does when its 60 s wait ends with no answer.
+/// A standing decision for an account and approval kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApprovalTimeout {
-    /// No answer lets the call go ahead.
+    /// Allow this request without prompting.
     Allow,
-    /// No answer refuses the call. The safe answer, and the default where none is named.
+    /// Refuse this request without prompting.
     #[default]
     Deny,
 }
 
-/// The no-answer outcome of each approval card kind (`approvals.*` in settings.json). Each card
-/// inverts on its own; an explicit answer always wins over the setting.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Standing decisions in `approvals.accounts` in settings.json.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Approvals {
-    /// The card a call opens for a model off `call_defaults` or an effort below it
-    /// (`model_reason`), for an effort above it (`effort_reason`), and for a timeout above the
-    /// role's default (`caps_reason`).
-    pub call_default: ApprovalTimeout,
-    /// The card a leader's call at a quota ask level opens.
-    pub quota_ask: ApprovalTimeout,
-    /// The card a call for a role above the agent's ceiling opens.
-    pub role: ApprovalTimeout,
-    /// The card a follow-up turn past a conversation's round-trip limit opens (#249).
-    pub conversation: ApprovalTimeout,
-}
-
-impl Default for Approvals {
-    fn default() -> Self {
-        Self {
-            // The model card allows: the work goes on and the leader adapts. The quota ask, role
-            // and conversation cards deny: extra spend, a role escalation or more round trips must
-            // not pass unanswered.
-            call_default: ApprovalTimeout::Allow,
-            quota_ask: ApprovalTimeout::Deny,
-            role: ApprovalTimeout::Deny,
-            conversation: ApprovalTimeout::Deny,
-        }
-    }
+    /// Standing decisions by account id and request kind. An absent entry asks the user.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub accounts: BTreeMap<String, BTreeMap<String, ApprovalTimeout>>,
 }
 
 impl Approvals {
-    /// The no-answer outcome of the card `kind` opens; a kind this build does not know denies,
-    /// the safe answer.
-    pub fn timeout(&self, kind: crate::call_approval::Kind) -> ApprovalTimeout {
-        use crate::call_approval::Kind;
-        match kind {
-            Kind::CallDefault => self.call_default,
-            Kind::QuotaAsk => self.quota_ask,
-            Kind::Role => self.role,
-            Kind::ConversationLimit => self.conversation,
-            // The effort and caps cards have no setting of their own: they follow the model card.
-            Kind::Effort | Kind::Caps => self.call_default,
-            Kind::Other => ApprovalTimeout::Deny,
-        }
+    pub fn policy(
+        &self,
+        account: &str,
+        kind: crate::call_approval::Kind,
+    ) -> Option<ApprovalTimeout> {
+        self.accounts.get(account)?.get(kind.name()).copied()
+    }
+
+    /// A pending request always expires as a refusal.
+    pub fn timeout(&self, _kind: crate::call_approval::Kind) -> ApprovalTimeout {
+        ApprovalTimeout::Deny
     }
 }
 
@@ -1153,38 +1129,6 @@ pub const FIELDS: &[Field] = &[
         advanced: false,
     },
     Field {
-        key: "approvals.call_default",
-        label: "Model override card",
-        kind: Kind::Choice(&["allow", "deny"]),
-        applies: Applies::Live,
-        help: "What the approval card for a model override, a lower effort or an effort above the account's default does when nobody answers within 60 s: `allow` lets the call go ahead (the default), `deny` refuses it. An explicit answer always wins; the leader adapts to the outcome either way.",
-        advanced: false,
-    },
-    Field {
-        key: "approvals.quota_ask",
-        label: "Quota ask card",
-        kind: Kind::Choice(&["allow", "deny"]),
-        applies: Applies::Live,
-        help: "What the approval card for a call at a quota ask level does when nobody answers within 60 s: `deny` refuses it (the default), `allow` lets it go ahead. An explicit answer always wins; the leader adapts to the outcome either way.",
-        advanced: false,
-    },
-    Field {
-        key: "approvals.role",
-        label: "Role card",
-        kind: Kind::Choice(&["allow", "deny"]),
-        applies: Applies::Live,
-        help: "What the approval card for a role above the agent's ceiling does when nobody answers within 60 s: `deny` refuses it (the default), `allow` lets it go ahead. An explicit answer always wins; the leader adapts to the outcome either way.",
-        advanced: false,
-    },
-    Field {
-        key: "approvals.conversation",
-        label: "Conversation limit card",
-        kind: Kind::Choice(&["allow", "deny"]),
-        applies: Applies::Live,
-        help: "What the approval card for a follow-up turn past a conversation's round-trip limit does when nobody answers within 60 s: `deny` refuses the turn (the default), `allow` lets it go ahead. Only for agents with `conversation_on_limit = \"ask\"`. An explicit answer always wins.",
-        advanced: false,
-    },
-    Field {
         key: "garden.max_parallel",
         label: "Garden batches at once",
         kind: number(1, 8, ""),
@@ -1292,7 +1236,13 @@ fn call_default_problem(key: &str, field: &str) -> String {
 /// unknown, but they have no default, no help and no row in the settings listing.
 /// `quota.near_cap_points` is ignored since the quota bar colours use fixed 50, 80 and 95%
 /// thresholds.
-pub const RETIRED_KEYS: &[&str] = &["quota.near_cap_points"];
+pub const RETIRED_KEYS: &[&str] = &[
+    "quota.near_cap_points",
+    "approvals.call_default",
+    "approvals.quota_ask",
+    "approvals.role",
+    "approvals.conversation",
+];
 
 fn is_known_key(key: &str) -> bool {
     RETIRED_KEYS.contains(&key)
@@ -1300,6 +1250,7 @@ fn is_known_key(key: &str) -> bool {
         || float_field(key).is_some()
         || key == "statusline.default_models"
         || key == HIDDEN_ROOMS_KEY
+        || key == "approvals.accounts"
 }
 
 fn is_known_section(section: &str) -> bool {
@@ -1309,6 +1260,8 @@ fn is_known_section(section: &str) -> bool {
             .iter()
             .any(|field| field.key.starts_with(&prefix))
         || section == "statusline"
+        // `approvals.accounts` is a table without a row in FIELDS.
+        || section == "approvals"
 }
 
 /// The field for a dotted key.
@@ -1663,9 +1616,8 @@ impl BuildScratch {
     }
 }
 
-const ASK_HELP: &str = "From this usage a leader's call waits up to 60 s for approval in this \
-    app; with no answer the `approvals.quota_ask` setting decides (`deny` by default). \
-    Unattended work is not started.";
+const ASK_HELP: &str = "From this usage a leader's call needs approval. A standing policy for the \
+    account decides, or the user has 60 s to answer. Silence refuses the call. Unattended work is not started.";
 const CAP_HELP: &str = "Stop at this usage. No approval passes it.";
 
 pub const BUDGET_FIELDS: &[Row] = &[
@@ -2416,6 +2368,36 @@ impl SettingsFile {
     /// Whether the file on disk differs from what was read.
     pub fn changed_on_disk(&self) -> Result<bool> {
         Ok(self.disk()? != self.read)
+    }
+
+    /// Save a single standing decision, keeping account ids with dots intact.
+    pub fn set_approval_policy(
+        &mut self,
+        account: &str,
+        kind: crate::call_approval::Kind,
+        decision: Option<ApprovalTimeout>,
+    ) -> Result<(), SaveError> {
+        if account.trim().is_empty() || kind == crate::call_approval::Kind::Other {
+            return Err(SaveError::Invalid(
+                "expected an account and approval kind".into(),
+            ));
+        }
+        let mut accounts = self.settings.approvals.accounts.clone();
+        if let Some(decision) = decision {
+            accounts
+                .entry(account.to_owned())
+                .or_default()
+                .insert(kind.name().to_owned(), decision);
+        } else if let Some(entries) = accounts.get_mut(account) {
+            entries.remove(kind.name());
+            if entries.is_empty() {
+                accounts.remove(account);
+            }
+        }
+        let mut root = self.root.clone();
+        insert(&mut root, "approvals.accounts", serde_json::json!(accounts))
+            .map_err(SaveError::Invalid)?;
+        self.save(root)
     }
 
     /// Sets one known key and saves the file, leaving every other key as it was.
@@ -3769,84 +3751,29 @@ report = false
     }
 
     #[test]
-    fn approval_cards_default_per_kind_and_each_inverts_on_its_own() {
+    fn approval_policies_are_scoped_to_account_and_kind() {
         use crate::call_approval::Kind;
-        let approvals = Approvals::default();
-        assert_eq!(approvals.call_default, ApprovalTimeout::Allow);
-        assert_eq!(approvals.quota_ask, ApprovalTimeout::Deny);
-        assert_eq!(approvals.role, ApprovalTimeout::Deny);
-        assert_eq!(approvals.conversation, ApprovalTimeout::Deny);
-        for (kind, want) in [
-            (Kind::CallDefault, ApprovalTimeout::Allow),
-            (Kind::QuotaAsk, ApprovalTimeout::Deny),
-            (Kind::Role, ApprovalTimeout::Deny),
-            (Kind::Effort, ApprovalTimeout::Allow),
-            (Kind::Caps, ApprovalTimeout::Allow),
-            (Kind::ConversationLimit, ApprovalTimeout::Deny),
-            (Kind::Other, ApprovalTimeout::Deny),
-        ] {
-            assert_eq!(approvals.timeout(kind), want);
-        }
-
-        // Each card inverts on its own through a settings.json write; the rest keep defaults.
-        for (key, kind, flipped) in [
-            (
-                "approvals.call_default",
-                Kind::CallDefault,
-                ApprovalTimeout::Deny,
-            ),
-            (
-                "approvals.quota_ask",
-                Kind::QuotaAsk,
-                ApprovalTimeout::Allow,
-            ),
-            ("approvals.role", Kind::Role, ApprovalTimeout::Allow),
-            (
-                "approvals.conversation",
-                Kind::ConversationLimit,
-                ApprovalTimeout::Allow,
-            ),
-        ] {
-            let (_dir, path) = file("{}");
-            let mut file = SettingsFile::load(&path).unwrap();
-            let word = match flipped {
-                ApprovalTimeout::Allow => "allow",
-                ApprovalTimeout::Deny => "deny",
-            };
-            file.set(key, json!(word)).unwrap();
-            let approvals = SettingsFile::load(&path)
-                .unwrap()
-                .settings()
-                .approvals
-                .clone();
-            assert_eq!(approvals.timeout(kind), flipped, "{key}");
-            // The effort and caps cards have no key of their own and follow the model card.
-            for derived in [Kind::Effort, Kind::Caps] {
-                assert_eq!(
-                    approvals.timeout(derived),
-                    if kind == Kind::CallDefault {
-                        flipped
-                    } else {
-                        ApprovalTimeout::Allow
-                    },
-                    "{key} ({derived:?})"
-                );
-            }
-            for other in [
-                Kind::CallDefault,
-                Kind::QuotaAsk,
-                Kind::Role,
-                Kind::ConversationLimit,
-            ] {
-                if other != kind {
-                    assert_eq!(
-                        approvals.timeout(other),
-                        Approvals::default().timeout(other),
-                        "{key} changed {other:?}"
-                    );
-                }
-            }
-        }
+        let (_dir, path) = file(r#"{"approvals":{"role":"allow"}}"#);
+        let mut file = SettingsFile::load(&path).unwrap();
+        file.set_approval_policy("a.b", Kind::Caps, Some(ApprovalTimeout::Allow))
+            .unwrap();
+        file.set_approval_policy("a.b", Kind::Role, Some(ApprovalTimeout::Deny))
+            .unwrap();
+        let mut file = SettingsFile::load(&path).unwrap();
+        let approvals = &file.settings().approvals;
+        assert_eq!(
+            approvals.policy("a.b", Kind::Caps),
+            Some(ApprovalTimeout::Allow)
+        );
+        assert_eq!(
+            approvals.policy("a.b", Kind::Role),
+            Some(ApprovalTimeout::Deny)
+        );
+        assert_eq!(approvals.policy("a.b", Kind::QuotaAsk), None);
+        assert_eq!(approvals.policy("a", Kind::Caps), None);
+        assert_eq!(approvals.timeout(Kind::Role), ApprovalTimeout::Deny);
+        file.set_approval_policy("a.b", Kind::Caps, None).unwrap();
+        assert_eq!(file.settings().approvals.policy("a.b", Kind::Caps), None);
     }
 
     #[test]

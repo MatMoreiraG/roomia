@@ -39,7 +39,7 @@ The terminal does. `roomia approvals list` shows every waiting request in the re
 
 On Windows the command needs a console as its standard input, shared with the shell that started it, and a chain of parent processes it can follow up to the desktop (Explorer) with no agent in it. It refuses when it cannot follow that chain, so it does not work over SSH, from a service or a scheduled task, or in a terminal whose launcher has exited; open a new terminal from the Start menu or the taskbar. It is weaker than on Linux and macOS: it does not stop a program of the same user that sets out to forge a terminal, for example by typing into a console. Which terminals pass has not been verified on a real Windows machine.
 
-While a call waits, it prints the command to run. A request nobody answers within 60 s expires, and the `approvals.*` settings say whether the call is then approved or refused. The app reads the same request files, so either one can answer.
+While a call waits, it prints the command to run. A request nobody answers within 60 s expires and the call is refused; `roomia approvals policy` sets a standing decision per account. The app reads the same request files, so either one can answer.
 
 Unattended work, such as the backlog worker or a scheduled job, files no request. At the quota ask level, or for a role above the agent's highest role, the call is refused and no job starts.
 

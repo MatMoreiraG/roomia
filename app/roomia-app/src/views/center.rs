@@ -2619,39 +2619,34 @@ impl RoomiaApp {
             .map(|(account, error)| format!("{account}: {error}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let facts =
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(s.tiny))
-                .children(
-                    facts
-                        .into_iter()
-                        .chain(leader_tokens.into_iter().flatten())
-                        .chain(skipped)
-                        .map(|(label, value)| {
+        let facts = div().flex().flex_col().gap(px(s.tiny)).children(
+            facts
+                .into_iter()
+                .chain(leader_tokens.into_iter().flatten())
+                .chain(skipped)
+                .map(|(label, value)| {
+                    div()
+                        .flex()
+                        .gap(px(s.pad_small))
+                        .text_size(px(s.text_label))
+                        .child(
                             div()
-                                .flex()
-                                .gap(px(s.pad_small))
-                                .text_size(px(s.text_label))
-                                .child(
-                                    div()
-                                        .w(px(label_width))
-                                        .flex_none()
-                                        .text_color(hsla(c.faint))
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(value),
-                                )
-                        }),
-                );
+                                .w(px(label_width))
+                                .flex_none()
+                                .text_color(hsla(c.faint))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(value),
+                        )
+                }),
+        );
 
         let jobs_title = if details.jobs.is_empty() {
             words::no_unfinished_jobs().to_owned()

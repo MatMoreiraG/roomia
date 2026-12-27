@@ -14,7 +14,7 @@
 //! ask for a role above it: the leader's call waits while the user approves or denies it in the
 //! app or with `roomia approvals` in their own terminal ([`crate::call_approval`]), and nothing
 //! else answers. A denial refuses the
-//! call and no answer follows the `approvals.role` setting (`deny` by default); roomia never
+//! call, as does no answer, unless a standing `approvals.accounts` policy decides; roomia never
 //! picks another role or agent in its place. In a folder that is not trusted,
 //! routing.toml cannot raise an agent's ceiling above its built-in one, but the user can still
 //! approve one call above it.
