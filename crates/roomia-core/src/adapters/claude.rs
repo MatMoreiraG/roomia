@@ -254,8 +254,8 @@ impl Adapter for Claude {
 const REFRESH_PROMPT: &str = "ok";
 
 /// The cheapest bare call: no tools, MCP servers, user settings, slash commands or saved session.
-fn refresh_cmd(config: &Config, cwd: &Path) -> Command {
-    let mut cmd = command("claude", cwd);
+fn refresh_cmd(config: &Config) -> Command {
+    let mut cmd = Command::new("claude");
     for (key, _) in env::vars_os() {
         if claude_session_var(&key) {
             cmd.env_remove(key);
@@ -274,23 +274,13 @@ fn refresh_cmd(config: &Config, cwd: &Path) -> Command {
 /// Make the account's provider send a fresh rate-limit event and cache it. The call runs in an
 /// empty temporary directory and only starts the CLI; no stored credential is read here.
 pub fn refresh_quota(config: &Config) -> Result<()> {
-    let cwd = env::temp_dir().join(format!(
-        "roomia-quota-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    std::fs::create_dir(&cwd)?;
-    let result = refresh_in(config, &cwd);
-    let _ = std::fs::remove_dir(&cwd);
-    result
-}
-
-fn refresh_in(config: &Config, cwd: &Path) -> Result<()> {
+    let mut cmd = refresh_cmd(config);
+    let _probe = adapter::probe_directory(&mut cmd)?;
     let cache = claude_cache_dir(&config.home, config.config_dir.as_deref());
     let mut seen = false;
     let mut rejected_five_hour = None;
     let mut error = None;
-    let output = spawn(refresh_cmd(config, cwd), Duration::from_secs(60), |line| {
+    let output = spawn(cmd, Duration::from_secs(60), |line| {
         if let Ok(event) = serde_json::from_slice(line) {
             seen |= claude_info(&event).is_some();
             if let Some(state) = five_hour_limit_state(&event) {
@@ -1093,7 +1083,8 @@ mod tests {
             config_dir: Some(dir.path().join("account")),
             ..Config::default()
         };
-        let cmd = refresh_cmd(&config, dir.path());
+        let mut cmd = refresh_cmd(&config);
+        let probe = adapter::probe_directory(&mut cmd).unwrap();
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         for pair in [
             ["--model", "haiku"],
@@ -1113,7 +1104,7 @@ mod tests {
         assert!(!args.contains(&"--mcp-config") && !args.contains(&"--add-dir"));
         assert_eq!(args.iter().filter(|arg| **arg == "-p").count(), 1);
         assert_eq!(args.last(), Some(&"ok"));
-        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+        assert_eq!(cmd.get_current_dir(), Some(probe.path()));
         let account = Some(dir.path().join("account").into_os_string());
         assert!(
             cmd.get_envs()
