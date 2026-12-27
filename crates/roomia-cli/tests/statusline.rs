@@ -158,6 +158,8 @@ fn app_statusline_still_updates_the_leaders_session() -> Result<()> {
     let room = home.join(".roomia");
     let leaders_dir = home.join(".local/state/roomia/leaders");
     let status_path = home.join("app-status.json");
+    fs::write(home.join("codex"), "#!/bin/sh\nexit 0\n")?;
+    roomia_core::make_test_program(home.join("codex"))?;
     let transcript = home.join("session.jsonl");
     let run = leaders::new_run_id();
     // Register the hook as the leader while it waits for the report on stdin.
@@ -362,6 +364,65 @@ fn standalone_keeps_an_unlinked_opencode_directory_separate_from_primary() -> Re
         )),
         "{separate}"
     );
+    Ok(())
+}
+
+#[test]
+fn leader_session_share_reaches_status_and_route() -> Result<()> {
+    let root = roomia_core::canonical_tempdir()?;
+    let home = root.path();
+    let room = roomia_core::room::Room::init(home.join("room"))?;
+    fs::write(home.join("codex"), "#!/bin/sh\nexit 0\n")?;
+    roomia_core::make_test_program(home.join("codex"))?;
+    let transcript = home.join("session.jsonl");
+    fs::write(
+        &transcript,
+        r#"{"type":"assistant","message":{"usage":{"input_tokens":123,"output_tokens":45}}}"#,
+    )?;
+    let now = Utc::now();
+    let report = |duration, five, weekly| {
+        let payload = json!({
+            "cwd":room.path(),
+            "session_id":"leader-session",
+            "transcript_path":transcript,
+            "cost":{"total_api_duration_ms":duration},
+            "rate_limits":{
+                "five_hour":{"used_percentage":five,"resets_at":now + TimeDelta::hours(4)},
+                "seven_day":{"used_percentage":weekly,"resets_at":now + TimeDelta::days(6)},
+            }
+        });
+        statusline(
+            home,
+            &["--room", room.path().to_str().unwrap(), "statusline"],
+            &serde_json::to_vec(&payload)?,
+        )
+    };
+    let command = |args: &[&str]| -> Result<String> {
+        let output = roomia(home)
+            .env("CLAUDECODE", "1")
+            .arg("--room")
+            .arg(room.path())
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    report(100, 42, 81)?;
+    let status = command(&["status"])?;
+    assert!(status.contains("5 h unknown · weekly unknown"), "{status}");
+    report(200, 45, 82)?;
+    report(200, 90, 99)?;
+    for text in [
+        command(&["status"])?,
+        command(&["route", "Review the parser"])?,
+    ] {
+        assert!(text.contains("123 in · 0 cached · 45 out"), "{text}");
+        assert!(text.contains("5 h 3.0% · weekly 1.0%"), "{text}");
+    }
     Ok(())
 }
 

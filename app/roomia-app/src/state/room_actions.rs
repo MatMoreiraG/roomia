@@ -300,7 +300,11 @@ mod words {
             "Use one folder name, without /.",
         )
     }
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     pub fn moved_outside(from: &str, to: &str) -> String {
         t(
             "room_actions.moved_outside",
@@ -309,14 +313,22 @@ mod words {
         .replace("{from}", from)
         .replace("{to}", to)
     }
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     pub fn no_parent_folder() -> &'static str {
         t(
             "room_actions.no_parent_folder",
             "The project folder has no parent folder.",
         )
     }
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     pub fn sessions_move_warning(error: &str) -> String {
         t(
             "room_actions.sessions_move_warning",
@@ -889,7 +901,11 @@ pub fn check_name(current: &str, name: &str) -> Result<(), String> {
 /// Renames the room's project folder inside its parent through core's rename journal, with the
 /// saved leader sessions staged before and moved after, as `roomia rooms rename` does. Refused
 /// while a leader of the room runs; the journal refuses while a job of it runs.
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
     use roomia_core::room_locator;
 
@@ -965,7 +981,11 @@ pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
 }
 
 /// Report the missing platform support before staging any session changes.
-#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+)))]
 pub fn rename(_room_path: &Path, name: &str) -> Result<Renamed, String> {
     check_name("", name)?;
     Err(words::rename_linux_only().into())
@@ -1329,17 +1349,28 @@ mod tests {
 
     /// The folder holding `git`, for the child's PATH: the rename journal checks the room marker
     /// with Git.
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     fn git_dir() -> PathBuf {
         let path = std::env::var_os("PATH").unwrap();
         std::env::split_paths(&path)
-            .find(|dir| dir.join(format!("git{}", std::env::consts::EXE_SUFFIX)).is_file())
+            .find(|dir| {
+                dir.join(format!("git{}", std::env::consts::EXE_SUFFIX))
+                    .is_file()
+            })
             .expect("rename fixtures need Git to check the room marker")
     }
 
     /// A rename keeps the pane slots, the selection (the focused pane and the remembered room) and
     /// the saved leader sessions, read again as after a restart.
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     #[test]
     fn a_rename_keeps_pane_slots_selection_and_sessions_after_a_restart() {
         use crate::state::{panes, settings};
@@ -1410,7 +1441,10 @@ mod tests {
         assert!(rename(&old, "occupied").is_err());
         assert!(occupied.is_dir());
         assert!(fs::read_dir(&occupied).unwrap().next().is_none());
-        assert_eq!(Room::open(&old).unwrap().id().unwrap(), fixture.id().unwrap());
+        assert_eq!(
+            Room::open(&old).unwrap().id().unwrap(),
+            fixture.id().unwrap()
+        );
         let renamed = rename(&old, "final").unwrap();
         let new = roomia_platform::fs::canonicalize(temp.path().join("final")).unwrap();
         assert_eq!(renamed.room.canonicalize().unwrap(), new);

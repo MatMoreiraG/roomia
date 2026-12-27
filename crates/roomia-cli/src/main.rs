@@ -2534,7 +2534,7 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
             view.project, view.chairs.busy, view.chairs.total
         );
         if let Some(usage) = view.leader_usage {
-            println!("Leader tokens, latest session: {}", usage.session.summary());
+            println!("{}", usage.session_summary());
             println!(
                 "Leader tokens, sessions active today (UTC): {}",
                 usage.today.summary()

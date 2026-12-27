@@ -1,5 +1,6 @@
 //! Spend without job: a rise in an account's quota readings while no Roomia job and no recorded
-//! leader of that account was running, in any registered room.
+//! leader of that account was running, in any registered room. A status reading following
+//! leader API activity also explains the rise ending at that reading after the leader exits.
 //!
 //! Roomia only sees what it reads. The series is the account's reading history (`burn`), so a
 //! rise is found when two readings of the same window and period straddle the spend: Codex reads
@@ -93,6 +94,7 @@ pub fn find(
             (a.window == b.window
                 && burn::same_period(a.resets_at, b.resets_at)
                 && b.used - a.used >= MIN_POINTS
+                && !b.leader.as_ref().is_some_and(|leader| leader.activity)
                 && !ours.iter().any(|span| span.covers(a.at, b.at)))
             .then(|| Unexplained {
                 account: account.to_owned(),
@@ -279,6 +281,7 @@ mod tests {
             used,
             resets_at: Some(at(300)),
             captured: None,
+            leader: None,
         }
     }
 
@@ -298,6 +301,20 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].before, found[0].after), (10.0, 16.0));
         assert_eq!((found[0].from, found[0].to), (at(0), at(30)));
+    }
+
+    #[test]
+    fn only_the_rise_ending_in_leader_activity_is_explained() {
+        let mut samples = [sample(0, 10.0), sample(30, 16.0), sample(60, 20.0)];
+        samples[1].leader = Some(crate::burn::LeaderReading {
+            session: "leader".into(),
+            activity: true,
+        });
+        let found = find("claude2", &[], &samples, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].from, at(30));
+        samples[1].leader.as_mut().unwrap().activity = false;
+        assert_eq!(find("claude2", &[], &samples, &[]).len(), 2);
     }
 
     #[test]
