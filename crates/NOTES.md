@@ -593,7 +593,11 @@ is deleted while a process's current folder is in the checkout (Linux `/proc`) o
 deleted after it; the result goes to `jobs/ID.merge.log` (`build cache: ...`), a failure also to
 stderr, and never fails the caller. `roomia worktrees --clean` first runs `build_cache::sweep`
 over the room's job checkouts (for checkouts left by earlier versions). The integration
-checkout's build is kept. Sources, commits, saved work and the job record stay.
+checkout's build is kept up to `build_cache::INTEGRATION_BUILD_CAP` (30 GiB, #339): before a
+gate's tests, under the checkout's lock, `prune_integration` drops the `incremental` folders of an
+oversized build, then the whole build folders if still over; the next gate is then cold. A
+`CARGO_TARGET_DIR` outside the checkout is not touched. Sources, commits, saved work and the job
+record stay.
 Retention: `[workspace] build_retention_days` (default 7, 0 is off) lets `sweep` also release a
 job whose record ended (`finished`) that many days ago without being queued or running (blocked,
 failed, timed out), through the same `release` checks. Low disk: `workspace::disk_warning` adds a
@@ -1538,6 +1542,8 @@ the test fixtures pass the variable through their cleared environment.
   the gates then running as both variables (#268, `core_share`). A gate already running keeps what
   it started with, and without admission there is no ledger and no share. The user's own
   `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` pass through and win.
+- Gate commands get `CARGO_INCREMENTAL=0` (#339) unless the user's environment or `[tests]` env
+  sets the variable.
 
 ### Stop at a limit and hand back (comms revamp C13)
 
