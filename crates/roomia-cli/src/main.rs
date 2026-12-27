@@ -1033,6 +1033,18 @@ enum MergeAction {
         #[arg(long)]
         reason: String,
     },
+    /// Send a job waiting for your review to the leader's mailbox. Only from your own terminal.
+    AskLeader {
+        id: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Choose what to do with a rejected job. Only from your own terminal.
+    NextStep {
+        id: String,
+        /// redo, stronger, effort, later or leader (let the leader decide).
+        step: roomia_core::jobs::NextStep,
+    },
     /// Re-queue a parked or blocked merge.
     Retry {
         /// Job id whose merge to retry.
@@ -1558,6 +1570,15 @@ fn human_command() -> Result<()> {
     anyhow::ensure!(
         env::var_os("ROOMIA_ROLE").is_none(),
         "this command requires the room leader or user"
+    );
+    Ok(())
+}
+
+/// Refuses a command that speaks for the user anywhere but their own terminal.
+fn user_command() -> Result<()> {
+    anyhow::ensure!(
+        reviewer() == Reviewer::User,
+        "only the user can run this, from their own terminal"
     );
     Ok(())
 }
@@ -2373,7 +2394,27 @@ fn run(
         } => {
             human_command()?;
             let room = Room::open(room_path)?;
-            println!("{}", Jobs::new(&room).reject_review(&room, &id, &reason)?);
+            println!(
+                "{}",
+                Jobs::new(&room).reject_review_by(&room, reviewer(), &id, &reason)?
+            );
+        }
+        Action::Merge {
+            action: MergeAction::AskLeader { id, reason },
+        } => {
+            user_command()?;
+            let room = Room::open(room_path)?;
+            println!(
+                "{}",
+                Jobs::new(&room).ask_leader_review(&room, &id, &reason)?
+            );
+        }
+        Action::Merge {
+            action: MergeAction::NextStep { id, step },
+        } => {
+            user_command()?;
+            let room = Room::open(room_path)?;
+            println!("{}", Jobs::new(&room).choose_next_step(&room, &id, step)?);
         }
         Action::Merge {
             action: MergeAction::Retry { id },

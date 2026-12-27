@@ -6931,6 +6931,10 @@ fn leader_review_send_back_reuses_the_job_and_rejection_keeps_saved_work() -> Re
     );
     let rejected: Value = serde_json::from_slice(&rejected.stdout)?;
     assert_eq!(rejected["verdict"], "rejected");
+    // Run from no terminal, so the leader's options: no "let the leader decide".
+    let steps = rejected["next_steps"].as_array().context("next steps")?;
+    assert_eq!(steps.len(), 4, "{rejected}");
+    assert!(steps[0].as_str().unwrap().contains("from_saved"));
     assert_eq!(rejected["work"]["commit"], diff["commit"]);
     assert!(Path::new(rejected["work"]["patch"].as_str().unwrap()).is_file());
     assert_eq!(
