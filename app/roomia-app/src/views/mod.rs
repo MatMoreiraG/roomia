@@ -988,7 +988,7 @@ impl RoomiaApp {
                                 pane.pid,
                                 pane.wake_generation,
                                 pane.wake_pending,
-                                pane.wake_failure.clone(),
+                                (pane.wake_failure.clone(), pane.wake_delivery),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -1000,7 +1000,7 @@ impl RoomiaApp {
                     continue;
                 }
                 let wake_bg = wake.clone();
-                let (next_stamp, next_checked, registered, pending, unavailable, failures) = cx
+                let (next_stamp, next_checked, registered, pending, unavailable, reports) = cx
                     .background_executor()
                     .spawn(async move {
                         let leaders_dir = leaders::directory().ok();
@@ -1019,11 +1019,11 @@ impl RoomiaApp {
                         let mut pending_panes = Vec::new();
                         let mut unavailable_panes = Vec::new();
                         let mut tick_rooms = Vec::new();
-                        let mut shown_failures = Vec::new();
+                        let mut shown_reports = Vec::new();
                         for (room, pid, current_generation, was_pending, shown) in panes {
                             let mut effective_generation = current_generation;
                             if let Some(pid) = pid {
-                                shown_failures.push((room.clone(), pid, shown));
+                                shown_reports.push((room.clone(), pid, shown));
                             }
                             if let (Some(dir), Some(pid)) = (leaders_dir.as_deref(), pid) {
                                 let first_check = checked_panes.insert((room.clone(), pid));
@@ -1078,11 +1078,12 @@ impl RoomiaApp {
                             }
                         }
                         let mut failures = wake_bg.failures(&tick_rooms);
-                        let changed_failures: Vec<_> = shown_failures
+                        let mut deliveries = wake_bg.deliveries(&tick_rooms);
+                        let changed_reports: Vec<_> = shown_reports
                             .into_iter()
                             .filter_map(|(room, pid, shown)| {
-                                let failure = failures.remove(&room);
-                                (failure != shown).then_some((room, pid, failure))
+                                let report = (failures.remove(&room), deliveries.remove(&room));
+                                (report != shown).then_some((room, pid, report))
                             })
                             .collect();
                         (
@@ -1091,7 +1092,7 @@ impl RoomiaApp {
                             newly_registered,
                             pending_panes,
                             unavailable_panes,
-                            changed_failures,
+                            changed_reports,
                         )
                     })
                     .await;
@@ -1100,7 +1101,7 @@ impl RoomiaApp {
                 if !registered.is_empty()
                     || !pending.is_empty()
                     || !unavailable.is_empty()
-                    || !failures.is_empty()
+                    || !reports.is_empty()
                 {
                     let alive = this.update(cx, |app, cx| {
                         for (room, pid, generation) in registered {
@@ -1112,8 +1113,8 @@ impl RoomiaApp {
                         for (room, pid, reason) in unavailable {
                             app.mark_wake_unavailable(&room, pid, reason, cx);
                         }
-                        for (room, pid, failure) in failures {
-                            app.set_wake_failure(&room, pid, failure, cx);
+                        for (room, pid, (failure, delivery)) in reports {
+                            app.set_wake_report(&room, pid, failure, delivery, cx);
                         }
                         cx.notify();
                     });
