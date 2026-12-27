@@ -24,7 +24,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use roomia_core::vault::{schema::TEMPLATES_FOLDER, stale::Staleness};
+use roomia_core::vault::{pages::WIKI_FOLDER, schema::TEMPLATES_FOLDER, stale::Staleness};
 
 use super::hardware::HardwareLevel;
 use super::vault_index::{
@@ -68,11 +68,12 @@ impl IndexLock {
 
 /// Whether the vault-relative `path` is a note the index holds: what `Vault::all_notes(true)`
 /// lists plus the root maps (`Start.md`, `Guide.md`). Markdown, no dot folder or file anywhere,
-/// not the top `index.md`, nothing under the top templates folder.
+/// not the top `index.md`, nothing under the top templates or wiki folders.
 pub fn is_indexed_path(path: &str) -> bool {
     path.ends_with(".md")
         && path != "index.md"
         && !path.starts_with(&format!("{TEMPLATES_FOLDER}/"))
+        && !path.starts_with(&format!("{WIKI_FOLDER}/"))
         && path
             .split('/')
             .all(|part| !part.is_empty() && !part.starts_with('.'))
@@ -113,7 +114,7 @@ fn walk(root: &Path, dir: &Path, rows: &mut Vec<StatRow>) {
             continue;
         };
         if kind.is_dir() {
-            if rel != TEMPLATES_FOLDER {
+            if rel != TEMPLATES_FOLDER && rel != WIKI_FOLDER {
                 walk(root, &path, rows);
             }
         } else if kind.is_file()

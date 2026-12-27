@@ -164,7 +164,7 @@ fn typed(event: &KeyDownEvent) -> Option<&str> {
 }
 
 /// A checkbox: ticked, clear, or (`None`) partly ticked for a group's select-all box.
-fn check_box(theme: &Theme, state: Option<bool>) -> gpui::Div {
+pub(super) fn check_box(theme: &Theme, state: Option<bool>) -> gpui::Div {
     let c = &theme.colors;
     let s = &theme.sizes;
     div()

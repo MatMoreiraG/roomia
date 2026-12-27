@@ -43,7 +43,7 @@ const NOTE_REFRESH_CARD_WIDTH: f32 = 340.;
 const NOTE_REFRESH_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// User-facing strings for the Memory view, routed through `roomia_i18n::t`.
-mod words {
+pub(super) mod words {
     use roomia_i18n::t;
 
     pub fn title() -> &'static str {
@@ -57,6 +57,9 @@ mod words {
     }
     pub fn view_graph() -> &'static str {
         t("memory.view_graph", "Graph")
+    }
+    pub fn view_wiki() -> &'static str {
+        t("memory.view_wiki", "Wiki")
     }
     pub fn list() -> &'static str {
         t("memory.list", "List")
@@ -523,6 +526,16 @@ impl RoomiaApp {
                     .text_size(px(s.text_title))
                     .child(words::title()),
             )
+            // Right after the title, which takes the free space, so no other button moves.
+            .child(
+                button(
+                    &theme,
+                    "memory-view-wiki",
+                    words::view_wiki(),
+                    view == MemoryView::Wiki,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_wiki_parts(cx))),
+            )
             .child(
                 button(
                     &theme,
@@ -586,6 +599,8 @@ impl RoomiaApp {
         let tree_view = list_open.then(|| self.memory_tree_view(cx));
         let center = if let Some(graph_view) = graph_view {
             graph_view
+        } else if view == MemoryView::Wiki {
+            self.wiki_parts_view(cx)
         } else if editor_open {
             self.memory_editor_view(cx)
         } else if view == MemoryView::Bulletin {

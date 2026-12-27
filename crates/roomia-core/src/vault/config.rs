@@ -7,6 +7,7 @@ const MIN_COVERAGE: &str = "min_coverage";
 const REPORT: &str = "report";
 const GARDEN_DAILY_TOKENS: &str = "garden_daily_tokens";
 const CRITICAL_PATHS: &str = "critical_paths";
+const WIKI: &str = "wiki";
 
 impl Vault {
     pub(crate) const SETTINGS_TABLE: &str = "vault";
@@ -19,7 +20,7 @@ impl Vault {
                 ensure!(
                     matches!(
                         key.as_str(),
-                        MIN_COVERAGE | REPORT | GARDEN_DAILY_TOKENS | CRITICAL_PATHS
+                        MIN_COVERAGE | REPORT | GARDEN_DAILY_TOKENS | CRITICAL_PATHS | WIKI
                     ),
                     "unknown setting vault.{key}"
                 );
@@ -54,6 +55,15 @@ impl Vault {
     pub fn report(&self) -> bool {
         self.settings()
             .and_then(|vault| vault.get(REPORT)?.as_bool())
+            .unwrap_or(true)
+    }
+
+    /// `[vault] wiki` in `<room>/room.toml`: whether the room has the wiki, the pages written
+    /// for its user. Memory (notes, claims, facts given to agents) does not depend on it. True
+    /// when unset, unreadable or not a boolean.
+    pub fn wiki(&self) -> bool {
+        self.settings()
+            .and_then(|vault| vault.get(WIKI)?.as_bool())
             .unwrap_or(true)
     }
 
@@ -103,6 +113,20 @@ mod tests {
         assert_eq!(vault.min_coverage(), 0.95);
         std::fs::write(room.join("room.toml"), "[vault]\nreport = \"no\"\n")?;
         assert!(vault.report());
+        Ok(())
+    }
+
+    #[test]
+    fn wiki_is_on_unless_the_vault_table_turns_it_off() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = temp.path().join("room");
+        std::fs::create_dir_all(&room)?;
+        let vault = Vault::at(&room, temp.path());
+        assert!(vault.wiki());
+        std::fs::write(room.join("room.toml"), "[vault]\nwiki = false\n")?;
+        assert!(!vault.wiki());
+        std::fs::write(room.join("room.toml"), "[vault]\nwiki = \"off\"\n")?;
+        assert!(vault.wiki());
         Ok(())
     }
 

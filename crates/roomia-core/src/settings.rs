@@ -2144,6 +2144,11 @@ const ROOM_TOML_DEFAULTS: &[(&str, &str, &str)] = &[
         "0",
         "Tokens garden jobs may spend in one local day. The default `0` spends none, so gardening is off until you set it.",
     ),
+    (
+        "vault.wiki",
+        "true",
+        "Whether the room has the wiki, the pages written for its user. `false` turns it off; agent memory keeps working.",
+    ),
 ];
 
 /// The built-in starting mark of `model` for `account`, if it has one. It applies only while the

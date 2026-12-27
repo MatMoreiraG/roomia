@@ -33,6 +33,7 @@ mod settings_models;
 mod sidebar;
 mod terminal;
 mod widgets;
+mod wiki_parts;
 
 use std::{
     cell::Cell,
