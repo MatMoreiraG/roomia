@@ -695,12 +695,12 @@ pub fn preview(rel: &str, content: &str, langs: &LanguageSet) -> FileEntry {
 // File discovery and ignore matching
 // ---------------------------------------------------------------------------
 
-enum IgnoreRule {
+pub(super) enum IgnoreRule {
     Prefix(String),
     Glob(Pattern),
 }
 
-fn compile_ignore_patterns(patterns: &[String]) -> Vec<IgnoreRule> {
+pub(super) fn compile_ignore_patterns(patterns: &[String]) -> Vec<IgnoreRule> {
     let mut rules = Vec::new();
     for raw in patterns {
         let trimmed = raw.trim().trim_start_matches("./").replace('\\', "/");
@@ -719,7 +719,27 @@ fn compile_ignore_patterns(patterns: &[String]) -> Vec<IgnoreRule> {
     rules
 }
 
+/// Why [`collect`] leaves a path out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ignored<'a> {
+    /// A part of the path is a name that is skipped, such as `fixtures`.
+    Name(&'a str),
+    LockFile,
+    /// A binary or media extension.
+    Media(&'a str),
+    /// A `[vault] ignore` pattern.
+    Configured,
+}
+
 fn is_ignored(rel: &str, extra: &[IgnoreRule], langs: &LanguageSet) -> bool {
+    ignored(rel, extra, langs).is_some()
+}
+
+pub(super) fn ignored<'a>(
+    rel: &'a str,
+    extra: &[IgnoreRule],
+    langs: &LanguageSet,
+) -> Option<Ignored<'a>> {
     let path = Path::new(rel);
     let components: Vec<Component> = path.components().collect();
     for (index, component) in components.iter().enumerate() {
@@ -728,25 +748,25 @@ fn is_ignored(rel: &str, extra: &[IgnoreRule], langs: &LanguageSet) -> bool {
             && (IGNORED_DIRS.contains(&name)
                 || (index + 1 < components.len() && langs.ignores_dir(name)))
         {
-            return true;
+            return Some(Ignored::Name(name));
         }
     }
     if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
         && (IGNORED_LOCK_FILES.contains(&file_name) || file_name.ends_with(".lock"))
     {
-        return true;
+        return Some(Ignored::LockFile);
     }
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
         if IGNORED_EXTENSIONS.contains(&lower.as_str()) {
-            return true;
+            return Some(Ignored::Media(ext));
         }
     }
     for rule in extra {
         match rule {
             IgnoreRule::Prefix(prefix) => {
                 if rel == prefix || rel.starts_with(&format!("{prefix}/")) {
-                    return true;
+                    return Some(Ignored::Configured);
                 }
             }
             IgnoreRule::Glob(pat) => {
@@ -754,12 +774,12 @@ fn is_ignored(rel: &str, extra: &[IgnoreRule], langs: &LanguageSet) -> bool {
                     rel.as_bytes().as_bstr(),
                     wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
                 ) {
-                    return true;
+                    return Some(Ignored::Configured);
                 }
             }
         }
     }
-    false
+    None
 }
 
 fn list_workspace_files(workspace: &Path, langs: &LanguageSet) -> Result<Vec<String>> {
