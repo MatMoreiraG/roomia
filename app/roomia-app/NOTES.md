@@ -237,6 +237,12 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   shows its frontmatter fields as chips, readable text with clickable `[[wikilinks]]`, backlinks
   and staleness. The graph is a static folder-grouped layout with writer colours, a legend, link
   edges and visual flags for retired or stale notes and traps or rules.
+- **What this affects** (file notes, above "Linked from"): `Vault::affects`
+  (`roomia_core::vault::affects`) read on the background executor through `memory_read::affects`;
+  nothing is executed and no model is called. The tab keeps one answer and asks again when the
+  snapshot changes or after `STALENESS_EVERY`; core re-reads the project only when `HEAD` or the
+  uncommitted changes differ. It sees imports only (`#[cfg(test)]` imports count as ordinary use)
+  and tracked files only, so an empty part says "none found", never that nothing breaks.
 - **New note** creates an unstructured text file in `user/`, opens its editor and saves it to the
   vault repository as `user`. Agent notes are never editable. Obsidian opens the selected room's
   vault when its command is installed and its `obsidian.json` (read only, never written) lists the
