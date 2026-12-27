@@ -507,6 +507,8 @@ impl Catalog {
                 };
                 update_cache::<CatalogCache<Self>>(&catalog_path(program, config), |cache| {
                     cache.refresh_result(Utc::now(), || {
+                        let (cmd, _scratch) = adapter::account_run(cmd, program, config)
+                            .map_err(|error| format!("{error:#}"))?;
                         capture_catalog_result(cmd, parse, CATALOG_TIMEOUT)
                     })
                 })

@@ -4225,7 +4225,8 @@ fn with_test_home(test: &str, run: impl FnOnce(&std::path::Path)) {
         return;
     }
 
-    let home = roomia_core::canonical_tempdir().unwrap();
+    // Not under /tmp, which the sandbox masks.
+    let home = roomia_core::test_fixture_dir(Path::new(env!("CARGO_MANIFEST_DIR")), None).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env_clear()

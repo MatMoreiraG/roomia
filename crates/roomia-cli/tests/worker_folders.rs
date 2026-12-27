@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 
 /// `sign_in` and `signed_in` are shell conditions on the arguments; `reply` prints the CLI's
 /// events. A run notes its arguments, its login folder and what it could read and write, and
-/// waits while the file `hold` exists. The status of a worker login with a file `broken` exits 2.
+/// waits while the file `hold` exists. A login and the status of a worker login try to write
+/// `escaped` in the home. The status of a worker login with a file `broken` exits 2.
 fn fake(var: &str, sign_in: &str, signed_in: &str, folders: &[PathBuf], reply: &str) -> String {
     let folders = folders
         .iter()
@@ -28,12 +29,14 @@ fn fake(var: &str, sign_in: &str, signed_in: &str, folders: &[PathBuf], reply: &
 if {signed_in}; then
   case "${var}" in
     */worker-logins/*)
+      (: > "$HOME/escaped") 2>/dev/null
       [ -f "${var}/broken" ] && exit 2
       [ -f "${var}/signed-in" ]; exit $? ;;
   esac
   exit 0
 fi
 if {sign_in}; then
+  (: > "$HOME/escaped") 2>/dev/null
   printf '%s' "${{ANTHROPIC_API_KEY-none}}" > "${var}/signed-in"
   exit 0
 fi
@@ -354,6 +357,8 @@ fn a_signed_in_claude_call_uses_its_worker_login_and_folder() -> Result<()> {
     let (listed, _) = fixture.ok(&["worker", "logins"])?;
     assert!(listed.contains("claude: signed in\n"), "{listed}");
     assert!(listed.contains("codex: not signed in"), "{listed}");
+    // Both ran in the sandbox.
+    assert!(!fixture.dir.path().join("escaped").exists());
 
     // The session saved in the account's own folder is not resumed from the new one.
     let err = fixture.called("claude", &["--continue=true"])?;
@@ -415,6 +420,7 @@ fn a_signed_in_codex_call_uses_its_worker_login_folder_and_quota() -> Result<()>
     fixture.ok(&["worker", "login", "codex"])?;
     let login = fixture.config("worker-logins/codex");
     fixture.called("codex", &["--worker=strict"])?;
+    assert!(!fixture.dir.path().join("escaped").exists());
     let args = fixture.ran("args")?;
     assert!(args.contains("--ignore-user-config\n"), "{args}");
     assert!(

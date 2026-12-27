@@ -199,6 +199,14 @@ impl Agent {
         let mut cmd = login_check_command(program);
         cmd.args(args).current_dir(workspace);
         config.env_args(&mut cmd, self.name());
+        // The guard keeps the working folder until the command ends.
+        let (cmd, _scratch) = match crate::adapter::account_run(cmd, self.name(), config) {
+            Ok(run) => run,
+            Err(error) => {
+                eprintln!("warning: {} login check: {error:#}", self.name());
+                return LoginState::Unknown;
+            }
+        };
         match quiet_exit_code(cmd, timeout) {
             Some(0) => LoginState::LoggedIn,
             Some(1) => LoginState::LoggedOut,
@@ -1096,13 +1104,26 @@ mod tests {
     const MARKER: &str = "fake-provider-identity-marker";
 
     fn check_status_commands(agent: Agent, variable: &str, expected_args: &str) -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        if !crate::nested_bwrap_works() {
+            return Ok(());
+        }
+        // Not under /tmp, which the sandbox masks.
+        let temp = crate::sandbox_fixture_dir()?;
         let workspace = roomia_platform::fs::canonicalize(temp.path())?;
         let config_dir = workspace.join("account");
         fs::create_dir(&config_dir)?;
         let (program, args) = agent.status_command().unwrap();
-        let timeout = Duration::from_millis(300);
+        let timeout = Duration::from_secs(2);
         let account = config_dir.display();
+        // The sandbox shows the rest read-only.
+        let confined = if cfg!(target_os = "linux") {
+            format!(
+                "(: > '{}') 2>/dev/null && exit 8",
+                workspace.join("escape").display()
+            )
+        } else {
+            String::new()
+        };
         let check = |program: &Path, args: &[&str]| {
             agent.probe_status(
                 program.as_os_str(),
@@ -1120,7 +1141,7 @@ mod tests {
         );
         // Execute the installed shell so a concurrent fork holding a writable
         // descriptor to the freshly written fixture cannot cause ETXTBSY.
-        let script = format!("./{program}");
+        let script = program_path.display().to_string();
         let shell_args: Vec<_> = std::iter::once(script.as_str())
             .chain(args.iter().copied())
             .collect();
@@ -1138,6 +1159,8 @@ mod tests {
                      printf '%s\\n' '{MARKER}' >&2\n\
                      test \"$*\" = '{expected_args}' || exit 8\n\
                      test \"${variable}\" = '{account}' || exit 8\n\
+                     : > '{account}/inside' || exit 8\n\
+                     {confined}\n\
                      {body}\n"
                 ),
             )?;
@@ -1156,11 +1179,19 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "roomia's own runs in an account folder need the sandbox"
+    )]
     fn claude_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
         check_status_commands(Agent::Claude, "CLAUDE_CONFIG_DIR", "auth status")
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "roomia's own runs in an account folder need the sandbox"
+    )]
     fn codex_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
         check_status_commands(Agent::Codex, "CODEX_HOME", "login status")
     }

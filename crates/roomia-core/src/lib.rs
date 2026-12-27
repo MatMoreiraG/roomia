@@ -185,6 +185,22 @@ pub fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(roomia_platform::fs::canonicalize(std::env::temp_dir())?)
 }
 
+/// Whether a test can start the sandbox: a nested `bwrap` may not start in an agent's own sandbox.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn nested_bwrap_works() -> bool {
+    let works = !cfg!(target_os = "linux")
+        || std::process::Command::new("bwrap")
+            .args(["--unshare-user", "--disable-userns", "--unshare-pid"])
+            .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+    if !works {
+        eprintln!("skipped: a nested bwrap cannot start in this sandbox");
+    }
+    works
+}
+
 #[cfg(test)]
 fn sandbox_fixture_dir() -> std::io::Result<tempfile::TempDir> {
     test_fixture_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), None)

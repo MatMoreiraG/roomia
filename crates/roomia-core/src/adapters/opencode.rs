@@ -15,11 +15,10 @@ use serde_json::{Map, Value};
 
 use crate::{
     adapter::{
-        self, Adapter, CallMetrics, Config, MeasuredUsage, ModelRow, ProcessLimits, SessionRun,
-        Turn, Usage, command, json_lines, spawn_checked, tokens, turn,
+        self, Adapter, CallMetrics, Config, MeasuredUsage, ModelRow, OwnRun, ProcessLimits,
+        SessionRun, Turn, Usage, command, json_lines, spawn_checked, tokens, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
-    platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{
         ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
         record_model_busy, record_opencode_limit, record_opencode_success, record_provider_limit,
@@ -715,29 +714,13 @@ struct Costs {
 /// there: `cmd` must pass `--standalone`, and the account's state folder, which holds the
 /// service's address and password, is hidden. The run keeps its state in the working folder.
 pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tempfile::TempDir)> {
-    let cache = crate::quota::cache_dir(&config.home);
-    fs::create_dir_all(&cache)?;
-    let scratch = tempfile::Builder::new()
-        .prefix("opencode-run-")
-        .tempdir_in(&cache)?;
-    let workspace = roomia_platform::fs::canonicalize(scratch.path())?;
-    // Before the state folders are made for a CLI that is not there.
-    ensure!(
-        crate::instances::executable(&workspace, cmd.get_program()),
-        "OpenCode is not installed"
-    );
-    let routing = workspace.join("routing.toml");
-    fs::write(&routing, "")?;
-    cmd.env("PWD", &workspace).env("XDG_STATE_HOME", &workspace);
+    // First, so no state folders are made for a CLI that is not there.
+    let run = OwnRun::new(&config.home, &cmd)?;
+    cmd.env("XDG_STATE_HOME", &run.workspace);
     let mut writable = match &config.config_dir {
         Some(dir) => account_state(dir),
         None => state_dirs(&config.home),
     }?;
-    let mut hide: Vec<PathBuf> = crate::accounts::all()
-        .iter()
-        .flat_map(crate::accounts::Account::session_dirs)
-        .chain(config.hidden_account_dirs.iter().cloned())
-        .collect();
     // After data and cache, see `state_dirs_with`.
     let state = writable.remove(2);
     ensure!(
@@ -745,28 +728,9 @@ pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tem
         "OpenCode's state folder is inside another of its folders: {}",
         state.display()
     );
+    let mut hide = config.hidden_account_dirs.clone();
     hide.push(state);
-    let cmd = platform::sandbox(
-        cmd,
-        &workspace,
-        &workspace,
-        SandboxPolicy {
-            routing: &routing,
-            role: None,
-            hooks: None,
-            native: false,
-            keyring: false,
-            cli: Some("opencode"),
-        },
-        SandboxMode::Required,
-        HomeMounts {
-            home: &config.home,
-            mode: SandboxHome::HideSecrets,
-            hide: &hide,
-        },
-        move || Ok(writable),
-    )?;
-    Ok((cmd, scratch))
+    run.command(cmd, "opencode", writable, hide)
 }
 
 fn fetch_api(config: &Config) -> Option<ApiData> {
@@ -1862,13 +1826,7 @@ custom/unknown
     fn own_runs_keep_a_planted_config_in_the_sandbox() -> Result<()> {
         const CHILD: &str = "ROOMIA_OPENCODE_OWN_RUN_TEST_CHILD";
         let Some(home) = env::var_os(CHILD).map(PathBuf::from) else {
-            let userns = Command::new("bwrap")
-                .args(["--unshare-user", "--disable-userns", "--unshare-pid"])
-                .args(["--ro-bind", "/", "/", "--", "/bin/true"])
-                .output()
-                .is_ok_and(|output| output.status.success());
-            if !userns {
-                eprintln!("skipping: bubblewrap cannot create user namespaces here");
+            if !crate::nested_bwrap_works() {
                 return Ok(());
             }
             // Not under /tmp, which the sandbox masks.

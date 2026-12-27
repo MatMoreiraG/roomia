@@ -290,7 +290,8 @@ fn refresh_in(config: &Config, cwd: &Path) -> Result<()> {
     let mut seen = false;
     let mut rejected_five_hour = None;
     let mut error = None;
-    let output = spawn(refresh_cmd(config, cwd), Duration::from_secs(60), |line| {
+    let (cmd, _scratch) = crate::adapter::account_run(refresh_cmd(config, cwd), "claude", config)?;
+    let output = spawn(cmd, Duration::from_secs(60), |line| {
         if let Ok(event) = serde_json::from_slice(line) {
             seen |= claude_info(&event).is_some();
             if let Some(state) = five_hour_limit_state(&event) {
