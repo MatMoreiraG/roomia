@@ -117,6 +117,46 @@ pub fn review_state(record: &[u8], status: Status) -> Option<ReviewState> {
     })
 }
 
+/// What the last review of a job decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Approved,
+    SentBack,
+    Rejected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    pub decision: Decision,
+    pub reason: String,
+}
+
+/// What a report of a job says beyond its record's view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Findings {
+    /// The changed files; `None` when roomia has no diff for the job.
+    pub changes: Option<Result<Vec<crate::workspace::ChangedFile>, String>>,
+    pub verdict: Option<Verdict>,
+}
+
+/// The changed files and the last review verdict of job `id`. Read-only: no lock is taken, no
+/// receipt is recorded and nobody counts as having seen the diff.
+pub fn findings(room: &Room, id: &str, now: DateTime<Utc>) -> Result<Findings> {
+    let job = Jobs::new(room).projected(id, now)?;
+    let changes = match job.diff_source() {
+        Err(NoDiff::NothingChanged) => Some(Ok(Vec::new())),
+        Err(_) => None,
+        Ok(source) => Some(
+            job.changed_files(room, source)
+                .map_err(|error| format!("{error:#}")),
+        ),
+    };
+    Ok(Findings {
+        changes,
+        verdict: job.last_verdict(),
+    })
+}
+
 /// Where the diff of a job is read from.
 enum Source {
     /// Waiting for review: the request's commit, in the job checkout.
@@ -145,6 +185,43 @@ impl Job {
             leader,
             user,
             not_reviewed,
+        }
+    }
+
+    fn last_verdict(&self) -> Option<Verdict> {
+        let verdict = self
+            .reviews
+            .iter()
+            .rev()
+            .find_map(|review| review.verdict.as_ref())?;
+        Some(Verdict {
+            decision: match verdict.action {
+                ReviewAction::Approved => Decision::Approved,
+                ReviewAction::SentBack => Decision::SentBack,
+                ReviewAction::Rejected => Decision::Rejected,
+            },
+            reason: verdict.reason.clone(),
+        })
+    }
+
+    fn changed_files(
+        &self,
+        room: &Room,
+        source: Source,
+    ) -> Result<Vec<crate::workspace::ChangedFile>> {
+        match source {
+            Source::Review => {
+                let review = self.reviews.last().context("missing review request")?;
+                let (git_dir, _) = crate::workspace::sealed_git(room, &self.id)?;
+                crate::workspace::merge_numstat(&git_dir, &review.base, &review.commit)
+            }
+            Source::Project { from, commit } => {
+                let project = crate::room_locator::checkout_project(room)?;
+                crate::workspace::numstat_from(&project, &from, &commit)
+            }
+            Source::Checkout { commit } => {
+                crate::workspace::sealed_numstat(room, &self.id, &commit)
+            }
         }
     }
 
@@ -346,6 +423,24 @@ mod tests {
         let user = format!(r#"{landed},"marks":{{"user":{at}}}"#);
         let tags = state(Status::Done, "done", &user).tags;
         assert!(tags.user && !tags.leader && !tags.not_reviewed);
+    }
+
+    #[test]
+    fn the_last_verdict_is_read_from_the_record() {
+        let job: Job = serde_json::from_slice(&record("done", "")).unwrap();
+        assert_eq!(job.last_verdict(), None);
+        let reviews = r#","reviews":[{"base":"a","commit":"b",
+            "requested":"2026-12-01T10:00:00Z",
+            "verdict":{"action":"sent_back","reason":"add a test",
+            "at":"2026-12-01T11:00:00Z"}}]"#;
+        let job: Job = serde_json::from_slice(&record("done", reviews)).unwrap();
+        assert_eq!(
+            job.last_verdict(),
+            Some(Verdict {
+                decision: Decision::SentBack,
+                reason: "add a test".into()
+            })
+        );
     }
 
     #[test]

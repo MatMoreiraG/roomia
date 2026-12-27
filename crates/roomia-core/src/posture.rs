@@ -124,6 +124,8 @@ pub struct Setup {
     pub worker_status: Option<crate::worker::Status>,
     /// Earlier readings of the leader's own windows, for its burn rate (`crate::burn`).
     pub leader_readings: Vec<crate::burn::Sample>,
+    /// The selected leader's recorded usage in this room for the delegation estimate.
+    pub leader_usage: Option<crate::leader_usage::RoomUsage>,
     pub quota_history: crate::action_cost::QuotaHistory,
     /// The OpenCode providers of each OpenCode account (by `quota.agent`). An account with
     /// providers is avoided only when its Free window and every provider are limited.

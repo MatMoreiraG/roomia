@@ -89,7 +89,7 @@ pub struct RoomView {
     pub quotas: Vec<AccountQuota>,
     pub leader: Option<LeaderView>,
     pub leader_issue: Option<String>,
-    /// The leader's own recorded session tokens in this room.
+    /// The leader's own recorded session tokens and observed quota use in this room.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leader_usage: Option<leader_usage::RoomUsage>,
     /// Accounts and instances a read-only view left out because they could not be resolved
@@ -419,13 +419,12 @@ impl RoomView {
             Err(error) => (None, Some(format!("{error:#}"))),
         };
         // Without HOME, `path` still resolves an absolute XDG_CACHE_HOME.
-        let usage_path = leader_usage::path(home.as_deref().unwrap_or_else(|| Path::new("")));
-        let leader_usage = usage_path
-            .is_absolute()
-            .then(|| leader_usage::load(&usage_path))
-            .and_then(|entries| {
-                leader_usage::room_usage(&entries, &leader_usage::room_key(path), now)
-            });
+        let leader_usage = leader_usage::for_room(
+            home.as_deref().unwrap_or_else(|| Path::new("")),
+            path,
+            now,
+            None,
+        );
         let busy = jobs.iter().filter(|job| job.has_seat()).count();
         let project = project_name(&workspace);
         let outside_plan_reasons = jobs

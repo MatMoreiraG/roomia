@@ -37,23 +37,14 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         // feeds account NAME), so its quota and the leader briefing see the reading.
         let (_, dir) = session_account("claude");
         let base = home.as_deref().unwrap_or_else(|| Path::new(""));
-        if cache_claude_status(
+        let _ = cache_claude_status(
             base,
             dir.as_deref(),
             session_id,
             total_api_duration_ms,
             limits,
             now,
-        )
-        .unwrap_or(false)
-        {
-            // And in the account's reading history, for the leader's burn rate.
-            let saved = roomia_core::quota::read_claude_saved(base, dir.as_deref(), now);
-            let _ = roomia_core::burn::record(
-                &roomia_core::burn::path(base, "claude", dir.as_deref()),
-                &saved,
-            );
-        }
+        );
     }
     report_session(&input);
     let room = discover(explicit, &input);

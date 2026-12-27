@@ -12,12 +12,12 @@ use std::{
 
 use chrono::{DateTime, Local, Utc};
 use roomia_core::{
-    jobs::{NoDiff, ReviewState, ReviewTags, Status, elapsed},
+    jobs::{Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
     models::display_name,
     view::{JobView, QuotaAttemptView, UsageChange},
 };
 
-use super::{line_input::LineInput, room::JobState};
+use super::{line_input::LineInput, merge::Diff, room::JobState};
 use crate::theme::{Color, Theme};
 
 mod words {
@@ -100,6 +100,24 @@ mod words {
     }
     pub fn quota_no_reading() -> &'static str {
         t("jobs_state.quota_no_reading", "no reading")
+    }
+    pub fn cost_line(input: &str, cached: &str, output: &str) -> String {
+        t(
+            "jobs_state.cost_line",
+            "Tokens: {input} in · {cached} cached · {output} out",
+        )
+        .replace("{input}", input)
+        .replace("{cached}", cached)
+        .replace("{output}", output)
+    }
+    pub fn verdict_approved() -> &'static str {
+        t("jobs_state.verdict_approved", "approved")
+    }
+    pub fn verdict_sent_back() -> &'static str {
+        t("jobs_state.verdict_sent_back", "sent back")
+    }
+    pub fn verdict_rejected() -> &'static str {
+        t("jobs_state.verdict_rejected", "rejected")
     }
     pub fn tag_leader_reviewed() -> &'static str {
         t("jobs_state.tag_leader_reviewed", "leader reviewed")
@@ -429,6 +447,144 @@ pub fn local_time(time: DateTime<Utc>) -> String {
         .to_string()
 }
 
+/// A list row's moment in local time: `12-01 14:05`.
+pub fn short_time(time: DateTime<Utc>) -> String {
+    time.with_timezone(&Local).format("%m-%d %H:%M").to_string()
+}
+
+/// The report's first line: the result and, when the job did not end well, why.
+pub fn outcome_line(
+    status: Status,
+    stage: Option<Stage>,
+    landed_outside: bool,
+    error: Option<&str>,
+) -> String {
+    let result = match stage {
+        _ if landed_outside => return result_label(Status::Done).to_owned(),
+        Some(Stage::Landed) => format!("{} · {}", result_label(status), Stage::Landed.label()),
+        Some(stage) => stage.label().to_owned(),
+        None => result_label(status).to_owned(),
+    };
+    let why = error.and_then(|error| error.lines().map(str::trim).find(|line| !line.is_empty()));
+    match why {
+        Some(why) => format!("{result}: {why}"),
+        None => result,
+    }
+}
+
+/// The labels of an agent's report.
+const REPORT_LABELS: [&str; 5] = ["done", "left", "went wrong", "learned", "decisions"];
+
+/// The label a line of a reply opens, with the text after it: `Done: x`, `- **Left:** y`,
+/// `## Done`.
+fn report_label(line: &str) -> Option<(usize, &str)> {
+    let heading = line.trim_start().starts_with('#');
+    let line = line.trim_start_matches(['#', '-', '*', ' ', '\t']);
+    REPORT_LABELS.iter().enumerate().find_map(|(ix, label)| {
+        let head = line.get(..label.len())?;
+        if !head.eq_ignore_ascii_case(label) {
+            return None;
+        }
+        let rest = line[label.len()..].trim_start_matches('*');
+        match rest.strip_prefix(':') {
+            Some(rest) => Some((ix, rest.trim_start_matches('*').trim())),
+            None => (heading && rest.trim().is_empty()).then_some((ix, "")),
+        }
+    })
+}
+
+/// The agent's own Done and Left text from its final reply.
+pub fn done_and_left(reply: &str) -> (Option<String>, Option<String>) {
+    let mut found: [Vec<&str>; 2] = Default::default();
+    let mut current = None;
+    for line in reply.lines() {
+        let text = if let Some((label, rest)) = report_label(line) {
+            current = Some(label);
+            rest
+        } else if line.starts_with('#') {
+            current = None;
+            continue;
+        } else {
+            line.trim_end()
+        };
+        if let Some(lines) = current.and_then(|label| found.get_mut(label))
+            && !text.is_empty()
+        {
+            lines.push(text);
+        }
+    }
+    let [done, left] = found.map(|lines| (!lines.is_empty()).then(|| lines.join("\n")));
+    (done, left)
+}
+
+/// The tokens every call of a job used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+}
+
+impl Cost {
+    /// The sum of `(input, cached, output)` per call; `None` when there was no call.
+    pub fn total(calls: impl IntoIterator<Item = (u64, u64, u64)>) -> Option<Self> {
+        calls.into_iter().fold(None, |sum, (input, cached, output)| {
+            let sum: Self = sum.unwrap_or_default();
+            Some(Self {
+                input: sum.input.saturating_add(input),
+                cached: sum.cached.saturating_add(cached),
+                output: sum.output.saturating_add(output),
+            })
+        })
+    }
+
+    pub fn line(self) -> String {
+        words::cost_line(
+            &tokens(self.input),
+            &tokens(self.cached),
+            &tokens(self.output),
+        )
+    }
+}
+
+/// `950`, `12.3k`, `1.2M`.
+fn tokens(count: u64) -> String {
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", count as f64 / 1e3),
+        _ => format!("{:.1}M", count as f64 / 1e6),
+    }
+}
+
+/// The review verdict as a line: `sent back: add a test`.
+pub fn verdict_line(verdict: &Verdict) -> String {
+    let decision = match verdict.decision {
+        Decision::Approved => words::verdict_approved(),
+        Decision::SentBack => words::verdict_sent_back(),
+        Decision::Rejected => words::verdict_rejected(),
+    };
+    match verdict.reason.trim() {
+        "" => decision.to_owned(),
+        reason => format!("{decision}: {reason}"),
+    }
+}
+
+/// What the report shows beyond the job's record view.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    /// The changed files; `None` when roomia has no diff for the job.
+    pub changes: Option<Diff>,
+    pub verdict: Option<Verdict>,
+    pub cost: Option<Cost>,
+}
+
+/// A part of the report that starts collapsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fold {
+    Task,
+    Quota,
+}
+
 /// The word the panel uses for a job's result or state.
 pub fn result_label(status: Status) -> &'static str {
     match status {
@@ -557,6 +713,7 @@ pub struct JobDetail {
     pub reply_cut: bool,
     /// The raw log (`<id>.log`), when it exists.
     pub log: Option<PathBuf>,
+    pub report: Report,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -583,6 +740,8 @@ pub struct JobsTab {
     shown: HashMap<String, Shown>,
     /// The reason or note typed for approve, send back and reject, for the open job.
     pub note: LineInput,
+    /// The collapsed parts of the open report that were expanded.
+    expanded: Vec<Fold>,
 }
 
 impl JobsTab {
@@ -690,6 +849,7 @@ impl JobsTab {
     pub fn toggle(&mut self, id: &str) -> Option<String> {
         self.diff = None;
         self.note = LineInput::default();
+        self.expanded.clear();
         if self.open.as_deref() == Some(id) {
             self.open = None;
             return None;
@@ -706,6 +866,20 @@ impl JobsTab {
         self.open = None;
         self.diff = None;
         self.note = LineInput::default();
+        self.expanded.clear();
+    }
+
+    pub fn expanded(&self, fold: Fold) -> bool {
+        self.expanded.contains(&fold)
+    }
+
+    /// A click on a collapsed part's heading.
+    pub fn toggle_fold(&mut self, fold: Fold) {
+        if self.expanded(fold) {
+            self.expanded.retain(|open| *open != fold);
+        } else {
+            self.expanded.push(fold);
+        }
     }
 
     /// The open job's id when its detail is missing or older than its row (a running job that
@@ -837,7 +1011,82 @@ mod tests {
             reply: None,
             reply_cut: false,
             log: None,
+            report: Report::default(),
         }
+    }
+
+    #[test]
+    fn the_outcome_line_says_why_a_job_did_not_end_well() {
+        assert_eq!(outcome_line(Status::Done, None, false, None), "done");
+        assert_eq!(
+            outcome_line(Status::Done, Some(Stage::Landed), false, None),
+            "done · landed"
+        );
+        assert_eq!(
+            outcome_line(
+                Status::Failed,
+                None,
+                false,
+                Some("\n tests failed \nlong log")
+            ),
+            "failed: tests failed"
+        );
+        assert_eq!(
+            outcome_line(Status::Blocked, None, true, Some("conflict")),
+            "done"
+        );
+    }
+
+    #[test]
+    fn done_and_left_come_from_the_agents_own_report() {
+        let reply = "Intro\nDone: added the row.\nsecond line\n\n- **Done:** the test\n\
+                     Went wrong: no shell\nLeft: run the tests";
+        assert_eq!(
+            done_and_left(reply),
+            (
+                Some("added the row.\nsecond line\nthe test".into()),
+                Some("run the tests".into())
+            )
+        );
+        assert_eq!(
+            done_and_left("## Done\n- a\n## Other\nb"),
+            (Some("- a".into()), None)
+        );
+        assert_eq!(done_and_left("Doneness is high. é"), (None, None));
+    }
+
+    #[test]
+    fn cost_and_verdict_read_as_lines() {
+        assert_eq!(Cost::total([]), None);
+        let cost = Cost::total([(900, 1_000_000, 10), (400, 200_000, 2_000)]).unwrap();
+        assert_eq!(cost.line(), "Tokens: 1.3k in · 1.2M cached · 2.0k out");
+        let mut verdict = Verdict {
+            decision: Decision::SentBack,
+            reason: "add a test".into(),
+        };
+        assert_eq!(verdict_line(&verdict), "sent back: add a test");
+        verdict = Verdict {
+            decision: Decision::Approved,
+            reason: " ".into(),
+        };
+        assert_eq!(verdict_line(&verdict), "approved");
+    }
+
+    #[test]
+    fn folded_parts_start_closed_for_every_job() {
+        let mut tab = JobsTab::default();
+        tab.toggle("a1");
+        assert!(!tab.expanded(Fold::Task) && !tab.expanded(Fold::Quota));
+        tab.toggle_fold(Fold::Task);
+        assert!(tab.expanded(Fold::Task) && !tab.expanded(Fold::Quota));
+        tab.toggle_fold(Fold::Task);
+        assert!(!tab.expanded(Fold::Task));
+        tab.toggle_fold(Fold::Quota);
+        tab.toggle("a2");
+        assert!(!tab.expanded(Fold::Quota));
+        tab.toggle_fold(Fold::Quota);
+        tab.close();
+        assert!(!tab.expanded(Fold::Quota));
     }
 
     #[test]

@@ -520,6 +520,10 @@ fn leader_line(
         Some(hours) => text.push_str(&format!("; session ~{} left.", span(hours))),
         None => text.push_str("; session length not given."),
     }
+    if let Some(usage) = setup.leader_usage {
+        text.push(' ');
+        text.push_str(&usage.session_summary());
+    }
     (text, rates)
 }
 
@@ -734,6 +738,7 @@ mod tests {
                 used: 40.0,
                 resets_at: reset,
                 captured: None,
+                leader: None,
             }),
             after: Some(Sample {
                 at: started + TimeDelta::seconds(19),
@@ -741,6 +746,7 @@ mod tests {
                 used: 40.0 + points,
                 resets_at: reset,
                 captured: None,
+                leader: None,
             }),
             weekly_before: None,
             weekly_after: None,
@@ -895,6 +901,7 @@ mod tests {
             used,
             resets_at: Some(now() + reset_in),
             captured: None,
+            leader: None,
         }
     }
 
