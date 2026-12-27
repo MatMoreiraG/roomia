@@ -3550,6 +3550,15 @@ pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<O
     )
 }
 
+/// Keep the private, initially empty directory alive until the CLI exits. The account
+/// environment still selects the login, but the CLI must not discover a project in the
+/// caller's working directory or in a shared temporary directory.
+pub(crate) fn probe_directory(cmd: &mut Command) -> Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new().prefix("roomia-probe-").tempdir()?;
+    cmd.current_dir(dir.path()).env("PWD", dir.path());
+    Ok(dir)
+}
+
 /// Starts a CLI login check with only [`BASE_ENV`] and the session bus, where a login may sit in
 /// the desktop keyring.
 pub(crate) fn login_check_command(program: &OsStr) -> Command {
@@ -4011,6 +4020,27 @@ fn kill_groups(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probes_get_separate_private_directories_until_they_finish() -> Result<()> {
+        let mut cmd = Command::new("codex");
+        let first = probe_directory(&mut cmd)?;
+        let path = first.path().to_owned();
+        assert_eq!(cmd.get_current_dir(), Some(path.as_path()));
+        assert!(fs::read_dir(&path)?.next().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+        }
+        fs::write(path.join(".env"), "fixture")?;
+        let second = probe_directory(&mut cmd)?;
+        assert_ne!(second.path(), path);
+        assert!(fs::read_dir(second.path())?.next().is_none());
+        drop(first);
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn empty_turns_fail_and_timeout_context_keeps_the_error_type() {
