@@ -946,6 +946,12 @@ enum ClaimAction {
         #[arg(value_name = "ID")]
         ids: Vec<String>,
     },
+    /// Show the claims that quote a line, also after the line moved.
+    At {
+        /// The line, as FILE:LINE.
+        #[arg(value_name = "FILE:LINE")]
+        place: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3548,6 +3554,7 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             }
             ClaimAction::List => print!("{}", vault::list_claims(&room)?),
             ClaimAction::Check { ids } => print!("{}", vault::check_claims(&room, &ids)?),
+            ClaimAction::At { place } => print!("{}", vault::claims_at(&room, cwd, &place)?),
         },
         VaultAction::Stats => print!("{}", vault::stats(&room)?),
         VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),

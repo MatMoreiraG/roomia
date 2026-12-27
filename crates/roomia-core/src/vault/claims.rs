@@ -6,11 +6,16 @@
 //! it, and filing one changes no note.
 //!
 //! [`Vault::check_claims`] compares the evidence with the working tree, uncommitted changes
-//! included. Nothing is stored: a claim is current when every quoted excerpt is still there word
+//! included. No record changes: a claim is current when every quoted excerpt is still there word
 //! for word, in the same file (renames followed) and the same symbol, wherever its lines went.
 //! Anything else needs a look, with the reason and the original excerpt. A place is never
 //! guessed: lines that now sit in another file, in another symbol or in several places need a
 //! look even though the text is the same.
+//!
+//! In a git project the verdicts are remembered in `vault-index.json` while HEAD and the
+//! uncommitted changes stay the same, so checking again reads no source file.
+//!
+//! [`Vault::claims_at`] goes the other way, from a line of a file to the claims that quote it.
 
 use std::{
     cell::OnceCell,
@@ -29,7 +34,8 @@ use sha2::{Digest, Sha256};
 use super::{
     NoteActor, Vault,
     coverage::scan_secrets,
-    hex, index,
+    hex,
+    index::{self, CachedVerdict},
     inventory::{self, OutlineEntry},
     slug,
     stale::Project,
@@ -90,7 +96,7 @@ pub struct Claims {
 }
 
 /// A line of a workspace file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     pub file: String,
     /// 1-based.
@@ -104,7 +110,7 @@ impl fmt::Display for Place {
 }
 
 /// Whether evidence still holds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
     /// The lines are unchanged and are here now.
     Current(Place),
@@ -112,7 +118,7 @@ pub enum Verdict {
 }
 
 /// Why evidence needs a look.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
     /// The record's excerpt does not match its own fingerprint.
     RecordEdited,
@@ -167,6 +173,26 @@ pub struct EvidenceCheck {
 }
 
 impl EvidenceCheck {
+    /// Where the quoted lines are now, when the check found them. A place found for lines that
+    /// need a look (moved, or in another symbol) counts too.
+    pub fn place(&self) -> Option<&Place> {
+        match &self.verdict {
+            Verdict::Current(place)
+            | Verdict::NeedsLook(Reason::Moved(place) | Reason::OtherSymbol { place, .. }) => {
+                Some(place)
+            }
+            Verdict::NeedsLook(_) => None,
+        }
+    }
+
+    /// Whether line `line` (1-based) of `file` is one of the quoted lines, where they are now.
+    pub fn covers(&self, file: &str, line: usize) -> bool {
+        self.place().is_some_and(|place| {
+            let end = place.line + self.evidence.excerpt.lines().count();
+            place.file == file && (place.line..end).contains(&line)
+        })
+    }
+
     /// `current: src/a.rs:12`, or `needs a look: REASON` followed by the original excerpt.
     pub fn describe(&self) -> String {
         let evidence = &self.evidence;
@@ -216,6 +242,14 @@ impl ClaimCheck {
             "needs a look"
         }
     }
+}
+
+/// The claims that quote one line, each with its check.
+#[derive(Debug, Default)]
+pub struct ClaimsAt {
+    pub claims: Vec<(Claim, ClaimCheck)>,
+    /// Records that could not be read, so nothing is known about their lines.
+    pub unreadable: Vec<(String, String)>,
 }
 
 impl Vault {
@@ -358,10 +392,37 @@ impl Vault {
         Ok(found)
     }
 
-    /// Checks claims against the working tree as it is now. Reads only; nothing is saved.
+    /// Checks claims against the working tree as it is now. No record changes; verdicts are
+    /// remembered while the project stays the same. Takes the vault lock: do not call it while
+    /// holding it.
     pub fn check_claims(&self, claims: &[Claim]) -> Vec<ClaimCheck> {
         let mut checker = Checker::open(self);
-        claims
+        let generation = checker.generation();
+        let mut known = generation
+            .as_deref()
+            .map(|key| self.cached_verdicts(key))
+            .unwrap_or_default();
+        let mut fresh = BTreeMap::new();
+        let mut verdict_of = |evidence: &Evidence| {
+            if generation.is_none() {
+                return checker.check(evidence);
+            }
+            let key = evidence_key(evidence);
+            // Git does not report ignored files or the inside of a submodule.
+            let stamp = checker.stamp(&evidence.file);
+            if let Some(cached) = known.get(&key).filter(|cached| cached.stamp == stamp) {
+                return cached.verdict.clone();
+            }
+            let verdict = checker.check(evidence);
+            let cached = CachedVerdict {
+                stamp,
+                verdict: verdict.clone(),
+            };
+            known.insert(key.clone(), cached.clone());
+            fresh.insert(key, cached);
+            verdict
+        };
+        let checks = claims
             .iter()
             .map(|claim| ClaimCheck {
                 id: claim.id.clone(),
@@ -370,12 +431,91 @@ impl Vault {
                     .iter()
                     .map(|evidence| EvidenceCheck {
                         evidence: evidence.clone(),
-                        verdict: checker.check(evidence),
+                        verdict: verdict_of(evidence),
                     })
                     .collect(),
             })
-            .collect()
+            .collect();
+        if let Some(key) = generation
+            && !fresh.is_empty()
+        {
+            self.remember_verdicts(key, fresh);
+        }
+        checks
     }
+
+    /// The claims quoting line `line` (1-based) of the workspace file `file`, wherever their
+    /// lines have gone since they were written. Lines that are no longer found anywhere for
+    /// certain belong to no line, so their claims are not returned.
+    pub fn claims_at(&self, file: &str, line: usize) -> Result<ClaimsAt> {
+        let rel = index::normalize(file.trim())
+            .filter(|path| !path.is_empty())
+            .with_context(|| format!("{file} is not a path inside the workspace"))?;
+        let stored = self.claims()?;
+        let checks = self.check_claims(&stored.claims);
+        let claims = stored
+            .claims
+            .into_iter()
+            .zip(checks)
+            .filter(|(_, check)| check.evidence.iter().any(|one| one.covers(&rel, line)))
+            .collect();
+        Ok(ClaimsAt {
+            claims,
+            unreadable: stored.unreadable,
+        })
+    }
+
+    fn cached_verdicts(&self, key: &str) -> BTreeMap<String, CachedVerdict> {
+        if !self.exists() {
+            return BTreeMap::new();
+        }
+        let Ok(_lock) = self.lock_shared() else {
+            return BTreeMap::new();
+        };
+        let cache = self.load_index().claims;
+        if cache.key.as_deref() == Some(key) {
+            cache.verdicts
+        } else {
+            BTreeMap::new()
+        }
+    }
+
+    fn remember_verdicts(&self, key: String, fresh: BTreeMap<String, CachedVerdict>) {
+        if !self.exists() {
+            return;
+        }
+        let Ok(_lock) = self.lock() else {
+            return;
+        };
+        let mut index = self.load_index();
+        if index.claims.key.as_deref() != Some(key.as_str()) {
+            index.claims.verdicts.clear();
+            index.claims.key = Some(key);
+        }
+        index.claims.verdicts.extend(fresh);
+        // Only a cache: a room that cannot be written means checking again next time.
+        let _ = self.save_index(&index);
+    }
+}
+
+/// What a verdict depends on in a record.
+fn evidence_key(evidence: &Evidence) -> String {
+    digest([
+        evidence.file.as_str(),
+        evidence.revision.as_deref().unwrap_or_default(),
+        evidence.symbol.as_deref().unwrap_or_default(),
+        &evidence.fingerprint,
+        &evidence.excerpt,
+    ])
+}
+
+fn digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    hex(&hasher.finalize())
 }
 
 fn read_claim(path: &Path, id: &str) -> Result<Claim> {
@@ -477,6 +617,12 @@ fn locate(source: &Source, langs: &LanguageSet, excerpt: &str, symbol: Option<&s
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Source files read by a [`Checker`] on this thread, for the cache tests.
+    static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The project while a batch of evidence is checked; files, renames and changed paths are read
 /// once.
 struct Checker<'a> {
@@ -500,6 +646,29 @@ impl<'a> Checker<'a> {
             renames: HashMap::new(),
             candidates: HashMap::new(),
         }
+    }
+
+    /// What remembered verdicts are valid for: the project as git sees it, this roomia and its
+    /// languages. `None` without git.
+    fn generation(&self) -> Option<String> {
+        let state = self.project.cache_key()?;
+        Some(digest([
+            state.as_str(),
+            env!("CARGO_PKG_VERSION"),
+            &format!("{:?}", self.langs.specs()),
+            &self.workspace.to_string_lossy(),
+        ]))
+    }
+
+    /// Size and modification time of a workspace file, empty when it is not there.
+    fn stamp(&self, rel: &str) -> String {
+        fs::metadata(self.workspace.join(rel)).map_or_else(
+            |_| String::new(),
+            |metadata| {
+                let (seconds, nanos) = roomia_platform::fs::modified_time(&metadata);
+                format!("{}:{seconds}:{nanos}", metadata.len())
+            },
+        )
     }
 
     fn check(&mut self, evidence: &Evidence) -> Verdict {
@@ -619,6 +788,8 @@ impl<'a> Checker<'a> {
         if let Some(known) = self.sources.get(rel) {
             return known.clone();
         }
+        #[cfg(test)]
+        SOURCE_READS.with(|reads| reads.set(reads.get() + 1));
         let source = fs::read(self.workspace.join(rel)).ok().map(|bytes| {
             Rc::new(Source {
                 path: rel.to_owned(),

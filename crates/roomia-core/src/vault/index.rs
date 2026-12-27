@@ -1,7 +1,7 @@
 //! `.roomia/vault-index.json`: what roomia keeps about each note outside the vault. Anchors as
 //! read from `paths` (and where a rename took them), the writer, the commit the note was checked
-//! at, per-file hashes for projects without git, and the staleness cache. Everything but the
-//! hashes can be rebuilt from the notes.
+//! at, per-file hashes for projects without git, and the staleness and claim caches. Everything
+//! but the hashes can be rebuilt from the notes and claim records.
 
 use std::{
     collections::BTreeMap,
@@ -10,7 +10,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{note::Note, stale::Staleness};
+use super::{claims::Verdict, note::Note, stale::Staleness};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct VaultIndex {
@@ -22,6 +22,8 @@ pub struct VaultIndex {
     pub vault_head: Option<String>,
     #[serde(default)]
     pub cache: Cache,
+    #[serde(default, skip_serializing_if = "ClaimCache::is_empty")]
+    pub claims: ClaimCache,
     /// The number of the room's latest leader session note (`Session N (date)`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub leader_sessions: u32,
@@ -176,6 +178,30 @@ pub struct Cache {
 pub struct Cached {
     pub anchors: String,
     pub state: Staleness,
+}
+
+/// Claim verdicts, valid while the project stays the same (`key`: HEAD, uncommitted changes and
+/// what else the check depends on).
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ClaimCache {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// By a digest of what the record says about one piece of evidence.
+    #[serde(default)]
+    pub verdicts: BTreeMap<String, CachedVerdict>,
+}
+
+impl ClaimCache {
+    fn is_empty(&self) -> bool {
+        self.verdicts.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CachedVerdict {
+    /// Size and modification time of the quoted file.
+    pub stamp: String,
+    pub verdict: Verdict,
 }
 
 /// A relative path as `a/b/c`: `.` parts dropped, `None` when it is absolute or uses `..`.

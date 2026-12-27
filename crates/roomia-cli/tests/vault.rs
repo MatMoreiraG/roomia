@@ -398,6 +398,14 @@ fn a_claim_added_by_hand_needs_a_look_after_its_line_is_edited() -> Result<()> {
         project.stdout(".", &["vault", "claim", "check"])?,
         format!("current  {id}: Alpha starts at 1\n  current: src/lib.rs:2\n")
     );
+    assert_eq!(
+        project.stdout("src", &["vault", "claim", "at", "lib.rs:2"])?,
+        format!("current  {id}: Alpha starts at 1\n  current: src/lib.rs:2\n")
+    );
+    assert_eq!(
+        project.stdout(".", &["vault", "claim", "at", "src/lib.rs:1"])?,
+        "No claim quotes src/lib.rs:1.\n"
+    );
 
     fs::write(
         project.path().join("src/lib.rs"),
