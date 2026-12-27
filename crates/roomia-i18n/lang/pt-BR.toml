@@ -986,6 +986,7 @@
 "updates.check_failed" = "Não foi possível verificar: {reason}"
 "updates.coming_later" = "Em breve"
 "updates.curl_exited" = "curl saiu com {status}"
+"updates.download_page" = "Abrir a página de download"
 "updates.handled_by" = "As atualizações são gerenciadas por {name}"
 "updates.newer_available" = "Nova compilação disponível: {tag}"
 "updates.no_published_at" = "a versão não tem published_at"
