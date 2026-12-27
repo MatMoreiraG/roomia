@@ -7,6 +7,7 @@
 use std::{collections::BTreeSet, fmt::Write as _, path::Path};
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 
 use super::{
     Vault,
@@ -59,7 +60,7 @@ pub struct Prompt {
 }
 
 /// The page of one file, or of the part of it the call showed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyNote {
     pub file: String,
     /// The prose, with `[[path]]` links to tracked files.
@@ -70,7 +71,7 @@ pub struct ReplyNote {
 }
 
 /// A statement whose every quote matched the source, ready for [`Vault::file_claim`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyClaim {
     pub text: String,
     pub evidence: Vec<Evidence>,
@@ -441,9 +442,31 @@ fn links<'a>(
     file: &str,
     known: &BTreeSet<String>,
 ) -> (String, Vec<String>, Vec<&'a str>) {
-    let mut text = String::new();
     let mut found: Vec<String> = Vec::new();
     let mut unknown = Vec::new();
+    let text = map_links(prose, |text, link| {
+        let (target, label) = link.split_once('|').unwrap_or((link, link));
+        let target = target.trim();
+        if known.contains(target) {
+            let _ = write!(text, "[[{link}]]");
+            if target != file && !found.iter().any(|seen| seen == target) {
+                found.push(target.to_owned());
+            }
+        } else {
+            text.push_str(label);
+            unknown.push(target);
+        }
+    });
+    (text, found, unknown)
+}
+
+/// `prose` with every `[[link]]` outside code written by `replace`, which is given what is
+/// between the brackets.
+pub(super) fn map_links<'a>(
+    prose: &'a str,
+    mut replace: impl FnMut(&mut String, &'a str),
+) -> String {
+    let mut text = String::new();
     let mut fenced = false;
     for (at, line) in prose.split('\n').enumerate() {
         if at > 0 {
@@ -469,23 +492,13 @@ fn links<'a>(
                 && let Some((link, after)) = tail.split_once("]]")
             {
                 text.push_str(before);
-                let (target, label) = link.split_once('|').unwrap_or((link, link));
-                let target = target.trim();
-                if known.contains(target) {
-                    let _ = write!(text, "[[{link}]]");
-                    if target != file && !found.iter().any(|seen| seen == target) {
-                        found.push(target.to_owned());
-                    }
-                } else {
-                    text.push_str(label);
-                    unknown.push(target);
-                }
+                replace(&mut text, link);
                 rest = after;
             }
             text.push_str(rest);
         }
     }
-    (text, found, unknown)
+    text
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@
 //!                 `sessions/`, `bulletin/` and `agents/`)
 //!   user/         the user's notes, no schema
 //!   claims/       one TOML record per claim about the code, made on first use (`claims.rs`)
+//!   wiki/         pages for the person, written by code; not notes (`pages.rs`)
 //!   .drafts/<job>/  per-job outbox (not tracked)
 //!   .trash/       deletes made in the app
 //! ```
@@ -25,6 +26,7 @@ pub mod claims;
 mod config;
 pub(crate) mod coverage;
 pub mod explain;
+pub mod explain_log;
 pub mod explain_reply;
 pub mod garden;
 mod generated;
@@ -38,6 +40,7 @@ pub mod metrics;
 pub mod note;
 pub mod obsidian;
 mod outbox;
+pub mod pages;
 pub mod parts;
 pub mod ranges;
 pub mod retrieve;
@@ -1281,8 +1284,8 @@ fn under(path: &str, folder: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Note files below `dir`, relative to `root`: markdown outside dot folders and `log/`, and not
-/// `index.md` at the top.
+/// Note files below `dir`, relative to `root`: markdown outside dot folders, `log/` and the
+/// wiki's pages, and not `index.md` at the top.
 fn list_notes(root: &Path, dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1298,7 +1301,12 @@ fn list_notes(root: &Path, dir: &Path, out: &mut Vec<String>) {
         if entry.file_name().to_string_lossy().starts_with('.')
             || matches!(
                 rel.as_str(),
-                "log" | "index.md" | "Guide.md" | "Start.md" | schema::TEMPLATES_FOLDER
+                "log"
+                    | "index.md"
+                    | "Guide.md"
+                    | "Start.md"
+                    | schema::TEMPLATES_FOLDER
+                    | pages::WIKI_FOLDER
             )
         {
             continue;
