@@ -10102,6 +10102,10 @@ fn a_client_deadline_forces_background_calls_and_explains_each_one() -> Result<(
         assert!(started["text"].is_null(), "{started}");
         let id = started["id"].as_str().context("missing job ID")?;
         wait_for_job_status(&room, id, "done")?;
+        // Read the finished job before the next call meets the leader's unread-result lock.
+        let result = tool(2, "job_result", json!({"id": format!("id {id}")}));
+        let replies = transcript(&room, home, &[result], false)?;
+        assert_eq!(data(&replies[0])["text"], "codex reply");
     }
     Ok(())
 }
