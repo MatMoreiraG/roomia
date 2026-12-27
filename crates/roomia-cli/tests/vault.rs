@@ -369,6 +369,53 @@ fn vault_notes_lists_ranked_notes_with_their_flags() -> Result<()> {
 }
 
 #[test]
+fn a_claim_added_by_hand_needs_a_look_after_its_line_is_edited() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["vault", "init", "--no-instructions"])?;
+    assert_eq!(
+        project.stdout(".", &["vault", "claim", "list"])?,
+        "No claims.\n"
+    );
+
+    let add = [
+        "vault",
+        "claim",
+        "add",
+        "Alpha starts at 1",
+        "--lines",
+        "lib.rs:2",
+    ];
+    let refused = project.roomia_env("src", &[("ROOMIA_JOB", "abcde")], &add)?;
+    assert!(!refused.status.success());
+
+    let id = project.stdout("src", &add)?.trim().to_owned();
+    let listed = project.stdout(".", &["vault", "claim", "list"])?;
+    assert!(
+        listed.starts_with(&format!("{id}: Alpha starts at 1 (src/lib.rs:2; user, ")),
+        "{listed}"
+    );
+    assert_eq!(
+        project.stdout(".", &["vault", "claim", "check"])?,
+        format!("current  {id}: Alpha starts at 1\n  current: src/lib.rs:2\n")
+    );
+
+    fs::write(
+        project.path().join("src/lib.rs"),
+        "fn alpha() {\n    let a = 2;\n}\n",
+    )?;
+    let checked = project.stdout(".", &["vault", "claim", "check", &id])?;
+    assert!(
+        checked.starts_with(&format!("needs a look  {id}: Alpha starts at 1\n")),
+        "{checked}"
+    );
+    assert!(checked.contains("let a = 1;"), "{checked}");
+
+    let unknown = project.roomia(".", &["vault", "claim", "check", "nothing"])?;
+    assert!(!unknown.status.success());
+    Ok(())
+}
+
+#[test]
 fn a_filled_job_draft_is_filed_at_landing_in_one_account_commit() -> Result<()> {
     let project = Project::new()?;
     project.stdout(".", &["init"])?;

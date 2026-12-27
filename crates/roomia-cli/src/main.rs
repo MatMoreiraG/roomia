@@ -767,6 +767,11 @@ enum VaultAction {
         /// workspace.
         path: PathBuf,
     },
+    /// Statements about the code, each stored with the lines that prove it. No model call.
+    Claim {
+        #[command(subcommand)]
+        action: ClaimAction,
+    },
     /// Show vault pointer and draft metrics and whether any threshold is crossed.
     Stats,
     /// Check the vault's notes for broken links, orphans and duplicates. Read-only;
@@ -885,6 +890,26 @@ enum VaultAction {
         /// Only sessions started on or after this date (`YYYY-MM-DD`).
         #[arg(long, value_name = "DATE")]
         since: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClaimAction {
+    /// File a claim that quotes workspace lines and print its id. For the leader or user.
+    Add {
+        /// The statement, in one line.
+        text: String,
+        /// Lines that prove it, as FILE:FIRST or FILE:FIRST-LAST; repeat for more.
+        #[arg(long, value_name = "FILE:FIRST[-LAST]", required = true)]
+        lines: Vec<String>,
+    },
+    /// List the stored claims, without checking them.
+    List,
+    /// Say for each claim whether it is current or needs a look, with the reason.
+    Check {
+        /// Claim ids; all claims when omitted.
+        #[arg(value_name = "ID")]
+        ids: Vec<String>,
     },
 }
 
@@ -3481,6 +3506,13 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             print!("{}", vault::init(&room, !no_instructions)?);
         }
         VaultAction::Notes { path } => print!("{}", vault::notes(&room, cwd, &path)?),
+        VaultAction::Claim { action } => match action {
+            ClaimAction::Add { text, lines } => {
+                print!("{}", vault::add_claim(&room, cwd, &text, &lines)?);
+            }
+            ClaimAction::List => print!("{}", vault::list_claims(&room)?),
+            ClaimAction::Check { ids } => print!("{}", vault::check_claims(&room, &ids)?),
+        },
         VaultAction::Stats => print!("{}", vault::stats(&room)?),
         VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
         VaultAction::Scaffold { apply } => print!("{}", vault::scaffold(&room, apply)?),

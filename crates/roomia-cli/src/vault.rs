@@ -266,6 +266,112 @@ fn with_actor<T>(room: &Room, run: impl FnOnce(NoteActor<'_>) -> Result<T>) -> R
     run(writer.as_deref().map_or(NoteActor::User, NoteActor::Leader))
 }
 
+const NO_VAULT: &str = "This room has no vault yet; `roomia vault init` creates it.\n";
+
+/// `roomia vault claim add TEXT --lines FILE:FIRST[-LAST]`: quote the lines, file the claim and
+/// return its id. For the leader or user only: a claim is committed at once, not through a job's
+/// draft.
+pub fn add_claim(room: &Room, cwd: &Path, text: &str, lines: &[String]) -> Result<String> {
+    ensure!(
+        env::var_os("ROOMIA_JOB").is_none(),
+        "a job cannot add claims: this command requires the room leader or user"
+    );
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
+    with_actor(room, |actor| {
+        let evidence = lines
+            .iter()
+            .map(|value| {
+                let (file, first, last) = line_range(value)?;
+                let file = workspace_relative(&workspace, cwd, Path::new(file))?;
+                vault.quote(&file, first, last)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let claim = vault.file_claim(actor, text, evidence)?;
+        Ok(format!("{}\n", claim.id))
+    })
+}
+
+/// `FILE:FIRST` or `FILE:FIRST-LAST`.
+fn line_range(value: &str) -> Result<(&str, usize, usize)> {
+    let parsed = value.rsplit_once(':').and_then(|(file, range)| {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        Some((file, first.parse().ok()?, last.parse().ok()?))
+    });
+    parsed.with_context(|| format!("{value}: --lines takes FILE:FIRST or FILE:FIRST-LAST"))
+}
+
+/// `roomia vault claim list`: one line per stored claim, without checking it.
+pub fn list_claims(room: &Room) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let found = vault.claims()?;
+    let mut out = String::new();
+    for claim in &found.claims {
+        let places: Vec<String> = claim
+            .evidence
+            .iter()
+            .map(|evidence| format!("{}:{}", evidence.file, evidence.line))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}: {} ({}; {}, {})",
+            claim.id,
+            claim.text,
+            places.join(", "),
+            claim.writer,
+            claim.created
+        );
+    }
+    for (id, error) in &found.unreadable {
+        let _ = writeln!(out, "{id}: unreadable: {error}");
+    }
+    if out.is_empty() {
+        out.push_str("No claims.\n");
+    }
+    Ok(out)
+}
+
+/// `roomia vault claim check [ID...]`: whether the quoted lines of each claim (all without ID)
+/// still hold in the workspace. Reads only.
+pub fn check_claims(room: &Room, ids: &[String]) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let mut found = vault.claims()?;
+    if !ids.is_empty() {
+        for id in ids {
+            ensure!(
+                found.claims.iter().any(|claim| claim.id == *id)
+                    || found.unreadable.iter().any(|(other, _)| other == id),
+                "no claim {id}"
+            );
+        }
+        found.claims.retain(|claim| ids.contains(&claim.id));
+        found.unreadable.retain(|(id, _)| ids.contains(id));
+    }
+    let mut out = String::new();
+    for (claim, check) in found.claims.iter().zip(vault.check_claims(&found.claims)) {
+        let _ = writeln!(out, "{}  {}: {}", check.label(), claim.id, claim.text);
+        for evidence in &check.evidence {
+            for line in evidence.describe().lines() {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+    }
+    for (id, error) in &found.unreadable {
+        let _ = writeln!(out, "needs a look  {id}: unreadable: {error}");
+    }
+    if out.is_empty() {
+        out.push_str("No claims.\n");
+    }
+    Ok(out)
+}
+
 /// The lines `roomia vault stats` prints: totals and threshold checks from `vault-metrics.jsonl`.
 pub fn stats(room: &Room) -> Result<String> {
     let vault = Vault::at(room.path(), &room.workspace());
