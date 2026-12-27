@@ -511,6 +511,9 @@ impl Vault {
     /// remembered while the project stays the same. Takes the vault lock: do not call it while
     /// holding it.
     pub fn check_claims(&self, claims: &[Claim]) -> Vec<ClaimCheck> {
+        if claims.is_empty() {
+            return Vec::new();
+        }
         let mut checker = Checker::open(self);
         let generation = checker.generation();
         let mut known = generation
@@ -631,6 +634,19 @@ fn digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
         hasher.update([0]);
     }
     hex(&hasher.finalize())
+}
+
+/// What makes two records the same claim: its words and its quoted lines, wherever in the
+/// files those are now.
+pub(crate) type ClaimKey = (String, Vec<(String, String)>);
+
+/// The [`ClaimKey`] of a statement `text` resting on `evidence`.
+pub(crate) fn claim_key(text: &str, evidence: &[Evidence]) -> ClaimKey {
+    let quoted = evidence
+        .iter()
+        .map(|evidence| (evidence.file.clone(), evidence.excerpt.clone()))
+        .collect();
+    (single_line(text), quoted)
 }
 
 fn read_claim(path: &Path, id: &str) -> Result<Claim> {
