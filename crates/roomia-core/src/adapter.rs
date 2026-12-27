@@ -27,7 +27,7 @@ use crate::{
         OnMaxContext, PromptOptions, ReportForm, RoomPolicy, SessionOptions,
     },
     instances::Instance,
-    jobs::{self, FreshSession, Jobs},
+    jobs::{self, FreshSession, Jobs, PromptPart},
     merge_queue::{self, MergeOutcome, PendingMerge, Settled},
     platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{self, Budgets, Quota},
@@ -2205,6 +2205,7 @@ fn run_call(
         None
     };
     let task = prompt;
+    let mut prompt_parts = jobs.prompt_parts(&job, prompt)?;
     let run_room = isolated_room.as_ref().unwrap_or(room);
     let project = room.workspace();
     let vault = Vault::at(room.path(), &project).fenced(room.fence());
@@ -2218,7 +2219,15 @@ fn run_call(
         policy.notes_path.as_deref(),
         report.is_some(),
     )?;
+    record_prompt_append(
+        &mut prompt_parts,
+        task.len(),
+        &prompt,
+        "call_options",
+        "room",
+    );
     if worktree.is_some() && !resolving {
+        let start = prompt.len();
         prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared (`paths`, or access edit and move; end a folder with /). Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
         if vault.exists() && !config.read_only {
             prompt.to_mut().push_str(&format!(
@@ -2226,14 +2235,24 @@ fn run_call(
                 crate::workspace::OUTBOX
             ));
         }
+        record_prompt_append(
+            &mut prompt_parts,
+            start,
+            &prompt,
+            "worktree",
+            "roomia",
+        );
     }
     if let Some(line) = &saved_line {
+        let start = prompt.len();
         prompt.to_mut().push_str("\n\n");
         prompt.to_mut().push_str(line);
+        record_prompt_append(&mut prompt_parts, start, &prompt, "saved_work", "job");
     }
     if let Some(worktree) = worktree.filter(|_| !resolving && !revising)
         && !worktree.parents().is_empty()
     {
+        let start = prompt.len();
         let pending: Vec<String> = worktree
             .parents()
             .iter()
@@ -2243,6 +2262,7 @@ fn run_call(
             "\n\nYour checkout starts from the room branch plus work on your files that is not on it yet: {}. Build on it and do not undo it. Your own change lands only after that work landed.",
             pending.join(", ")
         ));
+        record_prompt_append(&mut prompt_parts, start, &prompt, "pending_work", "room");
     }
     let last_context = previous().find_map(|entry| entry.metrics.context_end);
     let mut fresh_warning = None;
@@ -2269,7 +2289,14 @@ fn run_call(
             previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
         {
             let summary = jobs.previous_task(id, previous_session)?;
-            prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
+            let prefix = format!("{summary}\n\nCurrent task\n");
+            prepend_prompt_part(
+                &mut prompt_parts,
+                prefix.len(),
+                "previous_session",
+                "job",
+            );
+            prompt = format!("{prefix}{prompt}").into();
         }
     }
     let marker = room.path().join(format!(".{agent}.interrupted"));
@@ -2279,7 +2306,10 @@ fn run_call(
         .as_ref()
         .is_some_and(|id| interrupted.contains(id));
     let prompt = if had_interruption {
-        format!("Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n{prompt}").into()
+        let prefix =
+            "Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n";
+        prepend_prompt_part(&mut prompt_parts, prefix.len(), "interruption", "roomia");
+        format!("{prefix}{prompt}").into()
     } else {
         prompt
     };
@@ -2333,8 +2363,10 @@ fn run_call(
         )?
     {
         if !prepared.pointers.block.is_empty() {
+            let start = prompt.len();
             prompt.to_mut().push_str("\n\n");
             prompt.to_mut().push_str(&prepared.pointers.block);
+            record_prompt_append(&mut prompt_parts, start, &prompt, "vault_pointers", "vault");
         }
         if report.is_none()
             && let Some(draft) = prepared.draft
@@ -2352,9 +2384,11 @@ fn run_call(
             } else {
                 "fill only if you learned something; empty is normal"
             };
+            let start = prompt.len();
             prompt
                 .to_mut()
                 .push_str(&format!("{sep}Draft: {} ({ask})", draft.display()));
+            record_prompt_append(&mut prompt_parts, start, &prompt, "vault_draft", "vault");
         }
     }
     // Facts come from stored claims alone, so they do not depend on the wiki.
@@ -2363,8 +2397,10 @@ fn run_call(
         let declared = jobs.declared_paths(&job);
         match vault.select_facts(&checkout, task, &declared) {
             Ok(selection) if !selection.text.is_empty() => {
+                let start = prompt.len();
                 prompt.to_mut().push_str("\n\n");
                 prompt.to_mut().push_str(&selection.text);
+                record_prompt_append(&mut prompt_parts, start, &prompt, "stored_facts", "vault");
             }
             Ok(_) => {}
             Err(error) => jobs.append_warning(&job, format!("no facts given: {error:#}"))?,
@@ -2390,16 +2426,20 @@ fn run_call(
             );
         }
         if let Some(block) = gate_commands_block(room, &policy, &run_room.workspace(), &changed) {
+            let start = prompt.len();
             prompt.to_mut().push_str("\n\n");
             prompt.to_mut().push_str(&block);
+            record_prompt_append(&mut prompt_parts, start, &prompt, "automatic_gate", "roomia");
         }
     }
     if let Some(form) = report {
         // The report replaces the Draft line, the verification line and the footer.
+        let start = prompt.len();
         prompt.to_mut().push_str("\n\n");
         prompt
             .to_mut()
             .push_str(&form.suffix(config.prompt.reply_lines));
+        record_prompt_append(&mut prompt_parts, start, &prompt, "report", "roomia");
     }
     if config.prompt.notes != Notes::None
         || config.prompt.reply_lines > 0
@@ -2407,6 +2447,7 @@ fn run_call(
         || config.read_only
         || worktree.is_some()
     {
+        let start = prompt.len();
         prompt.to_mut().push_str("\n\n");
         prompt.to_mut().push_str(&capabilities_footer(
             &role.name,
@@ -2414,7 +2455,9 @@ fn run_call(
             worktree.is_some(),
             report.is_some(),
         ));
+        record_prompt_append(&mut prompt_parts, start, &prompt, "capabilities", "roomia");
     }
+    jobs.record_prompt_parts(&job, prompt_parts)?;
     jobs::update_cli(|cli| *cli = Default::default());
     if scope == roles::EditScope::Workspace || role.capabilities.room_writes {
         role.protection.reserve_worker_folders()?;
@@ -3372,6 +3415,45 @@ pub(crate) fn role_command_with(
 fn report_form(config: &Config, policy: &RoomPolicy, vault: &Vault) -> Option<ReportForm> {
     (config.prompt.report && vault.exists() && vault.report())
         .then(|| policy.report_form(config.estimate))
+}
+
+fn record_prompt_append(
+    parts: &mut Vec<PromptPart>,
+    start: usize,
+    prompt: &Cow<'_, str>,
+    name: &str,
+    author: &str,
+) {
+    let end = prompt.len();
+    if end > start {
+        parts.push(PromptPart {
+            name: name.into(),
+            author: author.into(),
+            start: start as u64,
+            end: end as u64,
+        });
+    }
+}
+
+fn prepend_prompt_part(
+    parts: &mut Vec<PromptPart>,
+    prefix_len: usize,
+    name: &str,
+    author: &str,
+) {
+    for part in parts.iter_mut() {
+        part.start += prefix_len as u64;
+        part.end += prefix_len as u64;
+    }
+    parts.insert(
+        0,
+        PromptPart {
+            name: name.into(),
+            author: author.into(),
+            start: 0,
+            end: prefix_len as u64,
+        },
+    );
 }
 
 /// The most tokens the gate-commands block of one prompt takes, header included.
