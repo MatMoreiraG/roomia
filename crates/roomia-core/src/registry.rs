@@ -389,7 +389,11 @@ fn lock_updates(dir: &Path) -> Result<state::UnlockOnDrop> {
     Ok(state::UnlockOnDrop(file))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn check_target(dir: &Path, key: &str, target: &Path) -> Result<()> {
     let path = keyed_entry(dir, &state::path_digest(target));
     if path == keyed_entry(dir, key) {
@@ -405,7 +409,11 @@ pub(crate) fn check_target(dir: &Path, key: &str, target: &Path) -> Result<()> {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn prepare_rename(
     dir: &Path,
     key: &str,
@@ -607,7 +615,11 @@ fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Pruned> {
                     pruned.moved.push((entry.room, location.room));
                     continue;
                 }
-                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                #[cfg(any(
+                    windows,
+                    target_os = "macos",
+                    all(target_os = "linux", target_env = "gnu")
+                ))]
                 Err(_) if room_locator::check_pending(id).is_err() => {
                     pruned.pending.push(entry.room);
                     continue;

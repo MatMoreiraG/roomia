@@ -62,12 +62,24 @@ pub struct Room {
     path: PathBuf,
     workspace: PathBuf,
     isolated: bool,
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     directory: crate::room_identity::DirectoryId,
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     workspace_directory: Option<crate::room_identity::DirectoryId>,
     /// The UUID the marker held when the room was opened.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     room_id: Option<RoomId>,
 }
 
@@ -78,9 +90,17 @@ pub struct Room {
 /// open files relative to the returned handle cannot be redirected after the check.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoomFence {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     directory: Option<crate::room_identity::DirectoryId>,
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     id: Option<RoomId>,
 }
 
@@ -108,7 +128,11 @@ impl std::error::Error for RoomMoved {}
 impl RoomFence {
     /// Open the room directory at `path` and check that it is still the fenced room. `None`
     /// for an unfenced writer (no recorded identity, or a platform without one).
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     pub(crate) fn open(&self, path: &Path) -> Result<Option<File>> {
         let Some(directory) = &self.directory else {
             return Ok(None);
@@ -136,15 +160,23 @@ impl RoomFence {
         if crate::room_identity::DirectoryId::of_file(&handle)? != *directory {
             return Err(moved("now names another directory"));
         }
+        #[cfg(unix)]
+        let marker = || read_marker_at(&handle);
+        #[cfg(windows)]
+        let marker = || crate::room_identity::read_marker(path);
         if let Some(id) = &self.id
-            && read_marker_at(&handle)?.as_ref() != Some(id)
+            && marker()?.as_ref() != Some(id)
         {
             return Err(moved("now holds another room UUID"));
         }
         Ok(Some(handle))
     }
 
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    )))]
     pub(crate) fn open(&self, _path: &Path) -> Result<Option<File>> {
         Ok(None)
     }
@@ -156,7 +188,7 @@ impl RoomFence {
 }
 
 /// The room UUID in the marker of the directory `room`, read relative to the handle.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn read_marker_at(room: &File) -> Result<Option<RoomId>> {
     use nix::{
         errno::Errno,
@@ -180,7 +212,7 @@ fn read_marker_at(room: &File) -> Result<Option<RoomId>> {
 }
 
 /// Create (if missing) and open the directory `name` inside the verified directory `parent`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn open_child_directory(parent: &File, name: &std::ffi::OsStr) -> Result<File> {
     use nix::{
         errno::Errno,
@@ -349,12 +381,24 @@ impl Room {
         let path =
             roomia_platform::fs::canonicalize(path.as_ref()).context("could not open room")?;
         anyhow::ensure!(path.is_dir(), "room path is not a directory");
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         let directory = crate::room_identity::DirectoryId::of_link_path(&path)?;
         anyhow::ensure!(Self::is_initialized(&path), "room is not initialized");
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         let room_id = crate::room_identity::read_marker(&path).ok().flatten();
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         if let Some(id) = &room_id {
             crate::room_locator::check_pending(id)?;
         }
@@ -367,17 +411,33 @@ impl Room {
             .map(|ws| resolve_workspace(&path, &ws))
             .unwrap_or_else(|| path.clone());
         let room = Self {
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             directory,
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             workspace_directory: workspace_directory(&workspace),
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             room_id,
             path,
             workspace,
             isolated: false,
         };
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         anyhow::ensure!(
             crate::room_identity::DirectoryId::of_link_path(&room.path)? == room.directory,
             "room directory changed while opening {}",
@@ -396,7 +456,11 @@ impl Room {
         );
         if room.workspace == location.recorded_workspace {
             room.workspace.clone_from(&location.workspace);
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             {
                 room.workspace_directory = workspace_directory(&room.workspace);
             }
@@ -444,11 +508,19 @@ impl Room {
     /// The identity a writer holding this room's path checks before each write.
     pub(crate) fn fence(&self) -> RoomFence {
         RoomFence {
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             directory: Some(self.directory.clone()),
             // A room enrolled after it was opened has its marker read now; the directory
             // check still refuses a path that names another directory.
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             id: self.room_id.clone().or_else(|| self.id().ok().flatten()),
         }
     }
@@ -457,7 +529,7 @@ impl Room {
     /// opened relative to the room directory after checking the fence, so a process that opened
     /// this room before a move never appends to a new room at the old path.
     fn open_for_append(&self, name: &str, read: bool) -> Result<File> {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         if let Some(room) = self.fence().open(&self.path)? {
             use nix::{
                 fcntl::{OFlag, openat},
@@ -482,7 +554,11 @@ impl Room {
             .open(self.path.join(name))?)
     }
 
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     pub(crate) fn verify_directory(&self) -> Result<()> {
         anyhow::ensure!(
             crate::room_identity::DirectoryId::of_link_path(&self.path)? == self.directory,
@@ -495,7 +571,11 @@ impl Room {
         Ok(())
     }
 
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     pub(crate) fn verify_workspace(
         &self,
         canonical: &Path,
@@ -527,11 +607,23 @@ impl Room {
             path: self.path.clone(),
             workspace: workspace.into(),
             isolated: true,
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             directory: self.directory.clone(),
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             workspace_directory: workspace_directory(workspace),
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             room_id: self.room_id.clone(),
         }
     }
@@ -706,7 +798,11 @@ pub fn workspace_base(room: &Path) -> PathBuf {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn workspace_directory(path: &Path) -> Option<crate::room_identity::DirectoryId> {
     crate::room_identity::DirectoryId::of_path(path).ok()
 }

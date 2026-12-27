@@ -21,12 +21,20 @@ fn path_in(base: &Path) -> PathBuf {
     base.join("trusted.json")
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn entries_in(base: &Path) -> Result<BTreeSet<PathBuf>> {
     state::read_json(&path_in(base))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn rename_marker(base: &Path, workspace: &Path) -> PathBuf {
     base.join("renames/by-trust")
         .join(state::path_digest(workspace))
@@ -46,7 +54,11 @@ fn open_update_lock(base: &Path) -> std::io::Result<File> {
         .open(base.join(".trust-update.lock"))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn try_lock_updates(base: &Path) -> Result<state::UnlockOnDrop> {
     use anyhow::Context;
 
@@ -56,7 +68,11 @@ pub(crate) fn try_lock_updates(base: &Path) -> Result<state::UnlockOnDrop> {
     Ok(state::UnlockOnDrop(lock))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn repair_rename(
     base: &Path,
     source: &Path,
@@ -94,7 +110,11 @@ fn update_locked(base: &Path, path: &Path, trusted: bool) -> Result<()> {
 }
 
 pub fn is_trusted(room: &Room) -> Result<bool> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     room.verify_directory()?;
     let base = match roomia_platform::fs::canonicalize(&state::base_path()?) {
         Ok(base) => base,
@@ -105,13 +125,21 @@ pub fn is_trusted(room: &Room) -> Result<bool> {
     if base.starts_with(&workspace) || base.starts_with(room.path()) {
         return Ok(false);
     }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     {
         room.verify_workspace(&workspace)?;
         check_rename(&base, &workspace)?;
     }
     let trusted = entries()?.contains(&workspace);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     {
         check_rename(&base, &workspace)?;
         room.verify_workspace(&workspace)?;
@@ -124,7 +152,11 @@ pub fn set(path: &Path, trusted: bool) -> Result<PathBuf> {
     let _lock = lock_updates(&base)?;
     let path = roomia_platform::fs::canonicalize(path)?;
     ensure!(path.is_dir(), "trust path must be a directory");
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     check_rename(&base, &path)?;
     ensure!(
         !base.starts_with(&path),
@@ -134,7 +166,11 @@ pub fn set(path: &Path, trusted: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn check_rename(base: &Path, workspace: &Path) -> Result<()> {
     match std::fs::read_to_string(rename_marker(base, workspace)) {
         Ok(operation) => anyhow::bail!("workspace trust is fenced by rename {operation}"),

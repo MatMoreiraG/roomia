@@ -714,6 +714,35 @@ pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn rename_noreplace(parent: &File, source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        Ok(name)
+    }
+
+    // MoveFileExW takes paths. Check that the parent still names the directory we opened.
+    let current = open_dir_nofollow(source.parent().unwrap())?;
+    if handle_key(parent)? != handle_key(&current)? {
+        return Err(io::Error::other("rename parent changed"));
+    }
+    let old = wide(source)?;
+    let new = wide(target)?;
+    // SAFETY: both buffers are NUL-terminated UTF-16 and live through the call.
+    // Zero flags forbid both replacement and copy/delete across volumes.
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 0) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Rename over `dest`, retrying a few times while another process holds it open.
 pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
     let mut attempt = 0;

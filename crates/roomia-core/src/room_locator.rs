@@ -3,9 +3,17 @@
 mod path_config;
 pub use path_config::{ConfigEdit, ConfigRebase, prepare_config_rebase};
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) mod journal;
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 #[doc(hidden)]
 pub use journal::{
     RenameOutcome, RenameParticipant, recover_rename, recover_rename_with, rename, rename_with,
@@ -24,12 +32,20 @@ use crate::{
     room_identity::{Binding, DirectoryId, RoomId, read_marker},
 };
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 use crate::state;
 
 /// Resolve the lease namespace independently of the room using it. Current and legacy
 /// rooms must agree on the key, including when the original path has been reused.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn workspace_key(base: &Path, root: &Path, directory: &DirectoryId) -> Result<String> {
     journal::check_workspace_pending(base, root)?;
     let key = workspace_key_unfenced(base, root, directory)?;
@@ -38,7 +54,11 @@ pub(crate) fn workspace_key(base: &Path, root: &Path, directory: &DirectoryId) -
     Ok(key)
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn workspace_key_unfenced(base: &Path, root: &Path, directory: &DirectoryId) -> Result<String> {
     let slots: WorkspaceSlots = state::read_json(&workspace_slots_path(base))?;
     let legacy = state::path_digest(root);
@@ -71,7 +91,11 @@ fn workspace_key_unfenced(base: &Path, root: &Path, directory: &DirectoryId) -> 
 }
 
 /// Whether any lease, ledger, queue, rename marker or integration checkout uses `key`.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn workspace_key_stored(base: &Path, key: &str) -> Result<bool> {
     for name in [
         format!("workspaces/{key}.lock"),
@@ -87,10 +111,18 @@ fn workspace_key_stored(base: &Path, key: &str) -> Result<bool> {
     Ok(false)
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 type WorkspaceSlots = std::collections::BTreeMap<PathBuf, WorkspaceSlot>;
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct WorkspaceSlot {
@@ -98,7 +130,11 @@ struct WorkspaceSlot {
     active: Option<WorkspaceOwner>,
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct WorkspaceOwner {
@@ -106,7 +142,11 @@ struct WorkspaceOwner {
     key: String,
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn workspace_slots_path(base: &Path) -> PathBuf {
     base.join("workspaces/bindings.json")
 }
@@ -204,7 +244,11 @@ pub(crate) fn checkout_project(room: &Room) -> Result<PathBuf> {
     Ok(location.workspace)
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn check_pending(id: &RoomId) -> Result<()> {
     if let Ok(directory) = registry::identity_directory() {
         journal::check_pending(&directory, id)?;
@@ -217,7 +261,11 @@ pub(crate) fn locate_in(
     id: &RoomId,
     candidates: Candidates<'_>,
 ) -> Result<RoomLocation> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     journal::check_pending(dir, id)?;
     let binding =
         Binding::read(dir, id)?.with_context(|| format!("room {id} is not registered"))?;
@@ -239,7 +287,11 @@ pub(crate) fn locate_in(
         Some(path) => path,
         None => discover_workspace(&binding, &room)?,
     };
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     {
         journal::check_pending(dir, id)?;
         anyhow::ensure!(

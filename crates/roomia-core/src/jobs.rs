@@ -2304,7 +2304,7 @@ impl Jobs {
     /// Open (creating it if needed) the jobs directory. A fenced handle opens it relative to
     /// the verified room directory, so the lock it takes is always the fenced room's.
     fn open_directory(&self) -> Result<File> {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         if let (Some(room), Some(name)) = (self.0.parent(), self.0.file_name())
             && let Some(handle) = self.1.open(room)?
         {
@@ -8983,8 +8983,13 @@ fn runner_lock_held(file: &File) -> bool {
 }
 
 /// `PID 12 (codex)`: a process named for a message that says what blocks an operation.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn process_name(pid: u32) -> String {
+    #[cfg(target_os = "linux")]
     if let Some(name) = roomia_platform::process::exe_name(pid) {
         return format!("PID {pid} ({})", name.trim());
     }
@@ -8993,7 +8998,11 @@ pub(crate) fn process_name(pid: u32) -> String {
 
 /// `PID 12 (roomia), PID 40 (git)`: the processes holding a lock on `file`, or `None` when
 /// none can be seen.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn lock_holder_names(file: &File) -> Option<String> {
     let names: Vec<String> = roomia_platform::lock::holders(file)
         .into_iter()
@@ -9002,7 +9011,11 @@ pub(crate) fn lock_holder_names(file: &File) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn check_rename(room: &Path) -> Result<()> {
     #[derive(Deserialize)]
     struct Runner {
@@ -9072,7 +9085,11 @@ pub(crate) fn check_rename(room: &Path) -> Result<()> {
 
 /// Recovery output should link to the patch at the new room path. The external checkout and
 /// the job's branch keep their original names.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn prepare_rename(
     location: &crate::room_locator::RoomLocation,
 ) -> Result<Vec<crate::room_locator::journal::FileEdit>> {

@@ -300,8 +300,7 @@ mod words {
             "Use one folder name, without /.",
         )
     }
-    // Only the rename that needs Linux with GNU libc uses it.
-    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub fn moved_outside(from: &str, to: &str) -> String {
         t(
             "room_actions.moved_outside",
@@ -310,16 +309,14 @@ mod words {
         .replace("{from}", from)
         .replace("{to}", to)
     }
-    // Only the rename that needs Linux with GNU libc uses it.
-    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub fn no_parent_folder() -> &'static str {
         t(
             "room_actions.no_parent_folder",
             "The project folder has no parent folder.",
         )
     }
-    // Only the rename that needs Linux with GNU libc uses it.
-    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub fn sessions_move_warning(error: &str) -> String {
         t(
             "room_actions.sessions_move_warning",
@@ -331,7 +328,7 @@ mod words {
     pub fn rename_linux_only() -> &'static str {
         t(
             "room_actions.rename_linux_only",
-            "Renaming a room needs Linux with GNU libc.",
+            "Renaming a room needs Windows, macOS or Linux with GNU libc.",
         )
     }
 }
@@ -882,13 +879,17 @@ pub fn check_name(current: &str, name: &str) -> Result<(), String> {
     if name == "." || name == ".." || name.contains(['/', '\0']) {
         return Err(words::one_folder_name().into());
     }
+    #[cfg(windows)]
+    if name.ends_with('.') || name.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(words::one_folder_name().into());
+    }
     Ok(())
 }
 
 /// Renames the room's project folder inside its parent through core's rename journal, with the
 /// saved leader sessions staged before and moved after, as `roomia rooms rename` does. Refused
 /// while a leader of the room runs; the journal refuses while a job of it runs.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
     use roomia_core::room_locator;
 
@@ -963,8 +964,8 @@ pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
     })
 }
 
-/// Renaming needs core's rename journal, which runs on Linux with GNU libc only.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+/// Report the missing platform support before staging any session changes.
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn rename(_room_path: &Path, name: &str) -> Result<Renamed, String> {
     check_name("", name)?;
     Err(words::rename_linux_only().into())
@@ -1044,6 +1045,10 @@ mod tests {
         assert!(check_name("app", " app ").is_err());
         assert!(check_name("app", "").is_err());
         assert!(check_name("app", "a/b").is_err());
+        #[cfg(windows)]
+        for invalid in [r"a\b", "a:stream", "a."] {
+            assert!(check_name("app", invalid).is_err());
+        }
         assert!(check_name("app", "..").is_err());
     }
 
@@ -1071,6 +1076,9 @@ mod tests {
             .env_clear()
             .env("ROOMIA_APP_ISOLATED", "1")
             .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("LOCALAPPDATA", home.join("local"))
+            .env("APPDATA", home.join("roaming"))
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_STATE_HOME", home.join(".local/state"))
             .env("XDG_CACHE_HOME", home.join(".cache"))
@@ -1321,17 +1329,17 @@ mod tests {
 
     /// The folder holding `git`, for the child's PATH: the rename journal checks the room marker
     /// with Git.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     fn git_dir() -> PathBuf {
         let path = std::env::var_os("PATH").unwrap();
         std::env::split_paths(&path)
-            .find(|dir| dir.join("git").is_file())
+            .find(|dir| dir.join(format!("git{}", std::env::consts::EXE_SUFFIX)).is_file())
             .expect("rename fixtures need Git to check the room marker")
     }
 
     /// A rename keeps the pane slots, the selection (the focused pane and the remembered room) and
     /// the saved leader sessions, read again as after a restart.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     #[test]
     fn a_rename_keeps_pane_slots_selection_and_sessions_after_a_restart() {
         use crate::state::{panes, settings};
@@ -1397,8 +1405,14 @@ mod tests {
         leaders::remember_start(&dir, &record, None).unwrap();
 
         assert!(rename(&old, "first").is_err());
+        let occupied = old.parent().unwrap().join("occupied");
+        fs::create_dir(&occupied).unwrap();
+        assert!(rename(&old, "occupied").is_err());
+        assert!(occupied.is_dir());
+        assert!(fs::read_dir(&occupied).unwrap().next().is_none());
+        assert_eq!(Room::open(&old).unwrap().id().unwrap(), fixture.id().unwrap());
         let renamed = rename(&old, "final").unwrap();
-        let new = temp.path().join("final").canonicalize().unwrap();
+        let new = roomia_platform::fs::canonicalize(temp.path().join("final")).unwrap();
         assert_eq!(renamed.room.canonicalize().unwrap(), new);
         assert_eq!((renamed.sessions, renamed.warning), (1, None));
 
