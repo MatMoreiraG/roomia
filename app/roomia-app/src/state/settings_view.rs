@@ -4409,8 +4409,9 @@ mod tests {
             })
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
-        // 60 with `merge.unanswered_review` and `merge.unanswered_after` (#226).
-        assert_eq!(room.rows.len(), 60);
+        // 63 with `merge.unanswered_review`, `merge.unanswered_after` and the three
+        // `merge.auto_review` rows (#226).
+        assert_eq!(room.rows.len(), 63);
         // 151 before the effort dropdown, which claude and codex now show without the key.
         // 316 = 8 accounts * (3 call_defaults rows + 4 above_default rows + routing rows);
         // approved_models is advanced.

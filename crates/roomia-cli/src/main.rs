@@ -946,6 +946,12 @@ enum ClaimAction {
         #[arg(value_name = "ID")]
         ids: Vec<String>,
     },
+    /// Show the claims that quote a line, also after the line moved.
+    At {
+        /// The line, as FILE:LINE.
+        #[arg(value_name = "FILE:LINE")]
+        place: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2436,6 +2442,20 @@ fn run(
                     Err(error) => writeln!(out, "Changes cannot be listed: {error:#}\n")?,
                 }
             }
+            let auto = &review["auto_review"];
+            if let Some(cleared) = auto["cleared"].as_bool() {
+                writeln!(
+                    out,
+                    "Automatic reviewer ({}): {}: {}",
+                    auto["reviewer"].as_str().unwrap_or("not called"),
+                    if cleared {
+                        "no problem found"
+                    } else {
+                        "escalated"
+                    },
+                    auto["reason"].as_str().unwrap_or_default()
+                )?;
+            }
             let kind = if review["waiting"] == true {
                 "Approval"
             } else {
@@ -3270,14 +3290,18 @@ fn jobs_command(
         println!("{status}");
     } else {
         for job in jobs.overview()? {
+            let suffix = |key: &str| {
+                job[key]
+                    .as_str()
+                    .map_or_else(String::new, |text| format!(" · {text}"))
+            };
             println!(
-                "{}  {}  {}{}",
+                "{}  {}  {}{}{}",
                 job["label"].as_str().unwrap_or_default(),
                 job["agent"].as_str().unwrap_or_default(),
                 job["task"].as_str().unwrap_or_default(),
-                job["phase"]
-                    .as_str()
-                    .map_or_else(String::new, |phase| format!(" · {phase}"))
+                suffix("phase"),
+                suffix("auto_review")
             );
             // C13: the full ask of a job stopped at a limit, indented under its line.
             if let Some(message) = job["message"].as_str() {
@@ -3548,6 +3572,7 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             }
             ClaimAction::List => print!("{}", vault::list_claims(&room)?),
             ClaimAction::Check { ids } => print!("{}", vault::check_claims(&room, &ids)?),
+            ClaimAction::At { place } => print!("{}", vault::claims_at(&room, cwd, &place)?),
         },
         VaultAction::Stats => print!("{}", vault::stats(&room)?),
         VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),

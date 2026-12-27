@@ -423,6 +423,142 @@ fn records_edited_by_hand_are_noticed() {
     assert_eq!(ids, ["broken", "outside"]);
 }
 
+fn claim(id: &str, evidence: Evidence) -> Claim {
+    Claim {
+        id: id.into(),
+        text: "The lock waits".into(),
+        writer: "claude2".into(),
+        job: None,
+        created: "2026-12-27".into(),
+        evidence: vec![evidence],
+    }
+}
+
+/// The verdicts of `claims` and how many source files the check read.
+fn checked(vault: &Vault, claims: &[Claim]) -> (Vec<ClaimCheck>, usize) {
+    let before = SOURCE_READS.with(std::cell::Cell::get);
+    let checks = vault.check_claims(claims);
+    (checks, SOURCE_READS.with(std::cell::Cell::get) - before)
+}
+
+#[test]
+fn a_second_check_reads_no_source_file_until_the_project_changes() {
+    let fixture = Fixture::new();
+    let claims = [claim("lock", fixture.quote())];
+    let (first, reads) = checked(&fixture.vault, &claims);
+    assert!(reads > 0);
+    assert_eq!(checked(&fixture.vault, &claims), (first, 0));
+
+    // Uncommitted, then committed: both move the key.
+    fixture.write("src/lock.rs", &format!("// Above.\n{}", lock_file()));
+    let (moved, reads) = checked(&fixture.vault, &claims);
+    assert!(reads > 0);
+    assert_eq!(moved[0].evidence[0].verdict, current("src/lock.rs", 5));
+    fixture.commit("Above");
+    assert!(checked(&fixture.vault, &claims).1 > 0);
+    assert_eq!(checked(&fixture.vault, &claims), (moved, 0));
+}
+
+#[test]
+fn an_ignored_file_is_checked_again_when_it_changes() {
+    let fixture = Fixture::new();
+    fixture.write(".gitignore", ".roomia/\nlocal.txt\n");
+    fixture.commit("Ignore");
+    fixture.write("local.txt", "alpha one\n");
+    let claims = [claim(
+        "local",
+        fixture.vault.quote("local.txt", 1, 1).expect("quote"),
+    )];
+    assert!(checked(&fixture.vault, &claims).0[0].is_current());
+    fixture.write("local.txt", "something else\n");
+    assert!(!checked(&fixture.vault, &claims).0[0].is_current());
+}
+
+#[test]
+fn without_git_nothing_is_remembered() {
+    let fixture = Fixture::without_git();
+    let claims = [claim("lock", fixture.quote())];
+    assert!(checked(&fixture.vault, &claims).1 > 0);
+    assert!(checked(&fixture.vault, &claims).1 > 0);
+}
+
+#[test]
+fn five_thousand_claims_are_checked_once() {
+    let fixture = Fixture::new();
+    let line = |file: usize, row: usize| format!("entry {file} row {row}");
+    for file in 0..50 {
+        let body: Vec<String> = (0..100).map(|row| line(file, row)).collect();
+        fixture.write(&format!("data/{file}.txt"), &body.join("\n"));
+    }
+    fixture.commit("Data");
+    let template = fixture.vault.quote("data/0.txt", 1, 1).expect("quote");
+    let claims: Vec<Claim> = (0..5_000)
+        .map(|number| {
+            let (file, row) = (number / 100, number % 100);
+            let excerpt = line(file, row);
+            let evidence = Evidence {
+                file: format!("data/{file}.txt"),
+                line: row + 1,
+                fingerprint: fingerprint(&excerpt),
+                excerpt,
+                ..template.clone()
+            };
+            claim(&number.to_string(), evidence)
+        })
+        .collect();
+
+    let started = std::time::Instant::now();
+    let (first, reads) = checked(&fixture.vault, &claims);
+    let cold = started.elapsed();
+    assert_eq!(reads, 50);
+    assert!(first.iter().all(ClaimCheck::is_current));
+    let started = std::time::Instant::now();
+    assert_eq!(checked(&fixture.vault, &claims), (first, 0));
+    println!(
+        "5,000 claims: first check {cold:?}, remembered {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_line_leads_to_the_claims_that_quote_it_after_it_moved() {
+    let fixture = Fixture::new();
+    let filed = fixture
+        .vault
+        .file_claim(NoteActor::User, "The lock waits", vec![fixture.quote()])
+        .expect("file claim");
+    let ids = |file: &str, line: usize| -> Vec<String> {
+        let found = fixture.vault.claims_at(file, line).expect("claims at");
+        found.claims.into_iter().map(|(claim, _)| claim.id).collect()
+    };
+    let one = vec![filed.id.clone()];
+    let none = Vec::<String>::new();
+    assert_eq!(ids("src/lock.rs", 4), one);
+    assert_eq!(ids("./src/lock.rs", 5), one);
+    assert_eq!(ids("src/lock.rs", 3), none);
+    assert_eq!(ids("src/lock.rs", 6), none);
+    assert_eq!(ids("src/other.rs", 4), none);
+
+    fixture.write("src/lock.rs", &format!("// A.\n// B.\n{}", lock_file()));
+    assert_eq!(ids("src/lock.rs", 4), none);
+    assert_eq!(ids("src/lock.rs", 6), one);
+    fixture.commit("Move down");
+    fixture.rename("src/lock.rs", "src/held.rs");
+    assert_eq!(ids("src/held.rs", 7), one);
+
+    // Moved into another file: found there, and said to need a look.
+    fixture.write("src/held.rs", "// Gone.\n");
+    fixture.write("src/other.rs", &format!("pub fn other() {{}}\n\n{LOCK_FN}"));
+    let found = fixture.vault.claims_at("src/other.rs", 4).expect("claims at");
+    assert_eq!(found.claims.len(), 1);
+    assert_eq!(found.claims[0].1.label(), "needs a look");
+
+    // Edited lines are nowhere, so no line leads to them.
+    fixture.write("src/other.rs", "pub fn other() {}\n");
+    assert_eq!(ids("src/other.rs", 1), none);
+    assert!(fixture.vault.claims_at("../outside.rs", 1).is_err());
+}
+
 #[test]
 fn quotes_that_cannot_be_kept_are_refused() {
     let fixture = Fixture::new();

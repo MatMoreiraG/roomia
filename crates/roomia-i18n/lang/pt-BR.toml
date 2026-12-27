@@ -71,6 +71,8 @@
 "jobs.review.dropped_warning" = "Aprovar deixa {count} mudança(s) de fora, salvas à parte. O que fica pode depender delas; o merge gate roda os testes."
 "jobs.review.line_notes" = "Devolver leva junto {count} nota(s) de linha."
 "jobs.review.need_reason" = "Aprovar e rejeitar exigem um motivo; Devolver pode ir só com as notas de linha."
+"jobs.review.auto_cleared" = "Revisor automático ({reviewer}): nenhum problema encontrado. Nenhuma pessoa revisou."
+"jobs.review.auto_escalated" = "O revisor automático escalou: {reason}"
 
 # Sidebar
 "sidebar.select_folder" = "Selecionar pasta"
@@ -965,6 +967,7 @@
 "jobs_state.tag_leader_reviewed" = "revisada pelo líder"
 "jobs_state.tag_user_reviewed" = "revisada pelo usuário"
 "jobs_state.tag_not_reviewed" = "não revisada"
+"jobs_state.tag_auto_cleared" = "conferida por modelo, sem pessoa"
 "jobs_state.no_diff_running" = "Ainda sem diff: a tarefa está em execução."
 "jobs_state.no_diff_unchanged" = "Sem diff: a tarefa não alterou arquivos."
 "jobs_state.no_diff_not_kept" = "Sem diff: o roomia não guardou nenhum para esta tarefa."

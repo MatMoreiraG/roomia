@@ -1661,6 +1661,46 @@ pub(crate) fn resolve_merge_conflict_with(
     })
 }
 
+/// The call of the automatic reviewer for `job` (#226), through the same path as any call: its
+/// role, quota and limit checks apply. It only reads and has no shell (the intern role), starts
+/// a fresh session and runs in a chair the job takes for it. Returns the reply.
+pub(crate) fn call_reviewer_with(
+    room: &Room,
+    job: &str,
+    agent: &str,
+    model: Option<String>,
+    prompt: &str,
+    run: &dyn Fn(&Instance, Config, &str) -> Result<Turn>,
+) -> Result<String> {
+    let config = Config {
+        role: Some("intern".into()),
+        read_only: true,
+        model,
+        effort: Some(Effort::Low),
+        ..Config::default()
+    };
+    let (instance, mut config) =
+        checkout_call_config(room, agent, config, Continue::Latest(false))?;
+    config.prompt = PromptOptions {
+        notes: Notes::None,
+        reply_lines: 0,
+        report: false,
+    };
+    let adapter = instance.adapter().name();
+    let jobs = Jobs::new(room);
+    jobs.seat_helper(job, "automatic review")?;
+    let result = jobs.run_in_chair_of(
+        job,
+        adapter,
+        &config,
+        prompt,
+        |_| run(&instance, config.clone(), prompt),
+        |turn| turn.result(adapter, &config),
+    );
+    jobs.unseat_resolver(job)?;
+    Ok(result?.text)
+}
+
 fn checkout_call_config(
     room: &Room,
     agent: &str,

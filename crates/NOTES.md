@@ -575,6 +575,32 @@ approval with no party's mark, so the job reads "not reviewed"; it never lands a
 dropped parents or discarded room changes. `park` frees the chair as a parked merge, and
 `roomia merge retry ID` opens the review again.
 
+Automatic reviewer (#226, #170, `jobs/auto_review.rs`). `[merge] auto_review` (off by default) has a
+cheap model of another provider than the job's author read the diff of a risky job before a person
+does. `Jobs::request_merge_review` runs it, once per sealed commit, and the verdict is kept on the
+job (`auto_review`). Risky (`risk`): a path or changed line that looks security sensitive, the merge
+queue, the vault, configuration, or more than 300 changed lines or 15 files. These are name and text
+matches, so they flag too much and can miss a change. A security sensitive change is never sent to
+the model: it always waits for a review. It clears only with the exact verdict line its prompt asks
+for, carrying a token made for that call; anything else escalates, including a quota, role or agent
+refusal. Nobody having read a risky commit holds it too.
+
+- A clear verdict lifts no hold of the review rule (`always`, out of the declaration, shell); it only
+  says so in `review_reason`. A job the rule would let through lands, tagged `not_reviewed` and
+  `auto_cleared` ("model checked, no person"). An escalation waits for review, and
+  `unanswered_review = "land"` does not land it. It also applies with `review = "none"`.
+- A job waiting on an approval of that commit, one sent back and a revert are not read. A commit that
+  changed after an approval is read from the approved one.
+- Cost: no call when the prompt (chars / 4, plus 300 for the reply) is over 5% of the input and
+  output tokens `costs.log` has for the job, or the job reports none; it escalates instead. The
+  agent CLI's own system prompt is not counted.
+- Who reads: `auto_review_agent`, with `auto_review_model`, or else a `light` agent with quota left,
+  one without `heavy` first, by weight. Claude reads with `haiku` unless a model is named. The
+  provider is told from the model's name, else the adapter.
+- The call is an ordinary one (`adapter::call_reviewer_with`): role `intern`, read only, no shell,
+  low effort, its own job in a chair the merging job takes for it, with the usual quota and limit
+  checks. Roomia sends only the diff, but a read-only call can still read the workspace.
+
 Approval in part and line notes (#170, `workspace/hunks.rs`). A waiting job's diff is split into
 changes numbered from 1: one per hunk, or a whole file for a new, deleted, binary, mode-changed,
 link or type-changed one, and one change for both sides of a rename or of a file swapped with a
@@ -1164,7 +1190,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
     baseline (written by hand, or index lost) is `unknown`. A needle window that changed is
     `maybe outdated`; a file or folder whose line count moved by less than the threshold is
     `drift`.
-- **Claims** (`vault/claims.rs`, new Memory slices 1 and 2; no command or screen calls it yet): one
+- **Claims** (`vault/claims.rs`, new Memory slices 1 and 2; `roomia vault claim`, no screen yet): one
   TOML file per claim, `vault/claims/<slug>.toml`, committed alone under its writer. It holds the
   text, writer, job and date, and per `[[evidence]]` the `file`, `revision` (HEAD when quoted),
   `uncommitted` (the lines were not in that commit), `symbol` (innermost item of
@@ -1173,14 +1199,22 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   - `Vault::quote(file, first, last)` makes evidence. It refuses more than 60 lines, lines without
     words, likely secrets, and lines that appear twice in the same symbol (or twice in a file
     without symbols), because the check could not tell them apart later.
-  - `Vault::check_claims` reads the working tree, saves nothing and calls no AI. Current: the
+  - `Vault::check_claims` reads the working tree, changes no record and calls no AI. Current: the
     excerpt is there word for word (indentation included), once, in the same symbol, at any line,
     in the same file or where git's renames took it; an unstaged rename counts only when a single
     new file has exactly the content at HEAD. Everything else needs a look, with a `Reason` and
     the original excerpt (`EvidenceCheck::describe`): changed, file gone, now in another file or
     symbol, several copies, file does not parse, record edited by hand.
   - Without git the check goes by text at the same path, so a rename reads as file gone. A
-    revision lost to rewritten history only loses the renames. Results are not cached.
+    revision lost to rewritten history only loses the renames.
+  - With git, verdicts are remembered in `vault-index.json` (`ClaimCache`) under
+    `Project::cache_key`, the roomia version, the language specs and the workspace path, and per
+    evidence under a digest of the record plus the quoted file's size and time (git does not report
+    ignored files or the inside of a submodule). A repeated check reads no source file; the key
+    itself still reads the uncommitted files. Without git nothing is remembered.
+  - `Vault::claims_at(file, line)` (`roomia vault claim at FILE:LINE`) checks every claim and
+    returns those whose lines are there now, including lines found moved or in another symbol.
+    Lines not found for certain lead to no claim.
   - `Vault::select_facts(checkout, task, paths)` (`vault/select.rs`, slice 3.2; nothing calls it
     yet) picks the facts of one call: claims checked in `checkout`, only current ones, served by a
     path the task or `paths` names or by an item the task names (plain words need backticks).
