@@ -367,6 +367,7 @@ mod tests {
             session_id: session.into(),
             adapter: "claude".into(),
             account_key: "default".into(),
+            room_key: None,
             tokens: leader_usage::TokenTotals {
                 input_tokens: input,
                 cache_read_input_tokens: cache_read,

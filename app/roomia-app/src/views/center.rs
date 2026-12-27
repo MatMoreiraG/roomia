@@ -20,7 +20,7 @@ use gpui::{
 
 mod chat_preview;
 
-use roomia_core::models::display_name;
+use roomia_core::{cost_summary::tokens, leader_usage::TokenTotals, models::display_name};
 
 use super::{
     MOTION_FRAME, RoomiaApp, Tab, marquee,
@@ -292,6 +292,24 @@ mod words {
     }
     pub fn fact_chairs() -> &'static str {
         t("center.fact_chairs", "Chairs")
+    }
+    pub fn fact_leader_session() -> &'static str {
+        t("center.fact_leader_session", "Leader session")
+    }
+    pub fn fact_leader_today() -> &'static str {
+        t("center.fact_leader_today", "Active today")
+    }
+    pub fn fact_leader_week() -> &'static str {
+        t("center.fact_leader_week", "Active 7 days")
+    }
+    pub fn leader_tokens(input: &str, cached: &str, output: &str) -> String {
+        t(
+            "center.leader_tokens",
+            "{input} in · {cached} cached · {output} out",
+        )
+        .replace("{input}", input)
+        .replace("{cached}", cached)
+        .replace("{output}", output)
     }
     pub fn chairs_busy_of_total(busy: usize, total: usize) -> String {
         t("center.chairs_busy_of_total", "{busy} of {total} busy")
@@ -2576,6 +2594,24 @@ impl RoomiaApp {
                 words::chairs_busy_of_total(details.chairs_busy, details.chairs_total),
             ),
         ];
+        let leader_tokens = details.leader_usage.map(|usage| {
+            let value = |totals: TokenTotals| {
+                words::leader_tokens(
+                    &tokens(
+                        totals
+                            .input_tokens
+                            .saturating_add(totals.cache_creation_input_tokens),
+                    ),
+                    &tokens(totals.cache_read_input_tokens),
+                    &tokens(totals.output_tokens),
+                )
+            };
+            [
+                (words::fact_leader_session(), value(usage.session)),
+                (words::fact_leader_today(), value(usage.today)),
+                (words::fact_leader_week(), value(usage.week)),
+            ]
+        });
         let label_width = s.sidebar_width * 0.36;
         let issues = details
             .account_issues
@@ -2588,28 +2624,34 @@ impl RoomiaApp {
                 .flex()
                 .flex_col()
                 .gap(px(s.tiny))
-                .children(facts.into_iter().chain(skipped).map(|(label, value)| {
-                    div()
-                        .flex()
-                        .gap(px(s.pad_small))
-                        .text_size(px(s.text_label))
-                        .child(
+                .children(
+                    facts
+                        .into_iter()
+                        .chain(leader_tokens.into_iter().flatten())
+                        .chain(skipped)
+                        .map(|(label, value)| {
                             div()
-                                .w(px(label_width))
-                                .flex_none()
-                                .text_color(hsla(c.faint))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(value),
-                        )
-                }));
+                                .flex()
+                                .gap(px(s.pad_small))
+                                .text_size(px(s.text_label))
+                                .child(
+                                    div()
+                                        .w(px(label_width))
+                                        .flex_none()
+                                        .text_color(hsla(c.faint))
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(value),
+                                )
+                        }),
+                );
 
         let jobs_title = if details.jobs.is_empty() {
             words::no_unfinished_jobs().to_owned()

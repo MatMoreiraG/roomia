@@ -11,6 +11,7 @@ use roomia_core::{
     adapters::opencode::ProviderClass,
     instances::Agent,
     jobs::Status,
+    leader_usage::RoomUsage,
     leaders::LastSession,
     quota::{FreeAllowance, Limit, ProviderState, Reading, Window},
     settings::LeaderViewMode,
@@ -103,6 +104,8 @@ pub struct RoomDetails {
     pub trusted: bool,
     pub profile: Option<String>,
     pub leader: Leader,
+    /// The leader's own recorded tokens in this room, when any were recorded.
+    pub leader_usage: Option<RoomUsage>,
     pub chairs_total: usize,
     pub chairs_busy: usize,
     /// Finished job results nobody has seen. Spend notices live in the event log, not here.
@@ -900,6 +903,7 @@ impl RoomDetails {
         );
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
         details.unread = view.unread.len();
+        details.leader_usage = view.leader_usage;
         details
     }
 
@@ -1000,6 +1004,7 @@ impl RoomDetails {
             trusted,
             profile,
             leader,
+            leader_usage: None,
             chairs_total,
             chairs_busy,
             unread: 0,
