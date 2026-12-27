@@ -21,6 +21,7 @@ use super::{
     explain::{self, Call, Estimate, Plan},
     explain_log::{EXPLAIN_LOG_FILE, RunLog},
     explain_reply::{self, Rejected},
+    explain_review::ReviewPacket,
     inventory, parts, ranges,
     write::single_line,
 };
@@ -106,6 +107,9 @@ pub struct Explained {
     pub pages: usize,
     /// Pages a person wrote or edited, left as they are.
     pub kept: Vec<String>,
+    /// The review input prepared for a strong reviewer: every claim that needs a look and a
+    /// bounded sample of the current ones, citations already checked by code.
+    pub review: Option<ReviewPacket>,
 }
 
 impl Vault {
@@ -248,6 +252,9 @@ impl Vault {
             log.forget(&written.settled)?;
             out.pages = written.pages.len();
             out.kept = written.kept;
+        }
+        if self.wiki() {
+            out.review = Some(self.explain_review_packet()?);
         }
         Ok(out)
     }
@@ -620,6 +627,9 @@ mod tests {
         assert!(!seen.contains("### two/"));
         assert_eq!((done.made, done.left, done.claims), (1, 0, 1));
         assert_eq!((done.stopped, done.failed), (false, None));
+        let review = done.review.as_ref().context("no review packet")?;
+        assert_eq!((review.claims, review.risky, review.sampled), (1, 0, 1));
+        assert!(review.tokens > 0);
         assert!(done.pages > 0);
         let page = fs::read_to_string(fixture.vault.root.join("wiki/files/one/src/lib.rs.md"))?;
         assert!(page.contains("## Afirmações"));
