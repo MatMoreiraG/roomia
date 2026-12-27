@@ -68,7 +68,8 @@ impl Vault {
     /// Record a decision without letting an inferred candidate silently become accepted.
     ///
     /// Repeated records with the same summary are idempotent. An owner-confirmed record may
-    /// accept an existing proposed decision, but does not replace its text or any accepted note.
+    /// accept an existing proposal only when its body and scope match; it never replaces the
+    /// proposal's text or any accepted note.
     pub fn record_decision(
         &self,
         note: &Note,
@@ -102,6 +103,13 @@ impl Vault {
                 || existing.summary() != Some(summary)
             {
                 continue;
+            }
+            if provenance == DecisionProvenance::OwnerConfirmed
+                && (existing.body != note.body || existing.scope() != note.scope())
+            {
+                bail!(
+                    "decision conflict for {summary:?}: the existing decision has different body or scope"
+                );
             }
             if existing.status() == Some("accepted") || existing.note_type() == Some("rule") {
                 return Ok(Some(self.root.join(path)));

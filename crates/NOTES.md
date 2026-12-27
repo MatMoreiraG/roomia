@@ -1163,9 +1163,11 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   registered leader session, comments and marks are authored as `user`. `Vault::record_decision`
   in `vault/write.rs` records `DecisionProvenance::Inferred` as `proposed`; repeated summaries
   reuse the existing note, and inferred writes never change an accepted decision. An
-  `OwnerConfirmed` record starts as `accepted` or promotes an existing proposal by changing only
-  its status, preserving the decision note's schema and history. The core also provides user
-  saves, copies with `copied_from`, and deletes into `.trash/`.
+  `OwnerConfirmed` record starts as `accepted` or promotes an existing proposal only when its
+  body and scope match, changing only its status and preserving the decision note's schema and
+  history. A same-summary body or scope mismatch returns a decision conflict without changing the
+  stored note. The core also provides user saves, copies with `copied_from`, and deletes into
+  `.trash/`.
 - **Vault audit** (`vault/audit.rs`). The job boundary and note save paths run `git status`
   inside the vault under its lock. The committed note determines ownership, so removing a
   `writer` field in a dirty edit does not change who owns it. The audit preserves edited text as

@@ -515,6 +515,88 @@ fn owner_confirmed_decisions_are_accepted_when_filed() -> Result<()> {
 }
 
 #[test]
+fn owner_confirmation_rejects_same_summary_with_different_body() -> Result<()> {
+    let fixture = Fixture::git();
+    let stamp = Stamp {
+        writer: "leader",
+        job: None,
+        created: "2026-12-27",
+        checked: None,
+    };
+    let proposed = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse alpha.\n",
+    );
+    let path = fixture
+        .vault
+        .record_decision(&proposed, &stamp, DecisionProvenance::Inferred)?
+        .expect("record candidate");
+    let before = fs::read_to_string(&path)?;
+    let different = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse beta instead.\n",
+    );
+
+    let error = fixture
+        .vault
+        .record_decision(&different, &stamp, DecisionProvenance::OwnerConfirmed)
+        .expect_err("different decision must not be confirmed");
+
+    assert!(error.to_string().contains("decision conflict"), "{error}");
+    assert_eq!(fs::read_to_string(&path)?, before);
+    assert_eq!(
+        Note::parse(&fs::read_to_string(path)?).status(),
+        Some("proposed")
+    );
+    Ok(())
+}
+
+#[test]
+fn owner_confirmation_rejects_same_summary_with_different_scope() -> Result<()> {
+    let fixture = Fixture::git();
+    let stamp = Stamp {
+        writer: "leader",
+        job: None,
+        created: "2026-12-27",
+        checked: None,
+    };
+    let proposed = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse alpha.\n",
+    );
+    let path = fixture
+        .vault
+        .record_decision(&proposed, &stamp, DecisionProvenance::Inferred)?
+        .expect("record candidate");
+    let before = fs::read_to_string(&path)?;
+    let different_scope = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\nscope: room\n---\n\
+         ## Decision\nUse alpha.\n",
+    );
+
+    let error = fixture
+        .vault
+        .record_decision(
+            &different_scope,
+            &stamp,
+            DecisionProvenance::OwnerConfirmed,
+        )
+        .expect_err("different scope must not be confirmed");
+
+    assert!(error.to_string().contains("decision conflict"), "{error}");
+    assert_eq!(fs::read_to_string(&path)?, before);
+    assert_eq!(
+        Note::parse(&fs::read_to_string(path)?).status(),
+        Some("proposed")
+    );
+    Ok(())
+}
+
+#[test]
 fn inferred_decisions_do_not_replace_owner_confirmed_decisions() -> Result<()> {
     let fixture = Fixture::git();
     let stamp = Stamp {
