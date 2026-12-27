@@ -602,8 +602,8 @@ Retention: `[workspace] build_retention_days` (default 7, 0 is off) lets `sweep`
 job whose record ended (`finished`) that many days ago without being queued or running (blocked,
 failed, timed out), through the same `release` checks. Low disk: `workspace::disk_warning` adds a
 warning to a call that uses a worktree when `roomia_platform::fs::available_space` of the
-worktrees folder is below `workspace::LOW_DISK_BYTES` (10 GiB); no value (Windows) means no
-warning. Setting the environment variable `ROOMIA_MIN_FREE_DISK=0` turns the warning off; the CLI test fixtures set it because the test disk is smaller than 10 GiB.
+worktrees folder is below `workspace::LOW_DISK_BYTES` (10 GiB); no value means no
+warning. The app uses the same threshold for the crash folder's volume (#224). Setting the environment variable `ROOMIA_MIN_FREE_DISK=0` turns the warning off; the CLI test fixtures set it because the test disk is smaller than 10 GiB.
 
 Check (#88, #350, `roomia-core/src/check.rs`). The merge queue is the only automatic test run: a
 finished job is never tested in its own checkout, and nothing lands without passing on the exact
