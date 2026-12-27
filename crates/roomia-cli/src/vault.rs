@@ -836,7 +836,9 @@ fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Resul
             &language,
             |prompt| {
                 let reason = AUTO_EXPLAIN_REASON.to_owned();
-                let call = call_garden_job(room, &agent, prompt, None, reason, None, true)?;
+                // A writer only reads, as in `explain`.
+                let role = Some(roomia_core::roles::Role::Viewer);
+                let call = call_garden_job(room, &agent, prompt, None, reason, None, true, role)?;
                 Ok(Answer {
                     text: call.text,
                     writer: call.account,
