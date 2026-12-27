@@ -19,7 +19,7 @@ use super::{
     explain::{self, Call, Estimate, Plan},
     explain_log::{EXPLAIN_LOG_FILE, RunLog},
     explain_reply::{self, Rejected},
-    inventory, output, parts, project_git, ranges, text,
+    inventory, parts, ranges,
     write::single_line,
 };
 use crate::state::UnlockOnDrop;
@@ -217,11 +217,6 @@ impl Vault {
         Ok(out)
     }
 
-    fn project_head(&self) -> Option<String> {
-        output(project_git(&self.workspace).args(["rev-parse", "--verify", "-q", "HEAD"]))
-            .map(|out| text(&out))
-    }
-
     /// Files the claims of the log's answers that are not stored yet.
     fn file_logged_claims(&self, log: &RunLog) -> Result<usize> {
         let mut stored: BTreeSet<ClaimKey> = self
@@ -285,7 +280,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::vault::parts::State;
+    use crate::vault::{parts::State, project_git};
 
     struct Fixture {
         _temp: TempDir,
