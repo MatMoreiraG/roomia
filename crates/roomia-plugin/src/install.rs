@@ -22,6 +22,7 @@ use url::{Host, Url};
 use crate::{
     broker,
     grants::{self, By, Grants},
+    list_file,
     manifest::{self, Manifest},
 };
 
@@ -280,6 +281,8 @@ impl Adoption {
             ),
         };
         write_adopt_marker(paths, &marker).map_err(cancel)?;
+        // From the marker on the adoption is finished, by this call or the next command.
+        self.package.remember(paths);
 
         #[cfg(test)]
         if stop_after == Some(StopAfter::Marker) {
@@ -323,9 +326,18 @@ pub struct Package {
     manifest: Manifest,
     commit: String,
     url: Option<Url>,
+    /// Where to install it from again: the URL or the full path. `None` for a path that is not
+    /// UTF-8.
+    source: Option<String>,
 }
 
 impl Package {
+    /// Note the installed plugin and its source in the user's plugin list.
+    /// Without a source an older entry goes: it would name another one than is installed now.
+    fn remember(&self, paths: &Paths) {
+        list_file::update(paths, &self.manifest.id, self.source.as_deref());
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -354,6 +366,16 @@ impl Package {
             .filter(|text| text.contains("://"))
             .map(Url::parse)
             .transpose()?;
+        let listed = match &url {
+            Some(url) => {
+                let mut url = url.clone();
+                url.set_fragment(None);
+                Some(url.to_string())
+            }
+            None => roomia_core::platform::os::fs::canonicalize(path)
+                .ok()
+                .and_then(|path| path.to_str().map(str::to_owned)),
+        };
         let (origin, local_commit) = if let Some(url) = &url {
             validate_url(url)?;
             copy_archive(fetch(url)?.reopen()?, stage.path())?;
@@ -390,6 +412,7 @@ impl Package {
             manifest,
             commit,
             url,
+            source: listed,
         })
     }
 
@@ -516,6 +539,7 @@ impl Package {
             }
             return Err(error);
         }
+        self.remember(paths);
         Ok(destination)
     }
 }
@@ -903,6 +927,7 @@ fn remove_inner(paths: &Paths, id: &str, shown: Option<&RemovalPlan>) -> Result<
     fs::rename(&plan.plugin_dir, &removed)?;
     make_removable(&removed)?;
     trash.close()?;
+    list_file::update(paths, id, None);
     Ok(())
 }
 
