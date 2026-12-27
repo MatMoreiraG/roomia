@@ -903,6 +903,13 @@ cancelled, closed or left the queue, or whose approval changed. A cancel or clos
 `Worktree::land_batch` still checks for one under the jobs lock, as `land_with_deliverables` does for
 a single job. A folder rename is refused while a record exists.
 
+Optional call fields: MCP `call_agent` takes `goal`, `decided` (an array), `limits`, `where` and
+`done`; `roomia call` takes the same as `--goal`, `--decided` (repeatable), `--limits`, `--where`
+and `--done`. `task` is required only without a `goal`. `jobs::Brief::prompt` appends one labelled
+section per supplied field to the free text, so a call with none keeps its prompt byte for byte.
+`calls::call` does this first, so routing and checks read the same text as the agent. The job
+record keeps the fields as `brief`.
+
 Declared file access (#227, `crates/roomia-core/src/access.rs`): a call can say which workspace
 paths it may touch, separate from `paths` (which still only names new files a job checkout may
 commit). `roomia call` takes repeatable `--edit`, `--move` and `--read`; MCP `call_agent` takes an
