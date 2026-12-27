@@ -650,7 +650,6 @@
 "approvals.why_other" = "Isso usa a conta {account}."
 "approvals.apply_to_all" = "Aplicar a todas as pendentes ({count})"
 "approvals.title" = "Aprovar esta chamada?"
-"approvals.countdown_auto_approve" = "{seconds} s restantes. Sem resposta, a chamada será aprovada automaticamente."
 "approvals.countdown_refuse" = "{seconds} s restantes. Sem resposta, a chamada será recusada."
 "approvals.deny" = "Negar"
 "approvals.approve" = "Aprovar"
