@@ -4422,6 +4422,12 @@ pub(crate) fn diff_from(project: &Path, from: &str, head: &str) -> Result<(Strin
     Ok((base, diff))
 }
 
+/// The files `head` changes against where it left `from`, as [`diff_from`] shows them.
+pub(crate) fn numstat_from(project: &Path, from: &str, head: &str) -> Result<Vec<ChangedFile>> {
+    let base = git_text(project, &["merge-base", from, head])?;
+    merge_numstat(project, &base, head)
+}
+
 fn worktree_git(
     path: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,

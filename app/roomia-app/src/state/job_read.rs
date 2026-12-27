@@ -1,7 +1,7 @@
 //! The Jobs tab's reads and commands. Like `read`, each is a plain blocking function the views
 //! run on background threads. List and panel reads go through core's read-only job history: no
-//! lock, no writes, no child processes. Cancelling runs the `roomia` binary and never edits job
-//! files. Showing a diff and the review commands call core as the user: the app is the user's own
+//! lock and no writes; only the panel's changed files run Git (`jobs::findings`). Cancelling runs
+//! the `roomia` binary and never edits job files. Showing a diff and the review commands call core as the user: the app is the user's own
 //! screen, and core records the receipt and the decision.
 
 use std::{
@@ -21,7 +21,10 @@ use roomia_core::{
     view,
 };
 
-use super::jobs::{DiffDoc, JobDetail, JobRow, Stage};
+use super::{
+    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage},
+    merge::Diff,
+};
 
 mod chat_tail;
 #[allow(unused_imports)]
@@ -122,11 +125,39 @@ pub fn detail(path: &Path, id: &str, reply_bytes: u64) -> Result<JobDetail, Stri
     };
     let log = Some(file("log")?).filter(|log| log.is_file());
     Ok(JobDetail {
+        report: report(&room, id),
         job,
         reply,
         reply_cut,
         log,
     })
+}
+
+/// The changed files, review verdict and tokens of job `id`; a part that cannot be read is left
+/// out, and the rest of the panel still shows.
+fn report(room: &Room, id: &str) -> Report {
+    let cost = room.cost_history().ok().and_then(|history| {
+        Cost::total(
+            history
+                .iter()
+                .filter(|call| call.job.as_deref() == Some(id))
+                .map(|call| (call.input_tokens, call.cached_tokens, call.output_tokens)),
+        )
+    });
+    match jobs::findings(room, id, Utc::now()) {
+        Ok(found) => Report {
+            changes: found.changes.map(|changes| match changes {
+                Ok(files) => Diff::Ready(files),
+                Err(error) => Diff::Failed(error),
+            }),
+            verdict: found.verdict,
+            cost,
+        },
+        Err(_) => Report {
+            cost,
+            ..Report::default()
+        },
+    }
 }
 
 /// Up to `limit` bytes of a text file and whether there was more; `None` when it cannot be read.
