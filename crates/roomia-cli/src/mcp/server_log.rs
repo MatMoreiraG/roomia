@@ -4,7 +4,7 @@
 //! Logging never fails the server: an unwritable room just leaves no line.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
@@ -41,7 +41,10 @@ pub(super) fn line(room: &Path, text: &str) {
 /// The start line: the parent (the client that spawned the server) and the server's own
 /// `oom_score_adj`, the two facts a later drop needs.
 pub(super) fn started(room: &Path) {
-    line(room, &format!("start{}", process_facts()));
+    let boot = roomia_platform::crash::boot_id()
+        .map(|id| format!(" boot {id}"))
+        .unwrap_or_default();
+    line(room, &format!("start{}{boot}", process_facts()));
 }
 
 /// ` parent PID oom_score_adj N`; the score file exists on Linux only.
@@ -91,14 +94,20 @@ pub(crate) fn killed(room: &Path) -> bool {
     } else {
         text.as_str()
     };
-    killed_in(text, |pid| is_running(Identity { pid, birth: None }))
+    let boot = roomia_platform::crash::boot_id();
+    killed_in(text, boot.as_deref(), |pid| {
+        is_running(Identity { pid, birth: None })
+    })
 }
 
 /// True when the newest `start` line has no `exit` after it from its pid, and no pid with a
-/// `start` and no later `exit` is alive. Lines that do not parse are skipped.
-fn killed_in(text: &str, alive: impl Fn(u32) -> bool) -> bool {
+/// `start` and no later `exit` is alive. A process started in another boot than `boot` is not
+/// alive, whatever now has its pid. Lines that do not parse are skipped.
+fn killed_in(text: &str, boot: Option<&str>, alive: impl Fn(u32) -> bool) -> bool {
     // Each pid with a `start`: whether no `exit` has come after its latest `start`.
     let mut open: HashMap<u32, bool> = HashMap::new();
+    // Pids whose latest `start` is from another boot.
+    let mut earlier_boot = HashSet::new();
     let mut newest = None;
     for text_line in text.lines() {
         let words: Vec<&str> = text_line.split_whitespace().collect();
@@ -112,6 +121,16 @@ fn killed_in(text: &str, alive: impl Fn(u32) -> bool) -> bool {
             "start" => {
                 open.insert(pid, true);
                 newest = Some(pid);
+                // Lines of earlier versions name no boot.
+                let started = words.windows(2).find(|pair| pair[0] == "boot");
+                if started
+                    .zip(boot)
+                    .is_some_and(|(pair, boot)| pair[1] != boot)
+                {
+                    earlier_boot.insert(pid);
+                } else {
+                    earlier_boot.remove(&pid);
+                }
             }
             "exit:" => {
                 if let Some(state) = open.get_mut(&pid) {
@@ -124,7 +143,10 @@ fn killed_in(text: &str, alive: impl Fn(u32) -> bool) -> bool {
     let Some(newest) = newest else {
         return false;
     };
-    open.get(&newest) == Some(&true) && open.iter().all(|(&pid, &open)| !open || !alive(pid))
+    open.get(&newest) == Some(&true)
+        && open
+            .iter()
+            .all(|(&pid, &open)| !open || earlier_boot.contains(&pid) || !alive(pid))
 }
 
 /// The room whose log the panic hook writes to; set once per process by [`log_panics`].
@@ -187,8 +209,21 @@ mod tests {
     #[test]
     fn a_killed_server_is_seen_once_its_process_is_gone() {
         let log = "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n";
-        assert!(killed_in(log, |_| false));
-        assert!(!killed_in(log, |pid| pid == 10));
+        assert!(killed_in(log, None, |_| false));
+        assert!(!killed_in(log, None, |pid| pid == 10));
+    }
+
+    #[test]
+    fn a_server_from_another_boot_is_dead_even_if_its_pid_is_in_use() {
+        let log = "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200 boot aaaa\n";
+        assert!(killed_in(log, Some("bbbb"), |_| true));
+        assert!(!killed_in(log, Some("aaaa"), |_| true));
+        // An older server from another boot does not count as live beside a newer killed one.
+        let two = concat!(
+            "2026-12-19T14:07:53Z pid 10 start parent 9 boot aaaa\n",
+            "2026-12-19T15:07:53Z pid 20 start parent 9 boot bbbb\n",
+        );
+        assert!(killed_in(two, Some("bbbb"), |pid| pid == 10));
     }
 
     #[test]
@@ -197,7 +232,7 @@ mod tests {
             "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
             "2026-12-19T14:07:55Z pid 10 exit: stdin closed (the client ended the connection)\n",
         );
-        assert!(!killed_in(log, |_| false));
+        assert!(!killed_in(log, None, |_| false));
     }
 
     #[test]
@@ -206,24 +241,24 @@ mod tests {
             "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
             "2026-12-19T14:08:53Z pid 20 start parent 9 oom_score_adj 200\n",
         );
-        assert!(!killed_in(log, |pid| pid == 20), "a live newer server");
+        assert!(!killed_in(log, None, |pid| pid == 20), "a live newer server");
         let exited = concat!(
             "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
             "2026-12-19T14:08:53Z pid 20 start parent 9 oom_score_adj 200\n",
             "2026-12-19T14:09:53Z pid 20 exit: stdin closed (the client ended the connection)\n",
         );
-        assert!(!killed_in(exited, |_| false), "a newer clean exit");
+        assert!(!killed_in(exited, None, |_| false), "a newer clean exit");
     }
 
     #[test]
     fn a_live_server_is_not_a_kill() {
         let log = "2026-12-19T14:07:53Z pid 20 start parent 9 oom_score_adj 200\n";
-        assert!(!killed_in(log, |pid| pid == 20));
+        assert!(!killed_in(log, None, |pid| pid == 20));
     }
 
     #[test]
     fn an_empty_log_is_not_a_kill() {
-        assert!(!killed_in("", |_| false));
+        assert!(!killed_in("", None, |_| false));
         assert!(!killed(Path::new("/nonexistent/roomia-room")));
     }
 
@@ -231,6 +266,6 @@ mod tests {
     fn unparsable_lines_are_skipped() {
         let log = "garbage\n2026-12-19T14:07:53Z pid x start\npanic: pid 1 panicked\n\
                    2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n";
-        assert!(killed_in(log, |_| false));
+        assert!(killed_in(log, None, |_| false));
     }
 }
