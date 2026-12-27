@@ -432,6 +432,7 @@ fn hidden_paths(
     home: &HomeMounts<'_>,
     required: &[&Path],
     agent_dirs: &[PathBuf],
+    cli: Option<&str>,
 ) -> Result<BTreeSet<PathBuf>> {
     let base = roomia_platform::fs::canonicalize(home.home)?;
     // Compared with resolved paths below, as in `linux::hidden_paths`.
@@ -444,7 +445,7 @@ fn hidden_paths(
         .iter()
         .chain(os::SECRET_PATHS)
         .map(|path| base.join(path))
-        .chain(super::extra_secret_paths())
+        .chain(super::extra_secret_paths(cli))
         .chain(home.hide.iter().map(|path| match path.strip_prefix("~") {
             Ok(relative) => base.join(relative),
             Err(_) => base.join(path),
@@ -493,7 +494,7 @@ pub(crate) fn test_sandbox_args(checkout: &Path, home: HomeMounts<'_>) -> Result
     }
     mounts.bind("--bind", checkout);
     if home.mode == SandboxHome::HideSecrets {
-        for path in hidden_paths(&home, &[checkout], &[])? {
+        for path in hidden_paths(&home, &[checkout], &[], None)? {
             mounts.hide(&path);
         }
     }
@@ -606,7 +607,7 @@ pub(crate) fn sandbox_args(
     }
 
     let hidden = if home.mode == SandboxHome::HideSecrets {
-        hidden_paths(&home, &[room, workspace], writable_dirs)?
+        hidden_paths(&home, &[room, workspace], writable_dirs, policy.cli)?
     } else {
         BTreeSet::new()
     };
@@ -882,7 +883,7 @@ mod tests {
             mode: SandboxHome::HideSecrets,
             hide: &[],
         };
-        let hidden = hidden_paths(&mounts, &[], &[])?;
+        let hidden = hidden_paths(&mounts, &[], &[], None)?;
         assert!(
             !hidden.iter().any(|path| path.ends_with(".npmrc")),
             "{hidden:?}"

@@ -562,7 +562,7 @@ pub(super) fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Res
     wrapper.arg("--bind").arg(checkout).arg(checkout);
     mount_test_fixture_cache(&mut wrapper, &home, &[checkout]);
     if home.mode == SandboxHome::HideSecrets {
-        mount_hidden(&mut wrapper, &hidden_paths(home, &[checkout], &[])?);
+        mount_hidden(&mut wrapper, &hidden_paths(home, &[checkout], &[], None)?);
     }
     Ok(wrapper)
 }
@@ -728,7 +728,7 @@ pub(crate) fn sandbox_command(
     let contains_writable =
         |mask: &Path| canonical_writable.iter().any(|dir| dir.starts_with(mask));
     if home.mode == SandboxHome::HideSecrets {
-        hidden = hidden_paths(home, &[room, workspace], writable_dirs)?;
+        hidden = hidden_paths(home, &[room, workspace], writable_dirs, policy.cli)?;
         mount_hidden(
             &mut wrapper,
             hidden
@@ -1114,7 +1114,7 @@ fn codex_review_mounts(
         binary.to_owned(),
         room.join("routing.toml"),
     ]);
-    let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[])?;
+    let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[], None)?;
     // Masked below only where the review could see it, such as in the workspace.
     for (socket, directory) in bus_masks(super::keyring::bus_sockets()) {
         if !hidden.keys().any(|mask| socket.starts_with(mask)) {
@@ -1474,6 +1474,7 @@ fn hidden_paths(
     home: HomeMounts<'_>,
     required: &[&Path],
     agent_dirs: &[PathBuf],
+    cli: Option<&str>,
 ) -> Result<std::collections::BTreeMap<PathBuf, bool>> {
     let base = roomia_platform::fs::canonicalize(home.home)?;
     let required: Vec<_> = required.iter().map(canonical_or_self).collect();
@@ -1482,7 +1483,7 @@ fn hidden_paths(
     for path in super::SECRET_PATHS
         .iter()
         .map(|path| base.join(path))
-        .chain(super::extra_secret_paths())
+        .chain(super::extra_secret_paths(cli))
         .chain(home.hide.iter().map(|path| {
             if let Ok(relative) = path.strip_prefix("~") {
                 base.join(relative)
