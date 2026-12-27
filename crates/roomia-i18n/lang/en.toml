@@ -1080,6 +1080,7 @@
 "wiki_parts.age_minutes" = "{count}m"
 "wiki_parts.auto_update" = "Update after each landed job (spends quota)"
 "wiki_parts.calling" = "Call {number} of {total}..."
+"wiki_parts.coverage" = "Explained: {done}/{total} parts"
 "wiki_parts.done" = "Done: {made} calls, {pages} pages, {claims} claims."
 "wiki_parts.generate" = "Generate"
 "wiki_parts.listing" = "Listing the parts (no agent is called)..."

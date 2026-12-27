@@ -26,7 +26,7 @@ use crate::{
     state::{
         memory::{MemoryView, thousands},
         memory_read,
-        wiki_parts::{ExplainDone, WikiChange, WikiRead, age},
+        wiki_parts::{ExplainDone, WikiChange, WikiRead, age, coverage},
     },
     theme::Color,
 };
@@ -50,10 +50,16 @@ mod words {
         t("wiki_parts.off", "The wiki is off. Memory keeps working.")
     }
     pub fn listing() -> &'static str {
-        t("wiki_parts.listing", "Listing the parts (no agent is called)...")
+        t(
+            "wiki_parts.listing",
+            "Listing the parts (no agent is called)...",
+        )
     }
     pub fn no_parts() -> &'static str {
-        t("wiki_parts.no_parts", "No source to explain in this project.")
+        t(
+            "wiki_parts.no_parts",
+            "No source to explain in this project.",
+        )
     }
     pub fn root_files() -> &'static str {
         t("wiki_parts.root_files", "Files at the root")
@@ -67,10 +73,18 @@ mod words {
     pub fn never_done() -> &'static str {
         t("wiki_parts.never_done", "never done")
     }
+    pub fn coverage(done: &str, total: &str) -> String {
+        t("wiki_parts.coverage", "Explained: {done}/{total} parts")
+            .replace("{done}", done)
+            .replace("{total}", total)
+    }
     pub fn total(count: &str, tokens: &str) -> String {
-        t("wiki_parts.total", "Checked: {count} parts, ~{tokens} tokens")
-            .replace("{count}", count)
-            .replace("{tokens}", tokens)
+        t(
+            "wiki_parts.total",
+            "Checked: {count} parts, ~{tokens} tokens",
+        )
+        .replace("{count}", count)
+        .replace("{tokens}", tokens)
     }
     pub fn no_agent() -> &'static str {
         t("wiki_parts.no_agent", "No installed, enabled agent")
@@ -214,9 +228,7 @@ impl RoomiaApp {
                 )
                 .child(
                     toggle(&theme, "memory-wiki-switch", on).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.read_wiki_parts(Some(WikiChange::Wiki(!on)), cx)
-                        },
+                        move |this, _, _, cx| this.read_wiki_parts(Some(WikiChange::Wiki(!on)), cx),
                     )),
                 )
             });
@@ -261,11 +273,13 @@ impl RoomiaApp {
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.muted))
                     .child(div().flex_1().min_w_0().child(words::auto_update()))
-                    .child(toggle(&theme, "memory-wiki-auto", auto).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.read_wiki_parts(Some(WikiChange::AutoUpdate(!auto)), cx)
-                        },
-                    )));
+                    .child(
+                        toggle(&theme, "memory-wiki-auto", auto).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.read_wiki_parts(Some(WikiChange::AutoUpdate(!auto)), cx)
+                            },
+                        )),
+                    );
                 column
                     .child(auto_row)
                     .child(if listing.parts.is_empty() {
@@ -273,7 +287,7 @@ impl RoomiaApp {
                     } else {
                         self.wiki_part_rows(&listing.parts, cx)
                     })
-                    .child(self.wiki_footer(listing.parts.len(), agents, cx))
+                    .child(self.wiki_footer(&listing.parts, agents, cx))
             }
         }
         .into_any_element()
@@ -419,8 +433,7 @@ impl RoomiaApp {
                 let generate = button(&theme, "memory-wiki-generate", words::generate(), false);
                 let ready = run.is_none() && wiki.total().0 > 0 && wiki.agent().is_some();
                 let generate = if ready {
-                    generate
-                        .on_click(cx.listener(|this, _, _, cx| this.generate_wiki(cx)))
+                    generate.on_click(cx.listener(|this, _, _, cx| this.generate_wiki(cx)))
                 } else {
                     generate.cursor_default().text_color(hsla(c.faint))
                 };
@@ -453,10 +466,10 @@ impl RoomiaApp {
             )
     }
 
-    /// The running total, the agent pick and Generate.
+    /// The coverage, the running total, the agent pick and Generate.
     fn wiki_footer(
         &self,
-        all: usize,
+        parts: &[Part],
         agents: &[ReviewAgent],
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -464,6 +477,7 @@ impl RoomiaApp {
         let s = &theme.sizes;
         let c = &theme.colors;
         let (count, tokens) = self.memory.wiki.total();
+        let (done, eligible) = coverage(parts);
         let picks = div()
             .flex()
             .flex_wrap()
@@ -513,8 +527,22 @@ impl RoomiaApp {
             .border_color(hsla(c.line))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.tiny))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(words::total(&format!("{count}/{all}"), &thousands(tokens))),
+                    .when(eligible > 0, |el| {
+                        el.child(words::coverage(&done.to_string(), &eligible.to_string()))
+                    })
+                    .child(
+                        div()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(hsla(c.muted))
+                            .child(words::total(
+                                &format!("{count}/{eligible}"),
+                                &thousands(tokens),
+                            )),
+                    ),
             )
             .child(picks)
             .child(self.wiki_run_row(cx))

@@ -14,7 +14,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use roomia_core::vault::{
     garden::{ReviewAgent, cheap_reviewer},
-    parts::{self, Listing},
+    parts::{self, Listing, Part, State},
 };
 
 mod words {
@@ -265,6 +265,18 @@ impl WikiParts {
     }
 }
 
+/// `(explained, eligible)` of the listed parts: parts with pages over every listed part. An
+/// outdated part still has its pages, so it counts as explained; `NeverDone` does not.
+pub fn coverage(parts: &[Part]) -> (usize, usize) {
+    (
+        parts
+            .iter()
+            .filter(|part| !matches!(part.state, State::NeverDone))
+            .count(),
+        parts.len(),
+    )
+}
+
 /// How long ago `since` was, in one short unit: minutes, then hours, then days.
 pub fn age(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let minutes = (now - since).num_minutes().max(0);
@@ -278,7 +290,6 @@ pub fn age(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
-    use roomia_core::vault::parts::{Part, State};
 
     use super::*;
 
@@ -384,6 +395,25 @@ mod tests {
         let shown = Some(Path::new("/second"));
         assert!(!wiki.finish_run(Ok(ExplainDone::default()), shown));
         assert!(wiki.run().is_none() && wiki.ended().is_none());
+    }
+
+    #[test]
+    fn coverage_counts_previously_explained_parts_over_all_listed() {
+        let part = |name: &str, state: State| Part {
+            name: name.to_owned(),
+            tokens: 0,
+            state,
+        };
+        let since = Utc::now();
+        let mixed = [
+            part("a", State::UpToDate),
+            part("b", State::OutOfDate { since }),
+            part("c", State::NeverDone),
+            part("d", State::NeverDone),
+        ];
+        assert_eq!(coverage(&mixed), (2, 4));
+        assert_eq!(coverage(&mixed[2..]), (0, 2));
+        assert_eq!(coverage(&[]), (0, 0));
     }
 
     #[test]
