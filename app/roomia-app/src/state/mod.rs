@@ -80,6 +80,7 @@ pub mod updates;
 pub mod vault_index;
 pub mod vault_index_sync;
 pub mod wake;
+pub mod wiki_parts;
 
 use std::{
     collections::HashMap,

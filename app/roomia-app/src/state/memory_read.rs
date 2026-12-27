@@ -11,13 +11,15 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     room::Room,
+    settings::TomlFile,
     vault::{
         NoteActor, RebuildReport, Vault,
         affects::Affects,
-        garden::{self, GardenPlan, GardenRun, ReviewPlan},
+        garden::{self, GardenPlan, GardenRun, ReviewAgent, ReviewPlan},
         inventory,
         metrics::{self, ReviewRecord},
         note::Note,
+        parts,
         stale::Staleness,
     },
 };
@@ -31,6 +33,7 @@ use super::vault_index_sync::{
     DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan, stat_walk,
     stat_walk_periodic,
 };
+use super::wiki_parts::WikiRead;
 
 /// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.
 const ROOT_MAPS: [&str; 2] = ["Start.md", "Guide.md"];
@@ -634,16 +637,57 @@ pub fn review_plan(room_path: &Path) -> Result<ReviewPlan, String> {
     let error = |error: anyhow::Error| format!("{error:#}");
     let mut plan = vault.review_plan().map_err(error)?;
     plan.agents = garden::review_agents(&room).map_err(error)?;
-    // The leader's account is never the default reviewer.
+    mark_leader(&mut plan.agents);
+    Ok(plan)
+}
+
+/// Marks the account the leader session runs on, which is never the default pick.
+fn mark_leader(agents: &mut [ReviewAgent]) {
     if let Some(leader) = std::env::var(roomia_core::instances::LEADER_VAR)
         .ok()
         .filter(|name| !name.is_empty())
     {
-        for agent in plan.agents.iter_mut().filter(|agent| agent.agent == leader) {
+        for agent in agents.iter_mut().filter(|agent| agent.agent == leader) {
             agent.leader = true;
         }
     }
-    Ok(plan)
+}
+
+/// The Memory tab's wiki parts screen: the parts with their estimates and states, and the agents
+/// to pick from. With the wiki off nothing is listed. Calls no agent. Blocking: call it off the
+/// UI thread.
+pub fn wiki_parts(room_path: &Path) -> Result<WikiRead, String> {
+    let room = open_room(room_path)?;
+    let workspace = room.workspace();
+    if !Vault::at(room.path(), &workspace).wiki() {
+        return Ok(WikiRead::Off);
+    }
+    let error = |error: anyhow::Error| format!("{error:#}");
+    let options = inventory::Options {
+        room: Some(room.path().to_owned()),
+        ..Default::default()
+    };
+    // The record of what was written lies beside `vault-index.json`.
+    let records = room.path().join(parts::RECORDS_FILE);
+    let listing = parts::list(&workspace, &records, &options).map_err(error)?;
+    let mut agents = garden::review_agents(&room).map_err(error)?;
+    mark_leader(&mut agents);
+    Ok(WikiRead::On { listing, agents })
+}
+
+/// Turns the room's wiki on or off: `[vault] wiki` in its room.toml. Memory is not affected.
+/// Blocking: call it off the UI thread.
+pub fn set_wiki(room_path: &Path, on: bool) -> Result<(), String> {
+    let room = open_room(room_path)?;
+    let config = room.path().join("room.toml");
+    let mut file = TomlFile::load(&config).map_err(|error| format!("{error:#}"))?;
+    let check = |text: &str| {
+        toml::from_str::<toml::Table>(text)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    };
+    file.set("vault.wiki", toml_edit::Value::from(on), check)
+        .map_err(|error| error.to_string())
 }
 
 /// Lines in the room's `vault-reviews.jsonl` now, so a review run reads only what it appends.
