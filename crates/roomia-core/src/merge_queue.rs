@@ -813,7 +813,9 @@ pub fn approve_review_by(
 pub fn run_handed_off_approval(room: &Room, id: &str) -> Result<()> {
     let jobs = Jobs::new(room);
     // This runner does not hold the job's `.run` lock: the queue reads that lock as the sign
-    // that every entry of the job is alive, an earlier runner's dead one included.
+    // that every entry of the job is alive, an earlier runner's dead one included. Its scoped
+    // `<id>.handoff-<pid>` lock marks this runner alive instead.
+    let _handoff = jobs::hold_handoff_lock(&room.path().join("jobs"), id, process::id())?;
     let pending = match PendingMerge::load(room, id) {
         Ok(pending) => pending,
         Err(error) => {
@@ -5918,6 +5920,30 @@ mod tests {
         assert!(log.contains("died again"), "{log}");
         assert!(Worktree::load(&fx.room, "a").is_ok());
         assert!(queue.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_handed_off_holder_in_another_pid_namespace_is_not_dead() -> Result<()> {
+        let fx = Fixture::new()?;
+        let queue = fx.queue()?;
+        // The entry's pid cannot be verified, as from inside another PID namespace; the
+        // handed-off runner holds only its scoped `<id>.handoff-<pid>` lock, not `.run`.
+        let entry = fx.dead_entry("held", EntryState::Testing, &fx.base, 0);
+        let jobs_dir = fx.room.path().join("jobs");
+        fs::create_dir_all(&jobs_dir)?;
+        queue.append(&fx.room, &entry)?;
+        assert!(!entry.holder_alive(fx.room.path()));
+        let runner = jobs::hold_handoff_lock(&jobs_dir, "held", entry.pid)?;
+        assert!(entry.holder_alive(fx.room.path()));
+        // The runner dies: past the start grace the entry reads dead for recovery.
+        drop(runner);
+        let path = jobs::handoff_lock_path(&jobs_dir, "held", entry.pid);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
+        assert!(!entry.holder_alive(fx.room.path()));
         Ok(())
     }
 

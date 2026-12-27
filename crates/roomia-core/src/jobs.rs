@@ -2611,6 +2611,24 @@ impl Jobs {
                 error = error.context(format!("could not remove {id}.{extension}: {cleanup:#}"));
             }
         }
+        // A handed-off runner's scoped liveness file is named `<id>.handoff-<pid>`.
+        if let Ok(entries) = fs::read_dir(&self.0) {
+            let prefix = format!("{id}.handoff-");
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&prefix))
+                    && let Err(cleanup) = fs::remove_file(entry.path())
+                    && cleanup.kind() != io::ErrorKind::NotFound
+                {
+                    error = error.context(format!(
+                        "could not remove {}: {cleanup:#}",
+                        entry.path().display()
+                    ));
+                }
+            }
+        }
         if let Some(room) = self.0.parent() {
             let event = registry::Event {
                 id,
@@ -7521,7 +7539,11 @@ impl Jobs {
         let child = runner_command(&runner, room, id, log)?
             .spawn()
             .context("could not start job runner")?;
-        Ok(SpawnedRunner(Some(child)))
+        let spawned = SpawnedRunner(Some(child));
+        // The record names this pid next; its scoped lock must exist first so a status reader
+        // in another PID namespace sees the startup grace rather than a dead runner.
+        create_handoff_lock(&self.0, id, spawned.id())?;
+        Ok(spawned)
     }
 
     /// The review decision this process was started for, or `None` for an ordinary job run. Only
@@ -7618,6 +7640,9 @@ impl Jobs {
             let _lock = self.lock()?;
             self.revisable_job(selector)?.id
         };
+        // Scoped liveness for the revision runner: `.run` stays free, as the merge queue reads
+        // it as every entry of the job being alive.
+        let _handoff = hold_handoff_lock(&self.0, &id, process::id())?;
         // The agent resumes only in a chair, which a review may have to wait for (#318).
         let log = self.take_chair(&id, Status::Review, |job| {
             let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, false)?;
@@ -7717,6 +7742,9 @@ impl Jobs {
         run: impl FnOnce(&str) -> Result<Value>,
     ) -> Result<()> {
         install_cancel_handler()?;
+        // The record already names this pid; hold its scoped liveness lock, not `.run`, which
+        // the merge queue reads as every entry of the job being alive.
+        let _handoff = hold_handoff_lock(&self.0, id, process::id())?;
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, false)?;
         let result = with_output(id, log, true, || {
             if let Err(error) = self.await_chair(id) {
@@ -9596,8 +9624,69 @@ pub(crate) fn prepare_rename(
     Ok(edits)
 }
 
+/// The scoped liveness lock of a handed-off runner — a review revision
+/// ([`Jobs::run_handed_off_revision`]) or an approved merge
+/// (`merge_queue::run_handed_off_approval`) — at `<id>.handoff-<pid>` in the jobs directory.
+/// It is named for the runner's pid so an earlier dead runner's queue entry still reads dead,
+/// and it is distinct from `<id>.run`, which the merge queue reads as the sign that every entry
+/// of the job is alive.
+pub(crate) fn handoff_lock_path(jobs_dir: &Path, id: &str, pid: u32) -> PathBuf {
+    jobs_dir.join(format!("{id}.handoff-{pid}"))
+}
+
+/// Creates the scoped liveness file before the record names the runner's pid, so a reader in
+/// another PID namespace sees the startup grace rather than a dead runner.
+fn create_handoff_lock(jobs_dir: &Path, id: &str, pid: u32) -> Result<()> {
+    roomia_platform::fs::write_private(&handoff_lock_path(jobs_dir, id, pid), RUNNER_LOCK_FORMAT)
+        .context("could not create the handoff liveness lock")
+}
+
+/// Marks the handed-off runner `pid` alive on its scoped lock until the file is dropped (or the
+/// process exits). `jobs_dir` is the room's `jobs` directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn hold_handoff_lock(jobs_dir: &Path, id: &str, pid: u32) -> Result<File> {
+    use nix::{
+        errno::Errno,
+        fcntl::{FcntlArg, fcntl},
+    };
+
+    let file =
+        roomia_platform::fs::open_private_append(&handoff_lock_path(jobs_dir, id, pid), true)?;
+    match fcntl(&file, FcntlArg::F_OFD_SETLK(&runner_lock_request())) {
+        Ok(_) => Ok(file),
+        Err(Errno::EACCES | Errno::EAGAIN) => bail!("job {id} already has a handed-off runner"),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Elsewhere an advisory lock on the same file marks the handed-off runner alive.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn hold_handoff_lock(jobs_dir: &Path, id: &str, pid: u32) -> Result<File> {
+    let file = roomia_platform::fs::create_private(
+        OpenOptions::new().create(true).read(true).append(true),
+    )
+    .open(handoff_lock_path(jobs_dir, id, pid))?;
+    match file.try_lock_file() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => bail!("job {id} already has a handed-off runner"),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Whether a runner lock file is held, or young enough to belong to a runner still starting.
+fn runner_file_alive(file: &File) -> bool {
+    runner_lock_held(file)
+        || file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < RUNNER_START_GRACE)
+}
+
 /// Whether the runner of job `id` (records in `jobs_dir`) is alive. On Linux, an observer in another
-/// PID namespace can use `<id>.run` when it cannot verify the runner's PID and birth time.
+/// PID namespace can use `<id>.run` — or the scoped `<id>.handoff-<pid>` of a handed-off runner —
+/// when it cannot verify the runner's PID and birth time.
 pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u64>) -> bool {
     #[cfg(target_os = "linux")]
     if birth.is_some_and(|birth| process_birth(pid) == Some(birth)) {
@@ -9607,16 +9696,13 @@ pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u6
     if same_process(pid, birth) {
         return true;
     }
-    let Ok(file) = File::open(jobs_dir.join(format!("{id}.run"))) else {
-        return false;
-    };
-    runner_lock_held(&file)
-        || file
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age < RUNNER_START_GRACE)
+    [
+        jobs_dir.join(format!("{id}.run")),
+        handoff_lock_path(jobs_dir, id, pid),
+    ]
+    .into_iter()
+    .filter_map(|path| File::open(path).ok())
+    .any(|file| runner_file_alive(&file))
 }
 
 /// This process, as `Job::leader_call` names it.
@@ -12655,6 +12741,56 @@ mod tests {
             jobs.read("live1")?.error.as_deref(),
             Some("stale job: runner exited without recording a result")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_handed_off_runner_in_another_pid_namespace_is_not_marked_stale() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        // A revision runner and an approved-merge runner whose pids this observer cannot
+        // verify, as from inside another PID namespace. Neither holds `.run`.
+        let (revision_pid, merge_pid) = (u32::MAX - 1, u32::MAX - 2);
+        decided(
+            &jobs,
+            "rev",
+            ReviewAction::SentBack,
+            Status::Running,
+            revision_pid,
+        )?;
+        decided(
+            &jobs,
+            "appr",
+            ReviewAction::Approved,
+            Status::Merging,
+            merge_pid,
+        )?;
+        let revision = hold_handoff_lock(&jobs.0, "rev", revision_pid)?;
+        let approval = hold_handoff_lock(&jobs.0, "appr", merge_pid)?;
+        for (id, status) in [("rev", Status::Running), ("appr", Status::Merging)] {
+            let mut job = jobs.read(id)?;
+            jobs.refresh(&mut job)?;
+            assert_eq!(job.status, status, "{id}");
+        }
+        // The runners die: the locks go, and past the start grace both read dead again.
+        drop(revision);
+        drop(approval);
+        for (id, pid, error) in [
+            ("rev", revision_pid, REVISION_INTERRUPTED_ERROR),
+            ("appr", merge_pid, MERGE_INTERRUPTED_ERROR),
+        ] {
+            let path = handoff_lock_path(&jobs.0, id, pid);
+            File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(SystemTime::now() - Duration::from_secs(60))?;
+            let mut job = jobs.read(id)?;
+            jobs.refresh(&mut job)?;
+            assert_eq!(job.status, Status::Blocked, "{id}");
+            assert_eq!(jobs.read(id)?.error.as_deref(), Some(error), "{id}");
+        }
         Ok(())
     }
 
