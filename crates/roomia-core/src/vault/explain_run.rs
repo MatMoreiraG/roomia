@@ -5,13 +5,15 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{OpenOptions, TryLockError},
+    fs::{self, OpenOptions, TryLockError},
+    io,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use roomia_platform::fs::FileLock as _;
+use serde::{Deserialize, Serialize};
 
 use super::{
     CODE_WRITER, NoteActor, Vault,
@@ -22,10 +24,19 @@ use super::{
     inventory, parts, ranges,
     write::single_line,
 };
-use crate::state::UnlockOnDrop;
+use crate::{room::atomic_write, state::UnlockOnDrop};
 
 /// In the room. Locked while a run goes, so two never pay for the same calls.
 const LOCK_FILE: &str = "wiki-run.lock";
+/// Parts queued by landed jobs for `roomia vault explain --auto`.
+const AUTO_QUEUE_FILE: &str = "wiki-auto.json";
+const AUTO_QUEUE_LOCK: &str = "wiki-auto-queue.lock";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingWiki {
+    parts: BTreeSet<String>,
+    files: BTreeSet<String>,
+}
 
 /// What an explain run of some parts works on.
 #[derive(Debug)]
@@ -133,13 +144,37 @@ impl Vault {
         &self,
         planned: &ExplainPlan,
         language: &str,
+        ask: impl FnMut(&str) -> Result<Answer>,
+        stop: impl Fn() -> bool,
+        progress: impl FnMut(Progress<'_>),
+    ) -> Result<Explained> {
+        self.ensure_explainable()?;
+        let lock = lock_run(&planned.room)?;
+        self.run_explain_locked(
+            planned,
+            &BTreeSet::new(),
+            language,
+            ask,
+            stop,
+            progress,
+            lock,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_explain_locked(
+        &self,
+        planned: &ExplainPlan,
+        changed_files: &BTreeSet<String>,
+        language: &str,
         mut ask: impl FnMut(&str) -> Result<Answer>,
         stop: impl Fn() -> bool,
         mut progress: impl FnMut(Progress<'_>),
+        _lock: UnlockOnDrop,
     ) -> Result<Explained> {
-        self.ensure_explainable()?;
-        let _lock = lock_run(&planned.room)?;
         let mut log = RunLog::open(&planned.room.join(EXPLAIN_LOG_FILE))?;
+        let forget: BTreeSet<&str> = changed_files.iter().map(String::as_str).collect();
+        log.forget_files(&forget)?;
         // A killed run may have logged an answer and not filed its claims.
         let mut out = Explained {
             claims: self.file_logged_claims(&log)?,
@@ -217,6 +252,170 @@ impl Vault {
         Ok(out)
     }
 
+    /// Queues the parts `paths` changed for an automatic wiki refresh when the vault exists and
+    /// both `[vault] wiki` and `[vault] wiki_auto_update` are on. Returns the parts queued.
+    pub fn queue_wiki_auto(&self, paths: &[String]) -> Result<BTreeSet<String>> {
+        if !self.exists() || !self.wiki() || !self.wiki_auto_update() || paths.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let room = self.root.parent().context("the vault is not in a room")?;
+        let options = inventory::Options {
+            room: Some(room.to_owned()),
+            ..Default::default()
+        };
+        let changed = parts::changed(&self.workspace, paths, &options)?;
+        if changed.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let files: BTreeSet<String> = paths
+            .iter()
+            .map(|raw| raw.replace('\\', "/"))
+            .map(|path| path.trim().trim_start_matches("./").trim_matches('/').to_owned())
+            .filter(|path| !path.is_empty())
+            .collect();
+        self.requeue_wiki_auto(&changed, &files)?;
+        Ok(changed)
+    }
+
+    /// Takes the parts and changed files queued for `roomia vault explain --auto`.
+    pub fn take_wiki_auto(&self) -> Result<Option<(BTreeSet<String>, BTreeSet<String>)>> {
+        let room = self.root.parent().context("the vault is not in a room")?;
+        let _lock = lock_auto_queue(room)?;
+        let file = room.join(AUTO_QUEUE_FILE);
+        let pending = load_pending_wiki(&file);
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not remove {}", file.display()));
+            }
+        }
+        if pending.parts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((pending.parts, pending.files)))
+    }
+
+    /// Puts `parts` and `files` back into the automatic refresh queue.
+    pub fn requeue_wiki_auto(
+        &self,
+        parts: &BTreeSet<String>,
+        files: &BTreeSet<String>,
+    ) -> Result<()> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let room = self.root.parent().context("the vault is not in a room")?;
+        let _lock = lock_auto_queue(room)?;
+        let file = room.join(AUTO_QUEUE_FILE);
+        let mut pending = load_pending_wiki(&file);
+        pending.parts.extend(parts.iter().cloned());
+        pending.files.extend(files.iter().cloned());
+        let data = serde_json::to_vec(&pending)?;
+        atomic_write(&file, &data).with_context(|| format!("could not write {}", file.display()))
+    }
+
+    /// Refreshes the currently existing `parts` in `language`, forgetting `changed_files` from
+    /// the run log first so edited files are always re-read. Returns `None` when the wiki or
+    /// auto-update is off or none of `parts` still has explainable source.
+    pub fn refresh_wiki_parts(
+        &self,
+        parts: &BTreeSet<String>,
+        changed_files: &BTreeSet<String>,
+        language: &str,
+        ask: impl FnMut(&str) -> Result<Answer>,
+        stop: impl Fn() -> bool,
+        progress: impl FnMut(Progress<'_>),
+    ) -> Result<Option<Explained>> {
+        if !self.exists() || !self.wiki() || !self.wiki_auto_update() || parts.is_empty() {
+            return Ok(None);
+        }
+        let room = self.root.parent().context("the vault is not in a room")?;
+        let options = inventory::Options {
+            room: Some(room.to_owned()),
+            ..Default::default()
+        };
+        let split = ranges::split(&self.workspace, &options)?;
+        let crates = parts::crate_roots(&split.ranges);
+        let listed: BTreeSet<&str> = split
+            .ranges
+            .iter()
+            .map(|range| parts::part_of(&range.file, &crates))
+            .collect();
+        let active: BTreeSet<String> = parts
+            .iter()
+            .filter(|name| listed.contains(name.as_str()))
+            .cloned()
+            .collect();
+        if active.is_empty() {
+            return Ok(None);
+        }
+        let chosen = parts::only(&split, &active)?;
+        let planned = ExplainPlan {
+            room: room.to_owned(),
+            project: explain::plan(split),
+            chosen: explain::plan(chosen),
+        };
+        let lock = lock_run(&planned.room)?;
+        self.run_explain_locked(
+            &planned,
+            changed_files,
+            language,
+            ask,
+            stop,
+            progress,
+            lock,
+        )
+        .map(Some)
+    }
+
+    /// Refreshes the wiki pages of the parts `paths` changed when `[vault] wiki` and
+    /// `[vault] wiki_auto_update` are both on. Never fails: any error is captured in
+    /// [`Explained::failed`].
+    pub fn refresh_wiki_after_landing(
+        &self,
+        paths: &[String],
+        language: &str,
+        ask: impl FnMut(&str) -> Result<Answer>,
+        progress: impl FnMut(Progress<'_>),
+    ) -> Option<Explained> {
+        let queued = match self.queue_wiki_auto(paths) {
+            Ok(queued) if queued.is_empty() => return None,
+            Ok(queued) => queued,
+            Err(error) => {
+                return Some(Explained {
+                    failed: Some(format!("{error:#}")),
+                    ..Explained::default()
+                });
+            }
+        };
+        let _ = queued;
+        let (parts, files) = match self.take_wiki_auto() {
+            Ok(Some(taken)) => taken,
+            Ok(None) => return None,
+            Err(error) => {
+                return Some(Explained {
+                    failed: Some(format!("{error:#}")),
+                    ..Explained::default()
+                });
+            }
+        };
+        match self.refresh_wiki_parts(
+            &parts,
+            &files,
+            language,
+            ask,
+            || !self.wiki_auto_update(),
+            progress,
+        ) {
+            Ok(done) => done,
+            Err(error) => Some(Explained {
+                failed: Some(format!("{error:#}")),
+                ..Explained::default()
+            }),
+        }
+    }
+
     /// Files the claims of the log's answers that are not stored yet.
     fn file_logged_claims(&self, log: &RunLog) -> Result<usize> {
         let mut stored: BTreeSet<ClaimKey> = self
@@ -271,6 +470,26 @@ fn lock_run(room: &Path) -> Result<UnlockOnDrop> {
         Err(TryLockError::WouldBlock) => bail!("an explain run is already going in this room"),
         Err(TryLockError::Error(error)) => Err(error).context("could not lock the explain run"),
     }
+}
+
+fn lock_auto_queue(room: &Path) -> Result<UnlockOnDrop> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(room.join(AUTO_QUEUE_LOCK))
+        .context("could not open the wiki auto-update queue lock")?;
+    file.lock_file()
+        .context("could not lock the wiki auto-update queue")?;
+    Ok(UnlockOnDrop(file))
+}
+
+fn load_pending_wiki(path: &Path) -> PendingWiki {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -514,6 +733,74 @@ mod tests {
                 .run_explain(&planned, "en", fake, || false, |_| {})
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn landing_refresh_respects_switches_updates_only_changed_parts_and_never_fails() -> Result<()>
+    {
+        let fixture = Fixture::new()?;
+        let changed = vec!["one/src/lib.rs".to_owned()];
+
+        // Default OFF: no call is made and nothing is written.
+        let called = Cell::new(false);
+        let outcome = fixture.vault.refresh_wiki_after_landing(
+            &changed,
+            "en",
+            |prompt| {
+                called.set(true);
+                fake(prompt)
+            },
+            |_| {},
+        );
+        assert_eq!(outcome, None);
+        assert!(!called.get());
+        assert_eq!(fixture.states()?, [State::NeverDone, State::NeverDone]);
+
+        // Wiki off with auto-update on: still nothing runs.
+        fs::write(
+            fixture.room().join("room.toml"),
+            "[vault]\nwiki = false\nwiki_auto_update = true\n",
+        )?;
+        assert_eq!(
+            fixture
+                .vault
+                .refresh_wiki_after_landing(&changed, "en", fake, |_| {}),
+            None
+        );
+
+        // Both on: refreshes only `one`, leaving `two` untouched.
+        fs::write(
+            fixture.room().join("room.toml"),
+            "[vault]\nwiki = true\nwiki_auto_update = true\n",
+        )?;
+        let done = fixture
+            .vault
+            .refresh_wiki_after_landing(&changed, "en", fake, |_| {})
+            .context("expected auto refresh")?;
+        assert_eq!((done.made, done.left, done.failed), (1, 0, None));
+        assert_eq!(fixture.states()?, [State::UpToDate, State::NeverDone]);
+        assert!(
+            fixture
+                .vault
+                .root
+                .join("wiki/files/one/src/lib.rs.md")
+                .is_file()
+        );
+        assert!(
+            !fixture
+                .vault
+                .root
+                .join("wiki/files/two/src/lib.rs.md")
+                .exists()
+        );
+
+        // A failing agent call is captured, never turning into a landing failure.
+        let failed = fixture
+            .vault
+            .refresh_wiki_after_landing(&changed, "en", |_| bail!("quota spent"), |_| {})
+            .context("expected captured failure")?;
+        assert_eq!(failed.failed.as_deref(), Some("quota spent"));
         Ok(())
     }
 }

@@ -2149,6 +2149,16 @@ const ROOM_TOML_DEFAULTS: &[(&str, &str, &str)] = &[
         "true",
         "Whether the room has the wiki, the pages written for its user. `false` turns it off; agent memory keeps working.",
     ),
+    (
+        "vault.wiki_auto_update",
+        "false",
+        "With `vault.wiki` on, refresh the wiki pages of the parts a landed job changed. Off by default because it spends quota.",
+    ),
+    (
+        "vault.wiki_agent",
+        "(empty)",
+        "Agent used to generate and auto-update the room's wiki pages; empty picks a cheap available agent.",
+    ),
 ];
 
 /// The built-in starting mark of `model` for `account`, if it has one. It applies only while the

@@ -8,6 +8,8 @@ const REPORT: &str = "report";
 const GARDEN_DAILY_TOKENS: &str = "garden_daily_tokens";
 const CRITICAL_PATHS: &str = "critical_paths";
 const WIKI: &str = "wiki";
+const WIKI_AUTO_UPDATE: &str = "wiki_auto_update";
+const WIKI_AGENT: &str = "wiki_agent";
 
 impl Vault {
     pub(crate) const SETTINGS_TABLE: &str = "vault";
@@ -20,7 +22,13 @@ impl Vault {
                 ensure!(
                     matches!(
                         key.as_str(),
-                        MIN_COVERAGE | REPORT | GARDEN_DAILY_TOKENS | CRITICAL_PATHS | WIKI
+                        MIN_COVERAGE
+                            | REPORT
+                            | GARDEN_DAILY_TOKENS
+                            | CRITICAL_PATHS
+                            | WIKI
+                            | WIKI_AUTO_UPDATE
+                            | WIKI_AGENT
                     ),
                     "unknown setting vault.{key}"
                 );
@@ -65,6 +73,24 @@ impl Vault {
         self.settings()
             .and_then(|vault| vault.get(WIKI)?.as_bool())
             .unwrap_or(true)
+    }
+
+    /// `[vault] wiki_auto_update` in `<room>/room.toml`: whether each landed job refreshes the
+    /// wiki pages of the parts it changed. False when unset, unreadable or not a boolean, because
+    /// it spends quota.
+    pub fn wiki_auto_update(&self) -> bool {
+        self.settings()
+            .and_then(|vault| vault.get(WIKI_AUTO_UPDATE)?.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// `[vault] wiki_agent` in `<room>/room.toml`: the agent chosen for the room's wiki. `None`
+    /// when unset, unreadable, not a string or blank.
+    pub fn wiki_agent(&self) -> Option<String> {
+        self.settings().and_then(|vault| {
+            let name = vault.get(WIKI_AGENT)?.as_str()?.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        })
     }
 
     /// `[vault] garden_daily_tokens` in `<room>/room.toml`: the tokens garden jobs may spend in
@@ -127,6 +153,38 @@ mod tests {
         assert!(!vault.wiki());
         std::fs::write(room.join("room.toml"), "[vault]\nwiki = \"off\"\n")?;
         assert!(vault.wiki());
+        Ok(())
+    }
+
+    #[test]
+    fn wiki_auto_update_defaults_off_and_wiki_agent_reads_the_vault_table() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = temp.path().join("room");
+        std::fs::create_dir_all(&room)?;
+        let vault = Vault::at(&room, temp.path());
+        assert!(!vault.wiki_auto_update());
+        assert_eq!(vault.wiki_agent(), None);
+
+        let valid = "[vault]\nwiki = true\nwiki_auto_update = true\nwiki_agent = \"codex\"\n";
+        std::fs::write(room.join("room.toml"), valid)?;
+        Vault::validate_settings(&toml::from_str(valid)?)?;
+        assert!(vault.wiki_auto_update());
+        assert_eq!(vault.wiki_agent().as_deref(), Some("codex"));
+
+        std::fs::write(
+            room.join("room.toml"),
+            "[vault]\nwiki_auto_update = \"yes\"\nwiki_agent = \"   \"\n",
+        )?;
+        assert!(!vault.wiki_auto_update());
+        assert_eq!(vault.wiki_agent(), None);
+
+        std::fs::write(
+            room.join("room.toml"),
+            "[vault]\nwiki_auto_update = false\nwiki_agent = 7\n",
+        )?;
+        assert!(!vault.wiki_auto_update());
+        assert_eq!(vault.wiki_agent(), None);
+        assert!(Vault::validate_settings(&toml::from_str("[vault]\nunknown_key = true\n")?).is_err());
         Ok(())
     }
 

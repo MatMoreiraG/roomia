@@ -771,6 +771,98 @@ pub fn review(
 
 /// Why the jobs of an explain run belong to no plan.
 const EXPLAIN_REASON: &str = "roomia vault explain: one writer call of the wiki";
+const AUTO_EXPLAIN_REASON: &str = "roomia vault explain --auto: refresh wiki after a job landed";
+
+/// `roomia vault explain --auto`: refreshes the wiki pages of parts queued by landed jobs, using
+/// `[vault] wiki_agent` (or the cheap default agent when unset). Failures are logged without
+/// failing the landing that spawned it.
+pub fn explain_auto(room: &Room, language: Option<&str>) -> Result<()> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() || !vault.wiki() || !vault.wiki_auto_update() {
+        say("Auto wiki: wiki or wiki_auto_update is off.");
+        return Ok(());
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(room.path().join(".vault-wiki-auto.lock"))
+        .context("could not open the auto-wiki lock")?;
+    match lock.try_lock_file() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            say("Auto wiki: a pass is already running.");
+            return Ok(());
+        }
+        Err(TryLockError::Error(error)) => {
+            return Err(error).context("could not lock the auto-wiki pass");
+        }
+    }
+    let _lock = lock;
+    let agent = match vault.wiki_agent() {
+        Some(agent) => agent,
+        None => {
+            let agents = garden::review_agents(room)?;
+            let Some(index) = garden::cheap_reviewer(&agents) else {
+                say("Auto wiki: no installed, enabled agent.");
+                return Ok(());
+            };
+            agents[index].agent.clone()
+        }
+    };
+    let language = language.map_or_else(app_language, str::to_owned);
+    while vault.wiki() && vault.wiki_auto_update() {
+        let Some((parts, files)) = vault.take_wiki_auto()? else {
+            break;
+        };
+        let outcome = vault.refresh_wiki_parts(
+            &parts,
+            &files,
+            &language,
+            |prompt| {
+                let reason = AUTO_EXPLAIN_REASON.to_owned();
+                let call = call_garden_job(room, &agent, prompt, None, reason, None, true)?;
+                Ok(Answer {
+                    text: call.text,
+                    writer: call.account,
+                    job: call.job.unwrap_or_default(),
+                })
+            },
+            || !vault.wiki_auto_update(),
+            explain_step,
+        );
+        match outcome {
+            Ok(Some(done)) => {
+                let end = if done.stopped || done.failed.is_some() {
+                    "stopped"
+                } else {
+                    "done"
+                };
+                say(&format!(
+                    "Explain {end}: {} calls made, {} left, {} pages written, {} claims filed",
+                    done.made, done.left, done.pages, done.claims
+                ));
+                if let Some(error) = done.failed {
+                    say(&format!("Auto wiki stopped: {error}"));
+                    return Ok(());
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let message = format!("{error:#}");
+                if message.contains("already going") {
+                    let _ = vault.requeue_wiki_auto(&parts, &files);
+                    say("Auto wiki: an explain run is already going.");
+                } else {
+                    say(&format!("Auto wiki stopped: {message}"));
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
 
 /// `roomia vault explain --part NAME... [--apply --agent A]`: the wiki pages of the chosen
 /// parts, from one read-only job per planned call, going on from the run log. Without `--apply`

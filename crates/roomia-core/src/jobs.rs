@@ -3192,6 +3192,14 @@ impl Jobs {
                 if vault.garden_daily_tokens() > 0 {
                     kick_auto_garden(room.path());
                 }
+                match vault.queue_wiki_auto(&paths) {
+                    Ok(queued) if !queued.is_empty() => kick_auto_wiki(room.path()),
+                    Ok(_) => {}
+                    Err(error) => eprintln!(
+                        "Warning: could not queue the wiki refresh after job {}: {error:#}",
+                        job.id
+                    ),
+                }
             }
             if let Some(run_mut) = job.vault.as_mut() {
                 run_mut.landed = true;
@@ -8868,6 +8876,35 @@ fn kick_auto_garden(room: &Path) {
         detach(&mut command).and_then(|()| command.spawn().map(|_| ()).map_err(anyhow::Error::from))
     {
         eprintln!("Warning: could not start the auto garden after a landing: {error:#}");
+    }
+}
+
+/// Starts `roomia vault explain --auto` detached after a landing queued changed wiki parts.
+/// The landing never waits on it and never fails when it cannot run.
+fn kick_auto_wiki(room: &Path) {
+    let Some(runner) = runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH")) else {
+        return;
+    };
+    let log = || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(room.join("vault-wiki-auto.log"))
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null())
+    };
+    let mut command = Command::new(runner);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["vault", "explain", "--auto"])
+        .stdin(Stdio::null())
+        .stdout(log())
+        .stderr(log());
+    if let Err(error) =
+        detach(&mut command).and_then(|()| command.spawn().map(|_| ()).map_err(anyhow::Error::from))
+    {
+        eprintln!("Warning: could not start the wiki refresh after a landing: {error:#}");
     }
 }
 
