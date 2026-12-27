@@ -114,7 +114,8 @@ All of these are refused before a job exists, also while the worker login is not
 A CLI keeps its sessions in its login folder. A session saved under the account's own folder cannot
 be resumed from the worker login, or the other way around. Such a call starts a fresh session with a
 summary, and a warning says why. A conflict or review round that needs the old session fails with the
-same reason. `roomia open` starts the CLI in the login folder that has the session.
+same reason. `roomia open` refuses Claude and Codex agent sessions because the agent can write to
+the login folder. Resume with `roomia call AGENT "..." --continue JOB`.
 
 Both folders belong to the same account, so the quota is the same. The Codex reader takes the newest
 reading of the two session folders. Claude readings come from the events of the call and are saved

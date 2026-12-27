@@ -567,7 +567,7 @@ enum Action {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Print or run an interactive session for an agent.
+    /// Print or run an interactive session for an agent. For Claude and Codex use call --continue.
     Open {
         /// Agent or account to open.
         #[arg(value_parser = parse_agent_name)]
@@ -4080,14 +4080,6 @@ fn open_command_run(agent: String, run: bool, room_path: &Path) -> Result<()> {
         user_terminal()?;
         let (instance, mut config) = interactive_instance(&agent, &room)?;
         instance.bind_login(&mut config)?;
-        let adapter = instance.adapter().name();
-        // Only the login folder a call saved its session in can resume it (#330).
-        if roomia_core::worker_folders::supports(adapter)
-            && let Some(session) = config.interactive_session(&room, adapter)
-            && let Some(login) = Jobs::new(&room).session_login(&session)?
-        {
-            config.worker = Some(roomia_core::worker_folders::WorkerCall::login_only(login));
-        }
         let mut command = interactive_command(&instance, &config, &room)?;
         config.env_args(&mut command, instance.adapter().name());
         command.env(core_instances::LEADER_VAR, instance.account_name());
@@ -4219,6 +4211,15 @@ fn link_account(room: &Room, name: &str, label: Option<&str>) -> Result<()> {
 fn interactive_instance(agent: &str, room: &Room) -> Result<(core_instances::Instance, Config)> {
     let settings = Settings::load(room.path())?;
     let instance = core_instances::Instance::resolve(room, &settings, agent)?;
+    // Claude and Codex agents can write to their session folders. An interactive launch
+    // could run commands they left there outside the sandbox.
+    anyhow::ensure!(
+        !roomia_core::worker_folders::supports(instance.adapter().name()),
+        "{}: an agent's session runs only in the sandbox, so it does not open interactively; \
+         continue it with `roomia call {} \"...\" --continue JOB`",
+        instance.name(),
+        shell_quote(instance.name())
+    );
     let mut config = Config {
         args: if trust::is_trusted(room)? {
             settings.args(agent).to_vec()

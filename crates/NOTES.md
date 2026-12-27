@@ -33,7 +33,7 @@ cargo run -- quota
 cargo run -- route "Review the architecture" --tier heavy
 cargo run -- call auto "Format the board" --edit board.md --plan none --reason "standalone: board housekeeping"
 cargo run -- call codex "Review the board" --read . --model MODEL --timeout 600 --plan none --reason "standalone: Review the board"
-cargo run -- open codex
+cargo run -- open opencode
 ```
 
 Profiles (`roomia-core/src/profile.rs` and `profile/`, `roomia-cli/src/profiles.rs`, #67): a profile is one TOML file, `profiles/NAME.toml` in the roomia config folder (`$XDG_CONFIG_HOME/roomia` or `~/.config/roomia`), holding every room setting except quota and the leader: `description`, `agents = [...]` (the agents in the room; each must be installed, built-ins left out are disabled; omitted means every built-in agent, used when installed), the room.toml tables (`[room]`, `[workspace]`, `[calls]`, `[vault]`, `[roles.NAME]`...) and `[routing.AGENT]` tables with routing.toml keys. A registered account such as `claude2` needs no adapter: init takes its adapter and directory from `roomia account`. The room keeps its own `profile` link and `[languages]` approvals and proposals. Profiles also refuse an agent's `config_dir` and legacy `routing.AGENT.limits`, with the reason. A profile may set `[limits]`, `[tests]`, `[posture] leader` and `[workspace] path` for a new room; after that the room owns them (see custom rooms below). roomia ships `standard` (`roomia-core/profiles/standard.toml`), which gives a new room exactly the files it had before profiles. `roomia init [NAME]` (default: `profile.default` in `settings.json`, else `standard`) checks the profile and that its agents are installed before writing anything, then writes room.toml and routing.toml from it with `[profile] name = "NAME"`; on an existing room `init` keeps its files and `init NAME` is refused. The room files stay what every reader uses, and the profile file is never rewritten. `roomia mcp`, `lead` and `worker` run every room configuration reader, load the room's profile and check its agents, and refuse to start with the full list of problems. `roomia profile list` marks the default with `*` and shows invalid profiles with the reason; `roomia profile show [NAME]` prints the profile (itself a valid profile to copy) and fails when it is invalid.
@@ -318,7 +318,8 @@ OpenCode gets `mcp.roomia` (`type = "local"`, `command` array, `environment`) me
 runs `agy mcp add --env KEY=value ... roomia -- <roomia> --room <room> mcp` (add or update) before
 starting agy, refreshing `ROOMIA_LEADER_RUN`. agy writes its own MCP config; roomia never opens
 it, since it can hold other servers' keys. If the command fails or agy is missing, the launch stops
-and shows the command to run by hand. Devin runs with `--process-model in-process`, leaves permission mode
+and shows the command to run by hand. The agy entry is global, so the most recent launch sets the
+room for later agy sessions. The registration tests use a fake agy. Devin runs with `--process-model in-process`, leaves permission mode
 to the user's own settings (never passing `dangerous`), and does not edit Devin's `mcp_config.json`
 (attach roomia with `devin mcp add`). Every server block (Codex too, as `mcp_servers.roomia.env.ROOMIA_LEADER`)
 carries `ROOMIA_LEADER`, since a CLI may start MCP servers with only a few of its variables. Tested with fake executables
@@ -1305,8 +1306,11 @@ In `~/.gemini/settings.json`, set `timeout` in milliseconds.
 Gemini CLI appends MCP server instructions to its system instructions.
 [Gemini CLI MCP instructions](https://geminicli.com/docs/tools/mcp-server/#instructions)
 
-`roomia lead agy` registers the server with `agy mcp add`. That command has no timeout flag that
-we know of, so roomia no longer sets `timeoutSeconds` (it was 660). Antigravity’s default MCP mode caches the instructions on disk and puts the
+`roomia lead agy` passes `ROOMIA_CLIENT_CALL_SECONDS=180` to the server with `agy mcp add`.
+agy stops a tool call after three minutes. With this limit, `call_agent` and `job_continue`
+start jobs in the background even with `background: false` or a sync `calls.mode`. Each receipt
+explains the limit and points to `awaitmail`, `readmail` and `job_result`. The server ignores values
+of 30 seconds or less. Antigravity’s default MCP mode caches the instructions on disk and puts the
 cache directory in the model’s prompt. Roomia passes a private session directory through `--add-dir`
 with one `always_on` rule per instruction section. Antigravity injects those rules on each turn,
 including after compaction, subject to its shared budget for all active rules. Roomia removes the
@@ -1593,7 +1597,7 @@ Set `notes` and `reply_lines` under `[calls]` in `room.toml` or per agent in `ro
 
 ## Call sessions and cost
 
-Calls start a fresh session by default, and each job records its session. Use `--continue` or MCP `continue: true` for the agent’s latest session: the session of the call that finished last, or, for a call that logged no cost, the one whose session id was recorded last. Concurrent calls each keep their own session in their job record, and `sessions.json` and the interrupted-call marker are updated under a lock so no call drops another's entry. Pass a job ID or unique prefix to resume that job’s session with the same agent. Use `false` to force a fresh session. A resumed session gets a notice if its previous request was cancelled or timed out. `roomia open` uses the latest session in `sessions.json`.
+Calls start a fresh session by default, and each job records its session. Use `--continue` or MCP `continue: true` for the agent’s latest session: the session of the call that finished last, or, for a call that logged no cost, the one whose session id was recorded last. Concurrent calls each keep their own session in their job record, and `sessions.json` and the interrupted-call marker are updated under a lock so no call drops another's entry. Pass a job ID or unique prefix to resume that job’s session with the same agent. Use `false` to force a fresh session. A resumed session gets a notice if its previous request was cancelled or timed out. `roomia open` uses the latest session in `sessions.json` for agents that support interactive sessions. For Claude and Codex, `open`, `open --run` and MCP `open_command` refuse because the agent can write to its session folder. Resume with `roomia call AGENT "..." --continue JOB`.
 
 Set `session` to `"fresh"` or `"continue"`, `max_context` to a token count (default 120,000, zero disables the cap), and `on_max_context` to `"fresh_summary"` or `"compact"`. Put these under `[calls]` in `room.toml` or override them per agent in `routing.toml`. Above the cap, the default starts fresh with excerpts from the prior task and reply and a Git diff stat. Compact mode keeps the session on Codex and on Claude versions with `--autocompact` at 100,000 tokens or more. Other cases use a fresh summary and record the reason in `costs.log`.
 

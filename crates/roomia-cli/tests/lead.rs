@@ -997,10 +997,14 @@ fn agy_registered_run(fixture: &Fixture) -> Result<String> {
         ]
     );
     let flags = &args[2..];
-    assert_eq!(flags.len(), 4, "{flags:?}");
-    assert_eq!([&flags[0], &flags[2]], ["--env", "--env"]);
-    let env = [flags[1].as_str(), flags[3].as_str()];
+    assert_eq!(flags.len(), 6, "{flags:?}");
+    assert_eq!(
+        [&flags[0], &flags[2], &flags[4]],
+        ["--env", "--env", "--env"]
+    );
+    let env = [flags[1].as_str(), flags[3].as_str(), flags[5].as_str()];
     assert!(env.contains(&"ROOMIA_LEADER=agy"), "{env:?}");
+    assert!(env.contains(&"ROOMIA_CLIENT_CALL_SECONDS=180"), "{env:?}");
     let run = env
         .iter()
         .find_map(|pair| pair.strip_prefix("ROOMIA_LEADER_RUN="))
@@ -1055,6 +1059,10 @@ fn agy_registers_roomia_with_mcp_add_before_starting() -> Result<()> {
         assert!(stderr.contains("run it by hand"), "{stderr}");
         assert!(stderr.contains(" mcp add --env "), "{stderr}");
         assert!(stderr.contains("ROOMIA_LEADER=agy"), "{stderr}");
+        assert!(
+            stderr.contains("ROOMIA_CLIENT_CALL_SECONDS=180"),
+            "{stderr}"
+        );
         assert!(stderr.contains(" roomia -- "), "{stderr}");
         assert!(!fixture.home().join("agy.args").exists());
     }
