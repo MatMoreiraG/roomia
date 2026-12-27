@@ -8382,7 +8382,8 @@ mod tests {
     ) -> Result<(Fixture, MergeOutcome, String, usize)> {
         let fx = Fixture::new()?;
         fx.config(&format!(
-            "[merge]\nsandbox_tests = false\nauto_review = true\n{merge_config}\n"
+            "[merge]\nsandbox_tests = false\nauto_review = true\n{merge_config}\n\
+             [tests]\ncommand = 'true'\n"
         ))?;
         let calls = std::cell::Cell::new(0);
         let jobs = Jobs::new(&fx.room);
