@@ -14,6 +14,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use nix::{
+    errno::Errno,
+    fcntl::{OFlag, openat},
+    sys::stat::{Mode, mkdirat},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{CallMetrics, Effort, Usage};
@@ -190,12 +197,6 @@ impl RoomFence {
 /// The room UUID in the marker of the directory `room`, read relative to the handle.
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn read_marker_at(room: &File) -> Result<Option<RoomId>> {
-    use nix::{
-        errno::Errno,
-        fcntl::{OFlag, openat},
-        sys::stat::Mode,
-    };
-
     let marker = match openat(
         room,
         crate::room_identity::MARKER,
@@ -214,12 +215,6 @@ fn read_marker_at(room: &File) -> Result<Option<RoomId>> {
 /// Create (if missing) and open the directory `name` inside the verified directory `parent`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn open_child_directory(parent: &File, name: &std::ffi::OsStr) -> Result<File> {
-    use nix::{
-        errno::Errno,
-        fcntl::{OFlag, openat},
-        sys::stat::{Mode, mkdirat},
-    };
-
     let open = || {
         openat(
             parent,
@@ -531,11 +526,6 @@ impl Room {
     fn open_for_append(&self, name: &str, read: bool) -> Result<File> {
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         if let Some(room) = self.fence().open(&self.path)? {
-            use nix::{
-                fcntl::{OFlag, openat},
-                sys::stat::Mode,
-            };
-
             let access = if read { OFlag::O_RDWR } else { OFlag::O_WRONLY };
             return Ok(openat(
                 &room,
