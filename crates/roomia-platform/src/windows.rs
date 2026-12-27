@@ -27,7 +27,10 @@ fn unsupported<T>(what: &str) -> io::Result<T> {
 
 mod win32 {
     pub(super) use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+        Foundation::{
+            CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+            WAIT_TIMEOUT,
+        },
         System::{
             Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
             Diagnostics::ToolHelp::{
@@ -59,7 +62,8 @@ fn open_process(pid: u32, access: u32) -> Option<ProcessHandle> {
     }
     // SAFETY: plain call; a null handle means failure.
     let handle = unsafe { win32::OpenProcess(access, 0, pid) };
-    (!handle.is_null()).then_some(ProcessHandle(handle))
+    // Lazy, so a failed open drops nothing and its error stays readable.
+    (!handle.is_null()).then(|| ProcessHandle(handle))
 }
 
 /// The creation time (FILETIME ticks) of a live `pid`. Exited processes whose handles are
@@ -69,10 +73,20 @@ pub(crate) fn birth(pid: u32) -> Option<u64> {
         pid,
         win32::PROCESS_QUERY_LIMITED_INFORMATION | win32::PROCESS_SYNCHRONIZE,
     )?;
-    // SAFETY: the handle is open; a zero wait only polls whether the process has exited.
-    if unsafe { win32::WaitForSingleObject(process.0, 0) } != win32::WAIT_TIMEOUT {
+    if !is_live(&process) {
         return None;
     }
+    created(&process)
+}
+
+/// Whether the process of an open handle (with `PROCESS_SYNCHRONIZE`) has not exited.
+fn is_live(process: &ProcessHandle) -> bool {
+    // SAFETY: the handle is open; a zero wait only polls whether the process has exited.
+    unsafe { win32::WaitForSingleObject(process.0, 0) == win32::WAIT_TIMEOUT }
+}
+
+/// The creation time of the process of an open handle.
+fn created(process: &ProcessHandle) -> Option<u64> {
     let zero = win32::FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -157,6 +171,155 @@ fn terminate(pid: u32) -> bool {
     };
     // SAFETY: the handle is open with PROCESS_TERMINATE. 1 is the exit code it gets.
     unsafe { win32::TerminateProcess(process.0, 1) != 0 }
+}
+
+/// Open `pid` with `access`; `Ok(None)` when no process has that id, an error when the
+/// system refuses to open it.
+fn open_existing(pid: u32, access: u32) -> io::Result<Option<ProcessHandle>> {
+    if pid == 0 {
+        return Ok(None);
+    }
+    if let Some(process) = open_process(pid, access) {
+        return Ok(Some(process));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(win32::ERROR_INVALID_PARAMETER as i32) {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
+/// Whether the process exited or (given `birth`) is a different process now. An error when
+/// that cannot be told.
+pub fn exited(pid: u32, birth: Option<u64>) -> io::Result<bool> {
+    let access = win32::PROCESS_QUERY_LIMITED_INFORMATION | win32::PROCESS_SYNCHRONIZE;
+    let Some(process) = open_existing(pid, access)? else {
+        return Ok(true);
+    };
+    if !is_live(&process) {
+        return Ok(true);
+    }
+    let current = created(&process).ok_or_else(io::Error::last_os_error)?;
+    Ok(birth.is_some_and(|birth| birth != current))
+}
+
+/// A process held open, so its id cannot be given to another one.
+struct Held {
+    pid: u32,
+    birth: u64,
+    process: ProcessHandle,
+}
+
+impl Held {
+    /// Ask the process to end; `false` when it still runs and the system refused.
+    fn terminate(&self) -> bool {
+        // SAFETY: the handle is open with PROCESS_TERMINATE. 1 is the exit code it gets.
+        !is_live(&self.process) || unsafe { win32::TerminateProcess(self.process.0, 1) != 0 }
+    }
+}
+
+/// Add to `held` every process started under one already in it, apart from `spare` and what
+/// is under those.
+fn hold_children(held: &mut Vec<Held>, spare: &[u32], access: u32) {
+    loop {
+        let opened: Vec<(u32, ProcessHandle)> = list()
+            .into_iter()
+            .filter(|entry| entry.pid != entry.parent && !spare.contains(&entry.pid))
+            .filter(|entry| held.iter().any(|item| item.pid == entry.parent))
+            .filter(|entry| held.iter().all(|item| item.pid != entry.pid))
+            .filter_map(|entry| Some((entry.pid, open_process(entry.pid, access)?)))
+            .collect();
+        // An id can be reused between the listing and the open. The handles now pin the ids,
+        // so a second listing gives the parents of the processes actually held.
+        let confirmed = list();
+        let before = held.len();
+        for (pid, process) in opened {
+            let parent = confirmed
+                .iter()
+                .find(|entry| entry.pid == pid)
+                .and_then(|entry| held.iter().find(|item| item.pid == entry.parent))
+                .map(|item| item.birth);
+            // A parent id can name an earlier process: a child is never older than its parent.
+            if let Some((parent, birth)) = parent.zip(created(&process))
+                && birth >= parent
+            {
+                held.push(Held {
+                    pid,
+                    birth,
+                    process,
+                });
+            }
+        }
+        if held.len() == before {
+            break;
+        }
+    }
+}
+
+/// End the process `pid` that was created at `birth`, and everything started under it, apart
+/// from this process, the processes in `spare` and what is under those. Every process is
+/// checked and ended through the same open handle, so a reused id is never reached.
+/// `Ok(false)` when that process is gone.
+pub fn end_tree(pid: u32, birth: u64, spare: &[u32]) -> io::Result<bool> {
+    if pid == std::process::id() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to end this process",
+        ));
+    }
+    let access = win32::PROCESS_TERMINATE
+        | win32::PROCESS_QUERY_LIMITED_INFORMATION
+        | win32::PROCESS_SYNCHRONIZE;
+    let Some(process) = open_existing(pid, access)? else {
+        return Ok(false);
+    };
+    if !is_live(&process) {
+        return Ok(false);
+    }
+    if created(&process).ok_or_else(io::Error::last_os_error)? != birth {
+        return Ok(false);
+    }
+    let mut spare = spare.to_vec();
+    spare.push(std::process::id());
+    let mut held = vec![Held {
+        pid,
+        birth,
+        process,
+    }];
+    // Collected before anything ends, while the processes in between still run.
+    hold_children(&mut held, &spare, access);
+    if !held[0].terminate() {
+        return Err(io::Error::last_os_error());
+    }
+    // Again after ending them, for what was started meanwhile. Bounded, in case something
+    // that could not be ended keeps starting processes.
+    for _ in 0..8 {
+        for item in &held {
+            item.terminate();
+        }
+        let before = held.len();
+        hold_children(&mut held, &spare, access);
+        if held.len() == before {
+            break;
+        }
+    }
+    let left: Vec<String> = held
+        .iter()
+        // SAFETY: the handle is open; this waits up to two seconds for the exit.
+        .filter(|item| unsafe {
+            win32::WaitForSingleObject(item.process.0, 2000) == win32::WAIT_TIMEOUT
+        })
+        .map(|item| item.pid.to_string())
+        .collect();
+    if left.is_empty() {
+        Ok(true)
+    } else {
+        Err(io::Error::other(format!(
+            "could not end process {}",
+            left.join(", ")
+        )))
+    }
 }
 
 /// Windows has no signals: every kind of stop terminates the process and all it started.

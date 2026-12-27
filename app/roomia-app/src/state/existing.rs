@@ -293,7 +293,20 @@ fn process_details(processes: &[roomia_term::reap::Process]) -> Vec<ProcessDetai
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
+/// macOS gives command lines but no working folders.
+#[cfg(target_os = "macos")]
+fn process_details(processes: &[roomia_term::reap::Process]) -> Vec<ProcessDetails> {
+    processes
+        .iter()
+        .map(|process| ProcessDetails {
+            pid: process.pid,
+            command_line: roomia_platform::process::command_line(process.pid).unwrap_or_default(),
+            cwd: None,
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn process_details(_processes: &[roomia_term::reap::Process]) -> Vec<ProcessDetails> {
     Vec::new()
 }

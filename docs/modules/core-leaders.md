@@ -30,7 +30,7 @@ One running leader as recorded by `roomia lead`. Fields:
 ### `Liveness` enum
 - `Running` — process exists with matching start time and run ID in environment.
 - `Gone` — process exited or PID reused.
-- `Unverified(String)` — process matches PID and start time but environment cannot be read (another user or no `/proc`); never signalled.
+- `Unverified(String)` — process matches PID and start time but environment cannot be read (another user, or hidden by the system), or no start time was recorded; never signalled. Windows does not read environments, so a matching start time is `Running` there.
 
 ### `Found`
 A record with its file path and liveness: `path`, `record`, `liveness`.
@@ -128,7 +128,7 @@ Timing for `end`: `hangup` (3 s), `term` (3 s), `kill` (2 s), `children` (3 s).
 `pid`, `name`, `reason`.
 
 ### `end(record, grace) -> Result<Ended>`
-Ends a leader: `SIGHUP`, wait, `SIGTERM`, wait, `SIGKILL`, wait. Each signal sent only after verifying the process is still the recorded leader (on Linux, through a pidfd, a handle tied to that one process). Processes carrying the run ID get a grace period (`children`), except known clipboard helpers (`wl-copy`, `xclip`, `xsel`).
+Ends a leader: `SIGHUP`, wait, `SIGTERM`, wait, `SIGKILL`, wait. Each signal sent only after verifying the process is still the recorded leader (on Linux, through a pidfd, a handle tied to that one process; on macOS, by reading the start time again right before the signal). On Windows the leader is verified by start time alone and its process tree is ended at once, apart from the room's job runners. Other systems refuse. Processes carrying the run ID get a grace period (`children`), except known clipboard helpers (`wl-copy`, `xclip`, `xsel`).
 
 ### `wait_for_leftovers(run, old_leader, wait) -> Vec<LeftoverProcess>`
 Waits for processes carrying the run ID after the leader exits, filtering out the current process tree and clipboard helpers.
