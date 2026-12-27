@@ -70,7 +70,8 @@ struct Cli {
     command: Action,
 }
 
-/// The optional fields of `roomia call`; each one is added to the prompt under its own label.
+// The optional fields of `roomia call`; each one is added to the prompt under its own label.
+// Not a doc comment: clap could take it as the help of the command that flattens this.
 #[derive(clap::Args)]
 struct BriefArgs {
     /// What the job must achieve. Can stand in for the task.
