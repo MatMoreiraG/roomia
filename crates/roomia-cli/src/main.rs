@@ -201,8 +201,7 @@ enum Action {
         #[command(subcommand)]
         action: sandbox_cmd::Action,
     },
-    /// List the calls waiting for your approval, and approve or deny one. Reads every registered
-    /// room, or only the one given with --room.
+    /// List waiting calls, answer a request or set a standing policy for an account.
     Approvals {
         #[command(subcommand)]
         action: ApprovalsAction,
@@ -1078,7 +1077,22 @@ enum EstimatesAction {
 
 #[derive(Subcommand)]
 enum ApprovalsAction {
-    /// List the waiting requests: what is asked, the reason given and the time left.
+    /// Answer a pending request from your own terminal outside agent sessions.
+    Answer {
+        id: String,
+        #[arg(value_enum)]
+        decision: ApprovalAnswer,
+    },
+    /// Always allow or deny one kind for an account, or restore prompts with ask.
+    Policy {
+        /// Account id, as shown by roomia approvals list.
+        account: String,
+        #[arg(value_parser = ["quota-ask", "role", "caps", "effort", "call-default", "conversation-limit"])]
+        kind: String,
+        #[arg(value_enum)]
+        decision: ApprovalPolicy,
+    },
+    /// List the waiting requests, reasons and time left.
     List,
     /// Show a request, ask for confirmation and approve it. Only works in your own terminal,
     /// outside agent sessions.
@@ -1094,6 +1108,19 @@ enum ApprovalsAction {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ApprovalAnswer {
+    Approve,
+    Deny,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ApprovalPolicy {
+    Allow,
+    Deny,
+    Ask,
+}
+
 #[derive(Subcommand)]
 enum LimitsAction {
     /// Set the 5 h and weekly caps for an account.
@@ -1107,8 +1134,8 @@ enum LimitsAction {
         /// Weekly usage cap in percent.
         #[arg(long, value_name = "CAP")]
         weekly: u8,
-        /// From this 5 h usage a leader's call waits for approval in the Roomia app. Kept when
-        /// omitted; must be below the cap. General budgets.toml only.
+        /// From this 5 h usage a leader's call needs approval. Kept when
+        /// omitted. Set a level below the cap in the general budgets.toml.
         #[arg(long, value_name = "ASK", conflicts_with = "room")]
         five_hour_ask: Option<u8>,
         /// The weekly ask level, as --five-hour-ask.
@@ -1704,6 +1731,33 @@ fn approvals_command(
         }
         ApprovalsAction::Approve { id } => (id, call_approval::Answer::Approve),
         ApprovalsAction::Deny { id } => (id, call_approval::Answer::Deny),
+        ApprovalsAction::Answer { id, decision } => (
+            id,
+            match decision {
+                ApprovalAnswer::Approve => call_approval::Answer::Approve,
+                ApprovalAnswer::Deny => call_approval::Answer::Deny,
+            },
+        ),
+        ApprovalsAction::Policy {
+            account,
+            kind,
+            decision,
+        } => {
+            call_approval::ensure_user(|key| env::var_os(key).is_some())?;
+            roomia_core::platform::user_terminal().context(
+                "Only the user can change approval policies from their own terminal outside agent sessions",
+            )?;
+            let kind: call_approval::Kind =
+                serde_json::from_value(serde_json::Value::String(kind))?;
+            let decision = match decision {
+                ApprovalPolicy::Allow => Some(ApprovalTimeout::Allow),
+                ApprovalPolicy::Deny => Some(ApprovalTimeout::Deny),
+                ApprovalPolicy::Ask => None,
+            };
+            SettingsFile::load_default()?.set_approval_policy(&account, kind, decision)?;
+            println!("Updated the {} policy for {account}.", kind.name());
+            return Ok(());
+        }
     };
     call_approval::ensure_user(|key| env::var_os(key).is_some())?;
     let mut terminal = roomia_core::platform::user_terminal().context(
@@ -1766,7 +1820,7 @@ fn list_approvals(
     }
     writeln!(
         out,
-        "Answer in your own terminal with `roomia approvals approve ID` or `roomia approvals deny ID`."
+        "Answer in your own terminal with `roomia approvals answer ID approve` or `roomia approvals answer ID deny`."
     )?;
     Ok(())
 }
@@ -1780,6 +1834,11 @@ fn approval_card(
 ) -> String {
     let mut lines = vec![
         format!("Request {}", request.id),
+        format!(
+            "  Account: {}. Kind: {}",
+            request.account,
+            request.kind.name()
+        ),
         format!("  Room: {}", room.display()),
         format!("  Asks: {}", request.question(names)),
         format!("  Detail: {}", request.detail),
@@ -2297,13 +2356,7 @@ fn run(
             human_command()?;
             println!(
                 "{}",
-                calls::approve_review(
-                    &Room::open(room_path)?,
-                    reviewer(),
-                    &id,
-                    &receipt,
-                    &reason
-                )?
+                calls::approve_review(&Room::open(room_path)?, reviewer(), &id, &receipt, &reason)?
             );
         }
         Action::Merge {
@@ -3319,6 +3372,7 @@ fn plan_command(action: PlanAction, room_path: &Path) -> Result<()> {
                     agents: agents.into_iter().collect(),
                     mcp: false,
                     unattended: false,
+                    approval_prompt: None,
                 },
             )?;
             plan::print_status(&reply);
@@ -4204,11 +4258,9 @@ fn interactive_command(
 fn open_command(agent: &str, room: &Room) -> Result<String> {
     let (instance, config) = interactive_instance(agent, room)?;
     interactive_command(&instance, &config, room)?;
-    let program = roomia_core::jobs::runner_path(
-        env::current_exe().ok().as_deref(),
-        env::var_os("PATH"),
-    )
-    .context("could not find the roomia program")?;
+    let program =
+        roomia_core::jobs::runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH"))
+            .context("could not find the roomia program")?;
     Ok(format!(
         "{} --room {} open {} --run",
         shell_quote(&program.to_string_lossy()),
@@ -4467,6 +4519,15 @@ fn approvals_refuse_an_answer_from_outside_a_user_terminal() {
                 },
                 ApprovalsAction::Deny {
                     id: request.id.clone(),
+                },
+                ApprovalsAction::Answer {
+                    id: request.id.clone(),
+                    decision: ApprovalAnswer::Approve,
+                },
+                ApprovalsAction::Policy {
+                    account: "claude2".into(),
+                    kind: "role".into(),
+                    decision: ApprovalPolicy::Allow,
                 },
             ] {
                 let error = approvals_command(action, room.path(), Some(room.path())).unwrap_err();

@@ -362,7 +362,10 @@ impl Launch {
         for (index, value) in values.enumerate() {
             let name = format!("ROOMIA_APP_ARG{index}");
             args.push(format!("!{name}!").into());
-            variables.push((name.into(), quoted_argument(&value.to_string_lossy()).into()));
+            variables.push((
+                name.into(),
+                quoted_argument(&value.to_string_lossy()).into(),
+            ));
         }
         let program = PathBuf::from(system).join("System32").join("cmd.exe");
         (

@@ -168,6 +168,22 @@ impl Connection {
         self.elicitation.ask(message, write)
     }
 
+    fn approve(
+        &self,
+        room: &Room,
+        request: &roomia_core::call_approval::Request,
+        write: &impl Fn(Option<Value>),
+    ) -> Result<roomia_core::call_approval::State> {
+        let message = crate::approval_card(
+            room.path(),
+            request,
+            &Names::load(),
+            &roomia_core::settings::Approvals::default(),
+        );
+        self.elicitation
+            .approve(room.path(), request, &message, write)
+    }
+
     fn ensure_trust(&self, room: &Room, write: &impl Fn(Option<Value>)) -> Result<bool> {
         let mut asked = lock(&self.asked_trust);
         if trust::is_trusted(room)? {
@@ -1005,13 +1021,6 @@ fn prompt(room: &Room, params: &Value, connection: &Connection) -> Result<Value,
 
 pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let settings = Settings::load(room.path()).unwrap_or_default();
-    let approvals = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().approvals.clone())
-        .unwrap_or_default();
-    let unanswered = |kind: roomia_core::call_approval::Kind| match approvals.timeout(kind) {
-        roomia_core::settings::ApprovalTimeout::Allow => "approved",
-        roomia_core::settings::ApprovalTimeout::Deny => "refused",
-    };
     let mut names: Vec<String> = instances::names(&settings).map(str::to_owned).collect();
     names.extend(
         crate::account::all()
@@ -1031,7 +1040,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     names.insert(0, "auto".into());
     let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
     let tier = json!({"type": "string", "enum": Tier::ALL.map(Tier::as_str)});
-    let role = json!({"type": "string", "enum": roles::Role::ALL.map(roles::Role::name), "description": format!("An intern reads the workspace and writes its own report. A junior can also edit its own copy and has no shell. A senior can also build and test. Omit the role for the agent's default. Above the agent's highest role (room_status max_role) the call waits up to 60 s for the user's approval in the Roomia app or with `roomia approvals` in the user's own terminal (never yours). A denial refuses it, so do not repeat it; with no answer it is {}. A disabled role is refused outright.", unanswered(roomia_core::call_approval::Kind::Role))});
+    let role = json!({"type": "string", "enum": roles::Role::ALL.map(roles::Role::name), "description": "An intern reads the workspace and writes its own report. A junior can also edit its own copy and has no shell. A senior can also build and test. Omit the role for the agent's default. Above the agent's highest role (room_status max_role) unless the user set a standing policy, the call waits up to 60 s for the user's approval in the leader terminal, the Roomia app or another user terminal with `roomia approvals answer`. A denial refuses it, so do not repeat it; with no answer it is refused. A disabled role is refused outright."});
     let string = json!({"type": "string"});
     let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
@@ -1046,12 +1055,12 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": properties, "required": required}
         })
     };
-    let role_reason = json!({"type": "string", "description": "One or two lines explaining why a role above the agent's highest role is needed. Opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours); refused without it."});
-    let effort_reason = json!({"type": "string", "description": format!("One or two lines explaining why an effort above the account's default effort in call_defaults is needed. Opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is {}); refused without it. An account with no default effort needs none.", unanswered(roomia_core::call_approval::Kind::Effort))});
-    let caps_reason = json!({"type": "string", "description": format!("One or two lines explaining why a timeout longer than the role's default time limit (15m for intern, 60m for junior and senior) is needed. Opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is {}); refused without it.", unanswered(roomia_core::call_approval::Kind::Caps))});
-    let conversation_reason = json!({"type": "string", "description": format!("One or two lines explaining why a follow-up turn past the conversation's round-trip limit is needed. Only for a conversation whose conversation_on_limit is ask: it opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is {}); refused without it.", unanswered(roomia_core::call_approval::Kind::ConversationLimit))});
+    let role_reason = json!({"type": "string", "description": "One or two lines explaining why a role above the agent's highest role is needed. Opens a 60 s approval request unless the user set a standing policy. The user answers it in the leader terminal, the Roomia app or another user terminal with `roomia approvals answer`; refused without it."});
+    let effort_reason = json!({"type": "string", "description": "One or two lines explaining why an effort above the account's default effort in call_defaults is needed. Opens a 60 s approval request unless the user set a standing policy. The user answers it in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is refused); refused without it. An account with no default effort needs none."});
+    let caps_reason = json!({"type": "string", "description": "One or two lines explaining why a timeout longer than the role's default time limit (15m for intern, 60m for junior and senior) is needed. Opens a 60 s approval request unless the user set a standing policy. The user answers it in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is refused); refused without it."});
+    let conversation_reason = json!({"type": "string", "description": "One or two lines explaining why a follow-up turn past the conversation's round-trip limit is needed. Only for a conversation whose conversation_on_limit is ask: it opens a 60 s approval request unless the user set a standing policy. The user answers it in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is refused); refused without it."});
     let call_reason = json!({"type": "string", "description": "Optional. Why you are making the call. Kept with the job."});
-    let model_reason = json!({"type": "string", "description": format!("One or two lines explaining why a model different from, or an effort below, the account's call_defaults is needed. Opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is {}). Kept with the job.", unanswered(roomia_core::call_approval::Kind::CallDefault))});
+    let model_reason = json!({"type": "string", "description": "One or two lines explaining why a model different from, or an effort below, the account's call_defaults is needed. Opens a 60 s approval request unless the user set a standing policy. The user answers it in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is refused). Kept with the job."});
     let call = tool(
         "call_agent",
         "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves. A junior or senior call must declare the files the job may edit, move or read with access ({edit, move, read} arrays of workspace paths; a call that only reads declares read), or it is refused before any spend; continue with a job ID and from_saved take that job's declaration, and intern calls need none. The receipt and room_status show it. Returns a short receipt with a one-line cost_summary and any warnings; pass full_estimate or dry_run for the full cost_estimate.",
@@ -1466,12 +1475,7 @@ fn call_tool(
         }
         "job_mark_reviewed" => {
             human_command()?;
-            Jobs::new(room).mark_reviewed(
-                room,
-                &cx.job()?,
-                Reviewer::Leader,
-                cx.string("receipt")?,
-            )
+            Jobs::new(room).mark_reviewed(room, &cx.job()?, Reviewer::Leader, cx.string("receipt")?)
         }
         "job_review_approve" => {
             human_command()?;
@@ -1833,11 +1837,16 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             reason.as_deref(),
         )
     });
+    let prompt = |room: &Room, request: &roomia_core::call_approval::Request| {
+        connection.approve(room, request, write)
+    };
     let result = calls::call(
         room,
         name.unwrap_or("auto"),
         task,
         calls::Options {
+            approval_prompt: (!connection.called_agent).then_some(&prompt),
+            approvals: Default::default(),
             model,
             model_reason,
             role_reason,
@@ -2090,6 +2099,9 @@ fn tool_plan_dispatch(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value>
         .transpose()?
         .unwrap_or_default();
     connection.ensure_trust(room, write)?;
+    let prompt = |room: &Room, request: &roomia_core::call_approval::Request| {
+        connection.approve(room, request, write)
+    };
     crate::plan::dispatch(
         room,
         cx.string("id")?,
@@ -2098,6 +2110,7 @@ fn tool_plan_dispatch(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value>
             agents,
             mcp: true,
             unattended: false,
+            approval_prompt: (!connection.called_agent).then_some(&prompt),
         },
     )
 }

@@ -93,11 +93,7 @@ impl From<bool> for Channel {
 /// entry of ours and disables the plugin in this folder, so neither can notify or name another
 /// room.
 pub(crate) fn prepare(base: &Command, server: &McpServer, wanted: bool, home: &Path) -> Channel {
-    let version = if wanted {
-        version(base)
-    } else {
-        None
-    };
+    let version = if wanted { version(base) } else { None };
     let Some(version) = version.filter(|version| *version >= SERVER_VERSION) else {
         if let Err(reason) = remove_leftover(base, server) {
             eprintln!("roomia: could not check for a leftover roomia channel entry: {reason}");

@@ -536,7 +536,10 @@ fn cli_input_mounts(cli: Option<&str>, writable: &[PathBuf]) -> Result<Vec<PathB
     }
     // Claude's primary account also has a separate global file holding MCP settings.
     if cli == Some("claude") {
-        for path in writable.iter().filter(|path| path.ends_with(".claude.json")) {
+        for path in writable
+            .iter()
+            .filter(|path| path.ends_with(".claude.json"))
+        {
             reserve_cli_file(path)?;
             mounts.push(path.clone());
         }

@@ -2,13 +2,9 @@
 //! takes an account past its quota ask level, files a request under `call-approvals/` in the
 //! room and waits up to [`WAIT`] for the answer. The app lists the pending requests of every room
 //! and writes the user's answer into the same file; `roomia approvals` does the same from the
-//! user's own terminal (#348) and refuses a called job or a leader session ([`ensure_user`]). No
-//! flag of the call answers it. With no answer the request expires; what that means is the card
-//! kind's `approvals.*` setting in settings.json ([`crate::settings::ApprovalTimeout`]), `deny` for the
-//! quota ask and role cards and `allow` for the model, effort and caps cards (the effort and
-//! caps cards follow `approvals.call_default`). The conversation card (#249) denies by default,
-//! like the quota ask and role cards. The cap is never asked about; it stays a hard stop
-//! checked before any request is filed.
+//! user's own terminal (#348) and refuses a called job or a leader session ([`ensure_user`]).
+//! A leader's MCP connection can also ask inline. A standing policy decides before filing.
+//! An unanswered request expires and refuses the call. The quota cap stays a hard stop.
 //!
 //! One JSON file per request. Its state moves once, from pending to approved, denied or expired,
 //! under the folder lock, so an answer and the expiry cannot both win. A pending request past its
@@ -60,25 +56,31 @@ pub enum Kind {
     QuotaAsk,
     /// The call asks for a role above the agent's highest role.
     Role,
-    /// The call asks for an effort above the account's default effort in `call_defaults`.
-    /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default), the
-    /// same as for the model card; explicit deny cancels the call.
+    /// An effort above the account's default.
     Effort,
-    /// The call asks for a timeout above the role's default time limit (`caps_reason`).
-    /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default), the
-    /// same as for the model and effort cards; explicit deny cancels the call.
+    /// A timeout above the role's default.
     Caps,
-    /// The call overrides the account's default model or effort (`call_defaults`).
-    /// The no-answer outcome is the `approvals.call_default` setting (`allow` by default);
-    /// explicit deny cancels the call.
+    /// A model or effort override.
     CallDefault,
-    /// A follow-up turn of a conversation past its round-trip limit, with
-    /// `conversation_on_limit = "ask"` (#249). The no-answer outcome is the `approvals.conversation`
-    /// setting (`deny` by default); an explicit deny refuses the turn and the conversation stays open.
+    /// A follow-up past a conversation's round-trip limit.
     ConversationLimit,
     /// A kind this build does not know, written by a newer roomia.
     #[serde(other)]
     Other,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::QuotaAsk => "quota-ask",
+            Self::Role => "role",
+            Self::Effort => "effort",
+            Self::Caps => "caps",
+            Self::CallDefault => "call-default",
+            Self::ConversationLimit => "conversation-limit",
+            Self::Other => "other",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,9 +283,8 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
-
-/// The refusal for a request that ended in `state`, or `None` when it was approved. `timeout` is
-/// the card kind's `approvals.*` setting: with [`ApprovalTimeout::Allow`] an expired (or still
+/// The refusal for a request that ended in `state`, or `None` when it was approved.
+/// The call path passes `Deny` for pending and expired requests.
 /// pending) request counts as approved; with `Deny` it is refused like an explicit denial.
 pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Option<Refused> {
     if state == State::Approved
@@ -295,8 +296,8 @@ pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Opt
         State::Approved => return None,
         State::Denied => "the user DENIED it".to_owned(),
         State::Expired | State::Pending => format!(
-            "NOBODY ANSWERED the approval request within {} s (the user answers in the Roomia app \
-             or with `roomia approvals` in their own terminal), so it counts as denied",
+            "NOBODY ANSWERED the approval request within {} s (the user answers in the leader \
+             terminal, the Roomia app or another terminal with `roomia approvals answer`), so it counts as denied",
             WAIT.num_seconds()
         ),
     };
@@ -474,7 +475,7 @@ fn update(room: &Path, id: &str, change: impl FnOnce(&mut Request) -> State) -> 
     Ok(state)
 }
 
-/// Writes the user's answer (`by` is who answered, `app` or `cli`). Returns the request's state
+/// Writes the user's answer (`by` is who answered, `app`, `cli` or `mcp`). Returns the request's state
 /// after it: an answer to a request already answered or expired changes nothing.
 pub fn answer(room: &Path, id: &str, answer: Answer, by: &str) -> Result<State> {
     update(room, id, |request| request.answer(answer, by, Utc::now()))
@@ -483,10 +484,26 @@ pub fn answer(room: &Path, id: &str, answer: Answer, by: &str) -> Result<State> 
 /// Waits for the answer to a request filed by [`file`], up to its deadline. A request nobody
 /// answered by then is marked expired; a file that vanished counts as no answer.
 pub fn wait(room: &Path, request: &Request) -> Result<State> {
-    wait_until(room, &request.id, request.expires, POLL)
+    wait_with(room, request, || None)
 }
 
-fn wait_until(room: &Path, id: &str, deadline: DateTime<Utc>, poll: Duration) -> Result<State> {
+/// Poll the leader's form alongside the app and CLI. The same locked transition decides
+/// which answer wins, including when a reply arrives just as the request expires.
+pub fn wait_with(
+    room: &Path,
+    request: &Request,
+    inline: impl FnMut() -> Option<Answer>,
+) -> Result<State> {
+    wait_until(room, &request.id, request.expires, POLL, inline)
+}
+
+fn wait_until(
+    room: &Path,
+    id: &str,
+    deadline: DateTime<Utc>,
+    poll: Duration,
+    mut inline: impl FnMut() -> Option<Answer>,
+) -> Result<State> {
     loop {
         let now = Utc::now();
         if now >= deadline {
@@ -501,6 +518,9 @@ fn wait_until(room: &Path, id: &str, deadline: DateTime<Utc>, poll: Duration) ->
             Some(_) => {}
         }
         let left = (deadline - now).to_std().unwrap_or_default();
+        if let Some(reply) = inline() {
+            return answer(room, id, reply, "mcp");
+        }
         thread::sleep(poll.min(left));
     }
 }
@@ -817,7 +837,13 @@ mod tests {
             })
         };
         let deadline = Utc::now() + TimeDelta::seconds(10);
-        let state = wait_until(&room, &request.id, deadline, Duration::from_millis(20))?;
+        let state = wait_until(
+            &room,
+            &request.id,
+            deadline,
+            Duration::from_millis(20),
+            || None,
+        )?;
         assert_eq!(state, State::Approved);
         assert_eq!(answering.join().unwrap()?, State::Approved);
         assert!(pending(&room, Utc::now()).is_empty());
@@ -830,7 +856,13 @@ mod tests {
         let room = dir.path();
         let request = file(room, new())?;
         let deadline = Utc::now() + TimeDelta::milliseconds(100);
-        let state = wait_until(room, &request.id, deadline, Duration::from_millis(20))?;
+        let state = wait_until(
+            room,
+            &request.id,
+            deadline,
+            Duration::from_millis(20),
+            || None,
+        )?;
         assert_eq!(state, State::Expired);
         assert_eq!(read(room, &request.id)?.unwrap().state, State::Expired);
         assert_eq!(
@@ -852,13 +884,19 @@ mod tests {
         );
         let deadline = Utc::now() + TimeDelta::seconds(10);
         assert_eq!(
-            wait_until(room, &request.id, deadline, Duration::from_millis(20))?,
+            wait_until(
+                room,
+                &request.id,
+                deadline,
+                Duration::from_millis(20),
+                || None
+            )?,
             State::Denied
         );
         let gone = file(room, new())?;
         fs::remove_file(path(room, &gone.id)?)?;
         assert_eq!(
-            wait_until(room, &gone.id, deadline, Duration::from_millis(20))?,
+            wait_until(room, &gone.id, deadline, Duration::from_millis(20), || None)?,
             State::Expired
         );
         Ok(())

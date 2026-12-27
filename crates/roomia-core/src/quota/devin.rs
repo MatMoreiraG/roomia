@@ -154,7 +154,12 @@ fn is_empty(folder: &File) -> Result<bool> {
 #[cfg(unix)]
 fn empty_folder(cache: &Path) -> Result<File> {
     let path = cache.join(FOLDER);
-    let context = || format!("could not prepare {}: expected folders, not a link", path.display());
+    let context = || {
+        format!(
+            "could not prepare {}: expected folders, not a link",
+            path.display()
+        )
+    };
     let root = if cache.is_absolute() { "/" } else { "." };
     let mut parent =
         roomia_platform::fs::open_dir_nofollow(Path::new(root)).with_context(context)?;
@@ -173,7 +178,11 @@ fn empty_folder(cache: &Path) -> Result<File> {
         renameat(&parent, name, &parent, aside.as_str()).with_context(context)?;
         mkdirat(&parent, name, Mode::from_bits_truncate(0o700)).with_context(context)?;
         folder = open_child(&parent, name).with_context(context)?;
-        ensure!(is_empty(&folder).with_context(context)?, "{} is not empty", path.display());
+        ensure!(
+            is_empty(&folder).with_context(context)?,
+            "{} is not empty",
+            path.display()
+        );
     }
     if let Some(private) = roomia_platform::fs::private_dir_permissions() {
         folder.set_permissions(private).with_context(context)?;

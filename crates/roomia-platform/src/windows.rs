@@ -821,9 +821,8 @@ pub(crate) fn load() -> crate::load::Load {
     // SAFETY: the handle is this process and every out pointer is a live FILETIME.
     let timed = unsafe { GetProcessTimes(process, created, exited, kernel, user) } != 0;
     // A FILETIME span counts 100 ns steps.
-    let ticks = |time: &FILETIME| {
-        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
-    };
+    let ticks =
+        |time: &FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
     let cpu_time = timed.then(|| Duration::from_nanos((ticks(kernel) + ticks(user)) * 100));
 
     // SAFETY: all-zero counters are valid.

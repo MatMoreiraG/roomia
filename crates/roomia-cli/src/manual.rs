@@ -239,18 +239,7 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         .as_ref()
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
-    let quota_unanswered = general
-        .as_ref()
-        .map(|file| file.settings().approvals.quota_ask)
-        .unwrap_or_default();
-    let quota_policy = match quota_unanswered {
-        roomia_core::settings::ApprovalTimeout::Allow => {
-            "At an ask level the call waits up to 60 s for the user's approval, in the Roomia app or with `roomia approvals` in the user's own terminal (never yours); a denial refuses it (do not repeat it, choose another agent or account) and no answer approves it. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
-        }
-        roomia_core::settings::ApprovalTimeout::Deny => {
-            "At an ask level the call waits up to 60 s for the user's approval, in the Roomia app or with `roomia approvals` in the user's own terminal (never yours); if the user denies it or nobody answers, it is refused: do not repeat it, choose another agent or account. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
-        }
-    };
+    let quota_policy = "At an ask level a standing policy for this account decides, or the user has 60 s to answer in the leader terminal, the Roomia app or another terminal with `roomia approvals answer`. A denial or silence refuses the call. At the cap Roomia refuses or stops calls. Run roomia limits for effective levels.";
     let model = settings.default_model(agent.account_name(), &call_defaults);
     let providers = (agent.adapter() == Agent::Opencode).then(|| {
         let mut config = Config::default();

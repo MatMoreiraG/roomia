@@ -21,8 +21,8 @@ use roomia_core::{
     room::Room,
     route::{ConversationOnLimit, Settings, Tier, infer_tier},
     settings::{
-        AboveDefault, AboveModes, ApprovalTimeout, CallDefault, Settings as GeneralSettings,
-        SettingsFile,
+        AboveDefault, AboveModes, ApprovalTimeout, Approvals, CallDefault,
+        Settings as GeneralSettings, SettingsFile,
     },
     worker_folders::{self, WorkerCall},
     workspace::{self, LeftoverState},
@@ -212,8 +212,14 @@ fn lighter_role_note<'a>(
     ))
 }
 
+pub(crate) type ApprovalPrompt<'a> =
+    dyn Fn(&Room, &call_approval::Request) -> Result<call_approval::State> + 'a;
+
 #[derive(Default)]
-pub struct Options {
+pub struct Options<'a> {
+    /// Only a leader's MCP connection can supply an inline human prompt.
+    pub approval_prompt: Option<&'a ApprovalPrompt<'a>>,
+    pub approvals: Approvals,
     pub model: Option<String>,
     pub model_reason: Option<String>,
     /// Why a role above the agent's highest role is needed; required for that approval.
@@ -387,7 +393,7 @@ impl ShellNote {
 fn shell_role<'a>(
     settings: &Settings,
     roles: &roles::Policy,
-    options: &'a Options,
+    options: &'a Options<'_>,
     agent: &str,
     adapter: &str,
 ) -> (ShellNote, Option<&'a str>) {
@@ -404,7 +410,7 @@ fn shell_role<'a>(
 
 /// The expected_shell rule for one agent of the call. `granted` is the role the call would get:
 /// the one it names, or the agent's default. Intern and junior calls ignore the rule.
-fn shell_rule(options: &Options, agent: &str, adapter: &str, granted: Role) -> ShellNote {
+fn shell_rule(options: &Options<'_>, agent: &str, adapter: &str, granted: Role) -> ShellNote {
     if !options.shell_rule
         || granted != Role::Operator
         || !options.expected_shell.is_empty()
@@ -661,7 +667,7 @@ fn apply_preset(
     config: &mut Config,
     instance: &Instance,
     settings: &Settings,
-    options: &Options,
+    options: &Options<'_>,
 ) -> Option<Effort> {
     let preset = options.preset?;
     let explicit = PresetOverrides {
@@ -740,7 +746,7 @@ fn unavailable_rows_note(config: &Config) -> Option<String> {
 pub fn config(
     agent: &str,
     account: &str,
-    options: &Options,
+    options: &Options<'_>,
     settings: &Settings,
     policy: &RoomPolicy,
     call_defaults: &std::collections::BTreeMap<String, roomia_core::settings::CallDefault>,
@@ -794,12 +800,17 @@ pub fn config(
     (config, mode)
 }
 
-pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result<Value> {
+pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Result<Value> {
     let settings = Settings::load(room.path())?;
     // The user may call an account by the name it chose; history and settings use the id.
     let names = roomia_core::names::Names::load();
     let name = instances::id(&settings, &names, name);
     let cx = CallContext::load(room, settings, name, task, &options)?;
+    options.approvals = cx
+        .settings_file
+        .as_ref()
+        .map(|file| file.settings().approvals.clone())
+        .unwrap_or_default();
     options.expected_shell = roomia_core::expected_shell::clean_patterns(&options.expected_shell)?;
     options.shell_free = options
         .shell_free
@@ -833,15 +844,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             if let Some(limited) = cx.jobs.conversation_limit_reached(&selector)?
                 && limited.conversation.on_limit == ConversationOnLimit::Ask
             {
-                let timeout = cx
-                    .settings_file
-                    .as_ref()
-                    .map_or(ApprovalTimeout::Deny, |file| {
-                        file.settings()
-                            .approvals
-                            .timeout(call_approval::Kind::ConversationLimit)
-                    });
-                approve_conversation_limit(room, &limited, task, &options, timeout)?;
+                approve_conversation_limit(room, &limited, task, &options)?;
                 // The original limit is the agent's `conversation_round_trips`.
                 let by = cx.settings.conversation_round_trips(&limited.agent);
                 cx.jobs.raise_conversation_limit(&selector, by)?;
@@ -988,7 +991,7 @@ impl<'a> CallContext<'a> {
         mut settings: Settings,
         name: &str,
         task: &'a str,
-        options: &Options,
+        options: &Options<'_>,
     ) -> Result<Self> {
         let policy = RoomPolicy::load(room.path())?;
         let test_request = policy
@@ -1104,7 +1107,7 @@ fn choose_agents(cx: &CallContext, name: &str, options: &mut Options) -> Result<
 fn check_card_reads(
     cx: &CallContext,
     agents: &[Instance],
-    options: &Options,
+    options: &Options<'_>,
 ) -> Result<Option<String>> {
     let CallContext {
         room,
@@ -1314,7 +1317,7 @@ fn refused_above(
 fn plan_attempts(
     cx: &CallContext,
     agents: &[Instance],
-    options: &Options,
+    options: &Options<'_>,
     budgets: &Budgets,
     quota_mode: roomia_core::view::Mode,
     dry: &mut Option<DryRun>,
@@ -1542,19 +1545,10 @@ fn plan_attempts(
                 let forecast = forecast.for_dispatch(config.override_quota_prediction);
                 config.quota_approved = match dry.as_mut() {
                     Some(dry) => {
-                        dry_ask(dry, instance, &quota, forecast, now, options);
+                        dry_ask(dry, instance, &quota, forecast, now, options)?;
                         false
                     }
-                    None => approve_at_ask(
-                        room,
-                        instance,
-                        &quota,
-                        forecast,
-                        now,
-                        task,
-                        options,
-                        general.approvals.timeout(call_approval::Kind::QuotaAsk),
-                    )?,
+                    None => approve_at_ask(room, instance, &quota, forecast, now, task, options)?,
                 };
             }
             add_quota_warnings(&mut quota_warnings, index, &quota, forecast, now, options);
@@ -1574,7 +1568,6 @@ fn plan_attempts(
                     task,
                     options,
                     dry.as_mut(),
-                    general.approvals.timeout(call_approval::Kind::Role),
                 )?;
             }
             config.role_approved = true;
@@ -1582,28 +1575,12 @@ fn plan_attempts(
         if let Some(above) = &effort_above
             && needs_card(modes.effort, options.effort_reason.as_deref())
         {
-            approve_effort(
-                room,
-                instance,
-                above,
-                task,
-                options,
-                dry.as_mut(),
-                general.approvals.timeout(call_approval::Kind::Effort),
-            )?;
+            approve_effort(room, instance, above, task, options, dry.as_mut())?;
         }
         if let Some(above) = &caps_above
             && needs_card(modes.caps, options.caps_reason.as_deref())
         {
-            approve_caps(
-                room,
-                instance,
-                above,
-                task,
-                options,
-                dry.as_mut(),
-                general.approvals.timeout(call_approval::Kind::Caps),
-            )?;
+            approve_caps(room, instance, above, task, options, dry.as_mut())?;
         }
         // The reasons that took the call above a default are kept with the job.
         if index == 0 {
@@ -1622,16 +1599,7 @@ fn plan_attempts(
             && let Some(reason) = model_reason.as_deref()
             && !(modes.model == AboveDefault::Reason && diff.default_model.is_some())
         {
-            approve_call_default(
-                room,
-                instance,
-                diff,
-                reason,
-                task,
-                options,
-                dry.as_mut(),
-                general.approvals.timeout(call_approval::Kind::CallDefault),
-            )?;
+            approve_call_default(room, instance, diff, reason, task, options, dry.as_mut())?;
         }
         if let Some(warning) = budgets.warning(instance.account_name())
             && !quota_warnings.iter().any(|existing| existing == warning)
@@ -1682,7 +1650,7 @@ fn authorize_attempt(
     instance: &Instance,
     index: usize,
     config: &mut Config,
-    options: &Options,
+    options: &Options<'_>,
     requested_role: Option<&str>,
     dry: &mut Option<DryRun>,
 ) -> Result<Option<(Option<String>, Option<roles::Grant>)>> {
@@ -1890,7 +1858,7 @@ fn add_quota_warnings(
     quota: &Quota,
     forecast: QuotaForecast,
     now: DateTime<Utc>,
-    options: &Options,
+    options: &Options<'_>,
 ) {
     quota_warnings.extend(
         quota
@@ -1922,7 +1890,7 @@ fn run_preflight(
     cx: &CallContext,
     agents: &[Instance],
     planned: &PlannedAttempts,
-    options: &Options,
+    options: &Options<'_>,
     dry: &mut Option<DryRun>,
 ) -> Result<(Vec<crate::preflight::Check>, bool)> {
     let CallContext {
@@ -2024,7 +1992,7 @@ fn collect_notices(
     cx: &CallContext,
     agents: &[Instance],
     attempts: &[Attempt],
-    options: &Options,
+    options: &Options<'_>,
     dry_run: bool,
     mut background: bool,
     total: Duration,
@@ -2160,7 +2128,7 @@ fn collect_notices(
 
 /// What the receipt says about the values the call took from the account's `call_defaults`
 /// because it passed no `model` or `effort`: "model and effort inherited from call_defaults".
-fn inherited_defaults(cx: &CallContext, options: &Options, first: &Attempt) -> Option<String> {
+fn inherited_defaults(cx: &CallContext, options: &Options<'_>, first: &Attempt) -> Option<String> {
     let fallback;
     let general = match &cx.settings_file {
         Some(file) => file.settings(),
@@ -2209,7 +2177,7 @@ fn start_job(
     cx: &CallContext,
     attempts: Vec<Attempt>,
     first_name: &str,
-    options: Options,
+    options: Options<'_>,
     shell: ShellNote,
     above_reasons: BTreeMap<String, String>,
     background: bool,
@@ -2434,12 +2402,54 @@ fn wait_submitted(jobs: &Jobs, started: &Value, shown: &[String]) -> Result<Valu
     anyhow::bail!("{}", finished["error"].as_str().unwrap_or("failed"))
 }
 
-/// At a quota ask level the leader's call files an approval request for the app and waits up to
-/// 60 s for the answer (`call_approval`). Returns whether the user approved it; with no answer
-/// the `approvals.quota_ask` setting decides (`timeout`). The cap is checked first and never
-/// asked about: an explicit call at its cap was already refused, and an auto pick at its cap is
-/// left to dispatch, which moves on. A denial refuses the call; no other agent is tried in its
-/// place.
+/// A standing decision applies only to an attended call that passed the ordinary gates.
+fn settled(
+    options: &Options<'_>,
+    account: &str,
+    kind: call_approval::Kind,
+    dry: Option<&mut DryRun>,
+) -> Result<bool> {
+    match options.approvals.policy(account, kind) {
+        None => Ok(false),
+        Some(ApprovalTimeout::Allow) => Ok(true),
+        Some(ApprovalTimeout::Deny) => {
+            let error = anyhow::anyhow!(
+                "The user's {} policy for {account} denies this call.",
+                kind.name()
+            );
+            if let Some(dry) = dry {
+                dry.refuse(&error);
+                return Ok(true);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn wait_for_approval(
+    room: &Room,
+    request: &call_approval::Request,
+    options: &Options<'_>,
+) -> Result<()> {
+    let state = match options.approval_prompt {
+        Some(prompt) => prompt(room, request)?,
+        None => call_approval::wait(room.path(), request)?,
+    };
+    if let Some(refused) = call_approval::refusal(request, state, ApprovalTimeout::Deny) {
+        if state == call_approval::State::Expired {
+            anyhow::bail!(
+                "{refused} For a new request, the user can run `roomia --room {} approvals answer ID approve`                  (or `deny`) in another terminal while it is pending. To decide automatically,                  use `roomia approvals policy {} {} allow` or `deny`.",
+                crate::shell_quote(&room.path().to_string_lossy()),
+                crate::shell_quote(&request.account),
+                request.kind.name()
+            );
+        }
+        return Err(refused.into());
+    }
+    Ok(())
+}
+
+/// The quota cap is checked before the ask level and stays a hard stop.
 /// What [`approve_at_ask`] would do, for a dry run: the approval it would wait for, or the
 /// refusal of an unattended call. Asks nothing.
 fn dry_ask(
@@ -2448,12 +2458,20 @@ fn dry_ask(
     quota: &Quota,
     forecast: QuotaForecast,
     now: DateTime<Utc>,
-    options: &Options,
-) {
+    options: &Options<'_>,
+) -> Result<()> {
     let Ok(Some(ask)) = quota.check_gate(forecast, now) else {
-        return;
+        return Ok(());
     };
     if options.interactive {
+        if settled(
+            options,
+            instance.account_name(),
+            call_approval::Kind::QuotaAsk,
+            Some(dry),
+        )? {
+            return Ok(());
+        }
         dry.asks.push(format!(
             "{} is at its quota ask level ({}): the call would wait up to {} s for approval in \
              the Roomia app",
@@ -2467,6 +2485,7 @@ fn dry_ask(
             call_approval::unattended(instance.name(), &ask.details)
         ));
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2477,8 +2496,7 @@ fn approve_at_ask(
     forecast: QuotaForecast,
     now: DateTime<Utc>,
     task: &str,
-    options: &Options,
-    timeout: ApprovalTimeout,
+    options: &Options<'_>,
 ) -> Result<bool> {
     let Ok(Some(ask)) = quota.check_gate(forecast, now) else {
         return Ok(false);
@@ -2488,6 +2506,14 @@ fn approve_at_ask(
         "{}",
         call_approval::unattended(instance.name(), &ask.details)
     );
+    if settled(
+        options,
+        instance.account_name(),
+        call_approval::Kind::QuotaAsk,
+        None,
+    )? {
+        return Ok(true);
+    }
     let request = call_approval::file(
         room.path(),
         call_approval::New {
@@ -2510,11 +2536,8 @@ fn approve_at_ask(
             answer_hint(room, &request)
         );
     }
-    let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state, timeout) {
-        Some(refused) => Err(refused.into()),
-        None => Ok(true),
-    }
+    wait_for_approval(room, &request, options)?;
+    Ok(true)
 }
 
 /// Where the user answers a filed request, printed while its call waits. The command names the
@@ -2522,7 +2545,7 @@ fn approve_at_ask(
 fn answer_hint(room: &Room, request: &call_approval::Request) -> String {
     format!(
         "The user answers in the Roomia app, or in another terminal with `roomia --room {} \
-         approvals approve {id}` (or `deny {id}`).",
+         approvals answer {id} approve` (or `deny`).",
         crate::shell_quote(&room.path().to_string_lossy()),
         id = request.id
     )
@@ -2547,9 +2570,8 @@ fn approve_reasoned_card(
     agent: &str,
     account: &str,
     task: &str,
-    options: &Options,
+    options: &Options<'_>,
     dry: Option<&mut DryRun>,
-    timeout: ApprovalTimeout,
     card: ReasonedCard<'_>,
 ) -> Result<()> {
     let reason = card.raw_reason.and_then(clean_model_reason);
@@ -2557,7 +2579,9 @@ fn approve_reasoned_card(
         if options.interactive && reason.is_none() {
             dry.refuse(&anyhow::anyhow!("{}", card.missing_reason));
         } else if options.interactive {
-            dry.asks.push(card.dry_ask);
+            if !settled(options, account, card.kind, Some(dry))? {
+                dry.asks.push(card.dry_ask);
+            }
         } else {
             dry.refuse(&anyhow::anyhow!("{}", card.unattended));
         }
@@ -2569,6 +2593,9 @@ fn approve_reasoned_card(
     let Some(reason) = reason else {
         anyhow::bail!("{}", card.missing_reason);
     };
+    if settled(options, account, card.kind, None)? {
+        return Ok(());
+    }
     let request = call_approval::file(
         room.path(),
         call_approval::New {
@@ -2585,17 +2612,10 @@ fn approve_reasoned_card(
     if !options.mcp {
         eprintln!("{} {}", card.waiting_note, answer_hint(room, &request));
     }
-    let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state, timeout) {
-        Some(refused) => Err(refused.into()),
-        None => Ok(()),
-    }
+    wait_for_approval(room, &request, options)
 }
 
-/// A role above the agent's highest role starts only after the user approved it in the app
-/// (#98): the leader's call files a request and waits up to 60 s, as at a quota ask level. A
-/// denial refuses the call and no answer follows the `approvals.role` setting (`timeout`);
-/// roomia never tries another role or agent in its place.
+/// A role above the ceiling needs a reason and a decision.
 #[allow(clippy::too_many_arguments)]
 fn approve_role(
     room: &Room,
@@ -2603,9 +2623,8 @@ fn approve_role(
     role: roles::Role,
     ceiling: roles::Role,
     task: &str,
-    options: &Options,
+    options: &Options<'_>,
     dry: Option<&mut DryRun>,
-    timeout: ApprovalTimeout,
 ) -> Result<()> {
     let agent = instance.name();
     let detail = format!("above {agent}'s highest role, {ceiling}");
@@ -2617,7 +2636,6 @@ fn approve_role(
         task,
         options,
         dry,
-        timeout,
         ReasonedCard {
             kind: call_approval::Kind::Role,
             role: Some(role.name()),
@@ -2641,21 +2659,15 @@ fn approve_role(
         },
     )
 }
-
-/// An effort above the account's default effort starts only after the user approved it in the
-/// app, as for a role above the highest one: the leader's call files a request and waits up to
-/// 60 s. A denial refuses the call and no answer follows the `approvals.call_default` setting
-/// (`timeout`, `allow` by default, as for the model card). Without an `effort_reason`, or with no one waiting on
-/// the call, it is refused before any spend, dry runs included. Roomia never lowers the effort
+/// An effort above the account default needs a reason and a decision.
 /// by itself: the leader decides.
 fn approve_effort(
     room: &Room,
     instance: &Instance,
     above: &EffortAbove,
     task: &str,
-    options: &Options,
+    options: &Options<'_>,
     dry: Option<&mut DryRun>,
-    timeout: ApprovalTimeout,
 ) -> Result<()> {
     let agent = instance.name();
     let EffortAbove { default, requested } = above;
@@ -2667,7 +2679,6 @@ fn approve_effort(
         task,
         options,
         dry,
-        timeout,
         ReasonedCard {
             kind: call_approval::Kind::Effort,
             detail: above.detail(),
@@ -2692,19 +2703,14 @@ fn approve_effort(
     )
 }
 
-/// A timeout longer than the role's default time limit starts only after the user approved it in
-/// the app (#218), the same way `effort_reason` works: the leader's call files a `Kind::Caps`
-/// request and waits up to 60 s. A denial refuses the call and no answer follows
-/// `approvals.call_default` (`timeout`, `allow` by default). Without a `caps_reason`, or with no
-/// one waiting on the call, it is refused before any spend, dry runs included.
+/// A longer timeout needs a reason and a decision.
 fn approve_caps(
     room: &Room,
     instance: &Instance,
     above: &CapsAbove,
     task: &str,
-    options: &Options,
+    options: &Options<'_>,
     dry: Option<&mut DryRun>,
-    timeout: ApprovalTimeout,
 ) -> Result<()> {
     let agent = instance.name();
     let role = &above.role;
@@ -2718,7 +2724,6 @@ fn approve_caps(
         task,
         options,
         dry,
-        timeout,
         ReasonedCard {
             kind: call_approval::Kind::Caps,
             detail: above.detail(),
@@ -2743,18 +2748,12 @@ fn approve_caps(
     )
 }
 
-/// A follow-up turn past its conversation's round-trip limit starts only after the user approved it
-/// in the app (#249), the same way `caps_reason` works: the leader's call files a
-/// `Kind::ConversationLimit` request with its `conversation_reason` and waits up to 60 s. A denial
-/// refuses the turn and the conversation stays open at its limit; no answer follows
-/// `approvals.conversation` (`timeout`, `deny` by default). Without a `conversation_reason`, or
-/// with no one waiting on the call, the turn is refused before the agent runs.
+/// Refusal leaves the conversation open at its limit.
 fn approve_conversation_limit(
     room: &Room,
     limited: &jobs::LimitedConversation,
     task: &str,
-    options: &Options,
-    timeout: ApprovalTimeout,
+    options: &Options<'_>,
 ) -> Result<()> {
     let agent = limited.agent.as_str();
     let limit = limited.conversation.limit;
@@ -2767,7 +2766,6 @@ fn approve_conversation_limit(
         task,
         options,
         None,
-        timeout,
         ReasonedCard {
             kind: call_approval::Kind::ConversationLimit,
             detail: format!("turn {turn}, limit {limit} round trips"),
@@ -2792,9 +2790,7 @@ fn approve_conversation_limit(
     )
 }
 
-/// An Ask override of an account's `call_defaults` with a `model_reason` opens an approval card in the
-/// app for up to 60 s. No answer follows the `approvals.call_default` setting (`timeout`,
-/// `allow` by default); an explicit denial cancels the call.
+/// A model or lower effort override in Ask mode needs a decision.
 #[allow(clippy::too_many_arguments)]
 fn approve_call_default(
     room: &Room,
@@ -2802,19 +2798,23 @@ fn approve_call_default(
     diff: &CallDefaultDiff,
     model_reason: &str,
     task: &str,
-    options: &Options,
-    dry: Option<&mut DryRun>,
-    timeout: ApprovalTimeout,
+    options: &Options<'_>,
+    mut dry: Option<&mut DryRun>,
 ) -> Result<()> {
     if !options.interactive {
         return Ok(());
     }
     let detail = diff.detail();
     let wait = options.call_default_wait.unwrap_or(call_approval::WAIT);
-    let unanswered = match timeout {
-        ApprovalTimeout::Allow => "approved if unanswered",
-        ApprovalTimeout::Deny => "refused if unanswered",
-    };
+    if settled(
+        options,
+        instance.account_name(),
+        call_approval::Kind::CallDefault,
+        dry.as_deref_mut(),
+    )? {
+        return Ok(());
+    }
+    let unanswered = "refused if unanswered";
     if let Some(dry) = dry {
         dry.asks.push(format!(
             "{} overrides {}'s call_defaults ({detail}): the call would open an approval card \
@@ -2849,11 +2849,7 @@ fn approve_call_default(
             answer_hint(room, &request)
         );
     }
-    let state = call_approval::wait(room.path(), &request)?;
-    match call_approval::refusal(&request, state, timeout) {
-        Some(refused) => Err(refused.into()),
-        None => Ok(()),
-    }
+    wait_for_approval(room, &request, options)
 }
 
 /// Whether the call would run in its own Git checkout: the room or call turns worktrees on and
@@ -3909,7 +3905,7 @@ reply_lines = 6
     fn mcp_calls_run_in_the_background_unless_a_mode_is_set() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let empty_defaults = std::collections::BTreeMap::new();
-        let mode_for = |options: &Options| -> Result<Mode> {
+        let mode_for = |options: &Options<'_>| -> Result<Mode> {
             let (_, mode) = config(
                 "codex",
                 "codex",
@@ -3951,7 +3947,7 @@ reply_lines = 6
     }
 
     #[test]
-    fn call_default_approval_auto_approves_on_timeout_and_refuses_on_deny() -> Result<()> {
+    fn call_default_approval_refuses_on_timeout_and_on_deny() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
@@ -3976,7 +3972,7 @@ reply_lines = 6
             format!("{err:#}"),
             "codex defaults to sonnet in call_defaults. To call opus, add a model_reason with one or two lines explaining why this model is needed."
         );
-        // Accepted with model_reason: approved automatically on short test timeout.
+        // A reason opens the card. Silence refuses the call.
         let diff = roomia_core::call_policy::check_call_default(
             instance.account_name(),
             Some(&default),
@@ -3990,7 +3986,7 @@ reply_lines = 6
             call_default_wait: Some(chrono::TimeDelta::milliseconds(80)),
             ..Options::default()
         };
-        approve_call_default(
+        let unanswered = approve_call_default(
             &room,
             &instance,
             &diff,
@@ -3998,8 +3994,10 @@ reply_lines = 6
             "Design the scheduler",
             &short_options,
             None,
-            ApprovalTimeout::Allow,
-        )?;
+        )
+        .unwrap_err();
+        assert!(unanswered.to_string().contains("roomia approvals policy"));
+        assert!(unanswered.to_string().contains("approvals answer"));
         // Explicit deny cancels the call.
         let room_path = room.path().to_owned();
         let denier = std::thread::spawn(move || {
@@ -4033,7 +4031,6 @@ reply_lines = 6
             "Design the scheduler",
             &deny_options,
             None,
-            ApprovalTimeout::Allow,
         )
         .unwrap_err();
         denier.join().unwrap();
@@ -4090,7 +4087,7 @@ reply_lines = 6
         let attended = options(true, None);
         let reasoned = options(true, reason);
         let unattended = options(false, reason);
-        let approve = |options: &Options, dry: Option<&mut DryRun>| {
+        let approve = |options: &Options<'_>, dry: Option<&mut DryRun>| {
             approve_effort(
                 &room,
                 &instance,
@@ -4098,7 +4095,6 @@ reply_lines = 6
                 "Design the scheduler",
                 options,
                 dry,
-                ApprovalTimeout::Deny,
             )
         };
 
@@ -4152,7 +4148,7 @@ reply_lines = 6
         let attended = options(true, None);
         let reasoned = options(true, reason);
         let unattended = options(false, reason);
-        let approve = |options: &Options, dry: Option<&mut DryRun>| {
+        let approve = |options: &Options<'_>, dry: Option<&mut DryRun>| {
             approve_caps(
                 &room,
                 &instance,
@@ -4160,7 +4156,6 @@ reply_lines = 6
                 "Inspect the state log",
                 options,
                 dry,
-                ApprovalTimeout::Allow,
             )
         };
 
@@ -4191,7 +4186,7 @@ reply_lines = 6
         Ok(())
     }
 
-    fn shell_call(role: Option<&str>, expected: &[&str], free: Option<&str>) -> Options {
+    fn shell_call(role: Option<&str>, expected: &[&str], free: Option<&str>) -> Options<'static> {
         Options {
             role: role.map(str::to_owned),
             expected_shell: expected.iter().map(|item| (*item).to_owned()).collect(),
@@ -4785,7 +4780,7 @@ reply_lines = 6
         )?;
         let cx = test_call_context(&room, settings, settings_file)?;
         let agents = [instance];
-        let run_dry = |options: &Options| -> Result<Value> {
+        let run_dry = |options: &Options<'_>| -> Result<Value> {
             let mut dry = Some(DryRun::default());
             let planned = plan_attempts(
                 &cx,

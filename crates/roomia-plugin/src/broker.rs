@@ -1680,7 +1680,10 @@ mod tests {
 
         let marker = dir.path().join("started");
         let mut command = Command::new("/bin/sh");
-        command.arg("-c").arg("touch started").current_dir(dir.path());
+        command
+            .arg("-c")
+            .arg("touch started")
+            .current_dir(dir.path());
         let error = spawn_runtime(&mut broker.common, &mut command, |_| {
             Ok(Some(revoked_index(dir.path())))
         })
