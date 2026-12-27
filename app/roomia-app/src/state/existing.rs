@@ -265,7 +265,7 @@ fn filter_leftovers_with_job_processes(
             split.jobs.push(leftover);
         } else if is_never_leftover(&leftover.name, command_line) {
             continue;
-        } else if leftover.name.ends_with(" (deleted)") {
+        } else if is_idle_replaced_roomia(&leftover.name, command_line) {
             split.replaced.push(leftover);
         } else {
             split.remaining.push(leftover);
@@ -307,8 +307,8 @@ fn job_worktree_dirs(room: &Path) -> Vec<PathBuf> {
 }
 
 /// Processes that are never the old leader's leftovers: the app itself, a roomia MCP server, and
-/// cargo or rustc builds started from the old session. Replaced binaries (`... (deleted)`) are
-/// grouped apart by the caller.
+/// cargo or rustc builds started from the old session. A replaced binary (`... (deleted)`) is
+/// recognised by the same names.
 fn is_never_leftover(name: &str, command_line: &[OsString]) -> bool {
     let name = name.strip_suffix(" (deleted)").unwrap_or(name);
     let is_roomia = command_line
@@ -321,6 +321,16 @@ fn is_never_leftover(name: &str, command_line: &[OsString]) -> bool {
                 .iter()
                 .skip(1)
                 .any(|argument| argument == "mcp"))
+}
+
+/// A roomia whose binary an install replaced and that runs no agent. A replaced `call`, `worker`
+/// or `lead` can still write to the room, and so can any other replaced program.
+fn is_idle_replaced_roomia(name: &str, command_line: &[OsString]) -> bool {
+    name == "roomia (deleted)"
+        && !command_line
+            .iter()
+            .skip(1)
+            .any(|argument| argument == "call" || argument == "worker" || argument == "lead")
 }
 
 fn is_job_runner(command_line: &[OsString]) -> bool {
@@ -596,6 +606,29 @@ mod tests {
         );
         assert_eq!(split.remaining, vec![leftover(301, "claude")]);
         assert_eq!(split.replaced, vec![leftover(300, "roomia (deleted)")]);
+    }
+
+    #[test]
+    fn a_replaced_binary_that_can_still_write_blocks() {
+        let details = [
+            job_process(300, &["/usr/bin/roomia", "--room", "/r", "call", "codex"], None),
+            job_process(301, &["/usr/bin/roomia", "worker"], None),
+        ];
+        let leftovers = vec![
+            leftover(300, "roomia (deleted)"),
+            leftover(301, "roomia (deleted)"),
+            leftover(302, "claude (deleted)"),
+        ];
+        let split = filter_leftovers_with_job_processes(
+            100,
+            &[],
+            &[fake_process(100, 1)],
+            &details,
+            &[],
+            leftovers.clone(),
+        );
+        assert_eq!(split.remaining, leftovers);
+        assert!(split.replaced.is_empty());
     }
 
     #[test]
