@@ -1215,8 +1215,9 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   - `Vault::claims_at(file, line)` (`roomia vault claim at FILE:LINE`) checks every claim and
     returns those whose lines are there now, including lines found moved or in another symbol.
     Lines not found for certain lead to no claim.
-  - `Vault::select_facts(checkout, task, paths)` (`vault/select.rs`, slice 3.2; nothing calls it
-    yet) picks the facts of one call: claims checked in `checkout`, only current ones, served by a
+  - `Vault::select_facts(checkout, task, paths)` (`vault/select.rs`, slice 3.2; `adapter.rs` adds
+    its text to every called agent's prompt except conflict resolution, with the job's declared
+    paths and own checkout; a failure only warns on the job) picks the facts of one call: claims checked in `checkout`, only current ones, served by a
     path the task or `paths` names or by an item the task names (plain words need backticks).
     Named item first, then file, file name, folder, newest, id; at most 480 tokens
     (`contract::prompt_tokens`), header included; empty when nothing matches. No wiki, no model.
