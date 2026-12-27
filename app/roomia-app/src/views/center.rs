@@ -50,7 +50,10 @@ use crate::{
 };
 
 mod words {
+    use roomia_core::leaders::{WakeClass, wake_class};
     use roomia_i18n::t;
+
+    use crate::state::wake::DeliveryStage;
 
     pub fn remove_from_layout() -> &'static str {
         t("center.remove_from_layout", "Remove from layout")
@@ -178,6 +181,48 @@ mod words {
             "Mail is waiting and the leader could not be woken: {reason}",
         )
         .replace("{reason}", reason)
+    }
+    /// Tooltip of the leader's status line: how this leader is woken and how far the newest
+    /// wake got. Only Codex and OpenCode wakes are sent, and so tracked, by the app.
+    pub fn wake_tip(program: &str, unavailable: bool, delivery: Option<DeliveryStage>) -> String {
+        let (mechanism, tracked) = match (program, wake_class(program)) {
+            _ if unavailable => (t("center.wake_via_none", "none"), false),
+            ("codex", _) => (t("center.wake_via_codex", "codex queue"), true),
+            ("opencode", _) => (t("center.wake_via_opencode", "OpenCode server"), true),
+            ("claude", _) => (
+                t("center.wake_via_claude", "Claude Code job channel, if enabled"),
+                false,
+            ),
+            (_, WakeClass::Recurring) => (
+                t("center.wake_via_shell", "the leader’s background mail wait"),
+                false,
+            ),
+            (_, WakeClass::CompletionBased) => (
+                t("center.wake_via_subagent", "the leader’s background subagent"),
+                false,
+            ),
+            _ => (t("center.wake_via_none", "none"), false),
+        };
+        if !tracked {
+            return t(
+                "center.wake_tip_untracked",
+                "Wake: {mechanism}. The app does not track its delivery.",
+            )
+            .replace("{mechanism}", mechanism);
+        }
+        let state = match delivery {
+            None => t("center.wake_delivery_none", "nothing sent yet"),
+            Some(DeliveryStage::Queued) => t("center.wake_delivery_queued", "queued, not sent"),
+            Some(DeliveryStage::Requested) => {
+                t("center.wake_delivery_requested", "requested, not confirmed")
+            }
+            Some(DeliveryStage::Confirmed) => t("center.wake_delivery_confirmed", "confirmed"),
+            Some(DeliveryStage::Consumed) => t("center.wake_delivery_consumed", "consumed"),
+            Some(DeliveryStage::Failed) => t("center.wake_delivery_failed", "failed"),
+        };
+        t("center.wake_tip", "Wake: {mechanism}. Last delivery: {state}.")
+            .replace("{mechanism}", mechanism)
+            .replace("{state}", state)
     }
     pub fn leader_exit(exit: &str) -> String {
         t("center.leader_exit", "leader {exit}").replace("{exit}", exit)
@@ -2029,8 +2074,23 @@ impl RoomiaApp {
             .child(leader_control)
             .map(|el| {
                 if let Some(pane) = terminal.filter(|pane| pane.live()) {
-                    el.child(leader_status(&theme, pane.status.as_ref()))
-                        .when(pane.wake_pending, |el| {
+                    let wake_tip = words::wake_tip(
+                        &pane.program,
+                        pane.wake_unavailable.is_some(),
+                        pane.wake_delivery,
+                    );
+                    let wake_id = format!("wake-state-{}", selected.display());
+                    el.child(
+                        leader_status(&theme, pane.status.as_ref())
+                            .id(SharedString::from(wake_id))
+                            .tooltip(wrapped_tip(
+                                wake_tip.into(),
+                                theme.clone(),
+                                self.fonts.ui.clone(),
+                                s.chair_tooltip_width,
+                            )),
+                    )
+                    .when(pane.wake_pending, |el| {
                             el.child(pill(
                                 &theme,
                                 words::wake_pending(),
@@ -3504,7 +3564,35 @@ fn usage_colour(theme: &Theme, usage: Usage) -> Color {
 mod pane_tests {
     use super::{
         DropEdge, Split, chairs_meta, pane_close_choices, pane_close_warning, pixel_delta_to_ratio,
+        words,
     };
+    use crate::state::wake::DeliveryStage;
+
+    #[test]
+    fn wake_tip_names_the_mechanism_and_only_the_states_the_app_tracks() {
+        assert_eq!(
+            words::wake_tip("codex", false, None),
+            "Wake: codex queue. Last delivery: nothing sent yet."
+        );
+        for (stage, state) in [
+            (DeliveryStage::Requested, "requested, not confirmed"),
+            (DeliveryStage::Confirmed, "confirmed"),
+            (DeliveryStage::Consumed, "consumed"),
+        ] {
+            assert_eq!(
+                words::wake_tip("opencode", false, Some(stage)),
+                format!("Wake: OpenCode server. Last delivery: {state}.")
+            );
+        }
+        assert_eq!(
+            words::wake_tip("claude", false, None),
+            "Wake: Claude Code job channel, if enabled. The app does not track its delivery."
+        );
+        assert_eq!(
+            words::wake_tip("opencode", true, None),
+            "Wake: none. The app does not track its delivery."
+        );
+    }
 
     #[test]
     fn chairs_title_names_how_many_chairs_are_testing() {

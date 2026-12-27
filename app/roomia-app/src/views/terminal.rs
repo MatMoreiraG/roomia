@@ -38,7 +38,7 @@ use crate::{
         leader_status::LeaderStatus,
         room::{Leader, RoomDetails},
         settings::ms,
-        wake::BindState,
+        wake::{BindState, DeliveryStage},
     },
     theme::{Color, CursorShape, Theme},
 };
@@ -195,6 +195,8 @@ pub struct LeaderPane {
     pub wake_pending: bool,
     /// Why the wake for the unread mail was given up on; shown until the mail is read.
     pub wake_failure: Option<String>,
+    /// How far the newest wake got, for the status tooltip.
+    pub wake_delivery: Option<DeliveryStage>,
     /// Why this launch cannot be watched at all, such as a private OpenCode server failure.
     pub wake_unavailable: Option<String>,
     pub status_record: Option<StatusRecord>,
@@ -577,6 +579,7 @@ impl RoomiaApp {
                 wake_generation: None,
                 wake_pending,
                 wake_failure: None,
+                wake_delivery: None,
                 wake_unavailable,
                 status_record: Some(status_record),
                 status: None,
@@ -676,12 +679,13 @@ impl RoomiaApp {
         }
     }
 
-    /// Shows on the pane why its wake was given up on, or clears that.
-    pub(super) fn set_wake_failure(
+    /// Shows on the pane why its wake was given up on (or clears that) and how far it got.
+    pub(super) fn set_wake_report(
         &mut self,
         room: &Path,
         pid: u32,
         failure: Option<String>,
+        delivery: Option<DeliveryStage>,
         cx: &mut Context<Self>,
     ) {
         if let Some(pane) = self.leaders.get_mut(room)
@@ -689,6 +693,7 @@ impl RoomiaApp {
             && pane.pid == Some(pid)
         {
             pane.wake_failure = failure;
+            pane.wake_delivery = delivery;
             cx.notify();
         }
     }
