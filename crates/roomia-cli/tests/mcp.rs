@@ -3937,7 +3937,8 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     assert!(description.contains("gemini_handoff"));
     assert!(description.contains(test_rule));
     let message = content(&replies[5]);
-    let paste = message.strip_prefix("Open agy and paste: ").unwrap();
+    // An installed clipboard tool may fail here (no display), and the reply says so.
+    let (_, paste) = message.split_once("paste: ").unwrap();
     assert!(!paste.contains('\n'));
     // Only where no installed wl-copy comes before the fixture's (and Windows has none).
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);

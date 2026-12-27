@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`desktop`], [`memory`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`desktop`], [`memory`], [`load`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -1429,6 +1429,53 @@ pub mod memory {
     }
 }
 
+/// The load of this process and of the system, for the app's meters.
+pub mod load {
+    use std::time::Duration;
+
+    /// One reading. A field is `None` when it cannot be read.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Load {
+        /// User and kernel CPU time this process has used since it started.
+        pub cpu_time: Option<Duration>,
+        /// Resident memory (the working set on Windows) of this process, in bytes.
+        pub rss_bytes: Option<u64>,
+        /// Physical memory the system can give new work, in bytes.
+        pub available_bytes: Option<u64>,
+        /// The 1-minute load average. Windows has none.
+        pub load_average: Option<f32>,
+    }
+
+    /// Read the load on macOS and Windows. Every field is `None` elsewhere: Linux callers
+    /// read `/proc` themselves.
+    pub fn read() -> Load {
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::load()
+        }
+        #[cfg(windows)]
+        {
+            crate::windows::load()
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            Load::default()
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "macos", windows)))]
+    mod tests {
+        #[test]
+        fn reads_the_cpu_time_and_memory_of_this_process() {
+            let load = super::read();
+            assert!(load.cpu_time.is_some());
+            assert!(load.rss_bytes.is_some_and(|bytes| bytes > 0));
+            assert!(load.available_bytes.is_some_and(|bytes| bytes > 0));
+            assert_eq!(load.load_average.is_some(), cfg!(target_os = "macos"));
+        }
+    }
+}
+
 /// Pseudo-terminals, for driving a full-screen CLI.
 pub mod pty {
     use std::{fs::File, io};
@@ -1455,7 +1502,7 @@ pub mod desktop {
     use std::{
         ffi::OsStr,
         io::{self, Write},
-        process::Stdio,
+        process::{Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
@@ -1472,11 +1519,26 @@ pub mod desktop {
         imp::open(target)
     }
 
+    /// `text` as UTF-16LE after a byte order mark, which is how `clip.exe` takes any
+    /// character whatever the code page.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn utf16_with_bom(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    }
+
     /// Run `program`, write `input` to its stdin and report whether it exited successfully
-    /// within 250 ms.
+    /// within 2 s.
     pub(crate) fn pipe_to(program: &str, args: &[&str], input: &[u8]) -> bool {
-        let Ok(mut child) = crate::programs::named(program)
-            .args(args)
+        let mut command = crate::programs::named(program);
+        command.args(args);
+        pipe_command(command, input)
+    }
+
+    /// [`pipe_to`] for a command that is already set up.
+    pub(crate) fn pipe_command(mut command: Command, input: &[u8]) -> bool {
+        let Ok(mut child) = command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1489,7 +1551,7 @@ pub mod desktop {
             .take()
             .is_some_and(|mut stdin| stdin.write_all(input).is_ok());
         let started = Instant::now();
-        while written && started.elapsed() < Duration::from_millis(250) {
+        while written && started.elapsed() < Duration::from_secs(2) {
             match child.try_wait() {
                 Ok(Some(status)) => return status.success(),
                 Ok(None) => thread::sleep(Duration::from_millis(10)),
@@ -1523,6 +1585,15 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| OsString::from(*value))
         }
+    }
+
+    #[test]
+    fn clipboard_text_for_windows_is_utf16_after_a_byte_order_mark() {
+        assert_eq!(desktop::utf16_with_bom(""), [0xFF, 0xFE]);
+        assert_eq!(
+            desktop::utf16_with_bom("a\u{e9}\u{1F600}"),
+            [0xFF, 0xFE, 0x61, 0, 0xE9, 0, 0x3D, 0xD8, 0x00, 0xDE]
+        );
     }
 
     // Windows paths need a drive, so "/c" there is not the absolute path the rule asks for.

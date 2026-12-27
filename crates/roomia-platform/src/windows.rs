@@ -634,9 +634,53 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
 
 /// `clip.exe` reads UTF-16 with a byte order mark.
 pub(crate) fn copy_text(text: &str) -> bool {
-    let mut bytes = vec![0xFF, 0xFE];
-    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-    crate::desktop::pipe_to("clip", &[], &bytes)
+    crate::desktop::pipe_to("clip", &[], &crate::desktop::utf16_with_bom(text))
+}
+
+// ---- load ----
+
+/// CPU time and working set of this process, and the free physical memory.
+pub(crate) fn load() -> crate::load::Load {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+
+    // SAFETY: the call has no preconditions; the pseudo handle needs no closing.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: all-zero FILETIMEs are valid.
+    let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the handle is this process and every out pointer is a live FILETIME.
+    let timed = unsafe { GetProcessTimes(process, created, exited, kernel, user) } != 0;
+    // A FILETIME span counts 100 ns steps.
+    let ticks = |time: &FILETIME| {
+        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+    };
+    let cpu_time = timed.then(|| Duration::from_nanos((ticks(kernel) + ticks(user)) * 100));
+
+    // SAFETY: all-zero counters are valid.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: `counters` is live and `cb` is its size.
+    let counted = unsafe { K32GetProcessMemoryInfo(process, &mut counters, counters.cb) } != 0;
+
+    // SAFETY: an all-zero status is valid.
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `memory` is live and `dwLength` is its size.
+    let known = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
+
+    crate::load::Load {
+        cpu_time,
+        rss_bytes: counted.then_some(counters.WorkingSetSize as u64),
+        available_bytes: known.then_some(memory.ullAvailPhys),
+        load_average: None,
+    }
 }
 
 pub(crate) fn open(_target: &OsStr) -> io::Result<()> {

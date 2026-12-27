@@ -600,6 +600,16 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
 pub(crate) fn copy_text(text: &str) -> bool {
     use crate::desktop::pipe_to;
 
+    #[cfg(target_os = "macos")]
+    {
+        // pbcopy reads its input in the locale's encoding, and a C or unset locale garbles
+        // anything but ASCII.
+        let mut pbcopy = crate::programs::named("pbcopy");
+        pbcopy.env("LC_ALL", "en_US.UTF-8");
+        if crate::desktop::pipe_command(pbcopy, text.as_bytes()) {
+            return true;
+        }
+    }
     pipe_to("wl-copy", &[], text.as_bytes())
         || pipe_to("xclip", &["-selection", "clipboard"], text.as_bytes())
 }
