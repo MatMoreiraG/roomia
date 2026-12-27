@@ -678,7 +678,11 @@ any thread starts. The pid in `app-run.json` is the child's.
 
 Check (#88, #350, `roomia-core/src/check.rs`). The merge queue is the only automatic test run: a
 finished job is never tested in its own checkout, and nothing lands without passing on the exact
-commit that lands. `[check] enabled = true` decides what follows when the queue's tests fail;
+commit that lands. Every writing call's prompt lists the commands the gate will run
+(`gate_commands_block` in `adapter.rs`, the same `plan_with_closure` resolution over the paths
+the call declared it may change, capped at 480 tokens), so the agent knows they run
+automatically; an unconfigured `[tests]` or an empty plan adds nothing.
+`[check] enabled = true` decides what follows when the queue's tests fail;
 without it the job ends `blocked`. With it the queue runs its commands with `retry_failed` always
 on. Two failures in a row give a digest: per failing command its line, then per failure a test name
 (`---- NAME stdout ----`, `test NAME ... FAILED`), a compiler or clippy `error`, or a rustfmt
