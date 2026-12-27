@@ -363,6 +363,8 @@ pub struct Leader {
     pub end_grace_ms: u64,
     /// `terminal` or `chat`: how the app shows a leader pane. A room's `[leader] view` wins.
     pub view: String,
+    /// Quiet seconds with unread mail before the leader pane says so; 0 turns the notice off.
+    pub idle_mail_s: u64,
 }
 
 /// How the app shows a leader pane.
@@ -591,6 +593,7 @@ impl Default for Leader {
         Self {
             end_grace_ms: 1500,
             view: "terminal".into(),
+            idle_mail_s: 60,
         }
     }
 }
@@ -926,6 +929,14 @@ pub const FIELDS: &[Field] = &[
         kind: number(0, 10_000, "ms"),
         applies: Applies::Live,
         help: "When closing the window, this sets how long running leaders get to stop before the app ends them. Increase it for slow shutdowns or leave it at the default of `1500` ms.",
+        advanced: true,
+    },
+    Field {
+        key: "leader.idle_mail_s",
+        label: "Idle leader notice after",
+        kind: number(0, 3600, "s"),
+        applies: Applies::Live,
+        help: "When a leader's terminal stays quiet this long while its mail is unread, its pane shows a notice. `0` turns the notice off; the default is `60` seconds.",
         advanced: true,
     },
     Field {
@@ -3148,6 +3159,16 @@ mod tests {
         let loaded = SettingsFile::load(&path).unwrap();
         assert!(!advanced.shown_in(Some(&loaded)));
         assert!(field("poll.registry_ms").unwrap().shown_in(Some(&loaded)));
+    }
+
+    #[test]
+    fn idle_mail_delay_defaults_to_a_minute_and_zero_is_allowed() {
+        assert_eq!(Settings::default().leader.idle_mail_s, 60);
+        let (_dir, path) = file("{}");
+        let mut loaded = SettingsFile::load(&path).unwrap();
+        loaded.set("leader.idle_mail_s", json!(0)).unwrap();
+        assert_eq!(loaded.settings().leader.idle_mail_s, 0);
+        assert!(loaded.set("leader.idle_mail_s", json!(3601)).is_err());
     }
 
     #[test]

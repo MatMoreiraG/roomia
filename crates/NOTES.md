@@ -1770,6 +1770,8 @@ A `Failed` delivery is final for its launch. When the same session is launched a
 
 `Watcher::held_by_listener` holds every wake while the leader listens for mail (`leader_mail::listening`) and for `LISTENING_GRACE_SECONDS` (30 s) after it was last seen listening: the listener drops its lock as soon as mail arrives, before the leader has read it. The host therefore calls it on every poll, also without unread mail. The delivery is still recorded as `Pending` meanwhile.
 
+The app's idle-leader notice (#159, `state::leader_status::IdleMail`) shows a pill on the leader pane when the mail gates calls, no `awaitmail` waiter holds `listening.lock`, and the pane's PTY has printed nothing (`Session::reads` unchanged) for `leader.idle_mail_s` (default 60, 0 off). The app cannot see turns or open tool calls; quiet output stands for an ended turn, since a working CLI keeps drawing. A permission prompt is quiet too, so it also raises the notice.
+
 The command-line transports run their client through `wake::run_bounded`: its own process group (`roomia_platform::process::spawn_group`), whole group killed at the timeout, and at most 1 s to reap the child and 1 s more for the pipe readers, so a grandchild holding stdout cannot block the tick. A client that exits by itself leaves its group alone (it may have started its own background service) and is judged by what it wrote until then.
 
 ## Codex wake adapter

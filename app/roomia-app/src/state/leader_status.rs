@@ -1,8 +1,39 @@
-//! The parts of a Claude Code status report shown in the leader pane.
+//! The parts of a Claude Code status report shown in the leader pane, and the idle-leader alarm.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use serde_json::Value;
+
+/// Watches for a leader that ended its turn and left mail unread. A CLI keeps drawing while a
+/// turn or a tool call is open, so a terminal that prints nothing is taken as an ended turn.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdleMail {
+    /// The terminal's output counter at the last observation.
+    reads: u64,
+    /// Since when the terminal is quiet with mail waiting.
+    since: Option<Instant>,
+}
+
+impl IdleMail {
+    /// Takes one poll's reading and returns whether to show the notice: `waiting` mail and no
+    /// terminal output for `delay`. A zero `delay` turns the notice off.
+    pub fn observe(&mut self, reads: u64, waiting: bool, now: Instant, delay: Duration) -> bool {
+        let printed = reads != self.reads;
+        self.reads = reads;
+        if !waiting || delay.is_zero() {
+            self.since = None;
+            return false;
+        }
+        if printed {
+            self.since = None;
+        }
+        let since = *self.since.get_or_insert(now);
+        now.saturating_duration_since(since) >= delay
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LeaderStatus {
@@ -183,6 +214,28 @@ mod tests {
         let input = serde_json::json!({"session_id": "a", "transcript_path": followed});
         let status = LeaderStatus::parse(input.to_string().as_bytes()).unwrap();
         assert_eq!(status.transcript, Some(PathBuf::from(&followed)));
+    }
+
+    #[test]
+    fn idle_mail_shows_after_a_quiet_delay_and_output_or_reading_resets_it() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let delay = Duration::from_secs(60);
+        let mut idle = IdleMail::default();
+        // Quiet time before the mail arrived does not count.
+        assert!(!idle.observe(5, false, at(0), delay));
+        assert!(!idle.observe(5, true, at(600), delay));
+        assert!(!idle.observe(5, true, at(659), delay));
+        assert!(idle.observe(5, true, at(660), delay));
+        // Output means a turn is running: the delay starts again.
+        assert!(!idle.observe(6, true, at(661), delay));
+        assert!(!idle.observe(6, true, at(720), delay));
+        assert!(idle.observe(6, true, at(721), delay));
+        // Read mail clears it.
+        assert!(!idle.observe(6, false, at(722), delay));
+        assert!(!idle.observe(6, true, at(723), delay));
+        // Zero turns the notice off.
+        assert!(!idle.observe(6, true, at(9000), Duration::ZERO));
     }
 
     #[test]
