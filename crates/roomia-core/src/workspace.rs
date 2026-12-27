@@ -3437,6 +3437,17 @@ impl IntegrationCheckout {
         Ok(())
     }
 
+    /// Frees build output over `cap` bytes ([`build_cache::prune_integration`]) and returns
+    /// the lines for the merge log. This value holds the checkout's lock, so no gate builds here.
+    pub(crate) fn prune_build(&self, cap: u64) -> Vec<String> {
+        let trash = self.path.with_file_name("build-trash");
+        build_cache::prune_integration(&self.path, &trash, cap, |folder| {
+            let folder = folder.to_str().context("build folder path is not UTF-8")?;
+            let files = self.git(&["--literal-pathspecs", "ls-files", "-z", "--", folder])?;
+            Ok(!files.stdout.is_empty())
+        })
+    }
+
     fn git(&self, args: &[&str]) -> Result<process::Output> {
         let mut cmd = git_command(&self.path);
         cmd.arg(format!("--git-dir={}", self.git_dir.display()))

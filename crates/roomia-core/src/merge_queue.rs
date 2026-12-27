@@ -2067,6 +2067,9 @@ impl Step<'_> {
         }
         let checkout = workspace::integration_checkout(self.room)?;
         checkout.checkout(sha)?;
+        for line in checkout.prune_build(workspace::build_cache::INTEGRATION_BUILD_CAP) {
+            self.line(line);
+        }
         let (cmds, closure_note, covered) =
             test_runner::plan_with_closure(self.room, &policy.tests, checkout.path(), &changed);
         if cmds.is_empty() {
