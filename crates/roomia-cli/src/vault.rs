@@ -21,7 +21,7 @@ use roomia_core::{
     vault::{
         NewNote, NoteActor, NoteChange, Vault,
         claims::{Claim, ClaimCheck},
-        explain_run::{Answer, Progress},
+        explain_run::{Answer, Explained, Progress},
         garden::{self, Batch, GardenAuthor, GardenRun},
         install_block, inventory,
         lint::LintReport,
@@ -866,6 +866,7 @@ fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Resul
                     "Explain {end}: {} calls made, {} left, {} pages written, {} claims filed",
                     done.made, done.left, done.pages, done.claims
                 ));
+                say_review(&done);
                 if done.stopped || done.failed.is_some() {
                     // The changed files were already forgotten from the run log: naming them
                     // again would pay twice for the calls that were answered.
@@ -956,6 +957,7 @@ pub fn explain(
         "Explain {end}: {} calls made, {} left, {} pages written, {} claims filed",
         done.made, done.left, done.pages, done.claims
     ));
+    say_review(&done);
     if let Some(error) = done.failed {
         bail!(
             "explaining stopped at a failed call (what was answered is saved; run it again to \
@@ -986,6 +988,18 @@ fn stop_on_input(stop: Arc<AtomicBool>) {
 fn say(line: &str) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// The size of the review packet a run prepared, when there are claims to review.
+fn say_review(done: &Explained) {
+    if let Some(review) = &done.review
+        && review.claims > 0
+    {
+        say(&format!(
+            "  review packet: {} need a look, {} sampled of {} claims, about {} tokens",
+            review.risky, review.sampled, review.claims, review.tokens
+        ));
+    }
 }
 
 fn explain_step(step: Progress<'_>) {
