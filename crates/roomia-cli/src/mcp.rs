@@ -21,7 +21,7 @@ use roomia_core::{
     adapter::Effort,
     call_policy::{CALL_PRESETS, CallPreset, RoomPolicy, parse_duration},
     events, instances,
-    jobs::{JobPolls, Jobs, Reviewer, Status},
+    jobs::{Brief, JobPolls, Jobs, Reviewer, Status},
     leader_mail::{self, Listen, WAIT_TIMEOUT},
     leader_switch,
     names::Names,
@@ -1072,12 +1072,23 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let conversation_reason = json!({"type": "string", "description": "One or two lines explaining why a follow-up turn past the conversation's round-trip limit is needed. Only for a conversation whose conversation_on_limit is ask: it opens a 60 s approval request unless the user set a standing policy. The user answers it in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is refused); refused without it."});
     let call_reason = json!({"type": "string", "description": "Optional. Why you are making the call. Kept with the job."});
     let model_reason = json!({"type": "string", "description": "One or two lines explaining why a model different from, or an effort below, the account's call_defaults is needed. Opens a 60 s approval request unless the user set a standing policy. The user answers it in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is refused). Kept with the job."});
-    let call = tool(
+    let mut call = tool(
         "call_agent",
         "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves. A junior or senior call must declare the files the job may edit, move or read with access ({edit, move, read} arrays of workspace paths; a call that only reads declares read), or it is refused before any spend; continue with a job ID and from_saved take that job's declaration, and intern calls need none. The receipt and room_status show it. Returns a short receipt with a one-line cost_summary and any warnings; pass full_estimate or dry_run for the full cost_estimate.",
         json!({"agent": call_agent, "task": string, "role": role, "model": string, "model_reason": model_reason, "role_reason": role_reason, "effort_reason": effort_reason, "caps_reason": caps_reason, "conversation_reason": conversation_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": {"type": "string", "description": "Stop the call after this long without CLI output, such as 10m or 2h. Longer than the role's default time limit (15m for intern, 60m for junior and senior) needs caps_reason."}, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. Clients with a tool call deadline such as agy always run jobs in the background."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "conversation": {"type": "boolean", "description": "Read-only call that keeps its chair for follow-up turns (#249). Alone it opens a conversation on the new job; with continue naming a job it sends the next turn to that job's open conversation, which must be read-only; at its round-trip limit it needs conversation_reason when the conversation's on_limit is ask, and a cancel limit ends the conversation."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "worker": {"type": "string", "description": "For Claude and Codex calls: the worker folder (instructions, permissions, MCP servers, skills) the agent runs with, by name. Looked up in the room's .roomia/workers, then in workers of roomia's config folder; default is used when omitted. Refused before any spend when unknown. Takes effect once the account's worker login is signed in; the job's worker field says what was used."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "access": {"type": "object", "description": "Required for a junior or senior call (the role it ends up with, the default included), optional for intern. Declared file access for the job: workspace paths (a trailing / marks a folder) the job may edit, move or rename, or only read. At most 200 entries across the three lists; a path in both move and edit counts as move, and edits of Cargo.lock, crates/NOTES.md, docs/themes.md or a mod.rs are recorded as shared.", "properties": {"edit": {"type": "array", "items": string}, "move": {"type": "array", "items": string}, "read": {"type": "array", "items": string}}}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}, "full_estimate": {"type": "boolean", "description": "Include the full multi-line cost_estimate text in the reply; by default only a one-line cost_summary is returned."}}),
-        &["task"],
+        // `task` or `goal` is needed; `tool_call_agent` checks it, as a top-level `anyOf` is
+        // refused by some model APIs.
+        &[],
     );
+    // Added one by one: in the `json!` above they pass the macro recursion limit.
+    let properties = &mut call["inputSchema"]["properties"];
+    properties["task"] = json!({"type": "string", "description": "The task in free text, passed to the agent as written. Required unless goal is given."});
+    properties["goal"] = json!({"type": "string", "description": "Optional. What the job must achieve. Each of goal, decided, limits, where and done is added to the prompt under its own label, after task; send only what you know."});
+    properties["decided"] = json!({"type": "array", "items": string, "description": "Optional. What is already decided, with rejected alternatives, author and reason when known."});
+    properties["limits"] =
+        json!({"type": "string", "description": "Optional. Restrictions on this job."});
+    properties["where"] = json!({"type": "string", "description": "Optional. The files or places that matter and why."});
+    properties["done"] = json!({"type": "string", "description": "Optional. What must be true when the job is finished."});
     vec![
         tool(
             "room_status",
@@ -1788,7 +1799,16 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             .ok()
             .map(|(setup, costs)| (setup, costs, Utc::now()))
     };
-    let task = cx.string("task")?;
+    // Also refuses a field of the wrong type, and ignores the other arguments.
+    let brief: Brief = serde_json::from_value(args.clone())
+        .context("goal, limits, where and done must be strings, and decided a list of strings")?;
+    let task = match args.get("task") {
+        None => {
+            ensure!(brief.has_goal(), "call_agent needs a task or a goal");
+            ""
+        }
+        Some(_) => cx.string("task")?,
+    };
     let paths: Vec<String> = args["paths"]
         .as_array()
         .map(|items| {
@@ -1851,11 +1871,13 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
     let prompt = |room: &Room, request: &roomia_core::call_approval::Request| {
         connection.approve(room, request, write)
     };
+    let full_task = brief.prompt(task);
     let result = calls::call(
         room,
         name.unwrap_or("auto"),
         task,
         calls::Options {
+            brief,
             approval_prompt: (!connection.called_agent).then_some(&prompt),
             approvals: Default::default(),
             model,
@@ -1922,7 +1944,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
                     .or_else(|| settings.as_ref()?.effort(agent)),
             };
             let estimate = (dry_run || full_estimate)
-                .then(|| action_cost::estimate(setup, costs, [delegate], task, ask, *now));
+                .then(|| action_cost::estimate(setup, costs, [delegate], &full_task, ask, *now));
             let summary = (!dry_run && result.get("cost_summary").is_none())
                 .then(|| action_cost::summary(setup, costs, delegate, *now));
             if let Some(estimate) = estimate {

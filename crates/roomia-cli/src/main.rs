@@ -70,6 +70,39 @@ struct Cli {
     command: Action,
 }
 
+// The optional fields of `roomia call`; each one is added to the prompt under its own label.
+// Not a doc comment: clap could take it as the help of the command that flattens this.
+#[derive(clap::Args)]
+struct BriefArgs {
+    /// What the job must achieve. Can stand in for the task.
+    #[arg(long, value_name = "TEXT")]
+    goal: Option<String>,
+    /// Something already decided, a rejected alternative included. Repeatable.
+    #[arg(long, value_name = "TEXT")]
+    decided: Vec<String>,
+    /// Restrictions on this job.
+    #[arg(long, value_name = "TEXT")]
+    limits: Option<String>,
+    /// The files or places that matter and why.
+    #[arg(long = "where", value_name = "TEXT")]
+    location: Option<String>,
+    /// What must be true when the job is finished.
+    #[arg(long, value_name = "TEXT")]
+    done: Option<String>,
+}
+
+impl From<BriefArgs> for roomia_core::jobs::Brief {
+    fn from(args: BriefArgs) -> Self {
+        Self {
+            goal: args.goal,
+            decided: args.decided,
+            limits: args.limits,
+            location: args.location,
+            done: args.done,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 // The Call variant carries every call option and is much larger than the rest; issue 223 splits the dispatch.
 #[allow(clippy::large_enum_variant)]
@@ -224,9 +257,11 @@ enum Action {
         /// Agent or account to call; auto picks one.
         #[arg(value_parser = parse_agent_name)]
         agent: String,
-        /// Task text passed to the agent.
-        #[arg(allow_hyphen_values = true)]
-        task: String,
+        /// Task text passed to the agent. Required unless --goal is given.
+        #[arg(allow_hyphen_values = true, required_unless_present = "goal")]
+        task: Option<String>,
+        #[command(flatten)]
+        brief: BriefArgs,
         /// Model to use instead of the account's default model.
         #[arg(long)]
         model: Option<String>,
@@ -2265,6 +2300,7 @@ fn run(
         Action::Call {
             agent,
             task,
+            brief,
             model,
             model_reason,
             role_reason,
@@ -2298,7 +2334,7 @@ fn run(
             dry_run,
         } => call_command(
             agent,
-            task,
+            (task.unwrap_or_default(), brief.into()),
             model,
             model_reason,
             role_reason,
@@ -3693,7 +3729,7 @@ fn settings_command(action: SettingsAction) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn call_command(
     agent: String,
-    task: String,
+    (task, brief): (String, roomia_core::jobs::Brief),
     model: Option<String>,
     model_reason: Option<String>,
     role_reason: Option<String>,
@@ -3758,6 +3794,7 @@ fn call_command(
         &agent,
         &task,
         calls::Options {
+            brief,
             model,
             model_reason,
             role_reason,

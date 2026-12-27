@@ -13,7 +13,7 @@ use roomia_core::{
         model_verdict, timeout_above_role_limit,
     },
     instances::{self, Instance, LoginCheck},
-    jobs::{self, Conversation, Jobs, ReviewWork, Submission},
+    jobs::{self, Brief, Conversation, Jobs, ReviewWork, Submission},
     merge_queue,
     prompt_checks::asks_to_run_tests,
     quota::{Budgets, LimitReached, Quota},
@@ -220,6 +220,9 @@ pub(crate) type ApprovalPrompt<'a> =
 
 #[derive(Default)]
 pub struct Options<'a> {
+    /// The optional `goal`, `decided`, `limits`, `where` and `done` of the call, added to the
+    /// task before anything reads it.
+    pub brief: Brief,
     /// Only a leader's MCP connection can supply an inline human prompt.
     pub approval_prompt: Option<&'a ApprovalPrompt<'a>>,
     pub approvals: Approvals,
@@ -808,6 +811,8 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
     // The user may call an account by the name it chose; history and settings use the id.
     let names = roomia_core::names::Names::load();
     let name = instances::id(&settings, &names, name);
+    let task = options.brief.prompt(task);
+    let task: &str = &task;
     let cx = CallContext::load(room, settings, name, task, &options)?;
     options.approvals = cx
         .settings_file
@@ -2236,6 +2241,7 @@ fn start_job(
         })
         .transpose()?;
     let submission = Submission {
+        brief: options.brief,
         plan_task,
         outside_plan_reason,
         model_reason,
