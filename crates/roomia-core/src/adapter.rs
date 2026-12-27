@@ -3025,7 +3025,7 @@ pub(crate) fn tokens(usage: &Value, key: &str) -> u64 {
 }
 
 pub(crate) fn command(agent: &str, workspace: &Path) -> Command {
-    let mut cmd = Command::new(agent);
+    let mut cmd = roomia_platform::cli::command(agent);
     cmd.current_dir(workspace);
     cmd
 }
@@ -3569,7 +3569,7 @@ pub(crate) fn probe_directory(cmd: &mut Command) -> Result<tempfile::TempDir> {
 /// Starts a CLI login check with only [`BASE_ENV`] and the session bus, where a login may sit in
 /// the desktop keyring.
 pub(crate) fn login_check_command(program: &OsStr) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = roomia_platform::cli::command(program);
     cmd.env_clear();
     let names = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
     for (key, value) in env::vars_os() {

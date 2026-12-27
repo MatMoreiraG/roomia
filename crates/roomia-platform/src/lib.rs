@@ -1027,6 +1027,247 @@ pub mod shell {
     }
 }
 
+/// Agent CLIs, named by the user or found through `PATH`.
+///
+/// A CLI installed with npm on Windows is a `.cmd` file (`claude.cmd`). `Command::new("claude")`
+/// only completes `.exe`, and `cmd.exe` cannot pass on an argument with a line break, as a prompt
+/// has. So the full path is resolved here, and an npm shim is replaced by what it starts. Any
+/// other batch file is started as it is: std quotes its arguments for `cmd.exe`, and refuses
+/// the ones it cannot pass safely.
+pub mod cli {
+    use std::{
+        ffi::{OsStr, OsString},
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    /// A command for the CLI `program`, a bare name or a path. Unix runs it as given. The
+    /// command may already have arguments (a shim's script): whoever copies the program into
+    /// another command must copy those too.
+    pub fn command(program: impl AsRef<OsStr>) -> Command {
+        let program = program.as_ref();
+        if cfg!(windows) {
+            command_in(program, std::env::var_os("PATH").as_deref())
+        } else {
+            Command::new(program)
+        }
+    }
+
+    /// What [`command`] does on Windows, with `paths` as `PATH`. A name that is not found stays
+    /// as it is, so starting it reports the missing program.
+    pub fn command_in(program: &OsStr, paths: Option<&OsStr>) -> Command {
+        // A relative entry would be looked up in whatever folder roomia runs in.
+        let dirs: Vec<PathBuf> = paths
+            .map(|paths| {
+                std::env::split_paths(paths)
+                    .filter(|dir| dir.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bare = !program
+            .as_encoded_bytes()
+            .iter()
+            .any(|byte| matches!(byte, b'/' | b'\\'));
+        let path = if bare {
+            match dirs
+                .iter()
+                .find_map(|dir| crate::fs::program_in(dir, program))
+            {
+                Some(path) => path,
+                None => return Command::new(program),
+            }
+        } else {
+            PathBuf::from(program)
+        };
+        let batch = path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
+        if batch && let Some((target, args)) = npm_shim(&path, &dirs) {
+            let mut command = Command::new(target);
+            command.args(args);
+            return command;
+        }
+        Command::new(path)
+    }
+
+    /// The program and first arguments an npm (`cmd-shim`) batch file starts: `node` with the
+    /// package's script, or the package's own `.exe`. `None` for any other file.
+    fn npm_shim(shim: &Path, dirs: &[PathBuf]) -> Option<(PathBuf, Vec<OsString>)> {
+        let text = std::fs::read_to_string(shim).ok()?;
+        let dir = shim.parent()?;
+        let line = text
+            .lines()
+            .find_map(|line| line.trim_end().strip_suffix("%*"))?;
+        // `endLocal & ... || title %COMSPEC% & "%_prog%" "script" %*`
+        let mut words = words(line.rsplit(" & ").next()?).into_iter();
+        let first = words.next()?;
+        let first = first.trim_start_matches('@');
+        let local = beside(dir, first);
+        let node = (first == "%_prog%" && text.contains("_prog=node\""))
+            || first.eq_ignore_ascii_case("node")
+            || local.as_ref().is_some_and(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("node.exe"))
+            });
+        let mut script = false;
+        let mut args = Vec::new();
+        for word in words {
+            if word.contains('%') {
+                let path = beside(dir, &word).filter(|path| path.is_file())?;
+                script = true;
+                args.push(path.into_os_string());
+            } else {
+                args.push(word.into());
+            }
+        }
+        let program = if node {
+            if !script {
+                return None;
+            }
+            std::iter::once(dir)
+                .chain(dirs.iter().map(PathBuf::as_path))
+                .map(|dir| dir.join("node.exe"))
+                .find(|path| path.is_file())?
+        } else {
+            local.filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            })?
+        };
+        Some((program, args))
+    }
+
+    /// `%dp0%\a\b` (or `%~dp0\a\b`) as a path under the shim's folder `dir`.
+    fn beside(dir: &Path, word: &str) -> Option<PathBuf> {
+        let rest = word
+            .strip_prefix("%dp0%")
+            .or_else(|| word.strip_prefix("%~dp0"))?;
+        if rest.contains('%') {
+            return None;
+        }
+        let mut path = dir.to_owned();
+        path.extend(rest.split(['\\', '/']).filter(|part| !part.is_empty()));
+        Some(path)
+    }
+
+    /// The words of a batch line, split at blanks outside double quotes.
+    fn words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut quoted = false;
+        for c in line.chars() {
+            if c == '"' {
+                quoted = !quoted;
+            } else if c.is_whitespace() && !quoted {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            } else {
+                word.push(c);
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        words
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::fs;
+
+        use super::*;
+
+        const NODE_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n\
+            :start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  \
+            SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  \
+            SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || \
+            title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\pkg\\cli.js\" %*\r\n";
+
+        fn file(path: &Path, text: &str) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+
+        fn parts(command: &Command) -> (PathBuf, Vec<OsString>) {
+            (
+                command.get_program().into(),
+                command.get_args().map(OsStr::to_owned).collect(),
+            )
+        }
+
+        #[test]
+        fn an_npm_shim_becomes_node_and_its_script() {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("claude.cmd");
+            let script = dir.path().join("node_modules").join("pkg").join("cli.js");
+            file(&shim, NODE_SHIM);
+            file(&script, "");
+            // Without node the shim itself is started.
+            let found = command_in(shim.as_os_str(), None);
+            assert_eq!(parts(&found), (shim.clone(), Vec::new()));
+            // Node comes from PATH when none is beside the shim.
+            let other = dir.path().join("nodejs");
+            file(&other.join("node.exe"), "");
+            let paths = std::env::join_paths([&other]).unwrap();
+            let found = command_in(shim.as_os_str(), Some(&paths));
+            assert_eq!(
+                parts(&found),
+                (other.join("node.exe"), vec![script.clone().into()])
+            );
+            file(&dir.path().join("node.exe"), "");
+            let found = command_in(shim.as_os_str(), Some(&paths));
+            assert_eq!(
+                parts(&found),
+                (dir.path().join("node.exe"), vec![script.into()])
+            );
+        }
+
+        #[test]
+        fn an_npm_shim_of_a_native_program_becomes_that_program() {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("claude.cmd");
+            let exe = dir.path().join("node_modules").join("claude.exe");
+            file(
+                &shim,
+                "@ECHO off\r\n\"%dp0%\\node_modules\\claude.exe\"   %*\r\n",
+            );
+            file(&exe, "");
+            let found = command_in(shim.as_os_str(), None);
+            assert_eq!(parts(&found), (exe, Vec::new()));
+        }
+
+        #[test]
+        fn another_batch_file_is_started_as_it_is() {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("claude.cmd");
+            file(&shim, "@echo off\r\nsomething %*\r\n");
+            let found = command_in(shim.as_os_str(), None);
+            assert_eq!(parts(&found), (shim, Vec::new()));
+        }
+
+        #[test]
+        fn a_bare_name_is_resolved_through_path() {
+            let dir = tempfile::tempdir().unwrap();
+            let name = if cfg!(windows) {
+                "roomia-test-cli.cmd"
+            } else {
+                "roomia-test-cli"
+            };
+            let program = dir.path().join(name);
+            file(&program, "");
+            crate::fs::set_executable(&program).unwrap();
+            let paths = std::env::join_paths([dir.path()]).unwrap();
+            let found = command_in("roomia-test-cli".as_ref(), Some(&paths));
+            assert_eq!(parts(&found), (program, Vec::new()));
+            let missing = command_in("roomia-no-such-cli".as_ref(), Some(&paths));
+            assert_eq!(missing.get_program(), "roomia-no-such-cli");
+        }
+    }
+}
+
 /// Programs roomia runs itself, outside any sandbox. They come from fixed install folders, never
 /// from `PATH`, so a folder an agent can write (a venv, a project's `bin`, a provider's state) can
 /// never hold the one that runs.

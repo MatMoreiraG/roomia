@@ -519,7 +519,7 @@ impl Catalog {
             }
             "cursor" => {
                 let path = cache_dir(&config.home).join("cursor-models.json");
-                let mut cmd = Command::new(cursor::CLI);
+                let mut cmd = roomia_platform::cli::command(cursor::CLI);
                 cmd.arg("--list-models")
                     .env("NO_COLOR", "1")
                     .env_remove("CURSOR_API_KEY");
