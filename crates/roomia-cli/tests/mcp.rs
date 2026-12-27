@@ -3278,9 +3278,21 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             .args(args)
             .output()
     };
+    // Under load the server has been killed by SIGKILL (issue 355; inferred: the kernel's
+    // out-of-memory killer). `job_status` only reads, so it is safe to ask a new server.
     let status = |id: &str| -> Result<Value> {
-        let response = mcp("job_status", json!({"id": id}))?;
-        Ok(data(&response))
+        let mut kills = 0;
+        loop {
+            match mcp("job_status", json!({"id": id})) {
+                Ok(response) => return Ok(data(&response)),
+                Err(error) if kills < 3 && error.to_string().contains("(SIGKILL)") => {
+                    kills += 1;
+                    eprintln!("retrying job_status: {error:#}");
+                    thread::sleep(Wait::from_secs(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     };
     // A finished job cannot change state, so that fails at once; the deadline is only a backstop
     // for a loaded machine.
