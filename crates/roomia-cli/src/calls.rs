@@ -8,7 +8,7 @@ use roomia_core::{
     adapters::opencode,
     call_approval,
     call_policy::{
-        CallDefaultDiff, CallPreset, CallVerdict, CapsAbove, Continue, EffortAbove, Mode,
+        CallDefaultDiff, CallPreset, CallVerdict, CapsAbove, Continue, EffortAbove, Mode, Notes,
         PresetOverrides, RoomPolicy, Runner, check_call_default, effort_above_default,
         model_verdict, timeout_above_role_limit,
     },
@@ -251,6 +251,10 @@ pub struct Options<'a> {
     /// The reply is for a program to parse (`call_agent` `report: false`, `--no-report`): the
     /// prompt keeps the reply footer instead of asking for the report.
     pub no_report: bool,
+    /// The task is a packet roomia built (`vault explain`): source held as data, with the whole
+    /// form of the reply. It is not read as a request, and the room's line limit and pointer to
+    /// its notes are left out, so they cannot spoil the reply.
+    pub packet: bool,
     /// Roomia's own callers (plan dispatch, garden, backlog worker) leave this unset (`None`),
     /// so they never hit `caps_reason` (#218).
     pub timeout: Option<Duration>,
@@ -775,6 +779,10 @@ pub fn config(
     }
     let mut prompt = settings.call_prompt(agent, policy);
     prompt.report &= !options.no_report;
+    if options.packet {
+        prompt.notes = Notes::None;
+        prompt.reply_lines = 0;
+    }
     let config = Config {
         model,
         args: settings.args(agent).to_vec(),
@@ -1002,9 +1010,8 @@ impl<'a> CallContext<'a> {
         options: &Options<'_>,
     ) -> Result<Self> {
         let policy = RoomPolicy::load(room.path())?;
-        let test_request = policy
-            .check
-            .enabled
+        // A packet holds source, where "run the tests" is a line to explain, not a request.
+        let test_request = (policy.check.enabled && !options.packet)
             .then(|| asks_to_run_tests(task))
             .flatten();
         let roles = roles::Policy::load(room)?;

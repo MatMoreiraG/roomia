@@ -903,6 +903,27 @@ enum VaultAction {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Write the wiki pages of chosen parts of the project: one read-only job per planned call,
+    /// claims filed from the replies, going on from where an earlier run ended. Refused while the
+    /// wiki is off. Without `--apply` only the calls left are shown.
+    Explain {
+        /// A part as the app lists it: a crate folder, a top folder, or `.` for the files at the
+        /// root. May be repeated.
+        #[arg(long = "part", value_name = "PART", required = true)]
+        parts: Vec<String>,
+        /// Call the agent and write the pages.
+        #[arg(long, requires = "agent")]
+        apply: bool,
+        /// Agent or account that writes.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Language of the pages instead of the app's language setting.
+        #[arg(long)]
+        language: Option<String>,
+        /// Stop after the running call once a line or the end arrives on standard input.
+        #[arg(long = "stop-on-stdin", hide = true)]
+        stop_on_stdin: bool,
+    },
     /// Look a term up in the vault: up to 5 notes with path, type, status, staleness, markers,
     /// summary and the start of their first section, at most 600 bytes. Notes the term names
     /// come first, then notes containing it.
@@ -3581,6 +3602,20 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
         VaultAction::Rebuild => print!("{}", vault::rebuild(&room)?),
         VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
         VaultAction::Find { term } => print!("{}", vault::find(&room, &term.join(" "))?),
+        VaultAction::Explain {
+            parts,
+            apply,
+            agent,
+            language,
+            stop_on_stdin,
+        } => vault::explain(
+            &room,
+            &parts,
+            agent.as_deref(),
+            language.as_deref(),
+            apply,
+            stop_on_stdin,
+        )?,
         VaultAction::Garden {
             plan: _,
             apply,

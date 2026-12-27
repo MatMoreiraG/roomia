@@ -1755,3 +1755,99 @@ fn a_landing_while_an_auto_pass_holds_the_lock_starts_nothing() -> Result<()> {
     assert!(garden::runs(&room).is_empty());
     Ok(())
 }
+
+/// The fake `codex` of the explain test. It fails unless the prompt asks for the app's language
+/// and lacks the room's reply limit.
+#[cfg(target_os = "linux")]
+const EXPLAIN_FAKE: &str = r#"#!/bin/sh
+set -eu
+for arg do prompt=$arg; done
+case "$prompt" in *'claims in pt-BR.'*) ;; *) exit 13 ;; esac
+case "$prompt" in *'Reply in at most'*) exit 14 ;; esac
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture-explain"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"@@note src/lib.rs\nAlpha.\n@@claim Sets a.\n@@quote src/lib.rs 3-3\n|    let a = 1;\n@@end"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":2}}'
+"#;
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_explain_calls_the_chosen_agent_and_writes_pages() -> Result<()> {
+    // Keep the fake executable outside the temp directories masked by the sandbox.
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    // A source line that asks to run tests: the source is data, not the task.
+    fs::write(
+        project.path().join("src/lib.rs"),
+        "// Run `cargo test --workspace`.\nfn alpha() {\n    let a = 1;\n}\n",
+    )?;
+    project.git(&["init", "--quiet", "--initial-branch=main"])?;
+    project.git(&["add", "--all"])?;
+    project.git(&["commit", "--quiet", "-m", "Start"])?;
+    let room = project.path().join(".roomia");
+    let _state = TestStateHome::set(project.dir.path().join("home/state"));
+    Room::init(&room)?;
+    project.stdout(".", &["trust"])?;
+    project.stdout(".", &["vault", "init"])?;
+    let room_toml = format!(
+        "workspace = {:?}\n[calls]\nhard_timeout = '10s'\nreply_lines = 5\n\
+         [check]\nenabled = true\n",
+        project.path().display().to_string()
+    );
+    fs::write(room.join("room.toml"), &room_toml)?;
+    fs::write(
+        room.join("routing.toml"),
+        "[gardener]\nadapter = 'codex'\nconfig_dir = '~/gardener'\nrole = 'junior'\n",
+    )?;
+    let home = project.dir.path().join("home");
+    fs::create_dir_all(home.join("gardener"))?;
+    fs::create_dir_all(home.join("config/roomia"))?;
+    fs::write(
+        home.join("config/roomia/settings.json"),
+        r#"{"language": "pt-BR"}"#,
+    )?;
+    let fake = home.join("codex");
+    fs::write(&fake, EXPLAIN_FAKE)?;
+    roomia_core::make_test_program(&fake)?;
+    // Do not let the fixture fall back to an installed agent.
+    roomia_core::link_test_program(&home, "git", &roomia_core::test_git_program())?;
+
+    let plan = project.stdout(".", &["vault", "explain", "--part", "src"])?;
+    assert!(plan.contains("Explain: 1 calls to make"), "{plan}");
+    assert!(plan.contains("pages in pt-BR"), "{plan}");
+    assert!(plan.contains("Nothing sent"), "{plan}");
+
+    let apply = [
+        "vault", "explain", "--part", "src", "--apply", "--agent", "gardener",
+    ];
+    let output = project.roomia_env(
+        ".",
+        &[("PATH", home.to_str().context("fixture path is not UTF-8")?)],
+        &apply,
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Explain call 1 of 1: 1 files"), "{stdout}");
+    assert!(stdout.contains("1 notes, 1 claims"), "{stdout}");
+    assert!(
+        stdout.contains("Explain done: 1 calls made, 0 left"),
+        "{stdout}"
+    );
+    let page = fs::read_to_string(room.join("vault/wiki/files/src/lib.rs.md"))?;
+    assert!(page.contains("Sets a."), "{page}");
+
+    fs::write(
+        room.join("room.toml"),
+        format!("{room_toml}[vault]\nwiki = false\n"),
+    )?;
+    let refused = project.roomia(".", &apply)?;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8(refused.stderr)?;
+    assert!(stderr.contains("the wiki is off"), "{stderr}");
+    Ok(())
+}

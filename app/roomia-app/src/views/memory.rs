@@ -40,7 +40,7 @@ use crate::{
 /// Width of the "Refresh notes with AI" card.
 const NOTE_REFRESH_CARD_WIDTH: f32 = 340.;
 /// How often a running refresh reads the garden log for its progress.
-const NOTE_REFRESH_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const NOTE_REFRESH_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// User-facing strings for the Memory view, routed through `roomia_i18n::t`.
 pub(super) mod words {

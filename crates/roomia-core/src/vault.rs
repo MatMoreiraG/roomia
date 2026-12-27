@@ -28,6 +28,7 @@ pub(crate) mod coverage;
 pub mod explain;
 pub mod explain_log;
 pub mod explain_reply;
+pub mod explain_run;
 pub mod garden;
 mod generated;
 pub mod index;
