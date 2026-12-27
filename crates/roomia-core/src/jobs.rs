@@ -9,7 +9,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{LazyLock, Mutex, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -435,6 +435,9 @@ pub(crate) struct Job {
     warnings: Vec<String>,
     #[serde(default)]
     birth: Option<u64>,
+    /// The boot `birth` counts from, see [`current_boot`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<u64>,
     #[serde(default)]
     handoff: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1000,6 +1003,7 @@ impl Job {
             error: None,
             warnings: Vec::new(),
             birth: process_birth(pid),
+            boot: current_boot(),
             handoff: false,
             plan: None,
             plan_id: None,
@@ -1110,8 +1114,22 @@ impl Job {
 
     /// A leader's foreground call waits for this job, so the leader can do nothing else (#359).
     fn blocks_leader(&self) -> bool {
-        self.leader_call
-            .is_some_and(|(pid, birth)| same_process(pid, birth))
+        // `boot` was saved with `leader_call` or after it.
+        !from_earlier_boot(self.boot)
+            && self
+                .leader_call
+                .is_some_and(|(pid, birth)| same_process(pid, birth))
+    }
+
+    /// `birth` as this boot reads it.
+    fn birth_here(&self) -> Option<u64> {
+        birth_here(self.birth, self.boot)
+    }
+
+    /// Saves which process `pid` is: its start time and the boot that counts from.
+    fn stamp_process(&mut self) {
+        self.birth = process_birth(self.pid);
+        self.boot = current_boot();
     }
 
     /// A job that only waits to merge keeps no chair from queued jobs (#318). The number is
@@ -1134,7 +1152,7 @@ impl Job {
     fn awaits_chair(&self) -> bool {
         self.wants_chair_since.is_some()
             && self.merges_without_chair()
-            && same_process(self.pid, self.birth)
+            && same_process(self.pid, self.birth_here())
     }
 
     /// Counts towards [`MAX_UNFINISHED`]: running, in a fix round, or in or on its way to the
@@ -1358,6 +1376,7 @@ impl Job {
             self.birth,
             self.finished,
         )
+        .in_boot(self.boot)
     }
 
     fn label(&self) -> String {
@@ -1499,6 +1518,8 @@ pub struct JobSummary {
     pub(crate) pid: Option<u32>,
     pub(crate) birth: Option<u64>,
     #[serde(default)]
+    pub(crate) boot: Option<u64>,
+    #[serde(default)]
     pub(crate) handoff: bool,
     #[serde(default)]
     pub(crate) merge_started: Option<DateTime<Utc>>,
@@ -1616,6 +1637,11 @@ fn active_phase(status: Status, phase: Option<&str>) -> Option<&str> {
 }
 
 impl JobSummary {
+    /// `birth` as this boot reads it.
+    fn birth_here(&self) -> Option<u64> {
+        birth_here(self.birth, self.boot)
+    }
+
     pub fn phase(&self) -> Option<&str> {
         active_phase(self.status, self.phase.as_deref())
     }
@@ -1812,7 +1838,7 @@ fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
     } else if (job.status.seated() || job.status == Status::Queued)
         && job
             .pid
-            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
+            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth_here()))
     {
         let now = Utc::now();
         if job.waiting_on.take().is_some() || job.status == Status::Queued {
@@ -1823,7 +1849,7 @@ fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
     } else if job.status == Status::Merging
         && job
             .pid
-            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
+            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth_here()))
     {
         // Same rule as `project`: the merging process died.
         let now = Utc::now();
@@ -2475,7 +2501,7 @@ impl Jobs {
             .filter(|job| {
                 Some(job.id.as_str()) != excluding
                     && (job.status == Status::Running || job.stopping)
-                    && runner_alive(&jobs.0, &job.id, job.pid, job.birth)
+                    && runner_alive(&jobs.0, &job.id, job.pid, job.birth_here())
             })
             .map(|job| job.id)
             .collect();
@@ -2560,7 +2586,7 @@ impl Jobs {
         ensure!(
             job.status == Status::Running
                 && job.vault.as_ref().is_some_and(|run| run.had_draft)
-                && runner_alive(&self.0, &job.id, job.pid, job.birth),
+                && runner_alive(&self.0, &job.id, job.pid, job.birth_here()),
             "this call has no writable draft"
         );
         Ok(job.account.unwrap_or(job.agent))
@@ -3544,7 +3570,7 @@ impl Jobs {
                     waits = true;
                     job.wants_chair_since = Some(Utc::now());
                     job.pid = process::id();
-                    job.birth = process_birth(job.pid);
+                    job.stamp_process();
                     if status == Status::Merging {
                         job.phase = Some("waiting for a chair".into());
                     }
@@ -3746,6 +3772,7 @@ impl Jobs {
             error: None,
             warnings: Vec::new(),
             birth: None,
+            boot: None,
             handoff: true,
             plan: None,
             plan_id: None,
@@ -5668,7 +5695,7 @@ impl Jobs {
         self.read(id).is_ok_and(|job| {
             job.status == Status::Merging
                 && (job.pid, job.birth) != (pid, birth)
-                && same_process(job.pid, job.birth)
+                && same_process(job.pid, job.birth_here())
         })
     }
 
@@ -6717,7 +6744,7 @@ impl Jobs {
                 job.plan = None;
             }
             job.pid = process::id();
-            job.birth = process_birth(job.pid);
+            job.stamp_process();
             Ok(())
         })
     }
@@ -7002,7 +7029,7 @@ impl Jobs {
         job.stages.record_review_approved(approved_at);
         job.stages.record_entered_merge_queue(now);
         let assigned = assign(&mut job, &pending)?;
-        job.birth = process_birth(job.pid);
+        job.stamp_process();
         job.seen_at = None;
         job.yield_chair();
         self.save(&job)?;
@@ -7110,7 +7137,7 @@ impl Jobs {
             job.provisional = None;
             job.fix_rounds = None;
             job.pid = process::id();
-            job.birth = process_birth(job.pid);
+            job.stamp_process();
             job.leader_call = Some(this_process());
             Ok(log)
         })?;
@@ -7167,7 +7194,7 @@ impl Jobs {
         job.leader_call = None;
         let runner = self.spawn_review_runner(room, &job.id)?;
         job.pid = runner.id();
-        job.birth = process_birth(job.pid);
+        job.stamp_process();
         self.save(&job)?;
         runner.release();
         Ok(json!({
@@ -7453,7 +7480,7 @@ impl Jobs {
             job.stages.record_entered_merge_queue(now);
         }
         job.pid = process::id();
-        job.birth = process_birth(job.pid);
+        job.stamp_process();
         job.leader_call = Some(this_process());
         job.error = None;
         job.seen_at = None;
@@ -7853,7 +7880,7 @@ impl Jobs {
             job.plan = None;
             job.phase = None;
             job.pid = process::id();
-            job.birth = process_birth(job.pid);
+            job.stamp_process();
             job.seen_at = None;
             job.error = None;
             self.save(&job)?;
@@ -8114,7 +8141,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
         changed = true;
     }
     if (job.status.seated() || job.stopping || job.status == Status::Queued)
-        && !runner_alive(jobs_dir, &job.id, job.pid, job.birth)
+        && !runner_alive(jobs_dir, &job.id, job.pid, job.birth_here())
     {
         if job.stopping {
             job.stopping = false;
@@ -8135,7 +8162,8 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     // The process that merges (the runner, or `roomia merge retry`, which takes over `pid`) died.
     // Without this the job stays `merging` until another merge happens to recover its queue
     // entry, and `wait`, plan dispatch and `merge retry` all stall on it.
-    if job.status == Status::Merging && !runner_alive(jobs_dir, &job.id, job.pid, job.birth) {
+    if job.status == Status::Merging && !runner_alive(jobs_dir, &job.id, job.pid, job.birth_here())
+    {
         job.status = Status::Blocked;
         job.error = Some(MERGE_INTERRUPTED_ERROR.into());
         finish_merge_timing_at(job, now);
@@ -8904,6 +8932,7 @@ pub(crate) fn check_rename(room: &Path) -> Result<()> {
         status: Status,
         pid: u32,
         birth: Option<u64>,
+        boot: Option<u64>,
     }
 
     let directory = room.join("jobs");
@@ -8947,10 +8976,11 @@ pub(crate) fn check_rename(room: &Path) -> Result<()> {
                     "rename job {id} is still live: deferred while its handoff waits for a \
                      result file in the room"
                 );
+                let birth = birth_here(runner.birth, runner.boot);
                 let live = runner.status.pending()
                     && runner.pid != 0
-                    && (runner_alive(&directory, id, runner.pid, runner.birth)
-                        || (runner.birth.is_none() && same_process(runner.pid, None)));
+                    && (runner_alive(&directory, id, runner.pid, birth)
+                        || (birth.is_none() && same_process(runner.pid, None)));
                 ensure!(
                     !live,
                     "rename job {id} is still live: deferred while its runner {} works",
@@ -9025,7 +9055,43 @@ fn this_process() -> (u32, Option<u64>) {
     (pid, process_birth(pid))
 }
 
+/// The start time that stands for a process of an earlier boot: no process has it.
+const EARLIER_BOOT: u64 = u64::MAX;
+
+/// This boot, as records save it beside a pid and its start time, which repeat after a reboot.
+/// `None` where the system names no boot.
+pub(crate) fn current_boot() -> Option<u64> {
+    static BOOT: OnceLock<Option<u64>> = OnceLock::new();
+    *BOOT.get_or_init(|| roomia_platform::crash::boot_id().and_then(|id| parse_boot(&id)))
+}
+
+/// The first 64 bits of a boot id written as a UUID.
+fn parse_boot(id: &str) -> Option<u64> {
+    let digits: String = id.chars().filter(char::is_ascii_hexdigit).take(16).collect();
+    u64::from_str_radix(&digits, 16).ok()
+}
+
+/// Whether a record saved in `boot` is from before the last reboot. Records of older versions
+/// name no boot and never are.
+pub(crate) fn from_earlier_boot(boot: Option<u64>) -> bool {
+    boot.zip(current_boot())
+        .is_some_and(|(saved, current)| saved != current)
+}
+
+/// The saved start time `birth` as this boot reads it, for [`same_process`] and
+/// [`runner_alive`].
+pub(crate) fn birth_here(birth: Option<u64>, boot: Option<u64>) -> Option<u64> {
+    if from_earlier_boot(boot) {
+        Some(EARLIER_BOOT)
+    } else {
+        birth
+    }
+}
+
 pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
+    if birth == Some(EARLIER_BOOT) {
+        return false;
+    }
     if let Some(current) = process_birth(pid) {
         return birth.is_none_or(|birth| birth == current);
     }
@@ -9096,7 +9162,7 @@ fn interrupt(job: &Job) -> Result<()> {
     ensure!(
         args.next() == Some(job.id.as_bytes())
             && args.next() == Some(b"job-run")
-            && process_birth(pid) == job.birth,
+            && process_birth(pid) == job.birth_here(),
         "job runner identity changed"
     );
     // The runner interrupts its active adapter, which kills and reaps the CLI group.
@@ -9111,7 +9177,7 @@ fn interrupt(job: &Job) -> Result<()> {
     let pid = job.pid;
     ensure!(pid > 1, "invalid job process group");
     ensure!(
-        job.birth.is_some() && process_birth(pid) == job.birth,
+        job.birth.is_some() && process_birth(pid) == job.birth_here(),
         "job runner identity changed"
     );
     // Where the arguments can be read, they must still name this job's runner.
@@ -9138,6 +9204,30 @@ fn interrupt(job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_pid_of_an_earlier_boot_is_not_the_saved_process() {
+        let pid = process::id();
+        let birth = process_birth(pid);
+        let current = current_boot().unwrap();
+        // The same pid and start time, as a reused id can have after a reboot.
+        assert!(same_process(pid, birth_here(birth, Some(current))));
+        assert!(!same_process(pid, birth_here(birth, Some(current ^ 1))));
+        assert!(!same_process(pid, birth_here(None, Some(current ^ 1))));
+        // Records of older versions name no boot and are read as before.
+        assert!(same_process(pid, birth_here(birth, None)));
+        assert!(same_process(pid, birth_here(None, None)));
+    }
+
+    #[test]
+    fn a_boot_id_is_saved_as_its_first_64_bits() {
+        assert_eq!(
+            parse_boot("01234567-89ab-4def-8123-456789abcdef"),
+            Some(0x0123_4567_89ab_4def)
+        );
+        assert_eq!(parse_boot(""), None);
+    }
 
     #[test]
     fn job_logs_hide_credentials() {

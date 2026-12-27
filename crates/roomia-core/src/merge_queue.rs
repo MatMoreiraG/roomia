@@ -909,6 +909,7 @@ fn queue_and_run(
         id: id.into(),
         pid,
         birth: jobs::process_birth(pid),
+        boot: jobs::current_boot(),
         approved_at: jobs.review_approved_at(id),
         state: EntryState::Queued,
         candidate: None,
@@ -1418,7 +1419,14 @@ fn wait_turn(
                     Ok(Some(entry)) => {
                         let location = match entry.room.path(head) {
                             Ok(location) => location,
-                            Err(_) if jobs::same_process(entry.pid, entry.birth) => break,
+                            Err(_)
+                                if jobs::same_process(
+                                    entry.pid,
+                                    jobs::birth_here(entry.birth, entry.boot),
+                                ) =>
+                            {
+                                break;
+                            }
                             Err(_) => {
                                 // A vanished room with no live runner must not stall the FIFO.
                                 queue.remove(head)?;
@@ -1673,6 +1681,7 @@ fn recover(
     entry.room = EntryRoom::for_room(&room)?;
     entry.pid = pid;
     entry.birth = birth;
+    entry.boot = jobs::current_boot();
     entry.recovered += 1;
     entry.state = EntryState::Queued;
     entry.candidate = None;
@@ -3280,6 +3289,9 @@ struct Entry {
     id: String,
     pid: u32,
     birth: Option<u64>,
+    /// The boot `birth` counts from; entries of older versions do not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approved_at: Option<chrono::DateTime<chrono::Utc>>,
     state: EntryState,
@@ -3362,7 +3374,8 @@ impl Entry {
     }
 
     fn holder_alive(&self, room: &Path) -> bool {
-        valid_id(&self.id) && jobs::runner_alive(&room.join("jobs"), &self.id, self.pid, self.birth)
+        let birth = jobs::birth_here(self.birth, self.boot);
+        valid_id(&self.id) && jobs::runner_alive(&room.join("jobs"), &self.id, self.pid, birth)
     }
 }
 
@@ -4769,6 +4782,7 @@ mod tests {
                 // No such process: the holder is dead.
                 pid: u32::MAX - 1,
                 birth: Some(1),
+                boot: None,
                 approved_at: None,
                 state,
                 candidate: None,

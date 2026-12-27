@@ -372,32 +372,11 @@ pub fn status(room: &Room) -> Result<Status> {
 
 #[cfg(target_os = "linux")]
 fn worker_lock_held(file: &File) -> Result<bool> {
-    use nix::sys::stat::{major, minor};
-    use std::os::unix::fs::MetadataExt;
-
     if crate::state::ofd_lock_held(file)? {
         return Ok(true);
     }
     // Older workers hold only a BSD flock. Check the kernel's lock table without taking one.
-    let metadata = file.metadata()?;
-    let dev = metadata.dev();
-    let key = format!("{:02x}:{:02x}:{}", major(dev), minor(dev), metadata.ino());
-    let locks = match fs::read_to_string("/proc/locks") {
-        Ok(locks) => locks,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    Ok(locks.lines().any(|line| {
-        let mut fields = line.split_ascii_whitespace().skip(1);
-        fields.next() == Some("FLOCK") && fields.nth(3) == Some(key.as_str())
-    }))
+    Ok(roomia_platform::lock::flock_listed(file)?)
 }
 
 #[cfg(not(target_os = "linux"))]

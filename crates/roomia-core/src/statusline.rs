@@ -464,6 +464,7 @@ mod tests {
             timeout_seconds: Some(100.0),
             pid: None,
             birth: None,
+            boot: None,
             handoff: false,
             merge_started: None,
             effort: None,

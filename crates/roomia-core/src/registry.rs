@@ -17,7 +17,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    jobs::{JobSummary, Jobs, Status, runner_alive},
+    jobs::{JobSummary, Jobs, Status, birth_here, runner_alive},
     room::Room,
     room_identity::{Binding, DirectoryId, RoomId},
     room_locator::{self, Candidates, RoomLocation},
@@ -47,12 +47,16 @@ pub(crate) struct Entry {
 pub(crate) struct Process {
     pub(crate) pid: u32,
     pub(crate) birth: Option<u64>,
+    /// The boot `birth` counts from; entries of older versions do not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boot: Option<u64>,
 }
 
 impl Process {
     /// Alive as a runner of job `id` in `room`, which also covers a pid this process cannot see.
     pub(crate) fn alive(self, room: &Path, id: &str) -> bool {
-        self.pid != 0 && runner_alive(&room.join("jobs"), id, self.pid, self.birth)
+        let birth = birth_here(self.birth, self.boot);
+        self.pid != 0 && runner_alive(&room.join("jobs"), id, self.pid, birth)
     }
 }
 
@@ -81,13 +85,25 @@ impl<'a> Event<'a> {
         finished: Option<DateTime<Utc>>,
     ) -> Self {
         let process = ((status.seated() || status == Status::Queued) && pid != 0)
-            .then_some(Process { pid, birth });
+            .then_some(Process {
+                pid,
+                birth,
+                boot: None,
+            });
         Self {
             id,
             seated: process.and(Some(agent)).filter(|_| status.seated()),
             process,
             finished,
         }
+    }
+
+    /// Names the boot the process's start time counts from.
+    pub(crate) fn in_boot(mut self, boot: Option<u64>) -> Self {
+        if let Some(process) = &mut self.process {
+            process.boot = boot;
+        }
+        self
     }
 
     fn changes(&self, entry: &Entry) -> bool {
@@ -914,6 +930,7 @@ mod tests {
         Process {
             pid: process::id(),
             birth: process_birth(process::id()),
+            boot: None,
         }
     }
 
@@ -1178,6 +1195,7 @@ mod tests {
         let dead_process = Process {
             pid: u32::MAX - 1,
             birth: None,
+            boot: None,
         };
         for (room, updated, jobs) in [
             (&own, now(), vec![me()]),
@@ -1246,6 +1264,7 @@ mod tests {
         let dead = Process {
             pid: u32::MAX - 1,
             birth: None,
+            boot: None,
         };
         let entry = |room: &PathBuf, jobs: Vec<(&str, Process, Option<&str>)>| Entry {
             room: room.clone(),
@@ -1404,6 +1423,7 @@ mod tests {
         let dead = Process {
             pid: u32::MAX - 1,
             birth: None,
+            boot: None,
         };
         let mut stored = Entry {
             room: room.clone(),
