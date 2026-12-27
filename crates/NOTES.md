@@ -559,6 +559,20 @@ picks one (app buttons, `roomia merge next-step ID redo|stronger|effort|later|le
 when the user rejected, in the app). The choice goes to the leader's mailbox, and the leader places
 the call; `later` sends nothing. Roomia starts no call by itself and locks no tool.
 
+Approval in part and line notes (#170, `workspace/hunks.rs`). A waiting job's diff is split into
+changes numbered from 1: one per hunk, or a whole file for a new, deleted, binary, mode-changed,
+link or type-changed one, and one change for both sides of a rename or of a file swapped with a
+folder. Approving with changes dropped (app Jobs tab, `roomia merge review ID` to list them, then
+`merge approve --drop 2,3`) builds the kept commit from the two blobs of each file, never with
+`git apply`, and approves that commit through the usual merge gate, which is where a kept change
+that needed a dropped one fails. Its parent is the job's start (and the room commit of a conflict
+resolution), not the reviewed commit, so dropped work never enters room history; the reviewed
+commit stays on `roomia/dropped/ID-HEAD` and the dropped part as a patch in the room's `saved/`
+folder. A fix round after such an approval is told not to bring the work back and is always
+reviewed again. Dropping every change is refused (reject instead). Line notes go with a send-back,
+as `FILE:LINE` (`(removed line, old file)` for a deleted line): click a line in the app, or
+`merge send-back ID --line FILE:LINE NOTE`. MCP has neither option.
+
 `[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. A merging job holds no chair, so the queue first waits for one (queued jobs leave it the next free one), lends it to the resolver and frees it again. No chair wait has a time limit (#349): a queued job, a conflict resolution and a send-back wait until a chair is free, the job is cancelled or the process is stopped. One wait ends with an error (#359, `Jobs::ensure_chair_can_free`): a leader waits for the job in the foreground (`leader_call` on the record names that process; background, handed-off and unattended work has none) and every chair the job could take is held by a job in review, a blocked job with a session or an open conversation, which only that leader can settle. The error names them. Queued time is not elapsed time, never counts against an estimate or limit and records no overrun; a queued job whose process died is marked failed.
 
 At most eight jobs of a room are unfinished at once (`MAX_UNFINISHED` in `jobs.rs`, #350), because a merging job holds no chair. Running, fixing and merging jobs count, also while they wait for the merge queue or a chair to fix; jobs in leader review, blocked, parked, finished or waiting for a job they started from do not. At the cap a new call stays queued even with a free chair, with the reason as its `phase` in `room_status` and `job_status`, and starts when the count drops. The cap never holds a fix round, an approved review, a send-back, a job that moves to a fallback agent or a conflict resolver (`uncapped` on the queued record), so the count can pass eight for a while.

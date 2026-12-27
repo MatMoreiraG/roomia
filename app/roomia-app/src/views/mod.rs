@@ -347,6 +347,8 @@ pub struct RoomiaApp {
     jobs_diff_focus: gpui::FocusHandle,
     /// Takes the keys of the Jobs panel's reason or note.
     jobs_note_focus: gpui::FocusHandle,
+    /// Takes the keys of the note on a line of a job's diff.
+    jobs_line_focus: gpui::FocusHandle,
     jobs_diff_scroll: UniformListScrollHandle,
     project: gpui::Entity<ProjectView>,
     /// The Memory tab: notes, search, graph and user-note editor.
@@ -588,6 +590,7 @@ impl RoomiaApp {
             jobs_read_revision: 0,
             jobs_diff_focus: cx.focus_handle(),
             jobs_note_focus: cx.focus_handle(),
+            jobs_line_focus: cx.focus_handle(),
             jobs_diff_scroll: UniformListScrollHandle::new(),
             project,
             memory: MemoryTab::with_persisted_filter(),
