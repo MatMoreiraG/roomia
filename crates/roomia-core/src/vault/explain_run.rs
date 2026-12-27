@@ -17,12 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CODE_WRITER, NoteActor, Vault,
-    claims::Evidence,
+    claims::{ClaimKey, claim_key},
     explain::{self, Call, Estimate, Plan},
     explain_log::{EXPLAIN_LOG_FILE, RunLog},
     explain_reply::{self, Rejected},
     inventory, parts, ranges,
-    write::single_line,
 };
 use crate::{room::atomic_write, state::UnlockOnDrop};
 
@@ -449,17 +448,6 @@ impl Vault {
         }
         Ok(filed)
     }
-}
-
-/// A claim's words and quoted lines, wherever in the file those are now.
-type ClaimKey = (String, Vec<(String, String)>);
-
-fn claim_key(text: &str, evidence: &[Evidence]) -> ClaimKey {
-    let quoted = evidence
-        .iter()
-        .map(|evidence| (evidence.file.clone(), evidence.excerpt.clone()))
-        .collect();
-    (single_line(text), quoted)
 }
 
 /// Holds the run lock until the returned guard is dropped.

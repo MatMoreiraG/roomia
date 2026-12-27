@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     CODE_WRITER, Vault,
+    claims::{self, ClaimCheck, ClaimKey, Verdict},
     explain::Plan,
     explain_log::{RunLog, key},
     explain_reply::{ReplyClaim, ReplyNote, map_links},
@@ -53,6 +54,10 @@ struct Labels {
     all_files: &'static str,
     claims: &'static str,
     partly: &'static str,
+    /// A page notice when a claim it cites needs a look.
+    claims_stale: &'static str,
+    /// The mark after a claim whose evidence needs a look.
+    claim_stale: &'static str,
     not_yet: &'static str,
     left_out: &'static str,
 }
@@ -61,6 +66,8 @@ const ENGLISH: Labels = Labels {
     all_files: "All files",
     claims: "Claims",
     partly: "Only part of this file is explained so far.",
+    claims_stale: "Some claims need a look.",
+    claim_stale: "needs a look",
     not_yet: "not explained yet",
     left_out: "left out",
 };
@@ -69,6 +76,8 @@ const PORTUGUESE: Labels = Labels {
     all_files: "Todos os arquivos",
     claims: "Afirmações",
     partly: "Só parte deste arquivo foi explicada até agora.",
+    claims_stale: "Algumas afirmações precisam de revisão.",
+    claim_stale: "precisa de revisão",
     not_yet: "ainda não explicado",
     left_out: "ficou de fora",
 };
@@ -123,6 +132,18 @@ impl Vault {
             .collect();
         let answered = log.answered();
 
+        // The claims the pages cite, checked once for all of them; the verdicts are remembered,
+        // so writing the same pages again after a reopen reads no source twice. Before the lock:
+        // checking takes it.
+        let stored = self.claims()?;
+        let stale: BTreeMap<ClaimKey, ClaimCheck> = stored
+            .claims
+            .iter()
+            .zip(self.check_claims(&stored.claims))
+            .filter(|(_, check)| !check.is_current())
+            .map(|(claim, check)| (claims::claim_key(&claim.text, &claim.evidence), check))
+            .collect();
+
         let _lock = self.lock()?;
         let mut out = PagesWritten::default();
         let mut ours = Vec::new();
@@ -144,7 +165,7 @@ impl Vault {
             if notes.is_empty() {
                 continue;
             }
-            let body = file_page(file, &notes, partly, &links, labels);
+            let body = file_page(file, &notes, partly, &links, &stale, labels);
             let path = format!("{}.md", names[*file]);
             self.put_page(path, &body, &mut out, &mut ours)?;
         }
@@ -343,21 +364,27 @@ fn page_links(text: &str, links: &BTreeMap<&str, &str>) -> String {
 }
 
 /// The body of a file's page. A file cut into ranges may have a note from each of several calls.
+/// `stale` holds the check of each stored claim that needs a look, by [`claims::claim_key`].
 fn file_page(
     file: &str,
     notes: &[&ReplyNote],
     partly: bool,
     links: &BTreeMap<&str, &str>,
+    stale: &BTreeMap<ClaimKey, ClaimCheck>,
     labels: &Labels,
 ) -> String {
     let mut body = format!("# {file}\n");
+    let claims: Vec<&ReplyClaim> = notes.iter().flat_map(|note| &note.claims).collect();
+    let cited = |claim: &ReplyClaim| stale.get(&claims::claim_key(&claim.text, &claim.evidence));
     if partly {
         let _ = write!(body, "\n*{}*\n", labels.partly);
+    }
+    if claims.iter().any(|claim| cited(claim).is_some()) {
+        let _ = write!(body, "\n*{}*\n", labels.claims_stale);
     }
     for note in notes {
         let _ = write!(body, "\n{}\n", page_links(&note.text, links));
     }
-    let claims: Vec<&ReplyClaim> = notes.iter().flat_map(|note| &note.claims).collect();
     if !claims.is_empty() {
         let _ = write!(body, "\n## {}\n\n", labels.claims);
         for claim in claims {
@@ -367,7 +394,18 @@ fn file_page(
                 .map(|evidence| format!("`{}:{}`", evidence.file, evidence.line))
                 .collect();
             let text = page_links(&claim.text, links);
-            let _ = writeln!(body, "- {text} ({})", places.join(", "));
+            let _ = write!(body, "- {text} ({})", places.join(", "));
+            match cited(claim) {
+                Some(check) => {
+                    let _ = writeln!(body, " — *{}*", labels.claim_stale);
+                    for one in &check.evidence {
+                        if let Verdict::NeedsLook(reason) = &one.verdict {
+                            let _ = writeln!(body, "  - {}", reason.explain(&one.evidence));
+                        }
+                    }
+                }
+                None => body.push('\n'),
+            }
         }
     }
     body
@@ -379,6 +417,7 @@ mod tests {
 
     use super::*;
     use crate::vault::{
+        NoteActor,
         explain::{self, Call},
         explain_log::EXPLAIN_LOG_FILE,
         explain_reply::Prompt,
@@ -533,6 +572,98 @@ mod tests {
         }
         assert_eq!(fixture.read("wiki/files/00.rs.md")?, render("# 00.rs\n"));
         assert_eq!(fs::read_dir(fixture.vault.root.join("user"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_claim_marks_only_the_page_that_cites_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = roomia_platform::fs::canonicalize(temp.path())?;
+        let room = workspace.join(".roomia");
+        fs::create_dir_all(&room)?;
+        let vault = Vault::init(&room, &workspace)?;
+        for (file, body) in [
+            ("a.rs", "fn a() {\n    let x = 1;\n    x + 1\n}\n"),
+            ("b.rs", "fn b() {\n    let y = 2;\n    y + 2\n}\n"),
+        ] {
+            fs::write(workspace.join(file), body)?;
+        }
+        let range = |file: &str| SourceRange {
+            file: file.to_owned(),
+            first: 1,
+            last: 4,
+            bytes: 30,
+        };
+        let plan = explain::plan(Split {
+            ranges: vec![range("a.rs"), range("b.rs")],
+            skipped: Vec::new(),
+        });
+        assert_eq!(plan.calls.len(), 1);
+
+        // What a run leaves behind: each claim quoted, filed, and its note in the run log.
+        let mut claims = Vec::new();
+        for (file, text) in [("a.rs", "a adds one"), ("b.rs", "b adds two")] {
+            let claim = ReplyClaim {
+                text: text.to_owned(),
+                evidence: vec![vault.quote(file, 2, 3)?],
+            };
+            vault.file_claim(
+                NoteActor::Agent {
+                    writer: "codex",
+                    job: "j1",
+                },
+                &claim.text,
+                claim.evidence.clone(),
+            )?;
+            claims.push((file.to_owned(), claim));
+        }
+        let call = &plan.calls[0];
+        let prompt = Prompt {
+            text: None,
+            ranges: call.ranges.clone(),
+            skipped: Vec::new(),
+            known: BTreeSet::new(),
+        };
+        let log_path = room.join(EXPLAIN_LOG_FILE);
+        let mut log = RunLog::open(&log_path)?;
+        let number = log.start(&prompt, chrono::Utc::now(), None)?;
+        let notes = claims
+            .into_iter()
+            .map(|(file, claim)| ReplyNote {
+                file,
+                text: "Text.".to_owned(),
+                links: Vec::new(),
+                claims: vec![claim],
+            })
+            .collect();
+        log.finish(number, notes)?;
+        let records = room.join(parts::RECORDS_FILE);
+
+        vault.write_pages(&plan, &log, &records, "en")?;
+        let read = |vault: &Vault, name: &str| {
+            fs::read_to_string(vault.root().join(format!("wiki/files/{name}.md")))
+        };
+        let a = read(&vault, "a.rs")?;
+        assert!(a.contains("- a adds one (`a.rs:2`)\n"));
+        assert!(!a.contains("need a look"));
+
+        // The quoted lines of a.rs change; a reopened vault writes the pages again.
+        fs::write(
+            workspace.join("a.rs"),
+            "fn a() {\n    let x = 9;\n    x + 9\n}\n",
+        )?;
+        let reopened = Vault::at(&room, &workspace);
+        let log = RunLog::open(&log_path)?;
+        let second = reopened.write_pages(&plan, &log, &records, "en")?;
+
+        assert_eq!(second.pages, ["wiki/files/a.rs.md"]);
+        let a = read(&reopened, "a.rs")?;
+        assert!(a.contains("Some claims need a look."));
+        assert!(a.contains("- a adds one (`a.rs:2`) — *needs a look*"));
+        assert!(a.contains("the quoted lines are no longer in a.rs"));
+        let b = read(&reopened, "b.rs")?;
+        assert!(b.contains("- b adds two (`b.rs:2`)\n"));
+        assert!(!b.contains("need a look"));
         Ok(())
     }
 
