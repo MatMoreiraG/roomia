@@ -470,11 +470,26 @@ pub mod crash {
         read_proc("meminfo")
     }
 
-    /// The running system's boot identifier, if available.
+    /// The running system's boot identifier, if available: the same text in every process
+    /// until the machine boots again. It has no whitespace and at least 16 hex digits, which
+    /// readers may keep as a number. Linux `boot_id`, macOS `kern.bootsessionuuid`, on
+    /// Windows the creation time of the System process (so a Fast Startup shutdown, which
+    /// keeps the kernel session, is not a new boot). `None` on other systems.
     pub fn boot_id() -> Option<String> {
-        read_proc("sys/kernel/random/boot_id")
-            .map(|text| text.trim().to_owned())
-            .filter(|id| !id.is_empty())
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::boot_id()
+        }
+        #[cfg(windows)]
+        {
+            imp::boot_id()
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            read_proc("sys/kernel/random/boot_id")
+                .map(|text| text.trim().to_owned())
+                .filter(|id| !id.is_empty())
+        }
     }
 
     /// Linux system CPU counters, if available.
@@ -546,6 +561,24 @@ pub mod crash {
     /// Register a callback for process exit. Returns unsupported on Windows.
     pub fn register_exit(callback: extern "C" fn()) -> io::Result<()> {
         imp::register_exit(callback)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+    mod boot_tests {
+        #[test]
+        fn a_boot_id_is_stable_and_readable_as_a_number() {
+            let id = super::boot_id().expect("this system names its boot");
+            assert!(
+                !id.contains(|c: char| c.is_whitespace() || c == '\0'),
+                "{id:?}"
+            );
+            assert!(
+                id.chars().filter(char::is_ascii_hexdigit).count() >= 16,
+                "{id:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(super::boot_id(), Some(id));
+        }
     }
 }
 

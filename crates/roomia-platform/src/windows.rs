@@ -460,6 +460,104 @@ pub(crate) fn open_pty(_rows: u16, _cols: u16) -> io::Result<crate::pty::Pty> {
 
 // ---- crash ----
 
+/// The boot identifier: the System process's creation time as 16 hex digits. The kernel
+/// stores it once per boot, so setting the clock does not move it, unlike a boot time worked
+/// out from the uptime.
+pub(crate) fn boot_id() -> Option<String> {
+    static CREATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let created = match CREATED.get() {
+        Some(&created) => created,
+        None => {
+            let created = system_process_created()?;
+            *CREATED.get_or_init(|| created)
+        }
+    };
+    Some(format!("{created:016x}"))
+}
+
+// Declared here: windows-sys has it only behind a feature this crate does not enable.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        class: i32,
+        information: *mut std::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// The start of a `SYSTEM_PROCESS_INFORMATION` entry, up to the process id.
+#[repr(C)]
+struct ProcessEntry {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    reserved: [i64; 3],
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name_lengths: [u16; 2],
+    image_name_buffer: *const u16,
+    base_priority: i32,
+    unique_process_id: usize,
+}
+
+/// The creation time (FILETIME ticks) of the System process, pid 4. Any user may list it,
+/// though only privileged ones may open it.
+fn system_process_created() -> Option<u64> {
+    const SYSTEM_PROCESS_INFORMATION: i32 = 5;
+    const INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    const SYSTEM_PID: usize = 4;
+    // u64 elements keep the entries aligned.
+    let mut buffer = vec![0u64; 64 * 1024];
+    let mut attempts = 0;
+    loop {
+        let length = u32::try_from(buffer.len() * 8).ok()?;
+        let mut needed = 0;
+        // SAFETY: the buffer holds `length` writable bytes and `needed` is a live u32.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &mut needed,
+            )
+        };
+        if status >= 0 {
+            break;
+        }
+        attempts += 1;
+        if status != INFO_LENGTH_MISMATCH || attempts > 8 {
+            return None;
+        }
+        // Room for processes started before the next call.
+        buffer.resize((needed as usize).max(buffer.len() * 8) / 8 + 8 * 1024, 0);
+    }
+    let mut offset = 0;
+    loop {
+        if offset + std::mem::size_of::<ProcessEntry>() > buffer.len() * 8 {
+            return None;
+        }
+        // SAFETY: the range was just checked to lie in the buffer, and every field is plain
+        // data for which any bit pattern is valid.
+        let entry = unsafe {
+            buffer
+                .as_ptr()
+                .byte_add(offset)
+                .cast::<ProcessEntry>()
+                .read_unaligned()
+        };
+        if entry.unique_process_id == SYSTEM_PID {
+            return u64::try_from(entry.create_time)
+                .ok()
+                .filter(|&time| time > 0);
+        }
+        if entry.next_entry_offset == 0 {
+            return None;
+        }
+        offset += entry.next_entry_offset as usize;
+    }
+}
+
 pub(crate) fn page_bytes() -> io::Result<u64> {
     unsupported("process page size")
 }
@@ -944,5 +1042,16 @@ pub(crate) fn unlock_byte(file: &File) -> io::Result<()> {
         Ok(())
     } else {
         Err(error)
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    #[test]
+    fn the_system_process_keeps_its_creation_time() {
+        // Read twice from the system, not through the cache of `boot_id`.
+        let first = super::system_process_created().expect("the System process has a time");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(super::system_process_created(), Some(first));
     }
 }

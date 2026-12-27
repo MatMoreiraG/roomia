@@ -132,6 +132,29 @@ fn process_arguments(pid: u32) -> io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
+/// `kern.bootsessionuuid`: a UUID made at each boot. Unlike `kern.boottime` it does not move
+/// when the clock is set.
+pub(crate) fn boot_id() -> Option<String> {
+    let mut buffer = [0u8; 64];
+    let mut size = buffer.len();
+    // SAFETY: the name is NUL-terminated and the output buffer holds `size` bytes.
+    if unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let text = buffer.get(..size)?.split(|byte| *byte == 0).next()?;
+    let id = std::str::from_utf8(text).ok()?.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
 /// Splits a `KERN_PROCARGS2` block into the arguments and the environment.
 fn split_arguments(block: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let argc = usize::try_from(i32::from_ne_bytes(block.get(..4)?.try_into().ok()?)).ok()?;
