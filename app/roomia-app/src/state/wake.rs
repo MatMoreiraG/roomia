@@ -342,6 +342,32 @@ pub fn should_run_tick(watcher: &Watcher, watermark: Watermark) -> bool {
     has_unread || has_open_deliveries(watcher)
 }
 
+/// How far the newest wake of a room's leader got, as its delivery record tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryStage {
+    /// Recorded, with no attempt made yet (held while the leader listens for mail, or while an
+    /// older wake is in flight).
+    Queued,
+    /// Attempted, but the client has not confirmed it.
+    Requested,
+    /// The client accepted the notice.
+    Confirmed,
+    /// The leader read the mail.
+    Consumed,
+    /// Given up on.
+    Failed,
+}
+
+fn delivery_stage(record: &DeliveryRecord) -> DeliveryStage {
+    match record.state {
+        DeliveryState::Pending if record.attempts == 0 => DeliveryStage::Queued,
+        DeliveryState::Pending => DeliveryStage::Requested,
+        DeliveryState::Accepted => DeliveryStage::Confirmed,
+        DeliveryState::Consumed => DeliveryStage::Consumed,
+        DeliveryState::Failed => DeliveryStage::Failed,
+    }
+}
+
 /// Owns one `wake::Watcher` per room that has a live leader pane.
 pub struct WakeHost {
     watchers: HashMap<PathBuf, Watcher>,
@@ -527,6 +553,23 @@ impl WakeHost {
         self.failures.get(room).map(String::as_str)
     }
 
+    /// Stage of the newest wake of `room`'s registered leader session; `None` before its first
+    /// wake and without a registration.
+    pub fn delivery(&self, room: &Path) -> Option<DeliveryStage> {
+        let watcher = self.watchers.get(room)?;
+        let active = watcher.registry().active(LEADER_RECIPIENT)?;
+        watcher
+            .records()
+            .values()
+            .filter(|record| {
+                record.key.recipient == active.recipient
+                    && record.key.program == active.program
+                    && record.key.session_id == active.session_id
+            })
+            .max_by_key(|record| record.key.watermark)
+            .map(delivery_stage)
+    }
+
     /// Runs one wake tick for `room` with the host's transport set. Returns early before
     /// touching disk when `room` has no watchable registration or open delivery, and skips
     /// `Watcher::tick` when there is no unread mail and no open delivery. Updates
@@ -689,6 +732,16 @@ impl WakeHostHandle {
             rooms
                 .iter()
                 .filter_map(|room| Some((room.clone(), host.failure(room)?.to_owned())))
+                .collect()
+        })
+    }
+
+    /// [`WakeHost::delivery`] of each room in `rooms` that has one.
+    pub fn deliveries(&self, rooms: &[PathBuf]) -> HashMap<PathBuf, DeliveryStage> {
+        self.with_host(|host| {
+            rooms
+                .iter()
+                .filter_map(|room| Some((room.clone(), host.delivery(room)?)))
                 .collect()
         })
     }
@@ -1061,6 +1114,57 @@ mod tests {
         assert!(persisted.active(LEADER_RECIPIENT).is_none());
         assert_eq!(persisted.highest_generation(), Some(2));
         Ok(())
+    }
+
+    #[test]
+    fn delivery_stage_follows_the_newest_record_of_the_registered_session() -> Result<()> {
+        struct Accepting;
+        impl Transport for Accepting {
+            fn deliver(
+                &self,
+                _: &Registration,
+                _: &str,
+                _: &str,
+            ) -> std::result::Result<wake::Accepted, wake::Error> {
+                Ok(wake::Accepted)
+            }
+        }
+
+        let room = tempfile::tempdir()?;
+        let mut host = WakeHost {
+            transports: Box::new(Accepting),
+            ..WakeHost::default()
+        };
+        assert_eq!(host.delivery(room.path()), None);
+        let codex = sample_record(room.path(), "codex", 12, 9, Some("cx-1"));
+        host.register_from_record(room.path(), &codex, None)?;
+        assert_eq!(host.delivery(room.path()), None);
+
+        leader_mail::open(room.path())?.deliver(Envelope::new("1 job finished"))?;
+        host.tick_room(room.path(), sample_time())?;
+        assert_eq!(host.delivery(room.path()), Some(DeliveryStage::Confirmed));
+
+        leader_mail::read_text(room.path())?;
+        host.tick_room(room.path(), sample_time())?;
+        assert_eq!(host.delivery(room.path()), Some(DeliveryStage::Consumed));
+
+        // Another session of the same pane has had no wake of its own.
+        let other = sample_record(room.path(), "codex", 12, 9, Some("cx-2"));
+        host.register_from_record(room.path(), &other, Some(1))?;
+        assert_eq!(host.delivery(room.path()), None);
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_stage_tells_a_queued_wake_from_a_requested_one() {
+        let registration = Registration::new("/rooms/e", LEADER_RECIPIENT, "codex", None, 1, "");
+        let key = wake::DeliveryKey::for_registration(&registration, 1);
+        let mut record = DeliveryRecord::new_pending(key);
+        assert_eq!(delivery_stage(&record), DeliveryStage::Queued);
+        record.attempts = 1;
+        assert_eq!(delivery_stage(&record), DeliveryStage::Requested);
+        record.state = DeliveryState::Failed;
+        assert_eq!(delivery_stage(&record), DeliveryStage::Failed);
     }
 
     #[test]
