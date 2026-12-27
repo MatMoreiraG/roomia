@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    NoteActor, Vault,
+    CODE_WRITER, NoteActor, Vault, atomic_write,
     coverage::scan_secrets,
     hex,
     index::{self, CachedVerdict},
@@ -388,6 +388,94 @@ impl Vault {
             return Err(error);
         }
         claim.id = name.trim_end_matches(".toml").to_owned();
+        Ok(claim)
+    }
+
+    /// Rewrites one claim in place and commits only its record, so the vault's git keeps the
+    /// version it replaces. `text` and `evidence` replace what is stored; `None` keeps it. To say
+    /// a claim is still true, pass fresh [`Vault::quote`] evidence and no text.
+    ///
+    /// The id and the date stay. The writer and job become the actor's only when the text
+    /// changes. Refused, with the record as it was, when new evidence does not hold in the working
+    /// tree. A record edited by hand is committed as it is before being replaced. Takes the vault
+    /// lock: do not call it while holding it.
+    pub fn refresh_claim(
+        &self,
+        actor: NoteActor<'_>,
+        id: &str,
+        text: Option<&str>,
+        evidence: Option<Vec<Evidence>>,
+    ) -> Result<Claim> {
+        ensure!(self.exists(), "this room has no vault");
+        ensure!(
+            !id.is_empty() && !id.starts_with('.') && !id.contains(['/', '\\']),
+            "{id:?} is not a claim id"
+        );
+        ensure!(
+            text.is_some() || evidence.is_some(),
+            "nothing to refresh: give a text or evidence"
+        );
+        let text = text.map(single_line);
+        if let Some(text) = &text {
+            ensure!(!text.is_empty(), "the claim is empty");
+            ensure!(
+                scan_secrets(text).is_empty(),
+                "the claim seems to hold a secret"
+            );
+        }
+        if let Some(evidence) = &evidence {
+            ensure!(!evidence.is_empty(), "a claim needs evidence");
+            let mut checker = Checker::open(self);
+            for one in evidence {
+                ensure!(
+                    index::normalize(&one.file).as_deref() == Some(one.file.as_str()),
+                    "{} is not a path inside the workspace",
+                    one.file
+                );
+                ensure!(
+                    scan_secrets(&one.excerpt).is_empty(),
+                    "the evidence from {} seems to hold a secret",
+                    one.file
+                );
+                ensure!(
+                    matches!(checker.check(one), Verdict::Current(_)),
+                    "the evidence from {} does not hold: quote it again",
+                    one.file
+                );
+            }
+        }
+
+        let _lock = self.lock()?;
+        let folder = self.root.join(CLAIMS_FOLDER);
+        let path = format!("{CLAIMS_FOLDER}/{id}.toml");
+        let file = self.root.join(&path);
+        ensure!(
+            fs::symlink_metadata(&folder).is_ok_and(|found| found.is_dir())
+                && fs::symlink_metadata(&file).is_ok_and(|found| found.is_file()),
+            "there is no claim {id}"
+        );
+        let old = fs::read(&file)?;
+        let mut claim =
+            read_claim(&file, id).with_context(|| format!("could not read claim {id}"))?;
+        if let Some(text) = text.filter(|text| *text != claim.text) {
+            claim.text = text;
+            actor.writer().clone_into(&mut claim.writer);
+            claim.job = actor.job().map(str::to_owned);
+        }
+        if let Some(evidence) = evidence {
+            claim.evidence = evidence;
+        }
+        let bytes = toml::to_string(&claim)?;
+
+        // The replaced version has to be in history before it is overwritten.
+        self.commit_paths(CODE_WRITER, "Keep a claim before refreshing it", &[&path])?;
+        atomic_write(&file, bytes.as_bytes())?;
+        if let Err(error) = self.commit_paths(actor.writer(), "Refresh a claim", &[&path]) {
+            atomic_write(&file, &old)
+                .with_context(|| format!("could not restore claim {id} after: {error:#}"))?;
+            let _ = self.git(&["reset", "--quiet", "HEAD", "--", &path]);
+            return Err(error);
+        }
         Ok(claim)
     }
 
@@ -831,3 +919,115 @@ impl<'a> Checker<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::super::output;
+    use super::*;
+
+    const SOURCE: &str = "pub fn lock() -> u32 {\n    let first = 1;\n    first + 1\n}\n";
+
+    /// A project without git, a vault and two filed claims about `src/lock.rs`.
+    fn fixture() -> (tempfile::TempDir, Vault, Claim, Claim) {
+        let dir = tempfile::tempdir().expect("temporary folder");
+        let workspace = roomia_platform::fs::canonicalize(dir.path()).expect("canonical folder");
+        let room = workspace.join(".roomia");
+        fs::create_dir_all(&room).expect("room");
+        fs::create_dir_all(workspace.join("src")).expect("src");
+        fs::write(workspace.join("src/lock.rs"), SOURCE).expect("source");
+        let vault = Vault::init(&room, &workspace).expect("vault init");
+        let file = |text| {
+            let evidence = vault.quote("src/lock.rs", 2, 3).expect("quote");
+            let actor = NoteActor::Agent {
+                writer: "codex",
+                job: "a1",
+            };
+            vault
+                .file_claim(actor, text, vec![evidence])
+                .expect("claim")
+        };
+        let (target, other) = (file("The lock adds one"), file("The lock starts at one"));
+        (dir, vault, target, other)
+    }
+
+    fn record(vault: &Vault, claim: &Claim) -> String {
+        fs::read_to_string(vault.root.join(format!("claims/{}.toml", claim.id))).expect("record")
+    }
+
+    fn committed(vault: &Vault, revision: &str, claim: &Claim) -> String {
+        let spec = format!("{revision}:claims/{}.toml", claim.id);
+        let found = output(vault.vault_git().args(["show", &spec])).expect("committed record");
+        String::from_utf8(found).expect("UTF-8")
+    }
+
+    #[test]
+    fn new_text_changes_only_the_target_and_history_keeps_the_old_one() {
+        let (_dir, vault, target, other) = fixture();
+        let (before, untouched) = (record(&vault, &target), record(&vault, &other));
+
+        let new = vault
+            .refresh_claim(NoteActor::User, &target.id, Some("It returns two"), None)
+            .expect("refresh");
+
+        assert_eq!((&new.id, new.text.as_str()), (&target.id, "It returns two"));
+        assert_eq!((new.writer.as_str(), new.job.as_deref()), ("user", None));
+        assert_eq!(new.evidence, target.evidence);
+        assert_eq!(record(&vault, &other), untouched);
+        assert_eq!(committed(&vault, "HEAD", &target), record(&vault, &target));
+        assert_eq!(committed(&vault, "HEAD~1", &target), before);
+        assert_eq!(vault.claims().expect("claims").claims.len(), 2);
+    }
+
+    #[test]
+    fn still_true_quotes_again_and_keeps_the_text_and_a_hand_edit_stays_in_history() {
+        let (_dir, vault, target, other) = fixture();
+        let untouched = record(&vault, &other);
+        let by_hand = format!("# checked by hand\n{}", record(&vault, &target));
+        fs::write(
+            vault.root.join(format!("claims/{}.toml", target.id)),
+            &by_hand,
+        )
+        .expect("edit");
+        let changed = SOURCE.replace("first + 1", "first + 2");
+        fs::write(vault.workspace.join("src/lock.rs"), changed).expect("source");
+        let quoted = vault.quote("src/lock.rs", 2, 3).expect("quote");
+
+        let new = vault
+            .refresh_claim(NoteActor::User, &target.id, None, Some(vec![quoted]))
+            .expect("refresh");
+
+        assert_eq!(
+            (&new.text, &new.writer, &new.job, &new.created),
+            (&target.text, &target.writer, &target.job, &target.created)
+        );
+        assert!(vault.check_claims(std::slice::from_ref(&new))[0].is_current());
+        assert_eq!(record(&vault, &other), untouched);
+        assert_eq!(committed(&vault, "HEAD~1", &target), by_hand);
+    }
+
+    #[test]
+    fn a_refused_or_failed_refresh_leaves_the_record_as_it_was() {
+        let (_dir, vault, target, _) = fixture();
+        let before = record(&vault, &target);
+        let mut wrong = target.evidence.clone();
+        wrong[0].excerpt = "    gone".into();
+        wrong[0].fingerprint = fingerprint("    gone");
+
+        for (id, text, evidence) in [
+            (target.id.as_str(), None, None),
+            (target.id.as_str(), Some(" "), None),
+            (target.id.as_str(), None, Some(Vec::new())),
+            (target.id.as_str(), None, Some(wrong)),
+            ("missing", Some("New"), None),
+            ("../claims", Some("New"), None),
+        ] {
+            let refused = vault.refresh_claim(NoteActor::User, id, text, evidence);
+            assert!(refused.is_err(), "{id} {text:?}");
+        }
+        // Git refuses an empty author, so this fails after the record was written.
+        let failed = vault.refresh_claim(NoteActor::Leader(""), &target.id, Some("New"), None);
+        assert!(failed.is_err());
+        assert_eq!(record(&vault, &target), before);
+        assert_eq!(committed(&vault, "HEAD", &target), before);
+    }
+}
