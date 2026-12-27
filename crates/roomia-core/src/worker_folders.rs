@@ -379,7 +379,7 @@ fn not_signed_in(account: &str, named: Option<&Folder>) -> String {
 fn unchecked(account: &str, adapter: &str) -> String {
     format!(
         "The call was refused: the worker login of {account} could not be checked. The status \
-         command of the {adapter} CLI could not run, took more than 10 s, or exited with a code \
+         command of the {adapter} CLI could not run in the sandbox, took more than 10 s, or exited with a code \
          other than 0 and 1. The call does not fall back to the account's own folder, because it \
          could then change your own setup. Run `roomia worker logins` to check again, or \
          `roomia worker login {account}` to sign in again."

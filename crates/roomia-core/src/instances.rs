@@ -265,7 +265,7 @@ pub fn executable(room: &Path, name: &OsStr) -> bool {
     executable_path(room, name).is_some()
 }
 
-fn executable_path(room: &Path, name: &OsStr) -> Option<PathBuf> {
+pub(crate) fn executable_path(room: &Path, name: &OsStr) -> Option<PathBuf> {
     let is_executable = |path: &Path| {
         fs::metadata(path).is_ok_and(|meta| roomia_platform::fs::is_executable(path, &meta))
     };

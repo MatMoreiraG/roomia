@@ -3554,12 +3554,12 @@ pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<O
 pub(crate) struct OwnRun {
     scratch: tempfile::TempDir,
     pub(crate) workspace: PathBuf,
+    program: PathBuf,
     home: PathBuf,
 }
 
 impl OwnRun {
-    /// Refuses a `cmd` that is not installed: `bwrap` would exit with 1 for it, which a login
-    /// check reads as signed out.
+    /// Refuses a `cmd` that is not installed.
     pub(crate) fn new(home: &Path, cmd: &Command) -> Result<Self> {
         let cache = quota::cache_dir(home);
         fs::create_dir_all(&cache)?;
@@ -3567,14 +3567,12 @@ impl OwnRun {
             .prefix("own-run-")
             .tempdir_in(&cache)?;
         let workspace = roomia_platform::fs::canonicalize(scratch.path())?;
-        let program = cmd.get_program();
-        ensure!(
-            crate::instances::executable(&workspace, program),
-            "{} is not installed",
-            program.to_string_lossy()
-        );
+        let name = cmd.get_program();
+        let program = crate::instances::executable_path(&workspace, name)
+            .with_context(|| format!("{} is not installed", name.to_string_lossy()))?;
         Ok(Self {
             workspace,
+            program: roomia_platform::fs::canonicalize(&program)?,
             scratch,
             home: home.to_owned(),
         })
@@ -3602,6 +3600,22 @@ impl OwnRun {
                 .into_iter()
                 .filter_map(quota::primary_dir),
         );
+        // `bwrap` exits with 1 for a program it can't see, which a login check reads as signed out.
+        let secrets = platform::SECRET_PATHS
+            .iter()
+            .map(|path| self.home.join(path));
+        for dir in secrets
+            .chain(platform::extra_secret_paths())
+            .chain(hide.iter().cloned())
+        {
+            ensure!(
+                !self.program.starts_with(crate::accounts::canonical(&dir))
+                    || writable.iter().any(|dir| self.program.starts_with(dir)),
+                "{} is installed in {}, which the sandbox hides",
+                self.program.display(),
+                dir.display()
+            );
+        }
         let cmd = platform::sandbox(
             cmd,
             &self.workspace,

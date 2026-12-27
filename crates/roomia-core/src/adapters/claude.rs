@@ -323,6 +323,9 @@ pub(crate) fn supports_compact(room: &Room, limit: u64, config: &Config) -> bool
     let mut cmd = claude_command(room);
     config.env_args(&mut cmd, "claude");
     cmd.arg("--help");
+    let Ok((cmd, _scratch)) = crate::adapter::account_run(cmd, "claude", config) else {
+        return false;
+    };
     spawn(cmd, Duration::from_secs(3), |_| Ok(())).is_ok_and(|output| {
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("--autocompact")
     })

@@ -26,10 +26,10 @@ roomia worker logins
 `worker-logins/<account>` in roomia's config folder (`~/.config/roomia` on Linux). `logins` lists
 every Claude and Codex account and whether that folder is signed in.
 
-The login and the status command run in the sandbox of a call, since an agent can write in that
-folder. They need `bwrap` or roomwrap, also in a room with `sandbox = "off"`. The CLI prints its
-sign-in address when it can't open the browser from there. On macOS, Claude's still run outside it,
-because its login is in the Keychain.
+The login and the status command run in the sandbox (Claude's not on macOS, where its login is in the
+Keychain), so they need `bwrap` or roomwrap, also in a room with `sandbox = "off"`. Open the sign-in
+address the CLI prints. A CLI installed in a folder the sandbox hides, such as `~/.codex`, can't run
+there: install it another way.
 
 roomia never reads, copies or writes the credentials in that folder. It runs the CLI's status
 command (`claude auth status`, `codex login status`) and uses only the exit status, which it keeps

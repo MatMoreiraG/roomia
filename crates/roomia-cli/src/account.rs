@@ -371,9 +371,8 @@ fn sign_in(account: &Account) -> Result<()> {
         check_service(&account.service)?;
     }
     println!(
-        "The login opens your default browser, which may be signed in to another account. If it \
-         is the wrong one, copy the URL printed below into a private window (or another browser \
-         profile) and sign in with the account you want."
+        "Open the address the login prints and sign in with the account you want. If your browser \
+         is signed in to another one, use a private window (or another browser profile)."
     );
     let (mut login, _scratch) = login_command(account, dir)?;
     let status = login

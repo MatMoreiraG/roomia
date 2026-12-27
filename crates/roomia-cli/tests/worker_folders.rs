@@ -268,6 +268,27 @@ fn a_call_keeps_the_account_folder_until_the_worker_login_is_signed_in() -> Resu
     Ok(())
 }
 
+/// A CLI the sandbox can't see is not read as signed out, which would let the call use the
+/// account's own folder.
+#[test]
+fn a_cli_in_a_hidden_folder_does_not_read_as_signed_out() -> Result<()> {
+    if !nested_bwrap_works() {
+        return Ok(());
+    }
+    let fixture = Fixture::new()?;
+    let home = fixture.dir.path();
+    fs::create_dir_all(fixture.config("worker-logins/codex"))?;
+    fs::create_dir_all(home.join(".codex/packages"))?;
+    fs::rename(home.join("codex"), home.join(".codex/packages/codex"))?;
+    std::os::unix::fs::symlink(".codex/packages/codex", home.join("codex"))?;
+    let output = fixture.call("codex", &[])?;
+    let err = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success(), "{err}");
+    assert!(err.contains("which the sandbox hides"), "{err}");
+    assert!(err.contains("could not be checked"), "{err}");
+    Ok(())
+}
+
 #[test]
 fn a_call_is_refused_while_the_worker_login_cannot_be_checked() -> Result<()> {
     let fixture = Fixture::new()?;
