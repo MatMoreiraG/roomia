@@ -64,13 +64,13 @@ pub struct Affects {
     /// The note's file, relative to the workspace.
     pub file: String,
     pub look: Look,
-    /// Files that import the file, test files left out.
+    /// Files that import the file outside test code.
     pub users: Vec<FileRow>,
     /// How many more files import one of `users`.
     pub further: usize,
     /// The file holds tests of its own.
     pub tested_inside: bool,
-    /// Test files that import the file.
+    /// Test files that import the file, and files that import it only in `#[cfg(test)]` code.
     pub tests: Vec<FileRow>,
     /// The `[tests]` commands a job that changes the file is tested with.
     pub commands: Vec<String>,
@@ -92,8 +92,8 @@ struct FromVault {
     room_rules: Vec<String>,
 }
 
-/// Who imports each file, by workspace path.
-type Importers = BTreeMap<String, BTreeSet<String>>;
+/// Who imports each file, by workspace path, and whether only its test-only code does.
+type Importers = BTreeMap<String, BTreeMap<String, bool>>;
 
 /// The importers of each workspace, with the project state they were read at.
 static IMPORTERS: Mutex<BTreeMap<PathBuf, (String, Arc<Importers>)>> = Mutex::new(BTreeMap::new());
@@ -113,21 +113,25 @@ impl Vault {
         };
         let room_path = self.root.parent().context("missing room directory")?;
         let importers = importers(&self.workspace, room_path)?;
-        let none = BTreeSet::new();
+        let none = BTreeMap::new();
         let direct = importers.get(&found.file).unwrap_or(&none);
         let row = |file: &String| FileRow {
             file: file.clone(),
             note: found.file_notes.get(file).cloned(),
         };
-        let (test_files, users): (Vec<&String>, Vec<&String>) = direct
+        let is_test = |(from, test_only): (&String, &bool)| *test_only || is_test_file(from);
+        let (tests, users): (Vec<_>, Vec<_>) = direct
             .iter()
-            .filter(|from| **from != found.file)
-            .partition(|from| is_test_file(from));
+            .filter(|(from, _)| **from != found.file)
+            .partition(|&entry| is_test(entry));
         let further = users
             .iter()
-            .filter_map(|user| importers.get(*user))
+            .filter_map(|(user, _)| importers.get(*user))
             .flatten()
-            .filter(|from| **from != found.file && !direct.contains(*from) && !is_test_file(from))
+            .filter(|&(from, test_only)| {
+                *from != found.file && !direct.contains_key(from) && !is_test((from, test_only))
+            })
+            .map(|(from, _)| from)
             .collect::<BTreeSet<_>>()
             .len();
 
@@ -152,10 +156,10 @@ impl Vault {
 
         Ok(Some(Affects {
             look: found.look,
-            users: users.into_iter().map(row).collect(),
+            users: users.into_iter().map(|(from, _)| row(from)).collect(),
             further,
             tested_inside: has_tests(&self.workspace.join(&found.file)),
-            tests: test_files.into_iter().map(row).collect(),
+            tests: tests.into_iter().map(|(from, _)| row(from)).collect(),
             commands,
             // An unreadable trust state counts as untrusted.
             trusted: trust::is_trusted(&room).unwrap_or(false),
@@ -310,10 +314,14 @@ fn importers(workspace: &Path, room: &Path) -> Result<Arc<Importers>> {
             .files
             .into_iter()
             .map(|file| {
+                let test_only: BTreeSet<String> = file.test_only_importers.into_iter().collect();
                 let from = file
                     .imported_by
                     .into_iter()
-                    .map(|entry| entry.from_file)
+                    .map(|entry| {
+                        let test_only = test_only.contains(&entry.from_file);
+                        (entry.from_file, test_only)
+                    })
                     .collect();
                 (file.path, from)
             })
@@ -517,6 +525,63 @@ mod tests {
         let found = Fixture::new().affects();
         assert_eq!(found.tied, ["decisions/Keep the limit.md"]);
         assert_eq!(found.room_rules, ["decisions/Ask first.md"]);
+    }
+
+    #[test]
+    fn imports_only_in_test_code_count_as_tests() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "src/lib.rs",
+            "pub mod core_thing;\npub mod far;\npub mod user;\npub mod inline;\npub mod single;\n\
+             pub mod whole;\npub mod mixed;\npub mod not_test;\n",
+        );
+        for (name, body) in [
+            // Imports `core_thing` in test code only, in the three ways it can be written.
+            (
+                "inline",
+                "#[cfg(test)]\nmod tests {\n    use crate::core_thing::a;\n}\n",
+            ),
+            (
+                "single",
+                "#[cfg(all(test, unix))]\nuse crate::core_thing::a;\n",
+            ),
+            ("whole", "#![cfg(test)]\nuse crate::core_thing::a;\n"),
+            // Also imports it in ordinary code.
+            (
+                "mixed",
+                "use crate::core_thing::b;\n#[cfg(test)]\nmod tests {\n    \
+                 use crate::core_thing::a;\n}\n",
+            ),
+            (
+                "not_test",
+                "#[cfg(any(test, unix))]\nuse crate::core_thing::a;\n\
+                 #[cfg(not(test))]\nuse crate::core_thing::b;\n",
+            ),
+        ] {
+            fixture.write(&format!("src/{name}.rs"), body);
+        }
+        // A second step through test code only does not count.
+        fixture.write(
+            "src/far.rs",
+            "#[cfg(test)]\nmod tests {\n    use crate::user::go;\n}\n",
+        );
+        fixture.git(&["add", "--all"]);
+        let found = fixture.affects();
+        let files = |rows: &[FileRow]| rows.iter().map(|row| row.file.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            files(&found.users),
+            ["src/mixed.rs", "src/not_test.rs", "src/user.rs"]
+        );
+        assert_eq!(
+            files(&found.tests),
+            [
+                "src/inline.rs",
+                "src/single.rs",
+                "src/whole.rs",
+                "tests/uses.rs"
+            ]
+        );
+        assert_eq!(found.further, 0);
     }
 
     #[test]
