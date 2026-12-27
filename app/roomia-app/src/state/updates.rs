@@ -17,6 +17,9 @@ mod words {
     pub fn coming_later() -> &'static str {
         t("updates.coming_later", "Coming later")
     }
+    pub fn download_page() -> &'static str {
+        t("updates.download_page", "Open the download page")
+    }
     pub fn build_line(version: &str, tag: &str, commit: &str, date: &str) -> String {
         t(
             "updates.build_line",
@@ -65,6 +68,13 @@ mod words {
 /// Newest release first; pre-releases are included.
 pub const RELEASES_URL: &str =
     "https://api.github.com/repos/MatMoreiraG/roomia/releases?per_page=1";
+/// The releases page a person downloads from, opened in the browser.
+pub const DOWNLOAD_PAGE_URL: &str = "https://github.com/MatMoreiraG/roomia/releases";
+
+/// The label of the About page's link to [`DOWNLOAD_PAGE_URL`].
+pub fn download_page_label() -> &'static str {
+    words::download_page()
+}
 /// What `build.rs` writes when git or the tags are missing.
 pub const UNKNOWN: &str = "unknown";
 const TIMEOUT_SECS: u32 = 10;
@@ -335,6 +345,16 @@ mod tests {
             BUILT.line(),
             "Version 0.13.0, tag v0.13.0, commit abc1234, 2026-12-10T12:00:00+01:00"
         );
+    }
+
+    #[test]
+    fn the_download_page_is_the_checked_repository() {
+        assert_eq!(
+            DOWNLOAD_PAGE_URL,
+            "https://github.com/MatMoreiraG/roomia/releases"
+        );
+        assert!(RELEASES_URL.contains("/repos/MatMoreiraG/roomia/releases"));
+        assert_eq!(download_page_label(), "Open the download page");
     }
 
     #[test]
