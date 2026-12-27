@@ -12,7 +12,13 @@ use anyhow::Result;
 use roomia_core::{instances::LEADER_VAR, leaders::RUN_VAR};
 use serde_json::Value;
 
-use crate::lead::{McpServer, Resume, SessionArgs};
+use crate::{
+    lead::{McpServer, Resume, SessionArgs},
+    mcp::CLIENT_CALL_LIMIT,
+};
+
+/// agy stops a tool call after three minutes and `mcp add` has no timeout option.
+const TOOL_CALL_SECONDS: u64 = 180;
 
 pub(crate) fn session_store(home: &Path) -> PathBuf {
     home.join(".gemini/antigravity-cli/conversations")
@@ -113,6 +119,8 @@ fn add_args(server: &McpServer) -> Vec<String> {
             args.push(format!("{key}={value}"));
         }
     }
+    args.push("--env".to_owned());
+    args.push(format!("{CLIENT_CALL_LIMIT}={TOOL_CALL_SECONDS}"));
     args.extend(["roomia".to_owned(), "--".to_owned(), server.exe.clone()]);
     let server_args = server.args.as_array().into_iter().flatten();
     args.extend(server_args.filter_map(Value::as_str).map(str::to_owned));
@@ -128,7 +136,7 @@ fn shown_command(program: &str, args: &[String]) -> String {
         let hidden = env_value
             .then(|| arg.split_once('='))
             .flatten()
-            .filter(|(key, _)| *key != LEADER_VAR && *key != RUN_VAR);
+            .filter(|(key, _)| !matches!(*key, LEADER_VAR | RUN_VAR | CLIENT_CALL_LIMIT));
         match hidden {
             Some((key, _)) => words.push(format!("{key}=<value>")),
             None => words.push(quoted(arg)),

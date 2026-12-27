@@ -215,12 +215,17 @@ fn write_fixture_script(path: &Path, script: &str) -> Result<()> {
 }
 
 fn mcp(room: &Room, fixture: &Path) -> std::io::Result<std::process::Child> {
-    cli(room, fixture)
+    mcp_command(room, fixture).spawn()
+}
+
+fn mcp_command(room: &Room, fixture: &Path) -> Command {
+    let mut command = cli(room, fixture);
+    command
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    command
 }
 
 fn cli(room: &Room, fixture: &Path) -> Command {
@@ -1939,7 +1944,8 @@ fn scripted_conversation() -> Result<()> {
     assert!(!minutes.contains("Earlier entry"));
     assert_eq!(response[7]["error"]["code"], -32601);
     assert_eq!(response[8]["result"], json!({}));
-    assert!(content(&response[9]).ends_with(" open codex --run"));
+    assert_eq!(response[9]["result"]["isError"], true);
+    assert!(content(&response[9]).contains("roomia call codex \"...\" --continue JOB"));
     assert_eq!(response[10]["result"]["isError"], true);
     assert_eq!(response[11]["error"]["code"], -32700);
     assert!(response[11]["id"].is_null());
@@ -8262,17 +8268,17 @@ fn a_renamed_account_links_and_unlinks_by_its_id() -> Result<()> {
 fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path())?;
-    room.set_session("codex", "fixture")?;
+    room.set_session("opencode", "fixture")?;
     let output = roomia_command(dir.path())
         .arg("--room")
         .arg(room.path())
-        .args(["open", "codex"])
+        .args(["open", "opencode"])
         .output()?;
     assert!(output.status.success());
     assert!(
         String::from_utf8(output.stdout)?
             .trim()
-            .ends_with(" open codex --run")
+            .ends_with(" open opencode --run")
     );
     assert!(
         String::from_utf8(output.stderr)?
@@ -10045,12 +10051,78 @@ fn background_calls_below_cap_need_no_terminal() -> Result<()> {
         .output()?;
     assert!(!blocked.status.success());
     assert!(String::from_utf8(blocked.stderr)?.contains("cap reached"));
-    let own_session = terminal_output(cli(&room, home).args(["open", "codex", "--run"]))?;
-    assert!(
-        own_session.status.success(),
-        "{}",
-        String::from_utf8_lossy(&own_session.stderr)
-    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_deadline_forces_background_calls_and_explains_each_one() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 50)?;
+    fs::write(room.path().join("room.toml"), "[calls]\nmode = 'sync'\n")?;
+    let call = |seconds: &str, background: Value, dry_run: bool| -> Result<Value> {
+        let mut child = mcp_command(&room, home)
+            .env("ROOMIA_CLIENT_CALL_SECONDS", seconds)
+            .spawn()?;
+        let request = tool(
+            1,
+            "call_agent",
+            json!({
+                "plan": "none", "reason": OUTSIDE_REASON, "agent": "codex", "task": "Review",
+                "background": background, "dry_run": dry_run,
+            }),
+        );
+        writeln!(child.stdin.take().unwrap(), "{request}")?;
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(data(&serde_json::from_slice(&output.stdout)?))
+    };
+
+    let dry = call("30", Value::Null, true)?;
+    assert_eq!(dry["background"], false, "{dry}");
+    let dry = call("180", json!(false), true)?;
+    assert_eq!(dry["background"], true, "{dry}");
+    assert!(dry["note"].as_str().unwrap().contains("Dry run"));
+
+    for background in [json!(false), Value::Null] {
+        let started = call("180", background, false)?;
+        let note = started["note"]
+            .as_str()
+            .context("missing client deadline note")?;
+        assert!(
+            note.contains("180 seconds") && note.contains("awaitmail"),
+            "{started}"
+        );
+        assert!(started["text"].is_null(), "{started}");
+        let id = started["id"].as_str().context("missing job ID")?;
+        wait_for_job_status(&room, id, "done")?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_refuses_claude_and_codex_agent_sessions_in_a_user_terminal() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 50)?;
+    for agent in ["claude", "codex"] {
+        room.set_session(agent, "fixture")?;
+        let output = terminal_output(cli(&room, home).args(["open", agent, "--run"]))?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains(&format!("roomia call {agent} \"...\" --continue JOB")),
+            "{stderr}"
+        );
+    }
     Ok(())
 }
 
