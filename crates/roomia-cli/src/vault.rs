@@ -16,6 +16,7 @@ use roomia_core::{
     jobs::Jobs,
     leaders,
     platform::os::fs::FileLock as _,
+    roles::Role,
     room::Room,
     vault::{
         NewNote, NoteActor, NoteChange, Vault,
@@ -556,11 +557,13 @@ fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Resul
         format!("{}{}", garden::BATCH_REASON_PREFIX, batch.id),
         None,
         false,
+        None,
     )
 }
 
 /// With `alone` the packet is all the call gets: a fresh session, and
-/// [`crate::calls::Options::packet`].
+/// [`crate::calls::Options::packet`]. Without a `role` the call gets the usual one.
+#[allow(clippy::too_many_arguments)]
 fn call_garden_job(
     room: &Room,
     agent: &str,
@@ -569,6 +572,7 @@ fn call_garden_job(
     reason: String,
     model: Option<&str>,
     alone: bool,
+    role: Option<Role>,
 ) -> Result<GardenCall> {
     let started = crate::calls::call(
         room,
@@ -581,6 +585,7 @@ fn call_garden_job(
             }),
             kind: kind.map(str::to_owned),
             read_only: true,
+            role: role.map(|role| role.name().to_owned()),
             // Garden and review jobs only read, anywhere the packet points (#227).
             access: Some(roomia_core::access::JobAccess {
                 read: vec![".".to_owned()],
@@ -662,6 +667,7 @@ fn call_reviewer(room: &Room, packet: &str, note: &str) -> Result<GardenCall> {
         format!("{}{note}", garden::REVIEW_REASON_PREFIX),
         None,
         false,
+        None,
     )
 }
 
@@ -725,6 +731,7 @@ pub fn review(
                 format!("{}{}", garden::PENDING_REVIEW_REASON_PREFIX, note.note),
                 model,
                 false,
+                None,
             )?;
             let tokens = if call.tokens == 0 {
                 note.tokens
@@ -810,7 +817,8 @@ pub fn explain(
         &language,
         |prompt| {
             let reason = EXPLAIN_REASON.to_owned();
-            let call = call_garden_job(room, agent, prompt, None, reason, None, true)?;
+            let role = Some(Role::Viewer);
+            let call = call_garden_job(room, agent, prompt, None, reason, None, true, role)?;
             Ok(Answer {
                 text: call.text,
                 writer: call.account,

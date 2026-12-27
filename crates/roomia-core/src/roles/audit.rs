@@ -321,9 +321,44 @@ fn git_output(
     }
 }
 
+/// Whether the commits since `base` account for `path`: they changed it and nothing is left on
+/// top of `HEAD`. Roomia landing a job, or the leader committing, looks like this. A Git failure
+/// accounts for nothing.
+fn committed_since(workspace: &Path, base: &str, path: &Path) -> bool {
+    let run = |args: &[&str]| {
+        let args = args.iter().map(OsStr::new).chain([path.as_os_str()]);
+        git_output(workspace, args).ok().flatten()
+    };
+    run(&[
+        "--literal-pathspecs",
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--no-ext-diff",
+        base,
+        "HEAD",
+        "--",
+    ])
+    .is_some_and(|changed| !changed.is_empty())
+        && run(&[
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            "--ignore-submodules=dirty",
+            "--",
+        ])
+        .is_some_and(|dirty| dirty.is_empty())
+}
+
 /// Snapshot of the protected files. The workspace report supplies path changes from Git.
 /// A ref move alone cannot establish a policy violation because the leader may commit during calls.
 pub(crate) struct Audit {
+    /// `HEAD` before the files were read, so a commit made while reading them counts as later.
+    head: Option<String>,
     files: BTreeMap<PathBuf, (u32, String)>,
     room_writes: Option<writes::Snapshot>,
     room_index: BTreeMap<String, Vec<String>>,
@@ -332,6 +367,7 @@ pub(crate) struct Audit {
 impl Audit {
     pub(crate) fn capture(role: &super::Resolved) -> Result<Self> {
         let protection = &role.protection;
+        let head = git_output(&protection.workspace, ["rev-parse", "--verify", "HEAD"])?;
         let mut room_index = BTreeMap::<String, Vec<String>>::new();
         // Roomia's own bookkeeping in the room is audited by the writes journal, also for a job
         // checkout: its room is the real one, outside the checkout, and roomia appends to it while
@@ -367,6 +403,7 @@ impl Audit {
             })
             .transpose()?;
         Ok(Self {
+            head,
             files: protection.hashes()?,
             room_writes,
             room_index,
@@ -474,6 +511,16 @@ impl Audit {
                         .is_some_and(|blame| blame.contains(&*bytes))
                         || (!report.overlapped && !report.committed.contains(&*bytes))
                 });
+            // A landing can fall between these snapshots and the report's, which then says
+            // nothing about it. A read-only call cannot commit, so a clean committed path is
+            // not its write.
+            let blamed_write = blamed_write
+                && !(scope == EditScope::ReadOnly
+                    && relative
+                        .zip(self.head.as_deref())
+                        .is_some_and(|(relative, base)| {
+                            committed_since(&role.protection.workspace, base, relative)
+                        }));
             if !blamed_write && !protected_git_changes.contains(path) {
                 continue;
             }
@@ -673,7 +720,7 @@ pub(crate) fn git_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{Access, Call, Workspace};
+    use crate::workspace::{Access, Call, ReadOnlyCall, Workspace};
 
     fn git(path: &Path, args: &[&str]) -> Result<()> {
         let output = crate::test_git(path)
@@ -1125,6 +1172,63 @@ mod tests {
         let blamed = senior.finish()?.context("expected a violation")?;
         assert!(blamed.contains("protected path changed"), "{blamed}");
         assert!(blamed.contains("instructions.md"), "{blamed}");
+        Ok(())
+    }
+
+    /// What landing a job does to the room checkout: a commit that changes and adds files.
+    fn land(dir: &Path) -> Result<()> {
+        fs::write(dir.join("deploy/settings"), "landed")?;
+        fs::write(dir.join("deploy/new"), "landed")?;
+        git(dir, &["add", "deploy"])?;
+        git(dir, &["commit", "-qm", "landing"])
+    }
+
+    #[test]
+    fn a_landing_outside_the_call_snapshots_is_not_blamed_on_a_read_only_call() -> Result<()> {
+        // The audit reads the files before the call's first snapshot and after its last one.
+        for before_call in [true, false] {
+            let (dir, room) = repository()?;
+            let mut junior = role(&room, 1)?;
+            junior.capabilities.restrict_to_read_only();
+            let before = Audit::capture(&junior)?;
+            if before_call {
+                land(dir.path())?;
+            }
+            let report = ReadOnlyCall::start(&room)?.finish()?;
+            if !before_call {
+                land(dir.path())?;
+            }
+            let after = Audit::capture(&junior)?;
+            let blamed = before.violation(&after, &junior, &report);
+            assert!(blamed.is_none(), "{}", blamed.unwrap());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_by_a_read_only_call_is_blamed_after_a_landing() -> Result<()> {
+        let (dir, room) = repository()?;
+        let mut junior = role(&room, 1)?;
+        junior.capabilities.restrict_to_read_only();
+        let before = Audit::capture(&junior)?;
+        land(dir.path())?;
+        let call = ReadOnlyCall::start(&room)?;
+        // On top of a landed file.
+        fs::write(dir.path().join("deploy/settings"), "written by the call")?;
+        let report = call.finish()?;
+        let after = Audit::capture(&junior)?;
+        let blamed = before
+            .violation(&after, &junior, &report)
+            .context("expected a violation for the write")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
+        assert!(
+            blamed.contains("write outside the role's edit scope"),
+            "{blamed}"
+        );
+        assert!(
+            !blamed.replace('\\', "/").contains("deploy/new"),
+            "{blamed}"
+        );
         Ok(())
     }
 
