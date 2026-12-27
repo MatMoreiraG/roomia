@@ -11,6 +11,7 @@
 //!                 jobs/YYYY-MM/<id>.md here; nothing writes them any more (the job record is
 //!                 `sessions/`, `bulletin/` and `agents/`)
 //!   user/         the user's notes, no schema
+//!   claims/       one TOML record per claim about the code, made on first use (`claims.rs`)
 //!   .drafts/<job>/  per-job outbox (not tracked)
 //!   .trash/       deletes made in the app
 //! ```
@@ -18,7 +19,9 @@
 //! A note without `writer` belongs to the user: code reads it and never writes into it. Notes
 //! code files are named by a slug of their summary and never renamed afterwards.
 
+pub mod affects;
 mod audit;
+pub mod claims;
 mod config;
 pub(crate) mod coverage;
 pub mod garden;

@@ -188,6 +188,21 @@ impl Project {
         self.repo.is_some()
     }
 
+    /// The commit checked out in the project, if any.
+    pub(super) fn head(&self) -> Option<&str> {
+        self.repo.as_ref()?.head.as_deref()
+    }
+
+    /// The content `path` (relative to the workspace) had in the commit `base`.
+    pub(super) fn blob(&self, base: &str, path: &str) -> Option<Vec<u8>> {
+        let repo = self.repo.as_ref()?;
+        output(
+            project_git(&self.workspace)
+                .args(["cat-file", "blob"])
+                .arg(format!("{base}:{}{path}", repo.prefix)),
+        )
+    }
+
     /// HEAD plus a fingerprint of the uncommitted changes, or `None` without git (no cache).
     pub(super) fn cache_key(&self) -> Option<String> {
         let repo = self.repo.as_ref()?;
@@ -277,36 +292,48 @@ impl Project {
     /// Why the note is `state`, in words, from its worst anchor: `34 lines of src/a.rs
     /// changed`, `src/a.rs#fn run changed`, `src/a.rs is gone`. For the refresh queue.
     pub(super) fn describe(&self, entry: &Entry, state: Staleness) -> String {
+        let Some((shown, lines)) = self.evidence(entry, state) else {
+            return state.label().to_owned();
+        };
+        if state == Staleness::AnchorLost {
+            return format!("{shown} is gone");
+        }
+        match lines {
+            // Only a folder anchor is shown with a trailing `/`.
+            Some(changed) if shown.ends_with('/') => {
+                format!("{changed} lines under {shown} changed")
+            }
+            Some(changed) => format!("{changed} lines of {shown} changed"),
+            None => format!("{shown} changed"),
+        }
+    }
+
+    /// The anchor that put the note in `state`, as [`Self::describe`] shows it, and the lines
+    /// changed under it when git can count them. `None` for a note without anchors.
+    pub(super) fn evidence(
+        &self,
+        entry: &Entry,
+        state: Staleness,
+    ) -> Option<(String, Option<usize>)> {
         let anchor = entry
             .anchors
             .iter()
             .find(|anchor| self.anchor_state(entry, anchor) == state)
-            .or_else(|| entry.anchors.first());
-        let Some(anchor) = anchor else {
-            return state.label().to_owned();
-        };
+            .or_else(|| entry.anchors.first())?;
         let current = anchor.current_path();
         let shown = match &anchor.needle {
             Some(needle) => format!("{current}#{needle}"),
             None if anchor.folder => format!("{current}/"),
             None => current.to_owned(),
         };
-        if state == Staleness::AnchorLost {
-            return format!("{shown} is gone");
-        }
         let base = entry.checked.as_deref().and_then(|c| self.resolve(c));
-        match (&anchor.needle, base) {
-            (None, Some(base)) if self.repo.is_some() => {
-                match self.numstat(&base, &anchor.path, current) {
-                    Some(changed) if !anchor.folder => {
-                        format!("{changed} lines of {shown} changed")
-                    }
-                    Some(changed) => format!("{changed} lines under {shown} changed"),
-                    None => format!("{shown} changed"),
-                }
+        let lines = match (&anchor.needle, base) {
+            (None, Some(base)) if self.repo.is_some() && state != Staleness::AnchorLost => {
+                self.numstat(&base, &anchor.path, current)
             }
-            _ => format!("{shown} changed"),
-        }
+            _ => None,
+        };
+        Some((shown, lines))
     }
 
     /// The state of one anchor of `entry`, as [`Self::note_state`] reads it.
@@ -394,11 +421,7 @@ impl Project {
         let Ok(new) = fs::read(self.workspace.join(current)) else {
             return Staleness::AnchorLost;
         };
-        let Some(old) = output(
-            project_git(&self.workspace)
-                .args(["cat-file", "blob"])
-                .arg(format!("{base}:{}{}", repo.prefix, anchor.path)),
-        ) else {
+        let Some(old) = self.blob(base, &anchor.path) else {
             // The file did not exist at `checked`: nothing to compare with.
             return Staleness::Unknown;
         };
@@ -475,28 +498,59 @@ impl Project {
     fn folder_files(&self, folder: &str) -> Vec<(String, bool)> {
         let mut files = Vec::new();
         for (tracked, which) in [(true, "--cached"), (false, "--others")] {
-            let Some(out) = output(project_git(&self.workspace).args([
-                "ls-files",
-                "-z",
-                which,
-                "--exclude-standard",
-                "--",
-                folder,
-            ])) else {
-                continue;
-            };
             files.extend(
-                out.split(|byte| *byte == 0)
-                    .filter(|path| !path.is_empty())
-                    .take(FOLDER_FILES)
-                    .map(|path| (String::from_utf8_lossy(path).into_owned(), tracked)),
+                self.listed(which, folder)
+                    .into_iter()
+                    .map(|path| (path, tracked)),
             );
         }
         files
     }
 
+    /// Files `git ls-files` lists under `folder` with `which` (`--cached` or `--others`).
+    fn listed(&self, which: &str, folder: &str) -> Vec<String> {
+        output(project_git(&self.workspace).args([
+            "ls-files",
+            "-z",
+            which,
+            "--exclude-standard",
+            "--",
+            folder,
+        ]))
+        .map(|out| nul_paths(&out))
+        .unwrap_or_default()
+    }
+
+    /// New files git does not track yet, ignored ones left out.
+    pub(super) fn untracked(&self) -> Vec<String> {
+        if self.repo.is_none() {
+            return Vec::new();
+        }
+        self.listed("--others", ".")
+    }
+
+    /// Tracked files that differ between `base` and the working tree and still exist.
+    pub(super) fn changed_since(&self, base: &str) -> Vec<String> {
+        output(
+            project_git(&self.workspace)
+                .args([
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    "--diff-filter=d",
+                    "--no-ext-diff",
+                    "--relative",
+                ])
+                .arg(base)
+                .args(["--", "."]),
+        )
+        .map(|out| nul_paths(&out))
+        .unwrap_or_default()
+    }
+
     /// The full commit id of a `checked` value, when it names a commit.
-    fn resolve(&self, checked: &str) -> Option<String> {
+    pub(super) fn resolve(&self, checked: &str) -> Option<String> {
         if checked.len() < 4 || !checked.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
@@ -509,7 +563,7 @@ impl Project {
     }
 
     /// Files renamed between `base` and the working tree, old path to new.
-    fn renames(&self, base: &str) -> BTreeMap<String, String> {
+    pub(super) fn renames(&self, base: &str) -> BTreeMap<String, String> {
         let mut renames = BTreeMap::new();
         let Some(out) = output(
             project_git(&self.workspace)
@@ -563,6 +617,15 @@ impl Project {
             Some(folder.to_owned())
         })
     }
+}
+
+/// The paths in a `-z` listing, at most [`FOLDER_FILES`].
+fn nul_paths(out: &[u8]) -> Vec<String> {
+    out.split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .take(FOLDER_FILES)
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect()
 }
 
 /// Changed lines in `git diff --numstat -z` output: per file the larger of lines added and lines

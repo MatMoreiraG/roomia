@@ -13,6 +13,7 @@ use roomia_core::{
     room::Room,
     vault::{
         NoteActor, RebuildReport, Vault,
+        affects::Affects,
         garden::{self, GardenPlan, GardenRun, ReviewPlan},
         inventory,
         metrics::{self, ReviewRecord},
@@ -463,6 +464,15 @@ pub fn staleness(room_path: &Path) -> Result<HashMap<String, Staleness>, String>
         .into_iter()
         .map(|note| (note.path, note.state))
         .collect())
+}
+
+/// What the file of the file note at `note` affects; `None` when it names no file. The first
+/// call reads the whole project: run it off the UI thread.
+pub fn affects(room_path: &Path, note: &str) -> Result<Option<Affects>, String> {
+    let room = open_room(room_path)?;
+    Vault::at(room.path(), &room.workspace())
+        .affects(note)
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// Brings the disk index up to date (see [`refresh`]); the tests' entry point.
