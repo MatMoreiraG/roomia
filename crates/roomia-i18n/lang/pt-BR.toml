@@ -867,6 +867,8 @@
 "crash_notice.kind_on_when" = "{kind} em {when}."
 "crash_notice.open_report_folder" = "Abrir pasta de relatórios"
 "crash_notice.title" = "O aplicativo parou da última vez"
+"disk_notice.text" = "Restam {free} no disco dos relatórios de falha. Quando ele encher, o aplicativo pode parar sem gravar um relatório."
+"disk_notice.title" = "Pouco espaço livre em disco"
 "jobs_state.against_estimate" = "{real} de {estimate} estimados ({percent}%)"
 "jobs_state.and_more" = "e mais {count}"
 "jobs_state.no_estimate" = "{real}, sem estimativa"

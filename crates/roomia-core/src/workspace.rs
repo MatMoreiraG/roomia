@@ -3241,10 +3241,21 @@ pub fn first_checkout_notice(room: &Room) -> Result<Option<String>> {
 /// Free space on the worktrees volume below which a call warns before a job starts (#232).
 pub const LOW_DISK_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
+/// `free` when it is low enough to warn about: known and below [`LOW_DISK_BYTES`].
+pub fn low_disk(free: Option<u64>) -> Option<u64> {
+    free.filter(|free| *free < LOW_DISK_BYTES)
+}
+
+/// Whether `ROOMIA_MIN_FREE_DISK=0` turned the low-space warnings off (the CLI test fixtures
+/// run on a small tmpfs).
+pub fn disk_warning_off() -> bool {
+    std::env::var("ROOMIA_MIN_FREE_DISK").is_ok_and(|value| value.trim() == "0")
+}
+
 /// The warning for `free` bytes available on the worktrees volume: `None` when unknown or at
 /// least [`LOW_DISK_BYTES`].
 fn low_disk_warning(free: Option<u64>) -> Option<String> {
-    let free = free.filter(|free| *free < LOW_DISK_BYTES)?;
+    let free = low_disk(free)?;
     Some(format!(
         "free space on the worktrees disk is {}; stopped jobs keep build folders (roomia worktrees --clean frees them)",
         human_bytes(free)
@@ -3252,9 +3263,9 @@ fn low_disk_warning(free: Option<u64>) -> Option<String> {
 }
 
 /// A warning when the worktrees volume is low on space; `None` when it is fine or unknown.
-/// `ROOMIA_MIN_FREE_DISK=0` turns the warning off (the CLI test fixtures run on a small tmpfs).
+/// [`disk_warning_off`] turns it off.
 pub fn disk_warning() -> Option<String> {
-    if std::env::var("ROOMIA_MIN_FREE_DISK").is_ok_and(|value| value.trim() == "0") {
+    if disk_warning_off() {
         return None;
     }
     // Creates nothing: a call that ends up on the shared checkout leaves no worktrees folder.

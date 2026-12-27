@@ -1,7 +1,9 @@
 # roomia-app crash report
 
 roomia-app leaves evidence when it dies. All files are in `~/.local/state/roomia/`
-(or `$XDG_STATE_HOME/roomia/`).
+(or `$XDG_STATE_HOME/roomia/`; on Windows without `HOME`, `%LOCALAPPDATA%\roomia\state\`).
+The app shows a warning while the volume of that folder has less than 10 GiB free
+(`ROOMIA_MIN_FREE_DISK=0` turns it off).
 
 | File | What it is |
 |---|---|
@@ -10,7 +12,7 @@ roomia-app leaves evidence when it dies. All files are in `~/.local/state/roomia
 | `crashes/<timestamp>-signal.md` | Written by the signal handler for SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTERM, SIGHUP, SIGINT and SIGQUIT: signal, si_code, sender pid and uid, sender name, fault address and a copy of the heartbeat. |
 | `crashes/<timestamp>-exit.md` | Written by the atexit hook when `exit()` runs without a clean finish: backtrace and the report fields. |
 | `app-run.json` | Run marker (pid, start time, version, boot_id, signal report path, exit report path). Removed on a clean exit. |
-| `app-heartbeat.json` | Rewritten every 5 s with RSS, uptime, system-wide CPU (`cpu_pct`), app and child CPU, allocator statistics, load average, AC, battery, NVIDIA runtime_status, last frame, last tick, last event and the last events. |
+| `app-heartbeat.json` | Rewritten every 5 s with RSS, uptime, system-wide CPU (`cpu_pct`), app and child CPU, allocator statistics, free disk space of the crash folder's volume (`disk_free_kib`), load average, AC, battery, NVIDIA runtime_status, last frame, last tick, last event and the last events. |
 | `app.log`, `app.log.1` | stderr of the app; rotated at 5 MB. |
 
 For the four stop signals (SIGTERM, SIGHUP, SIGINT and SIGQUIT) the handler restores the
