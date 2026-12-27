@@ -204,14 +204,17 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 - The history is read when the tab opens and every 2 s while it stays open, never on other tabs.
   A read that equals the previous one does not redraw. Selecting another room goes back to the
   Leader tab and drops the Jobs state of the previous room.
-- Row: result dot, agent, model, duration, first line of the task. Dots: done `good`, failed
-  `bad`, limit hit and timeout `warn`, blocked `neutral`; running, waiting, queued, handoff and
-  merging use the Chairs card colours. Column widths are theme sizes (`jobs_*`).
+- Row, two lines: result dot, first line of the task and review tags; then start time, state,
+  duration, agent and model. Dots: done `good`, failed `bad`, limit hit and timeout `warn`,
+  blocked `neutral`; running, waiting, queued, handoff and merging use the Chairs card colours.
+  Column widths are theme sizes (`jobs_*`).
 - A click opens the side panel (`sizes.jobs_panel_width`); the same row again or the X closes it.
-  The panel shows the result, agent (and account), model, effort, role, start and end in local
-  time, real duration against the estimate, error, the quota readings around each attempt, the
-  full task and the agent's final reply (`<id>.md`, first 256 KB). Actions: Copy id, Open log
-  (`<id>.log` with the system opener) and Cancel for running, waiting and queued jobs.
+  The panel is a report: the outcome line (with the first line of the error), actions, review,
+  changed files with their diff stat (`jobs::findings`, read-only, no receipt), tokens from
+  `costs.log`, the reply's own Done and Left (`<id>.md`, first 256 KB; a reply without them
+  shows its first lines), the review verdict, then agent, model, effort, role and times. The
+  full task and the quota readings start collapsed. Actions: Copy id, Open log (`<id>.log` with
+  the system opener) and Cancel for running, waiting and queued jobs.
 - Details are read off the UI thread through core's `view::job_view` and kept per job id. A
   cached detail is read again only when its row's status or finish time moved (a running job
   finished), or when reopening a panel whose read failed.

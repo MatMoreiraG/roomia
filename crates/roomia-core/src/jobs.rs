@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 
 mod reviewed;
 
-pub use reviewed::{NoDiff, ReviewState, ReviewTags, Reviewer, review_state};
+pub use reviewed::{
+    Decision, Findings, NoDiff, ReviewState, ReviewTags, Reviewer, Verdict, findings, review_state,
+};
 
 use crate::{
     access::{FileWait, JobAccess},
