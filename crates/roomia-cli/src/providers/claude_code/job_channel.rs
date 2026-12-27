@@ -163,7 +163,11 @@ struct Entry {
 
 impl Entry {
     /// The entry as `claude mcp add-json` takes it.
-    #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     fn config(&self) -> Option<Value> {
         if let Some(command) = &self.command {
             let env: serde_json::Map<String, Value> = self
@@ -336,7 +340,7 @@ fn parse_env(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod rename {
     use std::collections::BTreeSet;
 
@@ -623,7 +627,7 @@ mod rename {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) use rename::ClaudeChannelRename;
 
 /// Runs `claude mcp ARGS` like the leader; an error names the command and its first output line.
@@ -899,7 +903,7 @@ mod tests {
                 "env": {"ROOMIA_LEADER": "claude", "ROOMIA_APP_RECORD": "/a/b"},
             })
         );
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         {
             let moved = rename::repoint(
                 &config,

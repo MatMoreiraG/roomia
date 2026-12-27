@@ -2438,7 +2438,10 @@ fn wait_for_approval(
     if let Some(refused) = call_approval::refusal(request, state, ApprovalTimeout::Deny) {
         if state == call_approval::State::Expired {
             anyhow::bail!(
-                "{refused} For a new request, the user can run `roomia --room {} approvals answer ID approve`                  (or `deny`) in another terminal while it is pending. To decide automatically,                  use `roomia approvals policy {} {} allow` or `deny`.",
+                "{refused} For a new request, the user can run \
+                 `roomia --room {} approvals answer ID approve` (or `deny`) in another terminal \
+                 while it is pending. To decide automatically, use \
+                 `roomia approvals policy {} {} allow` or `deny`.",
                 crate::shell_quote(&room.path().to_string_lossy()),
                 crate::shell_quote(&request.account),
                 request.kind.name()
