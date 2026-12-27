@@ -1589,7 +1589,9 @@ fn map_scene(
             s.text_small * REGION_LABEL_SIZES.0,
             s.text_small * REGION_LABEL_SIZES.1,
         );
-        let size = (base_size * theme.graph.region_name_size * map_zoom_boost(zoom)).round();
+        // Steps of 4 px: each size adds to the GPU glyph atlas, which only grows.
+        let scale = theme.graph.region_name_size * map_zoom_boost(zoom);
+        let size = (base_size * scale / 4.0).round() * 4.0;
         let label = LabelDraw {
             text: region.name.clone().into(),
             at: [at[0], at[1] - size * LABEL_LINE_HEIGHT * 0.5],
