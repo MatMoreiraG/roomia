@@ -21,7 +21,7 @@ use roomia_core::{
     adapter::Effort,
     call_policy::{CALL_PRESETS, CallPreset, RoomPolicy, parse_duration},
     events, instances,
-    jobs::{JobPolls, Jobs, Status},
+    jobs::{JobPolls, Jobs, Reviewer, Status},
     leader_mail::{self, Listen, WAIT_TIMEOUT},
     leader_switch,
     names::Names,
@@ -1124,9 +1124,15 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_review_diff",
-            "Leader only. Read the full diff of the commit waiting for your review. The response contains the receipt required by job_review_approve.",
+            "Leader only. Read the full diff of the commit waiting for your review, or of a landed job. The response contains the receipt required by job_review_approve and job_mark_reviewed.",
             json!({"id": job}),
             &["id"],
+        ),
+        tool(
+            "job_mark_reviewed",
+            "Leader only. Mark a job you reviewed, before or after it landed, with the receipt from job_review_diff. It approves and lands nothing; the user's own mark is separate.",
+            json!({"id": job, "receipt": string}),
+            &["id", "receipt"],
         ),
         tool(
             "job_review_approve",
@@ -1456,7 +1462,16 @@ fn call_tool(
         }
         "job_review_diff" => {
             human_command()?;
-            Jobs::new(room).review_diff(room, &cx.job()?)
+            Jobs::new(room).show_diff(room, &cx.job()?)
+        }
+        "job_mark_reviewed" => {
+            human_command()?;
+            Jobs::new(room).mark_reviewed(
+                room,
+                &cx.job()?,
+                Reviewer::Leader,
+                cx.string("receipt")?,
+            )
         }
         "job_review_approve" => {
             human_command()?;

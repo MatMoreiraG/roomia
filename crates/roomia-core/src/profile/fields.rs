@@ -268,6 +268,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Leader review before the merge queue: leader only for a job that left its declared files or commands, always for every change, or none.",
     },
     RoomField {
+        key: "merge.approver",
+        section: "merge",
+        label: "Who approves",
+        kind: FieldKind::Choice(&["any", "user"]),
+        applies: Applies::Live,
+        default: DefaultValue::Text("any"),
+        help: "Who may approve a job that waits for review: any (the leader or the user) or only the user.",
+    },
+    RoomField {
         key: "merge.on_conflict",
         section: "merge",
         label: "On merge conflict",

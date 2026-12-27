@@ -3031,8 +3031,14 @@ pub fn acknowledge_outside(
     jobs.acknowledge_hand_fix(&id, note, fixed.as_deref())
 }
 
-pub fn approve_review(room: &Room, id: &str, receipt: &str, reason: &str) -> Result<Value> {
-    let result = merge_queue::approve_review(room, id, receipt, reason)?;
+pub fn approve_review(
+    room: &Room,
+    by: jobs::Reviewer,
+    id: &str,
+    receipt: &str,
+    reason: &str,
+) -> Result<Value> {
+    let result = merge_queue::approve_review_by(room, by, id, receipt, reason)?;
     if let Some(id) = result["id"].as_str() {
         crate::plan::advance(room, id);
     }

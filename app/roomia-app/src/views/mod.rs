@@ -343,6 +343,11 @@ pub struct RoomiaApp {
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
+    /// Takes Escape while a job's diff covers the Jobs list.
+    jobs_diff_focus: gpui::FocusHandle,
+    /// Takes the keys of the Jobs panel's reason or note.
+    jobs_note_focus: gpui::FocusHandle,
+    jobs_diff_scroll: UniformListScrollHandle,
     project: gpui::Entity<ProjectView>,
     /// The Memory tab: notes, search, graph and user-note editor.
     memory: MemoryTab,
@@ -579,6 +584,9 @@ impl RoomiaApp {
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
+            jobs_diff_focus: cx.focus_handle(),
+            jobs_note_focus: cx.focus_handle(),
+            jobs_diff_scroll: UniformListScrollHandle::new(),
             project,
             memory: MemoryTab::with_persisted_filter(),
             memory_scroll: UniformListScrollHandle::new(),
@@ -2154,7 +2162,10 @@ impl Render for RoomiaApp {
             self.focus_pending = false;
             // An open chat keeps the keyboard, so keys never go to a terminal under it.
             if !self.focus_chat(window, cx) {
-                if shown.on_show().focus_project {
+                // A job's diff takes the keys, for Escape.
+                if shown == Tab::Jobs && self.jobs.diff().is_some() {
+                    self.jobs_diff_focus.focus(window, cx);
+                } else if shown.on_show().focus_project {
                     self.project
                         .update(cx, |project, cx| project.focus(window, cx));
                 } else {
@@ -2185,7 +2196,7 @@ impl Render for RoomiaApp {
                 Some(chat) => chat,
                 None => match shown {
                     Tab::Leader => self.leader_view(cx).into_any_element(),
-                    Tab::Jobs => self.jobs_view(cx).into_any_element(),
+                    Tab::Jobs => self.jobs_view(window, cx),
                     Tab::Memory => self.memory_view(cx).into_any_element(),
                     Tab::Project => self.project.clone().into_any_element(),
                 },

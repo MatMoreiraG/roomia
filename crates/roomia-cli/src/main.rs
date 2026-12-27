@@ -16,7 +16,7 @@ use roomia_core::{
     call_approval,
     call_policy::{Continue, RoomPolicy, parse_duration},
     instances as core_instances,
-    jobs::{Dismissal, Jobs},
+    jobs::{Dismissal, Jobs, Reviewer},
     leader_switch,
     names::Names,
     quota::Budgets,
@@ -1004,8 +1004,16 @@ enum WorktreesAction {
 
 #[derive(Subcommand)]
 enum MergeAction {
-    /// Read the diff and approval receipt for a job waiting for leader review.
+    /// Read the diff and receipt of a job waiting for leader review, or of a landed one.
     Review { id: String },
+    /// Mark a job reviewed, before or after it landed. The mark is the user's when run from
+    /// their own terminal, else the leader's. It approves and lands nothing.
+    MarkReviewed {
+        id: String,
+        /// The receipt that merge review printed.
+        #[arg(long)]
+        receipt: String,
+    },
     /// Approve the commit shown by merge review.
     Approve {
         id: String,
@@ -1525,6 +1533,18 @@ fn human_command() -> Result<()> {
         "this command requires the room leader or user"
     );
     Ok(())
+}
+
+/// The party a review command runs as: the user only from their own terminal, outside called
+/// jobs and leader sessions, as for approval requests; else the leader.
+fn reviewer() -> Reviewer {
+    let user = call_approval::ensure_user(|key| env::var_os(key).is_some()).is_ok()
+        && roomia_core::platform::user_terminal().is_ok();
+    if user {
+        Reviewer::User
+    } else {
+        Reviewer::Leader
+    }
 }
 
 /// `roomia rooms rename NAME`. The core journal moves the project folder and repairs the stores
@@ -2236,7 +2256,7 @@ fn run(
 
             human_command()?;
             let room = Room::open(room_path)?;
-            let review = Jobs::new(&room).review_diff(&room, &id)?;
+            let review = Jobs::new(&room).show_diff(&room, &id)?;
             let mut out = io::stdout().lock();
             writeln!(
                 out,
@@ -2244,12 +2264,27 @@ fn run(
                 review["commit"].as_str().unwrap_or_default()
             )?;
             writeln!(out, "{}", review["diff"].as_str().unwrap_or_default())?;
+            let kind = if review["waiting"] == true {
+                "Approval"
+            } else {
+                "Review"
+            };
             writeln!(
                 out,
-                "Approval receipt {}",
+                "{kind} receipt {}",
                 review["receipt"].as_str().unwrap_or_default()
             )?;
             out.flush()?;
+        }
+        Action::Merge {
+            action: MergeAction::MarkReviewed { id, receipt },
+        } => {
+            human_command()?;
+            let room = Room::open(room_path)?;
+            println!(
+                "{}",
+                Jobs::new(&room).mark_reviewed(&room, &id, reviewer(), &receipt)?
+            );
         }
         Action::Merge {
             action:
@@ -2262,7 +2297,13 @@ fn run(
             human_command()?;
             println!(
                 "{}",
-                calls::approve_review(&Room::open(room_path)?, &id, &receipt, &reason)?
+                calls::approve_review(
+                    &Room::open(room_path)?,
+                    reviewer(),
+                    &id,
+                    &receipt,
+                    &reason
+                )?
             );
         }
         Action::Merge {

@@ -1918,20 +1918,7 @@ impl Worktree {
 
     /// The patch the leader reviews, followed by the untracked files it leaves out.
     pub(crate) fn review_diff(&self, base: &str, head: &str) -> Result<String> {
-        // A UTF-8 patch, the usual case, keeps git's buffer instead of being copied.
-        let mut diff = match String::from_utf8(self.review_patch(base, head)?) {
-            Ok(diff) => diff,
-            Err(error) => {
-                let mut diff = String::new();
-                for chunk in error.into_bytes().utf8_chunks() {
-                    diff.push_str(chunk.valid());
-                    for byte in chunk.invalid() {
-                        diff.extend(std::ascii::escape_default(*byte).map(char::from));
-                    }
-                }
-                diff
-            }
-        };
+        let mut diff = patch_text(self.review_patch(base, head)?);
         diff.push_str(&self.left_out_note()?);
         Ok(diff)
     }
@@ -1967,22 +1954,7 @@ impl Worktree {
     }
 
     fn review_patch(&self, base: &str, head: &str) -> Result<Vec<u8>> {
-        Ok(worktree_git(
-            &self.path,
-            [
-                "diff",
-                "--binary",
-                "--full-index",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                base,
-                head,
-                "--",
-            ],
-        )?
-        .stdout)
+        patch_between(&self.path, base, head)
     }
 
     /// Keep the sealed changes on the usual saved-work branch and leave the checkout intact.
@@ -4385,6 +4357,53 @@ fn git_text(path: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(worktree_git(path, args)?.stdout)?
         .trim_end_matches('\n')
         .into())
+}
+
+/// The patch a review shows, from `base` to `head`.
+fn patch_between(path: &Path, base: &str, head: &str) -> Result<Vec<u8>> {
+    Ok(worktree_git(
+        path,
+        [
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            base,
+            head,
+            "--",
+        ],
+    )?
+    .stdout)
+}
+
+/// A patch as text, with the bytes that are not UTF-8 escaped.
+fn patch_text(patch: Vec<u8>) -> String {
+    // A UTF-8 patch, the usual case, keeps git's buffer instead of being copied.
+    match String::from_utf8(patch) {
+        Ok(patch) => patch,
+        Err(error) => {
+            let mut text = String::new();
+            for chunk in error.into_bytes().utf8_chunks() {
+                text.push_str(chunk.valid());
+                for byte in chunk.invalid() {
+                    text.extend(std::ascii::escape_default(*byte).map(char::from));
+                }
+            }
+            text
+        }
+    }
+}
+
+/// What the commit `head` of the project adds since it forked from `from`, and the commit the
+/// diff starts at. For a landed job `from` is the room branch before the landing, so work that
+/// was already there is left out.
+pub(crate) fn diff_from(project: &Path, from: &str, head: &str) -> Result<(String, String)> {
+    let base = git_text(project, &["merge-base", from, head])?;
+    let diff = patch_text(patch_between(project, &base, head)?);
+    Ok((base, diff))
 }
 
 fn worktree_git(
