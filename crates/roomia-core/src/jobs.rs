@@ -19,8 +19,10 @@ use chrono::{DateTime, FixedOffset, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod auto_review;
 mod reviewed;
 
+pub use auto_review::AutoReview;
 pub use reviewed::{
     Decision, Findings, NextStep, NoDiff, ReviewState, ReviewTags, Reviewer, Verdict, findings,
     review_state, standing_revert,
@@ -629,6 +631,9 @@ pub(crate) struct Job {
     /// Why the job waits, or last waited, for leader review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_reason: Option<String>,
+    /// What the automatic reviewer said about the newest sealed commit it read (#226).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_review: Option<AutoReview>,
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation: Option<Conversation>,
@@ -1112,6 +1117,7 @@ impl Job {
             shell_seen: false,
             fix_head: None,
             review_reason: None,
+            auto_review: None,
             conversation: None,
             conversation_end: None,
             worker: used_worker(config),
@@ -3714,16 +3720,22 @@ impl Jobs {
 
     /// Seats a merging job before its conflict is resolved: the resolver borrows the chair.
     pub(crate) fn seat_resolver(&self, id: &str) -> Result<()> {
+        self.seat_helper(id, "resolving merge conflict")
+    }
+
+    /// Seats a merging job for a call that works for it (the resolver, the automatic reviewer),
+    /// showing `phase`.
+    pub(crate) fn seat_helper(&self, id: &str, phase: &str) -> Result<()> {
         if !self.read(id).is_ok_and(|job| job.status == Status::Merging) {
             return Ok(());
         }
         self.take_chair(id, Status::Merging, |job| {
-            job.phase = Some("resolving merge conflict".into());
+            job.phase = Some(phase.into());
             Ok(())
         })
     }
 
-    /// Frees the chair again once the resolver returned it.
+    /// Frees the chair again once the resolver or reviewer returned it.
     pub(crate) fn unseat_resolver(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
@@ -3885,6 +3897,7 @@ impl Jobs {
             shell_seen: false,
             fix_head: None,
             review_reason: None,
+            auto_review: None,
             conversation: None,
             conversation_end: None,
             worker: None,
@@ -5954,6 +5967,15 @@ impl Jobs {
         if !job.parents.is_empty() {
             entry["parents"] = json!(job.parents);
         }
+        if job.review_tags().auto_cleared {
+            entry["auto_review"] = "cleared by a model, not reviewed by a person".into();
+        } else if let Some(auto) = job.waiting_auto_review() {
+            entry["auto_review"] = if auto.cleared {
+                "automatic reviewer: no problem found".into()
+            } else {
+                format!("automatic reviewer escalated: {}", auto.reason).into()
+            };
+        }
         entry
     }
 
@@ -6644,14 +6666,27 @@ impl Jobs {
                 .0
                 .parent()
                 .and_then(|room| RoomPolicy::load(room).ok())
-                .is_some_and(|policy| policy.merge.review != ReviewMode::None)
+                .is_some_and(|policy| {
+                    policy.merge.review != ReviewMode::None || policy.merge.auto_review
+                })
     }
 
     /// The one place that decides whether a sealed job waits for leader review before the merge
-    /// queue, and why, in one short line. `from` is the room head a conflict was resolved on;
+    /// queue, and why, in one short line: the room's review rule, then the automatic reviewer.
+    fn review_reason(
+        &self,
+        job: &Job,
+        pending: &PendingMerge,
+        from: Option<&str>,
+    ) -> Result<Option<String>> {
+        let held = self.rule_reason(job, pending, from)?;
+        self.with_auto_review(job, pending, from, held)
+    }
+
+    /// The room's review rule alone. `from` is the room head a conflict was resolved on;
     /// without it the job's changes are read from the one its checkout recorded
     /// ([`crate::workspace::Worktree::resolved_on`]), else from its starting commit.
-    fn review_reason(
+    fn rule_reason(
         &self,
         job: &Job,
         pending: &PendingMerge,
@@ -6960,6 +6995,10 @@ impl Jobs {
         pending: &PendingMerge,
         base: Option<&str>,
     ) -> Result<bool> {
+        // Before the lock: the reviewer's call takes a chair and can take minutes.
+        self.auto_review_with(id, pending, base, &|room, instance, config, prompt| {
+            instance.adapter().adapter(config).call(room, prompt)
+        })?;
         let _lock = self.lock()?;
         let mut job = match self.read(id) {
             Ok(job) => job,
@@ -7071,6 +7110,9 @@ impl Jobs {
                                 "diff": null, "receipt": receipt});
         // Moved in afterwards: `json!` would copy it.
         result["diff"] = diff.into();
+        if let Some(auto) = job.waiting_auto_review() {
+            result["auto_review"] = json!(auto);
+        }
         self.save(&job)?;
         Ok(result)
     }
@@ -8250,6 +8292,9 @@ impl Jobs {
         let tags = job.review_tags();
         if !tags.is_empty() {
             view["reviewed"] = json!(tags);
+        }
+        if let Some(auto) = &job.auto_review {
+            view["auto_review"] = json!(auto);
         }
         if job.status == Status::Review
             && let Some(reason) = &job.review_reason

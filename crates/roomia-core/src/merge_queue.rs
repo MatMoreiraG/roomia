@@ -828,9 +828,11 @@ pub fn run_handed_off_approval(room: &Room, id: &str) -> Result<()> {
 /// Whether the review rule applies to a sealed commit of the job at all.
 /// [`Jobs::request_merge_review`] then decides about the commit.
 fn asks_for_review(room: &Room, jobs: &Jobs, id: &str, worktree: &Worktree) -> Result<bool> {
-    Ok(jobs.has_review(id)
-        || !worktree.dropped_parents().is_empty()
-        || RoomPolicy::load(room.path())?.merge.review != ReviewMode::None)
+    if jobs.has_review(id) || !worktree.dropped_parents().is_empty() {
+        return Ok(true);
+    }
+    let merge = RoomPolicy::load(room.path())?.merge;
+    Ok(merge.review != ReviewMode::None || merge.auto_review)
 }
 
 fn review_outcome(jobs: &Jobs, id: &str, pending: &PendingMerge) -> MergeOutcome {
@@ -2903,7 +2905,9 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         Ok(()) => {
                             // Also without an earlier review: the resolution can change
                             // files outside the declaration.
-                            if (reviewed || policy.merge.review != ReviewMode::None)
+                            if (reviewed
+                                || policy.merge.review != ReviewMode::None
+                                || policy.merge.auto_review)
                                 && jobs.request_merge_review(
                                     &step.entry.id,
                                     step.pending,
@@ -8364,6 +8368,158 @@ mod tests {
         assert_eq!(view["merge"]["state"], "parked", "{view}");
         assert_eq!(fx.head()?, fx.base);
         assert!(jobs.answer_unanswered(&fx.room, later, None)?.is_empty());
+        Ok(())
+    }
+
+    /// A codex job that writes `file` and used `tokens`, in a room with `[merge] auto_review` and
+    /// `merge_config`, whose automatic reviewer is a fake agent ending its reply with `verdict`.
+    /// Returns the merge outcome, the job and how often the reviewer ran.
+    fn auto_reviewed(
+        merge_config: &str,
+        file: &str,
+        tokens: u64,
+        verdict: &str,
+    ) -> Result<(Fixture, MergeOutcome, String, usize)> {
+        let fx = Fixture::new()?;
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\nauto_review = true\n{merge_config}\n"
+        ))?;
+        let calls = std::cell::Cell::new(0);
+        let jobs = Jobs::new(&fx.room);
+        let (id, outcome) = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit a file",
+            |id| {
+                let pending = fx.pending(id, file, "job = 1\n")?;
+                fx.room.log_cost(serde_json::from_value(json!({
+                    "time": chrono::Utc::now(), "agent": "codex", "model": null, "effort": null,
+                    "input_tokens": tokens, "cached_tokens": 0, "output_tokens": 0,
+                    "seconds": 1.0, "session": "author", "job": id,
+                }))?)?;
+                jobs.enter_merge(id)?;
+                jobs.auto_review_with(id, &pending, None, &|room, instance, mut config, prompt| {
+                    assert_eq!(instance.name(), "claude");
+                    assert_eq!(config.model.as_deref(), Some("haiku"));
+                    assert!(config.read_only);
+                    config.home = fx.dir.clone();
+                    adapter::call(
+                        instance.adapter().name(),
+                        room,
+                        &config,
+                        prompt,
+                        |_, _, role, _, prompt| {
+                            calls.set(calls.get() + 1);
+                            assert_eq!(role.name, "intern");
+                            assert!(!role.capabilities.unrestricted_shell());
+                            assert!(prompt.contains("+job = 1"), "{prompt}");
+                            let token = prompt
+                                .split_whitespace()
+                                .find(|word| word.starts_with("VERDICT-"))
+                                .context("no verdict token")?;
+                            adapter::turn(
+                                Some("reviewer-session"),
+                                Some(&format!("Read it.\n{token} {verdict}")),
+                                adapter::Usage::default(),
+                            )
+                        },
+                    )
+                })?;
+                Ok((id.to_owned(), fx.process(id, pending)))
+            },
+            |_| json!({"text": "agent reply"}),
+        )?;
+        let calls = calls.get();
+        Ok((fx, outcome, id, calls))
+    }
+
+    fn review_of(fx: &Fixture, id: &str, status: jobs::Status) -> Result<jobs::ReviewState> {
+        let record = fs::read(fx.room.path().join("jobs").join(format!("{id}.json")))?;
+        jobs::review_state(&record, status).context("a record")
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
+    fn a_cleared_risky_job_lands_marked_as_not_reviewed_by_a_person() -> Result<()> {
+        let claude = "auto_review_agent = 'claude'";
+        let (fx, outcome, id, calls) = auto_reviewed(claude, "config.toml", 100_000, "CLEAR")?;
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(calls, 1);
+        assert_ne!(fx.head()?, fx.base);
+        let tags = review_of(&fx, &id, jobs::Status::Done)?.tags;
+        assert!(tags.not_reviewed && tags.auto_cleared, "{tags:?}");
+        assert!(!tags.leader && !tags.user);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
+    fn an_escalation_waits_for_review_with_its_reason() -> Result<()> {
+        let claude = "auto_review_agent = 'claude'\nunanswered_review = 'land'";
+        let (fx, outcome, id, calls) =
+            auto_reviewed(claude, "config.toml", 100_000, "ESCALATE drops a check")?;
+        assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+        assert_eq!(calls, 1);
+        assert_eq!(fx.head()?, fx.base);
+        let jobs = Jobs::new(&fx.room);
+        let why = jobs.review_reason_of(&id).context("a reason")?;
+        assert!(why.contains("drops a check"), "{why}");
+        let review = review_of(&fx, &id, jobs::Status::Review)?;
+        assert!(review.auto.is_some_and(|auto| !auto.cleared));
+        // Silence does not land what the reviewer flagged.
+        let done = jobs.answer_unanswered(&fx.room, chrono::Utc::now(), None)?;
+        assert!(done.is_empty(), "{done:?}");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the role sandbox is Linux-only (bubblewrap) for now"
+    )]
+    fn a_clear_verdict_lifts_no_hold_of_the_review_rule() -> Result<()> {
+        let config = "auto_review_agent = 'claude'\nreview = 'always'";
+        let (fx, outcome, id, calls) = auto_reviewed(config, "config.toml", 100_000, "CLEAR")?;
+        assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+        assert_eq!(calls, 1);
+        let why = Jobs::new(&fx.room)
+            .review_reason_of(&id)
+            .context("a reason")?;
+        assert!(
+            why.contains("always") && why.contains("cleared it"),
+            "{why}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_automatic_reviewer_is_not_called_when_it_may_not_clear() -> Result<()> {
+        for (agent, file, tokens, reason) in [
+            ("claude", "sandbox.toml", 100_000, "never clears"),
+            ("claude", "config.toml", 1_000, "over 5%"),
+            ("codex", "config.toml", 100_000, "author's provider"),
+        ] {
+            let config = format!("auto_review_agent = '{agent}'");
+            let (fx, outcome, id, calls) = auto_reviewed(&config, file, tokens, "CLEAR")?;
+            assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+            assert_eq!(calls, 0, "{file}");
+            let why = Jobs::new(&fx.room)
+                .review_reason_of(&id)
+                .context("a reason")?;
+            assert!(why.contains(reason), "{why}");
+        }
+        // A change that is not risky lands without a call.
+        let (fx, outcome, _, calls) =
+            auto_reviewed("auto_review_agent = 'claude'", "notes.txt", 100_000, "CLEAR")?;
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(calls, 0);
+        assert_ne!(fx.head()?, fx.base);
         Ok(())
     }
 

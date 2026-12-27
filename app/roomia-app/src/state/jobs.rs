@@ -129,6 +129,9 @@ mod words {
     pub fn tag_not_reviewed() -> &'static str {
         t("jobs_state.tag_not_reviewed", "not reviewed")
     }
+    pub fn tag_auto_cleared() -> &'static str {
+        t("jobs_state.tag_auto_cleared", "model checked, no person")
+    }
     pub fn no_diff_running() -> &'static str {
         t(
             "jobs_state.no_diff_running",
@@ -155,6 +158,8 @@ pub enum TagKind {
     Leader,
     User,
     NotReviewed,
+    /// Not reviewed by a person; the automatic reviewer cleared it (#226).
+    AutoCleared,
 }
 
 impl TagKind {
@@ -163,6 +168,7 @@ impl TagKind {
             Self::Leader => words::tag_leader_reviewed(),
             Self::User => words::tag_user_reviewed(),
             Self::NotReviewed => words::tag_not_reviewed(),
+            Self::AutoCleared => words::tag_auto_cleared(),
         }
     }
 
@@ -172,6 +178,7 @@ impl TagKind {
             Self::Leader => c.accent_3,
             Self::User => c.good,
             Self::NotReviewed => c.warn,
+            Self::AutoCleared => c.faint,
         }
     }
 
@@ -180,7 +187,8 @@ impl TagKind {
         [
             (tags.leader, Self::Leader),
             (tags.user, Self::User),
-            (tags.not_reviewed, Self::NotReviewed),
+            (tags.not_reviewed && !tags.auto_cleared, Self::NotReviewed),
+            (tags.auto_cleared, Self::AutoCleared),
         ]
         .into_iter()
         .filter_map(|(on, tag)| on.then_some(tag))
@@ -530,7 +538,10 @@ impl JobRow {
     }
 
     pub fn tags(&self) -> ReviewTags {
-        self.review.map(|review| review.tags).unwrap_or_default()
+        self.review
+            .as_ref()
+            .map(|review| review.tags)
+            .unwrap_or_default()
     }
 
     pub fn seconds(&self, now: DateTime<Utc>) -> i64 {

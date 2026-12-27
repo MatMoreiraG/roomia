@@ -755,6 +755,16 @@ pub struct MergePolicy {
     /// How long a review waits before `unanswered_review` applies; zero is at once.
     #[serde(default)]
     pub unanswered_after: Duration,
+    /// `[merge] auto_review`: a cheap model of another provider reads the diff of a risky job
+    /// before a person does (#226). Off unless room.toml turns it on: it spends tokens.
+    #[serde(default)]
+    pub auto_review: bool,
+    /// `[merge] auto_review_agent`: who reads; empty picks a light agent.
+    #[serde(default)]
+    pub auto_review_agent: String,
+    /// `[merge] auto_review_model`: the model of `auto_review_agent`.
+    #[serde(default)]
+    pub auto_review_model: String,
     pub on_conflict: OnConflict,
     pub resolver_agent: String,
     pub test_timeout: Duration,
@@ -792,6 +802,9 @@ impl Default for MergePolicy {
             approver: Approver::default(),
             unanswered_review: UnansweredReview::default(),
             unanswered_after: Duration::ZERO,
+            auto_review: false,
+            auto_review_agent: String::new(),
+            auto_review_model: String::new(),
             on_conflict: OnConflict::AskLeader,
             resolver_agent: String::new(),
             test_timeout: Duration::from_secs(600),
@@ -817,6 +830,11 @@ impl MergePolicy {
             parsed(table, "unanswered_review")?.unwrap_or(policy.unanswered_review);
         policy.unanswered_after =
             duration(table, "unanswered_after")?.unwrap_or(policy.unanswered_after);
+        policy.auto_review = field(table, "auto_review")?.unwrap_or(policy.auto_review);
+        policy.auto_review_agent =
+            field(table, "auto_review_agent")?.unwrap_or(policy.auto_review_agent);
+        policy.auto_review_model =
+            field(table, "auto_review_model")?.unwrap_or(policy.auto_review_model);
         policy.on_conflict = parsed(table, "on_conflict")?.unwrap_or(policy.on_conflict);
         policy.resolver_agent = field(table, "resolver_agent")?.unwrap_or(policy.resolver_agent);
         policy.test_timeout = duration(table, "test_timeout")?.unwrap_or(policy.test_timeout);

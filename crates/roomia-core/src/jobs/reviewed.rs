@@ -71,6 +71,9 @@ pub struct ReviewTags {
     pub user: bool,
     /// Its work is on the room branch and neither party marked it.
     pub not_reviewed: bool,
+    /// Also not reviewed: the automatic reviewer cleared the commit that landed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_cleared: bool,
 }
 
 impl ReviewTags {
@@ -208,9 +211,11 @@ pub(super) struct Followup {
 }
 
 /// What a reader of a job record shows about its review.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewState {
     pub tags: ReviewTags,
+    /// What the automatic reviewer said about the commit that waits for review.
+    pub auto: Option<AutoReview>,
     pub no_diff: Option<NoDiff>,
     /// The user sent the diff in review to the leader.
     pub asked_leader: bool,
@@ -245,6 +250,7 @@ pub fn review_state(record: &[u8], status: Status) -> Option<ReviewState> {
         .unwrap_or_default();
     Some(ReviewState {
         tags: job.review_tags(),
+        auto: job.waiting_auto_review().cloned(),
         no_diff: job.diff_source().err(),
         asked_leader: followup.asked_leader.is_some(),
         rejected_by: job
@@ -329,6 +335,7 @@ impl Job {
             leader,
             user,
             not_reviewed,
+            auto_cleared: not_reviewed && self.auto_cleared(),
         }
     }
 
@@ -567,6 +574,10 @@ impl Jobs {
         let (pending, changed) = self.review_checkout(room, job)?;
         // A changed commit opened a new review, whose wait starts over.
         if changed {
+            return Ok(false);
+        }
+        // What the automatic reviewer escalated waits for someone to look at it.
+        if job.waiting_auto_review().is_some_and(|auto| !auto.cleared) {
             return Ok(false);
         }
         let review = job.reviews.last_mut().context("missing review request")?;
@@ -967,7 +978,7 @@ mod tests {
             ReviewTags {
                 leader: true,
                 user: true,
-                not_reviewed: false
+                ..ReviewTags::default()
             }
         );
         let user = format!(r#"{landed},"marks":{{"user":{at}}}"#);

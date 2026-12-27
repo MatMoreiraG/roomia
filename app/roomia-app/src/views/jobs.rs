@@ -872,7 +872,7 @@ impl RoomiaApp {
             .row_list()
             .iter()
             .find(|row| row.id == id)
-            .and_then(|row| row.review);
+            .and_then(|row| row.review.clone());
         let merge_entry = self.merge_entry(&id);
         // The note and its colour: a bypass warns, a hand landing is muted.
         let merge_note = job
@@ -1290,6 +1290,20 @@ impl RoomiaApp {
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.faint))
                         .child(text::line_notes(note_count)),
+                )
+            })
+            .when_some(review.auto, |el, auto| {
+                let (line, color) = if auto.cleared {
+                    let reviewer = auto.reviewer.unwrap_or_default();
+                    (text::auto_cleared(&reviewer), c.faint)
+                } else {
+                    (text::auto_escalated(&auto.reason), c.warn)
+                };
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(color))
+                        .child(SharedString::from(line)),
                 )
             })
     }
@@ -1828,6 +1842,22 @@ mod text {
             "Send back takes {count} line note(s) along.",
         )
         .replace("{count}", &count.to_string())
+    }
+
+    pub fn auto_cleared(reviewer: &str) -> String {
+        t(
+            "jobs.review.auto_cleared",
+            "Automatic reviewer ({reviewer}): no problem found. No person has reviewed it.",
+        )
+        .replace("{reviewer}", reviewer)
+    }
+
+    pub fn auto_escalated(reason: &str) -> String {
+        t(
+            "jobs.review.auto_escalated",
+            "Automatic reviewer escalated: {reason}",
+        )
+        .replace("{reason}", reason)
     }
 
     pub fn drop_change() -> &'static str {

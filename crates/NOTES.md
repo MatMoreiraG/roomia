@@ -575,6 +575,32 @@ approval with no party's mark, so the job reads "not reviewed"; it never lands a
 dropped parents or discarded room changes. `park` frees the chair as a parked merge, and
 `roomia merge retry ID` opens the review again.
 
+Automatic reviewer (#226, #170, `jobs/auto_review.rs`). `[merge] auto_review` (off by default) has a
+cheap model of another provider than the job's author read the diff of a risky job before a person
+does. `Jobs::request_merge_review` runs it, once per sealed commit, and the verdict is kept on the
+job (`auto_review`). Risky (`risk`): a path or changed line that looks security sensitive, the merge
+queue, the vault, configuration, or more than 300 changed lines or 15 files. These are name and text
+matches, so they flag too much and can miss a change. A security sensitive change is never sent to
+the model: it always waits for a review. It clears only with the exact verdict line its prompt asks
+for, carrying a token made for that call; anything else escalates, including a quota, role or agent
+refusal. Nobody having read a risky commit holds it too.
+
+- A clear verdict lifts no hold of the review rule (`always`, out of the declaration, shell); it only
+  says so in `review_reason`. A job the rule would let through lands, tagged `not_reviewed` and
+  `auto_cleared` ("model checked, no person"). An escalation waits for review, and
+  `unanswered_review = "land"` does not land it. It also applies with `review = "none"`.
+- A job waiting on an approval of that commit, one sent back and a revert are not read. A commit that
+  changed after an approval is read from the approved one.
+- Cost: no call when the prompt (chars / 4, plus 300 for the reply) is over 5% of the input and
+  output tokens `costs.log` has for the job, or the job reports none; it escalates instead. The
+  agent CLI's own system prompt is not counted.
+- Who reads: `auto_review_agent`, with `auto_review_model`, or else a `light` agent with quota left,
+  one without `heavy` first, by weight. Claude reads with `haiku` unless a model is named. The
+  provider is told from the model's name, else the adapter.
+- The call is an ordinary one (`adapter::call_reviewer_with`): role `intern`, read only, no shell,
+  low effort, its own job in a chair the merging job takes for it, with the usual quota and limit
+  checks. Roomia sends only the diff, but a read-only call can still read the workspace.
+
 Approval in part and line notes (#170, `workspace/hunks.rs`). A waiting job's diff is split into
 changes numbered from 1: one per hunk, or a whole file for a new, deleted, binary, mode-changed,
 link or type-changed one, and one change for both sides of a rename or of a file swapped with a
