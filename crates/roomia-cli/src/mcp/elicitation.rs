@@ -8,11 +8,22 @@ struct Pending<'a> {
     owner: &'a Elicitation,
     id: String,
     receiver: mpsc::Receiver<Value>,
+    write: &'a dyn Fn(Option<Value>),
 }
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        super::lock(&self.owner.0).pending.remove(&self.id);
+        // Still listed means no reply came, so the client may be showing the form.
+        if super::lock(&self.owner.0)
+            .pending
+            .remove(&self.id)
+            .is_some()
+        {
+            (self.write)(Some(json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": self.id, "reason": "No longer waiting for this answer."}
+            })));
+        }
     }
 }
 
@@ -46,7 +57,11 @@ impl Elicitation {
         super::lock(&self.0).form = form && matches!(version, "2025-11-25" | "2025-06-18");
     }
 
-    fn start(&self, message: &str, write: &impl Fn(Option<Value>)) -> Option<Pending<'_>> {
+    fn start<'a>(
+        &'a self,
+        message: &str,
+        write: &'a impl Fn(Option<Value>),
+    ) -> Option<Pending<'a>> {
         let (sender, receiver) = mpsc::channel();
         let id = {
             let mut state = super::lock(&self.0);
@@ -73,6 +88,7 @@ impl Elicitation {
             owner: self,
             id,
             receiver,
+            write,
         })
     }
 
@@ -161,6 +177,46 @@ mod tests {
                 saved.answered_by.as_deref(),
                 Some(if app_first { "app" } else { "mcp" })
             );
+            assert!(super::super::lock(&forms.0).pending.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_form_left_without_a_reply_is_cancelled() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let forms = Elicitation::default();
+        forms.initialize("2025-11-25", &json!({"capabilities":{"elicitation":{}}}));
+        for answered_in_app in [true, false] {
+            let wait = if answered_in_app {
+                call_approval::WAIT
+            } else {
+                chrono::TimeDelta::milliseconds(50)
+            };
+            let request = crate::file_approval(room, wait);
+            let sent = Mutex::new(Vec::new());
+            let write = |message: Option<Value>| {
+                let message = message.unwrap();
+                if answered_in_app && message["method"] == "elicitation/create" {
+                    call_approval::answer(room, &request.id, Answer::Approve, "app").unwrap();
+                }
+                super::super::lock(&sent).push(message);
+            };
+            let result = forms.approve(room, &request, "Approve this call?", &write)?;
+            assert_eq!(
+                result,
+                if answered_in_app {
+                    State::Approved
+                } else {
+                    State::Expired
+                }
+            );
+            let sent = super::super::lock(&sent);
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert_eq!(sent[1]["method"], "notifications/cancelled");
+            assert_eq!(sent[1]["params"]["requestId"], sent[0]["id"]);
+            assert!(sent[1].get("id").is_none());
             assert!(super::super::lock(&forms.0).pending.is_empty());
         }
         Ok(())
