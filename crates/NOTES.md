@@ -1127,6 +1127,23 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
     baseline (written by hand, or index lost) is `unknown`. A needle window that changed is
     `maybe outdated`; a file or folder whose line count moved by less than the threshold is
     `drift`.
+- **Claims** (`vault/claims.rs`, new Memory slices 1 and 2; no command or screen calls it yet): one
+  TOML file per claim, `vault/claims/<slug>.toml`, committed alone under its writer. It holds the
+  text, writer, job and date, and per `[[evidence]]` the `file`, `revision` (HEAD when quoted),
+  `uncommitted` (the lines were not in that commit), `symbol` (innermost item of
+  `inventory::preview`), `line`, `fingerprint` (SHA-256 of the excerpt) and `excerpt`. Not being
+  markdown, records are invisible to the note scan, lint, linker and audit.
+  - `Vault::quote(file, first, last)` makes evidence. It refuses more than 60 lines, lines without
+    words, likely secrets, and lines that appear twice in the same symbol (or twice in a file
+    without symbols), because the check could not tell them apart later.
+  - `Vault::check_claims` reads the working tree, saves nothing and calls no AI. Current: the
+    excerpt is there word for word (indentation included), once, in the same symbol, at any line,
+    in the same file or where git's renames took it; an unstaged rename counts only when a single
+    new file has exactly the content at HEAD. Everything else needs a look, with a `Reason` and
+    the original excerpt (`EvidenceCheck::describe`): changed, file gone, now in another file or
+    symbol, several copies, file does not parse, record edited by hand.
+  - Without git the check goes by text at the same path, so a rename reads as file gone. A
+    revision lost to rewritten history only loses the renames. Results are not cached.
 - **`roomia vault notes PATH`**: PATH is relative to the current folder when that is inside the
   workspace, else to the workspace; an absolute path must be inside it; `.` lists every anchored
   note. A note matches when an anchor is PATH, sits under it, or is a folder covering it. Left

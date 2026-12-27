@@ -557,11 +557,21 @@ pub(super) fn append_comment(raw: &str, comment: &str) -> String {
 }
 
 pub(super) fn write_numbered(folder: &Path, stem: &str, bytes: &[u8]) -> Result<String> {
+    write_numbered_as(folder, stem, "md", bytes)
+}
+
+/// [`write_numbered`] for a file with another extension.
+pub(super) fn write_numbered_as(
+    folder: &Path,
+    stem: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<String> {
     for number in 1.. {
         let name = if number == 1 {
-            format!("{stem}.md")
+            format!("{stem}.{extension}")
         } else {
-            format!("{stem}-{number}.md")
+            format!("{stem}-{number}.{extension}")
         };
         let path = folder.join(&name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
