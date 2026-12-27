@@ -160,7 +160,7 @@ Whether the record's session can be branched while it keeps running.
 3. The CLI runs; `report_session` updates the record when the program reports a session change (Claude Code status line).
 4. `running_in`, `running_for`, `blocking_for` read records and classify liveness to show running leaders, block renames, or display in the app.
 5. `activity` estimates whether a leader is mid-reply (for the app's "busy" indicator).
-6. `end` stops a leader gracefully, verifying identity at each signal (on Linux, through a pidfd) so a reused PID cannot be signalled. Leftover processes carrying the run ID are reported.
+6. `end` stops a leader gracefully, verifying identity at each signal (on Linux, through a pidfd) so a reused PID cannot be signalled. On Windows it ends the process tree at once, apart from the room's job runners. Leftover processes carrying the run ID are reported.
 7. `sweep` removes stale records on the next `roomia lead`.
 8. `resume_choice` and `fork_choice` use per-program `SessionSupport` to tell the app what takeover options exist.
 9. Room moves: `locate_room`, `running_for_located`, `blocking_for` use the registry to find leaders of a moved room.
