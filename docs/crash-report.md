@@ -25,6 +25,27 @@ default action and raises the signal again, so the exit status is what the sende
   outside `mmap`, `hblkhd` is memory in mapped allocations, `uordblks` is memory in use and
   `fordblks` is free memory held by the allocator.
 
+## Memory history
+
+Off by default. Start the app with `ROOMIA_MEMORY_LOG=30` (seconds between lines, at least 5) to
+append one JSON line per interval to `app-memory.jsonl` in the folder above; it rotates to
+`app-memory.jsonl.1` at 5 MB. The heartbeat only keeps the last reading; this file shows what
+grows.
+
+```sh
+ROOMIA_MEMORY_LOG=30 roomia-app
+```
+
+- `process`: RSS and its parts, swap, available system memory and the glibc heap.
+- `gpu`: the process's mappings and descriptors on `/dev/nvidia*`, `/dev/dri/*` and dmabuf,
+  `drm-*` memory where the driver reports it (Intel, AMD), and, only while the app holds an
+  NVIDIA device open, the card's and the app's video memory from `nvidia-smi` (`vram_*_mib`).
+- `app`: sizes of the app's caches and collections (graph scene and paths, label lines, note
+  bodies, images shown, job details, merge diffs, terminals, windows).
+
+GPUI's own glyph and image atlases and instance buffers cannot be counted from the app; growth
+in `gpu` with flat `app` numbers points at them or at the driver.
+
 ## Events
 
 The event ring keeps the last 40 events. Events are window created, resize and scale, focus

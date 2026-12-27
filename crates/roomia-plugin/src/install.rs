@@ -2,6 +2,7 @@
 
 use roomia_core::platform::os::fs::FileLock as _;
 use std::{
+    cell::RefCell,
     collections::BTreeSet,
     ffi::OsStr,
     fs::{self, File, OpenOptions},
@@ -22,13 +23,16 @@ use crate::{
     broker,
     grants::{self, By, Grants},
     manifest::{self, Manifest},
-    secrets,
 };
 
 const PIN: &str = ".roomia-pin.toml";
 const ADOPT_MARKER: &str = ".adopt-origin.toml";
 const ADOPT_MARKER_MAX_BYTES: usize = 16 * 1024;
 const ADOPT_STAGE_PREFIX: &str = ".adopt-stage-";
+/// Names of the install stages, trash folders and new markers. Only a holder of the install lock
+/// uses it. On macOS and Windows the config folder is the plugins folder, and there the writers of
+/// grants, settings and quotas keep their own `.tmp*` files without that lock.
+const LOCKED_TEMP_PREFIX: &str = ".install-tmp-";
 pub(crate) const BLOCK: usize = 512;
 pub(crate) const MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_FILES: usize = 1024;
@@ -105,9 +109,6 @@ pub struct AdoptionMoves {
     pub has_grants: bool,
     pub grant_count: usize,
     pub in_place: bool,
-    /// Keyring entries of `old_key` that will move to `new_key`. Only plugins that declare
-    /// secrets are searched; `0` means none were found or none were looked for.
-    pub secrets_count: usize,
 }
 
 /// Details presented to the user before confirming origin adoption.
@@ -254,39 +255,15 @@ impl Adoption {
             return Err(error);
         }
 
-        // 3. Keyring secrets: store a verified copy of every entry under the new key before
-        // anything on disk moves. A secret that cannot be read or stored refuses the adoption
-        // here, with the old entries untouched and no marker written.
-        let move_secrets =
-            current.moves.secrets_count > 0 || secrets::declared(&self.package.manifest);
-        let copied = if move_secrets {
-            match secrets::copy_entries(
-                &secrets::service(&current.old_key),
-                &secrets::service(&current.new_key),
-            ) {
-                Ok(copied) => Some(copied),
-                Err(error) => {
-                    let _ = make_removable(&payload);
-                    return Err(error.context(format!(
-                        "adoption refused: cannot copy the keyring secrets of {} to {}; nothing was changed",
-                        current.old_key, current.new_key
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-
-        // 4. Write the adoption marker before the first rename.
+        // 3. Write the adoption marker before anything moves. A crash from here on is finished
+        // by the next command, so no stage is left without an owner.
         let Some(staged_name) = stage.path().file_name().and_then(OsStr::to_str) else {
             let _ = make_removable(&payload);
-            undo_secret_copies(copied)?;
             bail!("invalid adoption staging directory name");
         };
         let marker = AdoptMarker {
             old_key: current.old_key,
             new_key: current.new_key,
-            secrets: move_secrets,
             payload: Some(AdoptPayload {
                 id: self.package.manifest.id.clone(),
                 version,
@@ -296,16 +273,20 @@ impl Adoption {
             }),
         };
         let stage_path = stage.keep();
-        if let Err(error) = write_adopt_marker(paths, &marker) {
-            let _ = make_removable(&stage_path);
-            let _ = fs::remove_dir_all(&stage_path);
-            return Err(match undo_secret_copies(copied) {
-                Ok(()) => error,
-                Err(undo) => anyhow::anyhow!("{error:#}; {undo:#}"),
-            });
+        let cancel = |error: anyhow::Error| match cancel_adoption(paths, &stage_path) {
+            Ok(()) => error,
+            Err(cancel) => anyhow::anyhow!(
+                "{error:#}; the adoption could not be cancelled, so the next plugin command retries it: {cancel:#}"
+            ),
+        };
+        write_adopt_marker(paths, &marker).map_err(cancel)?;
+
+        #[cfg(test)]
+        if stop_after == Some(StopAfter::Marker) {
+            return Ok(stage_path);
         }
 
-        // 5. Move the secrets, rename, re-key grants, install the payload and remove the marker.
+        // 4. Rename, re-key grants, install the payload and remove the marker.
         let destination = execute_adoption_steps(
             paths,
             &marker,
@@ -366,7 +347,7 @@ impl Package {
         source: &OsStr,
         fetch: impl FnOnce(&Url) -> Result<NamedTempFile>,
     ) -> Result<Self> {
-        let mut stage = tempfile::tempdir()?;
+        let stage = tempfile::tempdir()?;
         let path = Path::new(source);
         let url = source
             .to_str()
@@ -375,7 +356,7 @@ impl Package {
             .transpose()?;
         let (origin, local_commit) = if let Some(url) = &url {
             validate_url(url)?;
-            extract_archive(fetch(url)?.reopen()?, &mut stage)?;
+            copy_archive(fetch(url)?.reopen()?, stage.path())?;
             let mut url = url.clone();
             url.set_fragment(None);
             (format!("url-{}", sha256_hex(url.as_str().as_bytes())), None)
@@ -389,7 +370,7 @@ impl Package {
                 fs::symlink_metadata(path)?.is_file(),
                 "expected a plugin folder or archive"
             );
-            extract_archive(File::open(path)?, &mut stage)?;
+            copy_archive(File::open(path)?, stage.path())?;
             (local_origin(path, "archive")?, None)
         };
 
@@ -494,7 +475,7 @@ impl Package {
             Err(error) => return Err(error.into()),
         }
         let destination = id_dir.join(&self.manifest.version);
-        let stage = tempfile::tempdir_in(&paths.plugins)?;
+        let stage = locked_temp().tempdir_in(&paths.plugins)?;
         let payload = stage.path().join("package");
         fs::create_dir(&payload)?;
         copy_tree(
@@ -559,6 +540,14 @@ pub fn install_lock(plugins: &Path) -> Result<File> {
     Ok(lock)
 }
 
+/// For a temporary entry of the plugins folder, made while holding the install lock. The next
+/// holder deletes what a crash left (`sweep_leftovers`).
+fn locked_temp() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(LOCKED_TEMP_PREFIX);
+    builder
+}
+
 pub(crate) fn read_lock(plugins: &Path) -> Result<Option<File>> {
     match File::open(plugins.join(".install.lock")) {
         Ok(lock) => {
@@ -583,26 +572,168 @@ pub fn installed_versions(dir: &Path) -> Result<Vec<semver::Version>> {
     Ok(versions)
 }
 
-pub fn list(paths: &Paths) -> Result<Vec<Manifest>> {
-    recover_adoption(paths)?;
-    let entries = match fs::read_dir(&paths.plugins) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut plugins = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir()
-            && let Some(id) = entry.file_name().to_str()
-            && manifest::valid_id(id).is_ok()
-            && !installed_versions(&entry.path())?.is_empty()
+/// What changes whenever a file or the entries of a folder do: device and inode, and the change
+/// time in seconds and nanoseconds, which no program can set.
+type Stamp = ((u64, u64), (i64, i64));
+
+/// `None` when there is nothing to stamp, and always on systems without such a change time.
+fn stamp(path: &Path) -> Option<Stamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(path).ok()?;
+        Some(((meta.dev(), meta.ino()), (meta.ctime(), meta.ctime_nsec())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// A file changed less than this before it was read can change again within the same tick of the
+/// file system's clock and keep its stamp. Two seconds is the coarsest tick in use (FAT).
+const STAMP_SETTLE_SECS: i64 = 2;
+
+/// The last complete scan of the installed versions of one plugin.
+#[derive(Debug)]
+struct OriginScan {
+    /// The plugin's folder, and the manifest and pin of each version, as they were before the scan.
+    stamps: Vec<(PathBuf, Option<Stamp>)>,
+    replaced: bool,
+}
+
+/// Tells a broker whether the origin of its plugin is replaced. It asks on every import and every
+/// 100 ms of a fetch, so the manifests are parsed again only after one of them, a pin or the
+/// plugin's folder changed.
+#[derive(Debug, Default)]
+pub(crate) struct OriginWatch {
+    last: RefCell<Option<OriginScan>>,
+    #[cfg(test)]
+    scans: std::cell::Cell<usize>,
+}
+
+impl OriginWatch {
+    /// Whether an installed version of the plugin has another origin than `manifest`, as after an
+    /// adoption, or an unfinished adoption moves its state away. Always ask with the same plugin.
+    /// Takes no lock: the broker asks while it holds the grants file, which an adoption waits for
+    /// while it holds the install lock.
+    pub(crate) fn replaced(&self, plugins: &Path, manifest: &Manifest) -> bool {
+        self.replaced_at(plugins, manifest, Utc::now().timestamp())
+    }
+
+    fn replaced_at(&self, plugins: &Path, manifest: &Manifest, now: i64) -> bool {
+        // The marker first, and always from disk: an adoption removes it only after the new
+        // version is in place, so one that finishes between the two reads is still seen.
+        if being_adopted(plugins, manifest) {
+            return true;
+        }
+        if let Some(last) = &*self.last.borrow()
+            && last.stamps.iter().all(|(path, old)| stamp(path) == *old)
         {
-            plugins.push(broker::installed(&paths.plugins, id)?.1);
+            return last.replaced;
+        }
+        #[cfg(test)]
+        self.scans.set(self.scans.get() + 1);
+        let (replaced, scan) = scan_origins(&plugins.join(&manifest.id), manifest, now);
+        self.last.replace(scan);
+        replaced
+    }
+}
+
+/// Compare the origin of every version in `dir` with that of `manifest`. The scan is returned only
+/// if it can stand for a later one: everything was readable and nothing changed just before.
+fn scan_origins(dir: &Path, manifest: &Manifest, now: i64) -> (bool, Option<OriginScan>) {
+    // Each stamp is taken before its file is read, so a change in between shows next time.
+    let folder = stamp(dir);
+    let mut stamps = vec![(dir.to_owned(), folder)];
+    let Ok(versions) = installed_versions(dir) else {
+        return (false, None);
+    };
+    let mut replaced = false;
+    let mut reliable = folder.is_some();
+    for version in versions {
+        let dir = dir.join(version.to_string());
+        for name in [manifest::FILE_NAME, PIN] {
+            let path = dir.join(name);
+            let stamp = stamp(&path);
+            stamps.push((path, stamp));
+        }
+        match read_previous(&dir, &manifest.id, &version) {
+            Ok(installed) => replaced |= installed.origin != manifest.origin,
+            Err(_) => reliable = false,
         }
     }
-    plugins.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(plugins)
+    reliable &= stamps
+        .iter()
+        .filter_map(|(_, stamp)| *stamp)
+        .all(|(_, (changed, _))| changed < now - STAMP_SETTLE_SECS);
+    (
+        replaced,
+        reliable.then_some(OriginScan { stamps, replaced }),
+    )
+}
+
+/// Whether the adoption marker moves the state of `manifest`. One that is there but cannot be
+/// read may, so it counts.
+fn being_adopted(plugins: &Path, manifest: &Manifest) -> bool {
+    match read_adopt_marker(&plugins.join(ADOPT_MARKER)) {
+        Ok(marker) => marker.old_key == manifest.state_key(),
+        Err(error) => error
+            .downcast_ref::<io::Error>()
+            .is_none_or(|error| error.kind() != io::ErrorKind::NotFound),
+    }
+}
+
+/// The installed plugins, sorted by ID. One that cannot be read never hides the others.
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub plugins: Vec<Manifest>,
+    /// Callers must show these: nothing else reports them.
+    pub broken: Vec<BrokenPlugin>,
+}
+
+/// An installed plugin whose newest version cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenPlugin {
+    pub id: String,
+    pub reason: String,
+}
+
+pub fn list(paths: &Paths) -> Result<Listing> {
+    recover_adoption(paths)?;
+    let mut listing = Listing::default();
+    let entries = match fs::read_dir(&paths.plugins) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(listing),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().filter(|id| manifest::valid_id(id).is_ok()) else {
+            continue;
+        };
+        match list_entry(paths, &entry, id) {
+            Ok(Some(manifest)) => listing.plugins.push(manifest),
+            Ok(None) => {}
+            Err(error) => listing.broken.push(BrokenPlugin {
+                id: id.to_owned(),
+                reason: format!("{error:#}"),
+            }),
+        }
+    }
+    listing.plugins.sort_by(|a, b| a.id.cmp(&b.id));
+    listing.broken.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(listing)
+}
+
+/// `None` when the entry holds no installed version.
+fn list_entry(paths: &Paths, entry: &fs::DirEntry, id: &str) -> Result<Option<Manifest>> {
+    if !entry.file_type()?.is_dir() || installed_versions(&entry.path())?.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(broker::installed(&paths.plugins, id)?.1))
 }
 
 /// What `remove` deletes for one state key (`Manifest::state_key`) of the plugin.
@@ -614,9 +745,6 @@ pub struct RemovalTarget {
     pub storage_records: usize,
     /// `plugins/<key>.toml` in the config folder, when it exists.
     pub settings: Option<PathBuf>,
-    /// Keyring entries found for this key. `None` when none were looked for (the plugin
-    /// declares no secrets) or the platform cannot list them (`RemovalPlan::secrets_unsupported`).
-    pub secrets: Option<usize>,
 }
 
 /// Everything `remove` deletes, for the warning shown before it does.
@@ -631,10 +759,6 @@ pub struct RemovalPlan {
     pub targets: Vec<RemovalTarget>,
     /// Grants in `grants.toml` under any key of the id.
     pub grant_count: usize,
-    /// Some installed version declares secrets, so the keyring is searched and cleared.
-    pub secrets_checked: bool,
-    /// The platform keyring cannot list entries by name: its entries cannot be deleted.
-    pub secrets_unsupported: bool,
 }
 
 impl RemovalPlan {
@@ -668,11 +792,9 @@ fn plan_removal(paths: &Paths, id: &str) -> Result<RemovalPlan> {
     versions.sort();
     let mut keys = BTreeSet::new();
     let mut unreadable = Vec::new();
-    let mut secrets_checked = false;
     for version in &versions {
-        match read_installed(&plugin_dir.join(version.to_string()), id, version) {
+        match read_previous(&plugin_dir.join(version.to_string()), id, version) {
             Ok(manifest) => {
-                secrets_checked |= secrets::declared(&manifest);
                 keys.insert(manifest.state_key().into_owned());
             }
             Err(error) => unreadable.push(format!("{version} ({error:#})")),
@@ -680,7 +802,6 @@ fn plan_removal(paths: &Paths, id: &str) -> Result<RemovalPlan> {
     }
 
     let mut targets = Vec::new();
-    let mut secrets_unsupported = false;
     for key in keys {
         let storage = paths.storage.join(&key);
         let storage = match fs::symlink_metadata(&storage) {
@@ -712,28 +833,11 @@ fn plan_removal(paths: &Paths, id: &str) -> Result<RemovalPlan> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let found = if secrets_checked {
-            match secrets::list_entries(&secrets::service(&key)) {
-                Ok(names) => Some(names.len()),
-                Err(error) if secrets::is_unsupported(&error) => {
-                    secrets_unsupported = true;
-                    None
-                }
-                Err(error) => {
-                    return Err(error.context(format!(
-                        "cannot list the keyring secrets of {key}; nothing was removed"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
         targets.push(RemovalTarget {
             key,
             storage,
             storage_records,
             settings,
-            secrets: found,
         });
     }
     let grant_count = Grants::read(&paths.grants())?.id_grant_count(id);
@@ -744,13 +848,11 @@ fn plan_removal(paths: &Paths, id: &str) -> Result<RemovalPlan> {
         unreadable,
         targets,
         grant_count,
-        secrets_checked,
-        secrets_unsupported,
     })
 }
 
 /// Remove every installed version of the plugin together with everything it owns: its
-/// `plugin-data`, its settings file, its grants and its keyring secrets.
+/// `plugin-data`, its settings file and its grants.
 pub fn remove(paths: &Paths, id: &str) -> Result<()> {
     remove_inner(paths, id, None)
 }
@@ -773,30 +875,22 @@ fn remove_inner(paths: &Paths, id: &str, shown: Option<&RemovalPlan>) -> Result<
         );
     }
 
-    // Keyring first: a failure leaves the plugin installed, so the command can be repeated
-    // once the keyring works. Only a platform that cannot list entries proceeds, and says so
-    // at the end.
-    let mut unsupported = Vec::new();
-    if plan.secrets_checked {
-        for target in &plan.targets {
-            let service = secrets::service(&target.key);
-            match secrets::clear_entries(&service) {
-                Ok(_) => {}
-                Err(error) if secrets::is_unsupported(&error) => unsupported.push(service),
-                Err(error) => {
-                    return Err(error.context(format!(
-                        "cannot delete the keyring secrets of {}; nothing else was removed",
-                        target.key
-                    )));
-                }
-            }
-        }
-    }
-
+    // Grants before storage: the plugin may be running. Its broker holds the grants file for the
+    // whole of a storage call, so after this no call can write to the folders deleted below.
+    Grants::update(&paths.grants(), |grants| {
+        grants.revoke_id(id, None);
+        Ok(())
+    })?;
     for target in &plan.targets {
-        if let Some(dir) = &target.storage {
-            fs::remove_dir_all(dir)
-                .with_context(|| format!("removing plugin storage {}", dir.display()))?;
+        // Not `target.storage`: a running plugin may have made the folder after the plan.
+        let dir = paths.storage.join(&target.key);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("removing plugin storage {}", dir.display()));
+            }
         }
         if let Some(file) = &target.settings {
             fs::remove_file(file)
@@ -804,26 +898,31 @@ fn remove_inner(paths: &Paths, id: &str, shown: Option<&RemovalPlan>) -> Result<
         }
     }
 
-    let trash = tempfile::tempdir_in(&paths.plugins)?;
+    let trash = locked_temp().tempdir_in(&paths.plugins)?;
     let removed = trash.path().join("package");
-    Grants::update(&paths.grants(), |grants| {
-        grants.revoke_id(id, None);
-        Ok(())
-    })?;
     fs::rename(&plan.plugin_dir, &removed)?;
     make_removable(&removed)?;
     trash.close()?;
-    ensure!(
-        unsupported.is_empty(),
-        "plugin {id} was removed, but its keyring secrets were not deleted: this platform's keyring \
-         cannot list entries by name. Delete the entries of {} in the system keyring by hand",
-        unsupported.join(", ")
-    );
     Ok(())
 }
 
 pub(crate) fn read_installed(dir: &Path, id: &str, version: &semver::Version) -> Result<Manifest> {
-    let mut manifest = read_manifest(dir)?;
+    pinned(read_manifest(dir)?, dir, id, version)
+}
+
+/// `read_installed` for removing, replacing or finishing the adoption of a package that an
+/// earlier Roomia accepted: see `Manifest::read_previous`.
+fn read_previous(dir: &Path, id: &str, version: &semver::Version) -> Result<Manifest> {
+    pinned(read_previous_manifest(dir)?, dir, id, version)
+}
+
+/// Check that the manifest of `dir` is the expected one and take its origin from the pin.
+fn pinned(
+    mut manifest: Manifest,
+    dir: &Path,
+    id: &str,
+    version: &semver::Version,
+) -> Result<Manifest> {
     ensure!(
         manifest.id == id && manifest.version == version.to_string(),
         "manifest ID/version does not match {}",
@@ -836,15 +935,21 @@ pub(crate) fn read_installed(dir: &Path, id: &str, version: &semver::Version) ->
 }
 
 pub(crate) fn read_manifest(dir: &Path) -> Result<Manifest> {
-    Manifest::read(&dir.join(manifest::FILE_NAME)).map_err(|problems| {
-        anyhow::anyhow!(
-            problems
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    })
+    Manifest::read(&dir.join(manifest::FILE_NAME)).map_err(problems_error)
+}
+
+fn read_previous_manifest(dir: &Path) -> Result<Manifest> {
+    Manifest::read_previous(&dir.join(manifest::FILE_NAME)).map_err(problems_error)
+}
+
+fn problems_error(problems: Vec<manifest::Problem>) -> anyhow::Error {
+    anyhow::anyhow!(
+        problems
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
 }
 
 fn check_payload(dir: &Path, manifest: &Manifest) -> Result<()> {
@@ -1002,7 +1107,7 @@ fn inspect_install_state(paths: &Paths, manifest: &Manifest, commit: &str) -> Re
         let mut current_installed: Option<(Manifest, Option<Pin>)> = None;
         for ver in &versions {
             let dir = id_dir.join(ver.to_string());
-            let installed = read_installed(&dir, &manifest.id, ver)?;
+            let installed = read_previous(&dir, &manifest.id, ver)?;
             if let Some(prev) = &seen_origin {
                 ensure!(
                     prev == &installed.origin,
@@ -1040,8 +1145,7 @@ fn inspect_install_state(paths: &Paths, manifest: &Manifest, commit: &str) -> Re
         let old_key = installed.state_key().into_owned();
         let new_key = manifest.state_key().into_owned();
         ensure_no_state_at(paths, &new_key)?;
-        let look_for_secrets = secrets::declared(&installed) || secrets::declared(manifest);
-        let moves = inspect_moves(paths, &old_key, false, look_for_secrets)?;
+        let moves = inspect_moves(paths, &old_key, false)?;
         let (old_commit, old_adopted_from) = match pin {
             Some(pin) => (Some(pin.commit), pin.adopted_from),
             None => (None, None),
@@ -1065,10 +1169,12 @@ fn inspect_install_state(paths: &Paths, manifest: &Manifest, commit: &str) -> Re
         })));
     }
 
+    if !manifest::is_local_origin(&manifest.origin) {
+        return Ok(InstallPlan::Fresh);
+    }
     let new_key = manifest.state_key().into_owned();
-    if manifest::is_local_origin(&manifest.origin) && has_local_state_at(paths, &new_key)? {
-        // In place nothing changes key, so there is nothing to move in the keyring.
-        let moves = inspect_moves(paths, &new_key, true, false)?;
+    if has_local_state_at(paths, &new_key)? {
+        let moves = inspect_moves(paths, &new_key, true)?;
         return Ok(InstallPlan::Adopt(Box::new(AdoptionInfo {
             id: manifest.id.clone(),
             old_origin: OriginDisplay::from_origin(&manifest.origin),
@@ -1113,12 +1219,7 @@ fn ensure_no_state_at(paths: &Paths, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn inspect_moves(
-    paths: &Paths,
-    key: &str,
-    in_place: bool,
-    look_for_secrets: bool,
-) -> Result<AdoptionMoves> {
+fn inspect_moves(paths: &Paths, key: &str, in_place: bool) -> Result<AdoptionMoves> {
     let storage_dir = paths.storage.join(key);
     let (has_storage, storage_records) = if storage_dir.try_exists()? {
         ensure!(
@@ -1134,15 +1235,6 @@ fn inspect_moves(
     let grants = Grants::read(&paths.grants())?;
     let grant_count = grants.grant_count(key);
     let has_grants = grant_count > 0 || grants.has_entry(key);
-    // A keyring that cannot be listed refuses the adoption here, before any prompt, rather
-    // than leaving secrets behind under the old key.
-    let secrets_count = if look_for_secrets && !in_place {
-        secrets::list_entries(&secrets::service(key))
-            .with_context(|| format!("cannot list the keyring secrets of {key}"))?
-            .len()
-    } else {
-        0
-    };
     Ok(AdoptionMoves {
         has_storage,
         storage_records,
@@ -1150,7 +1242,6 @@ fn inspect_moves(
         has_grants,
         grant_count,
         in_place,
-        secrets_count,
     })
 }
 
@@ -1172,8 +1263,9 @@ fn count_storage_records(dir: &Path) -> Result<usize> {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StopAfter {
-    SecretsMove,
+    Marker,
     StorageRename,
+    Grants,
 }
 
 struct AdoptPayload {
@@ -1187,9 +1279,6 @@ struct AdoptPayload {
 struct AdoptMarker {
     old_key: String,
     new_key: String,
-    /// Keyring secrets move with the rest. Decided once, when the marker is written, so a
-    /// replay does the same thing whatever the manifests on disk say by then.
-    secrets: bool,
     payload: Option<AdoptPayload>,
 }
 
@@ -1199,7 +1288,6 @@ fn write_adopt_marker(paths: &Paths, marker: &AdoptMarker) -> Result<()> {
     doc["schema"] = toml_edit::value(1i64);
     doc["old_key"] = toml_edit::value(marker.old_key.as_str());
     doc["new_key"] = toml_edit::value(marker.new_key.as_str());
-    doc["secrets"] = toml_edit::value(marker.secrets);
     if let Some(payload) = &marker.payload {
         doc["id"] = toml_edit::value(payload.id.as_str());
         doc["version"] = toml_edit::value(payload.version.to_string());
@@ -1210,7 +1298,7 @@ fn write_adopt_marker(paths: &Paths, marker: &AdoptMarker) -> Result<()> {
         ));
     }
     let path = paths.plugins.join(ADOPT_MARKER);
-    let mut temp = NamedTempFile::new_in(&paths.plugins)?;
+    let mut temp = locked_temp().tempfile_in(&paths.plugins)?;
     temp.write_all(doc.to_string().as_bytes())?;
     temp.as_file().sync_all()?;
     temp.persist(&path)
@@ -1258,13 +1346,6 @@ fn read_adopt_marker(path: &Path) -> Result<AdoptMarker> {
         "adoption marker new_key cannot be a legacy key"
     );
     ensure!(old_key != new_key, "adoption marker keys must differ");
-    // Markers written before keyring secrets moved have no field: nothing to move.
-    let secrets = match doc.get("secrets") {
-        None => false,
-        Some(item) => item
-            .as_bool()
-            .context("adoption marker secrets must be true or false")?,
-    };
 
     let has_payload = ["id", "version", "staged", "by", "permissions"]
         .iter()
@@ -1312,6 +1393,12 @@ fn read_adopt_marker(path: &Path) -> Result<AdoptMarker> {
                     .map(str::to_owned)
                     .context("adoption marker permissions must be strings")
             })
+            // An earlier Roomia could confirm plugin secrets; the replay must not grant them.
+            .filter(|item| {
+                !item
+                    .as_ref()
+                    .is_ok_and(|permission| permission == manifest::REMOVED_SECRETS)
+            })
             .collect::<Result<Vec<_>>>()?;
         Some(AdoptPayload {
             id,
@@ -1327,13 +1414,12 @@ fn read_adopt_marker(path: &Path) -> Result<AdoptMarker> {
     Ok(AdoptMarker {
         old_key,
         new_key,
-        secrets,
         payload,
     })
 }
 
 /// The newest installed version of `id`, for a command that then writes the plugin's settings,
-/// secrets, grants or storage. An interrupted adoption is finished first: until then the old
+/// grants or storage. An interrupted adoption is finished first: until then the old
 /// version is still in place, and anything written under its key would make every later replay
 /// refuse. A replay that fails is an error, so the caller stops before writing.
 pub fn current(paths: &Paths, id: &str) -> Result<(PathBuf, Manifest)> {
@@ -1352,26 +1438,63 @@ fn recover_adoption(paths: &Paths) -> Result<bool> {
 
 fn recover_adoption_locked(paths: &Paths) -> Result<bool> {
     let marker_path = paths.plugins.join(ADOPT_MARKER);
-    if !marker_path.try_exists()? {
-        return Ok(false);
+    let interrupted = marker_path.try_exists()?;
+    if interrupted {
+        let marker = read_adopt_marker(&marker_path)?;
+        execute_adoption_steps(
+            paths,
+            &marker,
+            #[cfg(test)]
+            None,
+        )?;
     }
-    let marker = read_adopt_marker(&marker_path)?;
-    execute_adoption_steps(
-        paths,
-        &marker,
-        #[cfg(test)]
-        None,
-    )?;
-    Ok(true)
+    // Only now: until its replay is done, an adoption still needs its stage.
+    sweep_leftovers(&paths.plugins);
+    Ok(interrupted)
 }
 
-fn undo_secret_copies(copied: Option<secrets::Copied>) -> Result<()> {
-    match copied {
-        Some(copied) => copied
-            .undo()
-            .context("the secret copies stored under the new key could not be removed"),
-        None => Ok(()),
+/// Delete the stage and trash folders and the temporary files that a crash left in the plugins
+/// folder. Whoever makes one holds the install lock, as the caller does, so none is in use.
+/// Other temporary files there may be in use (`LOCKED_TEMP_PREFIX`) and stay.
+/// Best effort: what cannot be deleted now is tried again by the next command.
+fn sweep_leftovers(plugins: &Path) {
+    let Ok(entries) = fs::read_dir(plugins) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let leftover = [LOCKED_TEMP_PREFIX, ADOPT_STAGE_PREFIX]
+            .iter()
+            .any(|prefix| name.as_encoded_bytes().starts_with(prefix.as_bytes()));
+        if !leftover {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = make_removable(&path);
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
     }
+}
+
+/// Take back an adoption that has not moved anything yet. The stage goes last: if the marker
+/// cannot be removed, its replay still needs the stage.
+fn cancel_adoption(paths: &Paths, stage: &Path) -> Result<()> {
+    remove_adopt_marker(paths)?;
+    let _ = make_removable(stage);
+    let _ = fs::remove_dir_all(stage);
+    Ok(())
+}
+
+fn remove_adopt_marker(paths: &Paths) -> Result<()> {
+    match fs::remove_file(paths.plugins.join(ADOPT_MARKER)) {
+        Ok(()) => roomia_core::platform::os::fs::sync_dir(&paths.plugins)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 fn execute_adoption_steps(
@@ -1379,23 +1502,14 @@ fn execute_adoption_steps(
     marker: &AdoptMarker,
     #[cfg(test)] stop_after: Option<StopAfter>,
 ) -> Result<Option<PathBuf>> {
-    // Step 0: move the keyring secrets. Every old entry is deleted only after its copy under
-    // the new key is stored and read back, a repeat after a crash accepts copies that are
-    // already there, and any failure stops here with the marker kept for the next replay,
-    // before anything else has moved.
-    if marker.secrets {
-        let old_service = secrets::service(&marker.old_key);
-        let new_service = secrets::service(&marker.new_key);
-        secrets::move_entries(&old_service, &new_service).with_context(|| {
-            format!(
-                "moving the keyring secrets of {} to {}; the old entries are kept until every copy is stored",
-                marker.old_key, marker.new_key
-            )
+    // Before anything moves, take the old key's grants away. A running broker holds the grants
+    // file for the whole of a storage call, so after this no call can recreate the old folder,
+    // also after a crash. The payload lists what the new key gets, so a replay loses no grant.
+    if marker.payload.is_some() {
+        Grants::update(&paths.grants(), |grants| {
+            grants.revoke_key(&marker.old_key);
+            Ok(())
         })?;
-    }
-    #[cfg(test)]
-    if stop_after == Some(StopAfter::SecretsMove) {
-        return Ok(None);
     }
 
     // Step 1: rename plugin-data/<old_key> to <new_key>.
@@ -1464,7 +1578,7 @@ fn execute_adoption_steps(
                 } else {
                     destination.as_path()
                 };
-                let manifest = read_installed(dir, &p.id, &p.version)?;
+                let manifest = read_previous(dir, &p.id, &p.version)?;
                 ensure!(
                     manifest.state_key() == marker.new_key,
                     "staged package key {} does not match adoption marker {}",
@@ -1477,7 +1591,10 @@ fn execute_adoption_steps(
         };
         Grants::update(&paths.grants(), |grants| {
             let now = Utc::now();
-            if grants.has_entry(&marker.old_key) {
+            if grants.has_active_grants(&marker.new_key) {
+                // The entry moved before a crash: what is under the old key was granted since.
+                grants.revoke_key(&marker.old_key);
+            } else if grants.has_entry(&marker.old_key) {
                 grants.rekey(&marker.old_key, &marker.new_key)?;
             }
             if let Some((p, manifest)) = &new_manifest {
@@ -1492,6 +1609,10 @@ fn execute_adoption_steps(
             }
             Ok(())
         })?;
+    }
+    #[cfg(test)]
+    if stop_after == Some(StopAfter::Grants) {
+        return Ok(None);
     }
 
     // Step 4: install the staged payload into place and clean up old-origin versions.
@@ -1511,7 +1632,7 @@ fn execute_adoption_steps(
         let staged_dir = paths.plugins.join(&p.staged);
         if payload.try_exists()? {
             let existing_versions = installed_versions(&id_dir)?;
-            let trash = tempfile::tempdir_in(&paths.plugins)?;
+            let trash = locked_temp().tempdir_in(&paths.plugins)?;
             let mut moved_old = Vec::new();
             for ver in existing_versions {
                 let src = id_dir.join(ver.to_string());
@@ -1552,20 +1673,25 @@ fn execute_adoption_steps(
     }
 
     // Step 5: remove the marker file.
-    let marker_path = paths.plugins.join(ADOPT_MARKER);
-    match fs::remove_file(&marker_path) {
-        Ok(()) => roomia_core::platform::os::fs::sync_dir(&paths.plugins)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    remove_adopt_marker(paths)?;
 
     Ok(installed_destination)
 }
 
-fn copy_folder(source: &Path, stage: &Path) -> Result<Option<String>> {
+/// Unpack an archive aside and stage what its manifest declares, as for a folder.
+fn copy_archive(file: File, stage: &Path) -> Result<()> {
+    let mut unpacked = tempfile::tempdir()?;
+    extract_archive(file, &mut unpacked)?;
+    copy_declared(unpacked.path(), stage)?;
+    Ok(())
+}
+
+/// Copy the manifest, the files it declares and the pin. Returns whether they name a commit.
+fn copy_declared(source: &Path, stage: &Path) -> Result<bool> {
     let mut budget = Budget::default();
     let mut files = BTreeSet::from([PathBuf::from(manifest::FILE_NAME)]);
-    copy_tree(source, stage, Path::new(manifest::FILE_NAME), &mut budget)?;
+    copy_tree(source, stage, Path::new(manifest::FILE_NAME), &mut budget)
+        .with_context(|| format!("reading {}", manifest::FILE_NAME))?;
     let manifest = read_manifest(stage)?;
     for path in manifest
         .module
@@ -1601,7 +1727,11 @@ fn copy_folder(source: &Path, stage: &Path) -> Result<Option<String>> {
     if has_pin {
         copy_tree(source, stage, Path::new(PIN), &mut budget)?;
     }
-    if manifest.build.is_some() || has_pin {
+    Ok(manifest.build.is_some() || has_pin)
+}
+
+fn copy_folder(source: &Path, stage: &Path) -> Result<Option<String>> {
+    if copy_declared(source, stage)? {
         return Ok(None);
     }
     let output = roomia_core::platform::os::programs::git()
@@ -2013,7 +2143,7 @@ pub(crate) mod tests {
         fs::write(
             dir.path().join(manifest::FILE_NAME),
             format!(
-                "{}\n[build]\nrev = \"{COMMIT}\"\ntoolchain = '1.93.0'\ntarget = 'wasm32-wasip2'\ncommand = 'cargo build'\noutput = 'plugin.wasm'\n[data]\nfiles = ['assets/greeting.txt']\n",
+                "{}\n[build]\nrev = \"{COMMIT}\"\ntoolchain = '1.93.0'\ntarget = 'wasm32-unknown-unknown'\ncommand = 'cargo build'\noutput = 'plugin.wasm'\n[data]\nfiles = ['assets/greeting.txt']\n",
                 MANIFEST.replace(&"a".repeat(64), &sha256_hex(MODULE)),
             ),
         )?;
@@ -2072,11 +2202,48 @@ pub(crate) mod tests {
         assert!(grants.is_granted(&manifest, "settings", Utc::now()));
         assert!(!grants.is_granted(&manifest, "net", Utc::now()));
         let settings = crate::settings::prepare(&paths.config, &manifest)?;
-        assert_eq!(list(&paths)?.len(), 1);
+        assert_eq!(list(&paths)?.plugins.len(), 1);
         remove(&paths, "hello")?;
-        assert!(list(&paths)?.is_empty());
+        assert!(list(&paths)?.plugins.is_empty());
         assert!(!settings.exists());
         assert!(!Grants::read(&paths.grants())?.is_granted(&manifest, "settings", Utc::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_plugin_is_listed_with_its_reason_beside_the_readable_ones() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        Package::open(source.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        // One manifest that does not parse, one that is missing, and a folder with no version.
+        let invalid = paths.plugins.join("invalid/1.0.0");
+        fs::create_dir_all(&invalid)?;
+        fs::write(invalid.join(manifest::FILE_NAME), "schema = 1\n")?;
+        fs::create_dir_all(paths.plugins.join("gone/1.0.0"))?;
+        fs::create_dir_all(paths.plugins.join("empty"))?;
+
+        let listing = list(&paths)?;
+        assert_eq!(listing.plugins.len(), 1);
+        assert_eq!(listing.plugins[0].id, "hello");
+        let [gone, invalid] = listing.broken.as_slice() else {
+            bail!("expected two broken plugins, got {:?}", listing.broken);
+        };
+        assert_eq!(gone.id, "gone");
+        assert!(
+            gone.reason.contains("could not read the manifest"),
+            "{}",
+            gone.reason
+        );
+        assert_eq!(invalid.id, "invalid");
+        assert!(
+            invalid.reason.contains("id is required"),
+            "{}",
+            invalid.reason
+        );
         Ok(())
     }
 
@@ -2347,7 +2514,7 @@ pub(crate) mod tests {
         fs::write(
             dir.path().join(manifest::FILE_NAME),
             format!(
-                "{text}\n[settings]\ninterval = 60\n[build]\nrev = \"{commit}\"\ntoolchain = '1.93.0'\ntarget = 'wasm32-wasip2'\ncommand = 'cargo build'\noutput = 'plugin.wasm'\n[data]\nfiles = ['assets/greeting.txt']\n"
+                "{text}\n[settings]\ninterval = 60\n[build]\nrev = \"{commit}\"\ntoolchain = '1.93.0'\ntarget = 'wasm32-unknown-unknown'\ncommand = 'cargo build'\noutput = 'plugin.wasm'\n[data]\nfiles = ['assets/greeting.txt']\n"
             ),
         )?;
         fs::create_dir(dir.path().join("assets"))?;
@@ -2413,7 +2580,6 @@ pub(crate) mod tests {
         assert_eq!(info.moves.storage_records, 1);
         assert!(info.moves.has_settings);
         assert!(info.moves.has_grants);
-        assert_eq!(info.moves.secrets_count, 0);
 
         // Adopt WITHOUT re-confirming `net`, even though module_sha256 is unchanged.
         let destination = adoption.adopt(&paths, By::Terminal, &[])?;
@@ -2692,7 +2858,7 @@ pub(crate) mod tests {
         assert!(!Grants::read(&paths.grants())?.has_entry(&new_key));
 
         // Next install::list finishes all remaining steps idempotently and removes the marker.
-        let listed = list(&paths)?;
+        let listed = list(&paths)?.plugins;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].version, "0.2.0");
         assert_eq!(listed[0].origin(), new_origin);
@@ -2821,7 +2987,7 @@ pub(crate) mod tests {
         assert_eq!(dir, fixture.paths.plugins.join("hello/0.2.0"));
         assert_eq!(manifest.state_key().as_ref(), fixture.new_key.as_str());
         assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
-        assert_eq!(list(&fixture.paths)?.len(), 1);
+        assert_eq!(list(&fixture.paths)?.plugins.len(), 1);
         Ok(())
     }
 
@@ -2916,38 +3082,511 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// `folder_with` plus two declared secret names, `api_key` and `token`.
-    pub(crate) fn folder_with_secrets(version: &str) -> Result<TempDir> {
-        let dir = folder_with(version, MODULE, COMMIT, Some(&["Alice"]))?;
-        let path = dir.path().join(manifest::FILE_NAME);
+    /// Rewrite the manifest in `dir` to ask for plugin secrets, as an earlier Roomia allowed.
+    pub(crate) fn ask_for_secrets(dir: &Path) -> Result<()> {
+        let path = dir.join(manifest::FILE_NAME);
         let text = fs::read_to_string(&path)?;
         let with = text.replace(
             "common = [\"settings\", \"storage\", \"timer\"]",
             "common = [\"settings\", \"storage\", \"timer\", \"secrets\"]",
         );
         ensure!(with != text, "test manifest has no common permission list");
+        set_readonly(&path, false)?;
         fs::write(
             &path,
-            format!("{with}\n[secrets.names]\napi_key = 'API key'\ntoken = 'Token'\n"),
+            format!("{with}\n[secrets.names]\napi_key = 'API key'\n"),
         )?;
-        Ok(dir)
+        Ok(())
     }
 
-    /// Two origins of `hello` that both declare secrets, the first installed, with two secrets
-    /// stored for it and storage and settings to move. Returns the paths, the second package
-    /// directory and the old key.
-    struct SecretsFixture {
-        temp: TempDir,
+    /// `hello` as an earlier Roomia left it: installed, asking for secrets and granted them,
+    /// with a storage record and a settings file. Returns the temporary root and the paths.
+    pub(crate) fn installed_with_secrets() -> Result<(TempDir, Paths)> {
+        let source = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        Package::open(source.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        let (dir, manifest) = broker::installed(&paths.plugins, "hello")?;
+        crate::storage::Storage::new(&paths.storage, &manifest)
+            .unwrap()
+            .set("k", b"v")
+            .unwrap();
+        fs::write(
+            crate::settings::prepare(&paths.config, &manifest)?,
+            "interval = 21\n",
+        )?;
+        ask_for_secrets(&dir)?;
+        let grants = fs::read_to_string(paths.grants())?;
+        fs::write(
+            paths.grants(),
+            format!(
+                "{grants}\n[\"{}\".secrets]\nscope = {{ names = {{ api_key = \"API key\" }} }}\n\
+                 module_sha256 = \"{}\"\nat = \"2026-12-12T10:04:00Z\"\nby = \"terminal\"\n",
+                manifest.state_key(),
+                sha256_hex(MODULE),
+            ),
+        )?;
+        Ok((temp, paths))
+    }
+
+    #[test]
+    fn a_package_that_asks_for_secrets_is_refused_with_the_reason() -> Result<()> {
+        let source = folder_with("0.1.0", MODULE, COMMIT, None)?;
+        ask_for_secrets(source.path())?;
+        let error = Package::open(source.path().as_os_str())
+            .err()
+            .expect("expected refusal")
+            .to_string();
+        assert!(
+            error.contains("plugin secrets were removed from Roomia"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_installed_plugin_that_asks_for_secrets_is_reported_and_never_loaded() -> Result<()> {
+        let (_temp, paths) = installed_with_secrets()?;
+        let error = format!(
+            "{:#}",
+            broker::installed(&paths.plugins, "hello").unwrap_err()
+        );
+        assert!(
+            error.contains("plugin secrets were removed from Roomia"),
+            "{error}"
+        );
+        let listing = list(&paths)?;
+        assert!(listing.plugins.is_empty());
+        assert_eq!(listing.broken.len(), 1);
+        assert!(
+            listing.broken[0]
+                .reason
+                .contains("plugin secrets were removed from Roomia"),
+            "{}",
+            listing.broken[0].reason
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_installed_plugin_that_asks_for_secrets_is_removed_with_all_its_state() -> Result<()> {
+        let (_temp, paths) = installed_with_secrets()?;
+        let plan = removal_plan(&paths, "hello")?;
+        assert!(plan.unreadable.is_empty(), "{:?}", plan.unreadable);
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(plan.targets[0].storage_records, 1);
+        assert!(plan.targets[0].settings.is_some());
+        let key = plan.targets[0].key.clone();
+
+        remove_planned(&paths, "hello", &plan)?;
+        assert!(!paths.plugins.join("hello").exists());
+        assert!(!paths.storage.join(&key).exists());
+        assert!(!paths.config.join(format!("{key}.toml")).exists());
+        assert!(!Grants::read(&paths.grants())?.has_active_grants(&key));
+        Ok(())
+    }
+
+    #[test]
+    fn a_version_without_secrets_replaces_one_that_asked_for_them() -> Result<()> {
+        let (_temp, paths) = installed_with_secrets()?;
+        let next = folder_with("0.2.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let InstallOutcome::NeedsAdoption(adoption) =
+            Package::open(next.path().as_os_str())?.install(&paths, By::Terminal, &[])?
+        else {
+            bail!("expected adoption request");
+        };
+        let new_key = adoption.info().new_key.clone();
+        adoption.adopt(&paths, By::Terminal, &[])?;
+
+        let (_, adopted) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(adopted.version, "0.2.0");
+        assert!(paths.storage.join(&new_key).is_dir());
+        let grants = fs::read_to_string(paths.grants())?;
+        assert!(!grants.contains("secrets"), "{grants}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_marker_from_an_earlier_roomia_replays_without_the_keyring_or_secrets() -> Result<()> {
+        let fixture = interrupted_adoption()?;
+        let paths = &fixture.paths;
+        let path = paths.plugins.join(ADOPT_MARKER);
+        let text = fs::read_to_string(&path)?;
+        let old = text.replace(
+            "permissions = [\"settings\"]",
+            "secrets = true\npermissions = [\"settings\", \"secrets\"]",
+        );
+        assert_ne!(old, text);
+        fs::write(&path, old)?;
+        assert_eq!(
+            read_adopt_marker(&path)?
+                .payload
+                .context("payload")?
+                .permissions,
+            ["settings"]
+        );
+        assert_eq!(list(paths)?.plugins[0].version, "0.2.0");
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    /// Dot entries of the plugins folder other than the install lock.
+    fn leftovers(paths: &Paths) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&paths.plugins)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && name != ".install.lock" {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    #[test]
+    fn a_crash_right_after_the_marker_was_written_finishes_and_leaves_no_stage() -> Result<()> {
+        let first = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let second = folder_with("0.2.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        Package::open(first.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        let InstallOutcome::NeedsAdoption(adoption) =
+            Package::open(second.path().as_os_str())?.install(&paths, By::Terminal, &[])?
+        else {
+            bail!("expected adoption request");
+        };
+        let stage = adoption.adopt_with_permissions_inner(
+            &paths,
+            By::Terminal,
+            &["settings".into()],
+            Some(StopAfter::Marker),
+        )?;
+        assert!(stage.is_dir());
+        assert!(paths.plugins.join(ADOPT_MARKER).is_file());
+
+        assert_eq!(list(&paths)?.plugins[0].version, "0.2.0");
+        assert!(leftovers(&paths)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stages_left_by_a_crash_are_deleted_by_the_next_install() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        for stage in [".install-tmp-AbC123", ".adopt-stage-AbC123"] {
+            let assets = paths.plugins.join(stage).join("package/assets");
+            fs::create_dir_all(&assets)?;
+            fs::write(assets.join("greeting.txt"), "hello")?;
+            // A stage is frozen before it is renamed into place.
+            freeze_children(&paths.plugins.join(stage))?;
+        }
+        fs::write(paths.plugins.join(".install-tmp-DeF456"), "schema = 1\n")?;
+        assert_eq!(leftovers(&paths)?.len(), 3);
+
+        Package::open(source.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        assert!(leftovers(&paths)?.is_empty());
+        assert_eq!(list(&paths)?.plugins.len(), 1);
+        Ok(())
+    }
+
+    /// On macOS and Windows grants, settings and quotas are written in the plugins folder.
+    #[test]
+    fn a_sweep_leaves_the_temporary_files_of_writers_without_the_install_lock() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(temp.path(), temp.path());
+        assert_eq!(paths.plugins, paths.config);
+        fs::create_dir_all(&paths.config)?;
+        let mut writing = NamedTempFile::new_in(&paths.config)?;
+        writing.write_all(b"interval = 5\n")?;
+
+        Package::open(source.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        remove(&paths, "hello")?;
+
+        let settings = paths.config.join("hello.toml");
+        writing.persist(&settings)?;
+        assert_eq!(fs::read_to_string(settings)?, "interval = 5\n");
+        assert!(leftovers(&paths)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_archive_installs_only_what_its_manifest_declares() -> Result<()> {
+        let source = folder()?;
+        fs::write(source.path().join("assets/extra.txt"), "not declared")?;
+        let mut tar = NamedTempFile::new()?;
+        for name in [
+            manifest::FILE_NAME,
+            "plugin.wasm",
+            "assets/greeting.txt",
+            "assets/extra.txt",
+            "developer-notes.txt",
+        ] {
+            let bytes = fs::read(source.path().join(name))?;
+            let size = bytes.len() as u64;
+            tar.write_all(&export::header(name, b'0', size)?)?;
+            tar.write_all(&bytes)?;
+            tar.write_all(&[0; BLOCK][..padding(size)])?;
+        }
+        tar.write_all(&[0; 2 * BLOCK])?;
+
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        let installed = Package::open(tar.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        let expected = [
+            PIN,
+            "assets",
+            "assets/greeting.txt",
+            manifest::FILE_NAME,
+            "plugin.wasm",
+        ];
+        assert_eq!(
+            snapshot_tree(&installed)?.into_keys().collect::<Vec<_>>(),
+            expected.map(PathBuf::from)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_storage_write_of_a_running_plugin_does_not_survive_the_removal() -> Result<()> {
+        let source = folder_with("0.1.0", MODULE, COMMIT, None)?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        Package::open(source.path().as_os_str())?
+            .install(&paths, By::Terminal, &[])?
+            .installed_path()
+            .unwrap();
+        let (_, manifest) = broker::installed(&paths.plugins, "hello")?;
+        let storage = crate::storage::Storage::new(&paths.storage, &manifest).unwrap();
+        // The broker holds this from its grant check to the end of a storage call.
+        let call = Grants::hold(&paths.grants())?.context("the install wrote no grants")?;
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| remove(&paths, "hello"));
+            // Time for the removal to reach the grants, or to get ahead of the call if it can.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            storage.set("late", b"v").unwrap();
+            drop(call);
+            removal.join().unwrap()
+        })?;
+        assert!(!paths.storage.join(manifest.state_key().as_ref()).exists());
+        assert!(!paths.plugins.join("hello").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_adoption_waits_for_a_storage_write_and_moves_it() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (_, old) = broker::installed(&paths.plugins, "hello")?;
+        let InstallOutcome::NeedsAdoption(adoption) =
+            Package::open(fixture.second.path().as_os_str())?.install(paths, By::Terminal, &[])?
+        else {
+            bail!("expected adoption request");
+        };
+        let storage = crate::storage::Storage::new(&paths.storage, &old).unwrap();
+        // The broker holds this from its grant check to the end of a storage call.
+        let call = Grants::hold(&paths.grants())?.context("the install wrote no grants")?;
+        std::thread::scope(|scope| {
+            let adopting = scope.spawn(|| adoption.adopt(paths, By::Terminal, &[]));
+            // Time for the adoption to reach the grants, or to get ahead of the call if it can.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            storage.set("late", b"v").unwrap();
+            drop(call);
+            adopting.join().unwrap()
+        })?;
+        assert!(!paths.storage.join(&fixture.old_key).exists());
+        let (_, adopted) = broker::installed(&paths.plugins, "hello")?;
+        let moved = crate::storage::Storage::new(&paths.storage, &adopted).unwrap();
+        assert_eq!(moved.get("late").unwrap().as_deref(), Some(&b"v"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_plugin_cannot_recreate_its_old_storage_after_an_adoption_moved_it() -> Result<()> {
+        let fixture = interrupted_adoption()?;
+        let paths = &fixture.paths;
+        let (_, old) = broker::installed(&paths.plugins, "hello")?;
+        let mut running = broker::CommonCapabilities::open(paths, old, None)?;
+        let mut write =
+            || running.import(broker::CommonCall::StorageSet("late".into(), b"v".to_vec()));
+        assert!(matches!(write(), Err(broker::CommonError::Denied)));
+        assert!(!paths.storage.join(&fixture.old_key).exists());
+
+        // A command that read the old manifest before the adoption can grant it afterwards.
+        let (_, stale) = broker::installed(&paths.plugins, "hello")?;
+        assert_eq!(list(paths)?.plugins[0].version, "0.2.0");
+        Grants::update(&paths.grants(), |grants| {
+            grants.grant(&stale, "storage", By::Terminal, Utc::now())
+        })?;
+        assert!(matches!(write(), Err(broker::CommonError::Denied)));
+        assert!(!paths.storage.join(&fixture.old_key).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_origin_granted_mid_adoption_is_refused_and_the_replay_finishes() -> Result<()> {
+        for stop in [
+            StopAfter::Marker,
+            StopAfter::StorageRename,
+            StopAfter::Grants,
+        ] {
+            let fixture = installed_with_state()?;
+            let paths = &fixture.paths;
+            let (_, old) = broker::installed(&paths.plugins, "hello")?;
+            let (_, stale) = broker::installed(&paths.plugins, "hello")?;
+            let mut running = broker::CommonCapabilities::open(paths, old, None)?;
+            let InstallOutcome::NeedsAdoption(adoption) = Package::open(
+                fixture.second.path().as_os_str(),
+            )?
+            .install(paths, By::Terminal, &[])?
+            else {
+                bail!("expected adoption request");
+            };
+            let new_key = adoption.info().new_key.clone();
+            adoption.adopt_with_permissions_inner(
+                paths,
+                By::Terminal,
+                &["storage".into()],
+                Some(stop),
+            )?;
+
+            Grants::update(&paths.grants(), |grants| {
+                grants.grant(&stale, "storage", By::Terminal, Utc::now())
+            })?;
+            assert!(matches!(
+                running.import(broker::CommonCall::StorageSet("late".into(), b"v".to_vec())),
+                Err(broker::CommonError::Denied)
+            ));
+
+            let listed = list(paths)?.plugins;
+            assert_eq!(listed[0].version, "0.2.0");
+            assert!(!paths.plugins.join(ADOPT_MARKER).exists());
+            assert!(!paths.storage.join(&fixture.old_key).exists());
+            assert!(paths.storage.join(&new_key).is_dir());
+            let grants = Grants::read(&paths.grants())?;
+            assert!(!grants.has_active_grants(&fixture.old_key));
+            assert!(grants.is_granted(&listed[0], "storage", Utc::now()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_adoption_marker_that_cannot_be_read_refuses_the_installed_plugin() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (_, old) = broker::installed(&paths.plugins, "hello")?;
+        let mut running = broker::CommonCapabilities::open(paths, old, None)?;
+        let mut read = || running.import(broker::CommonCall::StorageGet("k".into()));
+        let marker = paths.plugins.join(ADOPT_MARKER);
+
+        fs::write(&marker, "not an adoption marker")?;
+        assert!(matches!(read(), Err(broker::CommonError::Denied)));
+        fs::remove_file(&marker)?;
+        fs::create_dir(&marker)?;
+        assert!(matches!(read(), Err(broker::CommonError::Denied)));
+        fs::remove_dir(&marker)?;
+        assert!(read().is_ok());
+        Ok(())
+    }
+
+    /// Far enough from every change for a scan to be kept.
+    fn settled() -> i64 {
+        Utc::now().timestamp() + 60
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_plugin_is_scanned_once_and_a_replaced_origin_is_seen_at_once() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (_, old) = broker::installed(&paths.plugins, "hello")?;
+        let watch = OriginWatch::default();
+        for _ in 0..5 {
+            assert!(!watch.replaced_at(&paths.plugins, &old, settled()));
+        }
+        assert_eq!(watch.scans.get(), 1);
+
+        let InstallOutcome::NeedsAdoption(adoption) =
+            Package::open(fixture.second.path().as_os_str())?.install(paths, By::Terminal, &[])?
+        else {
+            bail!("expected adoption request");
+        };
+        // The marker counts although the version folders are still the ones scanned.
+        adoption.adopt_with_permissions_inner(paths, By::Terminal, &[], Some(StopAfter::Marker))?;
+        assert!(watch.replaced_at(&paths.plugins, &old, settled()));
+        assert_eq!(watch.scans.get(), 1);
+        // The adoption is finished and its marker gone: the new version counts.
+        list(paths)?;
+        assert!(!paths.plugins.join(ADOPT_MARKER).exists());
+        assert!(watch.replaced_at(&paths.plugins, &old, settled()));
+        assert_eq!(watch.scans.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pin_changed_in_place_is_seen() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (dir, old) = broker::installed(&paths.plugins, "hello")?;
+        let watch = OriginWatch::default();
+        assert!(!watch.replaced_at(&paths.plugins, &old, settled()));
+        let pin = dir.join(PIN);
+        let other = fs::read_to_string(&pin)?.replace(&old.origin, manifest::LEGACY_ORIGIN);
+        set_readonly(&pin, false)?;
+        fs::write(&pin, other)?;
+        assert!(watch.replaced_at(&paths.plugins, &old, settled()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_scan_right_after_a_change_or_with_an_unreadable_version_is_not_kept() -> Result<()> {
+        let fixture = installed_with_state()?;
+        let paths = &fixture.paths;
+        let (dir, old) = broker::installed(&paths.plugins, "hello")?;
+        let fresh = OriginWatch::default();
+        for _ in 0..2 {
+            assert!(!fresh.replaced(&paths.plugins, &old));
+        }
+        assert_eq!(fresh.scans.get(), 2);
+
+        let broken = dir.with_file_name("0.0.1");
+        fs::create_dir(&broken)?;
+        let watch = OriginWatch::default();
+        for _ in 0..2 {
+            assert!(!watch.replaced_at(&paths.plugins, &old, settled()));
+        }
+        assert_eq!(watch.scans.get(), 2);
+        Ok(())
+    }
+
+    /// `hello` installed with a storage record and a settings file, and a second origin of it
+    /// that is not installed yet.
+    struct Installed {
+        _temp: TempDir,
         paths: Paths,
         second: TempDir,
         old_key: String,
         _first: TempDir,
     }
 
-    fn secrets_fixture() -> Result<SecretsFixture> {
-        secrets::fake::current(|keyring| keyring.reset());
-        let first = folder_with_secrets("0.1.0")?;
-        let second = folder_with_secrets("0.2.0")?;
+    fn installed_with_state() -> Result<Installed> {
+        let first = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
+        let second = folder_with("0.2.0", MODULE, COMMIT, Some(&["Alice"]))?;
         let temp = tempfile::tempdir()?;
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
         Package::open(first.path().as_os_str())?
@@ -2964,16 +3603,8 @@ pub(crate) mod tests {
             crate::settings::prepare(&paths.config, &old)?,
             "interval = 21\n",
         )?;
-        let service = secrets::service(&old_key);
-        secrets::fake::current(|keyring| {
-            keyring.put(&service, "api_key", "value-one");
-            keyring.put(&service, "token", "value-two");
-            // Other plugins and other origins of this id are none of its business.
-            keyring.put(&secrets::service("hello-world"), "api_key", "kept");
-            keyring.put(&secrets::service("hello.url-bb"), "api_key", "kept");
-        });
-        Ok(SecretsFixture {
-            temp,
+        Ok(Installed {
+            _temp: temp,
             paths,
             second,
             old_key,
@@ -2981,263 +3612,9 @@ pub(crate) mod tests {
         })
     }
 
-    fn adoption_of(fixture: &SecretsFixture) -> Result<Box<Adoption>> {
-        match Package::open(fixture.second.path().as_os_str())?.install(
-            &fixture.paths,
-            By::Terminal,
-            &[],
-        )? {
-            InstallOutcome::NeedsAdoption(adoption) => Ok(adoption),
-            InstallOutcome::Installed(_) => bail!("expected an adoption request"),
-        }
-    }
-
-    fn keyring_names(service: &str) -> Vec<String> {
-        secrets::fake::current(|keyring| keyring.names(service))
-    }
-
-    fn others_untouched() {
-        for service in [
-            secrets::service("hello-world"),
-            secrets::service("hello.url-bb"),
-        ] {
-            assert_eq!(keyring_names(&service), ["api_key"], "{service}");
-        }
-    }
-
-    #[test]
-    fn adoption_moves_the_keyring_secrets_and_only_those_of_this_plugin() -> Result<()> {
-        let fixture = secrets_fixture()?;
-        let adoption = adoption_of(&fixture)?;
-        assert_eq!(adoption.info().moves.secrets_count, 2);
-        let new_key = adoption.info().new_key.clone();
-        adoption.adopt(&fixture.paths, By::Terminal, &[])?;
-
-        let old_service = secrets::service(&fixture.old_key);
-        let new_service = secrets::service(&new_key);
-        assert!(keyring_names(&old_service).is_empty());
-        assert_eq!(keyring_names(&new_service), ["api_key", "token"]);
-        secrets::fake::current(|keyring| {
-            assert_eq!(
-                keyring.value(&new_service, "api_key").as_deref(),
-                Some("value-one")
-            );
-            assert_eq!(
-                keyring.value(&new_service, "token").as_deref(),
-                Some("value-two")
-            );
-        });
-        others_untouched();
-        assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
-        Ok(())
-    }
-
-    #[test]
-    fn a_secret_that_cannot_be_stored_refuses_the_adoption_and_changes_nothing() -> Result<()> {
-        let fixture = secrets_fixture()?;
-        let adoption = adoption_of(&fixture)?;
-        let new_service = secrets::service(&adoption.info().new_key);
-        secrets::fake::current(|keyring| keyring.fail_store(&new_service, "token"));
-        let before = snapshot_tree(fixture.temp.path())?;
-
-        let error = format!(
-            "{:#}",
-            adoption
-                .adopt(&fixture.paths, By::Terminal, &[])
-                .unwrap_err()
-        );
-        assert!(error.contains("token"), "{error}");
-        assert!(!error.contains("value-"), "{error}");
-        assert_eq!(before, snapshot_tree(fixture.temp.path())?);
-        assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
-        let old_service = secrets::service(&fixture.old_key);
-        assert_eq!(keyring_names(&old_service), ["api_key", "token"]);
-        assert!(
-            keyring_names(&new_service).is_empty(),
-            "copies made before the failure are removed"
-        );
-        others_untouched();
-
-        // Once the keyring works the same adoption goes through.
-        secrets::fake::current(|keyring| keyring.heal());
-        adoption_of(&fixture)?.adopt(&fixture.paths, By::Terminal, &[])?;
-        assert!(keyring_names(&old_service).is_empty());
-        assert_eq!(keyring_names(&new_service), ["api_key", "token"]);
-        Ok(())
-    }
-
-    #[test]
-    fn a_secret_that_cannot_be_read_refuses_the_adoption_and_changes_nothing() -> Result<()> {
-        let fixture = secrets_fixture()?;
-        let adoption = adoption_of(&fixture)?;
-        let old_service = secrets::service(&fixture.old_key);
-        secrets::fake::current(|keyring| keyring.fail_read(&old_service, "token"));
-        let before = snapshot_tree(fixture.temp.path())?;
-        let error = format!(
-            "{:#}",
-            adoption
-                .adopt(&fixture.paths, By::Terminal, &[])
-                .unwrap_err()
-        );
-        assert!(error.contains("token"), "{error}");
-        assert_eq!(before, snapshot_tree(fixture.temp.path())?);
-        assert_eq!(keyring_names(&old_service), ["api_key", "token"]);
-        Ok(())
-    }
-
-    #[test]
-    fn a_different_secret_already_under_the_new_key_refuses_the_adoption() -> Result<()> {
-        let fixture = secrets_fixture()?;
-        let adoption = adoption_of(&fixture)?;
-        let new_service = secrets::service(&adoption.info().new_key);
-        secrets::fake::current(|keyring| keyring.put(&new_service, "token", "someone else's"));
-        let before = snapshot_tree(fixture.temp.path())?;
-        let error = format!(
-            "{:#}",
-            adoption
-                .adopt(&fixture.paths, By::Terminal, &[])
-                .unwrap_err()
-        );
-        assert!(error.contains("different value"), "{error}");
-        assert_eq!(before, snapshot_tree(fixture.temp.path())?);
-        assert_eq!(
-            keyring_names(&secrets::service(&fixture.old_key)),
-            ["api_key", "token"]
-        );
-        assert_eq!(keyring_names(&new_service), ["token"]);
-        Ok(())
-    }
-
-    #[test]
-    fn a_keyring_that_cannot_list_refuses_declaring_plugins_before_the_prompt() -> Result<()> {
-        let fixture = secrets_fixture()?;
-        secrets::fake::current(|keyring| keyring.without_listing());
-        let before = snapshot_tree(fixture.temp.path())?;
-        let package = Package::open(fixture.second.path().as_os_str())?;
-        let error = package.check_adoption(&fixture.paths).unwrap_err();
-        assert!(secrets::is_unsupported(&error), "{error:#}");
-        let error = package
-            .install(&fixture.paths, By::Terminal, &[])
-            .err()
-            .expect("expected refusal");
-        assert!(secrets::is_unsupported(&error), "{error:#}");
-        assert_eq!(before, snapshot_tree(fixture.temp.path())?);
-
-        // A plugin that declares no secrets is never searched, so it still adopts.
-        let first = folder_with("0.1.0", MODULE, COMMIT, Some(&["Alice"]))?;
-        let second = folder_with("0.2.0", MODULE, COMMIT, Some(&["Alice"]))?;
-        let temp = tempfile::tempdir()?;
-        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
-        Package::open(first.path().as_os_str())?
-            .install(&paths, By::Terminal, &[])?
-            .installed_path()
-            .unwrap();
-        let InstallOutcome::NeedsAdoption(adoption) =
-            Package::open(second.path().as_os_str())?.install(&paths, By::Terminal, &[])?
-        else {
-            bail!("expected adoption request");
-        };
-        assert_eq!(adoption.info().moves.secrets_count, 0);
-        adoption.adopt(&paths, By::Terminal, &[])?;
-        Ok(())
-    }
-
-    #[test]
-    fn a_crash_after_the_secrets_moved_replays_and_finishes_idempotently() -> Result<()> {
-        let fixture = secrets_fixture()?;
-        let adoption = adoption_of(&fixture)?;
-        let new_key = adoption.info().new_key.clone();
-        let perms = vec!["settings".into(), "storage".into()];
-        adoption.adopt_with_permissions_inner(
-            &fixture.paths,
-            By::Terminal,
-            &perms,
-            Some(StopAfter::SecretsMove),
-        )?;
-
-        let old_service = secrets::service(&fixture.old_key);
-        let new_service = secrets::service(&new_key);
-        assert!(fixture.paths.plugins.join(ADOPT_MARKER).is_file());
-        assert!(keyring_names(&old_service).is_empty());
-        assert_eq!(keyring_names(&new_service), ["api_key", "token"]);
-        assert!(fixture.paths.storage.join(&fixture.old_key).is_dir());
-
-        let listed = list(&fixture.paths)?;
-        assert_eq!(listed[0].version, "0.2.0");
-        assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
-        assert!(fixture.paths.storage.join(&new_key).is_dir());
-        assert!(!fixture.paths.storage.join(&fixture.old_key).exists());
-        assert_eq!(keyring_names(&new_service), ["api_key", "token"]);
-        others_untouched();
-        // Replaying with nothing left to do changes nothing.
-        assert!(!recover_adoption(&fixture.paths)?);
-        Ok(())
-    }
-
-    #[test]
-    fn a_failed_secret_delete_keeps_the_marker_and_the_next_replay_finishes() -> Result<()> {
-        let fixture = secrets_fixture()?;
-        let adoption = adoption_of(&fixture)?;
-        let new_key = adoption.info().new_key.clone();
-        let old_service = secrets::service(&fixture.old_key);
-        let new_service = secrets::service(&new_key);
-        secrets::fake::current(|keyring| keyring.fail_delete(&old_service, "token"));
-
-        let error = format!(
-            "{:#}",
-            adoption
-                .adopt(&fixture.paths, By::Terminal, &[])
-                .unwrap_err()
-        );
-        assert!(error.contains("token"), "{error}");
-        assert!(!error.contains("value-"), "{error}");
-        // Stopped at the first step: the marker stays and no file has moved yet.
-        assert!(fixture.paths.plugins.join(ADOPT_MARKER).is_file());
-        assert!(fixture.paths.storage.join(&fixture.old_key).is_dir());
-        assert!(!fixture.paths.storage.join(&new_key).exists());
-        assert_eq!(keyring_names(&old_service), ["token"]);
-        assert_eq!(keyring_names(&new_service), ["api_key", "token"]);
-        // Every command replays first, so it reports the same failure instead of going on.
-        assert!(list(&fixture.paths).is_err());
-        assert!(remove(&fixture.paths, "hello").is_err());
-        assert!(fixture.paths.plugins.join("hello/0.1.0").is_dir());
-
-        secrets::fake::current(|keyring| keyring.heal());
-        let listed = list(&fixture.paths)?;
-        assert_eq!(listed[0].version, "0.2.0");
-        assert!(!fixture.paths.plugins.join(ADOPT_MARKER).exists());
-        assert!(keyring_names(&old_service).is_empty());
-        assert_eq!(keyring_names(&new_service), ["api_key", "token"]);
-        assert!(fixture.paths.storage.join(&new_key).is_dir());
-        Ok(())
-    }
-
-    #[test]
-    fn a_marker_from_before_secrets_moved_has_none_to_move() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
-        let old_key = "hello".to_owned();
-        let new_key = format!("hello.folder-{}", "a".repeat(64));
-        let marker = AdoptMarker {
-            old_key: old_key.clone(),
-            new_key: new_key.clone(),
-            secrets: true,
-            payload: None,
-        };
-        write_adopt_marker(&paths, &marker)?;
-        let path = paths.plugins.join(ADOPT_MARKER);
-        assert!(read_adopt_marker(&path)?.secrets);
-        let text = fs::read_to_string(&path)?;
-        fs::write(&path, text.replace("secrets = true\n", ""))?;
-        assert!(!read_adopt_marker(&path)?.secrets);
-        fs::write(&path, text.replace("secrets = true", "secrets = \"yes\""))?;
-        assert!(read_adopt_marker(&path).is_err());
-        Ok(())
-    }
-
     #[test]
     fn remove_deletes_every_state_of_its_keys_and_nothing_of_other_ids_or_origins() -> Result<()> {
-        let fixture = secrets_fixture()?;
+        let fixture = installed_with_state()?;
         let paths = &fixture.paths;
         let (_, manifest) = broker::installed(&paths.plugins, "hello")?;
         let key = manifest.state_key().into_owned();
@@ -3251,26 +3628,29 @@ pub(crate) mod tests {
         assert_eq!(plan.targets.len(), 1);
         assert_eq!(plan.targets[0].key, key);
         assert_eq!(plan.targets[0].storage_records, 1);
-        assert_eq!(plan.targets[0].secrets, Some(2));
         assert!(plan.grant_count > 0);
 
         remove_planned(paths, "hello", &plan)?;
         assert!(!paths.plugins.join("hello").exists());
         assert!(!paths.storage.join(&key).exists());
         assert!(!paths.config.join(format!("{key}.toml")).exists());
-        assert!(keyring_names(&secrets::service(&key)).is_empty());
         assert!(decoy.is_dir());
         assert!(paths.config.join("hello-world.toml").is_file());
-        others_untouched();
         assert!(!Grants::read(&paths.grants())?.has_active_grants(&key));
         Ok(())
     }
 
     #[test]
     fn remove_refuses_when_the_installed_state_changed_after_the_warning() -> Result<()> {
-        let fixture = secrets_fixture()?;
+        let fixture = installed_with_state()?;
         let plan = removal_plan(&fixture.paths, "hello")?;
-        let adoption = adoption_of(&fixture)?;
+        let InstallOutcome::NeedsAdoption(adoption) = Package::open(
+            fixture.second.path().as_os_str(),
+        )?
+        .install(&fixture.paths, By::Terminal, &[])?
+        else {
+            bail!("expected adoption request");
+        };
         adoption.adopt(&fixture.paths, By::Terminal, &[])?;
         let error = remove_planned(&fixture.paths, "hello", &plan)
             .unwrap_err()

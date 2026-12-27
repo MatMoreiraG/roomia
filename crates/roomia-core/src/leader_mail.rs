@@ -71,11 +71,12 @@ pub fn deliver_pending(room: &Path, log: &[Event], first_new: u64) -> Result<Opt
     };
     let mut jobs = Vec::new();
     let mut notices = Vec::new();
+    let mut provisional = Vec::new();
     for event in &events {
-        if matches!(event.kind, Kind::Spend | Kind::Plan) {
-            notices.push(event.line.clone());
-        } else {
-            jobs.push(event.line.clone());
+        match event.kind {
+            Kind::Spend | Kind::Plan => notices.push(event.line.clone()),
+            Kind::Provisional => provisional.push(event.line.clone()),
+            _ => jobs.push(event.line.clone()),
         }
     }
     let all_finished = events.iter().all(|event| event.kind == Kind::Finished);
@@ -89,11 +90,19 @@ pub fn deliver_pending(room: &Path, log: &[Event], first_new: u64) -> Result<Opt
         if !notices.is_empty() {
             parts.push(count(notices.len(), "notice", "notices"));
         }
+        if !provisional.is_empty() {
+            parts.push(count(
+                provisional.len(),
+                "provisional result",
+                "provisional results",
+            ));
+        }
         parts.join(", ")
     };
     let mut envelope = Envelope::new(summary);
     envelope.jobs = jobs;
     envelope.notices = notices;
+    envelope.provisional = provisional;
     let mail = mailbox.deliver(envelope)?;
     let state = Delivered { seq: last, mail };
     atomic_write(
@@ -120,6 +129,15 @@ pub fn watermark(room: &Path) -> Result<Watermark> {
 /// True while the mailbox holds unread messages.
 pub fn has_unread(room: &Path) -> bool {
     watermark(room).is_ok_and(|state| state.unread.is_some())
+}
+
+/// True while unread mail must hold back the leader's next tool call. Mail that only says a
+/// provisional result is ready does not.
+pub fn gates_calls(room: &Path) -> bool {
+    has_unread(room)
+        && !open(room)
+            .and_then(|mailbox| mailbox.only_provisional())
+            .unwrap_or(false)
 }
 
 /// `roomia mail read` and the MCP tool `readmail`: the unread messages as text, or `no mail`.

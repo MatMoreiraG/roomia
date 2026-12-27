@@ -74,6 +74,10 @@ pub struct Record {
     pub resumed: Option<String>,
     #[serde(default)]
     pub fork: bool,
+    /// Whether this run resumed a session picked in the program's own list (`--resume` without
+    /// an id), so roomia does not know which one it is.
+    #[serde(default)]
+    pub picked: bool,
     /// The room's identity marker when the leader started, so the record still names the room
     /// after its folder moves.
     #[serde(default)]
@@ -1166,6 +1170,7 @@ mod tests {
             started: Utc::now(),
             resumed: None,
             fork: false,
+            picked: false,
             room_id: None,
         }
     }

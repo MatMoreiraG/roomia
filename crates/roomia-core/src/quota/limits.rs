@@ -58,7 +58,7 @@ pub fn config_root() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .or_else(|| roomia_platform::dirs::home().map(|home| home.join(".config")))
         .map(|path| path.join("roomia"))
 }
 

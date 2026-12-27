@@ -617,19 +617,44 @@ impl RoomiaApp {
             .child(filter_row)
             .child(label)
             .when_some(self.sidebar_state.creation_error.clone(), |el, error| {
+                // The whole error, wrapped and scrollable, until it is dismissed.
                 el.child(
                     div()
-                        .id("new-room-error")
                         .flex_none()
+                        .flex()
+                        .items_start()
+                        .gap(px(s.pad_small))
                         .px(px(s.pad + s.small))
                         .pb(px(s.small))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
                         .text_size(px(s.text_small))
-                        .text_color(hsla(c.bad))
-                        .tooltip(tip(error.clone(), theme.clone(), self.fonts.ui.clone()))
-                        .child(error),
+                        .child(
+                            div()
+                                .id("new-room-error")
+                                .flex_1()
+                                .min_w_0()
+                                .max_h(px(s.sidebar_width))
+                                .overflow_y_scroll()
+                                .text_color(hsla(c.bad))
+                                .child(error),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-new-room-error")
+                                .flex_none()
+                                .cursor_pointer()
+                                .text_color(hsla(c.faint))
+                                .hover(|style| style.text_color(hsla(c.text)))
+                                .tooltip(tip(
+                                    SharedString::from(text::dismiss_error()),
+                                    theme.clone(),
+                                    self.fonts.ui.clone(),
+                                ))
+                                .child("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sidebar_state.creation_error = None;
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .child(rows)
@@ -898,6 +923,10 @@ mod text {
             "Folder picker closed unexpectedly ({error})",
         )
         .replace("{error}", error)
+    }
+
+    pub fn dismiss_error() -> &'static str {
+        t("sidebar.dismiss_error", "Dismiss")
     }
 
     pub fn settings() -> &'static str {

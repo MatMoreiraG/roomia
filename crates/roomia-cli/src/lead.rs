@@ -13,19 +13,25 @@
 
 use std::{
     env, fs,
+    io::{self, BufRead, BufReader},
+    net::TcpListener,
     path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use roomia_core::{
+    adapter::SecretEnv,
     instances::LEADER_VAR,
     leaders, quota,
     registry::RoomPaths,
     room::Room,
     statusline,
     vault::{LeaderNote, LeaderSections, Vault},
+    wake_opencode,
 };
 use serde_json::{Value, json};
 
@@ -41,7 +47,7 @@ pub struct Lead {
     /// Config directory for the session; `None` runs the primary in the CLI's default.
     pub dir: Option<PathBuf>,
     /// Sign-in variables of a token or key account (never printed or stored).
-    pub(crate) env: Vec<(String, String)>,
+    pub(crate) env: SecretEnv,
 }
 
 /// The account `name` leads as: a built-in agent name ([`LEADERS`]) is that CLI's primary,
@@ -54,7 +60,7 @@ pub fn resolve(name: &str) -> Result<Lead> {
             name: name.into(),
             service: name.into(),
             dir: None,
-            env: Vec::new(),
+            env: SecretEnv::default(),
         });
     }
     let account = account::find(name)?.with_context(|| {
@@ -85,7 +91,7 @@ pub fn resolve(name: &str) -> Result<Lead> {
         name: account.name,
         service: account.service,
         dir: Some(dir),
-        env,
+        env: SecretEnv(env),
     })
 }
 
@@ -132,8 +138,11 @@ fn base(lead: &Lead) -> Command {
             None => cmd.env_remove(variable),
         };
     }
-    for (key, value) in &lead.env {
+    for (key, value) in &lead.env.0 {
         cmd.env(key, value);
+    }
+    for variable in wake_opencode::HANDOFF_VARS {
+        cmd.env_remove(variable);
     }
     cmd.env(LEADER_VAR, &lead.name);
     cmd
@@ -153,6 +162,193 @@ fn mcp_server(lead: &Lead, room: &Path, exe: &Path, run: Option<&str>) -> McpSer
         room: room_text,
         env,
     }
+}
+
+/// How long `opencode serve` may take to say it is listening.
+const OPENCODE_SERVER_READY: Duration = Duration::from_secs(10);
+
+/// How long the server gets to end by itself. OpenCode waits up to 5 s for an MCP server that
+/// does not stop, and only a clean end stops the MCP servers, which lead process groups of their
+/// own.
+const OPENCODE_SERVER_STOP: Duration = Duration::from_secs(7);
+
+/// One private OpenCode server owned by one `roomia lead opencode` invocation. It runs with
+/// `--stdio`, so it ends when its stdin closes: at [`Drop`], and also when this process dies in
+/// any other way.
+struct OpenCodeLeaderServer {
+    child: roomia_platform::process::GroupChild,
+    endpoint: String,
+    password: String,
+}
+
+/// The session of an OpenCode launch with the private server.
+#[derive(Debug, PartialEq, Eq)]
+struct OpenCodeSession {
+    id: String,
+    /// The id is new, so roomia creates the session and passes `--session`.
+    fresh: bool,
+}
+
+/// The exact session a launch opens: the resumed one, the one the user's extra arguments name, or
+/// a new id. Fails when the extra arguments pick another server, or a session without naming it.
+/// OpenCode refuses a repeated `--session`, so roomia never adds a second one.
+fn opencode_session(session: &SessionArgs, extra: &[String]) -> Result<OpenCodeSession> {
+    let mut named = session.id.clone();
+    let mut args = extra.iter();
+    while let Some(arg) = args.next() {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--server" | "--standalone" => {
+                bail!("the extra argument {flag} picks another OpenCode server")
+            }
+            "--continue" | "-c" => bail!(
+                "{flag} does not name the session; use `roomia lead opencode --resume ID` instead"
+            ),
+            "--session" | "-s" => {
+                named = value.or_else(|| args.next().cloned());
+                ensure!(named.is_some(), "{flag} needs a session id");
+            }
+            "--prompt" | "-p" if value.is_none() => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    Ok(match named {
+        Some(id) => {
+            ensure!(id.starts_with("ses_"), "{id} is not an OpenCode session id");
+            OpenCodeSession { id, fresh: false }
+        }
+        None => OpenCodeSession {
+            id: opencode_session_id(),
+            fresh: true,
+        },
+    })
+}
+
+impl OpenCodeLeaderServer {
+    /// Starts the server in `cwd` and opens `session` on it. The server, not the TUI, runs the
+    /// leader's shell commands and MCP servers, so it gets the leader's name and `run` id.
+    fn start(
+        lead: &Lead,
+        cwd: &Path,
+        mcp: &McpServer,
+        run: &str,
+        session: &OpenCodeSession,
+    ) -> Result<Self> {
+        // The app picks the port and the password, since it also delivers the wakes.
+        let (port, password) = match env::var(wake_opencode::PORT_ENV) {
+            Ok(port) => (
+                port.parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .with_context(|| {
+                        format!("{} is not a nonzero TCP port", wake_opencode::PORT_ENV)
+                    })?,
+                env::var(wake_opencode::HANDOFF_PASSWORD_ENV)
+                    .ok()
+                    .filter(|password| !password.is_empty())
+                    .with_context(|| {
+                        format!("{} is not set", wake_opencode::HANDOFF_PASSWORD_ENV)
+                    })?,
+            ),
+            Err(_) => {
+                let listener = TcpListener::bind(("127.0.0.1", 0))
+                    .context("could not reserve a loopback port for opencode serve")?;
+                (listener.local_addr()?.port(), wake_opencode::new_password())
+            }
+        };
+        let mut cmd = base_command(lead, cwd);
+        providers::opencode::lead::configure(&mut cmd, mcp)?;
+        cmd.args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port"])
+            .arg(port.to_string())
+            .env(leaders::RUN_VAR, run)
+            .env(wake_opencode::PASSWORD_ENV, &password)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Every error below drops the guard, which stops and reaps the server.
+        let mut server = Self {
+            child: roomia_platform::process::spawn_group(&mut cmd)
+                .context("could not start opencode serve")?,
+            endpoint: format!("http://127.0.0.1:{port}"),
+            password,
+        };
+        server.wait_ready()?;
+        if session.fresh {
+            wake_opencode::create_session(&server.endpoint, &server.password, &session.id)
+                .map_err(|error| anyhow!("could not create the leader's session: {error}"))?;
+        }
+        Ok(server)
+    }
+
+    /// Waits for the line with its URL that the server prints once it listens. Another program
+    /// that took the port cannot pass for the server, as it could with a connection test.
+    fn wait_ready(&mut self) -> Result<()> {
+        let stdout = self
+            .child
+            .child()
+            .stdout
+            .take()
+            .context("opencode serve has no output")?;
+        let (ready, listening) = mpsc::channel();
+        // Reads on after the line, so the server never blocks on a full pipe.
+        thread::spawn(move || {
+            for line in BufReader::new(stdout)
+                .split(b'\n')
+                .map_while(io::Result::ok)
+            {
+                if serde_json::from_slice::<Value>(&line).is_ok_and(|line| line["url"].is_string())
+                {
+                    let _ = ready.send(());
+                }
+            }
+        });
+        match listening.recv_timeout(OPENCODE_SERVER_READY) {
+            Ok(()) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => bail!(
+                "opencode serve was not ready after {} s",
+                OPENCODE_SERVER_READY.as_secs()
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("opencode serve ended before it was ready")
+            }
+        }
+    }
+}
+
+impl Drop for OpenCodeLeaderServer {
+    fn drop(&mut self) {
+        drop(self.child.child().stdin.take());
+        let deadline = Instant::now() + OPENCODE_SERVER_STOP;
+        while matches!(self.child.child().try_wait(), Ok(None)) {
+            if Instant::now() >= deadline {
+                let _ = self.child.stop(roomia_platform::process::Stop::Kill);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.child().wait();
+    }
+}
+
+/// Says that this OpenCode leader runs without the private server: in the terminal, and to the app
+/// that started it through the status file.
+fn report_no_wake(error: &anyhow::Error) {
+    let reason = format!("OpenCode wake unavailable: {error:#}");
+    eprintln!("roomia: {reason}; starting OpenCode without the private server");
+    if let Some(path) = env::var_os(wake_opencode::STATUS_ENV).map(PathBuf::from)
+        && let Err(error) = fs::write(&path, &reason)
+    {
+        eprintln!("roomia: could not write {}: {error}", path.display());
+    }
+}
+
+fn opencode_session_id() -> String {
+    format!("ses_{}", leaders::new_session_uuid().replace('-', ""))
 }
 
 /// Resume a session instead of starting a new one (`roomia lead --resume [ID] [--fork]`).
@@ -278,7 +474,7 @@ fn configure(
         "codex" => providers::codex::lead::configure(&mut cmd, &server, lead),
         "opencode" => providers::opencode::lead::configure(&mut cmd, &server)?,
         "copilot" => providers::copilot::lead::configure(&mut cmd, &server),
-        "agy" => providers::agy::lead::setup(home, &server)?,
+        "agy" => providers::agy::lead::setup(base(lead), &server)?,
         "devin" => {
             // Devin reads MCP servers from `mcp_config.json` under XDG_CONFIG_HOME; this launch
             // gets a scratch config home that links the user's entries and adds roomia's.
@@ -303,7 +499,7 @@ pub fn run(
     resume: Option<&Resume>,
 ) -> Result<()> {
     let lead = resolve(name)?;
-    let session = session_args(&lead.service, resume, extra)?;
+    let mut session = session_args(&lead.service, resume, extra)?;
     let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
     if let Some(dir) = &lead.dir {
         roomia_core::platform::os::fs::create_private_dir(dir)
@@ -332,6 +528,23 @@ pub fn run(
         Channel::Off
     };
     let run = leaders::new_run_id();
+    let opencode_server = (lead.service == "opencode")
+        .then(|| {
+            let opened = opencode_session(&session, extra)?;
+            let mcp = mcp_server(&lead, room.path(), &exe, Some(&run));
+            let server = OpenCodeLeaderServer::start(&lead, &cwd, &mcp, &run, &opened)?;
+            if opened.fresh {
+                session
+                    .args
+                    .extend(["--session".to_owned(), opened.id.clone()]);
+            }
+            session
+                .args
+                .extend(["--server".to_owned(), server.endpoint.clone()]);
+            session.id = Some(opened.id);
+            Ok(server)
+        })
+        .and_then(|server: Result<_>| server.map_err(|error| report_no_wake(&error)).ok());
     let context = matches!(lead.service.as_str(), "agy" | "copilot" | "devin")
         .then(|| tempfile::Builder::new().prefix("roomia-leader-").tempdir())
         .transpose()
@@ -369,6 +582,9 @@ pub fn run(
         )
         .context("could not write Copilot startup instructions")?;
     }
+    if let Some(server) = &opencode_server {
+        cmd.env(wake_opencode::PASSWORD_ENV, &server.password);
+    }
     let store = match lead.service.as_str() {
         "claude" => Some(providers::claude_code::lead::session_store(&cmd, &home)),
         "copilot" => Some(providers::copilot::lead::session_store(&home, extra)),
@@ -386,6 +602,8 @@ pub fn run(
         store,
         &run,
     )?;
+    // `exit` below runs no destructors, so the server is stopped here.
+    drop(opencode_server);
     // Devin's launch ran with a scratch XDG config home; hand back what the session changed
     // before the folder is dropped. On failure keep the folder so nothing is lost silently.
     let mut keep_context = false;
@@ -491,6 +709,7 @@ fn run_recorded(
         started: chrono::Utc::now(),
         resumed: resume.and_then(|resume| resume.session.clone()),
         fork: resume.is_some_and(|resume| resume.fork),
+        picked: resume.is_some_and(|resume| resume.session.is_none() && !resume.fork),
         room_id: room_id.map(str::to_owned),
     };
     // Written once the CLI shows the run id, so a reader can check it at once.
@@ -692,6 +911,56 @@ mod tests {
     }
 
     #[test]
+    fn generated_opencode_session_ids_are_launch_specific_and_cli_shaped() {
+        let first = opencode_session_id();
+        let second = opencode_session_id();
+        assert_ne!(first, second);
+        for id in [first, second] {
+            assert!(id.starts_with("ses_"));
+            assert!(id[4..].chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn an_opencode_launch_opens_the_session_it_was_given_or_a_new_one() {
+        let words = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| word.to_string())
+                .collect::<Vec<_>>()
+        };
+        let new = SessionArgs::default();
+        let resumed = SessionArgs {
+            id: Some("ses_old".into()),
+            ..SessionArgs::default()
+        };
+
+        assert!(opencode_session(&new, &[]).unwrap().fresh);
+        // The text of a prompt is not a flag.
+        let prompt = words(&["--prompt", "--continue"]);
+        assert!(opencode_session(&new, &prompt).unwrap().fresh);
+        for (session, extra, id) in [
+            (&resumed, words(&["--auto"]), "ses_old"),
+            (&new, words(&["--session", "ses_mine"]), "ses_mine"),
+            (&new, words(&["-s", "ses_mine"]), "ses_mine"),
+            (&new, words(&["--session=ses_mine"]), "ses_mine"),
+        ] {
+            let opened = opencode_session(session, &extra).unwrap();
+            assert_eq!((opened.id.as_str(), opened.fresh), (id, false));
+        }
+        for extra in [
+            words(&["--continue"]),
+            words(&["-c"]),
+            words(&["--standalone"]),
+            words(&["--server=http://127.0.0.1:1"]),
+            words(&["--session"]),
+            words(&["--session", "nope"]),
+        ] {
+            assert!(opencode_session(&new, &extra).is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
     fn claude_sessions_get_an_id_roomia_knows() {
         let new = session_args("claude", None, &[]).unwrap();
         let id = new.id.clone().unwrap();
@@ -757,7 +1026,7 @@ mod tests {
             name: "claude".into(),
             service: "claude".into(),
             dir: None,
-            env: Vec::new(),
+            env: SecretEnv::default(),
         };
         assert_eq!(
             base_command(&lead, &root).get_current_dir(),
@@ -802,5 +1071,38 @@ mod tests {
         let picked = session_args("codex", Some(&resume(None, true)), &[]).unwrap();
         assert_eq!(picked.subcommand, ["fork"]);
         assert!(picked.args.is_empty() && picked.id.is_none());
+    }
+
+    /// #353: Lead's Debug output redacts sign-in token and API key values like adapter::Config.
+    #[test]
+    fn lead_debug_redacts_env_values() {
+        let secrets = [
+            ("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret-1"),
+            ("ANTHROPIC_API_KEY", "anthropic-secret-2"),
+            ("OPENAI_API_KEY", "openai-secret-3"),
+            ("CODEX_API_KEY", "codex-secret-4"),
+        ];
+        let lead = Lead {
+            name: "claude2".into(),
+            service: "claude".into(),
+            dir: Some(PathBuf::from("/tmp/claude2")),
+            env: SecretEnv(
+                secrets
+                    .iter()
+                    .map(|(key, value)| ((*key).into(), (*value).into()))
+                    .collect(),
+            ),
+        };
+        for output in [
+            format!("{lead:?}"),
+            format!("{lead:#?}"),
+            format!("{:?}", lead.env),
+            format!("{:#?}", lead.env),
+        ] {
+            for (key, value) in secrets {
+                assert!(output.contains(key), "missing {key} in {output}");
+                assert!(!output.contains(value), "leaked {key} value in {output}");
+            }
+        }
     }
 }

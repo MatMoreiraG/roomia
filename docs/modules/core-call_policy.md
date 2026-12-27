@@ -79,10 +79,10 @@ Temporary values parsed from `[calls]` in `room.toml`.
 `IfDisjoint` (default), `Never` — whether to land when the workspace has uncommitted changes.
 
 ### `ReviewMode` enum
-`None`, `Leader` (default) — whether the leader reviews before landing.
+`None`, `Leader` (default), `Always`: whether the leader reviews before landing. `Leader` holds a job only when it left the files or shell commands it declared, `Always` holds every job that changed something.
 
 ### `MergePolicy`
-Settings from `[merge]`: `review`, `on_conflict`, `resolver_agent`, `test_timeout`, `retry_failed_test`, `max_retests`, `excerpt_lines`, `land_when_dirty`, `sandbox_tests`, `max_parallel_gates` (default 2), `gate_test_threads` (optional integer, at least 1, unset by default). `take(table)` parses and validates.
+Settings from `[merge]`: `review`, `on_conflict`, `resolver_agent`, `test_timeout`, `retry_failed_test`, `max_retests`, `excerpt_lines`, `land_when_dirty`, `sandbox_tests`, `skip_docs_tests` (default false: a change of only Markdown and `docs/` pages is tested; true lands it without tests), `batch` (default false: every job merges alone), `max_parallel_gates` (default 2), `gate_test_threads` (optional integer, at least 1, unset by default). `take(table)` parses and validates.
 
 ### `TestPolicy`
 Settings from `[tests]`: `command`, `always` folders, `env`, `folders` map.
@@ -94,7 +94,9 @@ Settings from `[check]`: `enabled`, `max_resumes`, `stop_without_progress`, `tok
 Settings from `[admission]`: `enabled`, `policy` (memory/CPU limits). `gate(room)` returns a `Gate` or `None`.
 
 ### `LeaderPolicy`
-Settings from `[leader]`: `require_model_reason`, `max_unread`, `card_read_minutes`.
+Settings from `[leader]`: `require_model_reason`, `max_unread`, `card_read_minutes`. The room's
+`[leader] view` (the app's leader pane view) is checked here too and read by
+`settings::room_leader_view`.
 
 ### `auto_chairs(ram_bytes, threads)` / `auto_min_free_mem(ram_bytes)`
 Defaults for `[room] chairs` and `min_free_mem`.

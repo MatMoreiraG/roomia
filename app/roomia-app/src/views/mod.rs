@@ -10,6 +10,7 @@ mod fps_overlay;
 mod globe;
 mod graph_scene;
 mod jobs;
+mod leader_chat;
 mod login;
 mod marquee;
 mod memory;
@@ -337,6 +338,8 @@ pub struct RoomiaApp {
     chat_generation: u64,
     /// The small readers of the busy chairs on screen (`views::chat`).
     previews: chat::PreviewStore,
+    /// The chat views of the leader panes (`views::leader_chat`).
+    leader_chats: leader_chat::LeaderChats,
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
@@ -469,6 +472,9 @@ impl RoomiaApp {
             Self::watch_login_start(window, cx),
             Self::watch_model_catalogs(cx),
         ];
+        if let Some(every) = crate::memory_log::interval() {
+            tasks.push(Self::watch_memory_log(every, cx));
+        }
         if let Some(delay) = options.exit_after {
             let start = Instant::now();
             tasks.push(cx.spawn(async move |this, cx| {
@@ -569,6 +575,7 @@ impl RoomiaApp {
             chat: None,
             chat_generation: 0,
             previews: chat::PreviewStore::default(),
+            leader_chats: leader_chat::LeaderChats::default(),
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
@@ -905,6 +912,11 @@ impl RoomiaApp {
                     None => app.reloads.remove(&(path.clone(), selected)),
                 };
                 let change = if selected {
+                    if details.is_err()
+                        && let Some(last) = app.center.last_details(&path)
+                    {
+                        app.shell.recall(&path, last);
+                    }
                     let change = app.shell.set_details(&path, details);
                     if change == DetailsChange::Changed {
                         crate::crash::event("room reload");
@@ -968,6 +980,7 @@ impl RoomiaApp {
                                 pane.pid,
                                 pane.wake_generation,
                                 pane.wake_pending,
+                                pane.wake_failure.clone(),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -979,7 +992,7 @@ impl RoomiaApp {
                     continue;
                 }
                 let wake_bg = wake.clone();
-                let (next_stamp, next_checked, registered, pending) = cx
+                let (next_stamp, next_checked, registered, pending, unavailable, failures) = cx
                     .background_executor()
                     .spawn(async move {
                         let leaders_dir = leaders::directory().ok();
@@ -990,15 +1003,20 @@ impl RoomiaApp {
                             current_stamp.is_some() && current_stamp != last_leaders_stamp;
                         let live_keys: std::collections::HashSet<(PathBuf, u32)> = panes
                             .iter()
-                            .filter_map(|(room, pid, _, _)| Some((room.clone(), (*pid)?)))
+                            .filter_map(|(room, pid, ..)| Some((room.clone(), (*pid)?)))
                             .collect();
                         checked_panes.retain(|key| live_keys.contains(key));
 
                         let mut newly_registered = Vec::new();
                         let mut pending_panes = Vec::new();
+                        let mut unavailable_panes = Vec::new();
                         let mut tick_rooms = Vec::new();
-                        for (room, pid, current_generation, was_pending) in panes {
+                        let mut shown_failures = Vec::new();
+                        for (room, pid, current_generation, was_pending, shown) in panes {
                             let mut effective_generation = current_generation;
+                            if let Some(pid) = pid {
+                                shown_failures.push((room.clone(), pid, shown));
+                            }
                             if let (Some(dir), Some(pid)) = (leaders_dir.as_deref(), pid) {
                                 let first_check = checked_panes.insert((room.clone(), pid));
                                 // A pane whose session id is still unbound (a Codex launch
@@ -1028,6 +1046,9 @@ impl RoomiaApp {
                                                 pending_panes.push((room.clone(), pid));
                                             }
                                         }
+                                        Ok(crate::state::wake::BindState::Unavailable(reason)) => {
+                                            unavailable_panes.push((room.clone(), pid, reason));
+                                        }
                                         Ok(crate::state::wake::BindState::Keep) => {}
                                         Err(error) => {
                                             eprintln!(
@@ -1048,23 +1069,43 @@ impl RoomiaApp {
                                 eprintln!("wake tick {}: {error:#}", room.display());
                             }
                         }
+                        let mut failures = wake_bg.failures(&tick_rooms);
+                        let changed_failures: Vec<_> = shown_failures
+                            .into_iter()
+                            .filter_map(|(room, pid, shown)| {
+                                let failure = failures.remove(&room);
+                                (failure != shown).then_some((room, pid, failure))
+                            })
+                            .collect();
                         (
                             current_stamp,
                             checked_panes,
                             newly_registered,
                             pending_panes,
+                            unavailable_panes,
+                            changed_failures,
                         )
                     })
                     .await;
                 last_leaders_stamp = next_stamp;
                 checked_panes = next_checked;
-                if !registered.is_empty() || !pending.is_empty() {
+                if !registered.is_empty()
+                    || !pending.is_empty()
+                    || !unavailable.is_empty()
+                    || !failures.is_empty()
+                {
                     let alive = this.update(cx, |app, cx| {
                         for (room, pid, generation) in registered {
                             app.apply_wake_generation(&room, pid, generation, cx);
                         }
                         for (room, pid) in pending {
                             app.mark_wake_pending(&room, pid, cx);
+                        }
+                        for (room, pid, reason) in unavailable {
+                            app.mark_wake_unavailable(&room, pid, reason, cx);
+                        }
+                        for (room, pid, failure) in failures {
+                            app.set_wake_failure(&room, pid, failure, cx);
                         }
                         cx.notify();
                     });
@@ -1097,6 +1138,57 @@ impl RoomiaApp {
                 }
             }
         })
+    }
+
+    /// Appends one memory log line now and then every `every` (`ROOMIA_MEMORY_LOG`). It only
+    /// reads the app and never repaints; the files are read and written off the UI thread.
+    fn watch_memory_log(every: Duration, cx: &mut Context<Self>) -> Task<()> {
+        let Some(dir) = crate::crash::state_dir() else {
+            return Task::ready(());
+        };
+        let start = Instant::now();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(sizes) = this.read_with(cx, |app, cx| app.collection_sizes(cx)) else {
+                    break;
+                };
+                let dir = dir.clone();
+                let written = cx
+                    .background_executor()
+                    .spawn(async move { crate::memory_log::append(&dir, start.elapsed(), &sizes) })
+                    .await;
+                if let Err(error) = written {
+                    eprintln!("memory log: {error}");
+                }
+                cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
+    /// The sizes of the app's own caches and collections that can grow or feed the GPU.
+    fn collection_sizes(&self, cx: &gpui::App) -> Vec<(&'static str, u64)> {
+        let (bodies, body_bytes) = self.memory.body_cache_stats();
+        let (label_lines, label_sizes) = graph_scene::label_cache_sizes();
+        let mut sizes: Vec<(&'static str, u64)> = [
+            ("memory_notes", self.memory.notes().len()),
+            ("graph_nodes", self.memory.graph.len()),
+            ("graph_edges", self.memory.graph.edges.len()),
+            ("note_bodies", bodies),
+            ("note_body_bytes", body_bytes),
+            ("label_lines", label_lines),
+            ("label_font_sizes", label_sizes),
+            ("job_details", self.jobs.details_held()),
+            ("merge_diffs", self.merge_diffs.held()),
+            ("room_reads", self.reloads.len()),
+            ("chair_previews", self.previews.held()),
+            ("leader_terminals", self.leaders.len()),
+            ("windows", cx.windows().len()),
+        ]
+        .map(|(name, size)| (name, size as u64))
+        .to_vec();
+        sizes.extend(self.graph_scene.sizes());
+        sizes.extend(self.project.read(cx).sizes(cx));
+        sizes
     }
 
     fn watch_memory(cx: &mut Context<Self>) -> Task<()> {
@@ -2034,6 +2126,7 @@ impl Render for RoomiaApp {
             self.sync_project(cx);
         }
         self.drive_previews(cx);
+        self.drive_leader_chats(window, cx);
         let frame_started = self.fps.is_some().then_some(render_started);
         let level = self.hardware.effective_level();
         motion::apply(

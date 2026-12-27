@@ -562,7 +562,7 @@ mod tests {
             name: "devin".into(),
             service: "devin".into(),
             dir: None,
-            env: Vec::new(),
+            env: roomia_core::adapter::SecretEnv::default(),
         };
         let cmd = started(command(
             &lead,

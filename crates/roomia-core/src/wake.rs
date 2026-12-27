@@ -54,11 +54,10 @@ pub const MAX_RETRIES: u32 = 3;
 /// Retry backoff intervals in seconds for retries 1, 2 and 3.
 pub const BACKOFF_SECONDS: [u64; 3] = [5, 30, 120];
 
-const FINAL_ACK_WAIT_SECONDS: u64 = BACKOFF_SECONDS[BACKOFF_SECONDS.len() - 1];
-
-/// How long an accepted wake that is never re-sent ([`accepted_is_final`]) may stay
-/// unacknowledged before it stops holding back the wake for newer mail. Long, because the
-/// accepted notice only runs after the client's current turn.
+/// How long an accepted wake that will not be re-sent (its retries are used up, or its program
+/// takes each notice once, see [`accepted_is_final`]) may stay unacknowledged before it stops
+/// holding back the wake for newer mail. Long, because the accepted notice only runs after the
+/// client's current turn.
 pub const ACCEPTED_ONCE_WAIT_SECONDS: u64 = 30 * 60;
 
 /// How long a wake stays held after the leader was last seen listening for mail: the listener
@@ -478,9 +477,17 @@ pub struct DeliveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_acknowledged: Option<u64>,
     /// True when the last attempt returned [`Error::Ambiguous`], meaning the wake may already be
-    /// in flight and should wait for backoff or acknowledgement before sending again.
+    /// in flight and should wait for backoff or acknowledgement before sending again (never sent
+    /// again for a program in [`accepted_is_final`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub ambiguous: bool,
+    /// Launch generation of the registration the last attempt was made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// True once any attempt was accepted or returned [`Error::Ambiguous`]: the client may hold
+    /// the notice, so a later launch must not start this delivery over.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub maybe_sent: bool,
 }
 
 impl DeliveryRecord {
@@ -496,6 +503,8 @@ impl DeliveryRecord {
             last_attempt_at: None,
             accepted_acknowledged: None,
             ambiguous: false,
+            generation: None,
+            maybe_sent: false,
         }
     }
 }
@@ -522,8 +531,8 @@ pub fn is_channel_owned(program: &str) -> bool {
     matches!(program, "claude" | "claude-code")
 }
 
-/// True for programs where every accepted notice starts a turn of its own, so an accepted
-/// delivery is never sent again. Codex queues each notice durably and runs them all, one paid turn
+/// True for programs where every accepted notice starts a turn of its own, so a delivery that was
+/// accepted, or may have been ([`Error::Ambiguous`]), is never sent again. Codex queues each notice durably and runs them all, one paid turn
 /// each; OpenCode replays the same message id without a second turn, so it may be re-sent.
 pub fn accepted_is_final(program: &str) -> bool {
     program == "codex"
@@ -549,6 +558,10 @@ fn elapsed_since(
 /// Pure wake delivery planner.
 ///
 /// Reconciles `records` against `watermark` and `registry` without performing any I/O:
+/// - drops `Consumed` and `Failed` records whose watermark is `<= watermark.acknowledged`: their
+///   mail is read, so they can neither cause nor hold back a notice, and
+///   [`Watcher::failure`] does not report them (a record consumed by this call is dropped by the
+///   next one);
 /// - marks `Pending` and `Accepted` records whose watermark is `<= watermark.acknowledged` as
 ///   [`DeliveryState::Consumed`];
 /// - considers only non-revoked [`WakeClass::Persistent`] registrations not owned by Claude's
@@ -561,11 +574,15 @@ fn elapsed_since(
 ///   consumed (or fails);
 /// - re-sends an `Accepted` watermark only when `watermark.acknowledged` has not moved since
 ///   acceptance and the retry backoff (`5, 30, 120` seconds, max 3 retries) is due, marking the
-///   record [`DeliveryState::Failed`] with a visible reason once retries are exhausted without
-///   acknowledgement;
-/// - never re-sends an `Accepted` watermark of a program whose accepted notices each start a turn
-///   ([`accepted_is_final`]); it is marked `Failed` after [`ACCEPTED_ONCE_WAIT_SECONDS`] without
-///   acknowledgement, which only lets newer mail send its own wake.
+///   record [`DeliveryState::Failed`] with a visible reason once the last retry stays
+///   unacknowledged for [`ACCEPTED_ONCE_WAIT_SECONDS`];
+/// - never re-sends an `Accepted` or ambiguous watermark of a program whose accepted notices each
+///   start a turn ([`accepted_is_final`]); it is marked `Failed` after
+///   [`ACCEPTED_ONCE_WAIT_SECONDS`] without acknowledgement, which only lets newer mail send its
+///   own wake;
+/// - starts a `Failed` watermark over, with a full retry budget, when the same session was
+///   launched again since (a newer generation) and no attempt can have reached the client
+///   ([`DeliveryRecord::maybe_sent`]).
 pub fn plan(
     now: DateTime<Utc>,
     watermark: Watermark,
@@ -574,6 +591,15 @@ pub fn plan(
 ) -> Plan {
     let mut next_records = records.clone();
     let mut deliveries = Vec::new();
+
+    // Drop finished records of mail already read, so `deliveries.json` does not grow for ever.
+    next_records.retain(|key, record| {
+        key.watermark > watermark.acknowledged
+            || !matches!(
+                record.state,
+                DeliveryState::Consumed | DeliveryState::Failed
+            )
+    });
 
     // 1. Any non-terminal record covered by the acknowledged watermark becomes Consumed.
     for record in next_records.values_mut() {
@@ -603,7 +629,8 @@ pub fn plan(
 
         // Expire any Accepted record that will not be sent again (all 3 retries used, or a
         // program that takes each notice once) and still saw no movement in
-        // `watermark.acknowledged` within the final wait window.
+        // `watermark.acknowledged` within the final wait window. An ambiguous record of a
+        // program that takes each notice once expires the same way.
         let matching_keys: Vec<DeliveryKey> = next_records
             .keys()
             .filter(|key| key.matches_registration(registration))
@@ -639,12 +666,27 @@ pub fn plan(
                             && elapsed_since(
                                 now,
                                 record.last_attempt_at,
-                                TimeDelta::seconds(FINAL_ACK_WAIT_SECONDS as i64),
+                                TimeDelta::seconds(ACCEPTED_ONCE_WAIT_SECONDS as i64),
                             )
                         {
                             record.state = DeliveryState::Failed;
                             record.last_error = Some(format!(
                                 "wake was not acknowledged after {MAX_RETRIES} retries"
+                            ));
+                        }
+                    }
+                    DeliveryState::Pending if send_once && record.ambiguous => {
+                        if elapsed_since(
+                            now,
+                            record.last_attempt_at,
+                            TimeDelta::seconds(ACCEPTED_ONCE_WAIT_SECONDS as i64),
+                        ) {
+                            let reason = record.last_error.take().unwrap_or_default();
+                            record.state = DeliveryState::Failed;
+                            record.ambiguous = false;
+                            record.last_error = Some(format!(
+                                "wake may have been sent but was not acknowledged within \
+                                 {ACCEPTED_ONCE_WAIT_SECONDS} s; it is not sent again: {reason}"
                             ));
                         }
                     }
@@ -655,6 +697,15 @@ pub fn plan(
                             record.last_error =
                                 Some(format!("delivery failed after {MAX_RETRIES} retries"));
                         }
+                    }
+                    DeliveryState::Failed
+                        if key.watermark > watermark.acknowledged
+                            && !record.maybe_sent
+                            && record
+                                .generation
+                                .is_some_and(|tried| tried < registration.generation) =>
+                    {
+                        *record = DeliveryRecord::new_pending(key.clone());
                     }
                     _ => {}
                 }
@@ -675,27 +726,25 @@ pub fn plan(
                 .map(|(key, _)| key.clone())
                 .collect();
 
-            let mut carried: Option<(u32, Option<DateTime<Utc>>, Option<String>)> = None;
+            let mut carried: Option<DeliveryRecord> = None;
             for old_key in stale_pending_keys {
                 if let Some(removed) = next_records.remove(&old_key)
                     && carried
                         .as_ref()
-                        .is_none_or(|(attempts, _, _)| removed.attempts > *attempts)
+                        .is_none_or(|kept| removed.attempts > kept.attempts)
                 {
-                    carried = Some((
-                        removed.attempts,
-                        removed.last_attempt_at,
-                        removed.last_error,
-                    ));
+                    carried = Some(removed);
                 }
             }
 
             next_records.entry(target_key).or_insert_with_key(|key| {
                 let mut record = DeliveryRecord::new_pending(key.clone());
-                if let Some((attempts, last_attempt_at, last_error)) = carried {
-                    record.attempts = attempts;
-                    record.last_attempt_at = last_attempt_at;
-                    record.last_error = last_error;
+                if let Some(carried) = carried {
+                    record.attempts = carried.attempts;
+                    record.last_attempt_at = carried.last_attempt_at;
+                    record.last_error = carried.last_error;
+                    record.generation = carried.generation;
+                    record.maybe_sent = carried.maybe_sent;
                 }
                 record
             });
@@ -739,7 +788,8 @@ pub fn plan(
                     }
                 }
                 DeliveryState::Pending => {
-                    if let Some(backoff) = backoff_for_attempts(record.attempts)
+                    if !send_once
+                        && let Some(backoff) = backoff_for_attempts(record.attempts)
                         && elapsed_since(now, record.last_attempt_at, backoff)
                     {
                         deliveries.push(PlannedDelivery {
@@ -794,6 +844,7 @@ pub enum Error {
     Transient(String),
     /// Delivery outcome is unknown (for example a timeout after sending); the notice may already
     /// be in flight, so retries wait for backoff and are skipped if the mailbox is acknowledged.
+    /// Never retried for a program in [`accepted_is_final`].
     Ambiguous(String),
     /// Non-retryable failure; immediately marks the delivery [`DeliveryState::Failed`].
     Permanent(String),
@@ -1046,6 +1097,21 @@ impl Watcher {
         self.records.get(key)
     }
 
+    /// The leader's newest wake when it was given up on ([`DeliveryState::Failed`], with the
+    /// reason in `last_error`) and its mail is still unread at `watermark`. `None` while a wake
+    /// is still being tried or waits for the leader to read.
+    pub fn failure(&self, watermark: Watermark) -> Option<&DeliveryRecord> {
+        let registration = self.registry.active(LEADER_RECIPIENT)?;
+        self.records
+            .values()
+            .filter(|record| record.key.matches_registration(registration))
+            .max_by_key(|record| record.key.watermark)
+            .filter(|record| {
+                record.state == DeliveryState::Failed
+                    && record.key.watermark > watermark.acknowledged
+            })
+    }
+
     /// Registers a wake target in this watcher's [`Registry`].
     pub fn register(
         &mut self,
@@ -1115,6 +1181,7 @@ impl Watcher {
             let returned_at = now + TimeDelta::seconds(delivering.as_secs() as i64);
 
             if let Some(record) = self.records.get_mut(&delivery.key) {
+                record.generation = Some(delivery.registration.generation);
                 apply_delivery_outcome(record, returned_at, watermark.acknowledged, outcome);
                 let snapshot = record.clone();
                 self.persist_records()?;
@@ -1142,6 +1209,7 @@ fn apply_delivery_outcome(
 ) {
     record.attempts = record.attempts.saturating_add(1);
     record.last_attempt_at = Some(now);
+    record.maybe_sent |= matches!(outcome, Ok(Accepted) | Err(Error::Ambiguous(_)));
 
     match outcome {
         Ok(Accepted) => {
@@ -1149,6 +1217,12 @@ fn apply_delivery_outcome(
             record.last_error = None;
             record.accepted_acknowledged = Some(acknowledged);
             record.ambiguous = false;
+        }
+        // A failed replay does not undo the acceptance: the client still holds the notice.
+        Err(Error::Transient(reason) | Error::Ambiguous(reason))
+            if record.state == DeliveryState::Accepted =>
+        {
+            record.last_error = Some(reason);
         }
         Err(Error::Transient(reason)) => {
             record.ambiguous = false;
@@ -1163,7 +1237,7 @@ fn apply_delivery_outcome(
             }
         }
         Err(Error::Ambiguous(reason)) => {
-            if record.attempts > MAX_RETRIES {
+            if record.attempts > MAX_RETRIES && !accepted_is_final(&record.key.program) {
                 record.state = DeliveryState::Failed;
                 record.ambiguous = false;
                 record.last_error = Some(format!(
@@ -1628,7 +1702,7 @@ mod tests {
         assert_eq!(transport.len(), 2);
 
         // Once acknowledged stalls at 1, retries 2 (+30 s from +35 s -> +65 s) and 3 (+120 s ->
-        // +185 s) fire, and after another 120 s (+305 s) the record expires to Failed.
+        // +185 s) fire, and after `ACCEPTED_ONCE_WAIT_SECONDS` more the record expires to Failed.
         watcher.tick(t0 + TimeDelta::seconds(64), moved_wm, &transport)?;
         assert_eq!(transport.len(), 2);
         watcher.tick(t0 + TimeDelta::seconds(65), moved_wm, &transport)?;
@@ -1638,13 +1712,14 @@ mod tests {
         assert_eq!(watcher.record(&key).unwrap().state, DeliveryState::Accepted);
         assert_eq!(watcher.record(&key).unwrap().attempts, 4);
 
-        // Before the final 120 s acknowledgement wait elapses, stays Accepted with no new send.
-        watcher.tick(t0 + TimeDelta::seconds(304), moved_wm, &transport)?;
+        // Before the final acknowledgement wait elapses, stays Accepted with no new send.
+        let expired = 185 + ACCEPTED_ONCE_WAIT_SECONDS as i64;
+        watcher.tick(t0 + TimeDelta::seconds(expired - 1), moved_wm, &transport)?;
         assert_eq!(watcher.record(&key).unwrap().state, DeliveryState::Accepted);
         assert_eq!(transport.len(), 4);
 
-        // After 120 s without acknowledgement following retry 3, marked Failed with a reason.
-        watcher.tick(t0 + TimeDelta::seconds(305), moved_wm, &transport)?;
+        // Without acknowledgement in that wait after retry 3, marked Failed with a reason.
+        watcher.tick(t0 + TimeDelta::seconds(expired), moved_wm, &transport)?;
         assert_eq!(transport.len(), 4);
         let failed = watcher.record(&key).unwrap();
         assert_eq!(failed.state, DeliveryState::Failed);
@@ -1707,6 +1782,139 @@ mod tests {
         watcher.tick(t0 + TimeDelta::seconds(3 * wait), wm(2), &transport)?;
         assert_eq!(watcher.record(&key2).unwrap().state, DeliveryState::Failed);
         assert_eq!(transport.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_codex_wake_is_never_sent_again() -> Result<()> {
+        let t0 = base_time();
+        let wait = ACCEPTED_ONCE_WAIT_SECONDS as i64;
+        let wm = |unread| Watermark {
+            unread: Some(unread),
+            acknowledged: 0,
+        };
+        // The ambiguous attempt is the first one, or the last one the retry budget allows.
+        for (refused, ambiguous_at) in [(0, 0), (3, 155)] {
+            let room = tempfile::tempdir()?;
+            let mut outcomes = vec![Err(Error::Transient("refused".into())); refused];
+            outcomes.push(Err(Error::Ambiguous("timed out".into())));
+            let transport = FakeTransport::with_outcomes(outcomes);
+            let mut watcher = Watcher::load(room.path())?;
+            let registration = reg(room.path(), "codex", Some("sess-ambiguous"), 1);
+            watcher.register(registration.clone())?;
+            let key1 = DeliveryKey::for_registration(&registration, 1);
+            let key2 = DeliveryKey::for_registration(&registration, 2);
+
+            for offset in [0, 5, 35, 155, 1000] {
+                watcher.tick(t0 + TimeDelta::seconds(offset), wm(1), &transport)?;
+            }
+            assert_eq!(transport.len(), refused + 1);
+
+            // Newer mail waits for the notice that may be queued.
+            let expired = t0 + TimeDelta::seconds(ambiguous_at + wait);
+            watcher.tick(expired - TimeDelta::seconds(1), wm(2), &transport)?;
+            assert_eq!(transport.len(), refused + 1);
+            assert!(watcher.record(&key1).unwrap().ambiguous);
+            assert_eq!(watcher.record(&key2).unwrap().state, DeliveryState::Pending);
+
+            watcher.tick(expired, wm(2), &transport)?;
+            assert_eq!(transport.len(), refused + 2);
+            let failed = watcher.record(&key1).unwrap();
+            assert_eq!(failed.state, DeliveryState::Failed);
+            let reason = failed.last_error.as_deref().unwrap();
+            assert!(reason.contains("not sent again"), "{reason}");
+            assert!(reason.contains("timed out"), "{reason}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_opencode_wake_holds_newer_mail_long_after_its_last_retry() -> Result<()> {
+        let t0 = base_time();
+        let wm = |unread| Watermark {
+            unread: Some(unread),
+            acknowledged: 0,
+        };
+        // A replay that fails leaves the first acceptance standing.
+        for replay in [
+            Ok(Accepted),
+            Err(Error::Transient("status 503".into())),
+            Err(Error::Ambiguous("timed out".into())),
+        ] {
+            let room = tempfile::tempdir()?;
+            let mut outcomes = vec![Ok(Accepted)];
+            outcomes.extend(vec![replay.clone(); 3]);
+            let transport = FakeTransport::with_outcomes(outcomes);
+            let mut watcher = Watcher::load(room.path())?;
+            let registration = reg(room.path(), "opencode", Some("sess-turn"), 1);
+            watcher.register(registration.clone())?;
+            let key1 = DeliveryKey::for_registration(&registration, 1);
+            let key2 = DeliveryKey::for_registration(&registration, 2);
+
+            for offset in [0, 5, 35, 155] {
+                watcher.tick(t0 + TimeDelta::seconds(offset), wm(1), &transport)?;
+            }
+            assert_eq!(transport.len(), 4, "{replay:?}");
+
+            // The leader is still in its turn: newer mail queues no second one.
+            let expired = 155 + ACCEPTED_ONCE_WAIT_SECONDS as i64;
+            for offset in [275, 1000, expired - 1] {
+                watcher.tick(t0 + TimeDelta::seconds(offset), wm(2), &transport)?;
+            }
+            assert_eq!(transport.len(), 4, "{replay:?}");
+            assert_eq!(
+                watcher.record(&key1).unwrap().state,
+                DeliveryState::Accepted
+            );
+            assert_eq!(watcher.record(&key2).unwrap().state, DeliveryState::Pending);
+
+            // A notice that was never acted on does not block newer mail for ever.
+            watcher.tick(t0 + TimeDelta::seconds(expired), wm(2), &transport)?;
+            assert_eq!(transport.len(), 5, "{replay:?}");
+            assert_eq!(watcher.record(&key1).unwrap().state, DeliveryState::Failed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_launch_retries_only_a_failed_wake_that_cannot_have_been_sent() -> Result<()> {
+        let t0 = base_time();
+        let mail = Watermark {
+            unread: Some(1),
+            acknowledged: 0,
+        };
+        for (outcome, sent_again) in [
+            (Err(Error::Permanent("refused".into())), true),
+            (Err(Error::Ambiguous("timed out".into())), false),
+            (Ok(Accepted), false),
+        ] {
+            let room = tempfile::tempdir()?;
+            let transport = FakeTransport::with_outcomes(vec![outcome.clone(); 4]);
+            let mut watcher = Watcher::load(room.path())?;
+            watcher.register(reg(room.path(), "codex", Some("sess-again"), 1))?;
+            assert!(watcher.failure(mail).is_none());
+            for offset in [0, 5, 35, 155, ACCEPTED_ONCE_WAIT_SECONDS as i64] {
+                watcher.tick(t0 + TimeDelta::seconds(offset), mail, &transport)?;
+            }
+            let failed = watcher.failure(mail).expect("the failure is reported");
+            assert!(failed.last_error.is_some(), "{failed:?}");
+            // Read mail needs no wake, so there is nothing left to report.
+            let read = Watermark {
+                unread: None,
+                acknowledged: 1,
+            };
+            assert!(watcher.failure(read).is_none());
+
+            // The same session launched again, after an app restart.
+            let mut watcher = Watcher::load(room.path())?;
+            watcher.register(reg(room.path(), "codex", Some("sess-again"), 2))?;
+            let retry = FakeTransport::accepting();
+            for offset in [3600, 3700] {
+                watcher.tick(t0 + TimeDelta::seconds(offset), mail, &retry)?;
+            }
+            assert_eq!(retry.len(), usize::from(sent_again), "{outcome:?}");
+            assert_eq!(watcher.failure(mail).is_none(), sent_again, "{outcome:?}");
+        }
         Ok(())
     }
 
@@ -1961,6 +2169,43 @@ mod tests {
         );
         assert!(!watcher.record(&key3).unwrap().ambiguous);
         assert_eq!(transport.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn prunes_finished_records_of_read_mail_and_keeps_an_unread_failure() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let t0 = base_time();
+        let transport =
+            FakeTransport::with_outcomes([Ok(Accepted), Err(Error::Permanent("refused".into()))]);
+        let mut watcher = Watcher::load(room.path())?;
+        let registration = reg(room.path(), "codex", Some("sess-prune"), 1);
+        watcher.register(registration.clone())?;
+        let key = |watermark| DeliveryKey::for_registration(&registration, watermark);
+        let mail = |unread, acknowledged| Watermark {
+            unread,
+            acknowledged,
+        };
+
+        watcher.tick(t0, mail(Some(1), 0), &transport)?;
+        watcher.tick(t0 + TimeDelta::seconds(1), mail(None, 1), &transport)?;
+        watcher.tick(t0 + TimeDelta::seconds(2), mail(Some(2), 1), &transport)?;
+        let on_disk = read_records(room.path())?;
+        assert!(!on_disk.contains_key(&key(1)), "read mail is pruned");
+        assert_eq!(on_disk[&key(2)].state, DeliveryState::Failed);
+        assert!(watcher.failure(mail(Some(2), 1)).is_some());
+
+        // A failure whose mail is still unread stays when newer mail is tried.
+        watcher.tick(t0 + TimeDelta::seconds(3), mail(Some(3), 1), &transport)?;
+        assert!(watcher.record(&key(2)).is_some());
+        assert_eq!(transport.len(), 3);
+
+        // Once read, the next tick consumes the open record and drops the failed one.
+        watcher.tick(t0 + TimeDelta::seconds(4), mail(None, 3), &transport)?;
+        let on_disk = read_records(room.path())?;
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk[&key(3)].state, DeliveryState::Consumed);
+        assert_eq!(transport.len(), 3);
         Ok(())
     }
 

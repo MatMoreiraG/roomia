@@ -57,7 +57,7 @@ lease_days = 2"#,
         )
         .replace(
             "common = [\"settings\", \"timer\"]",
-            r#"common = ["settings", "timer", "secrets", "surface", "data"]
+            r#"common = ["settings", "timer", "surface", "data"]
 dangerous = ["net", "notes", "jobs", "files"]"#,
         )
         + r#"
@@ -83,9 +83,6 @@ max_per_day = 2
 
 [permissions.files]
 paths = ["reports"]
-
-[secrets.names]
-api_key = "API key"
 
 [surface]
 title = "Hello"
@@ -113,10 +110,77 @@ call_ms = 100
     assert_eq!(manifest.lease_days, 2);
     assert_eq!(manifest.permissions.net.unwrap().requests_per_minute, 10);
     assert_eq!(manifest.permissions.jobs.unwrap().max_per_day, 2);
-    assert_eq!(manifest.secrets.unwrap().names["api_key"], "API key");
     assert_eq!(manifest.build.unwrap().output, "target/hello.wasm");
     assert_eq!(manifest.surface.unwrap().min_width, 128);
     assert_eq!(manifest.limits.memory_mib, 128);
+
+    let wasi = text.replace("wasm32-unknown-unknown", "wasm32-wasip2");
+    let problems = Manifest::parse_marketplace(Path::new("manifest.toml"), &wasi).unwrap_err();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(
+        problems[0].message,
+        "build.target has an invalid value \"wasm32-wasip2\""
+    );
+    assert_eq!(
+        problems[0].suggestion,
+        "Use wasm32-unknown-unknown. Roomia has no WASI: the runtime refuses every wasi import."
+    );
+}
+
+#[test]
+fn control_characters_in_a_key_are_escaped_in_the_problem() {
+    let text = PROVIDES_ONLY.to_owned()
+        + r#"
+"pla\u001b[31mnet" = "x"
+
+[settings]
+"a\nb" = {}
+"#;
+    let problems = Manifest::parse(Path::new("manifest.toml"), &text).unwrap_err();
+    for expected in [
+        r"unknown field `provides.pla\u{1b}[31mnet`",
+        r"settings.a\nb has an unsupported default type",
+    ] {
+        assert!(
+            problems.iter().any(|problem| problem.message == expected),
+            "expected {expected:?}, got {problems:?}"
+        );
+    }
+    for problem in &problems {
+        assert!(
+            !problem.message.chars().any(char::is_control)
+                && !problem.suggestion.chars().any(char::is_control),
+            "{problem:?}"
+        );
+    }
+}
+
+#[test]
+fn plugin_secrets_are_refused_and_say_they_were_removed() {
+    let permission = HELLO.replace(
+        "common = [\"settings\", \"timer\"]",
+        "common = [\"settings\", \"timer\", \"secrets\"]",
+    );
+    let dangerous = HELLO.replace(
+        "common = [\"settings\", \"timer\"]",
+        "common = [\"settings\", \"timer\"]\ndangerous = [\"secrets\"]",
+    );
+    let table = format!("{HELLO}\n[secrets.names]\napi_key = 'API key'\n");
+    for text in [permission, dangerous, table] {
+        let problems = Manifest::parse(Path::new("manifest.toml"), &text).unwrap_err();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0]
+                .message
+                .contains("plugin secrets were removed from Roomia"),
+            "{problems:?}"
+        );
+        assert!(problems[0].line > 1, "{problems:?}");
+        assert!(
+            problems[0].suggestion.contains("Remove the secrets"),
+            "{problems:?}"
+        );
+    }
 }
 
 #[test]

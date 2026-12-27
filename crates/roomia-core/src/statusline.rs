@@ -472,6 +472,8 @@ mod tests {
             chair_freed: None,
             stopping: false,
             conversation: None,
+            provisional: false,
+            landed: false,
         }
     }
 

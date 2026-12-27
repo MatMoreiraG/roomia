@@ -221,7 +221,7 @@ mod tests {
             name: "claude2".into(),
             service: "claude".into(),
             dir: Some(home.path().join(".claude-claude2")),
-            env: Vec::new(),
+            env: roomia_core::adapter::SecretEnv::default(),
         };
         let cmd = started(command(
             &lead,

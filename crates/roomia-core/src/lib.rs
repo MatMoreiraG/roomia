@@ -17,6 +17,7 @@ pub mod chat;
 pub mod check;
 pub mod contract;
 pub mod cost_summary;
+mod culprit;
 pub mod estimates;
 pub mod estimates_backtest;
 pub mod events;
@@ -67,6 +68,7 @@ pub mod wake;
 pub mod wake_codex;
 pub mod wake_opencode;
 pub mod worker;
+pub mod worker_folders;
 pub mod workspace;
 mod workspace_diff;
 

@@ -2921,6 +2921,8 @@ mod tests {
             format!("{error:#}").contains(&format!("PID {pid}")),
             "{error:#}"
         );
+        // Unlock before closing: a child that a parallel test forked may still share the file.
+        guard.unlock_file()?;
         drop(guard);
 
         let entry = store
@@ -2951,6 +2953,7 @@ mod tests {
             format!("{error:#}").contains(&format!("legacy runner PID {pid} (")),
             "{error:#}"
         );
+        runner.unlock_file()?;
         drop(runner);
         fs::remove_file(runner_path)?;
 

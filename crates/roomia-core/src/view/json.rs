@@ -58,6 +58,9 @@ pub fn job_entry(job: &JobView) -> Value {
         entry["waiting_on_files"] = json!(wait.paths);
         entry["waiting_on_job"] = json!(wait.job);
     }
+    if !job.parents.is_empty() {
+        entry["parents"] = json!(job.parents);
+    }
     if let Some(access) = job.access.as_ref().filter(|access| !access.is_empty()) {
         entry["access"] = json!(access);
     }

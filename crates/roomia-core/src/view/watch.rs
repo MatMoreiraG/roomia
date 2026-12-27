@@ -82,15 +82,24 @@ pub fn watch_paths(room: &Room) -> WatchSet {
         );
         paths.dirs.extend([cache, account_caches]);
         paths.poll.push(quota::codex_sessions(&home));
+        paths.poll.extend(quota::worker_sessions(&home, None));
     }
     if let Ok(agents) =
         Settings::load(path).and_then(|settings| instances::quota_instances(path, &settings, None))
     {
+        let home = roomia_platform::dirs::home().unwrap_or_default();
         paths.poll.extend(
             agents
                 .iter()
                 .filter(|agent| agent.adapter() == Agent::Codex)
-                .filter_map(|agent| agent.dir().map(|dir| dir.join("sessions"))),
+                .filter_map(|agent| agent.dir())
+                .flat_map(|dir| {
+                    [
+                        Some(dir.join("sessions")),
+                        quota::worker_sessions(&home, Some(dir)),
+                    ]
+                })
+                .flatten(),
         );
     }
     for list in [&mut paths.dirs, &mut paths.files, &mut paths.poll] {

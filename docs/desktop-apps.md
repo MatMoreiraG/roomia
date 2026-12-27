@@ -6,7 +6,7 @@ Some people code from the Claude desktop app's Code tab or from the Codex app an
 
 roomia is an MCP server. You start it with `roomia mcp --room <path>`. It speaks JSON-RPC over stdin and stdout, so any client that can launch a local stdio MCP server can use it. On `initialize` it advertises the tools and the `lead` and `handoff` prompts, serves the tool list on `tools/list`, and runs each `tools/call` on its own thread, so status and quota answer while a delegated call runs.
 
-The tools the server serves include room_status, call_agent, job_status, job_result, inbox, readmail, awaitmail, route, plan, plan_dispatch, quota, cost, agent_manual, session_note, vault_find and vault_log. The rest are job_cancel, job_continue, job_dismiss, job_salvage, job_review_diff, job_review_approve, job_review_send_back, job_review_reject, merge_close, merge_ack, agent_lesson, agent_lesson_review, backlog_approve, gemini_handoff, profile_change, append_minutes, write_board and open_command. call_agent delegates a job; job_result reads a finished job; session_note writes the leader's session note; vault_find and vault_log read the shared notes.
+The tools the server serves include room_status, call_agent, job_status, job_result, inbox, readmail, awaitmail, route, plan, plan_dispatch, quota, cost, agent_manual, session_note, vault_find and vault_log. The rest are job_cancel, job_continue, job_dismiss, handoff_done, job_salvage, job_review_diff, job_review_approve, job_review_send_back, job_review_reject, merge_close, merge_ack, agent_lesson, agent_lesson_review, backlog_approve, gemini_handoff, profile_change, append_minutes, write_board and open_command. call_agent delegates a job; job_result reads a finished job; session_note writes the leader's session note; vault_find and vault_log read the shared notes.
 
 The vault is plain Markdown. Each room keeps a vault of notes with wikilinks, on disk under the room. You can open it in Obsidian or read the files with any editor; nothing about reading it needs roomia. roomia reads the notes with `roomia vault notes PATH` and `roomia vault find TERM`. Notes are English only for now.
 
@@ -35,16 +35,13 @@ The terminal path is `roomia lead ACCOUNT`, which starts the agent CLI with the 
 
 ## 3. What replaces the approval card when no app is open
 
-The approval card lives in the Roomia app, which reads each registered room's approval requests. When no app is open, nobody answers the card, so the ask level is the fallback.
+The terminal does. `roomia approvals list` shows every waiting request in the registered rooms and in the room of the current folder: its id, room, what it asks, the reason, the task, the seconds left and what happens with no answer. `roomia approvals approve ID` prints the request and asks `Approve this call? [y/N]`, and `roomia approvals deny ID` refuses it. Both work only from the user's own terminal, not from a leader session or a called job.
 
-The code in crates/roomia-cli/src/calls.rs splits calls into interactive and non-interactive. A leader's call (`roomia call`, MCP `call_agent`, plan dispatch) is interactive; unattended work such as the backlog worker is not.
+On Windows the command needs a console as its standard input, shared with the shell that started it, and a chain of parent processes it can follow up to the desktop (Explorer) with no agent in it. It refuses when it cannot follow that chain, so it does not work over SSH, from a service or a scheduled task, or in a terminal whose launcher has exited; open a new terminal from the Start menu or the taskbar. It is weaker than on Linux and macOS: it does not stop a program of the same user that sets out to forge a terminal, for example by typing into a console. Which terminals pass has not been verified on a real Windows machine.
 
-For a non-interactive call the code files nothing.
-- At the quota ask level, approve_at_ask returns the unattended refusal through `ensure!(options.interactive, ...)` and starts no job. The text says the agent is at its quota ask level, then "Not started: approval is asked in the Roomia app only while a leader's call waits for it, and no call is waiting on this job". The dry run reports the same refusal through dry_ask.
-- A role above the agent's highest role returns the same kind of refusal from approve_role, with "Not started: approval is asked in the Roomia app only while a leader's call waits for it."
-- An override of an account's call_defaults returns Ok with no card and no wait for a non-interactive call.
+While a call waits, it prints the command to run. A request nobody answers within 60 s expires, and the `approvals.*` settings say whether the call is then approved or refused. The app reads the same request files, so either one can answer.
 
-So for a non-interactive call the ask level fallback is a refusal, not an approval. The job does not start, nothing spends quota, and no other agent is tried in its place.
+Unattended work, such as the backlog worker or a scheduled job, files no request. At the quota ask level, or for a role above the agent's highest role, the call is refused and no job starts.
 
 ## 4. Still unchecked
 

@@ -20,7 +20,7 @@ use crate::{
         Channel, Entry,
         client::{self, Config},
     },
-    secrets, settings,
+    settings,
 };
 
 #[derive(Subcommand)]
@@ -30,7 +30,7 @@ pub enum Action {
     /// List installed plugins.
     List,
     /// Remove a plugin and everything it owns: its installed versions, plugin-data, settings
-    /// file, grants and keyring secrets. Asks first, after naming what will be deleted.
+    /// file and grants. Asks first, after naming what will be deleted.
     Remove {
         id: String,
         /// Do not ask for confirmation (also works without a terminal).
@@ -45,17 +45,6 @@ pub enum Action {
         #[arg(long)]
         print_defaults: bool,
     },
-    /// Manage a plugin's named secrets.
-    Secret {
-        #[command(subcommand)]
-        action: SecretAction,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum SecretAction {
-    /// Read a secret's value from stdin with terminal echo disabled.
-    Set { id: String, name: String },
 }
 
 pub fn execute(action: Action) -> Result<()> {
@@ -76,11 +65,11 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
                 println!("{}", dir.display());
             }
         }
-        Action::List => {
-            for plugin in install::list(paths)? {
-                println!("{}\t{}\t{:?}", plugin.id, plugin.version, plugin.name);
-            }
-        }
+        Action::List => write_list(
+            &install::list(paths)?,
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        )?,
         Action::Remove { id, yes } => {
             // `--yes` replaces the terminal and the question, never the rule that a Roomia
             // call cannot delete a plugin's data.
@@ -111,16 +100,30 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
                 println!("{}", settings::prepare(&paths.config, &manifest)?.display());
             }
         }
-        Action::Secret {
-            action: SecretAction::Set { id, name },
-        } => {
-            ensure!(
-                env::var_os("ROOMIA_ROLE").is_none(),
-                "setting plugin secrets requires a user outside a Roomia call"
-            );
-            let (_, manifest) = install::current(paths, &id)?;
-            secrets::Entry::new(&manifest, &name)?.set_from_stdin()?;
-        }
+    }
+    Ok(())
+}
+
+/// One line per readable plugin on `output`. The broken ones go to `errors` with their reason,
+/// so a script that reads the list never takes one for a plugin.
+fn write_list(
+    listing: &install::Listing,
+    output: &mut impl Write,
+    errors: &mut impl Write,
+) -> Result<()> {
+    for plugin in &listing.plugins {
+        writeln!(
+            output,
+            "{}\t{}\t{:?}",
+            plugin.id, plugin.version, plugin.name
+        )?;
+    }
+    for plugin in &listing.broken {
+        writeln!(
+            errors,
+            "plugin {} cannot be read: {}",
+            plugin.id, plugin.reason
+        )?;
     }
     Ok(())
 }
@@ -327,8 +330,8 @@ fn install_interactive(
 }
 
 /// Show what removing `id` deletes, ask unless `yes`, then delete it. `Ok(false)` means the
-/// answer was no and nothing was removed. Any failure, including a keyring that could not be
-/// cleared, is an error: it is never reported as removed.
+/// answer was no and nothing was removed. Any failure is an error: it is never reported as
+/// removed.
 fn remove_interactive(
     paths: &Paths,
     id: &str,
@@ -346,7 +349,7 @@ fn remove_interactive(
     Ok(true)
 }
 
-/// Counts and paths only. Secret values are never read for this, and entry names are not shown.
+/// Counts and paths only.
 fn write_removal_warning(plan: &install::RemovalPlan, output: &mut impl Write) -> Result<()> {
     writeln!(
         output,
@@ -375,32 +378,12 @@ fn write_removal_warning(plan: &install::RemovalPlan, output: &mut impl Write) -
             Some(file) => writeln!(output, "    Settings file: {}", file.display())?,
             None => writeln!(output, "    Settings file: none")?,
         }
-        match target.secrets {
-            Some(count) => writeln!(
-                output,
-                "    Keyring secrets: {count} entry(ies) of the service {}",
-                secrets::service(&target.key)
-            )?,
-            None if plan.secrets_unsupported => writeln!(
-                output,
-                "    Keyring secrets: cannot be listed on this platform"
-            )?,
-            None => {}
-        }
     }
     writeln!(
         output,
         "  Grants: {} grant(s) in grants.toml",
         plan.grant_count
     )?;
-    if plan.secrets_unsupported {
-        writeln!(
-            output,
-            "WARNING: this platform's keyring cannot list entries by name, so the plugin's keyring \
-             secrets will NOT be deleted. The files are removed, the command then fails, and you \
-             must delete the entries of the services above in the system keyring yourself."
-        )?;
-    }
     for version in &plan.unreadable {
         writeln!(
             output,
@@ -605,17 +588,6 @@ fn adoption_consent(
     } else {
         writeln!(output, "  Grants: none")?;
     }
-    if moves.secrets_count > 0 {
-        writeln!(
-            output,
-            "  Keyring secrets: {} entry(ies) ({} -> {}), each old entry deleted only after its copy is stored",
-            moves.secrets_count,
-            secrets::service(&info.old_key),
-            secrets::service(&info.new_key)
-        )?;
-    } else {
-        writeln!(output, "  Keyring secrets: none")?;
-    }
 
     write_permissions_summary(package, output)?;
     if !ask(
@@ -804,13 +776,13 @@ mod tests {
             &["remove", "hello", "--yes"],
             &["export", "hello"],
             &["settings", "hello", "--print-defaults"],
-            &["secret", "set", "hello", "api_key"],
         ] {
             assert!(
                 Cli::try_parse_from(std::iter::once("plugin").chain(arguments.iter().copied()))
                     .is_ok()
             );
         }
+        assert!(Cli::try_parse_from(["plugin", "secret", "set", "hello", "api_key"]).is_err());
     }
 
     #[test]
@@ -897,7 +869,6 @@ mod tests {
             "Storage records: 1 record(s)",
             "Settings file:",
             "Grants:",
-            "Keyring secrets: none",
             "Adopt existing data and install",
         ] {
             assert!(shown.contains(fragment), "{shown}");
@@ -929,17 +900,13 @@ mod tests {
     }
 
     /// Install `hello` and give it a storage record and a settings file. Returns its state key.
-    fn installed_hello(declares_secrets: bool) -> Result<(tempfile::TempDir, Paths, String)> {
-        let source = if declares_secrets {
-            crate::install::tests::folder_with_secrets("0.1.0")?
-        } else {
-            crate::install::tests::folder_with(
-                "0.1.0",
-                b"test component bytes",
-                COMMIT,
-                Some(&["Alice"]),
-            )?
-        };
+    fn installed_hello() -> Result<(tempfile::TempDir, Paths, String)> {
+        let source = crate::install::tests::folder_with(
+            "0.1.0",
+            b"test component bytes",
+            COMMIT,
+            Some(&["Alice"]),
+        )?;
         let temp = tempfile::tempdir()?;
         let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
         Package::open(source.path().as_os_str())?
@@ -960,8 +927,7 @@ mod tests {
 
     #[test]
     fn remove_names_what_it_deletes_and_deletes_only_after_a_yes() -> Result<()> {
-        crate::secrets::fake::current(|keyring| keyring.reset());
-        let (_temp, paths, key) = installed_hello(false)?;
+        let (_temp, paths, key) = installed_hello()?;
         // Other plugins and other origins of the same id are not this plugin's state.
         let decoys = [
             paths.storage.join("hello-world"),
@@ -1021,18 +987,8 @@ mod tests {
     }
 
     #[test]
-    fn remove_clears_the_plugins_own_keyring_entries_and_never_another_services() -> Result<()> {
-        let (_temp, paths, key) = installed_hello(true)?;
-        let own = secrets::service(&key);
-        let other_plugin = secrets::service("hello-world");
-        let other_origin = secrets::service("hello.url-bb");
-        crate::secrets::fake::current(|keyring| {
-            keyring.reset();
-            keyring.put(&own, "api_key", "value-1");
-            keyring.put(&own, "token", "value-2");
-            keyring.put(&other_plugin, "api_key", "kept");
-            keyring.put(&other_origin, "api_key", "kept");
-        });
+    fn remove_uninstalls_a_plugin_that_asked_for_secrets() -> Result<()> {
+        let (_temp, paths) = crate::install::tests::installed_with_secrets()?;
         let mut output = Vec::new();
         assert!(remove_interactive(
             &paths,
@@ -1042,77 +998,9 @@ mod tests {
             &mut output
         )?);
         let shown = String::from_utf8(output)?;
-        assert!(shown.contains("Keyring secrets: 2 entry(ies)"), "{shown}");
         assert!(!shown.contains("Delete all"), "--yes asks nothing: {shown}");
-        for private in ["value-1", "value-2", "api_key", "token"] {
-            assert!(!shown.contains(private), "{shown}");
-        }
-        crate::secrets::fake::current(|keyring| {
-            assert!(keyring.names(&own).is_empty());
-            assert_eq!(keyring.names(&other_plugin), ["api_key"]);
-            assert_eq!(keyring.names(&other_origin), ["api_key"]);
-        });
+        assert!(!shown.contains("WARNING"), "{shown}");
         assert!(!paths.plugins.join("hello").exists());
-        Ok(())
-    }
-
-    #[test]
-    fn a_keyring_that_cannot_be_cleared_fails_the_removal_and_can_be_repeated() -> Result<()> {
-        let (_temp, paths, key) = installed_hello(true)?;
-        let own = secrets::service(&key);
-        crate::secrets::fake::current(|keyring| {
-            keyring.reset();
-            keyring.put(&own, "api_key", "value-1");
-            keyring.put(&own, "token", "value-2");
-            keyring.fail_delete(&own, "token");
-        });
-        let mut output = Vec::new();
-        let error =
-            remove_interactive(&paths, "hello", true, &mut &b""[..], &mut output).unwrap_err();
-        let text = format!("{error:#}");
-        assert!(text.contains("token") && text.contains("keyring"), "{text}");
-        assert!(!text.contains("value-"), "{text}");
-        // Nothing else was deleted, so the command can simply be run again.
-        assert!(paths.plugins.join("hello/0.1.0").is_dir());
-        assert!(paths.storage.join(&key).is_dir());
-        crate::secrets::fake::current(|keyring| keyring.heal());
-        assert!(remove_interactive(
-            &paths,
-            "hello",
-            true,
-            &mut &b""[..],
-            &mut Vec::new()
-        )?);
-        assert!(!paths.plugins.join("hello").exists());
-        assert!(!paths.storage.join(&key).exists());
-        crate::secrets::fake::current(|keyring| assert!(keyring.names(&own).is_empty()));
-        Ok(())
-    }
-
-    #[test]
-    fn a_keyring_without_listing_is_named_in_the_warning_and_in_the_final_error() -> Result<()> {
-        let (_temp, paths, key) = installed_hello(true)?;
-        crate::secrets::fake::current(|keyring| {
-            keyring.reset();
-            keyring.without_listing();
-        });
-        let mut output = Vec::new();
-        let error =
-            remove_interactive(&paths, "hello", true, &mut &b""[..], &mut output).unwrap_err();
-        let shown = String::from_utf8(output)?;
-        assert!(
-            shown.contains("cannot be listed on this platform"),
-            "{shown}"
-        );
-        assert!(shown.contains("WARNING"), "{shown}");
-        let text = format!("{error:#}");
-        assert!(
-            text.contains("removed, but its keyring secrets were not deleted"),
-            "{text}"
-        );
-        assert!(text.contains(&secrets::service(&key)), "{text}");
-        assert!(!paths.plugins.join("hello").exists());
-        assert!(!paths.storage.join(&key).exists());
         Ok(())
     }
 
@@ -1140,7 +1028,23 @@ mod tests {
         execute_in(settings(), paths)?;
         assert!(new.is_file());
         assert!(!old.exists());
-        assert_eq!(install::list(paths)?.len(), 1);
+        assert_eq!(install::list(paths)?.plugins.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn list_prints_readable_plugins_and_reports_the_broken_ones_apart() -> Result<()> {
+        let (_temp, paths, _) = installed_hello()?;
+        std::fs::create_dir_all(paths.plugins.join("gone/1.0.0"))?;
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        write_list(&install::list(&paths)?, &mut output, &mut errors)?;
+        assert_eq!(String::from_utf8(output)?, "hello\t0.1.0\t\"Hello\"\n");
+        let errors = String::from_utf8(errors)?;
+        assert!(
+            errors.starts_with("plugin gone cannot be read: ")
+                && errors.contains("could not read the manifest"),
+            "{errors}"
+        );
         Ok(())
     }
 

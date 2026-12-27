@@ -137,12 +137,11 @@ pub enum Capability {
     Timer,
     Net,
     Storage,
-    Secrets,
     RoomStatus,
 }
 
 /// The number of `Capability` variants.
-const CAPABILITY_COUNT: usize = 6;
+const CAPABILITY_COUNT: usize = 5;
 
 impl Capability {
     pub fn permission(self) -> &'static str {
@@ -151,7 +150,6 @@ impl Capability {
             Self::Timer => "timer",
             Self::Net => "net",
             Self::Storage => "storage",
-            Self::Secrets => "secrets",
             Self::RoomStatus => "room-status",
         }
     }
@@ -176,7 +174,6 @@ pub enum Import {
     ),
     StorageDelete(#[serde(deserialize_with = "bounded::storage_key")] String),
     StorageList(#[serde(deserialize_with = "bounded::storage_key")] String),
-    SecretGet(#[serde(deserialize_with = "bounded::string")] String),
     Room,
     Jobs(u16),
     Quotas,
@@ -199,7 +196,6 @@ impl Import {
             | Self::StorageSet(..)
             | Self::StorageDelete(_)
             | Self::StorageList(_) => Capability::Storage,
-            Self::SecretGet(_) => Capability::Secrets,
             Self::Room | Self::Jobs(_) | Self::Quotas => Capability::RoomStatus,
         }
     }
@@ -215,7 +211,6 @@ impl Import {
             Self::StorageSet(..) => "storage.set",
             Self::StorageDelete(_) => "storage.delete",
             Self::StorageList(_) => "storage.list",
-            Self::SecretGet(_) => "secrets.get",
             Self::Room => "room-status.room",
             Self::Jobs(_) => "room-status.jobs",
             Self::Quotas => "room-status.quotas",
@@ -229,7 +224,6 @@ pub enum ImportValue {
     Setting(Option<Value>),
     Keys(#[serde(deserialize_with = "bounded::keys")] Vec<String>),
     Bytes(#[serde(deserialize_with = "bounded::storage_value_option")] Option<Vec<u8>>),
-    Secret(Secret),
     Room(RoomInfo),
     Jobs(#[serde(deserialize_with = "bounded::jobs")] Vec<Job>),
     Quotas(#[serde(deserialize_with = "bounded::quotas")] Vec<Quota>),
@@ -268,15 +262,6 @@ pub struct NetResponse {
     pub headers: Vec<(String, String)>,
     #[serde(deserialize_with = "bounded::response_body")]
     pub body: Vec<u8>,
-}
-
-#[derive(PartialEq, Serialize, Deserialize)]
-pub struct Secret(#[serde(deserialize_with = "bounded::string")] pub String);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Secret([redacted])")
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -782,10 +767,6 @@ mod tests {
             (
                 Import::StorageList("prefix".into()),
                 ImportValue::Keys(vec!["prefix".into()]),
-            ),
-            (
-                Import::SecretGet("token".into()),
-                ImportValue::Secret(Secret("sample".into())),
             ),
             (
                 Import::Room,

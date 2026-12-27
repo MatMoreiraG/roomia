@@ -376,6 +376,8 @@ fn dispatch(
             let mut reply = tool_reply.expect("tool ran before locking replies");
             if params["name"] == "job_result" {
                 delivered = match &reply {
+                    // Not the result: marking it read could swallow the landing notice.
+                    Ok(value) if value["provisional"] == true => None,
                     Ok(value) => value["id"].as_str().map(|id| format!("id {id}")),
                     Err(_) => params["arguments"]
                         .get("id")
@@ -861,7 +863,13 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
         }
         if !full {
             // The merge queue already caps its excerpt.
-            for (key, limit) in [("text", 4000), ("warning", 1200), ("error", 2000)] {
+            // `diff` is only in a provisional result.
+            for (key, limit) in [
+                ("text", 4000),
+                ("diff", 8000),
+                ("warning", 1200),
+                ("error", 2000),
+            ] {
                 if let Some(text) = object.get(key).and_then(Value::as_str)
                     && let Some(preview) = clipped(text, limit)
                 {
@@ -1023,7 +1031,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     names.insert(0, "auto".into());
     let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
     let tier = json!({"type": "string", "enum": Tier::ALL.map(Tier::as_str)});
-    let role = json!({"type": "string", "enum": roles::Role::ALL.map(roles::Role::name), "description": format!("An intern reads the workspace and writes its own report. A junior can also edit its own copy and has no shell. A senior can also build and test. Omit the role for the agent's default. Above the agent's highest role (room_status max_role) the call waits up to 60 s for the user's approval in the Roomia app. A denial refuses it, so do not repeat it; with no answer it is {}. A disabled role is refused outright.", unanswered(roomia_core::call_approval::Kind::Role))});
+    let role = json!({"type": "string", "enum": roles::Role::ALL.map(roles::Role::name), "description": format!("An intern reads the workspace and writes its own report. A junior can also edit its own copy and has no shell. A senior can also build and test. Omit the role for the agent's default. Above the agent's highest role (room_status max_role) the call waits up to 60 s for the user's approval in the Roomia app or with `roomia approvals` in the user's own terminal (never yours). A denial refuses it, so do not repeat it; with no answer it is {}. A disabled role is refused outright.", unanswered(roomia_core::call_approval::Kind::Role))});
     let string = json!({"type": "string"});
     let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
@@ -1038,16 +1046,16 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": properties, "required": required}
         })
     };
-    let role_reason = json!({"type": "string", "description": "One or two lines explaining why a role above the agent's highest role is needed. Opens a 60 s approval card in the Roomia app; refused without it."});
-    let effort_reason = json!({"type": "string", "description": format!("One or two lines explaining why an effort above the account's default effort in call_defaults is needed. Opens a 60 s approval card in the Roomia app (cancelled if denied; with no answer it is {}); refused without it. An account with no default effort needs none.", unanswered(roomia_core::call_approval::Kind::Effort))});
-    let caps_reason = json!({"type": "string", "description": format!("One or two lines explaining why a timeout longer than the role's default time limit (15m for intern, 60m for junior and senior) is needed. Opens a 60 s approval card in the Roomia app (cancelled if denied; with no answer it is {}); refused without it.", unanswered(roomia_core::call_approval::Kind::Caps))});
-    let conversation_reason = json!({"type": "string", "description": format!("One or two lines explaining why a follow-up turn past the conversation's round-trip limit is needed. Only for a conversation whose conversation_on_limit is ask: it opens a 60 s approval card in the Roomia app (cancelled if denied; with no answer it is {}); refused without it.", unanswered(roomia_core::call_approval::Kind::ConversationLimit))});
+    let role_reason = json!({"type": "string", "description": "One or two lines explaining why a role above the agent's highest role is needed. Opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours); refused without it."});
+    let effort_reason = json!({"type": "string", "description": format!("One or two lines explaining why an effort above the account's default effort in call_defaults is needed. Opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is {}); refused without it. An account with no default effort needs none.", unanswered(roomia_core::call_approval::Kind::Effort))});
+    let caps_reason = json!({"type": "string", "description": format!("One or two lines explaining why a timeout longer than the role's default time limit (15m for intern, 60m for junior and senior) is needed. Opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is {}); refused without it.", unanswered(roomia_core::call_approval::Kind::Caps))});
+    let conversation_reason = json!({"type": "string", "description": format!("One or two lines explaining why a follow-up turn past the conversation's round-trip limit is needed. Only for a conversation whose conversation_on_limit is ask: it opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is {}); refused without it.", unanswered(roomia_core::call_approval::Kind::ConversationLimit))});
     let call_reason = json!({"type": "string", "description": "Optional. Why you are making the call. Kept with the job."});
-    let model_reason = json!({"type": "string", "description": format!("One or two lines explaining why a model different from, or an effort below, the account's call_defaults is needed. Opens a 60 s approval card in the Roomia app (cancelled if denied; with no answer it is {}). Kept with the job.", unanswered(roomia_core::call_approval::Kind::CallDefault))});
+    let model_reason = json!({"type": "string", "description": format!("One or two lines explaining why a model different from, or an effort below, the account's call_defaults is needed. Opens a 60 s approval request answered in the Roomia app or with `roomia approvals` in the user's own terminal (never yours; cancelled if denied; with no answer it is {}). Kept with the job.", unanswered(roomia_core::call_approval::Kind::CallDefault))});
     let call = tool(
         "call_agent",
         "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue check gate runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves. A junior or senior call must declare the files the job may edit, move or read with access ({edit, move, read} arrays of workspace paths; a call that only reads declares read), or it is refused before any spend; continue with a job ID and from_saved take that job's declaration, and intern calls need none. The receipt and room_status show it. Returns a short receipt with a one-line cost_summary and any warnings; pass full_estimate or dry_run for the full cost_estimate.",
-        json!({"agent": call_agent, "task": string, "role": role, "model": string, "model_reason": model_reason, "role_reason": role_reason, "effort_reason": effort_reason, "caps_reason": caps_reason, "conversation_reason": conversation_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": {"type": "string", "description": "Stop the call after this long without CLI output, such as 10m or 2h. Longer than the role's default time limit (15m for intern, 60m for junior and senior) needs caps_reason."}, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. A calls.mode set in the room or routing still wins."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "conversation": {"type": "boolean", "description": "Read-only call that keeps its chair for follow-up turns (#249). Alone it opens a conversation on the new job; with continue naming a job it sends the next turn to that job's open conversation, which must be read-only; at its round-trip limit it needs conversation_reason when the conversation's on_limit is ask, and a cancel limit ends the conversation."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "access": {"type": "object", "description": "Required for a junior or senior call (the role it ends up with, the default included), optional for intern. Declared file access for the job: workspace paths (a trailing / marks a folder) the job may edit, move or rename, or only read. At most 200 entries across the three lists; a path in both move and edit counts as move, and edits of Cargo.lock, crates/NOTES.md, docs/themes.md or a mod.rs are recorded as shared.", "properties": {"edit": {"type": "array", "items": string}, "move": {"type": "array", "items": string}, "read": {"type": "array", "items": string}}}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}, "full_estimate": {"type": "boolean", "description": "Include the full multi-line cost_estimate text in the reply; by default only a one-line cost_summary is returned."}}),
+        json!({"agent": call_agent, "task": string, "role": role, "model": string, "model_reason": model_reason, "role_reason": role_reason, "effort_reason": effort_reason, "caps_reason": caps_reason, "conversation_reason": conversation_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": {"type": "string", "description": "Stop the call after this long without CLI output, such as 10m or 2h. Longer than the role's default time limit (15m for intern, 60m for junior and senior) needs caps_reason."}, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. A calls.mode set in the room or routing still wins."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "conversation": {"type": "boolean", "description": "Read-only call that keeps its chair for follow-up turns (#249). Alone it opens a conversation on the new job; with continue naming a job it sends the next turn to that job's open conversation, which must be read-only; at its round-trip limit it needs conversation_reason when the conversation's on_limit is ask, and a cancel limit ends the conversation."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "worker": {"type": "string", "description": "For Claude and Codex calls: the worker folder (instructions, permissions, MCP servers, skills) the agent runs with, by name. Looked up in the room's .roomia/workers, then in workers of roomia's config folder; default is used when omitted. Refused before any spend when unknown. Takes effect once the account's worker login is signed in; the job's worker field says what was used."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "access": {"type": "object", "description": "Required for a junior or senior call (the role it ends up with, the default included), optional for intern. Declared file access for the job: workspace paths (a trailing / marks a folder) the job may edit, move or rename, or only read. At most 200 entries across the three lists; a path in both move and edit counts as move, and edits of Cargo.lock, crates/NOTES.md, docs/themes.md or a mod.rs are recorded as shared.", "properties": {"edit": {"type": "array", "items": string}, "move": {"type": "array", "items": string}, "read": {"type": "array", "items": string}}}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}, "full_estimate": {"type": "boolean", "description": "Include the full multi-line cost_estimate text in the reply; by default only a one-line cost_summary is returned."}}),
         &["task"],
     );
     vec![
@@ -1110,7 +1118,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_result",
-            "Read a finished job's reply, usage, and cost comparison. Use full for the complete reply and diagnostics. Use note to explain an overrun.",
+            "Read a finished job's reply, usage, and cost comparison. Before a writing job lands, gives its reply and diff marked provisional (not tested). Use full for the complete reply and diagnostics. Use note to explain an overrun.",
             json!({"id": job, "note": string, "full": {"type": "boolean", "default": false}}),
             &["id"],
         ),
@@ -1200,7 +1208,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         }),
         tool(
             "route",
-            "Preview which agent would take a task without calling any; use call_agent to actually delegate. Each ranked agent carries a defaults object: the account's call_defaults model and effort, the agent's default and highest role, and that role's token and time budget.",
+            "Preview which agent would take a task without calling any; use call_agent to actually delegate. Each ranked agent carries a defaults object: the model and effort a call gets by default, the agent's default and highest role, and that role's token and time budget.",
             json!({"task": string, "tier": tier, "kind": kind, "session_hours": session, "reason": reason}),
             &["task"],
         ),
@@ -1368,7 +1376,7 @@ fn call_tool(
     if !matches!(name, "readmail" | "job_cancel")
         && env::var_os("ROOMIA_ROLE").is_none()
         && env::var("ROOMIA_MAIL_GATE").as_deref() != Ok("off")
-        && leader_mail::has_unread(room.path())
+        && leader_mail::gates_calls(room.path())
     {
         let mail = leader_mail::read_text(room.path())?;
         return Ok(Value::String(format!(
@@ -1709,6 +1717,15 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
                 .context("from_saved must be a job ID")
         })
         .transpose()?;
+    let worker = args
+        .get("worker")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .context("worker must be a worker folder name")
+        })
+        .transpose()?;
     if !dry_run
         && let (Some(name), Some(role)) = (name.filter(|name| *name != "auto"), role.as_deref())
     {
@@ -1832,6 +1849,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             continuation,
             conversation,
             from_saved,
+            worker,
             plan,
             paths,
             access,

@@ -13,10 +13,11 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, FocusHandle, Font, HighlightStyle, Hsla,
-    IntoElement, ListHorizontalSizingBehavior, ObjectFit, ParentElement, Render, ScrollStrategy,
-    SharedString, Styled, StyledImage, StyledText, Task, UniformListScrollHandle, Window, canvas,
-    div, img, point, prelude::*, px, relative, uniform_list,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Font, HighlightStyle, Hsla,
+    ImageCache, ImageCacheError, ImageCacheItem, IntoElement, ListHorizontalSizingBehavior,
+    ObjectFit, ParentElement, Render, RenderImage, Resource, ScrollStrategy, SharedString, Styled,
+    StyledImage, StyledText, Task, UniformListScrollHandle, Window, canvas, div, img, point,
+    prelude::*, px, relative, uniform_list,
 };
 use roomia_core::{
     attribution::{Attributor, JobFactsCache, Origin},
@@ -207,7 +208,7 @@ use crate::{
         highlight::{Token, TokenClass, class_color},
         open_external::{self, ProcessSpawner, Spawner},
         project::{Action, BlameState, Key, OpenFile, ProjectTab},
-        project_file::{self, FileData, GoTo, GoToKey, Limits, Loaded},
+        project_file::{self, FileData, GoTo, GoToKey, ImageSlot, Limits, Loaded},
         project_issues::ProjectSub,
         project_tree::{self, Change, PathIndex},
     },
@@ -336,6 +337,45 @@ struct BlameWork {
 impl Drop for BlameWork {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+/// The image cache of one open image file. An `img` without a cache leaves the decoded image in
+/// GPUI's asset system and its tiles in the atlas until the app ends; releasing this entity frees
+/// both.
+#[derive(Default)]
+struct OpenImageCache(Option<ImageCacheItem>);
+
+impl OpenImageCache {
+    fn new(cx: &mut App) -> Entity<Self> {
+        let cache = cx.new(|_| Self::default());
+        cx.observe_release(&cache, |cache, cx| {
+            if let Some(Ok(image)) = cache.0.take().and_then(|item| item.get()) {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
+        cache
+    }
+
+    /// Size of the decoded frames; `None` while loading and after a failed load.
+    fn decoded_bytes(&self) -> Option<u64> {
+        let image = self.0.as_ref()?.get()?.ok()?;
+        let frames = (0..image.frame_count()).filter_map(|frame| image.as_bytes(frame));
+        Some(frames.map(|bytes| bytes.len() as u64).sum())
+    }
+}
+
+impl ImageCache for OpenImageCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        self.0
+            .get_or_insert_with(|| ImageCacheItem::new(resource, cx))
+            .use_image(window)
     }
 }
 
@@ -489,8 +529,8 @@ pub(super) struct ProjectView {
     pub(super) issues: ProjectIssues,
     /// The open text file's lines; `None` for the listing and for files without text.
     data: Option<FileData>,
-    /// The real path of the open image.
-    image: Option<PathBuf>,
+    /// The open image and what GPUI holds for it; dropping the cache releases that.
+    image: ImageSlot<Entity<OpenImageCache>>,
     image_size: Option<(u32, u32)>,
     file_scroll: UniformListScrollHandle,
     tokens: TokenWindow,
@@ -525,7 +565,7 @@ impl ProjectView {
             issues: ProjectIssues::new(cx),
             theme,
             data: None,
-            image: None,
+            image: ImageSlot::default(),
             image_size: None,
             file_scroll: UniformListScrollHandle::new(),
             tokens: TokenWindow::default(),
@@ -598,6 +638,8 @@ impl ProjectView {
         if !shown || self.sub != ProjectSub::Files {
             // Dropping the task stops its timer and prevents an in-flight read from publishing.
             self.watch = None;
+            // An image off screen holds no decoded copy; the next draw loads it again.
+            self.image.release();
         } else {
             self.start_watch(cx);
         }
@@ -613,6 +655,19 @@ impl ProjectView {
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
+    }
+
+    /// What the Project tab holds, for the memory log.
+    pub(super) fn sizes(&self, cx: &App) -> [(&'static str, u64); 3] {
+        let image = self
+            .image
+            .cache()
+            .and_then(|cache| cache.read(cx).decoded_bytes());
+        [
+            ("images_shown", u64::from(image.is_some())),
+            ("images_shown_bytes", image.unwrap_or(0)),
+            ("blame_commits", self.attribution.len() as u64),
+        ]
     }
 
     pub(super) fn summary(&self) -> String {
@@ -638,26 +693,40 @@ impl ProjectView {
                 .await;
             let mut previous = None;
             loop {
-                let Ok(dir) = this.read_with(cx, |view, _| view.listing.dir().to_owned()) else {
+                let Ok((dir, image, limits)) = this.read_with(cx, |view, _| {
+                    let image = view.image.file().and(view.listing.file());
+                    (
+                        view.listing.dir().to_owned(),
+                        image.map(|file| file.path().to_owned()),
+                        view.limits,
+                    )
+                }) else {
                     break;
                 };
-                let (stamp, read) = cx
+                let (stamp, read, image) = cx
                     .background_spawn({
                         let root = root.clone();
                         let git = git.clone();
                         async move {
+                            let image = image.map(|path| {
+                                let now = project_file::load(&root, &path, limits).ok();
+                                (path, now)
+                            });
                             let stamp = FolderStamp::read(&root, &dir, git.as_deref());
                             let changed = previous.as_ref().is_none_or(|(old_dir, old_stamp)| {
                                 stamp.changed_since(old_stamp, old_dir == &dir)
                             });
                             let read =
                                 changed.then(|| ProjectRead::load(&root, git.as_deref(), file_cap));
-                            ((dir, stamp), read)
+                            ((dir, stamp), read, image)
                         }
                     })
                     .await;
                 previous = (!read.as_ref().is_some_and(Result::is_err)).then_some(stamp);
                 let Ok(every) = this.update(cx, |view, cx| {
+                    if let Some((path, now)) = image {
+                        view.image_checked(&path, now, cx);
+                    }
                     if let Some(read) = read
                         && !matches!((&view.read, &read), (Some(Err(old)), Err(new)) if old == new)
                     {
@@ -683,6 +752,38 @@ impl ProjectView {
                 cx.background_executor().timer(every).await;
             }
         })
+    }
+
+    /// The poll's look at the open image file (`None`: it is gone). A new version is loaded in
+    /// place of the old one; a removed file keeps its place, so it shows again when it is back.
+    fn image_checked(&mut self, path: &str, now: Option<Loaded>, cx: &mut Context<Self>) {
+        // Another file may have been opened while this one was read.
+        if self.listing.file().map(OpenFile::path) != Some(path) || self.image.file().is_none() {
+            return;
+        }
+        match now {
+            Some(Loaded {
+                open,
+                image: Some(image),
+                image_size,
+                ..
+            }) => {
+                if self.image.file() == Some(&image) && !self.listing.removed() {
+                    return;
+                }
+                self.image.set(Some(image));
+                self.image_size = image_size;
+                self.listing.file_changed(open);
+            }
+            _ => {
+                if self.listing.removed() {
+                    return;
+                }
+                self.image.release();
+                self.listing.set_file_exists(false);
+            }
+        }
+        cx.notify();
     }
 
     fn list_row_height(&self) -> f32 {
@@ -749,7 +850,7 @@ impl ProjectView {
     /// Frees what the open file held once the state no longer has it open.
     fn drop_file(&mut self) {
         self.data = None;
-        self.image = None;
+        self.image.set(None);
         self.image_size = None;
         self.tokens = TokenWindow::default();
         self.goto = None;
@@ -791,7 +892,7 @@ impl ProjectView {
         self.listing.show_file(loaded.open);
         self.preview = ProjectPreview::default();
         self.data = loaded.data;
-        self.image = loaded.image;
+        self.image.set(loaded.image);
         self.image_size = loaded.image_size;
         self.file_scroll = UniformListScrollHandle::new();
         if self.listing.blame_on() {
@@ -1061,7 +1162,10 @@ impl ProjectView {
         self.issues.sync(root, sub == ProjectSub::Issues, cx);
         match sub {
             ProjectSub::Files => self.start_watch(cx),
-            ProjectSub::Issues => self.watch = None,
+            ProjectSub::Issues => {
+                self.watch = None;
+                self.image.release();
+            }
         }
         cx.notify();
     }
@@ -1799,6 +1903,7 @@ impl ProjectView {
                             .into_any_element()
                     }
                 };
+                let drawn = self.image.draw(|| OpenImageCache::new(cx));
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1808,8 +1913,9 @@ impl ProjectView {
                     .justify_center()
                     .p(px(s.pad))
                     .bg(hsla(c.canvas_dot))
-                    .children(self.image.clone().map(|image| {
-                        img(image)
+                    .children(drawn.map(|(path, cache)| {
+                        img(path.to_path_buf())
+                            .image_cache(cache)
                             .object_fit(ObjectFit::Contain)
                             .w_full()
                             .h_full()
@@ -1854,7 +1960,7 @@ impl Render for ProjectView {
                 .child(issues);
         }
         let file = self.listing.file().cloned();
-        if file.is_none() && (self.data.is_some() || self.image.is_some()) {
+        if file.is_none() && (self.data.is_some() || self.image.file().is_some()) {
             self.drop_file();
         }
         let file_view = file.as_ref().map(|file| {
@@ -1996,8 +2102,8 @@ impl Render for ProjectView {
     }
 }
 
-// Cheap signals for the listing. Watching individual file contents and refreshing an open file
-// will use the same active tab lifecycle.
+// Cheap signals for the listing. An open image is checked on the same tick; refreshing an open
+// text file will use the same active tab lifecycle.
 struct FolderStamp {
     workspace: [Option<SystemTime>; 2],
     folder: [Option<SystemTime>; 2],

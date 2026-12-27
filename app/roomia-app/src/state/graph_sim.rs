@@ -1203,7 +1203,6 @@ impl SimRunner {
         frame.awake
     }
 
-    #[cfg(test)]
     pub fn awake(&self) -> bool {
         self.lock().awake
     }

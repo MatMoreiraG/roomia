@@ -12,7 +12,7 @@ use roomia_core::{
         PresetOverrides, RoomPolicy, Runner, check_call_default, effort_above_default,
         model_verdict, timeout_above_role_limit,
     },
-    instances::{self, Instance},
+    instances::{self, Instance, LoginCheck},
     jobs::{self, Conversation, Jobs, ReviewWork, Submission},
     merge_queue,
     prompt_checks::asks_to_run_tests,
@@ -24,13 +24,18 @@ use roomia_core::{
         AboveDefault, AboveModes, ApprovalTimeout, CallDefault, Settings as GeneralSettings,
         SettingsFile,
     },
+    worker_folders::{self, WorkerCall},
     workspace::{self, LeftoverState},
 };
 use serde_json::{Value, json};
 
 use crate::{
-    Agent, choices::Choices, instances::InstanceLogin, manual, mcp::check_quota, providers,
-    route_task,
+    Agent,
+    choices::Choices,
+    instances::{InstanceLogin, refresh_accounts, refresh_quotas},
+    manual,
+    mcp::check_quota,
+    providers, route_task,
 };
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits and Anthropic's terms bar bypassing protective measures.";
@@ -277,6 +282,8 @@ pub struct Options {
     /// Read-only call that keeps its chair for follow-up turns (#249): with `continue` naming
     /// a job it is one turn of that job's open conversation, without it the call opens one.
     pub conversation: bool,
+    /// The worker folder a Claude or Codex call runs with (#330); `None` is `default`.
+    pub worker: Option<String>,
     /// Additional warnings from the caller (such as calling the leader's own account) attached to
     /// the job and its receipt.
     pub extra_warnings: Vec<String>,
@@ -344,6 +351,7 @@ impl DryRun {
                 "effort": attempt.config.effort.map(Effort::name),
                 "read_only": attempt.config.read_only,
                 "fallback_only_on_limit": attempt.limit_only,
+                "worker": attempt.config.worker.as_ref().and_then(WorkerCall::record),
             })).collect::<Vec<_>>(),
             "warnings": warnings,
             "note": "Dry run: no job was created, no agent ran and no quota was spent.",
@@ -520,6 +528,7 @@ impl Attempt {
             "limit_only": self.limit_only,
             "model_warning": self.model_warning,
             "model_row": self.config.model_row,
+            "worker": self.config.worker,
         })
     }
 
@@ -579,6 +588,7 @@ impl Attempt {
                     .unwrap_or_default(),
                 from_saved: value["from_saved"].as_str().map(str::to_owned),
                 model_row: serde_json::from_value(value["model_row"].clone())?,
+                worker: serde_json::from_value(value["worker"].clone())?,
                 ..Config::default()
             },
         })
@@ -681,6 +691,7 @@ fn apply_preset(
 pub fn choose_model_row(
     config: &mut Config,
     instance: &Instance,
+    settings: &Settings,
     requested: Option<&str>,
     auto: bool,
     call_defaults: &std::collections::BTreeMap<String, roomia_core::settings::CallDefault>,
@@ -688,10 +699,9 @@ pub fn choose_model_row(
     if instance.adapter() != Agent::Opencode {
         return None;
     }
-    let default = [instance.account_name(), instance.name()]
-        .into_iter()
-        .filter_map(|name| call_defaults.get(name))
-        .find(|entry| !entry.rows().is_empty())?;
+    let default = settings
+        .call_default(instance.name(), instance.account_name(), call_defaults)
+        .filter(|entry| !entry.rows().is_empty())?;
     let Some(row) = opencode::preferred_row(config, default.rows(), Utc::now()) else {
         if requested.is_none() {
             config.model = None;
@@ -736,8 +746,8 @@ pub fn config(
     call_defaults: &std::collections::BTreeMap<String, roomia_core::settings::CallDefault>,
 ) -> (Config, Mode) {
     let model = options.model.clone().or_else(|| {
-        call_defaults
-            .get(account)
+        settings
+            .call_default(agent, account, call_defaults)
             .and_then(|entry| entry.model.clone())
             .or_else(|| {
                 settings
@@ -745,11 +755,7 @@ pub fn config(
                     .map(str::to_owned)
             })
     });
-    let default_effort = call_defaults
-        .get(account)
-        .and_then(|entry| entry.effort.as_deref())
-        .and_then(|value| value.parse::<Effort>().ok())
-        .or_else(|| settings.effort(agent));
+    let default_effort = settings.default_effort(agent, account, call_defaults);
     let (timeout, hard_timeout, mode) = settings.call_limits(agent, policy);
     let mut sessions = settings.call_sessions(agent, policy);
     if let Some(continuation) = &options.continuation {
@@ -815,6 +821,10 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         // With `continue` naming a job this is a follow-up turn on its open conversation: the
         // agent re-runs on the same job record, so no new attempts, role or model choice.
         if let Some(Continue::Job(selector)) = options.continuation.clone() {
+            ensure!(
+                options.worker.is_none(),
+                "a conversation keeps the worker folder it started with; drop worker"
+            );
             if options.dry_run {
                 return cx.jobs.conversation_turn_check(&selector);
             }
@@ -841,7 +851,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     }
     let mut dry = options.dry_run.then(DryRun::default);
     // An invalid continuation still leaves a named target whose policy we can preview.
-    let agents = match choose_agents(&cx, name, &mut options) {
+    let mut agents = match choose_agents(&cx, name, &mut options) {
         Err(error) if name != "auto" && matches!(options.continuation, Some(Continue::Job(_))) => {
             let Some(dry) = dry.as_mut() else {
                 return Err(error);
@@ -851,6 +861,13 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         }
         result => result?,
     };
+    if cx.auto && options.worker.is_some() {
+        agents.retain(|agent| worker_folders::supports(agent.adapter().name()));
+        ensure!(
+            !agents.is_empty(),
+            "worker folders are for Claude and Codex, and neither can take this call"
+        );
+    }
     if options.conversation
         && let Some(primary) = agents.first()
     {
@@ -1356,9 +1373,25 @@ fn plan_attempts(
             call_defaults,
         );
         instance.configure(&mut config);
+        match worker_folders::for_call(
+            instance.adapter(),
+            &config,
+            room,
+            cx.roles.trusted,
+            options.worker.as_deref(),
+            LoginCheck::UseCache,
+        ) {
+            Ok(worker) => config.worker = worker,
+            Err(_) if index != 0 => continue,
+            Err(error) => match dry.as_mut() {
+                Some(dry) => dry.refuse(&error),
+                None => return Err(error),
+            },
+        }
         let mut default = choose_model_row(
             &mut config,
             instance,
+            settings,
             options.model.as_deref(),
             auto,
             call_defaults,
@@ -2252,6 +2285,10 @@ fn start_job(
             shell_undeclared: shell.shell_undeclared.clone(),
         },
         conversation,
+        // A called agent that delegates blocks itself, not the leader.
+        leader_waits: options.interactive
+            && !background
+            && std::env::var_os("ROOMIA_ROLE").is_none(),
     };
     let result = if background || detached {
         // A sync call through the door is submit + wait: the job outlives a caller that dies
@@ -2466,10 +2503,11 @@ fn approve_at_ask(
     )?;
     if !options.mcp {
         eprintln!(
-            "{} is at its quota ask level ({}). Waiting up to {} s for approval in the Roomia app.",
+            "{} is at its quota ask level ({}). Waiting up to {} s for approval. {}",
             instance.name(),
             ask.details,
-            call_approval::WAIT.num_seconds()
+            call_approval::WAIT.num_seconds(),
+            answer_hint(room, &request)
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
@@ -2477,6 +2515,17 @@ fn approve_at_ask(
         Some(refused) => Err(refused.into()),
         None => Ok(true),
     }
+}
+
+/// Where the user answers a filed request, printed while its call waits. The command names the
+/// room, because a room without jobs yet is not in the registry `roomia approvals` reads.
+fn answer_hint(room: &Room, request: &call_approval::Request) -> String {
+    format!(
+        "The user answers in the Roomia app, or in another terminal with `roomia --room {} \
+         approvals approve {id}` (or `deny {id}`).",
+        crate::shell_quote(&room.path().to_string_lossy()),
+        id = request.id
+    )
 }
 
 struct ReasonedCard<'a> {
@@ -2534,7 +2583,7 @@ fn approve_reasoned_card(
         },
     )?;
     if !options.mcp {
-        eprintln!("{}", card.waiting_note);
+        eprintln!("{} {}", card.waiting_note, answer_hint(room, &request));
     }
     let state = call_approval::wait(room.path(), &request)?;
     match call_approval::refusal(&request, state, timeout) {
@@ -2586,7 +2635,7 @@ fn approve_role(
             ),
             waiting_note: format!(
                 "{agent} asks for role {role}, above its highest role {ceiling}. Waiting up to {wait_secs} s for \
-                 approval in the Roomia app."
+                 approval."
             ),
             detail,
         },
@@ -2637,7 +2686,7 @@ fn approve_effort(
             ),
             waiting_note: format!(
                 "{agent} asks for effort {requested}, above its default effort {default}. Waiting up to \
-                 {wait_secs} s for approval in the Roomia app."
+                 {wait_secs} s for approval."
             ),
         },
     )
@@ -2688,7 +2737,7 @@ fn approve_caps(
             ),
             waiting_note: format!(
                 "{agent} asks for timeout {requested}, above the {role} role's default time limit {limit}. Waiting up to \
-                 {wait_secs} s for approval in the Roomia app."
+                 {wait_secs} s for approval."
             ),
         },
     )
@@ -2737,7 +2786,7 @@ fn approve_conversation_limit(
             ),
             waiting_note: format!(
                 "{agent} asks for turn {turn}, past its conversation limit of {limit} round trips. Waiting up to \
-                 {wait_secs} s for approval in the Roomia app."
+                 {wait_secs} s for approval."
             ),
         },
     )
@@ -2792,11 +2841,12 @@ fn approve_call_default(
     )?;
     if !options.mcp {
         eprintln!(
-            "{} overrides {}'s call_defaults ({detail}). Waiting up to {} s for approval in the \
-             Roomia app ({unanswered}).",
+            "{} overrides {}'s call_defaults ({detail}). Waiting up to {} s for approval \
+             ({unanswered}). {}",
             instance.name(),
             instance.account_name(),
-            wait.num_seconds()
+            wait.num_seconds(),
+            answer_hint(room, &request)
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
@@ -2943,12 +2993,9 @@ pub fn remove_worktree(room: &Room, id: &str, yes: bool) -> Result<()> {
 pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
     let jobs = Jobs::new(room);
     let (id, pending) = jobs.begin_merge_retry(room, id)?;
-    let outcome = merge_queue::process(room, &jobs, &id, pending);
-    if outcome.state != merge_queue::MergeState::WaitingForReview {
-        jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
-    }
+    let outcome = merge_queue::land(room, &jobs, &id, pending);
     crate::plan::advance(room, &id);
-    Ok(json!({"id": id, "merge": outcome}))
+    Ok(json!({"id": id, "merge": outcome?}))
 }
 
 /// `merge_close` / `roomia merge close`: close a parked or blocked job as accepted, with a reason.
@@ -3001,17 +3048,14 @@ pub fn send_back_review(room: &Room, id: &str, note: &str) -> Result<Value> {
 }
 
 /// `job_salvage` / `roomia merge salvage` (comms C12): land what a job that died mid-work left
-/// in its kept checkout, through the same gate and merge queue as a finished job. To let the
+/// in its kept checkout, through the same merge queue as a finished job. To let the
 /// agent finish instead, call it again with `continue` set to the job ID.
 pub fn salvage(room: &Room, id: &str) -> Result<Value> {
     let jobs = Jobs::new(room);
     let (id, pending) = jobs.begin_salvage(room, id)?;
-    let outcome = merge_queue::process(room, &jobs, &id, pending);
-    if outcome.state != merge_queue::MergeState::WaitingForReview {
-        jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
-    }
+    let outcome = merge_queue::land(room, &jobs, &id, pending);
     crate::plan::advance(room, &id);
-    Ok(json!({"id": id, "salvaged": true, "merge": outcome}))
+    Ok(json!({"id": id, "salvaged": true, "merge": outcome?}))
 }
 
 /// Runs the job, or the review decision its record holds, then lets its plan start the task
@@ -3077,6 +3121,89 @@ fn skip_failed_services(
     {}
 }
 
+/// A job can wait for a chair longer than a quota reading stays usable. When a cap cannot be
+/// verified, refresh the account as `roomia quota --refresh` does. An account already at its cap
+/// is left alone. Returns whether a refresh ran so the caller re-reads the quota; the cap check
+/// that follows still refuses a reading that stayed stale.
+fn refresh_unverified_quota(
+    room: &Room,
+    settings: &Settings,
+    instance: &Instance,
+    quota: &Quota,
+) -> bool {
+    let now = Utc::now();
+    if quota.check_reported_caps(Default::default(), now).is_err()
+        || quota.check_caps(Default::default(), now).is_ok()
+    {
+        return false;
+    }
+    let workspace = room.workspace();
+    let selected = std::slice::from_ref(instance);
+    if let Err(error) = refresh_quotas(room.path(), &workspace, settings, selected) {
+        eprintln!("warning: quota refresh failed: {error:#}");
+    }
+    for line in refresh_accounts(room.path(), &workspace, settings, selected, false, false) {
+        eprintln!("quota refresh: {line}");
+    }
+    true
+}
+
+/// The runner's quota check just before an attempt starts, after any wait for a chair.
+fn dispatch_quota(
+    room: &Room,
+    settings: &Settings,
+    instance: &Instance,
+    config: &Config,
+    mcp: bool,
+    auto: bool,
+) -> Result<()> {
+    let agent = instance.adapter();
+    if mcp && auto && agent != Agent::Opencode {
+        let budgets = Budgets::load(Some(room.path()));
+        let read = || {
+            instance
+                .quota(room.path(), settings, &budgets)
+                .for_model(config.model.as_deref())
+        };
+        let mut quota = read();
+        if refresh_unverified_quota(room, settings, instance, &quota) {
+            quota = read();
+        }
+        quota.check_limits().and_then(|()| check_quota(&quota))
+    } else if !auto {
+        // A queued explicit job can wait while quota fills: recheck before it starts.
+        let budgets = Budgets::load(Some(room.path()));
+        let read = || {
+            let mut quota = instance
+                .quota_for_call(
+                    room.path(),
+                    settings,
+                    &budgets,
+                    roomia_core::view::Mode::Refresh,
+                    config.model.as_deref(),
+                )
+                .for_model(config.model.as_deref());
+            if ignores_limit(config) {
+                quota.lift_limit();
+            }
+            quota
+        };
+        let mut quota = read();
+        if !ignores_limit(config) && refresh_unverified_quota(room, settings, instance, &quota) {
+            quota = read();
+        }
+        quota.check_limits().and_then(|()| {
+            if mcp {
+                check_quota(&quota)
+            } else {
+                quota.check_limited()
+            }
+        })
+    } else {
+        Ok(())
+    }
+}
+
 fn execute(
     room: &Room,
     task: &str,
@@ -3133,35 +3260,7 @@ fn execute(
             jobs::check_cancelled()?;
         }
         let chair = Jobs::new(room).attempt(id, agent.name(), &config)?;
-        let available = if mcp && auto && agent != Agent::Opencode {
-            let quota = instance
-                .quota(room.path(), &settings, &Budgets::load(Some(room.path())))
-                .for_model(config.model.as_deref());
-            quota.check_limits().and_then(|()| check_quota(&quota))
-        } else if !auto {
-            // A queued explicit job can wait while quota fills: recheck before it starts.
-            let mut quota = instance
-                .quota_for_call(
-                    room.path(),
-                    &settings,
-                    &Budgets::load(Some(room.path())),
-                    roomia_core::view::Mode::Refresh,
-                    config.model.as_deref(),
-                )
-                .for_model(config.model.as_deref());
-            if ignores_limit(&config) {
-                quota.lift_limit();
-            }
-            quota.check_limits().and_then(|()| {
-                if mcp {
-                    check_quota(&quota)
-                } else {
-                    quota.check_limited()
-                }
-            })
-        } else {
-            Ok(())
-        };
+        let available = dispatch_quota(room, &settings, &instance, &config, mcp, auto);
         let (result, retry_safe) = match available {
             Ok(()) => {
                 instance.bind_login(&mut config)?;
@@ -4243,6 +4342,119 @@ reply_lines = 6
             auto: false,
             tier: Tier::Light,
         })
+    }
+
+    /// #338: a reading that went stale while the job was queued is refreshed before the cap
+    /// applies, and a failed refresh still refuses.
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_job_refreshes_a_stale_reading_before_the_cap() {
+        crate::with_test_home(
+            "calls::tests::a_queued_job_refreshes_a_stale_reading_before_the_cap",
+            |home| {
+                use std::os::unix::fs::PermissionsExt;
+
+                let config_root = home.join(".config/roomia");
+                fs::create_dir_all(&config_root).unwrap();
+                fs::write(
+                    config_root.join("budgets.toml"),
+                    "[codex]\nweekly_cap = 100\n",
+                )
+                .unwrap();
+                let room = Room::init(home.join("room")).unwrap();
+                let settings = Settings::load(room.path()).unwrap();
+                let instance = Instance::resolve(&room, &settings, "codex").unwrap();
+                let mut config = Config::default();
+                instance.configure(&mut config);
+                let reset = (Utc::now() + chrono::TimeDelta::days(2)).timestamp();
+                roomia_core::quota::cache_codex_rates(
+                    home,
+                    None,
+                    &json!({"secondary": {"used_percent": 20, "resets_at": reset}}),
+                    Utc::now() - chrono::TimeDelta::minutes(45),
+                )
+                .unwrap();
+                // The fixture's PATH is the test home.
+                let codex = |script: String| {
+                    let path = home.join("codex");
+                    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                };
+                let check = || dispatch_quota(&room, &settings, &instance, &config, true, false);
+
+                codex("exit 1".into());
+                let error = check().unwrap_err().to_string();
+                assert!(
+                    error.contains("cannot verify cap 100") && error.contains("is stale"),
+                    "{error}"
+                );
+
+                let reply = json!({"id": 2, "result": {"rateLimits": {
+                    "secondary": {"usedPercent": 30, "resetsAt": reset},
+                }}});
+                codex(format!(
+                    "read -r a; read -r b; read -r c\nprintf '%s\\n' '{reply}'"
+                ));
+                check().unwrap();
+            },
+        );
+    }
+
+    /// #353: dispatch_quota refreshes only on paths that check the reading, so CLI auto calls and
+    /// limit-ignoring calls do not trigger a paid Claude quota refresh.
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_quota_skips_refresh_when_no_cap_is_checked() {
+        crate::with_test_home(
+            "calls::tests::dispatch_quota_skips_refresh_when_no_cap_is_checked",
+            |home| {
+                use std::os::unix::fs::PermissionsExt;
+
+                let config_root = home.join(".config/roomia");
+                fs::create_dir_all(&config_root).unwrap();
+                fs::write(
+                    config_root.join("budgets.toml"),
+                    "[claude]\nweekly_cap = 100\n",
+                )
+                .unwrap();
+                let room = Room::init(home.join("room")).unwrap();
+                let settings = Settings::load(room.path()).unwrap();
+                let instance = Instance::resolve(&room, &settings, "claude").unwrap();
+                let mut config = Config::default();
+                instance.configure(&mut config);
+                let marker = home.join("claude-called");
+                let claude = home.join("claude");
+                fs::write(
+                    &claude,
+                    "#!/bin/sh\nprintf called > \"$HOME/claude-called\"\nexit 1\n",
+                )
+                .unwrap();
+                fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+                dispatch_quota(&room, &settings, &instance, &config, false, true).unwrap();
+                assert!(!marker.exists(), "CLI auto call triggered a quota refresh");
+
+                let mut ignored = config.clone();
+                ignored.model_row = Some(roomia_core::adapter::ModelRow {
+                    row: 1,
+                    rows: 1,
+                    all_unavailable: true,
+                });
+                assert!(
+                    dispatch_quota(&room, &settings, &instance, &ignored, false, false).is_err()
+                );
+                assert!(
+                    !marker.exists(),
+                    "ignores_limit call triggered a quota refresh"
+                );
+
+                let error = dispatch_quota(&room, &settings, &instance, &config, true, true)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("cannot verify cap 100"), "{error}");
+                assert!(marker.exists(), "MCP auto call did not trigger refresh");
+            },
+        );
     }
 
     #[test]

@@ -3,16 +3,17 @@
 //! - `intern` reads the workspace and writes its own report under `deliverables/`; no edits
 //!   elsewhere, no shell.
 //! - `junior` also edits files in its own disposable copy; no shell, so it
-//!   runs no tests (the check gate and the merge queue do).
+//!   runs no tests (the merge queue does).
 //! - `senior` is a junior with a shell: it builds and tests inside its copy.
 //!
 //! No called role commits, pushes or lands: roomia commits the job's diff, the merge queue tests
-//! and lands it, and the leader reviews. The leader is not one of these roles and keeps the
-//! user's own CLI permissions.
+//! and lands it, and the leader reviews a job that left what it declared (`[merge] review`). The
+//! leader is not one of these roles and keeps the user's own CLI permissions.
 //!
 //! Each agent has one setting, its highest role (`role` in routing.toml, the ceiling). A call may
 //! ask for a role above it: the leader's call waits while the user approves or denies it in the
-//! app ([`crate::call_approval`]), and nothing else answers. A denial refuses the
+//! app or with `roomia approvals` in their own terminal ([`crate::call_approval`]), and nothing
+//! else answers. A denial refuses the
 //! call and no answer follows the `approvals.role` setting (`deny` by default); roomia never
 //! picks another role or agent in its place. In a folder that is not trusted,
 //! routing.toml cannot raise an agent's ceiling above its built-in one, but the user can still
@@ -61,13 +62,15 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # max_parallel_gates = 2  # gates running at once, including the integration checkout; at least 1
 # gate_test_threads = 2  # unset by default; sets RUST_TEST_THREADS and CARGO_BUILD_JOBS for gate commands when not already set
 # sandbox_tests = true  # unavailable sandbox means unverified
+# skip_docs_tests = false  # true: a change of only Markdown and docs/ pages lands without tests
+# batch = false  # true: test up to four queued jobs in one run and land them as one merge commit
 # [tests]
 # command = ""  # root command; empty and no folders means accepted, unverified
 # always = []  # folders always tested, e.g. ["."]
 # env = {}  # extra environment for tests
 # [tests.folders]  # folder (relative to the workspace) -> command
 # "crates/roomia-core" = "cargo test -p roomia-core"
-# [check]  # run the [tests] commands in each job checkout before the job finishes
+# [check]  # resume the agent when the [tests] commands fail in the merge queue
 # enabled = false
 # max_resumes = 2  # fix rounds: the agent's session resumed with the failure digest
 # stop_without_progress = true  # stop when a fix round leaves the same failures
@@ -373,7 +376,8 @@ impl Assignment {
     /// Reads `role`, and the keys older files used instead. Before #98 `roles` locked an agent to
     /// a list, and `role = "auto"` let a call pick up to `max_role` (else `default_role`). The
     /// highest role each of those allowed without asking is the ceiling now. `lock_role` is read
-    /// and dropped: a role above the ceiling is always the user's call, in the app.
+    /// and dropped: a role above the ceiling is always the user's call, in the app or with
+    /// `roomia approvals` in their own terminal.
     pub(crate) fn take(table: &mut toml::Table) -> Result<Self> {
         let role: Option<String> = field(table, "role")?;
         let default_role: Option<String> = field(table, "default_role")?;
@@ -467,7 +471,7 @@ pub(crate) struct Resolved {
 pub struct Grant {
     pub role: Role,
     /// The agent's highest role, when the call asks for more: the user approves the call in the
-    /// app before it starts.
+    /// app or with `roomia approvals` in their own terminal before it starts.
     pub above: Option<Role>,
 }
 
@@ -561,7 +565,8 @@ pub struct AgentRoles {
     pub default_role: String,
     /// Roles a call gets without asking, lowest first.
     pub allowed_roles: Vec<String>,
-    /// Roles a call may ask for; each waits for the user's approval in the app.
+    /// Roles a call may ask for; each waits for the user's approval in the app or with
+    /// `roomia approvals` in their own terminal.
     pub approval_roles: Vec<String>,
     /// Roles turned off in this room for every agent.
     pub disabled_roles: Vec<String>,
@@ -725,7 +730,7 @@ impl Policy {
 
     /// The role a call gets: the one it asks for, else the agent's default. A role above the
     /// agent's highest one comes back with `above` set: the call starts only once the user
-    /// approved it in the app.
+    /// approved it in the app or with `roomia approvals` in their own terminal.
     pub(crate) fn grant(
         &self,
         agent: &str,
@@ -744,8 +749,9 @@ impl Policy {
         })
     }
 
-    /// The role a call runs with. `approved` says the user approved, in the app, a role above
-    /// the agent's highest one for this call.
+    /// The role a call runs with. `approved` says the user approved, in the app or with
+    /// `roomia approvals` in their own terminal, a role above the agent's highest one for this
+    /// call.
     pub(crate) fn resolve(
         &self,
         room: &Room,
@@ -760,7 +766,7 @@ impl Policy {
             ensure!(
                 approved,
                 "{agent}: role {} is above its highest role, {ceiling}, and the user did not \
-                 approve it in the Roomia app; this call is refused",
+                 approve it in the Roomia app or with `roomia approvals`; this call is refused",
                 grant.role
             );
         }
@@ -1095,8 +1101,8 @@ mod tests {
         assert_eq!(ignored, ["opencode.role"]);
         let lowered = assignment("role = 'intern'")?;
         assert_eq!(policy.agent("codex", &lowered)?.max_role, "intern");
-        // routing.toml cannot raise the ceiling here, so the call goes to the app like any other
-        // call above it.
+        // routing.toml cannot raise the ceiling here, so the call needs approval in the app or
+        // via `roomia approvals` like any other call above it.
         assert_eq!(
             policy.grant("opencode", "opencode", &raised, Some("senior"))?,
             Grant {

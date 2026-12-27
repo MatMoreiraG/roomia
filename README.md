@@ -20,7 +20,7 @@ You talk to one leader. It hands work to the plans you already pay for, and you 
 
 ### How delegation works
 
-1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot, agy or Devin. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`). A Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin.
+1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot, agy or Devin. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`). A Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin. An OpenCode leader gets a private server of its own, see [How mail wakes an OpenCode leader](#how-mail-wakes-an-opencode-leader).
 2. The leader starts by reading the room: `room_status`, the board, the minutes and a handoff if the last leader left one.
 3. For a goal with several parts, the leader proposes a plan (`roomia plan propose`). A plan is a list of tasks with separate file paths, so the tasks can run at the same time without touching each other.
 4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, and a reason. A junior or senior call must also declare the files it may edit, move or only read (MCP `access`, CLI `--edit`, `--move`, `--read`), or it is refused before any spend; intern calls need none. A call that belongs to a plan can link it (`"plan": {"id": "PLAN_ID", "task": 1}`); the link is optional. `plan_dispatch` starts every ready task of a plan with its saved prompt.
@@ -28,6 +28,18 @@ You talk to one leader. It hands work to the plans you already pay for, and you 
 6. The call returns at once. The job runs in the background in a free chair, and the leader keeps working or keeps talking to you. When the job ends, the leader reads the result, runs the checks it trusts and tells you what happened.
 
 roomia drives each tool through its official CLI (`claude -p`, `codex exec`, `copilot -p`, `opencode run`, `agent -p`, `devin -p`) with your own login. It does not call model APIs and it does not read the CLIs' credential files.
+
+### How mail wakes an OpenCode leader
+
+When a job ends, its mail has to start a new turn in the leader. For an OpenCode leader roomia starts one private `opencode serve` on a free loopback port and connects the OpenCode TUI to it. The desktop app then posts a short "mail is waiting" message to that leader's own session. A wake starts a turn in the leader, so it uses its model like any other prompt; opening the leader does not.
+
+- The server has a random password. It stays in memory and in the environment of the server, the TUI and `roomia lead`. roomia never writes it to disk, a log, the command line or the leader's record, and never reads OpenCode's stored logins.
+- A new leader gets a session id that roomia picks, and a resumed one keeps its id. roomia never guesses the newest session.
+- The server ends with the leader: when you close or switch it, when it exits, and also when the app or `roomia lead` dies.
+- The pane shows `wake pending` until the session is known, and `wake failed` with the reason when a wake could not be delivered.
+- If the server cannot start, OpenCode starts as before and the pane shows `wake unavailable` with the reason. The same happens when you pass OpenCode's own `--continue`, `--server` or `--standalone`, since roomia then does not know the session or the server. Use `roomia lead opencode --resume ID` to continue a session.
+
+The automatic wake needs the desktop app. In a plain terminal the leader still waits with `roomia mail await`. This was checked with OpenCode 2.5.0; `curl` has to be installed.
 
 ### Your credits, your call
 
@@ -62,10 +74,10 @@ The hard stop is enforced while a job runs only for agents whose CLIs report tok
 The second question is whether a cheap model gets to run commands on your machine. Every agent roomia calls gets one of three roles, lowest first:
 
 - `intern` reads the workspace and writes its own report under `deliverables/`. It edits nothing else and has no shell.
-- `junior` can also edit files in its own disposable copy of the repository. It has no shell, so it runs no tests. The check gate and the merge queue run them.
+- `junior` can also edit files in its own disposable copy of the repository. It has no shell, so it runs no tests. The merge queue runs them.
 - `senior` is a junior with a shell. It builds and tests inside its copy.
 
-No called role commits, pushes or lands anything. roomia commits the job's diff, the merge queue tests it and lands it, and the leader reviews it.
+No called role commits, pushes or lands anything. roomia commits the job's diff, and the merge queue tests it and lands it. The leader reviews a job first only when it left what it declared: see [Tested before it lands](#tested-before-it-lands).
 
 Each agent has one setting, its highest role (`role` in `routing.toml`). The defaults:
 
@@ -108,22 +120,26 @@ The Project tab of the desktop app does that lookup for you. It shows the reposi
 
 ### Tested before it lands
 
-Two things test a job, and they can run one after the other.
+The merge queue tests every job on the commit that would land. There is one queue per workspace, first in, first out. When the first jobs in it, up to four, come from the same room and merge cleanly together, they share one test run and land as one merge commit, `Merge roomia chair jobs <id> and <id>`, with each job's own commit inside. If that run fails, none of them lands that way. When the output points to one job, the others are tested again without it, and then that job by itself: it only fails if its own run fails. When the output points to no single job, the batch is cut in half and each half is tested. If one of the jobs is cancelled, or the branch moves during the run, each is tested on its own.
 
-The check gate is off until you set `enabled = true` under `[check]` in `room.toml`. When an agent finishes, roomia runs the `[tests]` commands for the folders the job touched, inside the job's own checkout and outside the agent's sandbox.
+Before the queue, a job waits for leader review only when it left what it declared: it changed or left behind a file outside its declared paths, declared none, ran a shell command outside `expected_shell`, or had a shell whose commands roomia cannot tell (`shell_free`, or an agent whose commands it does not see). A job that already has a review stays in review. The job result and `job_status` say why in `review_reason`. Under `[merge]` in `room.toml`, `review = "always"` holds every job that changed something and `review = "none"` holds none, except a job whose starting work never landed (see below).
 
-1. A failing command gets a second run, so one flaky failure does not count.
-2. If it fails twice, roomia resumes the same agent session with a short digest: the test names and the first lines of each error. Then it checks again.
-3. It stops and returns the job blocked, with the digest, when the agent cannot resume a session, when a round leaves exactly the same failures, after `max_resumes` rounds (default 2), or when the job runs past its token budget.
+Jobs with their own checkout do not wait for each other when they declare the same files; a conflict at merge time follows `[merge] on_conflict`. A job that writes your checkout instead (worktrees off or unavailable, or a role limited to `deliverables/`) still waits for, and holds back, other jobs on its files.
 
-`roomia check` runs the same check by hand and prints the digest.
-
-Then the merge queue. There is one queue per workspace, first in, first out.
+A new job whose declared files were changed by a job that is in leader review or in the merge queue starts from your branch plus that job's commit. `job_status` lists such commits as `parents`. The new job lands only after they did: until then it waits outside the queue and its phase says why. If the earlier job lands with other contents, roomia applies the new job's own change on top of what landed. If the earlier job ends without landing (rejected, cancelled, dismissed, closed or failed), roomia applies the new job's change to your branch without that work, and the leader always reviews it. A change that does not apply ends blocked, with its worktree and commit untouched.
 
 1. The job's sealed head joins the queue and waits until it is first.
-2. roomia builds the merge commit in an integration checkout and runs the tests there. If the check gate already passed on exactly that commit, it is not tested again.
+2. roomia builds the merge commit in an integration checkout and runs the `[tests]` commands for the folders the job touched there. A change of only Markdown and `docs/` pages is tested too, unless you set `skip_docs_tests = true` under `[merge]`. A folder's `cargo test` that the root `cargo test --workspace` already runs is left out, and the result names it and says why.
 3. Your branch is fast-forwarded only when the tests pass and the branch has not moved since the candidate was built. If it moved, the job is retested, up to `max_retests` times (default 2), then parked.
 4. A job that conflicts or fails keeps its worktree, so you or the leader can look at it. `[merge] on_conflict` says who handles a conflict: the leader (`ask_leader`, the default), the same agent, or a resolver agent you name. `roomia merge retry ID` tries again.
+
+With `enabled = true` under `[check]` in `room.toml` (off by default), the agent gets to fix its own failures.
+
+1. A failing command gets a second run, so one flaky failure does not count.
+2. If it fails twice, the job leaves the queue and roomia resumes the same agent session with a short digest: the test names and the first lines of each error. Then the job joins the queue again. The jobs behind it do not wait.
+3. It stops and returns the job blocked, with the digest, when the agent cannot resume a session, when a round leaves exactly the same failures, after `max_resumes` rounds (default 2), or when the rounds run past their token budget.
+
+`roomia check` runs the same commands by hand and prints the digest.
 
 ## Different AIs, same memory
 
@@ -204,7 +220,7 @@ Linux first, and early. On Windows, use the installer script instead ([INSTALL.m
 2. Install the system packages. These are the names CI installs on Linux:
 
    ```bash
-   sudo apt-get install -y git bubblewrap curl build-essential libsecret-tools xdg-dbus-proxy
+   sudo apt-get install -y git bubblewrap curl build-essential xdg-dbus-proxy
    ```
 
    For the desktop app, also install its development libraries, the list CI uses:
@@ -253,7 +269,7 @@ Safer to trust, because someone checks. The leader reads each result, the tests 
 
 Not tied to one session, because the state lives in plain files. Minutes, a board, deliverables, a cost log, the vault. Any agent starts by reading them, including a new leader after you switch.
 
-Limits are respected, not dodged. roomia drives the official CLIs with your own logins. It does not call model APIs and it never reads your credentials.
+Limits are respected, not dodged. roomia drives the official CLIs with your own logins. It does not call model APIs and it never reads the CLIs' credential files.
 
 ## What a job looks like
 
@@ -395,13 +411,13 @@ What enforces this, and how strongly:
 
 roomia never stores or copies the logins your agents' CLIs manage. Your logins stay wherever each CLI keeps them. To use a saved CLI login, roomia only stores the path to the account's folder.
 
-On Linux the sandbox hides `/run` and your session bus, which would let an agent start programs outside it (`systemd-run --user`) or reach Docker. Two CLIs keep their login in the desktop keyring, which sits on that bus. For Copilot, roomia reads its token from the keyring (service `copilot-cli`, with `secret-tool`) just before the call and hands it over as `COPILOT_GITHUB_TOKEN`, so every program Copilot runs in that call can see it. agy has no other way to log in with your plan, so it gets a bus that reaches only the keyring, through `xdg-dbus-proxy`. Copilot falls back to it when roomia finds no single token (several logins, or a locked keyring). On that bus the agent can read, add and overwrite any item in your keyring, not only its own login (overwriting can break the app that owns the item, or plant the token roomia hands Copilot next), and can make your desktop ask for the keyring password. It can't delete items, lock the keyring or reach any other service on the bus. Your keyring may hold other logins, such as the key Chrome uses for its saved passwords. Saving needs a default keyring collection: with none, agy can't save a refreshed login.
+On Linux the sandbox hides `/run` and your session bus, which would let an agent start programs outside it (`systemd-run --user`) or reach Docker. Two CLIs, Copilot and agy, keep their login in the desktop keyring, which sits on that bus. roomia never reads it: each of them gets a bus that reaches only the keyring, through `xdg-dbus-proxy`, and fetches its own login there. Where you have a session bus and `xdg-dbus-proxy` is missing, calls to agy are refused, and Copilot runs without the keyring, with a warning. On that bus the agent, and every program it runs in that call, can read, add and overwrite any item in your keyring, not only its own login (overwriting can break the app that owns the item, or change the login a later call uses), and can make your desktop ask for the keyring password. It can't delete items, lock the keyring or reach any other service on the bus. Your keyring may hold other logins, such as the key Chrome uses for its saved passwords. Saving needs a default keyring collection: with none, agy can't save a refreshed login.
 
 By default, `[sandbox] home` in `room.toml` is `hide-secrets`. It hides common secret paths and every configured account folder except the one the job uses, so a job sees only its own account's folder. See "Safety" for the sandbox settings.
 
 ## More than one account
 
-If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, runs the CLI's own login with your subscription and registers the name. roomia never asks for, reads or keeps a token or API key. An account added earlier with a pasted token or key stops working until you run `roomia account login NAME`, which signs it in with the CLI's own login and deletes the old saved file without reading it. To use Anthropic's API with a key, use it through OpenCode. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
+If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, runs the CLI's own login with your subscription and registers the name. That login is the only way to add an account: roomia has no place to enter a token or API key. An account set up earlier with a saved token or key keeps working. For that account only, roomia still reads the saved file (`.roomia-secret` in the account's folder) at each call and hands the value to its CLI. `roomia account login NAME` switches it to the CLI's own login; the file stays where it is and roomia no longer reads it. To use Anthropic's API with a new key, use it through OpenCode. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
 
 If an account hits its limit, roomia does not retry on another account of the same service. Set `failover = true` under `[accounts]` in `room.toml` to allow it; roomia then shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Sharing accounts is against the terms of most providers. Extra accounts work for Claude and Codex. Antigravity has one account for now. The CLI keeps a single login per system user, in `~/.gemini/antigravity-cli` and the system keyring, with no profile flag or config folder variable. To use two Gemini accounts today, run the second under another Linux user or inside a container (distrobox or Docker) with its own login, and use it by hand; roomia has no setting to start the CLI that way yet.
 

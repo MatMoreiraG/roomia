@@ -674,8 +674,11 @@ impl FromStr for LandWhenDirty {
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
     None,
+    /// Review a job only when it left the files or shell commands it declared.
     #[default]
     Leader,
+    /// Review every job that changed something.
+    Always,
 }
 
 impl FromStr for ReviewMode {
@@ -685,7 +688,8 @@ impl FromStr for ReviewMode {
         match value {
             "none" => Ok(Self::None),
             "leader" => Ok(Self::Leader),
-            _ => bail!("review must be none or leader"),
+            "always" => Ok(Self::Always),
+            _ => bail!("review must be none, leader or always"),
         }
     }
 }
@@ -702,6 +706,14 @@ pub struct MergePolicy {
     pub excerpt_lines: usize,
     pub land_when_dirty: LandWhenDirty,
     pub sandbox_tests: bool,
+    /// `[merge] skip_docs_tests`: a change of documentation only lands without tests (#359).
+    /// Off, it is tested like any other change.
+    #[serde(default)]
+    pub skip_docs_tests: bool,
+    /// `[merge] batch`: queued jobs that fit together are tested once and land as one merge commit
+    /// (#350). Off, every job merges alone.
+    #[serde(default)]
+    pub batch: bool,
     /// `[merge] max_parallel_gates`: most gates that run at once, counting the integration
     /// checkout (issue 245). At least 1.
     #[serde(default = "default_max_parallel_gates")]
@@ -728,6 +740,8 @@ impl Default for MergePolicy {
             excerpt_lines: 40,
             land_when_dirty: LandWhenDirty::IfDisjoint,
             sandbox_tests: true,
+            skip_docs_tests: false,
+            batch: false,
             max_parallel_gates: default_max_parallel_gates(),
             gate_test_threads: None,
         }
@@ -748,6 +762,8 @@ impl MergePolicy {
         policy.land_when_dirty =
             parsed(table, "land_when_dirty")?.unwrap_or(policy.land_when_dirty);
         policy.sandbox_tests = field(table, "sandbox_tests")?.unwrap_or(policy.sandbox_tests);
+        policy.skip_docs_tests = field(table, "skip_docs_tests")?.unwrap_or(policy.skip_docs_tests);
+        policy.batch = field(table, "batch")?.unwrap_or(policy.batch);
         policy.max_parallel_gates =
             field(table, "max_parallel_gates")?.unwrap_or(policy.max_parallel_gates);
         ensure!(
@@ -793,12 +809,12 @@ impl TestPolicy {
     }
 }
 
-/// `[check]`: the gate that runs the `[tests]` commands in a job's checkout when its agent
-/// finishes (issue 88). The commands come from `[tests]`; this table only holds the switch and
-/// the limits of the fix rounds.
+/// `[check]`: what follows when the `[tests]` commands fail in the merge queue (issues 88 and
+/// 350). The commands come from `[tests]` and always run there; this table only holds the switch
+/// and the limits of the fix rounds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckPolicy {
-    /// Off unless room.toml turns it on: the check builds and tests in every job checkout.
+    /// Off unless room.toml turns it on: a fix round spends the agent's tokens.
     pub enabled: bool,
     /// Fix rounds (resumes of the agent's session) after the check fails twice in a row.
     pub max_resumes: usize,
@@ -877,6 +893,7 @@ impl AdmissionPolicy {
             dir: room.join("admission"),
             policy: self.policy.clone(),
             max_parallel: self.max_parallel,
+            yields: false,
         })
     }
 }
@@ -1145,6 +1162,8 @@ impl RoomPolicy {
         policy.leader.card_read_minutes = field(&mut leader, "card_read_minutes")
             .context("[leader]")?
             .unwrap_or(policy.leader.card_read_minutes);
+        // Read by the app (`settings::room_leader_view`); checked here with the other keys.
+        parsed::<crate::settings::LeaderViewMode>(&mut leader, "view").context("[leader]")?;
         known_fields(&leader, "leader")?;
         Ok(policy)
     }
@@ -1833,6 +1852,13 @@ hide = [
         assert_eq!(policy.merge.excerpt_lines, 40);
         assert_eq!(policy.merge.land_when_dirty, LandWhenDirty::IfDisjoint);
         assert!(policy.merge.sandbox_tests);
+        assert!(!policy.merge.batch);
+        assert!(!policy.merge.skip_docs_tests);
+        assert!(
+            RoomPolicy::parse("[merge]\nskip_docs_tests = true")?
+                .merge
+                .skip_docs_tests
+        );
         assert_eq!(policy.tests.command, "");
         assert!(policy.tests.always.is_empty());
         assert!(policy.tests.env.is_empty());
@@ -1922,7 +1948,15 @@ hide = [
                 .review,
             ReviewMode::Leader
         );
-        assert!(error("[merge]\nreview = 'owner'").contains("review must be none or leader"));
+        assert!(
+            error("[merge]\nreview = 'owner'").contains("review must be none, leader or always")
+        );
+        assert_eq!(
+            RoomPolicy::parse("[merge]\nreview = 'always'")?
+                .merge
+                .review,
+            ReviewMode::Always
+        );
         for (value, expected) in [
             ("ask_leader", OnConflict::AskLeader),
             ("same_agent", OnConflict::SameAgent),
@@ -1974,6 +2008,7 @@ max_retests = 5
 excerpt_lines = 12
 land_when_dirty = "never"
 sandbox_tests = false
+batch = true
 gate_test_threads = 2
 [tests]
 command = "cargo test --workspace"
@@ -1991,6 +2026,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
         assert_eq!(policy.merge.excerpt_lines, 12);
         assert_eq!(policy.merge.land_when_dirty, LandWhenDirty::Never);
         assert!(!policy.merge.sandbox_tests);
+        assert!(policy.merge.batch);
         assert_eq!(policy.merge.gate_test_threads, Some(2));
         assert!(error("[merge]\ngate_test_threads = 0").contains("gate_test_threads"));
         assert_eq!(policy.tests.command, "cargo test --workspace");

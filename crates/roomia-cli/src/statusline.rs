@@ -294,6 +294,39 @@ fn conversation_text(conversation: Option<&Conversation>) -> Option<String> {
     })
 }
 
+/// Where a job's work is, when the status word does not say it (#350).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// The agent stopped: reply and diff readable, not tested, not on the room branch.
+    Provisional,
+    /// A finished job whose work is on the room branch.
+    Landed,
+}
+
+impl Stage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Provisional => "provisional",
+            Self::Landed => "landed",
+        }
+    }
+}
+
+/// The colour of a job with a provisional result, apart from running (75) and queued (243).
+const PROVISIONAL: u16 = 80;
+
+/// Core decides both when it reads the record. A job closed as accepted, or one that changed
+/// nothing, has no stage: nothing of it landed.
+fn stage(job: &JobSummary) -> Option<Stage> {
+    if job.provisional {
+        Some(Stage::Provisional)
+    } else if job.landed {
+        Some(Stage::Landed)
+    } else {
+        None
+    }
+}
+
 fn render(
     rooms: Vec<Room>,
     settings: &Settings,
@@ -323,6 +356,7 @@ fn render(
         visible_jobs(&mut room.jobs, history, now, room.config);
         let settings = room.settings.as_ref().unwrap_or(settings);
         entries.extend(room.jobs.iter().map(|job| {
+            let stage = stage(job);
             let color = match job.status {
                 Status::Queued | Status::Waiting | Status::Review => 243,
                 Status::Running | Status::Handoff | Status::Merging => {
@@ -338,6 +372,12 @@ fn render(
                 // C13: roomia stopped the job at a limit, saved its work and waits for the
                 // leader's answer; neither a failure nor a refusal before work.
                 Status::StoppedAtLimit => STOPPED_AT_LIMIT,
+            };
+            // An overdue job keeps its warning colour.
+            let color = if stage == Some(Stage::Provisional) && color != 214 {
+                PROVISIONAL
+            } else {
+                color
             };
             // A failure keeps its run time and adds how long ago it failed: `41s (5s)`.
             let failed_for = job
@@ -386,6 +426,9 @@ fn render(
                 && let Some(role) = job.role.as_deref()
             {
                 text.push_str(&format!(" ({role})"));
+            }
+            if let Some(stage) = stage {
+                text.push_str(&format!(" ({})", stage.label()));
             }
             if let Some(phase) = job.phase() {
                 text.push_str(&format!(" ({phase})"));
@@ -452,6 +495,107 @@ mod tests {
             Some(&project),
         )?;
         assert_eq!(room_name(room.path()), "room");
+        Ok(())
+    }
+
+    #[test]
+    fn provisional_and_landed_jobs_read_apart() -> anyhow::Result<()> {
+        let room = tempfile::tempdir()?;
+        let jobs = room.path().join("jobs");
+        fs::create_dir(&jobs)?;
+        let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
+        let provisional = json!({"at": now, "base": "a", "commit": "b"});
+        let write = |id: &str, chair: usize, status: &str, extra: Value| -> anyhow::Result<()> {
+            let mut job = json!({
+                "id": id, "chair": chair, "agent": "codex", "status": status,
+                "started": now - TimeDelta::seconds(30),
+                "finished": (status == "done").then_some(now - TimeDelta::seconds(10)),
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                job[key] = value.clone();
+            }
+            fs::write(jobs.join(format!("{id}.json")), serde_json::to_vec(&job)?)?;
+            Ok(())
+        };
+        // The merge queue stops the clock at 5s, so the job is not overdue.
+        write(
+            "waits",
+            1,
+            "merging",
+            json!({"provisional": provisional, "merge_started": now - TimeDelta::seconds(25)}),
+        )?;
+        write(
+            "lands",
+            2,
+            "done",
+            json!({
+                "provisional": provisional,
+                "merge": {"state": "accepted", "from": "a", "to": "c"},
+            }),
+        )?;
+        let config = Config {
+            text_icons: true,
+            ..Config::default()
+        };
+        let line = |no_color| {
+            render(
+                vec![own_room(room.path())],
+                &Settings::default(),
+                None,
+                now,
+                config.clone(),
+                no_color,
+            )
+        };
+        assert_eq!(line(true), "cx #1M 5s (provisional) · cx #2F 20s (landed)");
+        assert!(line(false).contains(&format!("\x1b[38;5;{PROVISIONAL}mcx\x1b[0m")));
+        let stage_of = |id: &str| {
+            statusline_jobs(room.path())
+                .iter()
+                .find(|job| job.id == id)
+                .and_then(stage)
+        };
+        for (status, extra, expected) in [
+            (
+                "running",
+                json!({"provisional": provisional}),
+                Some(Stage::Provisional),
+            ),
+            (
+                "running",
+                json!({"provisional": provisional, "stopping": true}),
+                None,
+            ),
+            ("running", json!({}), None),
+            ("running", json!({"provisional": null}), None),
+            ("blocked", json!({"provisional": provisional}), None),
+            ("queued", json!({"provisional": provisional}), None),
+        ] {
+            write("waits", 1, status, extra.clone())?;
+            assert_eq!(stage_of("waits"), expected, "{status} {extra}");
+        }
+        for (merge, expected) in [
+            (
+                json!({"state": "accepted_unverified", "from": "a", "to": "c"}),
+                Some(Stage::Landed),
+            ),
+            (
+                json!({
+                    "state": "landed_outside",
+                    "outside": {"commit": "c", "commit_known": true},
+                }),
+                Some(Stage::Landed),
+            ),
+            // `roomia merge close` and the no-change dismissal: accepted, but nothing landed.
+            (json!({"state": "accepted", "reason": "no changes"}), None),
+            // A job that changed nothing.
+            (json!({"state": "accepted", "from": "a", "to": "a"}), None),
+            (json!({"state": "cancelled"}), None),
+        ] {
+            write("lands", 2, "done", json!({"merge": merge}))?;
+            assert_eq!(stage_of("lands"), expected, "{merge}");
+        }
+        assert!(!line(true).contains("landed"), "{}", line(true));
         Ok(())
     }
 
@@ -527,9 +671,10 @@ mod tests {
                 no_color,
             )
         };
+        // The queued job was queued 2 s ago: its wait is not elapsed time (#349).
         assert_eq!(
             line(true),
-            "cx #1 10s · gm #2 1m14s · cx Q 2s · cl #6F 2m08s · +2"
+            "cx #1 10s · gm #2 1m14s · cx Q 0s · cl #6F 2m08s · +2"
         );
         let ansi = line(false);
         for (color, text) in [

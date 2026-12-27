@@ -31,6 +31,24 @@ has windows) and merging their errors. `limit_for(window)` finds the limit that 
 narrows multi-family windows (agy's `5 h Claude` and `5 h Gemini`) to the family of the named
 model, falling back to the tightest (lowest remaining) family when the model is unknown.
 
+## The Codex reader and worker logins
+
+Codex writes its quota readings into its session files. Calls with a worker login save theirs in that
+login folder, so the reader looks at the account's own `sessions` folder and at the worker login's,
+and the newest reading wins. See [worker-folders](worker-folders.md).
+
+## The Devin reader
+
+Devin shows `/usage` only in its interactive screen, so `devin` runs on a pseudo-terminal. It loads
+project configuration from the folder it starts in, so it never starts in a workspace. It starts in
+`devin-quota-cwd` under roomia's cache folder, which must be a real folder (not a link) and gets
+private permissions. Nothing in it is deleted: before a run, a non-empty folder is renamed to
+`devin-quota-cwd-old-<id>` beside it and a new one is made. `refresh_devin` and
+`refresh_devin_forced` still take a workspace argument, but do not use it.
+
+If the screen mentions trust, roomia types nothing and the read fails with the folder path. The
+user can run `devin` in that folder to decide. roomia passes no flag that skips the trust check.
+
 ## The order of the main check
 
 `check_gate(forecast, now)` is the entry point, and it runs in this order:

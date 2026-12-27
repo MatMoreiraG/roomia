@@ -166,6 +166,19 @@ mod words {
     pub fn wake_pending() -> &'static str {
         t("center.wake_pending", "wake pending")
     }
+    pub fn wake_failed() -> &'static str {
+        t("center.wake_failed", "wake failed")
+    }
+    pub fn wake_unavailable() -> &'static str {
+        t("center.wake_unavailable", "wake unavailable")
+    }
+    pub fn wake_failed_tip(reason: &str) -> String {
+        t(
+            "center.wake_failed_tip",
+            "Mail is waiting and the leader could not be woken: {reason}",
+        )
+        .replace("{reason}", reason)
+    }
     pub fn leader_exit(exit: &str) -> String {
         t("center.leader_exit", "leader {exit}").replace("{exit}", exit)
     }
@@ -183,6 +196,15 @@ mod words {
     }
     pub fn reading_room() -> &'static str {
         t("center.reading_room", "Reading the room...")
+    }
+    pub fn room_unreadable() -> &'static str {
+        t("center.room_unreadable", "Could not read the room:")
+    }
+    pub fn restart_if_updated() -> &'static str {
+        t(
+            "center.restart_if_updated",
+            "If Roomia was just updated, restart the app.",
+        )
     }
     pub fn ending_session() -> &'static str {
         t("center.ending_session", "Ending session…")
@@ -506,6 +528,11 @@ impl Center {
         matches!(self.details.get(room), Some(Details::Ready(_)))
     }
 
+    /// The details last kept for a pane's room.
+    pub(super) fn last_details(&self, room: &Path) -> Option<&Details> {
+        self.details.get(room)
+    }
+
     pub(super) fn set_details(
         &mut self,
         room: &Path,
@@ -518,10 +545,7 @@ impl Center {
         {
             return DetailsChange::None;
         }
-        let details = match details {
-            Ok(details) => Details::Ready(Box::new(details)),
-            Err(error) => Details::Failed(error),
-        };
+        let details = Details::after_read(self.details.get(room), details);
         let change = self
             .details
             .get(room)
@@ -824,7 +848,9 @@ impl RoomiaApp {
                             if let Some(pane) = this.leaders.get_mut(&room) {
                                 pane.wake_generation = None;
                                 pane.wake_pending = false;
+                                pane.wake_unavailable = None;
                             }
+                            this.wake.set_opencode(&room, None);
                             this.center.close_prompt = None;
                             this.close_pane(&room, window, cx);
                         }
@@ -875,7 +901,7 @@ impl RoomiaApp {
         self.select_room(room, tab, cx);
     }
 
-    fn pane_details(&self, room: &Path) -> Option<&Details> {
+    pub(super) fn pane_details(&self, room: &Path) -> Option<&Details> {
         if self.shell.selected() == Some(room) {
             let details = self.shell.details();
             if details == Some(&Details::Loading) {
@@ -949,9 +975,42 @@ impl RoomiaApp {
         });
     }
 
+    /// The rooms of the panes on screen; minimized ones are not.
+    pub(super) fn visible_pane_rooms(&self) -> Vec<PathBuf> {
+        self.center
+            .layout
+            .iter()
+            .flat_map(|layout| &layout.panes)
+            .map(|pane| pane.room.clone())
+            .collect()
+    }
+
+    /// The share of the region's width the pane of `room` has.
+    pub(super) fn pane_share(&self, room: &Path) -> f32 {
+        self.center
+            .layout
+            .as_ref()
+            .filter(|layout| layout.split == Split::Horizontal)
+            .and_then(|layout| {
+                let index = layout.panes.iter().position(|pane| pane.room == room)?;
+                layout.ratios.get(index).copied()
+            })
+            .unwrap_or(1.0)
+    }
+
     pub(super) fn focus_leader_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown_tab() == Tab::Leader && self.center.layout.is_none() {
             window.blur(cx);
+            return;
+        }
+        // The chat view draws no terminal, so keys must not reach the one behind it.
+        if self.shown_tab() == Tab::Leader
+            && self
+                .shell
+                .selected()
+                .is_some_and(|room| self.shows_leader_chat(room))
+        {
+            self.center.focus.focus(window, cx);
             return;
         }
         self.focus_selected_terminal(window, cx);
@@ -1784,7 +1843,7 @@ impl RoomiaApp {
         }
     }
 
-    fn pane_header_button(
+    pub(super) fn pane_header_button(
         &self,
         id: &'static str,
         label: &'static str,
@@ -1952,17 +2011,44 @@ impl RoomiaApp {
             .child(leader_control)
             .map(|el| {
                 if let Some(pane) = terminal.filter(|pane| pane.live()) {
-                    el.child(leader_status(&theme, pane.status.as_ref())).when(
-                        pane.wake_pending,
-                        |el| {
+                    el.child(leader_status(&theme, pane.status.as_ref()))
+                        .when(pane.wake_pending, |el| {
                             el.child(pill(
                                 &theme,
                                 words::wake_pending(),
                                 c.muted,
                                 c.muted.alpha(theme.opacity.pill_soft),
                             ))
-                        },
-                    )
+                        })
+                        .when_some(
+                            match (&pane.wake_unavailable, &pane.wake_failure) {
+                                (Some(reason), _) => {
+                                    Some((words::wake_unavailable(), reason.clone()))
+                                }
+                                (None, Some(reason)) => {
+                                    Some((words::wake_failed(), words::wake_failed_tip(reason)))
+                                }
+                                (None, None) => None,
+                            },
+                            |el, (label, tip)| {
+                                let id = format!("wake-failed-{}", selected.display());
+                                el.child(
+                                    pill(
+                                        &theme,
+                                        label,
+                                        c.bad,
+                                        c.bad.alpha(theme.opacity.pill_soft),
+                                    )
+                                    .id(SharedString::from(id))
+                                    .tooltip(wrapped_tip(
+                                        tip.into(),
+                                        theme.clone(),
+                                        self.fonts.ui.clone(),
+                                        s.chair_tooltip_width,
+                                    )),
+                                )
+                            },
+                        )
                 } else if elsewhere {
                     el.child(pill(
                         &theme,
@@ -2021,6 +2107,9 @@ impl RoomiaApp {
             .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
             .text_size(px(s.text_small))
             .child(head_content)
+            .when_some(terminal.map(|pane| pane.program.as_str()), |el, program| {
+                el.child(self.leader_view_button(selected, program, cx))
+            })
             .when(split, |el| {
                 el.child(
                     self.pane_header_button(
@@ -2070,12 +2159,9 @@ impl RoomiaApp {
             (None, None | Some(Details::Loading)) => note(&theme, words::reading_room())
                 .px(px(s.pad))
                 .into_any_element(),
-            (None, Some(Details::Failed(error))) => div()
-                .p(px(s.pad))
-                .text_size(px(s.text_label))
-                .text_color(hsla(c.bad))
-                .child(error.clone())
-                .into_any_element(),
+            (None, Some(Details::Failed(error))) => {
+                self.load_error_note(error).p(px(s.pad)).into_any_element()
+            }
             (None, Some(Details::Ready(details))) => {
                 self.room_body(details, split, cx).into_any_element()
             }
@@ -2572,6 +2658,9 @@ impl RoomiaApp {
                     .when(!split, |el| el.overflow_y_scroll())
                     .py(px(s.pad))
                     .pr(px(s.pad + s.tiny))
+                    .when_some(details.load_error.as_deref(), |el, error| {
+                        el.child(self.load_error_note(error).pb(px(s.pad_small)))
+                    })
                     .child(facts)
                     .when(!issues.is_empty(), |el| {
                         el.child(
@@ -2725,7 +2814,40 @@ impl RoomiaApp {
                         )
                         .into_any_element()
                 };
-                (meta, body, s.chair_tiles_height(tile_count, row_height))
+                let mut body_height = s.chair_tiles_height(tile_count, row_height);
+                let body = match details.load_error.as_deref() {
+                    Some(error) => {
+                        let error_height = s.free_chair_height() * 2.0;
+                        body_height += error_height;
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                self.load_error_note(error)
+                                    .id("chairs-load-error")
+                                    .flex_none()
+                                    .max_h(px(error_height))
+                                    .overflow_y_scroll(),
+                            )
+                            .child(body)
+                            .into_any_element()
+                    }
+                    None => body,
+                };
+                (meta, body, body_height)
+            }
+            Some(Details::Failed(error)) => {
+                let body_height = s.busy_chair_height() + s.free_chair_height();
+                let body = self
+                    .load_error_note(error)
+                    .id("chairs-load-error")
+                    .max_h(px(body_height))
+                    .overflow_y_scroll()
+                    .into_any_element();
+                (String::new(), body, body_height)
             }
             _ => {
                 let text = if room.is_some() {
@@ -2834,6 +2956,24 @@ impl RoomiaApp {
                 self.fonts.ui.clone(),
             ))
             .child(label)
+    }
+
+    /// Why the room cannot be read. The error names the file it came from.
+    fn load_error_note(&self, error: &str) -> Div {
+        let theme = &self.theme;
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .text_size(px(theme.sizes.text_label))
+            .text_color(hsla(theme.colors.bad))
+            .child(words::room_unreadable())
+            .child(error.to_owned())
+            .child(
+                div()
+                    .text_color(hsla(theme.colors.muted))
+                    .child(words::restart_if_updated()),
+            )
     }
 
     fn chairs_note(&self, text: &'static str) -> AnyElement {
@@ -3277,10 +3417,10 @@ fn leader_status(theme: &Theme, status: Option<&LeaderStatus>) -> Div {
                     .bg(hsla(c.line_soft))
                     .child(div().w(gpui::relative(fill)).h_full().bg(colour)),
             )
-            .child(
-                div()
-                    .text_color(colour)
-                    .child(format!("{}%", usage.percent)),
+            .children(
+                status
+                    .context_text()
+                    .map(|text| div().text_color(colour).child(text)),
             )
     });
     let five_hour = status.five_hour.map(|usage| {

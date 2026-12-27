@@ -79,10 +79,28 @@ impl RoomId {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// A directory as a device and inode. See `PartialEq` for how a saved one is compared.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DirectoryId {
     device: u64,
     inode: u64,
+}
+
+impl PartialEq for DirectoryId {
+    fn eq(&self, other: &Self) -> bool {
+        self.inode == other.inode
+            && (self.device == other.device
+                || (anonymous_device(self.device) && anonymous_device(other.device)))
+    }
+}
+
+impl Eq for DirectoryId {}
+
+/// Linux major 0: btrfs subvolumes and other filesystems without a block device of their own.
+/// The kernel hands these numbers out at mount time, so a saved one can differ after a reboot.
+/// The room marker and the inode still have to match.
+fn anonymous_device(device: u64) -> bool {
+    cfg!(target_os = "linux") && device & 0xffff_f000_000f_ff00 == 0
 }
 
 impl DirectoryId {
@@ -634,6 +652,17 @@ fn add_exclude_lines(exclude: &Path, rules: &[&str]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_new_anonymous_device_number_is_the_same_directory() {
+        let id = |device, inode| super::DirectoryId { device, inode };
+        assert_eq!(id(50, 7), id(49, 7));
+        assert_ne!(id(50, 7), id(49, 8));
+        // Device 8:1 is a disk partition.
+        assert_ne!(id(0x801, 7), id(0x802, 7));
+        assert_ne!(id(0x801, 7), id(49, 7));
+    }
     use super::*;
 
     fn exclude_lines(path: &Path) -> Vec<String> {

@@ -35,6 +35,7 @@ pub mod job_read;
 pub mod jobs;
 pub mod last_crash;
 pub mod leader;
+pub mod leader_chat;
 pub mod leader_status;
 pub mod line_input;
 pub mod login;
@@ -112,6 +113,29 @@ pub enum DetailsChange {
 }
 
 impl Details {
+    /// What to show after a read. A failed read keeps the last good state, with the error.
+    pub fn after_read(shown: Option<&Details>, read: Result<RoomDetails, String>) -> Details {
+        match (read, shown) {
+            (Ok(details), _) => Details::Ready(Box::new(details)),
+            (Err(error), Some(Details::Ready(last))) => {
+                let mut kept = last.clone();
+                kept.load_error = Some(error);
+                Details::Ready(kept)
+            }
+            (Err(error), _) => Details::Failed(error),
+        }
+    }
+
+    /// Why the latest read failed.
+    #[cfg(test)]
+    pub fn load_error(&self) -> Option<&str> {
+        match self {
+            Details::Loading => None,
+            Details::Ready(details) => details.load_error.as_deref(),
+            Details::Failed(error) => Some(error),
+        }
+    }
+
     /// What `new` changes in what is shown. The clock-tick fields of a ready room
     /// (`RoomDetails::same_state`) move on every read; alone they are a `Tick`, which repaints
     /// without the reload a real change brings.
@@ -283,8 +307,20 @@ impl Shell {
     pub fn quotas(&self) -> &[QuotaRow] {
         match self.details() {
             Some(Details::Ready(details)) => &details.quotas,
-            Some(Details::Loading) => &self.previous_quotas,
-            _ => &[],
+            Some(Details::Loading | Details::Failed(_)) => &self.previous_quotas,
+            None => &[],
+        }
+    }
+
+    /// Brings back the last good state of a room selected again, before a failed read is
+    /// applied to it, so that the failure does not replace it.
+    pub fn recall(&mut self, path: &Path, last: &Details) {
+        if self.selected.as_deref() == Some(path)
+            && self.details == Some(Details::Loading)
+            && matches!(last, Details::Ready(_))
+        {
+            self.details = Some(last.clone());
+            self.previous_quotas = Vec::new();
         }
     }
 
@@ -298,10 +334,7 @@ impl Shell {
         if self.selected.as_deref() != Some(path) {
             return DetailsChange::None;
         }
-        let details = match details {
-            Ok(details) => Details::Ready(Box::new(details)),
-            Err(error) => Details::Failed(error),
-        };
+        let details = Details::after_read(self.details.as_ref(), details);
         let change = self
             .details
             .as_ref()
@@ -309,7 +342,10 @@ impl Shell {
         if change == DetailsChange::None {
             return change;
         }
-        self.previous_quotas = Vec::new();
+        // A room that cannot be read keeps the account quotas already on screen.
+        if matches!(details, Details::Ready(_)) {
+            self.previous_quotas = Vec::new();
+        }
         self.details = Some(details);
         change
     }
@@ -319,6 +355,24 @@ impl Shell {
 #[cfg(test)]
 pub(crate) fn test_temp_dir() -> tempfile::TempDir {
     tempfile::tempdir().expect("temporary folder")
+}
+
+/// Writes an executable script for a test to run. A shell writes it: had this process opened it
+/// for writing, a child that another test's thread forked meanwhile would hold that handle until
+/// its own exec, and running the script would fail with "text file busy".
+#[cfg(all(test, unix))]
+pub(crate) fn write_test_script(path: &std::path::Path, script: &str) {
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            script,
+        ])
+        .arg(path)
+        .status()
+        .expect("/bin/sh runs");
+    assert!(status.success(), "could not write {}", path.display());
 }
 
 #[cfg(test)]
@@ -430,10 +484,45 @@ mod tests {
             shell.set_details(Path::new("/b"), Err("folder is gone".into())),
             DetailsChange::Changed
         );
+        let mut kept = details("/b");
+        kept.load_error = Some("folder is gone".into());
+        assert_eq!(shell.details(), Some(&Details::Ready(Box::new(kept))));
+    }
+
+    #[test]
+    fn a_failed_read_shows_the_error_and_keeps_the_last_good_state() {
+        let mut shell = Shell::default();
+        let path = Path::new("/a");
+        let error = || Err("reading /a/room.toml: unknown setting merge.new".to_owned());
+        let shown_error = |shell: &Shell| shell.details().and_then(Details::load_error).is_some();
+
+        // Never read: only the error.
+        shell.select(path);
+        assert_eq!(shell.set_details(path, error()), DetailsChange::Changed);
+        assert!(matches!(shell.details(), Some(Details::Failed(_))));
+        assert_eq!(shell.set_details(path, error()), DetailsChange::None);
+
+        // Read, then failing: the details stay, with the error, until a read succeeds.
+        shell.set_details(path, Ok(details("/a")));
+        assert!(!shown_error(&shell));
+        assert_eq!(shell.set_details(path, error()), DetailsChange::Changed);
+        assert!(matches!(shell.details(), Some(Details::Ready(_))));
+        assert!(shown_error(&shell));
+        assert_eq!(shell.set_details(path, error()), DetailsChange::None);
         assert_eq!(
-            shell.details(),
-            Some(&Details::Failed("folder is gone".into()))
+            shell.set_details(path, Ok(details("/a"))),
+            DetailsChange::Changed
         );
+        assert!(!shown_error(&shell));
+
+        // Selected again: the state kept for the room survives the failure.
+        let last = shell.details().unwrap().clone();
+        shell.select(Path::new("/b"));
+        shell.select(path);
+        shell.recall(path, &last);
+        shell.set_details(path, error());
+        assert!(matches!(shell.details(), Some(Details::Ready(_))));
+        assert!(shown_error(&shell));
     }
 
     #[test]

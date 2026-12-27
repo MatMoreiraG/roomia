@@ -22,7 +22,7 @@ use std::{
 
 use roomia_core::{
     adapter::capture,
-    events::Event,
+    events::{Event, Kind},
     jobs::{InboxPoll, Jobs},
     leader_mail, leader_switch,
     room::Room,
@@ -706,8 +706,15 @@ pub(crate) fn compose_notice(
             .collect::<Vec<_>>()
             .join(", ");
     }
-    let mut content = String::from("Background jobs finished:");
-    for event in ready {
+    let (early, ended): (Vec<&Event>, Vec<&Event>) = ready
+        .iter()
+        .copied()
+        .partition(|event| event.kind == Kind::Provisional);
+    let mut content = String::new();
+    if !ended.is_empty() {
+        content.push_str("Background jobs finished:");
+    }
+    for event in ended {
         content.push('\n');
         content.push_str(&event.line);
         if verbosity == NoticeVerbosity::Full
@@ -724,6 +731,16 @@ pub(crate) fn compose_notice(
             if !details.is_empty() {
                 content.push_str(&format!("\n  {}", details.join(", ")));
             }
+        }
+    }
+    if !early.is_empty() {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str("Agents stopped, jobs not finished yet:");
+        for event in early {
+            content.push('\n');
+            content.push_str(&event.line);
         }
     }
     // The mailbox message that carries these events: the leader runs readmail.
@@ -771,10 +788,10 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
                 .iter()
                 .filter(|event| {
                     event.seq > sent
-                        && event
-                            .job
-                            .as_deref()
-                            .is_some_and(|id| !jobs.actively_waited_on(id))
+                        && event.job.as_deref().is_some_and(|id| {
+                            // A wait for the finish says nothing when the agent stops.
+                            event.kind == Kind::Provisional || !jobs.actively_waited_on(id)
+                        })
                 })
                 .collect::<Vec<_>>();
             if !ready.is_empty() {
@@ -962,6 +979,30 @@ mod tests {
         assert_eq!(
             full,
             "Background jobs finished:\nj1 chair 1 (done): fix bug\n  diff: +12 -3, checks: 7 passed, 0 failed"
+        );
+
+        let early = Event {
+            seq: 2,
+            kind: Kind::Provisional,
+            job: Some("j2".into()),
+            status: Some("provisional".into()),
+            line: "j2 provisional, not tested: add docs".into(),
+            ..event.clone()
+        };
+        assert_eq!(
+            compose_notice(&jobs, room.path(), &[&early], NoticeVerbosity::Full),
+            "Agents stopped, jobs not finished yet:\nj2 provisional, not tested: add docs"
+        );
+        assert_eq!(
+            compose_notice(&jobs, room.path(), &[&early], NoticeVerbosity::Short),
+            "j2 provisional"
+        );
+        let both = [&early, &event];
+        assert_eq!(
+            compose_notice(&jobs, room.path(), &both, NoticeVerbosity::Normal),
+            format!(
+                "{normal}\nAgents stopped, jobs not finished yet:\nj2 provisional, not tested: add docs"
+            )
         );
         Ok(())
     }

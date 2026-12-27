@@ -433,7 +433,7 @@ fn room_refuses_to_start_and_lists_every_problem() -> Result<()> {
     let path = fixture.room().join("room.toml");
     let config = fs::read_to_string(&path)?;
     fs::write(&path, format!("{config}\n[calls]\ntimeot = \"5m\"\n"))?;
-    // `roomia worker` exists only on Linux.
+    // `roomia worker` runs backlog jobs only on Linux.
     let commands: &[&[&str]] = if cfg!(target_os = "linux") {
         &[&["mcp"], &["worker", "--once"]]
     } else {

@@ -12,6 +12,7 @@
 //! the user clicks Start, and the roomia commands behind Refresh and Cancel.
 
 mod crash;
+mod memory_log;
 mod state;
 mod theme;
 mod views;

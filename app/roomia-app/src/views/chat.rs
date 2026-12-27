@@ -304,8 +304,13 @@ pub(super) struct PreviewStore {
 }
 
 impl PreviewStore {
+    /// Chair previews kept, for the memory log.
+    pub(super) fn held(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Creates a `ChatState` seeded with the session-wide `hide_content` flag.
-    fn new_state(&self, room: &Path, job_id: &str, origin_tab: &str) -> ChatState {
+    pub(super) fn new_state(&self, room: &Path, job_id: &str, origin_tab: &str) -> ChatState {
         let mut state = ChatState::new(room, job_id, origin_tab);
         state.hide_content = self.hide_content;
         state
@@ -774,7 +779,21 @@ impl RoomiaApp {
         cx.notify();
     }
 
+    /// The session-wide "Hide content" switch: the chair chat, its previews and the leader chats.
+    pub(super) fn toggle_hide_content(&mut self) {
+        let hide = self.previews.toggle_hide_content();
+        if let Some(chat) = self.chat.as_mut() {
+            chat.state.hide_content = hide;
+        }
+        self.leader_chats.set_hide_content(hide);
+    }
+
     fn chat_event(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+        if event == ChatEvent::ToggleHideContent {
+            self.toggle_hide_content();
+            cx.notify();
+            return;
+        }
         let Some(chat) = self.chat.as_mut() else {
             return;
         };
@@ -786,11 +805,6 @@ impl RoomiaApp {
             ChatEvent::ScrollToBottom => {
                 chat.state.follow();
                 chat.scroll.scroll_to_bottom();
-                cx.notify();
-            }
-            ChatEvent::ToggleHideContent => {
-                let hide = self.previews.toggle_hide_content();
-                chat.state.hide_content = hide;
                 cx.notify();
             }
             ChatEvent::Scrolled => {
@@ -811,7 +825,7 @@ impl RoomiaApp {
                 let text = text::cancel_in_jobs_tab(&chat.state.job_id);
                 self.chat_toast(text, cx);
             }
-            ChatEvent::OpenDiff(_) => {}
+            ChatEvent::ToggleHideContent | ChatEvent::OpenDiff(_) => {}
         }
     }
 
@@ -873,6 +887,7 @@ impl RoomiaApp {
             fonts: &self.fonts,
             usable_width: width,
             agent_name: &chat.info.agent,
+            prompt_name: None,
             frame: self.motion_frame.clone(),
             emit,
         };

@@ -561,7 +561,7 @@ pub fn settings_key_sub_tab(key: &str) -> SubTab {
         || key.starts_with("close.")
         || matches!(
             key,
-            "language" | "profile.default" | "editor.command" | "project_editor"
+            "language" | "profile.default" | "editor.command" | "project_editor" | "leader.view"
         )
     {
         SubTab::AppAndRooms
@@ -4387,9 +4387,9 @@ mod tests {
     #[test]
     fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General: 52 rows, 26 of them advanced; `render.gpu` lives on Performance.
-        assert_eq!(every_general_row().len(), 52);
-        assert_eq!(general_rows(None).len(), 26);
+        // General: 53 rows, 26 of them advanced; `render.gpu` lives on Performance.
+        assert_eq!(every_general_row().len(), 53);
+        assert_eq!(general_rows(None).len(), 27);
         // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
         assert_eq!(APPEARANCE.len(), 18);
         assert_eq!(appearance_rows(None).len(), 16);
@@ -4409,7 +4409,7 @@ mod tests {
             })
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
-        assert_eq!(room.rows.len(), 55);
+        assert_eq!(room.rows.len(), 57);
         // 151 before the effort dropdown, which claude and codex now show without the key.
         // 316 = 8 accounts * (3 call_defaults rows + 4 above_default rows + routing rows);
         // approved_models is advanced.

@@ -2671,13 +2671,12 @@ fn route_lists_the_defaults_a_call_to_each_agent_would_get() -> Result<()> {
     assert_eq!(route["ranked"][0]["agent"], "codex");
     let defaults = &route["ranked"][0]["defaults"];
     assert!(defaults.is_object(), "{defaults}");
-    assert_eq!(defaults["model"], "gpt-6.3-astra");
+    assert_eq!(route["ranked"][0]["model"], "gpt-6.3-astra");
     assert_eq!(defaults["effort"], "high");
-    assert!(defaults["role"].is_object(), "{defaults}");
-    assert!(
-        defaults["role_budget"]["token_cap"].is_number(),
-        "{defaults}"
-    );
+    assert_eq!(defaults["role"], "junior");
+    assert!(defaults.get("max_role").is_none(), "{defaults}");
+    assert_eq!(defaults["token_cap"], 3_000_000);
+    assert_eq!(defaults["time_limit_secs"], 3_600);
     Ok(())
 }
 
@@ -3251,7 +3250,7 @@ case "$*" in
   *cancel-me*)
     /usr/bin/flock --no-fork cancel-child.lock /bin/sh -c '
       printf "%s\n" "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Child ready\"}}"
-      exec /bin/sleep 120
+      exec /bin/sleep 600
     ' &
     wait ;;
   *timeout-me*)
@@ -3283,14 +3282,19 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         let response = mcp("job_status", json!({"id": id}))?;
         Ok(data(&response))
     };
+    // A finished job cannot change state, so that fails at once; the deadline is only a backstop
+    // for a loaded machine.
     let until = |id: &str, accept: &dyn Fn(&Value) -> bool| -> Result<Value> {
-        let deadline = Instant::now() + Wait::from_secs(30);
+        let deadline = Instant::now() + Wait::from_secs(120);
         loop {
             let state = status(id)?;
             if accept(&state) {
                 return Ok(state);
             }
-            anyhow::ensure!(Instant::now() < deadline, "unexpected job state: {state}");
+            anyhow::ensure!(
+                state["finished"].is_null() && Instant::now() < deadline,
+                "unexpected job state: {state}"
+            );
             thread::sleep(Wait::from_millis(20));
         }
     };
@@ -3380,7 +3384,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "--until",
         "all",
         "--timeout",
-        "30s",
+        "120s",
     ])?;
     assert!(
         several.status.success(),
@@ -3395,7 +3399,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let first = cli(&["job", "wait", prefix, id, "--until", "first"])?;
     assert!(first.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&first.stdout)?, several);
-    let waited = cli(&["job", "wait", prefix, "--timeout", "30s"])?;
+    let waited = cli(&["job", "wait", prefix, "--timeout", "120s"])?;
     assert!(
         waited.status.success(),
         "{}",
@@ -3466,7 +3470,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "codex",
         "timeout-me",
         "--timeout",
-        "2s",
+        // The fake must print its events before this idle limit, also on a loaded machine.
+        "5s",
         "--estimate",
         "3",
     ])?;
@@ -3613,7 +3618,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "failed"
     );
     assert_eq!(status(cancel_id)?["error"], "cancelled");
-    let deadline = Instant::now() + Wait::from_secs(30);
+    // Well under the child's own sleep, so only the cancel can free the lock in time.
+    let deadline = Instant::now() + Wait::from_secs(120);
     loop {
         match child_lock.try_lock_file() {
             Ok(()) => break,
@@ -3630,7 +3636,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     // The cancel confirms itself, so its job is already seen; the wait must not change that.
     let seen_by_cancel = status(cancel_id)?["seen_at"].clone();
     assert!(!seen_by_cancel.is_null());
-    let finished = cli(&["jobs", "--wait-finish", cancel_id, "--timeout", "30s"])?;
+    let finished = cli(&["jobs", "--wait-finish", cancel_id, "--timeout", "120s"])?;
     assert!(
         finished.status.success(),
         "{}",
@@ -5040,8 +5046,7 @@ fn isolated_chairs_run_together_and_merge_distinct_files() -> Result<()> {
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
-fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_retesting()
--> Result<()> {
+fn a_failed_merge_test_resumes_the_same_session_and_the_fix_lands() -> Result<()> {
     skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
@@ -5070,16 +5075,10 @@ fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_r
     assert_eq!(result["check"]["state"], "passed", "{result}");
     assert_eq!(result["check"]["resumes"], 1, "{result}");
     assert_eq!(result["check"]["runs"], 2, "{result}");
-    // Two failing runs (the retry), one resume, one passing run; the merge queue did not test
-    // the same commit again.
+    // All in the merge queue: two failing runs (the retry), one resume, one passing run.
     assert_eq!(fs::read_to_string(&runs)?, "ran\nran\nran\n");
     assert_eq!(result["merge"]["state"], "accepted", "{result}");
-    assert!(
-        result["merge"]["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("check gate passed")),
-        "{result}"
-    );
+    assert!(result["merge"]["tested"].is_string(), "{result}");
     assert_eq!(fs::read_to_string(project.join("fixed"))?, "fixed\n");
 
     let prompts = fs::read_to_string(fixture.root.path().join("chair-a/fix-prompts"))?;
@@ -5118,6 +5117,7 @@ fn rooms_rename_replays_claude_local_channel_and_restores_it_on_failure() -> Res
             started: Utc::now(),
             resumed: None,
             fork: false,
+            picked: false,
             room_id: Some(room_id),
         },
         None,
@@ -5291,6 +5291,7 @@ fn rooms_rename_keeps_the_worktree_queue_leader_history_and_trust() -> Result<()
             started: Utc::now(),
             resumed: None,
             fork: false,
+            picked: false,
             room_id: Some(room_id.clone()),
         };
         roomia_core::leaders::remember_start(&leaders, &record, None)?;
@@ -5435,7 +5436,7 @@ fn rooms_rename_keeps_the_worktree_queue_leader_history_and_trust() -> Result<()
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
-fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_the_digest()
+fn the_merge_queue_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_the_digest()
 -> Result<()> {
     skip_without_nested_bwrap!();
     let fixture = WorktreeFixture::new(true, "required")?;
@@ -5455,7 +5456,7 @@ fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_th
     assert!(error.contains("no progress"), "{error}");
     assert!(error.contains("error: never passes"), "{error}");
     assert!(error.contains("roomia merge retry"), "{error}");
-    assert!(result["merge"].is_null(), "{result}");
+    assert_eq!(result["merge"]["state"], "tests_failed", "{result}");
     // Nothing landed; the checkout is kept for the leader.
     assert!(!project.join("stuck").exists());
     let id = job["id"].as_str().context("missing job id")?;
@@ -6642,7 +6643,7 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
     let fixture = WorktreeFixture::new(true, "off")?;
     let room = &fixture.room;
     let path = room.path().join("room.toml");
-    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'always'");
     fs::write(&path, text)?;
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))
@@ -6677,7 +6678,19 @@ fn leader_review_requires_the_diff_and_a_fresh_receipt_for_a_changed_commit() ->
     assert!(diff["diff"].as_str().unwrap().contains("+job change"));
     let old_receipt = diff["receipt"].as_str().unwrap();
 
-    let other = fixture.call(&["chair-b", "probe-agent", "--background"])?;
+    // Declares only its own file: one that declared everything would start from the job in
+    // review and wait for it to land.
+    let other = fixture
+        .command()
+        .args(OUTSIDE_CALL)
+        .args(["--path=probe", "chair-b", "probe-agent", "--background"])
+        .output()?;
+    assert!(
+        other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+    let other: Value = serde_json::from_slice(&other.stdout)?;
     let other_id = other["id"].as_str().unwrap();
     wait_for_job_status(room, other_id, "review")?;
     let other_diff = data(&mcp("job_review_diff", json!({"id": other_id}))?);
@@ -6753,7 +6766,7 @@ fn leader_approval_returns_before_the_gate_ends_and_lands_afterwards() -> Result
     let room = &fixture.room;
     let (testing, release) = fixture.gate_tests()?;
     let path = room.path().join("room.toml");
-    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'always'");
     fs::write(&path, text)?;
     let started = fixture.call(&["chair-a", "dirty", "--background"])?;
     let id = started["id"].as_str().context("missing job ID")?;
@@ -6839,7 +6852,7 @@ fn leader_review_send_back_reuses_the_job_and_rejection_keeps_saved_work() -> Re
     let fixture = WorktreeFixture::new(true, "off")?;
     let room = &fixture.room;
     let path = room.path().join("room.toml");
-    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'leader'");
+    let text = fs::read_to_string(&path)?.replace("review = 'none'", "review = 'always'");
     fs::write(&path, text.replace("chairs = 4", "chairs = 1"))?;
     let started = fixture.call(&["chair-a", "dirty", "--background"])?;
     let id = started["id"].as_str().context("missing job ID")?;
@@ -8729,6 +8742,36 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
         "after"
     );
     assert_ne!(git(&["rev-parse", "HEAD"])?, before);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn opencode_catalog_is_read_only_when_listed_or_named() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    fs::write(room.path().join("routing.toml"), "[codex]\n")?;
+    write_fixture_script(
+        &home.join("opencode"),
+        r#"#!/bin/sh
+if test "$1" = models; then : > "$HOME/catalog-read"; fi
+"#,
+    )?;
+    let marker = home.join("catalog-read");
+    let quota = |args: &[&str]| -> Result<()> {
+        let output = cli(&room, home).arg("quota").args(args).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    quota(&[])?;
+    assert!(!marker.exists());
+    quota(&["opencode"])?;
+    assert!(marker.exists());
     Ok(())
 }
 
@@ -11806,6 +11849,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         "{}",
         stderr(&unknown)
     );
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let allowed = call(&[
         "cursor",
         "Write",
@@ -11815,6 +11859,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         "test",
         "--allow-unknown-model",
     ])?;
+    approver.join().unwrap()?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(cursor_calls(root.path())?[2].contains("--model\nnope\n"));
     // A separate effort has no effect on the chosen model.
@@ -12070,6 +12115,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         "{}",
         stderr(&unknown)
     );
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let allowed = call(&[
         "devin",
         "Write",
@@ -12079,6 +12125,7 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         "test",
         "--allow-unknown-model",
     ])?;
+    approver.join().unwrap()?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(devin_calls(root.path())?[2].contains("--model\nnope\n"));
     // A separate effort has no effect on the chosen model.

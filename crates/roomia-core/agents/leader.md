@@ -29,7 +29,7 @@ This card gives the standing rules for leading a room.
 - Do not ask an agent to attack the sandbox; rewording does not help. Ask for the defensive form: a review of the sandbox code and regression tests for escapes.
 - Never read, copy or ask for any CLI's stored credentials.
 ## While the job runs
-- After call_agent, do not block. Wait for the channel notice or run awaitmail; read results with job_result.
+- After call_agent, do not block. Wait for the channel notice or run awaitmail; read results with job_result. A `provisional` result is the agent's reply and diff before the tests and the merge: not done, not reviewed; another notice follows.
 - Wait for a long job in a background shell: `roomia jobs --wait-finish ID --timeout ...`. It leaves the result unread; read it with job_result.
 - Work on something else meanwhile: another task in different files, an issue to file, code to read, an answer to the user.
 - A job for a busy chair is queued. Send it anyway.

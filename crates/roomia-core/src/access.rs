@@ -1,5 +1,6 @@
 //! The file access a call declares (`call --edit/--move/--read`, MCP `access`, issue #227).
-//! The declaration is recorded on the job; the scheduler holds back conflicting queued jobs.
+//! The declaration is recorded on the job; the scheduler holds back conflicting queued jobs
+//! only where one of the two writes the room checkout (#350).
 
 use std::{collections::HashSet, path::Path};
 
@@ -172,7 +173,7 @@ fn shown(path: String, folder: bool) -> String {
 
 /// Whether a normalized path names a hot file: one of [`SHARED_FILES`] by path, or any
 /// file named `mod.rs`.
-fn is_shared(path: &str) -> bool {
+pub(crate) fn is_shared(path: &str) -> bool {
     SHARED_FILES.iter().any(|shared| {
         if *shared == "mod.rs" {
             path.rsplit('/').next() == Some("mod.rs")

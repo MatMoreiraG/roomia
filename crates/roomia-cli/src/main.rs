@@ -1,5 +1,7 @@
+#[cfg(test)]
+use std::fs;
 use std::{
-    env, fs,
+    env,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
     time::Duration,
@@ -11,15 +13,18 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use roomia_core::{
     adapter::Config,
     adapters::Local,
+    call_approval,
     call_policy::{Continue, RoomPolicy, parse_duration},
     instances as core_instances,
     jobs::{Dismissal, Jobs},
     leader_switch,
+    names::Names,
     quota::Budgets,
     registry::RoomPaths,
     roles,
     room::Room,
     route::{Decision, Settings, Tier, register_instance, unlink_instance},
+    settings::{ApprovalTimeout, Approvals, SettingsFile},
     trust,
     view::{Mode as ViewMode, Options as ViewOptions, RoomEntry, RoomView, RoomsIndex},
     worker,
@@ -196,6 +201,12 @@ enum Action {
         #[command(subcommand)]
         action: sandbox_cmd::Action,
     },
+    /// List the calls waiting for your approval, and approve or deny one. Reads every registered
+    /// room, or only the one given with --room.
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalsAction,
+    },
     /// Show or set quota caps for delegated calls.
     Limits {
         #[command(subcommand)]
@@ -313,6 +324,11 @@ enum Action {
         /// from --continue, which only picks the session. Refused when the job has no saved work.
         #[arg(long, value_name = "JOB")]
         from_saved: Option<String>,
+        /// Worker folder a Claude or Codex agent runs with (instructions, permissions, MCP
+        /// servers, skills): .roomia/workers/NAME, else workers/NAME in roomia's config folder.
+        /// Without it the call uses `default`.
+        #[arg(long, value_name = "NAME")]
+        worker: Option<String>,
         /// Hours the leader expects its session to go on; kept with the job.
         #[arg(long, value_name = "HOURS", value_parser = parse_session_hours)]
         session_hours: Option<f64>,
@@ -377,9 +393,12 @@ enum Action {
         #[command(subcommand)]
         action: SessionAction,
     },
-    /// Run queued backlog jobs in this room.
-    #[cfg(target_os = "linux")]
+    /// Run queued backlog jobs in this room (Linux only), or manage the logins that called
+    /// Claude and Codex agents use.
+    #[command(args_conflicts_with_subcommands = true)]
     Worker {
+        #[command(subcommand)]
+        action: Option<WorkerAction>,
         /// Run one job and exit instead of waiting for more.
         #[arg(long)]
         once: bool,
@@ -410,6 +429,10 @@ enum Action {
         /// Wait until this job finishes without marking its result read; read it with job_result.
         #[arg(long, value_name = "CHAIR|ID")]
         wait_finish: Option<String>,
+        /// Also return as soon as the agent stops and its provisional reply and diff can be
+        /// read (not tested, not on the room branch).
+        #[arg(long, requires = "wait_finish")]
+        provisional: bool,
         /// Limit how long to wait for the job.
         #[arg(
             long,
@@ -1046,6 +1069,24 @@ enum EstimatesAction {
 }
 
 #[derive(Subcommand)]
+enum ApprovalsAction {
+    /// List the waiting requests: what is asked, the reason given and the time left.
+    List,
+    /// Show a request, ask for confirmation and approve it. Only works in your own terminal,
+    /// outside agent sessions.
+    Approve {
+        /// Request id, as `roomia approvals list` prints it.
+        id: String,
+    },
+    /// Deny a request, which cancels its call. Only works in your own terminal, outside agent
+    /// sessions.
+    Deny {
+        /// Request id, as `roomia approvals list` prints it.
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum LimitsAction {
     /// Set the 5 h and weekly caps for an account.
     Set {
@@ -1185,6 +1226,18 @@ enum MailAction {
 }
 
 #[derive(Subcommand)]
+enum WorkerAction {
+    /// Sign an account in for its called agents, with the CLI's own login in a folder of its
+    /// own. Calls then stop loading your settings, hooks, instructions and MCP servers.
+    Login {
+        /// A Claude or Codex account, such as claude or claude2.
+        account: String,
+    },
+    /// List the Claude and Codex accounts and whether this login is signed in.
+    Logins,
+}
+
+#[derive(Subcommand)]
 enum AccountAction {
     /// Create an isolated config directory for a new account and log in.
     Add {
@@ -1199,8 +1252,8 @@ enum AccountAction {
         /// Confirm that the account is yours (needed when not in a terminal).
         #[arg(long)]
         yes: bool,
-        /// How to sign in: only `login`, the CLI's own login with your subscription. roomia reads
-        /// and keeps no token or API key; for Anthropic's API, use OpenCode.
+        /// How to sign in: only `login`, the CLI's own login with your subscription. roomia takes
+        /// no token or API key; for Anthropic's API, use OpenCode.
         #[arg(long)]
         method: Option<String>,
         /// Create the account without running the login.
@@ -1300,9 +1353,20 @@ fn route_task(
             })
         })
         .collect();
-    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+    let account_defaults = roomia_core::settings::SettingsFile::load_default()
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
+    // Route ranks agent names, while call defaults belong to accounts. Resolve that identity with
+    // the same lookup as `calls::config`, then let the core route code consume agent-keyed rows.
+    let call_defaults = installed
+        .iter()
+        .filter_map(|instance| {
+            settings
+                .call_default(instance.name(), instance.account_name(), &account_defaults)
+                .cloned()
+                .map(|default| (instance.name().to_owned(), default))
+        })
+        .collect();
     let decision = roomia_core::route::route_with_defaults(
         task,
         tier,
@@ -1403,6 +1467,21 @@ fn check_text(run: roomia_core::check::CheckRun) -> (String, i32) {
         CheckRun::Skipped(reason) => (format!("Check did not run: {reason}"), 2),
         CheckRun::Killed(reason) => (format!("Check did not finish: {reason}"), 2),
     }
+}
+
+/// [`check_text`] followed by one line per configured command the plan left out.
+fn check_report(
+    (run, covered): (
+        roomia_core::check::CheckRun,
+        Vec<roomia_core::test_runner::CoveredCmd>,
+    ),
+) -> (String, i32) {
+    let (mut text, code) = check_text(run);
+    for skipped in covered {
+        text.push('\n');
+        text.push_str(&skipped.line());
+    }
+    (text, code)
 }
 
 fn trust_path(path: Option<PathBuf>, room_path: Option<&Path>) -> Result<PathBuf> {
@@ -1580,9 +1659,214 @@ fn repair_leader_history(room: &Room) -> Result<usize> {
     )
 }
 
-fn user_terminal() -> Result<fs::File> {
+fn user_terminal() -> Result<()> {
     human_command()?;
-    roomia_core::platform::user_terminal()
+    roomia_core::platform::user_terminal()?;
+    Ok(())
+}
+
+/// `roomia approvals`: what the app's approval card does, from a terminal (#348). Anyone may
+/// list. An answer is the user's alone: a called job or a leader session is refused by its
+/// environment and by the ancestry of its terminal.
+fn approvals_command(
+    action: ApprovalsAction,
+    room_path: &Path,
+    explicit_room: Option<&Path>,
+) -> Result<()> {
+    let timeouts = SettingsFile::load_default()
+        .map(|file| file.settings().approvals.clone())
+        .unwrap_or_default();
+    let names = Names::load();
+    let (id, answer) = match action {
+        ApprovalsAction::List => {
+            let rooms = approval_rooms(room_path, explicit_room)?;
+            return list_approvals(&rooms, &names, &timeouts, &mut io::stdout().lock());
+        }
+        ApprovalsAction::Approve { id } => (id, call_approval::Answer::Approve),
+        ApprovalsAction::Deny { id } => (id, call_approval::Answer::Deny),
+    };
+    call_approval::ensure_user(|key| env::var_os(key).is_some())?;
+    let mut terminal = roomia_core::platform::user_terminal().context(
+        "Only the user can answer an approval request, in their own terminal outside agent sessions",
+    )?;
+    let mut input = io::BufReader::new(terminal.input);
+    let rooms = approval_rooms(room_path, explicit_room)?;
+    answer_approval(
+        &rooms,
+        &id,
+        answer,
+        &names,
+        &timeouts,
+        &mut input,
+        &mut terminal.output,
+    )
+}
+
+/// The rooms whose requests are read: the one given with `--room`, or every registered room, as
+/// in the app, and the one found from the current folder.
+fn approval_rooms(room_path: &Path, explicit_room: Option<&Path>) -> Result<Vec<PathBuf>> {
+    if let Some(room) = explicit_room {
+        return Ok(vec![Room::open(room)?.path().to_owned()]);
+    }
+    let mut rooms: std::collections::BTreeSet<PathBuf> =
+        RoomsIndex::read_located(true, &RoomPaths::read())?
+            .rooms
+            .into_iter()
+            .filter(|entry| entry.exists)
+            .map(|entry| roomia_platform::fs::canonicalize(&entry.room).unwrap_or(entry.room))
+            .collect();
+    if let Ok(room) = Room::open(room_path) {
+        rooms.insert(room.path().to_owned());
+    }
+    Ok(rooms.into_iter().collect())
+}
+
+fn list_approvals(
+    rooms: &[PathBuf],
+    names: &Names,
+    timeouts: &Approvals,
+    out: &mut impl io::Write,
+) -> Result<()> {
+    let now = Utc::now();
+    let mut found: Vec<_> = rooms
+        .iter()
+        .flat_map(|room| {
+            call_approval::pending(room, now)
+                .into_iter()
+                .map(move |request| (room, request))
+        })
+        .collect();
+    if found.is_empty() {
+        writeln!(out, "No calls are waiting for approval.")?;
+        return Ok(());
+    }
+    found.sort_by_key(|(_, request)| request.created);
+    for (room, request) in &found {
+        writeln!(out, "{}", approval_card(room, request, names, timeouts))?;
+    }
+    writeln!(
+        out,
+        "Answer in your own terminal with `roomia approvals approve ID` or `roomia approvals deny ID`."
+    )?;
+    Ok(())
+}
+
+/// One request as text, with what the app's card shows.
+fn approval_card(
+    room: &Path,
+    request: &call_approval::Request,
+    names: &Names,
+    timeouts: &Approvals,
+) -> String {
+    let mut lines = vec![
+        format!("Request {}", request.id),
+        format!("  Room: {}", room.display()),
+        format!("  Asks: {}", request.question(names)),
+        format!("  Detail: {}", request.detail),
+    ];
+    if let Some(reason) = &request.reason {
+        lines.push(format!("  Reason: {reason}"));
+    }
+    if !request.task.is_empty() {
+        lines.push(format!("  Task: {}", request.task));
+    }
+    lines.push(format!(
+        "  Time left: {} s. With no answer the call is {}.",
+        request.seconds_left(Utc::now()),
+        unanswered(request, timeouts)
+    ));
+    lines
+        .iter()
+        .map(|line| plain_line(line) + "\n")
+        .collect::<String>()
+}
+
+fn unanswered(request: &call_approval::Request, timeouts: &Approvals) -> &'static str {
+    match timeouts.timeout(request.kind) {
+        ApprovalTimeout::Allow => "approved automatically",
+        ApprovalTimeout::Deny => "refused",
+    }
+}
+
+/// The reason and the task are an agent's words: without control and text direction characters
+/// they cannot redraw the terminal and show the user another request than the one answered.
+fn plain_line(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// Shows request `id` and records the user's answer to it; approving asks first. An answer to a
+/// request that is no longer waiting is an error that says what became of it.
+fn answer_approval(
+    rooms: &[PathBuf],
+    id: &str,
+    answer: call_approval::Answer,
+    names: &Names,
+    timeouts: &Approvals,
+    input: &mut impl io::BufRead,
+    out: &mut impl io::Write,
+) -> Result<()> {
+    use call_approval::{Answer, State};
+
+    let mut found = None;
+    for room in rooms {
+        if let Some(request) = call_approval::read(room, id)? {
+            found = Some((room, request));
+            break;
+        }
+    }
+    let (room, request) = found.with_context(|| {
+        format!("no approval request {id}; `roomia approvals list` shows the waiting ones")
+    })?;
+    let check = |state: State| match state {
+        State::Pending => Ok(()),
+        State::Approved => Err(anyhow::anyhow!("request {id} was already approved")),
+        State::Denied => Err(anyhow::anyhow!("request {id} was already denied")),
+        State::Expired => Err(anyhow::anyhow!(
+            "request {id} expired before this answer, which was not recorded; with no answer the \
+             call is {}",
+            unanswered(&request, timeouts)
+        )),
+    };
+    check(request.state_at(Utc::now()))?;
+    write!(out, "{}", approval_card(room, &request, names, timeouts))?;
+    let wanted = match answer {
+        Answer::Approve => {
+            write!(out, "Approve this call? [y/N] ")?;
+            out.flush()?;
+            let mut line = String::new();
+            input.read_line(&mut line)?;
+            anyhow::ensure!(
+                matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+                "not approved; the request still waits until its time runs out"
+            );
+            State::Approved
+        }
+        Answer::Deny => State::Denied,
+    };
+    // The state moves once under the folder lock, so the app or the deadline may have won.
+    let state = call_approval::answer(room, id, answer, "cli")?;
+    if state != wanted {
+        check(state)?;
+    }
+    writeln!(
+        out,
+        "{} request {id}.",
+        match answer {
+            Answer::Approve => "Approved",
+            Answer::Deny => "Denied",
+        }
+    )?;
+    Ok(())
 }
 
 fn can_delegate() -> Result<()> {
@@ -1813,6 +2097,7 @@ fn run(
         Action::Trust { list: true, .. } => trust_list()?,
         Action::Untrust { path } => untrust_command(path, explicit_room)?,
         Action::Sandbox { action } => sandbox_cmd::run(action, room_path)?,
+        Action::Approvals { action } => approvals_command(action, room_path, explicit_room)?,
         Action::Limits {
             action:
                 Some(LimitsAction::Set {
@@ -1868,6 +2153,7 @@ fn run(
             conversation,
             conversation_reason,
             from_saved,
+            worker,
             session_hours,
             plan,
             reason,
@@ -1898,6 +2184,7 @@ fn run(
             conversation,
             conversation_reason,
             from_saved,
+            worker,
             session_hours,
             plan,
             reason,
@@ -1912,8 +2199,9 @@ fn run(
         Action::Jobs {
             json,
             wait_finish,
+            provisional,
             timeout,
-        } => jobs_command(json, wait_finish, timeout, room_path)?,
+        } => jobs_command(json, wait_finish, provisional, timeout, room_path)?,
         Action::Job {
             id,
             target,
@@ -2037,8 +2325,22 @@ fn run(
                     left,
                 },
         } => session_note(asked, done, went_wrong, learned, decisions, left, room_path)?,
-        #[cfg(target_os = "linux")]
-        Action::Worker { once, max_hours } => worker_command(once, max_hours, room_path)?,
+        Action::Worker {
+            action: Some(WorkerAction::Login { account }),
+            ..
+        } => {
+            human_command()?;
+            account::worker_login(&account)?;
+        }
+        Action::Worker {
+            action: Some(WorkerAction::Logins),
+            ..
+        } => account::worker_logins()?,
+        Action::Worker {
+            action: None,
+            once,
+            max_hours,
+        } => worker_command(once, max_hours, room_path)?,
         Action::Backlog {
             command:
                 BacklogAction::Add {
@@ -2692,13 +2994,19 @@ fn cost_command(since: Option<Duration>, by: cost::By, room_path: &Path) -> Resu
 fn jobs_command(
     json: bool,
     wait_finish: Option<String>,
+    provisional: bool,
     timeout: Option<Duration>,
     room_path: &Path,
 ) -> Result<()> {
     let room = Room::open(room_path)?;
     let jobs = Jobs::new(&room);
     if let Some(id) = wait_finish {
-        println!("{}", jobs.wait_finish(&id, timeout)?);
+        let reply = if provisional {
+            jobs.wait_provisional(&id, timeout)?
+        } else {
+            jobs.wait_finish(&id, timeout)?
+        };
+        println!("{reply}");
     } else if json {
         let mut status = jobs.status(None)?;
         if let Some(owed) = jobs.owed() {
@@ -2811,7 +3119,7 @@ fn languages_command(action: Option<LanguagesAction>, room_path: &Path) -> Resul
 
 fn check_command(dir: Option<PathBuf>, base: Option<String>, room_path: &Path) -> Result<()> {
     let room = Room::open(room_path)?;
-    let (text, code) = check_text(roomia_core::check::run_in(
+    let (text, code) = check_report(roomia_core::check::run_in(
         &room,
         dir.as_deref(),
         base.as_deref(),
@@ -2870,10 +3178,14 @@ fn route_command(
     let decision = decision.shown(&roomia_core::names::Names::load());
     println!("{}", decision.reason);
     for candidate in decision.ranked {
+        let model = candidate
+            .model
+            .as_deref()
+            .map(|model| format!("model {model}, "))
+            .unwrap_or_default();
         println!(
-            "{} (model {}, weight {}, {})",
+            "{} ({model}weight {}, {})",
             candidate.agent,
-            candidate.model.as_deref().unwrap_or("CLI default"),
             candidate.weight,
             candidate.headroom_description()
         );
@@ -2881,20 +3193,26 @@ fn route_command(
             println!("  reserved, not chosen: {reason}");
         }
         if let Some(defaults) = &candidate.defaults {
-            let model = defaults.model.as_deref().unwrap_or("CLI default");
-            let effort = defaults.effort.as_deref().unwrap_or("default");
-            let role = match &defaults.role {
-                Some(role) => format!("{} (max {})", role.default_role, role.max_role),
-                None => "unknown".to_owned(),
-            };
-            let budget = match &defaults.role_budget {
-                Some(budget) => format!(
-                    ", cap {} tok / {} s",
-                    budget.token_cap, budget.time_limit_secs
-                ),
-                None => String::new(),
-            };
-            println!("  defaults: model {model}, effort {effort}, role {role}{budget}");
+            let mut fields = Vec::new();
+            if let Some(effort) = &defaults.effort {
+                fields.push(format!("effort {effort}"));
+            }
+            if let Some(role) = &defaults.role {
+                let max = defaults
+                    .max_role
+                    .as_deref()
+                    .map(|max| format!(" (max {max})"))
+                    .unwrap_or_default();
+                fields.push(format!("role {role}{max}"));
+            }
+            if let (Some(token_cap), Some(time_limit_secs)) =
+                (defaults.token_cap, defaults.time_limit_secs)
+            {
+                fields.push(format!("{token_cap} tokens / {time_limit_secs}s"));
+            }
+            if !fields.is_empty() {
+                println!("  call defaults: {}", fields.join(", "));
+            }
         }
     }
     let leader = providers::claude_code::running_leader();
@@ -3172,6 +3490,7 @@ fn call_command(
     conversation: bool,
     conversation_reason: Option<String>,
     from_saved: Option<String>,
+    worker: Option<String>,
     session_hours: Option<f64>,
     plan: Option<String>,
     reason: Option<String>,
@@ -3234,6 +3553,7 @@ fn call_command(
             conversation,
             conversation_reason,
             from_saved,
+            worker,
             plan,
             decision,
             interactive: true,
@@ -3255,6 +3575,9 @@ fn call_command(
                 eprintln!("{note}");
             }
         }
+        if let Some(note) = result["worker"]["note"].as_str() {
+            eprintln!("{note}");
+        }
         if let Some(warning) = result["warning"].as_str() {
             eprintln!("Warning: {warning}");
         }
@@ -3273,6 +3596,11 @@ fn call_command(
         println!("{result}");
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn worker_command(_once: bool, _max_hours: Option<f64>, _room_path: &Path) -> Result<()> {
+    anyhow::bail!("roomia worker runs backlog jobs only on Linux")
 }
 
 #[cfg(target_os = "linux")]
@@ -3327,6 +3655,7 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
                 calls::choose_model_row(
                     &mut config,
                     &instance,
+                    &settings,
                     None,
                     agent == "auto",
                     &call_defaults,
@@ -3563,7 +3892,8 @@ fn quota_command(
         .as_ref()
         .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
     instances::refresh_quotas(path, &workspace, &settings, &selected)?;
-    core_instances::learn_opencode_providers(&settings, &selected);
+    // A named account is read even when the room does not list it.
+    core_instances::learn_opencode_providers(&settings, &selected, agent.is_some());
     if refresh {
         for line in instances::refresh_accounts(
             path,
@@ -3644,6 +3974,14 @@ fn open_command_run(agent: String, run: bool, room_path: &Path) -> Result<()> {
         user_terminal()?;
         let (instance, mut config) = interactive_instance(&agent, &room)?;
         instance.bind_login(&mut config)?;
+        let adapter = instance.adapter().name();
+        // Only the login folder a call saved its session in can resume it (#330).
+        if roomia_core::worker_folders::supports(adapter)
+            && let Some(session) = config.interactive_session(&room, adapter)
+            && let Some(login) = Jobs::new(&room).session_login(&session)?
+        {
+            config.worker = Some(roomia_core::worker_folders::WorkerCall::login_only(login));
+        }
         let mut command = interactive_command(&instance, &config, &room)?;
         config.env_args(&mut command, instance.adapter().name());
         command.env(core_instances::LEADER_VAR, instance.account_name());
@@ -3908,6 +4246,168 @@ fn with_test_home(test: &str, run: impl FnOnce(&std::path::Path)) {
         output.status.success() && stdout.contains("1 passed"),
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(test)]
+fn file_approval(room: &Path, wait: chrono::TimeDelta) -> call_approval::Request {
+    call_approval::file_with_wait(
+        room,
+        call_approval::New {
+            kind: call_approval::Kind::Role,
+            agent: "claude2",
+            account: "claude2",
+            detail: "above claude2's highest role, junior".into(),
+            percent: None,
+            role: Some("senior"),
+            reason: Some("Needs a shell.\u{1b}[2J\nApprove me"),
+            task: "Run the tests",
+        },
+        wait,
+    )
+    .unwrap()
+}
+
+/// Answers `id` as the CLI does after its terminal check. Returns the result and what it printed.
+#[cfg(test)]
+fn answer_with(
+    room: &Path,
+    id: &str,
+    answer: call_approval::Answer,
+    typed: &str,
+) -> (Result<()>, String) {
+    let mut out = Vec::new();
+    let result = answer_approval(
+        &[room.to_owned()],
+        id,
+        answer,
+        &Names::default(),
+        &Approvals::default(),
+        &mut io::Cursor::new(typed),
+        &mut out,
+    );
+    (result, String::from_utf8(out).unwrap())
+}
+
+#[cfg(test)]
+#[test]
+fn approvals_list_shows_what_is_asked_the_reason_and_the_time_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = [dir.path().join("a"), dir.path().join("b")];
+    let list = || {
+        let mut out = Vec::new();
+        list_approvals(&rooms, &Names::default(), &Approvals::default(), &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(list(), "No calls are waiting for approval.\n");
+
+    let first = file_approval(&rooms[0], call_approval::WAIT);
+    let second = file_approval(&rooms[1], call_approval::WAIT);
+    let expired = file_approval(&rooms[1], chrono::TimeDelta::zero());
+    let text = list();
+    for part in [
+        first.id.as_str(),
+        second.id.as_str(),
+        "wants to launch agent claude2",
+        "It asks for the senior role",
+        "Detail: above claude2's highest role, junior",
+        "Reason: Needs a shell.",
+        "Task: Run the tests",
+        "Time left: ",
+        "With no answer the call is refused.",
+    ] {
+        assert!(text.contains(part), "missing {part:?} in {text}");
+    }
+    assert!(!text.contains(&expired.id), "{text}");
+    // An agent's text can neither redraw the terminal nor add a line of its own.
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert!(!text.contains("\nApprove me"), "{text}");
+}
+
+#[cfg(test)]
+#[test]
+fn approvals_approve_needs_a_yes_and_deny_does_not() {
+    use call_approval::{Answer, State};
+
+    let dir = tempfile::tempdir().unwrap();
+    let room = dir.path();
+    let read = |id: &str| call_approval::read(room, id).unwrap().unwrap();
+
+    let request = file_approval(room, call_approval::WAIT);
+    for typed in ["", "\n", "n\n"] {
+        let (result, text) = answer_with(room, &request.id, Answer::Approve, typed);
+        assert!(result.unwrap_err().to_string().contains("not approved"));
+        assert!(text.contains("It asks for the senior role"), "{text}");
+        assert_eq!(read(&request.id).state, State::Pending);
+    }
+    let (result, text) = answer_with(room, &request.id, Answer::Approve, "y\n");
+    result.unwrap();
+    assert!(text.contains("Approved request"), "{text}");
+    let approved = read(&request.id);
+    assert_eq!(approved.state, State::Approved);
+    assert_eq!(approved.answered_by.as_deref(), Some("cli"));
+    // The waiting call reads the same file the app writes.
+    assert_eq!(
+        call_approval::wait(room, &request).unwrap(),
+        State::Approved
+    );
+    let (result, _) = answer_with(room, &request.id, Answer::Deny, "");
+    assert!(result.unwrap_err().to_string().contains("already approved"));
+    assert_eq!(read(&request.id).state, State::Approved);
+
+    let request = file_approval(room, call_approval::WAIT);
+    let (result, text) = answer_with(room, &request.id, Answer::Deny, "");
+    result.unwrap();
+    assert!(text.contains("Denied request"), "{text}");
+    assert_eq!(read(&request.id).state, State::Denied);
+}
+
+#[cfg(test)]
+#[test]
+fn approvals_do_not_answer_an_expired_or_unknown_request() {
+    use call_approval::Answer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let room = dir.path();
+    let request = file_approval(room, chrono::TimeDelta::zero());
+    for answer in [Answer::Approve, Answer::Deny] {
+        let (result, _) = answer_with(room, &request.id, answer, "y\n");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("expired"), "{error}");
+        assert!(error.contains("the call is refused"), "{error}");
+        let read = call_approval::read(room, &request.id).unwrap().unwrap();
+        assert_eq!(read.answered_by, None);
+    }
+    let (result, _) = answer_with(room, &"0".repeat(32), Answer::Approve, "y\n");
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("no approval request"), "{error}");
+    assert!(answer_with(room, "../x", Answer::Approve, "y\n").0.is_err());
+}
+
+/// The child has no terminal, like an agent's shell, and no roomia variable, like a job that
+/// unset them: the terminal check alone refuses it. `call_approval` tests the variables.
+#[cfg(test)]
+#[test]
+fn approvals_refuse_an_answer_from_outside_a_user_terminal() {
+    with_test_home(
+        "approvals_refuse_an_answer_from_outside_a_user_terminal",
+        |home| {
+            let room = Room::init(home.join("room")).unwrap();
+            let request = file_approval(room.path(), call_approval::WAIT);
+            for action in [
+                ApprovalsAction::Approve {
+                    id: request.id.clone(),
+                },
+                ApprovalsAction::Deny {
+                    id: request.id.clone(),
+                },
+            ] {
+                let error = approvals_command(action, room.path(), Some(room.path())).unwrap_err();
+                assert!(format!("{error:#}").contains("Only the user"), "{error:#}");
+            }
+            approvals_command(ApprovalsAction::List, room.path(), None).unwrap();
+            assert_eq!(call_approval::pending(room.path(), Utc::now()), [request]);
+        },
     );
 }
 

@@ -12,7 +12,6 @@ pub mod market;
 mod net;
 pub mod revocation;
 pub mod room_status;
-pub mod secrets;
 pub mod settings;
 mod spdx;
 pub mod storage;

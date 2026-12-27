@@ -24,6 +24,7 @@ use crate::{
     room::Room,
     route::{Settings, resolve_config_dir},
     view::Mode,
+    worker_folders::WorkerCall,
 };
 
 /// A built-in agent program, named by the adapter it runs.
@@ -180,18 +181,60 @@ impl Agent {
         dir: Option<&Path>,
         timeout: Duration,
     ) -> LoginState {
-        let mut cmd = login_check_command(program);
-        cmd.args(args).current_dir(workspace);
-        Config {
+        let config = Config {
             config_dir: dir.map(Path::to_owned),
             ..Config::default()
-        }
-        .env_args(&mut cmd, self.name());
+        };
+        self.probe_status_with(&config, program, args, workspace, timeout)
+    }
+
+    fn probe_status_with(
+        self,
+        config: &Config,
+        program: &OsStr,
+        args: &[&str],
+        workspace: &Path,
+        timeout: Duration,
+    ) -> LoginState {
+        let mut cmd = login_check_command(program);
+        cmd.args(args).current_dir(workspace);
+        config.env_args(&mut cmd, self.name());
         match quiet_exit_code(cmd, timeout) {
             Some(0) => LoginState::LoggedIn,
             Some(1) => LoginState::LoggedOut,
             _ => LoginState::Unknown,
         }
+    }
+
+    /// Whether the CLI's own status command says the worker login folder `dir` is signed in. A
+    /// missing folder is signed out, and no CLI runs for it. An `Unknown` result refuses a call,
+    /// so it is not kept: the next check asks the CLI again.
+    pub fn login_state_in(self, dir: &Path, workspace: &Path, check: LoginCheck) -> LoginState {
+        if !dir.is_dir() {
+            return LoginState::LoggedOut;
+        }
+        let Some((program, args)) = self.status_command() else {
+            return LoginState::Unknown;
+        };
+        let Some(program) = executable_path(workspace, program.as_ref())
+            .and_then(|path| std::path::absolute(path).ok())
+        else {
+            return LoginState::Unknown;
+        };
+        let config = Config {
+            worker: Some(WorkerCall::login_only(dir.to_owned())),
+            ..Config::default()
+        };
+        let path = login_cache(&config.home, self, Some(dir));
+        let state = check_login(&path, check, || {
+            self.probe_status_with(&config, program.as_os_str(), args, workspace, LOGIN_TIMEOUT)
+        });
+        if state == LoginState::Unknown
+            && matches!(check, LoginCheck::UseCache | LoginCheck::ForceRefresh)
+        {
+            let _ = fs::remove_file(&path);
+        }
+        state
     }
 
     /// Builds the adapter this agent runs with the given configuration.
@@ -233,7 +276,9 @@ pub struct Instance {
     pub(crate) dir: Option<PathBuf>,
     pub(crate) login: Option<String>,
     pub(crate) account: String,
-    cli_login: bool,
+    /// The account, when it signs in with a token or key saved earlier, not with its CLI's own
+    /// login.
+    saved_login: Option<Account>,
 }
 
 impl Instance {
@@ -266,7 +311,7 @@ impl Instance {
             dir: None,
             account: login.as_deref().unwrap_or(name).to_owned(),
             login,
-            cli_login: true,
+            saved_login: None,
         }
     }
 
@@ -336,10 +381,8 @@ impl Instance {
                 .as_deref()
                 .and_then(|dir| accounts::owner(adapter.name(), dir))
         });
-        let cli_login = registered
-            .as_ref()
-            .is_none_or(|account| account.auth == "login");
-        let login = registered.map(|account| account.name);
+        let login = registered.as_ref().map(|account| account.name.clone());
+        let saved_login = registered.filter(Account::has_saved_login);
         let account = login
             .as_deref()
             .unwrap_or_else(|| {
@@ -362,7 +405,7 @@ impl Instance {
             dir,
             login,
             account,
-            cli_login,
+            saved_login,
         })
     }
 
@@ -404,14 +447,19 @@ impl Instance {
     /// Checks this account's own login. Status commands expose only their exit code to roomia.
     /// Copilot and agy use live quota readings. OpenCode always returns [`LoginState::Unknown`]
     /// because its auth listing prints credentials. Local has no login and also returns Unknown.
-    /// An account set up with a pasted token or key, which roomia no longer reads or keeps, is
-    /// logged out until `roomia account login` signs it in with the CLI's own login.
+    /// An account set up earlier with a saved token or key is logged in when that one is usable
+    /// and logged out when it is not: its CLI gets it at each call, so its status command, run
+    /// without it, would say otherwise.
     pub fn login_state(&self, workspace: &Path, check: LoginCheck) -> LoginState {
-        if !self.cli_login {
-            return LoginState::LoggedOut;
-        }
         if self.dir.as_ref().is_some_and(|dir| !dir.is_dir()) {
             return LoginState::Unknown;
+        }
+        if let Some(account) = &self.saved_login {
+            return if accounts::saved_secret_usable(account) {
+                LoginState::LoggedIn
+            } else {
+                LoginState::LoggedOut
+            };
         }
 
         let status = self.adapter.status_command();
@@ -606,8 +654,8 @@ impl Instance {
             dir: Some(resolve_config_dir(path, &account.dir)?),
             login: Some(account.name.clone()),
             account: account.name.clone(),
-            name: account.name,
-            cli_login: account.auth == "login",
+            name: account.name.clone(),
+            saved_login: Some(account).filter(Account::has_saved_login),
         })
     }
 }
@@ -736,7 +784,7 @@ fn session_instance(
         name: name.clone(),
         account: name,
         login: None,
-        cli_login: true,
+        saved_login: None,
     })
 }
 
@@ -929,7 +977,7 @@ pub fn quotas(
     settings: &Settings,
     instances: &[Instance],
 ) -> Result<Vec<AccountQuota>> {
-    learn_opencode_providers(settings, instances);
+    learn_opencode_providers(settings, instances, false);
     let budgets = Budgets::load(Some(path));
     let mut groups = group_quotas(instances, |instance| {
         instance.quota(path, settings, &budgets)
@@ -938,11 +986,15 @@ pub fn quotas(
     Ok(groups)
 }
 
-/// Refreshes the OpenCode catalog for each selected account.
-pub fn learn_opencode_providers(settings: &Settings, instances: &[Instance]) {
+/// Refreshes the OpenCode catalog for each selected account. Agents the room does not list are
+/// skipped, unless the user `named` the account.
+pub fn learn_opencode_providers(settings: &Settings, instances: &[Instance], named: bool) {
     let mut seen = Vec::new();
     for instance in instances {
-        if instance.adapter != Agent::Opencode || seen.contains(&instance.quota_key()) {
+        if instance.adapter != Agent::Opencode
+            || (!named && !settings.lists(&instance.name))
+            || seen.contains(&instance.quota_key())
+        {
             continue;
         }
         seen.push(instance.quota_key());
@@ -1111,6 +1163,83 @@ mod tests {
     #[test]
     fn codex_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
         check_status_commands(Agent::Codex, "CODEX_HOME", "login status")
+    }
+
+    /// #340: no status command runs for an account with a saved token or key; a login account in
+    /// the same folder still depends on its CLI's answer.
+    #[test]
+    fn an_account_with_a_saved_token_or_key_reads_as_logged_in() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        let file = dir.join(".roomia-secret");
+        fs::write(&file, "not-a-real-token\n")?;
+        roomia_platform::fs::set_mode(&file, 0o600)?;
+        for (service, auth, expected) in [
+            ("claude", "token", LoginState::LoggedIn),
+            ("claude", "key", LoginState::LoggedIn),
+            ("codex", "key", LoginState::LoggedIn),
+            ("claude", "login", LoginState::Unknown),
+            ("codex", "login", LoginState::Unknown),
+        ] {
+            let account = Account {
+                name: "work".into(),
+                service: service.into(),
+                dir: dir.clone(),
+                auth: auth.into(),
+                scoped: false,
+                aliases: Vec::new(),
+                order: None,
+            };
+            let instance = Instance::registered(&dir, account)?;
+            let state = instance.login_state(&dir, LoginCheck::CachedOnly);
+            assert_eq!(state, expected, "{service} {auth}");
+        }
+        Ok(())
+    }
+
+    /// #359: a saved token or key that a call would refuse reads as logged out.
+    #[test]
+    fn an_unusable_saved_token_or_key_reads_as_logged_out() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = roomia_platform::fs::canonicalize(temp.path())?;
+        let state = |dir: &Path| -> Result<LoginState> {
+            let account = Account {
+                name: "work".into(),
+                service: "claude".into(),
+                dir: dir.to_owned(),
+                auth: "token".into(),
+                scoped: false,
+                aliases: Vec::new(),
+                order: None,
+            };
+            let instance = Instance::registered(&root, account)?;
+            Ok(instance.login_state(&root, LoginCheck::CachedOnly))
+        };
+        let dir = root.join("account");
+        fs::create_dir(&dir)?;
+        let file = dir.join(".roomia-secret");
+        assert_eq!(state(&dir)?, LoginState::LoggedOut, "missing");
+        fs::write(&file, "\n")?;
+        roomia_platform::fs::set_mode(&file, 0o600)?;
+        assert_eq!(state(&dir)?, LoginState::LoggedOut, "empty");
+        fs::remove_file(&file)?;
+        fs::create_dir(&file)?;
+        assert_eq!(state(&dir)?, LoginState::LoggedOut, "not a regular file");
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&file)?;
+            let target = root.join("target");
+            fs::write(&target, "not-a-real-token")?;
+            roomia_platform::fs::set_mode(&target, 0o600)?;
+            std::os::unix::fs::symlink(&target, &file)?;
+            assert_eq!(state(&dir)?, LoginState::LoggedOut, "symlink");
+            fs::remove_file(&file)?;
+            fs::rename(&target, &file)?;
+            assert_eq!(state(&dir)?, LoginState::LoggedIn);
+            roomia_platform::fs::set_mode(&file, 0o644)?;
+            assert_eq!(state(&dir)?, LoginState::LoggedOut, "readable by others");
+        }
+        Ok(())
     }
 
     #[test]

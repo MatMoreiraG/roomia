@@ -245,10 +245,10 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         .unwrap_or_default();
     let quota_policy = match quota_unanswered {
         roomia_core::settings::ApprovalTimeout::Allow => {
-            "At an ask level the call waits up to 60 s for the user's approval in the Roomia app; a denial refuses it (do not repeat it, choose another agent or account) and no answer approves it. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
+            "At an ask level the call waits up to 60 s for the user's approval, in the Roomia app or with `roomia approvals` in the user's own terminal (never yours); a denial refuses it (do not repeat it, choose another agent or account) and no answer approves it. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
         }
         roomia_core::settings::ApprovalTimeout::Deny => {
-            "At an ask level the call waits up to 60 s for the user's approval in the Roomia app; if the user denies it or nobody answers, it is refused: do not repeat it, choose another agent or account. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
+            "At an ask level the call waits up to 60 s for the user's approval, in the Roomia app or with `roomia approvals` in the user's own terminal (never yours); if the user denies it or nobody answers, it is refused: do not repeat it, choose another agent or account. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
         }
     };
     let model = settings.default_model(agent.account_name(), &call_defaults);

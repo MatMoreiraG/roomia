@@ -1172,6 +1172,7 @@ mod tests {
             started: now,
             resumed: None,
             fork: false,
+            picked: false,
             room_id: room.id().unwrap().map(|id| id.to_string()),
         };
         leaders::remember_start(&dir, &record, None).unwrap();
@@ -1390,6 +1391,7 @@ mod tests {
             started: Utc::now(),
             resumed: None,
             fork: false,
+            picked: false,
             room_id: fixture.id().unwrap().map(|id| id.to_string()),
         };
         leaders::remember_start(&dir, &record, None).unwrap();

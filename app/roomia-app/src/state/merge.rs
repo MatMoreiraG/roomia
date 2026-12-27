@@ -484,6 +484,11 @@ impl MergeDiffs {
         self.by_head.insert(head.to_owned(), diff);
     }
 
+    /// Diffs kept, for the memory log.
+    pub fn held(&self) -> usize {
+        self.by_head.len()
+    }
+
     pub fn get(&self, head: &str) -> Option<&Diff> {
         self.by_head.get(head)
     }
@@ -543,6 +548,7 @@ pub(crate) mod tests {
             shell_deviations: None,
             access: None,
             file_wait: None,
+            parents: Vec::new(),
             conversation: None,
         }
     }

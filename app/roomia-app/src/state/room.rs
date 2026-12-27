@@ -13,6 +13,7 @@ use roomia_core::{
     jobs::Status,
     leaders::LastSession,
     quota::{FreeAllowance, Limit, ProviderState, Reading, Window},
+    settings::LeaderViewMode,
     view::{AccountQuota, Conversation, JobView, LeaderView, LocalView, RoomView},
 };
 
@@ -125,6 +126,11 @@ pub struct RoomDetails {
     pub existing: Vec<super::existing::ExistingLeader>,
     pub last_session: Option<LastSession>,
     pub merge: MergeSummary,
+    /// The room's `[leader] view` override of the general setting; filled by `read::room`.
+    pub leader_view: Option<LeaderViewMode>,
+    /// Why the latest read failed, when these details are from an earlier one
+    /// (`Details::after_read`).
+    pub load_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -962,8 +968,12 @@ impl RoomDetails {
             .filter(|job| JobState::of(job.status).is_none())
             .map(|job| JobLine::from_view(job, JobState::Finished(job.status), &workspace, now))
             .collect();
-        let mut jobs: Vec<JobLine> = jobs
-            .iter()
+        // A queued job shows no elapsed time, so the oldest one is put first here; the stable
+        // sort below keeps that order.
+        let mut by_age: Vec<&JobView> = jobs.iter().collect();
+        by_age.sort_by(|a, b| a.started.cmp(&b.started).then_with(|| a.id.cmp(&b.id)));
+        let mut jobs: Vec<JobLine> = by_age
+            .into_iter()
             .filter_map(|job| {
                 let state = JobState::of(job.status)?;
                 let mut line = JobLine::from_view(job, state, &workspace, now);
@@ -979,7 +989,6 @@ impl RoomDetails {
                 .cmp(&a.state.seated())
                 .then(a.chair.cmp(&b.chair))
                 .then(b.elapsed_seconds.cmp(&a.elapsed_seconds))
-                .then_with(|| a.id.cmp(&b.id))
         });
 
         let chairs = assign_chairs(chairs_total, &jobs, &finished);
@@ -1004,6 +1013,8 @@ impl RoomDetails {
             existing: Vec::new(),
             last_session: None,
             merge,
+            leader_view: None,
+            load_error: None,
         }
     }
 
@@ -1159,6 +1170,7 @@ mod tests {
             shell_deviations: None,
             access: None,
             file_wait: None,
+            parents: Vec::new(),
             conversation: None,
         }
     }

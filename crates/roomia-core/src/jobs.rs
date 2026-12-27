@@ -1,7 +1,7 @@
 use roomia_platform::fs::FileLock as _;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
@@ -23,7 +23,10 @@ use crate::{
     access::{FileWait, JobAccess},
     adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
     adapters::{agy, claude, codex, opencode},
-    call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
+    call_policy::{
+        CheckPolicy, Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode, RoomPolicy,
+    },
+    check::{CheckRun, GateOutcome, GateState, Limits, Next, Rounds, fix_allowance},
     cost_summary::{self, Comparison},
     estimates::{Estimates, History, dirty_done},
     events,
@@ -40,19 +43,17 @@ use crate::{
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
     view::{JobView, Options},
-    workspace::{SavedStart, SavedWork},
+    worker_folders::WorkerCall,
+    workspace::{Parent, SavedStart, SavedWork},
 };
 
 const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
 const QUEUE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_QUEUE_INTERVAL: Duration = Duration::from_secs(2);
-/// A chair wait that never expires, for tests of the waiting loop.
-#[cfg(test)]
-const NO_QUEUE_LIMIT: Duration = Duration::MAX;
-
-/// How long [`Jobs::await_chair`] waits for a chair before it reports a stuck queue.
-pub const DEFAULT_CHAIR_WAIT: Duration = Duration::from_secs(60 * 60);
+/// The most jobs of a room that run, are fixed or merge at once (#350): a merging job holds no
+/// chair, so chairs alone would let sealed jobs pile up behind the merge queue.
+const MAX_UNFINISHED: usize = 8;
 const OWED_IDS: usize = 3;
 const CANCELLED_ERROR: &str = "cancelled";
 /// How long a Gemini handoff waits for its result file before it counts as failed.
@@ -184,6 +185,19 @@ enum ReviewAction {
     Rejected,
 }
 
+/// Where a job that another one started from stands, while the room branch does not hold the
+/// commit the other one pinned (#350). The texts are a few words for the leader.
+pub(crate) enum ParentState {
+    /// It may still land that work, so its child waits.
+    Open(&'static str),
+    /// It will not land that commit any more.
+    Ended {
+        why: &'static str,
+        /// The room commit its record says it landed as, with other contents.
+        landed: Option<String>,
+    },
+}
+
 /// The review decision a detached `job-run` process was started to carry out (#326).
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReviewWork {
@@ -247,6 +261,99 @@ pub struct LimitedConversation {
     pub conversation: Conversation,
 }
 
+/// Fixed, write-once timestamps for each stage of a job (#350 slice 1a). Each stage is recorded
+/// once when first reached and never moved; stages a job does not go through stay `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StageTimes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_started: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_finished: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_gate_finished: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_review: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_approved: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_merge_queue: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<DateTime<Utc>>,
+}
+
+impl StageTimes {
+    fn called(at: DateTime<Utc>) -> Self {
+        Self {
+            called: Some(at),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.called.is_none()
+            && self.agent_started.is_none()
+            && self.agent_finished.is_none()
+            && self.check_gate_finished.is_none()
+            && self.waiting_for_review.is_none()
+            && self.review_approved.is_none()
+            && self.entered_merge_queue.is_none()
+            && self.ended.is_none()
+    }
+
+    fn set_once(slot: &mut Option<DateTime<Utc>>, at: DateTime<Utc>) -> bool {
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(at);
+        true
+    }
+
+    fn record_agent_started(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.agent_started, at)
+    }
+
+    fn record_agent_finished(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.agent_finished, at)
+    }
+
+    fn record_check_gate_finished(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.check_gate_finished, at)
+    }
+
+    fn record_waiting_for_review(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.waiting_for_review, at)
+    }
+
+    fn record_review_approved(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.review_approved, at)
+    }
+
+    fn record_entered_merge_queue(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.entered_merge_queue, at)
+    }
+
+    fn record_ended(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.ended, at)
+    }
+}
+
+/// What a writing job's agent left when it stopped, readable before the merge queue tests it
+/// (#350 slice 1b). The reply and diff are kept beside the record, as
+/// `ID.provisional.md` and `ID.provisional.diff`. It says nothing about the job's end: the
+/// status, the unread rule and the review receipt do not look at it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Provisional {
+    at: DateTime<Utc>,
+    base: String,
+    commit: String,
+}
+
+const PROVISIONAL_NOTE: &str = "PROVISIONAL: the agent stopped, but this is not tested and not on \
+    the room branch, and it does not count as reviewed or done. It can still change. A separate \
+    notice follows when the job lands or stops.";
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Job {
     id: String,
@@ -256,9 +363,14 @@ pub(crate) struct Job {
     /// The chair a job gave up to the queue when it began to wait for its merge, and when (#318).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     yielded_chair: Option<(usize, DateTime<Utc>)>,
-    /// The runner waits to run an agent for this job again: queued jobs leave it a chair.
+    /// Since when the runner waits to run an agent for this job again: its place among the jobs
+    /// that get a chair before the queued ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wants_chair_since: Option<DateTime<Utc>>,
+    /// Queued to go on with work that already counts (a send-back, a fallback agent, a conflict
+    /// resolver): [`MAX_UNFINISHED`] never holds it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    wants_chair: bool,
+    uncapped: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopping: bool,
     /// How the job's last conversation ended (#249): its round trips and why, for the vault note.
@@ -355,6 +467,11 @@ pub(crate) struct Job {
     /// Set by the scheduler while the job waits only for the files of another job (#227).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_wait: Option<FileWait>,
+    /// The job writes nothing in the room checkout (own checkout, or read-only), so it does not
+    /// wait for another such job on its declared files (#350). False, as on records of older
+    /// builds, keeps the wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    isolated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault: Option<JobVault>,
     #[serde(
@@ -394,8 +511,22 @@ pub(crate) struct Job {
     merge_started: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_seconds: Option<f64>,
+    /// The fix rounds after failed merge queue tests (#350); a leader's send-back starts over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fix_rounds: Option<Rounds>,
+    /// Fixed, write-once timestamps for each stage of the job (#350 slice 1a); `started` still
+    /// shifts past review and merge waits for runtime and estimate callers.
+    #[serde(default, skip_serializing_if = "StageTimes::is_empty")]
+    stages: StageTimes,
+    /// Set each time the agent stops in the job checkout; cleared when it starts again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provisional: Option<Provisional>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_retried: bool,
+    /// The job was in a merge batch that did not land and was left by itself (#350): it only
+    /// merges alone from then on, also after a fix round or a retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    merge_alone: bool,
     /// Why roomia stopped the job at a limit (C13). Facts only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop: Option<Stop>,
@@ -408,6 +539,13 @@ pub(crate) struct Job {
     /// The `from_saved` jobs before this one, oldest first; its depth is the length.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     chain: Vec<String>,
+    /// The pending jobs whose sealed commits this job's checkout started from, oldest first
+    /// (#350). It does not land before they did; empty once its patch was replayed without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parents: Vec<Parent>,
+    /// Why the sealed job waits for one of its `parents`, while it is `Merging`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_wait: Option<String>,
     /// The shell command patterns a senior call expects to run (#247).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     expected_shell: Vec<String>,
@@ -423,9 +561,27 @@ pub(crate) struct Job {
     /// Shell commands the agent ran outside `expected_shell`, where the adapter sees them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shell_deviations: Option<crate::expected_shell::ShellDeviations>,
+    /// The shell commands of the agent's last turn were seen; a fix round starts it over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shell_seen: bool,
+    /// The sealed commit of the newest fix round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fix_head: Option<String>,
+    /// Why the job waits, or last waited, for leader review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_reason: Option<String>,
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation: Option<Conversation>,
+    /// The worker login and worker folder of the last attempt (#330). Older jobs have none: they
+    /// ran in the account's own folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker: Option<WorkerCall>,
+    /// The process (PID and start time) of a leader's foreground call that waits for this job
+    /// (#359). The leader cannot act while it lives. Not set for background calls and unattended
+    /// callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leader_call: Option<(u32, Option<u64>)>,
 }
 
 // C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
@@ -756,6 +912,21 @@ impl Job {
         })
     }
 
+    /// The room commit that carried the job's work, as its merge outcome says. `None` when the
+    /// outcome moved nothing, such as a job closed as accepted or one that changed nothing.
+    fn landing_commit(&self) -> Option<String> {
+        landing_commit(self.merge.as_ref()?)
+    }
+
+    /// The leader settled this job, so a merge its dead process left in the queue must not land
+    /// (#343): closed or acknowledged (done with an accepted or outside landing), or its result
+    /// was dismissed. A chair freed by the user (`chair_freed`) settles nothing, and a retry
+    /// makes the job pending again.
+    fn closed(&self) -> bool {
+        (self.status == Status::Done && self.merge_landed())
+            || (self.dismissed.is_some() && !self.status.pending())
+    }
+
     fn review_rejected(&self) -> bool {
         self.reviews
             .last()
@@ -789,12 +960,14 @@ impl Job {
     }
 
     fn running(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
+        let now = Utc::now();
         Self {
             id,
             chair: None,
             vacated_chairs: BTreeMap::new(),
             yielded_chair: None,
-            wants_chair: false,
+            wants_chair_since: None,
+            uncapped: false,
             stopping: false,
             stale: false,
             agent: config.agent(agent).into(),
@@ -811,7 +984,7 @@ impl Job {
             dismissed: None,
             chair_freed: None,
             task: task.into(),
-            started: Utc::now(),
+            started: now,
             finished: None,
             status: Status::Running,
             phase: None,
@@ -840,6 +1013,7 @@ impl Job {
             paths: Vec::new(),
             access: None,
             file_wait: None,
+            isolated: false,
             vault: None,
             result: None,
             overrun: None,
@@ -851,18 +1025,29 @@ impl Job {
             merge: None,
             merge_started: None,
             merge_seconds: None,
+            fix_rounds: None,
+            stages: StageTimes::called(now),
+            provisional: None,
             merge_retried: false,
+            merge_alone: false,
             stop: None,
             work: None,
             from_saved: None,
             chain: Vec::new(),
+            parents: Vec::new(),
+            parent_wait: None,
             expected_shell: Vec::new(),
             shell_free: None,
             role_downgraded: None,
             shell_undeclared: None,
             shell_deviations: None,
+            shell_seen: false,
+            fix_head: None,
+            review_reason: None,
             conversation: None,
             conversation_end: None,
+            worker: used_worker(config),
+            leader_call: None,
         }
     }
 
@@ -913,9 +1098,26 @@ impl Job {
             && !self.stopping
     }
 
+    /// The job keeps its chair until the leader acts on it: it waits for leader review, it is
+    /// blocked with a session to resume, or its conversation is open between two turns. Unlike
+    /// the chair of a job that runs or resolves a conflict, this one never comes free by itself.
+    fn holds_chair_for_leader(&self) -> bool {
+        !self.stopping
+            && ((self.status == Status::Review && self.holds_gate_chair())
+                || self.holds_blocked_chair()
+                || (!self.status.pending() && self.holds_conversation_chair()))
+    }
+
+    /// A leader's foreground call waits for this job, so the leader can do nothing else (#359).
+    fn blocks_leader(&self) -> bool {
+        self.leader_call
+            .is_some_and(|(pid, birth)| same_process(pid, birth))
+    }
+
     /// A job that only waits to merge keeps no chair from queued jobs (#318). The number is
     /// remembered, so the job can go back to it.
     fn yield_chair(&mut self) {
+        self.wants_chair_since = None;
         if let Some(chair) = self.chair.take() {
             self.vacated_chairs.insert(chair, self.started);
             self.yielded_chair = Some((chair, Utc::now()));
@@ -925,6 +1127,42 @@ impl Job {
     /// In review or the merge queue with no chair.
     fn merges_without_chair(&self) -> bool {
         matches!(self.status, Status::Review | Status::Merging) && self.chair.is_none()
+    }
+
+    /// A live process waits for a chair to run an agent for this job again. A dead one keeps no
+    /// place.
+    fn awaits_chair(&self) -> bool {
+        self.wants_chair_since.is_some()
+            && self.merges_without_chair()
+            && same_process(self.pid, self.birth)
+    }
+
+    /// Counts towards [`MAX_UNFINISHED`]: running, in a fix round, or in or on its way to the
+    /// merge queue. A job that waits for the leader does not, so an unread review stops no work,
+    /// and neither does one that waits for a job it started from.
+    fn unfinished(&self) -> bool {
+        self.status.seated() || (self.status == Status::Merging && self.parent_wait.is_none())
+    }
+
+    /// Whether queued jobs on the declared files of this one wait for it (#227), when either of
+    /// the two writes the room checkout (see `isolated`). A merging job's changes are not on the
+    /// room branch yet, so its files stay declared although it holds no chair. One that waits
+    /// for a parent holds none: the parent may have to run again on the same files, and a
+    /// blocked one can stay so for long.
+    fn holds_files(&self) -> bool {
+        self.occupies_chair() || (self.merges_without_chair() && self.parent_wait.is_none())
+    }
+
+    /// The job's work is sealed, not on the room branch and not settled by the leader, so a new
+    /// job on the same files may start from it (#350): in leader review or on its way through the
+    /// merge queue. A blocked or parked job may never land, so none starts from it. The
+    /// checkout has the last word (see [`crate::workspace::pin_parents`]).
+    fn seals_pending_work(&self) -> bool {
+        matches!(self.status, Status::Review | Status::Merging)
+            && self.dismissed.is_none()
+            && !self.stopping
+            && !self.merge_landed()
+            && !self.review_rejected()
     }
 
     /// The leader sent the job back and its revision is queued or running.
@@ -940,9 +1178,11 @@ impl Job {
     /// The revision's process stopped early. The job blocks instead of failing, so
     /// `roomia merge retry` can bring its checkout back to leader review.
     fn interrupt_revision(&mut self, now: DateTime<Utc>) {
+        self.stop_queue_clock(now);
         self.status = Status::Blocked;
         self.error = Some(REVISION_INTERRUPTED_ERROR.into());
         self.mark_finished(now);
+        self.stages.record_ended(now);
         self.plan = None;
         self.end_conversation();
     }
@@ -981,9 +1221,43 @@ impl Job {
         )
     }
 
-    /// The event log entry for this job's end: an unread finish (the same rule as the unread
-    /// list) or the leader's own cancel, which confirmed itself. `None` while it runs.
+    /// The provisional result while it is the newest thing to read: the agent stopped, and the
+    /// job is still on its way to land or stop. Review and a finished job have their own result.
+    fn readable_provisional(&self) -> Option<&Provisional> {
+        self.provisional
+            .as_ref()
+            .filter(|_| provisional_readable(self.status, self.stopping))
+    }
+
+    /// The event log entry for this job: its review request, its provisional result, or its
+    /// end: an unread finish (the same rule as the unread list) or the leader's own cancel,
+    /// which confirmed itself. `None` while it runs with nothing to read.
     fn event(&self) -> Option<events::Event> {
+        if let Some(provisional) = self.readable_provisional() {
+            // A leader waiting on the call gets the landed result from it.
+            if self.background == Some(false) {
+                return None;
+            }
+            return Some(events::Event {
+                seq: 0,
+                at: provisional.at,
+                kind: events::Kind::Provisional,
+                // Once per run of the agent: a send-back adds a review record, a fix round
+                // after failed queue tests does not.
+                key: format!("provisional:{}@{}", self.id, self.reviews.len()),
+                job: Some(self.id.clone()),
+                finished: None,
+                agent: Some(self.agent.clone()),
+                chair: self.chair,
+                status: Some(events::Kind::Provisional.name().into()),
+                line: format!(
+                    "{} provisional, not tested, not on the room branch: {} (read it with job_result)",
+                    self.id,
+                    events::first_line(&self.task, 80)
+                ),
+                text: None,
+            });
+        }
         if self.status == Status::Review {
             let review = self.reviews.last()?;
             return Some(events::Event {
@@ -1094,6 +1368,13 @@ impl Job {
         }
     }
 
+    /// Call before a queued job ends without having started: its wait is not runtime (#349).
+    fn stop_queue_clock(&mut self, now: DateTime<Utc>) {
+        if self.status == Status::Queued {
+            self.started = now;
+        }
+    }
+
     fn mark_finished(&mut self, now: DateTime<Utc>) {
         if self.waiting_on.take().is_some() {
             self.started = now;
@@ -1141,10 +1422,25 @@ fn user_caps() -> BTreeMap<String, usize> {
 }
 
 /// A queued job that did not start keeps its turn on the files it declared (#227).
-fn remember_ahead(ahead: &mut Vec<(String, JobAccess)>, job: &Job) {
+fn remember_ahead(ahead: &mut Vec<(String, JobAccess, bool)>, job: &Job) {
     if let Some(access) = &job.access {
-        ahead.push((job.id.clone(), access.clone()));
+        ahead.push((job.id.clone(), access.clone(), job.isolated));
     }
+}
+
+/// [`crate::adapter::stays_out_of_room_checkout`] for a new job that declared access. When it
+/// cannot tell, the job waits as one that writes the room checkout.
+fn starts_isolated(room: &Room, agent: &str, config: &Config, access: Option<&JobAccess>) -> bool {
+    access.is_some()
+        && crate::adapter::stays_out_of_room_checkout(room, agent, config).unwrap_or(false)
+}
+
+/// What a job records about the worker part of its call: nothing when there is nothing to say.
+fn used_worker(config: &Config) -> Option<WorkerCall> {
+    config
+        .worker
+        .clone()
+        .filter(|worker| worker.record().is_some())
 }
 
 fn session_owner(mut job: Job, cost_account: Option<&str>) -> Job {
@@ -1220,6 +1516,38 @@ pub struct JobSummary {
     pub(crate) stopping: bool,
     #[serde(default)]
     pub conversation: Option<Conversation>,
+    /// The agent stopped and its provisional result can be read, by the rule of
+    /// `Job::readable_provisional`. Until `statusline_job` applies that rule, only whether the
+    /// record has one.
+    #[serde(default, deserialize_with = "deserialize_is_object")]
+    pub provisional: bool,
+    /// The job is done and its work reached the room branch, by the rule of
+    /// `Job::landing_commit`. Set by `statusline_job`.
+    #[serde(skip)]
+    pub landed: bool,
+}
+
+/// Whether the value is an object. Any other JSON reads as false, so it never hides the job.
+fn deserialize_is_object<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    Value::deserialize(deserializer).map(|value| value.is_object())
+}
+
+/// The one rule for a landing, shared by [`Job`] and [`JobSummary`]: see
+/// [`Job::landing_commit`].
+fn landing_commit(merge: &Value) -> Option<String> {
+    if let Some(landing) = crate::landed_outside::recorded(merge) {
+        return Some(landing.commit);
+    }
+    let to = merge["to"].as_str()?;
+    (merge["from"].as_str() != Some(to)).then(|| to.to_owned())
+}
+
+/// The one rule for when a provisional result can be read, shared by [`Job`] and
+/// [`JobSummary`]: see [`Job::readable_provisional`].
+fn provisional_readable(status: Status, stopping: bool) -> bool {
+    matches!(status, Status::Running | Status::Waiting | Status::Merging) && !stopping
 }
 
 /// The one rule for an unread result, shared by [`Job`] and [`JobSummary`]: a finished
@@ -1279,7 +1607,12 @@ fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
 }
 
 fn active_phase(status: Status, phase: Option<&str>) -> Option<&str> {
-    phase.filter(|_| matches!(status, Status::Running | Status::Review | Status::Merging))
+    phase.filter(|_| {
+        matches!(
+            status,
+            Status::Queued | Status::Running | Status::Review | Status::Merging
+        )
+    })
 }
 
 impl JobSummary {
@@ -1415,6 +1748,35 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
     jobs
 }
 
+/// The provider session ids `room`'s jobs ran in, with those its agents continue from
+/// (`sessions.json`). Takes no lock; a record that cannot be read is left out.
+pub fn session_ids(room: &Path) -> BTreeSet<String> {
+    #[derive(Deserialize)]
+    struct Saved {
+        #[serde(default)]
+        session: Option<String>,
+    }
+    let mut ids: BTreeSet<String> = fs::read(room.join("sessions.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+        .into_iter()
+        .flat_map(BTreeMap::into_values)
+        .collect();
+    ids.extend(
+        fs::read_dir(room.join("jobs"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|path| {
+                let saved: Saved = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+                saved.session
+            }),
+    );
+    ids
+}
+
 /// One record as [`statusline_jobs`] lists it.
 fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
     let read = || -> Result<JobSummary> {
@@ -1453,7 +1815,7 @@ fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
             .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
     {
         let now = Utc::now();
-        if job.waiting_on.take().is_some() {
+        if job.waiting_on.take().is_some() || job.status == Status::Queued {
             job.started = now;
         }
         job.finished = Some(now);
@@ -1471,6 +1833,10 @@ fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
         job.finished = Some(now);
         job.status = Status::Blocked;
     }
+    // After the status is settled: a job whose process died is not provisional any more.
+    job.provisional &= provisional_readable(job.status, job.stopping);
+    job.landed =
+        job.status == Status::Done && job.merge.as_ref().and_then(landing_commit).is_some();
     Some(job)
 }
 
@@ -1626,6 +1992,9 @@ pub struct Submission {
     /// A read-only call that keeps its chair for follow-up turns (#249): the conversation the
     /// job opens when its first turn finishes `done`.
     pub conversation: Option<Conversation>,
+    /// The leader waits for this job in the submitting process and can do nothing else
+    /// meanwhile (#359): a wait for a chair that only the leader can free ends with an error.
+    pub leader_waits: bool,
 }
 
 struct PlanLink {
@@ -1768,7 +2137,8 @@ impl Jobs {
                 continue;
             }
             inbox.last_seq = inbox.last_seq.max(event.seq);
-            if event.kind == events::Kind::Review {
+            // A review request or a provisional result the job has moved past is dropped.
+            if matches!(event.kind, events::Kind::Review | events::Kind::Provisional) {
                 if event
                     .job
                     .as_deref()
@@ -1879,6 +2249,13 @@ impl Jobs {
         // path again now that the lock is held, since records are written by path.
         self.check_fence()?;
         Ok(lock)
+    }
+
+    /// Runs `step` under the jobs lock, so that it cannot interleave with a change to a job
+    /// record such as [`Jobs::close_merge`].
+    pub(crate) fn locked<T>(&self, step: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _lock = self.lock()?;
+        step()
     }
 
     /// Open (creating it if needed) the jobs directory. A fenced handle opens it relative to
@@ -2448,7 +2825,14 @@ impl Jobs {
             && !job.status.pending()
             && (job.dismissed.is_some() || job.status != Status::Blocked || job.review_rejected());
         let changes = landed
-            .and_then(|merge| Some((merge["from"].as_str()?, merge["to"].as_str()?)))
+            .and_then(|merge| {
+                if merge["batch"].is_null() {
+                    return Some((merge["from"].as_str()?, merge["to"].as_str()?));
+                }
+                // One commit landed several jobs (#350): only its own commits say what this one
+                // changed.
+                Some((merge["source"]["base"].as_str()?, merge["head"].as_str()?))
+            })
             .filter(|(base, end)| base != end)
             .map(|(base, end)| {
                 changed_paths(&workspace, Some(base), Some(end), &Default::default())
@@ -2867,29 +3251,35 @@ impl Jobs {
         let mut jobs = self.records_cached()?;
         let mut occupied = HashSet::new();
         let mut active_agents = HashMap::new();
-        // The declared access of the jobs that hold a chair (#227).
-        let mut working: Vec<(String, JobAccess)> = Vec::new();
-        // Jobs whose runner waits for a chair to run an agent again (#318).
-        let mut wanted = 0;
+        // The declared access of the jobs that hold their files (#227), each with `isolated`.
+        let mut working: Vec<(String, JobAccess, bool)> = Vec::new();
+        let mut unfinished = 0;
         for job in &mut jobs {
             self.refresh(job)?;
+            unfinished += usize::from(job.unfinished());
             if job.occupies_chair() {
                 occupied.extend(job.chair);
                 *active_agents.entry(job.agent.clone()).or_insert(0) += 1;
-            } else if job.wants_chair
-                && job.merges_without_chair()
-                && same_process(job.pid, job.birth)
-            {
-                wanted += 1;
             }
-            // A merging job's changes are not on the room branch yet, so its files stay
-            // declared although it holds no chair.
-            if (job.occupies_chair() || job.merges_without_chair())
+            if job.holds_files()
                 && let Some(access) = &job.access
             {
-                working.push((job.id.clone(), access.clone()));
+                working.push((job.id.clone(), access.clone(), job.isolated));
             }
         }
+        // Older runners with no assigned chair still count against the room limit.
+        let running = active_agents.values().sum::<usize>();
+        // Jobs that wait to run an agent again come before the queue (#318, #350): the chair and
+        // the agent of each one that could start are kept for it.
+        let wanted = self
+            .ready_waiters(
+                &jobs,
+                Self::chair_waiters(&jobs),
+                &mut active_agents,
+                settings,
+                caps,
+            )?
+            .len();
 
         let mut queue: Vec<_> = jobs
             .iter_mut()
@@ -2900,8 +3290,6 @@ impl Jobs {
         });
         let mut free = (1..=capacity).filter(|chair| !occupied.contains(chair));
         let mut chair = free.next();
-        // Older runners with no assigned chair still count against the room limit.
-        let running = active_agents.values().sum::<usize>();
         let mut remaining = capacity.saturating_sub(running + wanted);
         // Memory admission (comms C12): below `[room] min_free_mem` no further chair is taken,
         // but a room with nothing running still starts one job, so the queue never stalls on
@@ -2911,20 +3299,28 @@ impl Jobs {
         // is not starved by fresh calls arriving after it.
         let mut held = HashSet::new();
         // Earlier queued jobs that did not start keep their turn on their own files.
-        let mut ahead: Vec<(String, JobAccess)> = Vec::new();
+        let mut ahead: Vec<(String, JobAccess, bool)> = Vec::new();
         for job in queue {
             // The file wait is display state: refresh it even when the job cannot start
             // this pass, so a stale "waiting on files" does not linger (#227).
+            // Two jobs that stay out of the room checkout never wait for each other (#350).
+            let isolated = job.isolated;
             let wait = job.access.as_ref().and_then(|access| {
                 working
                     .iter()
-                    .find_map(|(id, other)| access.conflicts(other).map(|path| (id.clone(), path)))
+                    .filter(|(_, _, other)| !(isolated && *other))
+                    .find_map(|(id, other, _)| {
+                        access.conflicts(other).map(|path| (id.clone(), path))
+                    })
                     .or_else(|| {
-                        ahead.iter().find_map(|(id, other)| {
-                            access
-                                .conflicts_in_queue(other)
-                                .map(|path| (id.clone(), path))
-                        })
+                        ahead
+                            .iter()
+                            .filter(|(_, _, other)| !(isolated && *other))
+                            .find_map(|(id, other, _)| {
+                                access
+                                    .conflicts_in_queue(other)
+                                    .map(|path| (id.clone(), path))
+                            })
                     })
             });
             if let Some((holder, path)) = &wait {
@@ -2938,6 +3334,19 @@ impl Jobs {
                 }
             } else if job.file_wait.take().is_some() {
                 self.save(job)?;
+            }
+            // So is the cap, which status shows as the job's phase.
+            let phase = (unfinished >= MAX_UNFINISHED && !job.uncapped).then(|| {
+                format!("at the cap of {MAX_UNFINISHED} unfinished jobs; starts when one ends")
+            });
+            let capped = phase.is_some();
+            if job.phase != phase {
+                job.phase = phase;
+                self.save(job)?;
+            }
+            if capped {
+                // It keeps no turn on its files: only jobs the cap never holds can start now.
+                continue;
             }
             let Some(seat) = chair.filter(|_| remaining > 0) else {
                 remember_ahead(&mut ahead, job);
@@ -2969,26 +3378,116 @@ impl Jobs {
             *active += 1;
             remaining -= 1;
             busy += 1;
+            unfinished += 1;
             chair = free.next();
         }
         Ok(())
     }
 
-    /// Waits for a chair for at most [`DEFAULT_CHAIR_WAIT`].
-    fn await_chair(&self, id: &str) -> Result<()> {
-        self.await_chair_with(id, DEFAULT_CHAIR_WAIT, Instant::now, thread::sleep)
+    /// The jobs whose runner waits for a chair to run an agent again, longest wait first.
+    fn chair_waiters(jobs: &[Job]) -> Vec<&Job> {
+        let mut waiting: Vec<_> = jobs.iter().filter(|job| job.awaits_chair()).collect();
+        waiting.sort_unstable_by(|left, right| {
+            (left.wants_chair_since, &left.id).cmp(&(right.wants_chair_since, &right.id))
+        });
+        waiting
     }
 
-    /// Waits until the job holds a chair. Stops with an error when the job was cancelled, the
-    /// room closed or `limit` elapsed on `now`; `NO_QUEUE_LIMIT` never expires.
-    fn await_chair_with(
+    /// The jobs of `waiting`, in order, that only lack a chair, each added to `active` (the jobs
+    /// per agent). One held back by its agent or by the files of a running job is left out, so it
+    /// keeps no chair from the others. Sealed work of a merging job holds nobody back here: two
+    /// merging jobs would wait for each other.
+    fn ready_waiters<'a>(
         &self,
-        id: &str,
-        limit: Duration,
-        mut now: impl FnMut() -> Instant,
-        mut sleep: impl FnMut(Duration),
-    ) -> Result<()> {
-        let deadline = now().checked_add(limit);
+        jobs: &'a [Job],
+        waiting: Vec<&'a Job>,
+        active: &mut HashMap<String, usize>,
+        settings: &Settings,
+        caps: &BTreeMap<String, usize>,
+    ) -> Result<Vec<&'a Job>> {
+        let mut working: Vec<(&JobAccess, bool)> = jobs
+            .iter()
+            .filter(|job| job.status == Status::Running || job.stopping)
+            .filter_map(|job| Some((job.access.as_ref()?, job.isolated)))
+            .collect();
+        let mut ready = Vec::new();
+        for job in waiting {
+            let held = job.access.as_ref().is_some_and(|access| {
+                working.iter().any(|(other, isolated)| {
+                    !(job.isolated && *isolated) && access.conflicts(other).is_some()
+                })
+            });
+            let active = active.entry(job.agent.clone()).or_default();
+            if held || !self.agent_available_with(&job.agent, *active, false, settings, caps)? {
+                continue;
+            }
+            *active += 1;
+            if let Some(access) = &job.access {
+                working.push((access, job.isolated));
+            }
+            ready.push(job);
+        }
+        Ok(ready)
+    }
+
+    /// Ends a wait for a chair that would never end (#359): the leader waits for `job` in the
+    /// foreground, and every chair it could take is held by a job that waits for the leader. Any
+    /// other wait goes on (#349): a job that runs frees its chair by itself, and a leader who does
+    /// not wait can act. The caller holds the jobs lock.
+    fn ensure_chair_can_free(&self, job: &Job) -> Result<()> {
+        // Only the foreground send-back waits in review. A handed-off one is queued.
+        if job.status != Status::Review && !job.blocks_leader() {
+            return Ok(());
+        }
+        let room = self.0.parent().context("missing room")?;
+        let mut held = self.records_cached()?;
+        held.retain(|other| other.id != job.id);
+        for other in &mut held {
+            self.refresh(other)?;
+        }
+        held.retain(Job::holds_chair_for_leader);
+        if held.len() < RoomPolicy::load(room)?.chairs {
+            // The room has a chair, but the agent may not: its own cap, or a call that continues
+            // a session and waits for every other job of the agent (`agent_available_with`).
+            held.retain(|other| other.agent == job.agent);
+            let capped = Settings::load(room)?
+                .chairs(&job.agent)
+                .is_some_and(|cap| held.len() >= cap);
+            let continues = job.status == Status::Queued && job.continues && !held.is_empty();
+            if !capped && !continues {
+                return Ok(());
+            }
+        }
+        held.sort_unstable_by(|left, right| (left.chair, &left.id).cmp(&(right.chair, &right.id)));
+        let holders = held
+            .iter()
+            .map(|other| {
+                let why = match other.status {
+                    Status::Review => REVIEW_PHASE,
+                    Status::Blocked => "blocked",
+                    _ => "open conversation",
+                };
+                format!("{} ({}, {why})", other.id, other.agent)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "no chair can come free for job {} while the leader waits for it: every chair it could \
+             take is held by a job that waits for the leader: {holders}. Decide on one of them \
+             first (approve, send back or reject a review, retry or dismiss a blocked job, end a \
+             conversation), then try again",
+            job.id
+        )
+    }
+
+    /// Waits until the job holds a chair, however long that takes: queued time never counts
+    /// against a job (#349). Stops with an error when the job was cancelled, the room closed or
+    /// only the leader, who waits for this job, could free a chair (#359).
+    fn await_chair(&self, id: &str) -> Result<()> {
+        self.await_chair_with(id, thread::sleep)
+    }
+
+    fn await_chair_with(&self, id: &str, mut sleep: impl FnMut(Duration)) -> Result<()> {
         let mut interval = QUEUE_INTERVAL;
         loop {
             check_cancelled()?;
@@ -2999,54 +3498,51 @@ impl Jobs {
                     "room closed while job {id} waited for a chair"
                 );
                 let _lock = self.lock()?;
-                let mut status = self.read(id)?.status;
-                if status == Status::Queued {
+                let mut job = self.read(id)?;
+                if job.status == Status::Queued {
                     self.schedule(RoomPolicy::load(room)?.chairs, &Settings::load(room)?)?;
-                    status = self.read(id)?.status;
+                    job = self.read(id)?;
                 }
-                match status {
+                match job.status {
                     Status::Running => return Ok(()),
-                    Status::Queued => {}
+                    Status::Queued => self.ensure_chair_can_free(&job)?,
                     _ => bail!("queued job cancelled"),
                 }
             }
-            if let Some(deadline) = deadline {
-                let left = deadline.saturating_duration_since(now());
-                ensure!(
-                    !left.is_zero(),
-                    "job {id} waited {} minutes for a chair; the queue looks stuck. \
-                     The leader can cancel the jobs holding chairs or call again.",
-                    limit.as_secs() / 60
-                );
-                sleep(interval.min(left));
-            } else {
-                sleep(interval);
-            }
+            sleep(interval);
             interval = (interval * 2).min(MAX_QUEUE_INTERVAL);
         }
     }
 
     /// Waits for a chair for a job that gave its own up and is about to run an agent again,
     /// then saves it with the changes `seated` makes. The job stays in `status` meanwhile, so a
-    /// wait that fails loses nothing.
+    /// wait that fails loses nothing. The wait has no time limit (#349): it ends when the job
+    /// leaves `status` (cancelled, dismissed), this process is told to stop or only the leader,
+    /// who waits for this job, could free a chair (#359). The `wants_chair_since` of a waiter
+    /// that died holds no chair back.
     fn take_chair<T>(
         &self,
         id: &str,
         status: Status,
-        limit: Duration,
         seated: impl FnOnce(&mut Job) -> Result<T>,
     ) -> Result<T> {
-        let deadline = Instant::now().checked_add(limit);
         let mut interval = QUEUE_INTERVAL;
         let mut seated = Some(seated);
+        let mut waits = false;
         let mut attempt = || -> Result<Option<T>> {
             check_cancelled()?;
             let _lock = self.lock()?;
             let mut job = self.read(id)?;
             ensure!(job.status == status, "job {id} no longer waits for a chair");
+            if !waits {
+                // The place in line of an earlier wait, whose process died, is not this one's.
+                job.wants_chair_since = None;
+            }
             let Some(chair) = self.free_chair_for(&job)? else {
-                if !job.wants_chair {
-                    job.wants_chair = true;
+                self.ensure_chair_can_free(&job)?;
+                if !waits {
+                    waits = true;
+                    job.wants_chair_since = Some(Utc::now());
                     job.pid = process::id();
                     job.birth = process_birth(job.pid);
                     if status == Status::Merging {
@@ -3058,7 +3554,7 @@ impl Jobs {
             };
             job.chair = Some(chair);
             job.yielded_chair = None;
-            job.wants_chair = false;
+            job.wants_chair_since = None;
             let value = seated.take().context("job was already seated")?(&mut job)?;
             self.save(&job)?;
             Ok(Some(value))
@@ -3069,26 +3565,19 @@ impl Jobs {
                 Ok(None) => {}
                 Err(error) => break error,
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break anyhow::anyhow!(
-                    "job {id} waited {} minutes for a chair; the queue looks stuck. \
-                     The leader can cancel the jobs holding chairs or try again.",
-                    limit.as_secs() / 60
-                );
-            }
             thread::sleep(interval);
             interval = (interval * 2).min(MAX_QUEUE_INTERVAL);
         };
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        if job.wants_chair {
-            job.wants_chair = false;
+        if job.wants_chair_since.take().is_some() {
             self.save(&job)?;
         }
         Err(error)
     }
 
-    /// The chair `job` can run in now, if any. The caller holds the jobs lock.
+    /// The chair `job` can run in now, if any, after the jobs that have waited longer for one.
+    /// The caller holds the jobs lock.
     fn free_chair_for(&self, job: &Job) -> Result<Option<usize>> {
         if job.chair.is_some() {
             return Ok(job.chair);
@@ -3101,19 +3590,34 @@ impl Jobs {
         } else {
             Some(registry::lock_chairs()?)
         };
+        let mut others = self.records()?;
+        others.retain(|other| other.id != job.id);
+        let mut occupied = HashSet::new();
+        let mut active = HashMap::new();
+        for other in &mut others {
+            self.refresh(other)?;
+            if other.occupies_chair() {
+                occupied.extend(other.chair);
+                *active.entry(other.agent.clone()).or_insert(0) += 1;
+            }
+        }
+        // A job that does not wait yet goes behind all that do.
+        let mut waiting = Self::chair_waiters(&others);
+        waiting.retain(|other| {
+            job.wants_chair_since.is_none()
+                || (other.wants_chair_since, &other.id) < (job.wants_chair_since, &job.id)
+        });
+        waiting.push(job);
+        let ready = self.ready_waiters(&others, waiting, &mut active, &settings, &caps)?;
+        let free = (1..=RoomPolicy::load(room)?.chairs)
+            .filter(|chair| !occupied.contains(chair))
+            .count();
+        if ready.last().is_none_or(|last| last.id != job.id) || free < ready.len() {
+            return Ok(None);
+        }
         let mut preferred = job.clone();
         preferred.chair = job.yielded_chair.map(|(chair, _)| chair);
-        let Some(chair) = self.retry_chair(&preferred)? else {
-            return Ok(None);
-        };
-        let active = self
-            .records()?
-            .iter()
-            .filter(|other| other.agent == job.agent && other.occupies_chair())
-            .count();
-        Ok(self
-            .agent_available_with(&job.agent, active, false, &settings, &caps)?
-            .then_some(chair))
+        self.retry_chair(&preferred)
     }
 
     /// Seats a merging job before its conflict is resolved: the resolver borrows the chair.
@@ -3121,7 +3625,7 @@ impl Jobs {
         if !self.read(id).is_ok_and(|job| job.status == Status::Merging) {
             return Ok(());
         }
-        self.take_chair(id, Status::Merging, DEFAULT_CHAIR_WAIT, |job| {
+        self.take_chair(id, Status::Merging, |job| {
             job.phase = Some("resolving merge conflict".into());
             Ok(())
         })
@@ -3208,7 +3712,8 @@ impl Jobs {
             chair: None,
             vacated_chairs: BTreeMap::new(),
             yielded_chair: None,
-            wants_chair: false,
+            wants_chair_since: None,
+            uncapped: false,
             stopping: false,
             stale: false,
             agent: "agy".into(),
@@ -3254,6 +3759,7 @@ impl Jobs {
             paths: Vec::new(),
             access: None,
             file_wait: None,
+            isolated: false,
             vault: None,
             result: None,
             overrun: None,
@@ -3265,18 +3771,29 @@ impl Jobs {
             merge: None,
             merge_started: None,
             merge_seconds: None,
+            fix_rounds: None,
+            stages: StageTimes::called(started),
+            provisional: None,
             merge_retried: false,
+            merge_alone: false,
             stop: None,
             work: None,
             from_saved: None,
             chain: Vec::new(),
+            parents: Vec::new(),
+            parent_wait: None,
             expected_shell: Vec::new(),
             shell_free: None,
             role_downgraded: None,
             shell_undeclared: None,
             shell_deviations: None,
+            shell_seen: false,
+            fix_head: None,
+            review_reason: None,
             conversation: None,
             conversation_end: None,
+            worker: None,
+            leader_call: None,
         })?;
         Ok(instruction)
     }
@@ -3373,6 +3890,7 @@ impl Jobs {
         job.expected_shell = submission.shell.expected_shell;
         job.shell_free = submission.shell.shell_free;
         job.conversation = submission.conversation;
+        job.leader_call = submission.leader_waits.then(this_process);
         job.role_downgraded = submission.shell.role_downgraded;
         job.shell_undeclared = submission.shell.shell_undeclared;
         if let Some(link) = link {
@@ -3427,6 +3945,8 @@ impl Jobs {
         let current = env::current_exe().ok();
         let runner = runner_path(current.as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
+        // Read before the lock: it runs Git.
+        let isolated = starts_isolated(room, agent, config, submission.access.as_ref());
         let _lock = self.lock()?;
         self.check_unread(submission.max_unread)?;
         let link = submission
@@ -3446,6 +3966,7 @@ impl Jobs {
             .map_err(|error| self.discard_start(&id, error))?;
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.background = Some(true);
+        job.isolated = isolated;
         job.plan = Some(plan);
         job.parent_session = non_empty(env::var(crate::leaders::RUN_VAR).ok());
         Self::apply_submission(&mut job, submission, link.as_ref());
@@ -3465,6 +3986,9 @@ impl Jobs {
         let mut receipt = json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate});
         if let Some(access) = &job.access {
             receipt["access"] = json!(access);
+        }
+        if let Some(phase) = job.phase() {
+            receipt["phase"] = phase.into();
         }
         Ok(receipt)
     }
@@ -3528,10 +4052,10 @@ impl Jobs {
         self.run_sync_in(None, agent, config, task, execute, job_result, submission)
     }
 
-    /// Runs a call in the chair `holder` keeps, such as the resolver of its merge conflict. A job
-    /// holds its chair until its check gate passes, so a call that works for it must not wait for
-    /// another one. The chair is handed back before the call is settled. A holder without a chair
-    /// makes this an ordinary [`Jobs::run_sync`].
+    /// Runs a call in the chair `holder` keeps, such as the resolver of its merge conflict: a
+    /// call that works for a job with a chair must not wait for another one. The chair is handed
+    /// back before the call is settled. A holder without a chair makes this an ordinary
+    /// [`Jobs::run_sync`].
     pub(crate) fn run_in_chair_of<T>(
         &self,
         holder: &str,
@@ -3568,6 +4092,10 @@ impl Jobs {
         let settings = Settings::load(room)?;
         #[cfg(target_os = "linux")]
         let _runner;
+        let isolated = submission.access.is_some()
+            && Room::open(room).is_ok_and(|room| {
+                starts_isolated(&room, agent, config, submission.access.as_ref())
+            });
         let (id, log) = {
             let _lock = self.lock()?;
             self.check_unread(submission.max_unread)?;
@@ -3586,6 +4114,9 @@ impl Jobs {
             }
             let mut job = Job::queued(id.clone(), agent, config, task, process::id());
             Self::apply_submission(&mut job, submission, link.as_ref());
+            job.isolated = isolated;
+            // The merge queue waits for a resolver, so the jobs behind it could never make room.
+            job.uncapped = holder.is_some();
             let lent = match holder {
                 Some(holder) => self
                     .lend_chair(holder, &mut job)
@@ -3615,6 +4146,8 @@ impl Jobs {
     /// when `holder` has no chair. The caller holds the jobs lock.
     fn lend_chair(&self, holder: &str, borrower: &mut Job) -> Result<bool> {
         let mut lender = self.read(holder)?;
+        // Who waits for the holder waits for this call too.
+        borrower.leader_call = lender.leader_call;
         if !lender.has_seat() {
             return Ok(false);
         }
@@ -3701,11 +4234,13 @@ impl Jobs {
             }
             return Ok(());
         }
+        let now = Utc::now();
         if was_merging {
-            finish_merge_timing(&mut job);
+            finish_merge_timing_at(&mut job, now);
             self.restore_chair(&mut job);
         } else {
-            job.mark_finished(Utc::now());
+            job.stop_queue_clock(now);
+            job.mark_finished(now);
         }
         job.plan = None;
         let stop = run.as_ref().err().and_then(|error| stop_lesson(error));
@@ -3716,7 +4251,6 @@ impl Jobs {
             .filter(|error| {
                 !error.is::<crate::adapter::CallTimeout>()
                     && !error.is::<crate::adapter::WorktreeSealFailed>()
-                    && !error.is::<crate::adapter::CheckBlocked>()
                     && provider_refusal(error).is_none()
                     && !error.is::<crate::quota::LimitReached>()
             })
@@ -3746,9 +4280,6 @@ impl Jobs {
                     // C13: roomia stopped the running job at a limit and saved its work.
                     _ if job.stop.is_some() => Status::StoppedAtLimit,
                     error if error.is::<crate::adapter::CallTimeout>() => Status::Timeout,
-                    // The check gate stopped the job: its checkout and saved result stay, so
-                    // the leader reads the digest and `roomia merge retry` can still land it.
-                    error if error.is::<crate::adapter::CheckBlocked>() => Status::Blocked,
                     error if is_limit(error) => Status::LimitHit,
                     _ => Status::Failed,
                 };
@@ -3765,13 +4296,7 @@ impl Jobs {
                     job.workspace_warning
                         .take_if(|warning| warning.starts_with(RETAINED_PREFIX));
                 }
-                job.error = Some(match error.downcast_ref::<crate::adapter::CheckBlocked>() {
-                    Some(blocked) => format!(
-                        "{blocked}\nThe job checkout is kept: fix it there and run `roomia merge \
-                         retry {id}` to land it."
-                    ),
-                    None => format!("{error:#}"),
-                });
+                job.error = Some(format!("{error:#}"));
                 Ok(())
             }
         };
@@ -3801,6 +4326,10 @@ impl Jobs {
         if job.status != Status::Done {
             job.end_conversation();
         }
+        if !was_merging && job.stages.agent_started.is_some() && job.status != Status::LimitHit {
+            job.stages.record_agent_finished(now);
+        }
+        job.stages.record_ended(now);
         self.note_overrun(&mut job);
         self.save(&job)?;
         self.note_completion_facts(&job, stop);
@@ -4071,9 +4600,31 @@ impl Jobs {
                 role: job.role,
                 model: job.model,
                 effort: job.effort,
+                // The session is in the folder the job ran with, also when the worker login was
+                // signed in since.
+                worker: Some(job.worker.unwrap_or_default()),
                 ..Config::default()
             },
         ))
+    }
+
+    /// The worker login folder the CLI saved `session` in, from the newest job that ran it.
+    /// `None` is the account's own folder.
+    pub fn session_login(&self, session: &str) -> Result<Option<PathBuf>> {
+        let mut newest = None;
+        for id in self.ids()? {
+            let Some(job) = self.scanned(&id) else {
+                continue;
+            };
+            if job.session.as_deref() != Some(session) {
+                continue;
+            }
+            let time = job.session_at.or(job.finished).unwrap_or(job.started);
+            if newest.as_ref().is_none_or(|(prev, _)| time > *prev) {
+                newest = Some((time, job.worker.and_then(|worker| worker.login)));
+            }
+        }
+        Ok(newest.and_then(|(_, login)| login))
     }
 
     pub(crate) fn wait_for_workspace(&self, id: &str, holder: &str) -> Result<()> {
@@ -4089,9 +4640,11 @@ impl Jobs {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status.seated(), "job cancelled");
+        let now = Utc::now();
         job.status = Status::Running;
         job.waiting_on = None;
-        job.started = Utc::now();
+        job.started = now;
+        job.stages.record_agent_started(now);
         self.save(&job)
     }
 
@@ -4174,11 +4727,77 @@ impl Jobs {
         job.changes = changes;
         job.workspace_warning = workspace_warning;
         job.violation = violation;
+        job.stages.record_agent_finished(Utc::now());
         self.save(&job)
     }
 
     pub(crate) fn save_reply(&self, id: &str, text: &str) -> Result<()> {
-        atomic_write_private(&self.path(id, "md")?, text.as_bytes())
+        atomic_write_private(&self.path(id, "md")?, text.as_bytes())?;
+        let _lock = self.lock()?;
+        if let Ok(mut job) = self.read(id)
+            && job.stages.record_agent_finished(Utc::now())
+        {
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps what the agent left when it stopped, sealed as `commit` on `base`, for the leader
+    /// to read before the merge queue tests it (#350 slice 1b). The job's status and
+    /// read state do not change.
+    pub(crate) fn record_provisional(
+        &self,
+        id: &str,
+        reply: &str,
+        base: &str,
+        commit: &str,
+        diff: &str,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if !job.status.seated() || job.stopping {
+            return Ok(());
+        }
+        // Copies: a fix round replaces `ID.md` before its changes are sealed.
+        atomic_write_private(&self.path(id, "provisional.md")?, reply.as_bytes())?;
+        atomic_write_private(&self.path(id, "provisional.diff")?, diff.as_bytes())?;
+        job.provisional = Some(Provisional {
+            at: Utc::now(),
+            base: base.into(),
+            commit: commit.into(),
+        });
+        self.save(&job)
+    }
+
+    /// The provisional result of `job`, in place of a result it does not have yet.
+    fn provisional_result(&self, job: &Job) -> Result<Option<Value>> {
+        let Some(provisional) = job.readable_provisional() else {
+            return Ok(None);
+        };
+        let read = |extension: &str| -> Result<String> {
+            let path = self.path(&job.id, extension)?;
+            fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))
+        };
+        let mut result = json!({
+            "id": job.id,
+            "chair": job.chair,
+            "label": job.label(),
+            "agent": job.agent,
+            "account": job.account.as_deref().unwrap_or(&job.agent),
+            "provisional": true,
+            "status": job.status,
+            "phase": job.phase(),
+            "base": provisional.base,
+            "commit": provisional.commit,
+            "at": provisional.at,
+            "note": PROVISIONAL_NOTE,
+            "text": read("provisional.md")?,
+            "diff": read("provisional.diff")?,
+        });
+        if !job.warnings.is_empty() {
+            result["warnings"] = json!(job.warnings);
+        }
+        Ok(Some(result))
     }
 
     /// The workspace paths the job's call declared (`paths` or its plan task's), used to
@@ -4298,6 +4917,7 @@ impl Jobs {
                     job.vacated_chairs.insert(chair, job.started);
                 }
                 job.status = Status::Queued;
+                job.uncapped = true;
                 job.started = Utc::now();
             }
         }
@@ -4306,6 +4926,11 @@ impl Jobs {
         if job.agent != agent
             || job.account.as_deref() != Some(account)
             || job.config_dir != config_dir
+            || job
+                .worker
+                .as_ref()
+                .and_then(|worker| worker.login.as_deref())
+                != config.worker_login()
         {
             job.session = None;
             job.session_at = None;
@@ -4318,6 +4943,7 @@ impl Jobs {
         job.model = model;
         job.effort = config.effort;
         job.model_row = config.model_row;
+        job.worker = used_worker(config);
         job.estimate = config.estimate;
         job.timeout_seconds = Some(config.timeout.as_secs_f64());
         job.hard_timeout_seconds = Some(config.hard_timeout.as_secs_f64());
@@ -4353,8 +4979,10 @@ impl Jobs {
                     .map(|line| events::first_line(&line, 160));
             }
         }
+        let at = stop.at;
         job.stop = Some(stop);
         job.work = work;
+        job.stages.record_agent_finished(at);
         self.save(&job)
     }
 
@@ -4383,6 +5011,7 @@ impl Jobs {
                 job: id.clone(),
                 commit,
                 base: work.base.clone(),
+                parents: job.parents.clone(),
             })
         });
         saved.with_context(|| format!("job {id} has no saved work"))
@@ -4405,6 +5034,100 @@ impl Jobs {
         Ok(work)
     }
 
+    /// The commits job `id` starts from besides the room branch: those of the pending jobs that
+    /// changed a file it declared it writes, oldest first (#350).
+    pub(crate) fn pin_parents(&self, room: &Room, id: &str) -> Result<Vec<Parent>> {
+        let new = self.read(id)?;
+        let mut pending = self.records_cached()?;
+        let now = Utc::now();
+        for job in &mut pending {
+            project(job, &self.0, now);
+        }
+        pending.retain(|job| job.id != id && job.seals_pending_work());
+        pending.sort_unstable_by(|left, right| {
+            (left.stages.called.unwrap_or(left.started), &left.id)
+                .cmp(&(right.stages.called.unwrap_or(right.started), &right.id))
+        });
+        let pending: Vec<String> = pending.into_iter().map(|job| job.id).collect();
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::workspace::pin_parents(room, &pending, &new.paths, new.access.as_ref())
+    }
+
+    /// Job `id` writes the room checkout after all, so it keeps the file wait (#350).
+    pub(crate) fn record_shared_checkout(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.isolated {
+            job.isolated = false;
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    /// Records the pending jobs whose commits the checkout of job `id` started from (#350).
+    pub(crate) fn record_parents(&self, id: &str, parents: &[Parent]) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.parents != parents {
+            job.parents = parents.to_vec();
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    /// Shows why a sealed job waits for one of its parents as its phase, or with `None` that the
+    /// wait is over. The job is not in the merge queue meanwhile, so no stage is recorded.
+    pub(crate) fn set_parent_wait(&self, id: &str, reason: Option<&str>) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.status != Status::Merging || job.parent_wait.as_deref() == reason {
+            return Ok(());
+        }
+        job.phase = Some(reason.unwrap_or("queued").into());
+        job.parent_wait = reason.map(str::to_owned);
+        self.save(&job)
+    }
+
+    /// Where a parent whose pinned commit is not on the room branch stands.
+    pub(crate) fn parent_state(&self, parent: &Parent) -> ParentState {
+        let ended = |why| ParentState::Ended { why, landed: None };
+        let Ok(job) = self.projected(&parent.job, Utc::now()) else {
+            let gone = self
+                .path(&parent.job, "json")
+                .is_ok_and(|path| matches!(path.try_exists(), Ok(false)));
+            return if gone {
+                ended("its record is gone")
+            } else {
+                ParentState::Open("its record cannot be read")
+            };
+        };
+        if job.review_rejected() && !job.merge_landed() {
+            return ended("the leader rejected it");
+        }
+        if job.merge_landed() {
+            return ParentState::Ended {
+                why: "it was closed without landing",
+                landed: job.landing_commit(),
+            };
+        }
+        match job.status {
+            Status::Review => ParentState::Open("it waits for leader review"),
+            Status::Merging if job.parent_wait.is_some() => {
+                ParentState::Open("it waits for a job it started from")
+            }
+            Status::Merging => ParentState::Open("it is in the merge queue"),
+            Status::Queued | Status::Running | Status::Waiting | Status::Handoff => {
+                ParentState::Open("its agent is changing it")
+            }
+            Status::Blocked if job.dismissed.is_none() => ParentState::Open("it is blocked"),
+            _ if job.error.as_deref() == Some(CANCELLED_ERROR) => ended("it was cancelled"),
+            _ if job.dismissed.is_some() => ended("the leader dismissed it"),
+            _ => ended("it ended without landing"),
+        }
+    }
+
     /// A continued job (`continue: ID`) whose earlier job has saved work it does not start
     /// from: the fact line that says so, so the clean checkout is never silent.
     pub(crate) fn unused_saved_work(&self, parent: &str) -> Option<String> {
@@ -4415,19 +5138,20 @@ impl Jobs {
         ))
     }
 
-    /// Compares the shell commands the adapter saw with the job's `expected_shell` and keeps
-    /// the ones outside it (#247). Only for a job with a list; record only, never a refusal.
+    /// Notes that the adapter saw the turn's shell commands, and keeps the ones outside the
+    /// job's `expected_shell` (#247). Only a job with a list is compared; record only, never a
+    /// refusal.
     pub(crate) fn record_shell_commands(&self, id: &str, ran: &[String]) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        let Some(found) = crate::expected_shell::deviations(&job.expected_shell, ran)
+        job.shell_seen = true;
+        if let Some(found) = crate::expected_shell::deviations(&job.expected_shell, ran)
             .filter(|_| !job.expected_shell.is_empty())
-        else {
-            return Ok(());
-        };
-        match &mut job.shell_deviations {
-            Some(existing) => existing.merge(found),
-            None => job.shell_deviations = Some(found),
+        {
+            match &mut job.shell_deviations {
+                Some(existing) => existing.merge(found),
+                None => job.shell_deviations = Some(found),
+            }
         }
         self.save(&job)
     }
@@ -4650,6 +5374,7 @@ impl Jobs {
             landed_outside: job.landed_outside(),
             access: job.access,
             file_wait: job.file_wait,
+            parents: job.parents,
             conversation: job.conversation,
             shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
@@ -4922,7 +5647,8 @@ impl Jobs {
         job.plan = None;
         job.phase = None;
         job.stale = false;
-        job.finished.get_or_insert_with(Utc::now);
+        let ended = *job.finished.get_or_insert_with(Utc::now);
+        job.stages.record_ended(ended);
         job.seen_at = None;
         job.end_conversation();
         if let Some(chair) = job.chair.take() {
@@ -4953,6 +5679,41 @@ impl Jobs {
             return None;
         }
         serde_json::from_value(job.merge?).ok()
+    }
+
+    /// The recorded outcome of a job whose work landed, also before its own process has marked
+    /// the job done.
+    pub(crate) fn recorded_landing(&self, id: &str) -> Option<MergeOutcome> {
+        let job = self.read(id).ok()?;
+        if !job.merge_landed() {
+            return None;
+        }
+        serde_json::from_value(job.merge?).ok()
+    }
+
+    /// Whether the job may only merge alone, see [`Job::merge_alone`]. So may one without a
+    /// record, which cannot say whether it needs a review.
+    pub(crate) fn merges_alone(&self, id: &str) -> bool {
+        self.read(id).map_or(true, |job| job.merge_alone)
+    }
+
+    /// Keeps the job out of every later merge batch.
+    pub(crate) fn merge_alone(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if !job.merge_alone {
+            job.merge_alone = true;
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the sealed job still has to wait for the leader before it may land. Changes
+    /// nothing, unlike [`Jobs::request_merge_review`].
+    pub(crate) fn needs_merge_review(&self, id: &str, pending: &PendingMerge) -> Result<bool> {
+        let _lock = self.lock()?;
+        let job = self.read(id)?;
+        Ok(job.status == Status::Review || self.review_reason(&job, pending, None)?.is_some())
     }
 
     fn merges_from(jobs: &[Job]) -> crate::merge_queue::MergeRecords {
@@ -5091,6 +5852,9 @@ impl Jobs {
         if let Some(conversation) = job.conversation {
             entry["conversation"] = json!(conversation);
         }
+        if !job.parents.is_empty() {
+            entry["parents"] = json!(job.parents);
+        }
         entry
     }
 
@@ -5221,6 +5985,19 @@ impl Jobs {
     /// Wait for one job's result or review request without marking its result read,
     /// so the leader still receives it through `job_result`. Returns a compact status.
     pub fn wait_finish(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
+        self.wait_compact(prefix, timeout, false)
+    }
+
+    /// Like [`Jobs::wait_finish`], but also returns once the provisional result can be read;
+    /// the reply then has `provisional: true`.
+    pub fn wait_provisional(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
+        self.wait_compact(prefix, timeout, true)
+    }
+
+    fn wait_compact(&self, prefix: &str, timeout: Option<Duration>, early: bool) -> Result<Value> {
+        let ready = |job: &Job| {
+            job.status.result_ready() || (early && job.readable_provisional().is_some())
+        };
         let started = Instant::now();
         let wait = self.begin_wait([prefix])?;
         let mut jobs = self.wait_jobs(
@@ -5228,17 +6005,17 @@ impl Jobs {
             timeout,
             Duration::from_millis(50),
             || false,
-            |jobs| jobs.iter().any(|job| job.status.result_ready()),
+            |jobs| jobs.iter().any(ready),
         )?;
         let job = jobs.pop().context("missing job")?;
         ensure!(
-            job.status.result_ready(),
+            ready(&job),
             "timed out waiting for {} after {:.3}s (job is still pending)",
             job.label(),
             started.elapsed().as_secs_f64()
         );
         let label = job.label();
-        Ok(json!({
+        let mut reply = json!({
             "id": job.id,
             "chair": job.chair,
             "label": label,
@@ -5247,7 +6024,11 @@ impl Jobs {
             "finished": job.finished,
             "seen_at": job.seen_at,
             "error": job.error,
-        }))
+        });
+        if !job.status.result_ready() {
+            reply["provisional"] = true.into();
+        }
+        Ok(reply)
     }
 
     /// Wait for several jobs: until the first one finishes, or with `all` until every one has.
@@ -5434,7 +6215,8 @@ impl Jobs {
     }
 
     /// Like `result_with_note`, but leaves the job unread until `mark_selected_seen` confirms
-    /// the reply was written.
+    /// the reply was written. A job whose agent stopped but that has not landed gives its
+    /// provisional result (`provisional: true`), which is never marked read.
     pub fn peek_result_with_note(&self, id: &str, note: Option<&str>) -> Result<Value> {
         self.read_result(id, note, true, false)
     }
@@ -5450,6 +6232,10 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
+        // Only a peek gives it: `result` and `wait` promise the job's own result.
+        if !mark && let Some(result) = self.provisional_result(&job)? {
+            return Ok(result);
+        }
         self.read_job_result(&mut job, note, report_failure, mark)
     }
 
@@ -5487,6 +6273,9 @@ impl Jobs {
                     let review = job.reviews.last().context("missing review request")?;
                     result["merge"] = json!({"state": "waiting_for_review", "head": review.commit});
                     result["warning"] = format!("Waiting for leader review. {REVIEW_HINT}").into();
+                    if let Some(reason) = &job.review_reason {
+                        result["review_reason"] = reason.as_str().into();
+                    }
                     if let Some(result) = result.as_object_mut() {
                         result.remove("worktree_merge_blocked");
                     }
@@ -5589,6 +6378,9 @@ impl Jobs {
             if let Some(reason) = &job.outside_plan_reason {
                 result["reason"] = reason.as_str().into();
             }
+            if let Some(worker) = job.worker.as_ref().and_then(WorkerCall::record) {
+                result["worker"] = worker;
+            }
             if result["account"].is_null() && !job.handoff {
                 result["account"] = job.account.as_deref().unwrap_or(&job.agent).into();
             }
@@ -5617,6 +6409,9 @@ impl Jobs {
             job.status != Status::Review,
             "use job_review_reject or roomia merge reject"
         );
+        if job.status == Status::Merging {
+            self.ensure_not_landing(&id, "cancelled")?;
+        }
         if job.status.seated() {
             ensure!(job.plan.is_some(), "only background jobs can be cancelled");
             interrupt(&job)?;
@@ -5624,10 +6419,13 @@ impl Jobs {
         }
         job.end_conversation_because("cancelled");
         let was_running = job.status == Status::Running;
+        let now = Utc::now();
+        job.stop_queue_clock(now);
         job.status = Status::Failed;
         self.restore_chair(&mut job);
         job.error = Some(CANCELLED_ERROR.into());
-        job.mark_finished(Utc::now());
+        job.mark_finished(now);
+        job.stages.record_ended(now);
         job.plan = None;
         // The reply to the cancel is the leader's confirmation: nothing is left to read.
         if leader {
@@ -5651,17 +6449,187 @@ impl Jobs {
         }))
     }
 
+    /// Refuses to cancel, close or dismiss a job the merge queue is landing. The Git command that
+    /// moves the branch goes on when its process is killed, which frees the jobs lock. Call it
+    /// under that lock: the queue marks a landing under it.
+    fn ensure_not_landing(&self, id: &str, ended: &str) -> Result<()> {
+        let room = Room::open(self.0.parent().context("missing room")?)?;
+        ensure!(
+            !merge_queue::is_landing(&room, id)?,
+            "the merge queue is landing job {id}, or landed it and has not recorded that yet; \
+             it cannot be {ended}. Check it again shortly, or run `roomia merge retry {id}`"
+        );
+        Ok(())
+    }
+
     /// Updates the phase on the same job record that holds the merge outcome.
     pub(crate) fn set_phase(&self, id: &str, phase: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
+        let mut changed = false;
         if matches!(job.status, Status::Running | Status::Merging)
             && job.phase.as_deref() != Some(phase)
         {
             job.phase = Some(phase.into());
+            changed = true;
+        }
+        if job.status == Status::Merging && job.stages.record_entered_merge_queue(Utc::now()) {
+            changed = true;
+        }
+        if changed {
             self.save(&job)?;
         }
         Ok(())
+    }
+
+    /// Whether `job` may still wait for leader review, so it has not entered the merge queue
+    /// yet. [`Jobs::review_reason`] decides once its commit is sealed.
+    fn may_wait_for_review(&self, job: &Job, head: Option<&str>) -> bool {
+        let approved = job.reviews.last().is_some_and(|review| {
+            head.is_none_or(|head| review.commit == head)
+                && review
+                    .verdict
+                    .as_ref()
+                    .is_some_and(|verdict| verdict.action == ReviewAction::Approved)
+        });
+        if approved {
+            return false;
+        }
+        !job.reviews.is_empty()
+            || self
+                .0
+                .parent()
+                .and_then(|room| RoomPolicy::load(room).ok())
+                .is_some_and(|policy| policy.merge.review != ReviewMode::None)
+    }
+
+    /// The one place that decides whether a sealed job waits for leader review before the merge
+    /// queue, and why, in one short line. `from` is the room head a conflict was resolved on;
+    /// without it the job's changes are read from the one its checkout recorded
+    /// ([`crate::workspace::Worktree::resolved_on`]), else from its starting commit.
+    fn review_reason(
+        &self,
+        job: &Job,
+        pending: &PendingMerge,
+        from: Option<&str>,
+    ) -> Result<Option<String>> {
+        let room = self.0.parent().context("missing room")?;
+        let mode = RoomPolicy::load(room)?.merge.review;
+        let worktree = &pending.worktree;
+        let shown = |files: &[PathBuf]| {
+            let names = files.iter().map(|file| file.display().to_string());
+            first_few(names, files.len())
+        };
+        if let Some(review) = job.reviews.last() {
+            let approved = review
+                .verdict
+                .as_ref()
+                .is_some_and(|verdict| verdict.action == ReviewAction::Approved);
+            if !approved {
+                return Ok(Some(
+                    "it already has a review, and a send-back stays in review".into(),
+                ));
+            }
+            // The approved diff started at a room commit the branch lost since, so it left out
+            // the room changes that would come back.
+            if worktree.discarded(&review.base)? {
+                return Ok(Some(RESTORES_DISCARDED.into()));
+            }
+            if review.commit == pending.head {
+                return Ok(None);
+            }
+            if mode == ReviewMode::Leader && job.fix_head.as_ref() == Some(&pending.head) {
+                let changed = worktree.paths_between(&review.commit, &pending.head)?;
+                let mut outside = worktree.undeclared(&job.paths, changed);
+                outside.extend(worktree.left_out_files(&job.paths)?);
+                return Ok((!outside.is_empty()).then(|| {
+                    format!(
+                        "after the approval a fix round changed, outside the declaration: {}",
+                        shown(&outside)
+                    )
+                }));
+            }
+            // The approval was for the patch on work that landed differently or not at all.
+            if worktree.replayed_from(&review.base) {
+                return Ok(Some(without_parents(worktree).unwrap_or_else(|| {
+                    "after the approval its patch was replayed, because work it started from \
+                     landed with other contents"
+                        .into()
+                })));
+            }
+            return Ok(Some("the commit changed after the approval".into()));
+        }
+        // In every mode: the job was written on work that never landed.
+        if let Some(reason) = without_parents(worktree) {
+            return Ok(Some(reason));
+        }
+        if mode == ReviewMode::None {
+            return Ok(None);
+        }
+        // Also when the declaration covers the files: the job did not make those changes.
+        if worktree.restores_discarded(&pending.head)? {
+            return Ok(Some(RESTORES_DISCARDED.into()));
+        }
+        let resolved = worktree.resolved_on(&pending.head)?;
+        let from = from.or(resolved).unwrap_or_else(|| worktree.review_base());
+        let changed = worktree.paths_between(from, &pending.head)?;
+        if mode == ReviewMode::Always {
+            return Ok((!changed.is_empty()).then(|| "review is set to always".into()));
+        }
+        let left_out = worktree.left_out_files(&job.paths)?;
+        if changed.is_empty() && left_out.is_empty() {
+            return Ok(None);
+        }
+        if job.paths.is_empty() && job.access.as_ref().is_none_or(JobAccess::is_empty) {
+            return Ok(Some("no declared files to compare its changes with".into()));
+        }
+        let mut outside = worktree.undeclared(&job.paths, changed);
+        outside.extend(left_out);
+        if !outside.is_empty() {
+            return Ok(Some(format!(
+                "changed outside the declaration: {}",
+                shown(&outside)
+            )));
+        }
+        if let Some(found) = job
+            .shell_deviations
+            .as_ref()
+            .filter(|found| found.count > 0)
+        {
+            return Ok(Some(format!(
+                "ran commands outside expected_shell: {}",
+                first_few(found.commands.iter().cloned(), found.count)
+            )));
+        }
+        // Only these two roles have no shell; a job without a recorded role may have had one.
+        if matches!(job.role.as_deref(), Some("intern" | "junior")) {
+            return Ok(None);
+        }
+        Ok(if job.shell_free.is_some() {
+            Some("shell_free: roomia cannot tell what its shell ran".into())
+        } else if job.expected_shell.is_empty() {
+            Some("it had a shell and no expected_shell list to compare with".into())
+        } else if !job.shell_seen {
+            Some(format!(
+                "it had a shell and roomia did not see its commands ({})",
+                job.agent
+            ))
+        } else {
+            None
+        })
+    }
+
+    pub(crate) fn review_reason_of(&self, id: &str) -> Option<String> {
+        self.read(id).ok()?.review_reason
+    }
+
+    /// Keeps the sealed commit of a fix round: after an approval, only what a fix round changed
+    /// outside the declaration brings the job back to review.
+    pub(crate) fn note_fix_head(&self, id: &str, head: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.fix_head = Some(head.into());
+        self.save(&job)
     }
 
     /// Moves the job into the merge queue and frees its chair for queued jobs (#318).
@@ -5673,12 +6641,153 @@ impl Jobs {
             "{} is not running, so it cannot enter the merge queue",
             job.label()
         );
+        let now = Utc::now();
         job.waiting_on = None;
         job.status = Status::Merging;
         job.phase = Some("queued".into());
-        job.merge_started = Some(Utc::now());
+        job.merge_started = Some(now);
+        if !self.may_wait_for_review(&job, None) {
+            job.stages.record_entered_merge_queue(now);
+        }
         job.yield_chair();
         self.save(&job)
+    }
+
+    /// Counts a failed merge queue test run of the job and decides what follows (#350). Rounds
+    /// that end are saved here with the job's `check` result; a round that starts is saved by
+    /// [`Jobs::begin_fix`], so one that never got a chair does not count. A run that landed is
+    /// counted by [`Jobs::record_queue_run`].
+    pub(crate) fn after_queue_test(
+        &self,
+        id: &str,
+        policy: &CheckPolicy,
+        cannot_resume: Option<&str>,
+        run: CheckRun,
+    ) -> Result<(Next, Rounds)> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        let (next, rounds) = count_queue_test(&mut job, policy, cannot_resume, run);
+        if matches!(next, Next::Ended(_)) {
+            job.fix_rounds = Some(rounds.clone());
+            self.save(&job)?;
+        }
+        Ok((next, rounds))
+    }
+
+    /// The `check` result saved on a job whose test run passed.
+    pub(crate) fn passed_check(&self, id: &str) -> Option<GateOutcome> {
+        let check = self.read(id).ok()?.result?.get("check")?.clone();
+        serde_json::from_value::<GateOutcome>(check)
+            .ok()
+            .filter(|check| check.state == GateState::Passed)
+    }
+
+    /// Seats a job whose tests failed in the merge queue and sets it running again for a fix
+    /// round (#350). It has already left the queue, so waiting for the chair holds up no other
+    /// job, and neither the merge nor that wait counts as runtime.
+    pub(crate) fn begin_fix(&self, id: &str, rounds: Rounds) -> Result<()> {
+        self.take_chair(id, Status::Merging, |job| {
+            // The attempt is discarded: its outcome leaves the record and the saved result.
+            let discarded = MergeOutcome {
+                state: MergeState::Accepted,
+                ..MergeOutcome::default()
+            };
+            apply_merge_result(job, &discarded, &Value::Null)?;
+            if let Some(result) = job.result.as_mut().and_then(Value::as_object_mut) {
+                result.remove("merge");
+                result.remove("check");
+            }
+            job.merge = None;
+            job.shell_seen = false;
+            finish_merge_timing_at(job, Utc::now());
+            job.finished = None;
+            job.status = Status::Running;
+            job.phase = Some(format!(
+                "fixing round {} ({} tokens spent)",
+                rounds.resumes,
+                rounds.tokens.saturating_add(rounds.fix_tokens)
+            ));
+            job.provisional = None;
+            job.error = None;
+            job.seen_at = None;
+            job.fix_rounds = Some(rounds);
+            if current_id().as_deref() != Some(id) {
+                // As for a review revision: a cancel would signal this process, which does more
+                // than run the job.
+                job.plan = None;
+            }
+            job.pid = process::id();
+            job.birth = process_birth(job.pid);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn add_fix_tokens(&self, id: &str, usage: Usage) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        let rounds = job.fix_rounds.get_or_insert_default();
+        rounds.fix_tokens = rounds
+            .fix_tokens
+            .saturating_add(usage.input_tokens)
+            .saturating_add(usage.output_tokens);
+        self.save(&job)
+    }
+
+    /// What the job has used so far, as its saved result says.
+    pub(crate) fn saved_usage(&self, id: &str) -> Result<Usage> {
+        let result = self.read(id)?.result.unwrap_or_default();
+        let tokens = |name: &str| result[name].as_u64().unwrap_or_default();
+        Ok(Usage {
+            input_tokens: tokens("input_tokens"),
+            cached_tokens: tokens("cached_tokens"),
+            output_tokens: tokens("output_tokens"),
+        })
+    }
+
+    /// Saves the result of a fix round over the one before it, with the tokens and the time of
+    /// both.
+    pub(crate) fn save_fix_result(&self, id: &str, mut round: Value) -> Result<()> {
+        let mut result = {
+            let _lock = self.lock()?;
+            self.read(id)?.result.unwrap_or_else(|| json!({}))
+        };
+        for name in ["input_tokens", "cached_tokens", "output_tokens"] {
+            let tokens = |value: &Value| value[name].as_u64().unwrap_or_default();
+            round[name] = tokens(&result).saturating_add(tokens(&round)).into();
+        }
+        let seconds = |value: &Value| value["seconds"].as_f64().unwrap_or_default();
+        round["seconds"] = (seconds(&result) + seconds(&round)).into();
+        if let (Some(result), Value::Object(round)) = (result.as_object_mut(), round) {
+            result.extend(round);
+        }
+        self.save_merge_result(id, result)
+    }
+
+    /// Ends a job whose fix round failed in a process that is not its own runner.
+    pub(crate) fn finish_failed_fix(&self, id: &str, error: &anyhow::Error) -> Result<()> {
+        self.finish_run(id, Err(error), true)
+    }
+
+    /// Gives a call that goes on with the job's own work the estimate and the time limits the
+    /// job started with.
+    pub(crate) fn keep_limits(&self, id: &str, config: &mut Config) -> Result<()> {
+        let job = self.read(id)?;
+        let limit =
+            |seconds: Option<f64>| seconds.and_then(|s| Duration::try_from_secs_f64(s).ok());
+        config.estimate = job.estimate;
+        config.timeout = limit(job.timeout_seconds).unwrap_or(config.timeout);
+        config.hard_timeout = limit(job.hard_timeout_seconds).unwrap_or(config.hard_timeout);
+        Ok(())
+    }
+
+    /// Runs `run` as part of the job: as it is in the job's own runner, and with the job's log
+    /// open in any other process (an approval, `roomia merge retry`).
+    pub(crate) fn as_job<T>(&self, id: &str, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        if current_id().as_deref() == Some(id) {
+            return run();
+        }
+        let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, true)?;
+        with_output(id, log, false, run)
     }
 
     pub(crate) fn has_review(&self, id: &str) -> bool {
@@ -5703,16 +6812,20 @@ impl Jobs {
         base: Option<&str>,
     ) -> Result<bool> {
         let _lock = self.lock()?;
-        let mut job = self.read(id)?;
-        if job.reviews.last().is_some_and(|review| {
-            review.commit == pending.head
-                && review
-                    .verdict
-                    .as_ref()
-                    .is_some_and(|verdict| verdict.action == ReviewAction::Approved)
-        }) {
+        let mut job = match self.read(id) {
+            Ok(job) => job,
+            // With nothing to review, a missing record holds nothing up.
+            Err(_)
+                if pending.worktree.sealed_paths(&pending.head)?.is_empty()
+                    && pending.worktree.left_out_files(&[])?.is_empty() =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(reason) = self.review_reason(&job, pending, base)? else {
             return Ok(false);
-        }
+        };
         ensure!(
             matches!(job.status, Status::Merging | Status::Review)
                 || (job.status == Status::Blocked
@@ -5721,6 +6834,7 @@ impl Jobs {
             job.label()
         );
         if job.status != Status::Review {
+            job.review_reason = Some(reason);
             self.open_review(&mut job, pending, base)?;
         }
         Ok(true)
@@ -5731,8 +6845,20 @@ impl Jobs {
         if job.merge_started.is_some() || job.finished.is_none() {
             finish_merge_timing_at(job, now);
         }
+        // A review from before a replay started from work the job no longer stands on, and one from
+        // before a reset can start from a room commit the branch lost.
+        let last = match job.reviews.last().map(|review| review.base.as_str()) {
+            Some(base)
+                if !pending.worktree.replayed_from(base)
+                    && !pending.worktree.discarded(base)? =>
+            {
+                Some(base)
+            }
+            _ => None,
+        };
         let base = base
-            .or_else(|| job.reviews.last().map(|review| review.base.as_str()))
+            .or(pending.worktree.resolved_on(&pending.head)?)
+            .or(last)
             .unwrap_or_else(|| pending.worktree.review_base())
             .to_owned();
         job.reviews.push(ReviewRequest {
@@ -5743,6 +6869,7 @@ impl Jobs {
             verdict: None,
         });
         job.status = Status::Review;
+        job.stages.record_waiting_for_review(now);
         // A review waits for the leader, who may send it back: it holds its chair if it can.
         self.restore_chair(job);
         job.phase = Some(REVIEW_PHASE.into());
@@ -5802,6 +6929,7 @@ impl Jobs {
         let (job, pending, diff) =
             self.record_approval(room, selector, receipt, reason, |job, pending| {
                 job.pid = process::id();
+                job.leader_call = Some(this_process());
                 let review = job.reviews.last().context("missing review request")?;
                 pending.worktree.review_diff(&review.base, &review.commit)
             })?;
@@ -5826,6 +6954,7 @@ impl Jobs {
                 job.pid = runner.insert(spawned).id();
                 // Nobody waits for this merge, so its end must reach the leader as a notice.
                 job.background = Some(true);
+                job.leader_call = None;
                 Ok(())
             })?;
         if let Some(runner) = runner {
@@ -5860,6 +6989,7 @@ impl Jobs {
             review.receipt.as_deref() == Some(receipt),
             "supply the receipt from the current diff. {REVIEW_HINT}"
         );
+        let approved_at = verdict.at;
         review.receipt = None;
         review.verdict = Some(verdict);
         let now = Utc::now();
@@ -5869,6 +6999,8 @@ impl Jobs {
         job.merge_started = Some(now);
         job.status = Status::Merging;
         job.phase = Some("queued".into());
+        job.stages.record_review_approved(approved_at);
+        job.stages.record_entered_merge_queue(now);
         let assigned = assign(&mut job, &pending)?;
         job.birth = process_birth(job.pid);
         job.seen_at = None;
@@ -5929,9 +7061,11 @@ impl Jobs {
             .save_review(room, &review.base, &pending.head)?;
         review.commit = pending.head;
         review.receipt = None;
+        let rejected_at = verdict.at;
         job.error = Some(format!("Leader rejected the changes: {}", verdict.reason));
         review.verdict = Some(verdict);
         job.status = Status::Blocked;
+        job.stages.record_ended(rejected_at);
         job.phase = None;
         job.plan = None;
         job.seen_at = Some(Utc::now());
@@ -5961,18 +7095,23 @@ impl Jobs {
             self.revisable_job(selector)?.id
         };
         // The agent resumes only in a chair, which a review may have to wait for (#318).
-        let log = self.take_chair(&id, Status::Review, DEFAULT_CHAIR_WAIT, |job| {
+        let log = self.take_chair(&id, Status::Review, |job| {
             let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, false)?;
             verdict.log_offset = log.metadata().ok().map(|meta| meta.len());
             let review = job.reviews.last_mut().context("missing review request")?;
             review.receipt = None;
             review.verdict = Some(verdict);
             job.status = Status::Running;
+            // As when a queued revision is seated: the wait for this chair is not runtime.
+            job.started = Utc::now();
             job.finished = None;
             job.plan = None;
             job.phase = None;
+            job.provisional = None;
+            job.fix_rounds = None;
             job.pid = process::id();
             job.birth = process_birth(job.pid);
+            job.leader_call = Some(this_process());
             Ok(log)
         })?;
         let result = with_output(&id, log, false, || run(&id));
@@ -6001,6 +7140,8 @@ impl Jobs {
         let mut verdict = review_verdict(ReviewAction::SentBack, note)?;
         let _lock = self.lock()?;
         let mut job = self.revisable_job(selector)?;
+        job.wants_chair_since = None;
+        job.uncapped = true;
         let chair = self.free_chair_for(&job)?;
         verdict.log_offset = fs::metadata(self.path(&job.id, "log")?)
             .ok()
@@ -6015,13 +7156,15 @@ impl Jobs {
         };
         job.chair = chair;
         job.yielded_chair = None;
-        job.wants_chair = false;
         job.finished = None;
         job.plan = None;
         job.phase = None;
+        job.provisional = None;
+        job.fix_rounds = None;
         job.seen_at = None;
         // Nobody waits for this run, so its end must reach the leader as a notice.
         job.background = Some(true);
+        job.leader_call = None;
         let runner = self.spawn_review_runner(room, &job.id)?;
         job.pid = runner.id();
         job.birth = process_birth(job.pid);
@@ -6079,8 +7222,10 @@ impl Jobs {
         review.verdict = None;
         // A new request time gives the leader a new notice.
         review.requested = now;
+        job.stop_queue_clock(now);
         job.mark_finished(now);
         job.status = Status::Review;
+        job.stages.record_waiting_for_review(now);
         job.phase = Some(REVIEW_PHASE.into());
         job.file_wait = None;
         job.warnings
@@ -6302,8 +7447,14 @@ impl Jobs {
         next_vault_attempt(&mut job);
         job.status = Status::Merging;
         job.phase = Some("queued".into());
+        // The checkout may have been fixed by hand since the agent stopped.
+        job.provisional = None;
+        if !self.may_wait_for_review(&job, Some(&pending.head)) {
+            job.stages.record_entered_merge_queue(now);
+        }
         job.pid = process::id();
         job.birth = process_birth(job.pid);
+        job.leader_call = Some(this_process());
         job.error = None;
         job.seen_at = None;
         job.dismissed = None;
@@ -6318,17 +7469,39 @@ impl Jobs {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status.seated() && !job.stopping, "job cancelled");
+        let check_ran = result
+            .get("check")
+            .and_then(|check| check["state"].as_str())
+            .is_some_and(|state| state != "skipped");
         // The reply was already saved by the adapter.
         let object = result.as_object_mut().context("missing job result")?;
         object.remove("text");
         object.insert("id".into(), id.into());
         job.result = Some(result);
+        if check_ran {
+            job.stages.record_check_gate_finished(Utc::now());
+        }
         self.save(&job)
     }
 
-    /// Stores the merge queue's outcome on the job and finishes recovered entries, which
-    /// have no original runner left to call `finish_merge`.
+    /// Stores the merge queue's outcome on the job. A merging job whose work landed is done with
+    /// the same save: its process can die before it calls `finish_merge`, and nothing would
+    /// finish the job later. So is a recovered entry, which has no original runner left.
     pub fn record_merge(&self, id: &str, merge: Value) -> Result<()> {
+        self.record_queue_run(id, merge, None)
+    }
+
+    /// [`Jobs::record_merge`] with the test run `[check]` reads, for a run that landed or failed:
+    /// `check` goes into the same save as the outcome, so no reader and no crash finds the job
+    /// finished without it. A landed run is counted here. For a failed one
+    /// [`Jobs::after_queue_test`] still decides what follows; until it has, `check` says the agent
+    /// was not resumed, which stays true if this process dies first.
+    pub(crate) fn record_queue_run(
+        &self,
+        id: &str,
+        merge: Value,
+        run: Option<(CheckPolicy, CheckRun)>,
+    ) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         if job.landed_outside().is_some() {
@@ -6338,18 +7511,27 @@ impl Jobs {
         if let Ok(outcome) = serde_json::from_value::<MergeOutcome>(merge.clone()) {
             let landed = outcome.state.landed();
             apply_merge_result(&mut job, &outcome, &merge)?;
+            if let Some((policy, run)) = run {
+                let unresumed = (!landed).then_some("roomia did not resume it");
+                let (_, rounds) = count_queue_test(&mut job, &policy, unresumed, run);
+                // A failed run is counted by `after_queue_test`.
+                if landed {
+                    job.fix_rounds = Some(rounds);
+                }
+            }
             // A stop can arrive after the fast-forward but before the outcome is written.
             let cancelled_after_landing = landed
                 && job.status == Status::Failed
                 && job.error.as_deref() == Some(CANCELLED_ERROR)
                 && job.merge_started.is_some();
             // A status refresh may already have blocked the job when its merging process died;
-            // the queue recovery that finishes the entry later still decides the outcome.
+            // the process that lands it in a batch, or recovers its entry, still decides the
+            // outcome.
             let interrupted = job.status == Status::Blocked
                 && job.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR);
-            if (outcome.recovered && (job.status == Status::Merging || interrupted))
-                || (outcome.outside.is_some()
-                    && matches!(job.status, Status::Merging | Status::Blocked))
+            let merging = job.status == Status::Merging;
+            if ((merging || interrupted) && (landed || outcome.recovered))
+                || (outcome.outside.is_some() && (merging || job.status == Status::Blocked))
                 || cancelled_after_landing
             {
                 self.complete_merge(&mut job, landed, outcome.reason);
@@ -6384,9 +7566,11 @@ impl Jobs {
     }
 
     fn complete_merge(&self, job: &mut Job, ok: bool, error: Option<String>) {
-        finish_merge_timing(job);
+        let now = Utc::now();
+        finish_merge_timing_at(job, now);
         job.plan = None;
         job.status = if ok { Status::Done } else { Status::Blocked };
+        job.stages.record_ended(now);
         self.restore_chair(job);
         job.error = (!ok).then(|| error.unwrap_or_else(|| "merge blocked".into()));
         self.note_overrun(job);
@@ -6419,6 +7603,8 @@ impl Jobs {
         if only_unchanged && !merge_queue::adds_nothing(room, &id).unwrap_or(false) {
             return Ok(None);
         }
+        // A job whose merging process died reads blocked while the queue's recovery lands it.
+        self.ensure_not_landing(&id, "closed")?;
         let head = job
             .merge
             .as_ref()
@@ -6438,7 +7624,8 @@ impl Jobs {
         job.plan = None;
         job.phase = None;
         job.stale = false;
-        job.finished.get_or_insert_with(Utc::now);
+        let ended = *job.finished.get_or_insert_with(Utc::now);
+        job.stages.record_ended(ended);
         job.seen_at = None;
         job.end_conversation();
         if let Some(chair) = job.chair.take() {
@@ -6693,6 +7880,10 @@ impl Jobs {
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         ensure!(!job.status.pending(), "{} is still running", job.label());
+        // The queue reads a dismissed result as a closed job.
+        if what == Dismissal::Result && job.status == Status::Blocked {
+            self.ensure_not_landing(&id, "dismissed")?;
+        }
         job.end_conversation_because("dismissed");
         match what {
             Dismissal::Result => {
@@ -6715,7 +7906,7 @@ impl Jobs {
     fn view(&self, job: &Job, progress_chars: usize) -> Result<Value> {
         let finished = job.finished.unwrap_or_else(Utc::now);
         let started = (job.status != Status::Waiting).then_some(job.started);
-        let elapsed = if job.status == Status::Waiting {
+        let elapsed = if matches!(job.status, Status::Queued | Status::Waiting) {
             0.0
         } else if let (Status::Merging, Some(merging)) = (job.status, job.merge_started) {
             (merging - job.started).num_milliseconds().max(0) as f64 / 1000.0
@@ -6757,13 +7948,29 @@ impl Jobs {
             "above_default_reasons": job.above_default_reasons,
             "parent_session": job.parent_session,
             "merge": job.merge, "merge_seconds": job.merge_seconds,
+            "stages": job.stages,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
         });
         if let Some(phase) = job.phase() {
             view["phase"] = phase.into();
         }
+        if let Some(provisional) = job.readable_provisional() {
+            view["provisional"] = json!({
+                "at": provisional.at,
+                "base": provisional.base,
+                "commit": provisional.commit,
+                "reply": self.path(&job.id, "provisional.md")?,
+                "diff": self.path(&job.id, "provisional.diff")?,
+                "note": PROVISIONAL_NOTE,
+            });
+        }
         if let Some(review) = job.reviews.last() {
             view["review"] = json!({"commit": review.commit, "verdict": review.verdict});
+        }
+        if job.status == Status::Review
+            && let Some(reason) = &job.review_reason
+        {
+            view["review_reason"] = reason.as_str().into();
         }
         if !job.warnings.is_empty() {
             view["warnings"] = json!(job.warnings);
@@ -6777,14 +7984,59 @@ impl Jobs {
         if let Some(row) = job.model_row {
             view["model_row"] = json!(row);
         }
+        if let Some(worker) = job.worker.as_ref().and_then(WorkerCall::record) {
+            view["worker"] = worker;
+        }
         if let Some(deviations) = &job.shell_deviations {
             view["shell_deviations"] = json!(deviations);
         }
         if let Some(conversation) = job.conversation {
             view["conversation"] = json!(conversation);
         }
+        if !job.parents.is_empty() {
+            view["parents"] = json!(job.parents);
+        }
+        if job.status == Status::Merging
+            && let Some(reason) = &job.parent_wait
+        {
+            view["parent_wait"] = reason.as_str().into();
+        }
         add_stop_facts(&mut view, job);
         Ok(view)
+    }
+}
+
+/// Why a job waits whose conflict resolution holds room commits that a reset took off the branch.
+const RESTORES_DISCARDED: &str = "its conflict resolution holds room changes that the room branch \
+                                  discarded since, and landing it would bring them back";
+
+/// Why a job whose patch was replayed without a parent waits for the leader, naming the parents
+/// that did not land. `None` when it dropped none.
+fn without_parents(worktree: &crate::workspace::Worktree) -> Option<String> {
+    let dropped = worktree.dropped_parents();
+    let names = dropped
+        .iter()
+        .map(|parent| format!("job {} ({})", parent.job, parent.why));
+    (!dropped.is_empty()).then(|| {
+        format!(
+            "it was written on work that did not land, and its patch was replayed without it: {}",
+            first_few(names, dropped.len())
+        )
+    })
+}
+
+/// The first three of `total` items on one short line, and how many more there are.
+fn first_few(items: impl Iterator<Item = String>, total: usize) -> String {
+    let shown: Vec<String> = items
+        .take(3)
+        .map(|item| {
+            let line = item.split_whitespace().collect::<Vec<_>>().join(" ");
+            line.chars().take(60).collect()
+        })
+        .collect();
+    match total.saturating_sub(shown.len()) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
     }
 }
 
@@ -6822,7 +8074,8 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-/// Seconds a job has run: a waiting job shows zero and the merge queue wait does not count.
+/// Seconds a job has run: a queued or waiting job shows zero and the merge queue wait does not
+/// count.
 pub fn elapsed(
     status: Status,
     started: DateTime<Utc>,
@@ -6830,7 +8083,7 @@ pub fn elapsed(
     merge_started: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> i64 {
-    if status == Status::Waiting {
+    if matches!(status, Status::Queued | Status::Waiting) {
         return 0;
     }
     // Waiting in the merge queue does not count toward runtime.
@@ -6848,6 +8101,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     {
         job.status = Status::Done;
         job.finished = Some(finished);
+        job.stages.record_ended(finished);
         job.stale = true;
         changed = true;
     }
@@ -6855,6 +8109,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
         job.status = Status::Failed;
         job.error = Some(HANDOFF_EXPIRED_ERROR.into());
         job.mark_finished(now);
+        job.stages.record_ended(now);
         job.stale = true;
         changed = true;
     }
@@ -6867,9 +8122,11 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
             job.interrupt_revision(now);
             job.stale = true;
         } else {
+            job.stop_queue_clock(now);
             job.status = Status::Failed;
             job.error = Some("stale job: runner exited without recording a result".into());
             job.mark_finished(now);
+            job.stages.record_ended(now);
             job.plan = None;
             job.stale = true;
         }
@@ -6882,12 +8139,47 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
         job.status = Status::Blocked;
         job.error = Some(MERGE_INTERRUPTED_ERROR.into());
         finish_merge_timing_at(job, now);
+        job.stages.record_ended(now);
         job.plan = None;
         job.stale = true;
         changed = true;
     }
-    changed |= project_landed_outside(job, jobs_dir);
+    changed |= project_landed_outside(job, jobs_dir, now);
     changed
+}
+
+/// Counts one merge queue test run of `job` and, when that ends the rounds, puts the `check`
+/// result on its saved result. The caller keeps the returned rounds and saves the job.
+fn count_queue_test(
+    job: &mut Job,
+    policy: &CheckPolicy,
+    cannot_resume: Option<&str>,
+    run: CheckRun,
+) -> (Next, Rounds) {
+    let mut rounds = job.fix_rounds.clone().unwrap_or_default();
+    if rounds.resumes == 0 {
+        let tokens = |name: &str| {
+            job.result
+                .as_ref()
+                .and_then(|result| result[name].as_u64())
+                .unwrap_or_default()
+        };
+        rounds.tokens = tokens("input_tokens").saturating_add(tokens("output_tokens"));
+    }
+    let limits = Limits {
+        max_resumes: policy.max_resumes,
+        stop_without_progress: policy.stop_without_progress,
+        // The rounds get their own allowance; what the first run used never refuses one.
+        budget: policy.token_budget.then(|| fix_allowance(rounds.tokens)),
+    };
+    let next = rounds.after(&limits, cannot_resume, run);
+    if let Next::Ended(outcome) = &next
+        && outcome.state != GateState::Skipped
+        && let Some(result) = job.result.as_mut().and_then(Value::as_object_mut)
+    {
+        result.insert("check".into(), outcome.to_value());
+    }
+    (next, rounds)
 }
 
 /// Puts a merge outcome into the job's warning and saved result (`merge`,
@@ -6931,7 +8223,7 @@ fn apply_merge_result(job: &mut Job, outcome: &MergeOutcome, merge: &Value) -> R
 /// Issue 123: a blocked job whose merge did not land, but whose work the room branch now holds
 /// (`landed_outside::detect`, cached by the branch head), reads as done with a
 /// `landed_outside` merge outcome. Only jobs with a recorded job head are checked.
-fn project_landed_outside(job: &mut Job, jobs_dir: &Path) -> bool {
+fn project_landed_outside(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     if job.status != Status::Blocked || job.merge_landed() {
         return false;
     }
@@ -6959,6 +8251,7 @@ fn project_landed_outside(job: &mut Job, jobs_dir: &Path) -> bool {
     }
     job.merge = Some(merge);
     job.status = Status::Done;
+    job.stages.record_ended(now);
     job.error = None;
     job.stale = true;
     true
@@ -6973,10 +8266,6 @@ pub(crate) const MERGE_INTERRUPTED_ERROR: &str =
 /// `roomia merge retry` asks for a new leader review instead of landing it.
 const REVISION_INTERRUPTED_ERROR: &str = "revision interrupted: the process running the \
     send-back exited; run `roomia merge retry` to bring the checkout back to leader review";
-
-fn finish_merge_timing(job: &mut Job) {
-    finish_merge_timing_at(job, Utc::now());
-}
 
 fn finish_merge_timing_at(job: &mut Job, now: DateTime<Utc>) {
     job.mark_finished(now);
@@ -7534,6 +8823,14 @@ pub(crate) fn cancelled_record(room: &Path, id: &str) -> bool {
         .is_ok_and(|job| job["status"] == "failed" && job["error"] == CANCELLED_ERROR)
 }
 
+/// Whether the leader closed, acknowledged or dismissed the job, see [`Job::closed`].
+pub(crate) fn closed_record(room: &Path, id: &str) -> bool {
+    let Ok(bytes) = fs::read(room.join("jobs").join(format!("{id}.json"))) else {
+        return false;
+    };
+    serde_json::from_slice::<Job>(&bytes).is_ok_and(|job| job.closed())
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn process_birth(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -7717,6 +9014,12 @@ pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u6
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age < RUNNER_START_GRACE)
+}
+
+/// This process, as `Job::leader_call` names it.
+fn this_process() -> (u32, Option<u64>) {
+    let pid = process::id();
+    (pid, process_birth(pid))
 }
 
 pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
@@ -8391,10 +9694,12 @@ mod tests {
                 assert!(!projected.stopping);
                 if stale && !reply {
                     assert_eq!(projected.finished, Some(now));
+                    assert_eq!(projected.stages.ended, Some(now));
                     assert!(projected.waiting_on.is_none());
+                    // Neither a lock wait nor a queue wait is runtime.
                     assert_eq!(
                         projected.started,
-                        if status == Status::Waiting {
+                        if matches!(status, Status::Waiting | Status::Queued) {
                             now
                         } else {
                             job.started
@@ -8411,10 +9716,12 @@ mod tests {
             if stale && !reply {
                 let finished = persisted.finished.context("missing stale finish time")?;
                 assert!((before_reconcile..=Utc::now()).contains(&finished));
+                assert_eq!(persisted.stages.ended, Some(finished));
                 // Each path uses its own clock reading for the same transition.
                 for projected in visible.iter_mut().chain(&mut unread) {
                     projected.finished = Some(finished);
-                    if status == Status::Waiting {
+                    projected.stages.ended = Some(finished);
+                    if matches!(status, Status::Waiting | Status::Queued) {
                         projected.started = finished;
                     }
                 }
@@ -9015,28 +10322,23 @@ mod tests {
         schedule()?;
         assert_eq!(jobs.read("next")?.chair, Some(1));
 
-        // Every chair is taken: the wait fails and the job is still in the queue.
-        let error = jobs
-            .take_chair("merger", Status::Merging, Duration::ZERO, |_| Ok(()))
-            .unwrap_err();
-        assert!(error.to_string().contains("for a chair"), "{error}");
-        let merger = jobs.read("merger")?;
-        assert_eq!(merger.status, Status::Merging);
-        assert_eq!(merger.chair, None);
-        assert!(!merger.wants_chair);
-
-        // While it waits, a freed chair is not handed to a queued job.
-        let mut merger = jobs.read("merger")?;
-        merger.wants_chair = true;
-        merger.pid = process::id();
-        merger.birth = process_birth(merger.pid);
-        jobs.save(&merger)?;
-        queue(&jobs, "later", "opencode", &Config::default())?;
-        jobs.finish("next", done())?;
-        schedule()?;
-        assert_eq!(jobs.read("later")?.status, Status::Queued);
-        jobs.take_chair("merger", Status::Merging, Duration::ZERO, |_| Ok(()))?;
+        // Every chair is taken: the job waits, and a freed chair is not handed to a queued job.
+        let waiter = Jobs::new(&room);
+        thread::scope(|scope| -> Result<()> {
+            let wait =
+                scope.spawn(move || waiter.take_chair("merger", Status::Merging, |_| Ok(())));
+            while jobs.read("merger")?.wants_chair_since.is_none() {
+                assert!(!wait.is_finished(), "the wait ended without a chair");
+                thread::sleep(Duration::from_millis(10));
+            }
+            queue(&jobs, "later", "opencode", &Config::default())?;
+            jobs.finish("next", done())?;
+            schedule()?;
+            assert_eq!(jobs.read("later")?.status, Status::Queued);
+            wait.join().expect("waiter panicked")
+        })?;
         assert_eq!(jobs.read("merger")?.chair, Some(1));
+        assert!(jobs.read("merger")?.wants_chair_since.is_none());
 
         // Given up again, the chair goes to the queue, and back to the job once it is free.
         jobs.unseat_resolver("merger")?;
@@ -9053,6 +10355,160 @@ mod tests {
         jobs.enter_merge("alone")?;
         jobs.finish_merge("alone", true, None)?;
         assert_eq!(jobs.read("alone")?.chair, Some(1));
+        Ok(())
+    }
+
+    /// A job out of the merge queue whose live process has waited `seconds` for a chair.
+    fn waits_to_fix(jobs: &Jobs, id: &str, agent: &str, seconds: i64) -> Result<()> {
+        let mut job = Job::running(id.into(), agent, &Config::default(), "", process::id());
+        job.status = Status::Merging;
+        job.phase = Some("waiting for a chair".into());
+        job.wants_chair_since = Some(Utc::now() - chrono::TimeDelta::seconds(seconds));
+        jobs.save(&job)
+    }
+
+    #[test]
+    fn a_fix_round_passes_queued_calls_and_fix_rounds_keep_their_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 1\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let schedule =
+            || jobs.schedule_with(1, &Settings::default(), &BTreeMap::new(), Memory::default());
+        let chair = |id: &str| jobs.free_chair_for(&jobs.read(id)?);
+        waits_to_fix(&jobs, "second", "codex", 10)?;
+        waits_to_fix(&jobs, "first", "opencode", 20)?;
+        queue(&jobs, "new", "claude", &Config::default())?;
+
+        // The chair is free, and only the fix round that waited longest may take it.
+        schedule()?;
+        assert_eq!(jobs.read("new")?.status, Status::Queued);
+        assert_eq!(chair("second")?, None);
+        assert_eq!(chair("first")?, Some(1));
+
+        // One that its agent's lock holds back lets the next one go.
+        let agent_lock = File::create(room.path().join(".opencode.lock"))?;
+        agent_lock.lock_file()?;
+        assert_eq!(chair("first")?, None);
+        assert_eq!(chair("second")?, Some(1));
+        agent_lock.unlock_file()?;
+        assert_eq!(chair("second")?, None);
+
+        // A dead process loses its place.
+        let mut dead = jobs.read("first")?;
+        dead.pid = u32::MAX - 1;
+        dead.birth = Some(1);
+        jobs.save(&dead)?;
+        schedule()?;
+        assert_eq!(jobs.read("first")?.status, Status::Blocked);
+        assert_eq!(jobs.read("new")?.status, Status::Queued);
+        jobs.begin_fix("second", Rounds::default())?;
+        schedule()?;
+        let second = jobs.read("second")?;
+        assert_eq!((second.status, second.chair), (Status::Running, Some(1)));
+        assert!(second.wants_chair_since.is_none());
+        assert_eq!(jobs.read("new")?.status, Status::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn a_fix_round_that_waits_for_files_keeps_no_chair_from_others() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 2\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let schedule =
+            || jobs.schedule_with(2, &Settings::default(), &BTreeMap::new(), Memory::default());
+        seated(&jobs, "editor", 1)?;
+        waits_to_fix(&jobs, "fix", "opencode", 20)?;
+        for id in ["editor", "fix"] {
+            let mut job = jobs.read(id)?;
+            job.access = Some(JobAccess {
+                edit: vec!["a.rs".into()],
+                ..JobAccess::default()
+            });
+            jobs.save(&job)?;
+        }
+        queue(&jobs, "new", "claude", &Config::default())?;
+        assert_eq!(jobs.free_chair_for(&jobs.read("fix")?)?, None);
+        schedule()?;
+        assert_eq!(jobs.read("new")?.chair, Some(2));
+
+        // The files are free again: the next chair is the fix round's.
+        jobs.finish("editor", Ok(json!({"text": "done"})))?;
+        queue(&jobs, "later", "claude", &Config::default())?;
+        schedule()?;
+        assert_eq!(jobs.read("later")?.status, Status::Queued);
+        assert_eq!(jobs.free_chair_for(&jobs.read("fix")?)?, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_call_waits_at_the_cap_of_unfinished_jobs_until_one_ends() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 2\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let schedule =
+            || jobs.schedule_with(2, &Settings::default(), &BTreeMap::new(), Memory::default());
+        for n in 1..MAX_UNFINISHED {
+            let id = format!("merge{n}");
+            seated(&jobs, &id, 1)?;
+            jobs.enter_merge(&id)?;
+        }
+        // Jobs that wait for the leader or have ended do not count.
+        for (id, status) in [
+            ("review", Status::Review),
+            ("blocked", Status::Blocked),
+            ("done", Status::Done),
+        ] {
+            let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+            job.status = status;
+            jobs.save(&job)?;
+        }
+        queue(&jobs, "eighth", "opencode", &Config::default())?;
+        schedule()?;
+        assert_eq!(jobs.read("eighth")?.chair, Some(1));
+
+        // Chair 2 is free, but the room is at the cap, and both status views say so.
+        queue(&jobs, "new", "opencode", &Config::default())?;
+        schedule()?;
+        let new = jobs.read("new")?;
+        assert_eq!(new.status, Status::Queued);
+        let reason = new.phase().context("the cap is not shown")?.to_owned();
+        assert!(reason.contains("cap of 8 unfinished jobs"), "{reason}");
+        assert_eq!(jobs.status(Some("id new"))?["phase"], reason);
+        let overview = jobs.overview()?;
+        let shown = overview.iter().find(|job| job["id"] == "new");
+        assert_eq!(shown.context("new is not listed")?["phase"], reason);
+
+        // A send-back passes the cap.
+        let mut sent_back = Job::queued(
+            "sentback".into(),
+            "opencode",
+            &Config::default(),
+            "",
+            process::id(),
+        );
+        sent_back.uncapped = true;
+        jobs.save(&sent_back)?;
+        schedule()?;
+        assert_eq!(jobs.read("sentback")?.chair, Some(2));
+        jobs.finish("sentback", Ok(json!({"text": "done"})))?;
+
+        // So does a fix round. The new call starts when that job has ended.
+        jobs.begin_fix("merge1", Rounds::default())?;
+        assert_eq!(jobs.read("merge1")?.chair, Some(2));
+        schedule()?;
+        assert_eq!(jobs.read("new")?.phase(), Some(reason.as_str()));
+        jobs.finish("merge1", Ok(json!({"text": "done"})))?;
+        schedule()?;
+        let new = jobs.read("new")?;
+        assert_eq!((new.status, new.chair), (Status::Running, Some(2)));
+        assert_eq!(new.phase(), None);
         Ok(())
     }
 
@@ -9273,6 +10729,68 @@ mod tests {
         Ok(())
     }
 
+    /// The process of a merging job can die between the recorded landing and `finish_merge`, when
+    /// its queue entry is already gone and no recovery comes by.
+    #[test]
+    fn a_recorded_landing_ends_the_job_without_its_own_process() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for (id, state, status) in [
+            ("landed", "accepted", Status::Done),
+            ("untested", "accepted_unverified", Status::Done),
+            ("failed", "tests_failed", Status::Merging),
+        ] {
+            seated(&jobs, id, 1)?;
+            jobs.enter_merge(id)?;
+            jobs.record_merge(id, json!({"state": state}))?;
+            assert_eq!(jobs.read(id)?.status, status, "{id}");
+        }
+
+        let mut dead = jobs.read("landed")?;
+        dead.pid = u32::MAX;
+        jobs.save(&dead)?;
+        jobs.reconcile()?;
+
+        let landed = jobs.read("landed")?;
+        assert_eq!(landed.status, Status::Done);
+        assert_eq!(landed.error, None);
+        assert!(landed.finished.is_some());
+        Ok(())
+    }
+
+    /// The owner of a batch saw the job's process alive and then recorded the landing as not
+    /// recovered. The process died in between, and a refresh noticed that first.
+    #[test]
+    fn a_landing_completes_a_job_a_refresh_blocked_as_interrupted() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for (id, state, status) in [
+            ("landed", "accepted", Status::Done),
+            ("failed", "tests_failed", Status::Blocked),
+        ] {
+            seated(&jobs, id, 1)?;
+            jobs.enter_merge(id)?;
+            let mut job = jobs.read(id)?;
+            job.pid = u32::MAX;
+            jobs.save(&job)?;
+            jobs.reconcile()?;
+            let blocked = jobs.read(id)?;
+            assert_eq!(blocked.status, Status::Blocked);
+            assert_eq!(blocked.error.as_deref(), Some(MERGE_INTERRUPTED_ERROR));
+
+            jobs.record_merge(id, json!({"state": state}))?;
+
+            let job = jobs.read(id)?;
+            assert_eq!(job.status, status, "{id}");
+            assert_eq!(job.error.is_none(), status == Status::Done, "{id}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn recovery_finishes_a_dead_runners_job_with_its_saved_reply() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -9456,6 +10974,40 @@ mod tests {
     }
 
     #[test]
+    fn schedule_waits_on_files_only_when_a_job_writes_the_room_checkout() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config::default();
+        let _lock = jobs.lock()?;
+        let start = Utc::now() - chrono::TimeDelta::seconds(30);
+        for (n, (id, isolated)) in [("aaa", true), ("bbb", true), ("ccc", false)]
+            .into_iter()
+            .enumerate()
+        {
+            queue(&jobs, id, "codex", &config)?;
+            let mut job = jobs.read(id)?;
+            job.started = start + chrono::TimeDelta::seconds(n as i64);
+            job.isolated = isolated;
+            job.access = Some(JobAccess {
+                edit: vec!["a.rs".into()],
+                ..JobAccess::default()
+            });
+            jobs.save(&job)?;
+        }
+        jobs.schedule_with(3, &Settings::default(), &BTreeMap::new(), Memory::default())?;
+        assert_eq!(jobs.read("aaa")?.status, Status::Running);
+        assert_eq!(jobs.read("bbb")?.status, Status::Running);
+        let held = jobs.read("ccc")?;
+        assert_eq!(held.status, Status::Queued);
+        assert_eq!(
+            held.file_wait.as_ref().map(|wait| wait.job.as_str()),
+            Some("aaa")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn schedule_clears_file_wait_when_the_job_only_waits_for_a_chair() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
@@ -9510,7 +11062,7 @@ mod tests {
             queue(&jobs, "waiting", "codex", &config)?;
         }
         let mut delays = [200, 400, 800, 1600, 2000, 2000].into_iter();
-        jobs.await_chair_with("waiting", NO_QUEUE_LIMIT, Instant::now, |delay| {
+        jobs.await_chair_with("waiting", |delay| {
             assert_eq!(delay, Duration::from_millis(delays.next().unwrap()));
             jobs.open_directory().unwrap().try_lock_file().unwrap();
             if delays.len() == 0 {
@@ -9522,69 +11074,223 @@ mod tests {
         Ok(())
     }
 
+    /// A job that keeps `chair` until the leader acts: in review, or blocked with a session.
+    fn held_for_leader(
+        jobs: &Jobs,
+        id: &str,
+        agent: &str,
+        chair: usize,
+        status: Status,
+    ) -> Result<()> {
+        let mut job = Job::running(id.into(), agent, &Config::default(), "", process::id());
+        job.chair = Some(chair);
+        job.status = status;
+        job.phase = (status == Status::Review).then(|| REVIEW_PHASE.into());
+        job.session = Some("session".into());
+        job.finished = Some(Utc::now());
+        jobs.save(&job)
+    }
+
     #[test]
-    fn queued_job_stops_waiting_when_the_limit_expires() -> Result<()> {
+    fn a_wait_ends_when_only_the_leader_who_waits_could_free_a_chair() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
+        // No memory limit: the last call here must be seated on a busy machine too.
+        fs::write(
+            room.path().join("room.toml"),
+            "[room]\nchairs = 2\nmin_free_mem = \"0\"\n",
+        )?;
         let jobs = Jobs::new(&room);
-        let mut config = Config::default();
-        config.sessions.continuation = Continue::Latest(true);
-        let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_file_shared()?;
-        {
-            let _lock = jobs.lock()?;
-            queue(&jobs, "waiting", "codex", &config)?;
-        }
-        let start = Instant::now();
-        let clock = std::cell::Cell::new(start);
-        let mut slept = Vec::new();
+        fs::create_dir_all(&jobs.0)?;
+        held_for_leader(&jobs, "review1", "codex", 1, Status::Review)?;
+        held_for_leader(&jobs, "blocked1", "opencode", 2, Status::Blocked)?;
+
+        // The leader's foreground call names both jobs and ends as failed.
         let error = jobs
-            .await_chair_with(
-                "waiting",
-                Duration::from_millis(1000),
-                || clock.get(),
-                |delay| {
-                    slept.push(delay);
-                    clock.set(clock.get() + delay);
+            .run_sync_with(
+                "claude",
+                &Config::default(),
+                "",
+                |_| -> Result<()> { panic!("the call got a chair") },
+                |()| Value::Null,
+                Submission {
+                    leader_waits: true,
+                    ..Submission::default()
                 },
             )
-            .unwrap_err();
-        assert!(error.to_string().contains("for a chair"), "{error}");
-        // The last sleep is cut to what is left of the limit.
-        let millis: Vec<u128> = slept.iter().map(Duration::as_millis).collect();
-        assert_eq!(millis, [200, 400, 400]);
-        assert_eq!(jobs.read("waiting")?.status, Status::Queued);
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "review1 (codex, waiting for leader review), blocked1 (opencode, blocked)"
+            ),
+            "{error}"
+        );
+        let call = jobs
+            .records()?
+            .into_iter()
+            .find(|job| job.agent == "claude")
+            .context("missing call")?;
+        assert_eq!(call.status, Status::Failed);
+
+        // Nobody waits for a background call, and the process that waited for the other died: the
+        // leader can act, so both keep waiting (#349).
+        for (id, leader_call) in [
+            ("detached", None),
+            ("orphan", Some((u32::MAX - 1, Some(1)))),
+        ] {
+            queue(&jobs, id, "claude", &Config::default())?;
+            let mut job = jobs.read(id)?;
+            job.leader_call = leader_call;
+            jobs.save(&job)?;
+            let mut sleeps = 0;
+            let error = jobs
+                .await_chair_with(id, |_| {
+                    sleeps += 1;
+                    TEST_STOP.set(sleeps == 3);
+                })
+                .unwrap_err();
+            TEST_STOP.set(false);
+            assert_eq!((sleeps, error.to_string().as_str()), (3, "job cancelled"));
+            fs::remove_file(jobs.path(id, "json")?)?;
+        }
+
+        // A running job frees its chair by itself, so the foreground call waits for it.
+        fs::remove_file(jobs.path("blocked1", "json")?)?;
+        seated(&jobs, "busy", 2)?;
+        queue(&jobs, "waits", "claude", &Config::default())?;
+        let mut job = jobs.read("waits")?;
+        job.leader_call = Some(this_process());
+        jobs.save(&job)?;
+        let mut sleeps = 0;
+        jobs.await_chair_with("waits", |_| {
+            sleeps += 1;
+            if sleeps == 2 {
+                jobs.finish("busy", Ok(json!({"text": "done"}))).unwrap();
+            }
+        })?;
+        assert_eq!(sleeps, 2);
+        assert_eq!(jobs.read("waits")?.chair, Some(2));
         Ok(())
     }
 
     #[test]
-    fn queued_job_reports_a_stuck_queue_after_the_chair_wait() -> Result<()> {
+    fn a_wait_ends_when_the_leader_holds_up_every_chair_of_the_agent() -> Result<()> {
+        fn never_sleeps(_: Duration) {
+            panic!("the wait went on");
+        }
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        // Both defaults depend on the machine, and two chairs must stay free to take here.
+        fs::write(
+            room.path().join("room.toml"),
+            "[room]\nchairs = 4\nmin_free_mem = \"0\"\n",
+        )?;
+        fs::write(room.path().join("routing.toml"), "[codex]\nchairs = 1\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        held_for_leader(&jobs, "review1", "codex", 1, Status::Review)?;
+        held_for_leader(&jobs, "blocked1", "opencode", 2, Status::Blocked)?;
+        let foreground = |id: &str, agent: &str, continues: bool| -> Result<()> {
+            queue(&jobs, id, agent, &Config::default())?;
+            let mut job = jobs.read(id)?;
+            job.continues = continues;
+            job.leader_call = Some(this_process());
+            jobs.save(&job)
+        };
+
+        // Two chairs are free, but not for codex or a call that continues an opencode session.
+        for (id, agent, continues, holder, other) in [
+            ("capped", "codex", false, "review1", "blocked1"),
+            ("resumes", "opencode", true, "blocked1", "review1"),
+        ] {
+            foreground(id, agent, continues)?;
+            let error = jobs
+                .await_chair_with(id, never_sleeps)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(holder) && !error.contains(other), "{error}");
+            fs::remove_file(jobs.path(id, "json")?)?;
+        }
+        foreground("free", "claude", false)?;
+        jobs.await_chair_with("free", never_sleeps)?;
+
+        // A call that falls back to the capped agent goes back to the queue and stops there.
+        let error = jobs
+            .attempt("free", "codex", &Config::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("review1"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_or_send_back_the_leader_waits_for_ends_its_wait_for_a_chair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 1\n")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        seated(&jobs, "merger", 1)?;
+        jobs.enter_merge("merger")?;
+        let mut merger = jobs.read("merger")?;
+        merger.leader_call = Some(this_process());
+        jobs.save(&merger)?;
+        held_for_leader(&jobs, "holder", "opencode", 1, Status::Review)?;
+
+        let error = jobs
+            .begin_fix("merger", Rounds::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("holder (opencode"), "{error}");
+        let merger = jobs.read("merger")?;
+        assert_eq!((merger.status, merger.chair), (Status::Merging, None));
+        assert!(merger.wants_chair_since.is_none());
+
+        // `roomia merge send-back` waits in the foreground; the review stays open.
+        held_for_leader(&jobs, "sent", "codex", 1, Status::Review)?;
+        let mut sent = jobs.read("sent")?;
+        sent.chair = None;
+        jobs.save(&sent)?;
+        let error = jobs
+            .run_review_revision("id sent", "Again", |_| panic!("the revision got a chair"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("holder (opencode"), "{error}");
+        assert_eq!(jobs.read("sent")?.status, Status::Review);
+        Ok(())
+    }
+
+    #[test]
+    fn a_queued_job_that_is_cancelled_or_abandoned_records_no_runtime() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
-        let mut config = Config::default();
-        config.sessions.continuation = Continue::Latest(true);
-        let running = File::create(room.path().join(".codex.lock"))?;
-        running.lock_file_shared()?;
-        {
-            let _lock = jobs.lock()?;
-            queue(&jobs, "waiting", "codex", &config)?;
+        fs::create_dir_all(&jobs.0)?;
+        let hour_ago = Utc::now() - chrono::TimeDelta::hours(1);
+        for id in ["cancelled", "abandoned"] {
+            let mut job = Job::queued(id.into(), "codex", &Config::default(), "", process::id());
+            job.started = hour_ago;
+            if id == "abandoned" {
+                // The process that waited for the chair died.
+                job.pid = u32::MAX - 1;
+                job.birth = Some(1);
+            }
+            jobs.save(&job)?;
         }
-        assert_eq!(DEFAULT_CHAIR_WAIT, Duration::from_secs(3600));
-        let clock = std::cell::Cell::new(Instant::now());
-        let error = jobs
-            .await_chair_with(
-                "waiting",
-                Duration::from_secs(120),
-                || clock.get(),
-                |delay| clock.set(clock.get() + delay),
-            )
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "job waiting waited 2 minutes for a chair; the queue looks stuck. \
-             The leader can cancel the jobs holding chairs or call again."
-        );
+        assert_eq!(statusline_jobs(room.path()).len(), 2);
+        for job in statusline_jobs(room.path()) {
+            assert_eq!(job.elapsed(Utc::now()), 0, "{}", job.id);
+        }
+
+        jobs.cancel("id cancelled")?;
+        jobs.status(Some("id abandoned"))?;
+        for id in ["cancelled", "abandoned"] {
+            let job = jobs.read(id)?;
+            assert_eq!(job.status, Status::Failed, "{id}");
+            assert_eq!(job.finished, Some(job.started), "{id}");
+            assert!(job.overrun.is_none(), "{id}: {:?}", job.overrun);
+        }
         Ok(())
     }
 
@@ -9603,7 +11309,7 @@ mod tests {
         }
         let mut sleeps = 0;
         let error = jobs
-            .await_chair_with("waiting", NO_QUEUE_LIMIT, Instant::now, |_| {
+            .await_chair_with("waiting", |_| {
                 sleeps += 1;
                 TEST_STOP.set(true);
             })
@@ -10582,9 +12288,14 @@ mod tests {
             Status::Queued,
             process::id(),
         )?;
-        let requested = jobs.read("late")?.reviews[0].requested;
+        let mut job = jobs.read("late")?;
+        let requested = job.reviews[0].requested;
+        job.started = Utc::now() - chrono::TimeDelta::hours(1);
+        jobs.save(&job)?;
         jobs.reopen_review("late", &anyhow::anyhow!("no chair"))?;
         let late = jobs.read("late")?;
+        // The hour it waited for a chair is not runtime (#349).
+        assert_eq!(late.finished, Some(late.started));
         assert_eq!(late.status, Status::Review);
         assert_eq!(late.phase(), Some(REVIEW_PHASE));
         assert!(late.reviews[0].verdict.is_none());
@@ -11614,6 +13325,991 @@ mod tests {
         assert_eq!(job.status, Status::Failed);
         assert!(job.conversation.is_none());
         assert!(!job.holds_conversation_chair());
+        Ok(())
+    }
+
+    fn review_room(
+        temp: &tempfile::TempDir,
+    ) -> Result<(Room, crate::state::test_state::StateHome)> {
+        let dir = roomia_platform::fs::canonicalize(temp.path())?;
+        let state = crate::state::test_state::StateHome::set(dir.join("state"));
+        let project = dir.join("project");
+        fs::create_dir(&project)?;
+        let git = |args: &[&str]| -> Result<()> {
+            let out = crate::test_git(&project)
+                .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()?;
+            ensure!(out.status.success(), "git {args:?} failed");
+            Ok(())
+        };
+        fs::write(project.join(".gitignore"), ".roomia/\n")?;
+        fs::write(project.join("seed.txt"), "seed\n")?;
+        git(&["init", "--quiet", "--initial-branch=main"])?;
+        git(&["add", "--all"])?;
+        git(&["commit", "--quiet", "-m", "Start"])?;
+        fs::create_dir_all(project.join(".roomia"))?;
+        let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+        Ok((room, state))
+    }
+
+    fn pending_edit(room: &Room, id: &str, body: &str) -> Result<PendingMerge> {
+        let worktree = crate::workspace::Worktree::create(room, id)?;
+        fs::write(worktree.path.join("seed.txt"), body)?;
+        let head = worktree.seal(id, &[])?;
+        Ok(PendingMerge::new(worktree, head))
+    }
+
+    /// A junior job that declared `seed.txt`, changed by `setup`, in the merge queue with a
+    /// checkout that wrote `files`.
+    fn sealed_job(
+        room: &Room,
+        id: &str,
+        files: &[&str],
+        setup: fn(&mut Job),
+    ) -> Result<PendingMerge> {
+        let jobs = Jobs::new(room);
+        seated(&jobs, id, 1)?;
+        let mut job = jobs.read(id)?;
+        job.role = Some("junior".into());
+        job.access = Some(JobAccess {
+            edit: vec!["seed.txt".into()],
+            ..JobAccess::default()
+        });
+        setup(&mut job);
+        jobs.save(&job)?;
+        jobs.enter_merge(id)?;
+        let worktree = crate::workspace::Worktree::create(room, id)?;
+        for file in files {
+            let path = worktree.path.join(file);
+            fs::create_dir_all(path.parent().context("parent")?)?;
+            fs::write(path, "changed\n")?;
+        }
+        let head = worktree.seal(id, &job.paths)?;
+        Ok(PendingMerge::new(worktree, head))
+    }
+
+    /// Why the job waits for review, or `None` when it goes to the queue.
+    fn waits(jobs: &Jobs, id: &str, pending: &PendingMerge) -> Result<Option<String>> {
+        Ok(jobs
+            .request_merge_review(id, pending, None)?
+            .then(|| jobs.review_reason_of(id).unwrap_or_default()))
+    }
+
+    fn senior(job: &mut Job) {
+        job.role = Some("senior".into());
+        job.expected_shell = vec!["cargo fmt*".into()];
+    }
+
+    #[test]
+    fn a_job_waits_for_review_only_when_it_left_what_it_declared() -> Result<()> {
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            fn(&mut Job),
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        // ID, files written, what the job declared, a command it ran, why it waits.
+        let cases: [Case; 11] = [
+            ("inside", &["seed.txt"], |_| {}, None, None),
+            (
+                "deliver",
+                &["seed.txt", "deliverables/report.md"],
+                |_| {},
+                None,
+                None,
+            ),
+            ("idle", &[], |job| job.access = None, None, None),
+            (
+                "tracked",
+                &[".gitignore"],
+                |_| {},
+                None,
+                Some("outside the declaration: .gitignore"),
+            ),
+            (
+                "leftover",
+                &["extra.txt"],
+                |_| {},
+                None,
+                Some("outside the declaration: extra.txt"),
+            ),
+            (
+                "bare",
+                &["seed.txt"],
+                |job| job.access = None,
+                None,
+                Some("no declared files"),
+            ),
+            (
+                "folder",
+                &["src/new.rs"],
+                |job| {
+                    job.access = None;
+                    job.paths = vec!["src/".into()];
+                },
+                None,
+                None,
+            ),
+            (
+                "listed",
+                &["seed.txt"],
+                senior,
+                Some("cargo fmt --all"),
+                None,
+            ),
+            (
+                "strayed",
+                &["seed.txt"],
+                senior,
+                Some("rm -rf target"),
+                Some("outside expected_shell: rm -rf target"),
+            ),
+            (
+                "unseen",
+                &["seed.txt"],
+                senior,
+                None,
+                Some("did not see its commands (codex)"),
+            ),
+            (
+                "free",
+                &["seed.txt"],
+                |job| {
+                    job.role = Some("senior".into());
+                    job.shell_free = Some("bisect a failure".into());
+                },
+                Some("git log"),
+                Some("shell_free"),
+            ),
+        ];
+        for (id, files, setup, command, why) in cases {
+            let pending = sealed_job(&room, id, files, setup)?;
+            if let Some(command) = command {
+                jobs.record_shell_commands(id, &[command.into()])?;
+            }
+            let found = waits(&jobs, id, &pending)?;
+            match why {
+                Some(why) => assert!(
+                    found.as_deref().is_some_and(|found| found.contains(why)),
+                    "{id}: {found:?}"
+                ),
+                None => assert_eq!(found, None, "{id}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_that_stayed_inside_lands_without_review() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(room.path().parent().context("project")?, true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+
+        let pending = sealed_job(&room, "inside", &["seed.txt"], |_| {})?;
+        let outcome = crate::merge_queue::process(&room, &jobs, "inside", pending);
+
+        assert!(outcome.state.landed(), "{outcome:?}");
+        let job = jobs.read("inside")?;
+        assert!(job.reviews.is_empty());
+        assert!(job.stages.entered_merge_queue.is_some());
+        Ok(())
+    }
+
+    /// A running junior job that declared `seed.txt` and `own.txt`.
+    fn declares_both(jobs: &Jobs, id: &str) -> Result<()> {
+        seated(jobs, id, 2)?;
+        let mut job = jobs.read(id)?;
+        job.role = Some("junior".into());
+        job.access = Some(JobAccess {
+            edit: vec!["seed.txt".into(), "own.txt".into()],
+            ..JobAccess::default()
+        });
+        jobs.save(&job)
+    }
+
+    /// A job started from the pending work on its files, as a call starts it, whose checkout
+    /// wrote only `file`.
+    fn child_job(room: &Room, id: &str, file: &str) -> Result<PendingMerge> {
+        let jobs = Jobs::new(room);
+        declares_both(&jobs, id)?;
+        let parents = jobs.pin_parents(room, id)?;
+        let worktree = crate::workspace::Worktree::create_with(room, id, None, &parents)?;
+        jobs.record_parents(id, worktree.parents())?;
+        fs::write(worktree.path.join(file), "child\n")?;
+        let head = worktree.seal(id, &[])?;
+        jobs.enter_merge(id)?;
+        Ok(PendingMerge::new(worktree, head))
+    }
+
+    /// The job once its phase contains `text`; an error after a minute without it.
+    fn job_in_phase(jobs: &Jobs, id: &str, text: &str) -> Result<Job> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let job = jobs.read(id)?;
+            let reached = job
+                .phase
+                .as_deref()
+                .is_some_and(|phase| phase.contains(text));
+            if reached {
+                return Ok(job);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{id} never showed {text:?}, only {:?}",
+                job.phase
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Marks the job cancelled whatever its state, which ends every wait of its merge.
+    fn stop_merge(jobs: &Jobs, id: &str) -> Result<()> {
+        let _lock = jobs.lock()?;
+        let mut job = jobs.read(id)?;
+        job.status = Status::Failed;
+        job.error = Some(CANCELLED_ERROR.into());
+        jobs.save(&job)
+    }
+
+    /// Merges job `id` while another thread runs `act`. The merge waits for a parent without a
+    /// limit, so it is stopped when `act` fails, and after two minutes in any case.
+    fn merge_while<T: Send>(
+        room: &Room,
+        id: &str,
+        pending: PendingMerge,
+        act: impl FnOnce() -> Result<T> + Send,
+    ) -> Result<(MergeOutcome, T)> {
+        let jobs = &Jobs::new(room);
+        thread::scope(|scope| {
+            // Dropped once the merge is over, also by a panic, which ends the deadline's thread.
+            let (running, over) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let limit = Duration::from_secs(120);
+                if over.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    stop_merge(jobs, id).expect("stopping the merge at its deadline");
+                }
+            });
+            let acting = scope.spawn(move || {
+                let acted = act();
+                if acted.is_err() {
+                    stop_merge(jobs, id).expect("stopping the merge after a failure");
+                }
+                acted
+            });
+            let outcome = crate::merge_queue::process(room, jobs, id, pending);
+            drop(running);
+            Ok((outcome, acting.join().expect("acting thread")?))
+        })
+    }
+
+    fn project_git(room: &Room, args: &[&str]) -> Result<String> {
+        let out = crate::test_git(&room.workspace()).args(args).output()?;
+        ensure!(out.status.success(), "git {args:?} failed");
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    }
+
+    #[test]
+    fn a_job_starts_from_pending_work_on_its_files_and_lands_after_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let project = room.workspace();
+        crate::trust::set(&project, true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let parent = sealed_job(&room, "parent", &["seed.txt"], |_| {})?;
+        let child = child_job(&room, "child", "own.txt")?;
+        let checkout = child.worktree.path.clone();
+        assert_eq!(fs::read_to_string(checkout.join("seed.txt"))?, "changed\n");
+        let job = jobs.read("child")?;
+        assert_eq!(job.parents.len(), 1);
+        assert_eq!(job.parents[0].job, "parent");
+        assert_eq!(job.parents[0].commit, parent.head);
+        assert_eq!(jobs.view(&job, 100)?["parents"][0]["job"], "parent");
+
+        // Its own diff leaves the parent's file out, so it needs no review for it.
+        assert_eq!(
+            child.worktree.sealed_paths(&child.head)?,
+            [PathBuf::from("own.txt")]
+        );
+        let base = child.worktree.review_base();
+        let diff = child.worktree.review_diff(base, &child.head)?;
+        assert!(
+            diff.contains("own.txt") && !diff.contains("seed.txt"),
+            "{diff}"
+        );
+        assert_eq!(waits(&jobs, "child", &child)?, None);
+
+        // The parent lands only once the child waits for it.
+        let (outcome, (job, head)) = merge_while(&room, "child", child, || {
+            let job = job_in_phase(&jobs, "child", "waiting for job parent")?;
+            let head = project_git(&room, &["rev-parse", "HEAD"])?;
+            project_git(&room, &["merge", "--quiet", "--ff-only", &parent.head])?;
+            Ok((job, head))
+        })?;
+        assert!(job.parent_wait.is_some(), "{:?}", job.phase);
+        assert!(!job.unfinished() && !job.holds_files());
+        assert_eq!(head, start, "the child landed before its parent");
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert_eq!(fs::read_to_string(project.join("seed.txt"))?, "changed\n");
+        assert_eq!(fs::read_to_string(project.join("own.txt"))?, "child\n");
+        assert!(jobs.read("child")?.parent_wait.is_none());
+        Ok(())
+    }
+
+    fn set_review_mode(room: &Room, mode: &str) -> Result<()> {
+        let path = room.path().join("room.toml");
+        let mut table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+        table
+            .entry("merge")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .context("[merge] is a table")?
+            .insert("review".into(), mode.into());
+        fs::write(path, toml::to_string(&table)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_of_a_rejected_parent_is_replayed_without_it_and_reviewed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let project = room.workspace();
+        crate::trust::set(&project, true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let parent = sealed_job(&room, "parent", &["seed.txt", ".gitignore"], |_| {})?;
+        assert!(waits(&jobs, "parent", &parent)?.is_some());
+        let child = child_job(&room, "child", "own.txt")?;
+        assert_eq!(jobs.read("child")?.parents.len(), 1);
+        jobs.reject_review(&room, "parent", "not wanted")?;
+
+        // Neither the rejected work nor the child that stands on it is a start for new jobs.
+        declares_both(&jobs, "other")?;
+        assert!(jobs.pin_parents(&room, "other")?.is_empty());
+
+        // The review is asked for even in a room that reviews nothing.
+        set_review_mode(&room, "none")?;
+        let sealed = child.head.clone();
+        let (outcome, ()) = merge_while(&room, "child", child, || Ok(()))?;
+        assert_eq!(outcome.state, MergeState::WaitingForReview, "{outcome:?}");
+        let job = jobs.read("child")?;
+        assert_eq!(job.status, Status::Review);
+        assert!(job.parents.is_empty() && job.parent_wait.is_none());
+        let why = job.review_reason.context("a review reason")?;
+        assert!(why.contains("job parent (the leader rejected it)"), "{why}");
+        assert_eq!(project_git(&room, &["rev-parse", "HEAD"])?, start);
+
+        // The checkout holds the child's change on the room branch, and nothing of the parent.
+        let kept = crate::workspace::Worktree::load(&room, "child")?;
+        assert_eq!(kept.base(), start);
+        assert!(kept.parents().is_empty());
+        let replayed = kept.sealed_head()?;
+        assert_ne!(replayed, sealed);
+        assert_eq!(kept.sealed_paths(&replayed)?, [PathBuf::from("own.txt")]);
+        assert_eq!(fs::read_to_string(kept.path.join("seed.txt"))?, "seed\n");
+        assert_eq!(fs::read_to_string(kept.path.join("own.txt"))?, "child\n");
+
+        let review = jobs.review_diff(&room, "child")?;
+        let diff = review["diff"].as_str().context("diff")?;
+        assert!(
+            diff.contains("own.txt") && !diff.contains("seed.txt"),
+            "{diff}"
+        );
+        let receipt = review["receipt"].as_str().context("receipt")?;
+        let (_, pending, _) = jobs.approve_review(&room, "child", receipt, "fine without it")?;
+        let (outcome, ()) = merge_while(&room, "child", pending, || Ok(()))?;
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert_eq!(fs::read_to_string(project.join("seed.txt"))?, "seed\n");
+        assert_eq!(fs::read_to_string(project.join("own.txt"))?, "child\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_is_replayed_on_a_parent_that_landed_with_other_contents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let project = room.workspace();
+        crate::trust::set(&project, true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let parent = sealed_job(&room, "parent", &["seed.txt"], |_| {})?;
+        let child = child_job(&room, "child", "own.txt")?;
+        fs::write(project.join("seed.txt"), "fixed\n")?;
+        project_git(
+            &room,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--quiet",
+                "-am",
+                "Fix the parent",
+            ],
+        )?;
+        let fixed = project_git(&room, &["rev-parse", "HEAD"])?;
+        let mut job = jobs.read("parent")?;
+        job.status = Status::Done;
+        job.merge = Some(
+            MergeOutcome {
+                state: MergeState::Accepted,
+                from: Some(start),
+                to: Some(fixed.clone()),
+                ..MergeOutcome::default()
+            }
+            .to_value(),
+        );
+        jobs.save(&job)?;
+
+        let (outcome, ()) = merge_while(&room, "child", child, || Ok(()))?;
+        assert!(outcome.state.landed(), "{outcome:?}");
+        assert!(jobs.read("child")?.reviews.is_empty());
+        assert_eq!(fs::read_to_string(project.join("seed.txt"))?, "fixed\n");
+        assert_eq!(fs::read_to_string(project.join("own.txt"))?, "child\n");
+        // Only the replayed commit went on top; the parent's old one is not in the history.
+        assert_eq!(project_git(&room, &["rev-parse", "HEAD^"])?, fixed);
+        let old = ["merge-base", "--is-ancestor", &parent.head, "HEAD"];
+        assert!(project_git(&room, &old).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_whose_patch_needs_its_cancelled_parent_ends_blocked() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let _parent = sealed_job(&room, "parent", &["seed.txt"], |_| {})?;
+        // It rewrites the line the parent wrote, which the room branch never got.
+        let child = child_job(&room, "child", "seed.txt")?;
+        let sealed = child.head.clone();
+        jobs.cancel("id parent")?;
+
+        let (outcome, ()) = merge_while(&room, "child", child, || Ok(()))?;
+        assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+        assert_eq!(outcome.conflicts, ["seed.txt"]);
+        let reason = outcome.reason.context("a reason")?;
+        assert!(reason.contains("job parent"), "{reason}");
+        assert_eq!(project_git(&room, &["rev-parse", "HEAD"])?, start);
+        let kept = crate::workspace::Worktree::load(&room, "child")?;
+        assert_eq!(kept.sealed_head()?, sealed);
+        assert_eq!(kept.parents().len(), 1);
+        assert_eq!(fs::read_to_string(kept.path.join("seed.txt"))?, "child\n");
+        jobs.finish_merge("child", false, Some(reason))?;
+        assert_eq!(jobs.read("child")?.status, Status::Blocked);
+        Ok(())
+    }
+
+    #[test]
+    fn a_blocked_parent_keeps_its_child_waiting() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let start = project_git(&room, &["rev-parse", "HEAD"])?;
+
+        let _parent = sealed_job(&room, "parent", &["seed.txt"], |_| {})?;
+        let child = child_job(&room, "child", "own.txt")?;
+        jobs.finish_merge("parent", false, Some("the tests failed".into()))?;
+
+        // Nothing else ends the wait, so the test cancels the child.
+        let (outcome, job) = merge_while(&room, "child", child, || {
+            let job = job_in_phase(&jobs, "child", "it is blocked")?;
+            jobs.cancel("id child")?;
+            Ok(job)
+        })?;
+        let reason = "waiting for job parent: it is blocked";
+        assert_eq!(job.phase.as_deref(), Some(reason));
+        assert_eq!(jobs.view(&job, 100)?["parent_wait"], reason);
+        assert_eq!(outcome.state, MergeState::Cancelled, "{outcome:?}");
+        assert_eq!(project_git(&room, &["rev-parse", "HEAD"])?, start);
+        // The child's work stays, and the recovery steps name what its branch also holds.
+        let kept = crate::workspace::Worktree::load(&room, "child")?;
+        assert_eq!(fs::read_to_string(kept.path.join("own.txt"))?, "child\n");
+        assert!(kept.recovery().contains("the work of job parent"));
+        Ok(())
+    }
+
+    #[test]
+    fn review_mode_and_an_approval_decide_the_rest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let review = |mode: &str| set_review_mode(&room, mode);
+        // Approves the job's first review and returns the checkout.
+        let approve = |id: &str| -> Result<PendingMerge> {
+            let pending = sealed_job(&room, id, &[".gitignore"], |_| {})?;
+            assert!(waits(&jobs, id, &pending)?.is_some());
+            let receipt = jobs.review_diff(&room, id)?["receipt"]
+                .as_str()
+                .context("receipt")?
+                .to_owned();
+            let (_, pending, _) = jobs.approve_review(&room, id, &receipt, "looks good")?;
+            assert_eq!(waits(&jobs, id, &pending)?, None);
+            Ok(pending)
+        };
+        let commit = |id: &str, pending: &mut PendingMerge, file: &str| -> Result<()> {
+            fs::write(pending.worktree.path.join(file), "again\n")?;
+            pending.head = pending.worktree.seal(id, &[])?;
+            Ok(())
+        };
+
+        review("none")?;
+        let pending = sealed_job(&room, "off", &["seed.txt"], |job| job.access = None)?;
+        assert_eq!(waits(&jobs, "off", &pending)?, None);
+        review("always")?;
+        let pending = sealed_job(&room, "all", &["seed.txt"], |_| {})?;
+        assert_eq!(
+            waits(&jobs, "all", &pending)?.as_deref(),
+            Some("review is set to always")
+        );
+        review("leader")?;
+
+        let mut pending = approve("edited")?;
+        commit("edited", &mut pending, "seed.txt")?;
+        assert_eq!(
+            waits(&jobs, "edited", &pending)?.as_deref(),
+            Some("the commit changed after the approval")
+        );
+
+        let mut pending = approve("fixed")?;
+        commit("fixed", &mut pending, "seed.txt")?;
+        jobs.note_fix_head("fixed", &pending.head)?;
+        assert_eq!(waits(&jobs, "fixed", &pending)?, None);
+        commit("fixed", &mut pending, ".gitignore")?;
+        jobs.note_fix_head("fixed", &pending.head)?;
+        let why = waits(&jobs, "fixed", &pending)?.context("a review")?;
+        assert!(why.contains("fix round"), "{why}");
+        assert!(why.contains(".gitignore"), "{why}");
+        assert_eq!(jobs.view(&jobs.read("fixed")?, 100)?["review_reason"], why);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_list_of_names_stays_on_one_short_line() {
+        let names = ["a", "b\nc", "d", "e", "f"].map(str::to_owned);
+        assert_eq!(first_few(names.into_iter(), 5), "a, b c, d and 2 more");
+    }
+
+    #[test]
+    fn stage_timestamps_record_every_stage_once_and_expose_them_in_view() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let id = "st001";
+
+        let mut job = Job::queued(
+            id.into(),
+            "codex",
+            &Config::default(),
+            "add timestamps",
+            process::id(),
+        );
+        let called = job.stages.called.context("called")?;
+        assert!(job.stages.agent_started.is_none());
+        assert!(job.stages.ended.is_none());
+        job.chair = Some(1);
+        job.status = Status::Running;
+        jobs.save(&job)?;
+
+        jobs.start_workspace_run(id)?;
+        let after_start = jobs.read(id)?;
+        let agent_started = after_start.stages.agent_started.context("agent_started")?;
+        assert_eq!(after_start.stages.called, Some(called));
+        assert!(agent_started >= called);
+        assert!(after_start.stages.agent_finished.is_none());
+
+        jobs.save_reply(id, "done")?;
+        let after_reply = jobs.read(id)?;
+        let agent_finished = after_reply
+            .stages
+            .agent_finished
+            .context("agent_finished")?;
+        assert!(agent_finished >= agent_started);
+        assert!(after_reply.stages.check_gate_finished.is_none());
+
+        jobs.save_merge_result(
+            id,
+            json!({"text": "done", "agent": "codex", "check": {"state": "passed"}}),
+        )?;
+        let after_check = jobs.read(id)?;
+        let check_gate_finished = after_check
+            .stages
+            .check_gate_finished
+            .context("check_gate_finished")?;
+        assert!(check_gate_finished >= agent_finished);
+
+        // Default room policy requires leader review, so `enter_merge` does not mark the merge
+        // queue entered before review approval.
+        jobs.enter_merge(id)?;
+        assert!(jobs.read(id)?.stages.entered_merge_queue.is_none());
+
+        let pending = pending_edit(&room, id, "edited\n")?;
+        assert!(jobs.request_merge_review(id, &pending, None)?);
+        let in_review = jobs.read(id)?;
+        let waiting_for_review = in_review
+            .stages
+            .waiting_for_review
+            .context("waiting_for_review")?;
+        assert!(waiting_for_review >= check_gate_finished);
+        assert!(in_review.stages.review_approved.is_none());
+        assert!(in_review.stages.entered_merge_queue.is_none());
+        assert!(in_review.stages.ended.is_none());
+
+        let diff = jobs.review_diff(&room, id)?;
+        let receipt = diff["receipt"].as_str().context("receipt")?;
+        let _ = jobs.approve_review(&room, id, receipt, "looks good")?;
+        let approved = jobs.read(id)?;
+        let review_approved = approved.stages.review_approved.context("review_approved")?;
+        let entered_merge_queue = approved
+            .stages
+            .entered_merge_queue
+            .context("entered_merge_queue")?;
+        assert!(review_approved >= waiting_for_review);
+        assert!(entered_merge_queue >= review_approved);
+        assert!(approved.stages.ended.is_none());
+
+        jobs.finish_merge(id, true, None)?;
+        let done = jobs.read(id)?;
+        let ended = done.stages.ended.context("ended")?;
+        assert!(ended >= entered_merge_queue);
+        assert_eq!(done.stages.called, Some(called));
+        assert_eq!(done.stages.agent_started, Some(agent_started));
+        assert_eq!(done.stages.agent_finished, Some(agent_finished));
+        assert_eq!(done.stages.check_gate_finished, Some(check_gate_finished));
+        assert_eq!(done.stages.waiting_for_review, Some(waiting_for_review));
+        assert_eq!(done.stages.review_approved, Some(review_approved));
+        assert_eq!(done.stages.entered_merge_queue, Some(entered_merge_queue));
+
+        let view = jobs.view(&done, 100)?;
+        assert_eq!(view["stages"]["called"], json!(called));
+        assert_eq!(view["stages"]["agent_started"], json!(agent_started));
+        assert_eq!(view["stages"]["agent_finished"], json!(agent_finished));
+        assert_eq!(
+            view["stages"]["check_gate_finished"],
+            json!(check_gate_finished)
+        );
+        assert_eq!(
+            view["stages"]["waiting_for_review"],
+            json!(waiting_for_review)
+        );
+        assert_eq!(view["stages"]["review_approved"], json!(review_approved));
+        assert_eq!(
+            view["stages"]["entered_merge_queue"],
+            json!(entered_merge_queue)
+        );
+        assert_eq!(view["stages"]["ended"], json!(ended));
+        Ok(())
+    }
+
+    /// A background job in chair 1 whose agent stopped with `reply` and one edit (#350).
+    fn stopped_agent(room: &Room, jobs: &Jobs, id: &str, background: bool) -> Result<PendingMerge> {
+        fs::create_dir_all(&jobs.0)?;
+        let mut job = Job::queued(
+            id.into(),
+            "codex",
+            &Config::default(),
+            "edit the seed",
+            process::id(),
+        );
+        job.chair = Some(1);
+        job.status = Status::Running;
+        job.background = Some(background);
+        jobs.save(&job)?;
+        jobs.save_reply(id, "Done: edited seed.txt")?;
+        let pending = pending_edit(room, id, "edited\n")?;
+        let base = pending.worktree.review_base();
+        let diff = pending.worktree.review_diff(base, &pending.head)?;
+        jobs.record_provisional(id, "Done: edited seed.txt", base, &pending.head, &diff)?;
+        Ok(pending)
+    }
+
+    fn kinds(inbox: &Inbox) -> Vec<events::Kind> {
+        inbox.unread.iter().map(|event| event.kind).collect()
+    }
+
+    #[test]
+    fn a_provisional_result_is_readable_but_neither_unread_reviewed_nor_done() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        let id = "pv001";
+        let pending = stopped_agent(&room, &jobs, id, true)?;
+
+        let inbox = jobs.inbox(true)?;
+        assert_eq!(kinds(&inbox), [events::Kind::Provisional]);
+        assert!(jobs.owed().is_none());
+        assert!(crate::leader_mail::has_unread(room.path()));
+        assert!(!crate::leader_mail::gates_calls(room.path()));
+
+        let result = jobs.peek_result_with_note(id, None)?;
+        assert_eq!(result["provisional"], true);
+        assert_eq!(result["text"], "Done: edited seed.txt");
+        assert_eq!(result["commit"], json!(pending.head));
+        assert!(result["diff"].as_str().context("diff")?.contains("+edited"));
+        jobs.mark_selected_seen(id)?;
+        assert!(jobs.read(id)?.seen_at.is_none());
+        assert!(jobs.view(&jobs.read(id)?, 100)?["provisional"].is_object());
+        // Not reviewed: no receipt before the job waits for review.
+        assert!(jobs.review_diff(&room, id).is_err());
+        // Not done: only the wait that asks for the provisional result returns.
+        assert!(jobs.wait_finish(id, Some(Duration::ZERO)).is_err());
+        let early = jobs.wait_provisional(id, Some(Duration::ZERO))?;
+        assert_eq!(early["provisional"], true);
+        assert_eq!(early["status"], "running");
+        assert!(jobs.dismiss(id).is_err());
+
+        jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+        jobs.enter_merge(id)?;
+        assert_eq!(jobs.peek_result_with_note(id, None)?["provisional"], true);
+        assert!(jobs.request_merge_review(id, &pending, None)?);
+        let in_review = jobs.peek_result_with_note(id, None)?;
+        assert!(in_review["provisional"].is_null());
+        assert_eq!(kinds(&jobs.inbox(true)?), [events::Kind::Review]);
+
+        let receipt = jobs.review_diff(&room, id)?["receipt"]
+            .as_str()
+            .context("receipt")?
+            .to_owned();
+        let _ = jobs.approve_review(&room, id, &receipt, "looks good")?;
+        jobs.finish_merge(id, true, None)?;
+        // The landing notice is still owed to the leader.
+        assert_eq!(kinds(&jobs.inbox(true)?), [events::Kind::Finished]);
+        assert!(jobs.read(id)?.seen_at.is_none());
+        assert!(crate::leader_mail::gates_calls(room.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_the_leader_waits_on_logs_no_provisional_notice() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        stopped_agent(&room, &jobs, "pv002", false)?;
+        assert!(jobs.inbox(true)?.unread.is_empty());
+        assert!(!crate::leader_mail::has_unread(room.path()));
+        assert_eq!(
+            jobs.peek_result_with_note("pv002", None)?["provisional"],
+            true
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage_timestamps_never_move_on_repeats_or_merge_timing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let base = Utc::now() - chrono::TimeDelta::seconds(600);
+        let id = "st002";
+
+        let mut job = Job::running(id.into(), "codex", &Config::default(), "t", process::id());
+        job.chair = Some(1);
+        job.started = base;
+        job.stages = StageTimes {
+            called: Some(base - chrono::TimeDelta::seconds(30)),
+            agent_started: Some(base),
+            agent_finished: Some(base + chrono::TimeDelta::seconds(10)),
+            check_gate_finished: Some(base + chrono::TimeDelta::seconds(20)),
+            waiting_for_review: Some(base + chrono::TimeDelta::seconds(30)),
+            review_approved: Some(base + chrono::TimeDelta::seconds(90)),
+            entered_merge_queue: Some(base + chrono::TimeDelta::seconds(91)),
+            ended: None,
+        };
+        let original = job.stages.clone();
+        jobs.save(&job)?;
+
+        // Repeating earlier stage hooks leaves the fixed timestamps unchanged.
+        jobs.start_workspace_run(id)?;
+        jobs.save_reply(id, "second reply")?;
+        jobs.record_call(id, Some("s1"), None, None, None)?;
+        jobs.save_merge_result(
+            id,
+            json!({"text": "second reply", "agent": "codex", "check": {"state": "passed"}}),
+        )?;
+        let after_repeats = jobs.read(id)?;
+        assert_eq!(after_repeats.stages, original);
+
+        // `finish_merge_timing_at` still shifts `started` and adds `merge_seconds`, without
+        // moving `stages.called` or `stages.agent_started` or setting `stages.ended`.
+        let mut merging = after_repeats;
+        merging.started = base;
+        merging.status = Status::Merging;
+        merging.merge_started = Some(base + chrono::TimeDelta::seconds(10));
+        let end = base + chrono::TimeDelta::seconds(410);
+        finish_merge_timing_at(&mut merging, end);
+        assert_eq!(
+            (merging.finished.unwrap() - merging.started).num_seconds(),
+            10
+        );
+        assert!((merging.merge_seconds.unwrap() - 400.0).abs() < 1.0);
+        assert_eq!(merging.stages, original);
+
+        // Once ended, a second finish does not move `ended`.
+        let first_end = base + chrono::TimeDelta::seconds(500);
+        merging.stages.record_ended(first_end);
+        merging
+            .stages
+            .record_ended(end + chrono::TimeDelta::seconds(999));
+        assert_eq!(merging.stages.ended, Some(first_end));
+        Ok(())
+    }
+
+    #[test]
+    fn stage_timestamps_leave_unvisited_stages_empty() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+
+        // 1. Cancelled while queued: only `called` and `ended`.
+        let queued = Job::queued(
+            "st003".into(),
+            "codex",
+            &Config::default(),
+            "q",
+            process::id(),
+        );
+        jobs.save(&queued)?;
+        jobs.cancel("st003")?;
+        let cancelled = jobs.read("st003")?;
+        assert!(cancelled.stages.called.is_some());
+        assert!(cancelled.stages.ended.is_some());
+        assert!(cancelled.stages.agent_started.is_none());
+        assert!(cancelled.stages.agent_finished.is_none());
+        assert!(cancelled.stages.check_gate_finished.is_none());
+        assert!(cancelled.stages.waiting_for_review.is_none());
+        assert!(cancelled.stages.review_approved.is_none());
+        assert!(cancelled.stages.entered_merge_queue.is_none());
+        let cancelled_view = jobs.view(&cancelled, 100)?;
+        assert!(cancelled_view["stages"].get("agent_started").is_none());
+        assert!(
+            cancelled_view["stages"]
+                .get("entered_merge_queue")
+                .is_none()
+        );
+
+        // 2. Read-only job: no check gate, review, or merge queue.
+        seated(&jobs, "st004", 1)?;
+        jobs.start_workspace_run("st004")?;
+        jobs.save_reply("st004", "answer")?;
+        jobs.finish("st004", Ok(json!({"text": "answer", "agent": "codex"})))?;
+        let read_only = jobs.read("st004")?;
+        assert!(read_only.stages.called.is_some());
+        assert!(read_only.stages.agent_started.is_some());
+        assert!(read_only.stages.agent_finished.is_some());
+        assert!(read_only.stages.ended.is_some());
+        assert!(read_only.stages.check_gate_finished.is_none());
+        assert!(read_only.stages.waiting_for_review.is_none());
+        assert!(read_only.stages.review_approved.is_none());
+        assert!(read_only.stages.entered_merge_queue.is_none());
+
+        // 3. Rejected in leader review: never approved and never entered the merge queue.
+        seated(&jobs, "st005", 1)?;
+        jobs.start_workspace_run("st005")?;
+        jobs.save_reply("st005", "draft")?;
+        jobs.enter_merge("st005")?;
+        let pending = pending_edit(&room, "st005", "rejected\n")?;
+        assert!(jobs.request_merge_review("st005", &pending, None)?);
+        jobs.reject_review(&room, "st005", "not wanted")?;
+        let rejected = jobs.read("st005")?;
+        assert!(rejected.stages.waiting_for_review.is_some());
+        assert!(rejected.stages.ended.is_some());
+        assert!(rejected.stages.review_approved.is_none());
+        assert!(rejected.stages.entered_merge_queue.is_none());
+
+        // 4. Leader-review room skipping review (no edits): `set_phase` while merging marks the
+        // merge queue entered without review timestamps; skipped check gate stays empty.
+        seated(&jobs, "st006", 1)?;
+        jobs.save_merge_result(
+            "st006",
+            json!({"text": "ok", "agent": "codex", "check": {"state": "skipped"}}),
+        )?;
+        jobs.enter_merge("st006")?;
+        assert!(jobs.read("st006")?.stages.entered_merge_queue.is_none());
+        jobs.set_phase("st006", "merging")?;
+        jobs.finish_merge("st006", true, None)?;
+        let skipped_review = jobs.read("st006")?;
+        assert!(skipped_review.stages.check_gate_finished.is_none());
+        assert!(skipped_review.stages.waiting_for_review.is_none());
+        assert!(skipped_review.stages.review_approved.is_none());
+        assert!(skipped_review.stages.entered_merge_queue.is_some());
+        assert!(skipped_review.stages.ended.is_some());
+
+        // 5. Refused before work (`LimitHit`): `agent_finished` stays empty while `ended` is set.
+        seated(&jobs, "st007", 1)?;
+        jobs.start_workspace_run("st007")?;
+        let limit = anyhow::Error::new(crate::quota::LimitReached("quota cap reached".into()));
+        jobs.finish("st007", Err(&limit))?;
+        let limited = jobs.read("st007")?;
+        assert_eq!(limited.status, Status::LimitHit);
+        assert!(limited.stages.agent_finished.is_none());
+        assert!(limited.stages.ended.is_some());
+
+        // 6. Room with `merge.review = "none"`: `enter_merge` records `entered_merge_queue`.
+        let no_review_temp = tempfile::tempdir()?;
+        let no_review_room = Room::init(no_review_temp.path())?;
+        fs::write(
+            no_review_room.path().join("room.toml"),
+            "[merge]\nreview = \"none\"\n",
+        )?;
+        let no_review_jobs = Jobs::new(&no_review_room);
+        fs::create_dir_all(&no_review_jobs.0)?;
+        seated(&no_review_jobs, "st008", 1)?;
+        no_review_jobs.enter_merge("st008")?;
+        no_review_jobs.finish_merge("st008", true, None)?;
+        let direct = no_review_jobs.read("st008")?;
+        assert!(direct.stages.entered_merge_queue.is_some());
+        assert!(direct.stages.ended.is_some());
+        assert!(direct.stages.waiting_for_review.is_none());
+        assert!(direct.stages.review_approved.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn old_job_json_without_stages_still_loads() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let job = Job::running(
+            "oldst".into(),
+            "codex",
+            &Config::default(),
+            "",
+            process::id(),
+        );
+        let mut value = serde_json::to_value(&job)?;
+        assert!(value.get("stages").is_some());
+        value.as_object_mut().unwrap().remove("stages");
+        fs::write(jobs.path("oldst", "json")?, serde_json::to_vec(&value)?)?;
+        let loaded = jobs.read("oldst")?;
+        assert!(loaded.stages.is_empty());
+        assert_eq!(statusline_jobs(room.path()).len(), 1);
+        let view = jobs.view(&loaded, 100)?;
+        assert_eq!(view["stages"], json!({}));
         Ok(())
     }
 }

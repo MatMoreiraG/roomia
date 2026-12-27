@@ -1,16 +1,21 @@
 //! Extra accounts for the same service: `claude2`, `codex2`, ...
 //!
 //! An account is a name, a service and a config directory. roomia only points the child process at that
-//! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the credential files inside it. What
-//! differs per CLI lives in `providers/claude_code/account.rs` and `providers/codex/account.rs`.
+//! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the CLI's credential files inside it.
+//! An account set up earlier with a saved token or key keeps it: core reads that file for each
+//! call (`roomia_core::accounts`), and nothing here adds, changes or deletes one. What differs
+//! per CLI lives in `providers/claude_code/account.rs` and `providers/codex/account.rs`.
 use anyhow::{Context, Result, bail, ensure};
 pub use roomia_core::accounts::{
     AUTH_VARS, Account, all, canonical, conventional_dir, find, preference, raw, store,
 };
 use roomia_core::{
+    adapter::Config,
+    instances::{Agent, LoginCheck, LoginState},
     names::Names,
     room::Room,
     route::{Settings, register_instance, resolve_config_dir},
+    worker_folders::{self, WorkerCall},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -27,28 +32,19 @@ use crate::providers::{claude_code, codex};
 const NOTICE: &str = "Use an account you own. roomia does not share or pool logins between people; \
 each instance is one of your own subscriptions or API accounts.";
 
-const NO_SAVED_LOGIN: &str = "roomia no longer reads or keeps a token or API key: an account \
-signs in only with its CLI's own login (your subscription). For Anthropic's API, use OpenCode.";
+const NO_NEW_SECRET: &str = "roomia takes no token or API key: a new account signs in only with \
+its CLI's own login (your subscription). For Anthropic's API, use OpenCode.";
 
 /// Environment for the child process only: the account's config directory, where its CLI keeps
-/// its own login.
+/// its own login, and the token or key of an account set up earlier with a saved one.
 pub fn env(account: &Account) -> Result<Vec<(String, String)>> {
-    if account.auth != "login" {
-        let _ = roomia_core::accounts::drop_old_secret(&account.dir);
-    }
-    ensure!(
-        account.auth == "login",
-        "account {} was set up with a saved {}. {NO_SAVED_LOGIN} Run `roomia account login {}` \
-         to sign it in.",
-        account.name,
-        account.auth,
-        account.name
-    );
     let dir = match account.service.as_str() {
         "codex" => codex::account::DIR_VAR,
         _ => claude_code::account::DIR_VAR,
     };
-    Ok(vec![(dir.to_owned(), account.dir.display().to_string())])
+    let mut env = vec![(dir.to_owned(), account.dir.display().to_string())];
+    env.extend(roomia_core::accounts::saved_login_env(account)?);
+    Ok(env)
 }
 
 fn home() -> Result<PathBuf> {
@@ -238,23 +234,118 @@ fn confirm(yes: bool) -> Result<()> {
 }
 
 fn login_command(account: &Account, dir: PathBuf) -> Command {
-    let service = account.service.to_uppercase();
-    let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{service}"))
-        .unwrap_or_else(|_| account.service.clone());
+    cli_login(
+        &account.service,
+        Config {
+            config_dir: Some(dir),
+            ..Default::default()
+        },
+    )
+}
+
+/// The login of `service`'s own CLI, in the folder `config` names.
+fn cli_login(service: &str, mut config: Config) -> Command {
+    let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
+        .unwrap_or_else(|_| service.to_owned());
     let mut cmd = Command::new(program);
-    match account.service.as_str() {
+    match service {
         "codex" => cmd.args(codex::account::LOGIN_ARGS),
         // Claude Code and OpenCode.
         _ => cmd.args(["auth", "login"]),
     };
     // Login runs with the directory only; never with a stored secret.
-    roomia_core::adapter::Config {
-        config_dir: Some(dir),
-        env_remove: AUTH_VARS.iter().map(|key| (*key).into()).collect(),
-        ..Default::default()
-    }
-    .env_args(&mut cmd, &account.service);
+    config.env_remove = AUTH_VARS.iter().map(|key| (*key).into()).collect();
+    config.env_args(&mut cmd, service);
     cmd
+}
+
+/// The Claude or Codex account `name`, which may be a built-in agent, by the id its worker login
+/// folder has.
+fn worker_account(name: &str) -> Result<(String, Agent)> {
+    if let Some(account) = find(name)? {
+        ensure!(
+            worker_folders::supports(&account.service),
+            "worker logins are for Claude and Codex accounts, and {name} is a {} account",
+            account.service
+        );
+        return Ok((account.name, Agent::parse(&account.service)?));
+    }
+    let id = Names::load().id(name).to_owned();
+    ensure!(
+        worker_folders::supports(&id),
+        "no Claude or Codex account named {name}"
+    );
+    let agent = Agent::parse(&id)?;
+    Ok((
+        worker_folders::login_account(&id, None).unwrap_or(id),
+        agent,
+    ))
+}
+
+fn worker_state(account: &str, agent: Agent) -> Result<LoginState> {
+    let dir = worker_folders::login_dir(account)?;
+    Ok(agent.login_state_in(&dir, &env::current_dir()?, LoginCheck::ForceRefresh))
+}
+
+/// Run the CLI's own login in the folder that the called agents of account `name` use (#330).
+pub fn worker_login(name: &str) -> Result<()> {
+    let (account, agent) = worker_account(name)?;
+    let dir = worker_folders::login_dir(&account)?;
+    os::fs::create_private_dir(&dir)?;
+    let default = worker_folders::ensure_default()?;
+    println!(
+        "Sign in with account {name}: its called agents will use this login. If the browser is \
+         signed in to another account, copy the URL into a private window."
+    );
+    let config = Config {
+        worker: Some(WorkerCall::login_only(dir)),
+        ..Default::default()
+    };
+    let status = cli_login(agent.name(), config)
+        .status()
+        .with_context(|| format!("could not start the {} CLI", agent.name()))?;
+    ensure!(
+        status.success(),
+        "login did not finish; run `roomia worker login {name}` to retry"
+    );
+    ensure!(
+        worker_state(&account, agent)? == LoginState::LoggedIn,
+        "the {} CLI does not report a login in this folder; run `roomia worker login {name}` to \
+         retry",
+        agent.name()
+    );
+    println!(
+        "Called agents of {name} now use this login and the worker folder {}.",
+        default.display()
+    );
+    Ok(())
+}
+
+/// List the Claude and Codex accounts and whether their worker login is signed in.
+pub fn worker_logins() -> Result<()> {
+    let names = Names::load();
+    let mut seen = Vec::new();
+    for name in ["claude", "codex"].map(str::to_owned).into_iter().chain(
+        all()
+            .into_iter()
+            .filter(|account| worker_folders::supports(&account.service))
+            .map(|account| account.name),
+    ) {
+        let (account, agent) = worker_account(&name)?;
+        if seen.contains(&account) {
+            continue;
+        }
+        let state = match worker_state(&account, agent)? {
+            LoginState::LoggedIn => "signed in".to_owned(),
+            LoginState::LoggedOut => {
+                format!("not signed in, run `roomia worker login {account}`")
+            }
+            LoginState::Unknown => format!("could not ask the {} CLI", agent.name()),
+        };
+        println!("{}: {state}", names.show(&account));
+        seen.push(account);
+    }
+    Ok(())
 }
 
 pub fn login(name: &str) -> Result<()> {
@@ -266,25 +357,14 @@ pub fn login_account(account: &Account) -> Result<()> {
     sign_in(account)
 }
 
-/// Run the CLI's own login for the account. One set up with a saved token or key becomes a
-/// login account first, and the saved file is deleted unread.
+/// Run the CLI's own login for the account. One set up with a saved token or key becomes a login
+/// account once that login succeeds, so a cancelled one leaves it working as before. The saved
+/// file stays where it is and is not read after the switch.
 fn sign_in(account: &Account) -> Result<()> {
     let name = &account.name;
     let dir = resolve_config_dir(Path::new("."), &account.dir)?;
     if account.service != "opencode" {
         check_service(&account.service)?;
-    }
-    // Any file an older version kept a pasted token or key in goes first, unread, whatever the
-    // account says, so a failed delete leaves the account to be signed in again.
-    roomia_core::accounts::drop_old_secret(&dir)
-        .with_context(|| format!("could not delete the old saved login of {name}"))?;
-    if account.auth != "login" {
-        let mut map = raw()?;
-        if let Some(entry) = map.get_mut(name.as_str()) {
-            entry["auth"] = "login".into();
-        }
-        save(&map)?;
-        println!("{name}: {NO_SAVED_LOGIN} Its saved one was deleted; signing in now.");
     }
     println!(
         "The login opens your default browser, which may be signed in to another account. If it \
@@ -298,6 +378,21 @@ fn sign_in(account: &Account) -> Result<()> {
         status.success(),
         "login did not finish; run `roomia account login {name}` to retry"
     );
+    if account.auth != "login" {
+        // Read again: the registry may have changed while the login ran.
+        let mut map = raw()?;
+        let entry = map
+            .get_mut(name.as_str())
+            .with_context(|| format!("no account named {name}"))?;
+        entry["auth"] = "login".into();
+        save(&map)?;
+        println!(
+            "{name} now signs in with its CLI's own login. Its saved {} stays in {} and is no \
+             longer read.",
+            account.auth,
+            account.dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -356,7 +451,7 @@ pub fn add(
     check_dir(&dir)?;
     let auth = match method {
         None | Some("login") => "login",
-        Some("token" | "key") => bail!("{NO_SAVED_LOGIN}"),
+        Some("token" | "key") => bail!("{NO_NEW_SECRET}"),
         Some(other) => bail!("unknown method {other}: the only one is login"),
     };
     confirm(yes)?;
@@ -410,6 +505,12 @@ pub fn remove(name: &str) -> Result<()> {
         )
         && dir.starts_with(&own)
         && dir != own
+    {
+        fs::remove_dir_all(&dir)?;
+    }
+    // A later account of the same name must not find this one's worker login.
+    if let Ok(dir) = worker_folders::login_dir(name)
+        && dir.is_dir()
     {
         fs::remove_dir_all(&dir)?;
     }
@@ -538,30 +639,110 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
         );
     }
 
+    /// Account `name` as an older version set it up, with a fake `value` saved in its folder.
+    fn saved_account(name: &str, service: &str, auth: &str, value: &str) -> Account {
+        add(service, Some(name), None, true, true, None).unwrap();
+        let mut map = raw().unwrap();
+        map.get_mut(name).unwrap()["auth"] = auth.into();
+        save(&map).unwrap();
+        let account = resolve(name).unwrap();
+        os::fs::write_private(&account.dir.join(".roomia-secret"), value.as_bytes()).unwrap();
+        account
+    }
+
     #[test]
-    fn saved_tokens_and_keys_are_gone() {
-        with_home("saved_tokens_and_keys_are_gone", |_| {
-            for method in ["token", "key"] {
-                assert!(add("claude", None, Some(method), true, true, None).is_err());
+    fn a_new_account_takes_no_token_or_key() {
+        with_home("a_new_account_takes_no_token_or_key", |_| {
+            for service in ["claude", "codex"] {
+                for method in ["token", "key"] {
+                    let error = add(service, None, Some(method), true, true, None)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(error.contains("takes no token or API key"), "{error}");
+                }
             }
-            let name = add("claude", None, Some("login"), true, true, None).unwrap();
-            // An account set up before with a saved key is refused, never read.
-            let mut map = raw().unwrap();
-            map.get_mut(name.as_str()).unwrap()["auth"] = "key".into();
-            save(&map).unwrap();
+            assert!(all().is_empty());
+            let name = add("claude", None, None, true, true, None).unwrap();
             let account = resolve(&name).unwrap();
-            fs::write(account.dir.join(".roomia-secret"), "sk-never-read").unwrap();
-            let error = env(&account).unwrap_err().to_string();
-            assert!(error.contains("account login") && !error.contains("sk-never-read"));
-            assert!(
-                !account.dir.join(".roomia-secret").exists(),
-                "deleted unread"
-            );
-            // A delete that fails keeps the account refused.
-            fs::create_dir(account.dir.join(".roomia-secret")).unwrap();
-            fs::write(account.dir.join(".roomia-secret/x"), "").unwrap();
-            assert!(sign_in(&account).is_err());
-            assert_eq!(resolve(&name).unwrap().auth, "key");
+            assert_eq!(account.auth, "login");
+            assert!(!account.dir.join(".roomia-secret").exists());
+        });
+    }
+
+    #[test]
+    fn saved_tokens_and_keys_keep_working() {
+        with_home("saved_tokens_and_keys_keep_working", |_| {
+            let value = "sk-fake-saved";
+            let cases: [(&str, &str, &str, &[&str]); 3] = [
+                ("claude2", "claude", "token", &["CLAUDE_CODE_OAUTH_TOKEN"]),
+                ("claude3", "claude", "key", &["ANTHROPIC_API_KEY"]),
+                (
+                    "codex2",
+                    "codex",
+                    "key",
+                    &["OPENAI_API_KEY", "CODEX_API_KEY"],
+                ),
+            ];
+            for (name, service, auth, variables) in cases {
+                let account = saved_account(name, service, auth, "sk-fake-saved\n");
+                let secrets: Vec<_> = variables
+                    .iter()
+                    .map(|&variable| (variable.to_owned(), value.to_owned()))
+                    .collect();
+                let env = env(&account).unwrap();
+                assert_eq!(env[0].1, account.dir.display().to_string());
+                assert_eq!(env[1..], secrets, "{name}");
+                // `roomia lead` hands it on too, without the jobs' folder.
+                let lead = crate::lead::resolve(name).unwrap();
+                assert_eq!(lead.env.0, secrets, "{name}");
+                let file = account.dir.join(".roomia-secret");
+                assert_eq!(fs::read_to_string(file).unwrap(), "sk-fake-saved\n");
+                assert_eq!(resolve(name).unwrap().auth, auth);
+            }
+        });
+    }
+
+    /// The switch happens once the login succeeds, and the saved file is kept, unread after it.
+    #[cfg(unix)]
+    #[test]
+    fn login_switches_a_saved_account() {
+        with_home("login_switches_a_saved_account", |home| {
+            let fake = home.join("claude");
+            fs::write(
+                &fake,
+                r#"#!/bin/sh
+test -e "$HOME/cancel" && exit 1
+printf '%s %s' "${ANTHROPIC_API_KEY-none}" "$*" > "$HOME/login.txt"
+"#,
+            )
+            .unwrap();
+            os::fs::set_mode(&fake, 0o755).unwrap();
+            let account = saved_account("claude2", "claude", "key", "sk-fake-saved");
+            let file = account.dir.join(".roomia-secret");
+
+            // A login that does not finish leaves the account working with its key.
+            fs::write(home.join("cancel"), "").unwrap();
+            let error = login("claude2").unwrap_err().to_string();
+            assert!(!error.contains("sk-fake-saved"), "{error}");
+            let account = resolve("claude2").unwrap();
+            assert_eq!(account.auth, "key");
+            assert_eq!(env(&account).unwrap().len(), 2);
+
+            fs::remove_file(home.join("cancel")).unwrap();
+            login("claude2").unwrap();
+            let ran = fs::read_to_string(home.join("login.txt")).unwrap();
+            assert_eq!(ran, "none auth login");
+            assert_eq!(fs::read_to_string(&file).unwrap(), "sk-fake-saved");
+            // The file is still there, but the account no longer reads it.
+            let account = resolve("claude2").unwrap();
+            assert_eq!(account.auth, "login");
+            let env = env(&account).unwrap();
+            assert_eq!(env.len(), 1);
+            assert_eq!(env[0].0, "CLAUDE_CONFIG_DIR");
+            assert!(crate::lead::resolve("claude2").unwrap().env.0.is_empty());
+            // Signing in again keeps it too.
+            login("claude2").unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), "sk-fake-saved");
         });
     }
 

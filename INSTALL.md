@@ -23,7 +23,7 @@ The shortest path on Ubuntu or Debian, reusing the README's commands. The full g
    ```bash
    git clone https://github.com/MatMoreiraG/roomia.git
    cd roomia
-   cargo build --release -p roomia-cli
+   cargo build --release -p roomia-cli -p roomia-plugin-host
    cargo build --release --manifest-path app/Cargo.toml   # optional: the desktop app
    ```
 
@@ -31,10 +31,11 @@ The shortest path on Ubuntu or Debian, reusing the README's commands. The full g
 
    ```bash
    install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 target/release/roomia-plugin-host ~/.local/bin/roomia-plugin-host
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH.
+   Skip the `roomia-app` line if you did not build the app. `~/.local/bin` must be on your PATH.
 
 5. Install and log in to at least one agent CLI, such as Claude Code or Codex.
 
@@ -53,13 +54,13 @@ What you are setting up:
 - The core and the CLI (`roomia`). This is all you need to use roomia from a terminal.
 - The desktop app (`roomia-app`). Optional, and still early. It is a separate workspace in `app/` that builds GPUI (Zed's UI framework).
 - At least one agent CLI, such as Claude Code, to lead a room. See "The agent CLIs" below.
-- Git, from your system's packages. roomia runs Git outside the sandbox, so it takes it only from the system's program folders (`/usr/bin`, Homebrew, Nix profiles; Git for Windows' own folders), never from PATH, where an agent's writable folder could hold another `git`. `ROOMIA_GIT` set to Git's full path picks another one. The other helpers roomia runs itself (`gh` for the Copilot quota, `curl`, `secret-tool`, `wl-copy`/`xclip`, `xdg-open`, `ps`, `stty`) come from the same folders plus `/snap/bin` and `~/.local/bin`; on Windows also `System32` and the folders winget, the GitHub CLI installer, Scoop and Chocolatey use.
+- Git, from your system's packages. roomia runs Git outside the sandbox, so it takes it only from the system's program folders (`/usr/bin`, Homebrew, Nix profiles; Git for Windows' own folders), never from PATH, where an agent's writable folder could hold another `git`. `ROOMIA_GIT` set to Git's full path picks another one. The other helpers roomia runs itself (`gh` for the Copilot quota, `curl`, `wl-copy`/`xclip`, `xdg-open`, `ps`, `stty`) come from the same folders plus `/snap/bin` and `~/.local/bin`; on Windows also `System32` and the folders winget, the GitHub CLI installer, Scoop and Chocolatey use.
 
 Requirements in short:
 
 - Rust 1.89 or newer (stable). The workspace uses edition 2024.
 - git. Job checkouts are Git worktrees.
-- On Linux, bubblewrap, installed at `/usr/bin/bwrap`. It is required, not optional. Headless calls run inside it by default: it unshares user and PID namespaces, mounts the workspace and room with the right read/write split, and hides credential folders (`~/.ssh`, `~/.gnupg`, cloud and CLI credential dirs) from called agents. roomia calls the fixed path `/usr/bin/bwrap`, so it must be there. The sandbox hides `/run` and the session bus. For Copilot, roomia reads its token from the keyring with `secret-tool` (package `libsecret-tools` on Debian and Ubuntu, `libsecret` elsewhere); agy, and Copilot when roomia finds no single token, reach the keyring through `xdg-dbus-proxy`. Install both if you use those CLIs. README's "Your logins" says what they can reach.
+- On Linux, bubblewrap, installed at `/usr/bin/bwrap`. It is required, not optional. Headless calls run inside it by default: it unshares user and PID namespaces, mounts the workspace and room with the right read/write split, and hides credential folders (`~/.ssh`, `~/.gnupg`, cloud and CLI credential dirs) from called agents. roomia calls the fixed path `/usr/bin/bwrap`, so it must be there. The sandbox hides `/run` and the session bus. Copilot and agy keep their login in the desktop keyring and reach it through `xdg-dbus-proxy`. Install it if you use those CLIs. README's "Your logins" says what they can reach.
 - A C toolchain (`gcc` and `make`) to build the dependencies.
 - Network access. Cargo downloads the crates, and the app build also fetches GPUI from a git revision (`app/Cargo.toml`), so the first app build needs network too.
 
@@ -104,15 +105,13 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    cargo build --release
    ```
 
-   The binary is `target/release/roomia`.
+   The binaries are `target/release/roomia` and `target/release/roomia-plugin-host`.
 
 5. Optional, for the desktop app: install its libraries. Not verified: CI only tests the Ubuntu package names, so this Arch list is an equivalent and has not been proven:
 
    ```sh
-   sudo pacman -S fontconfig freetype2 wayland libxcb libx11 libxkbcommon pkgconf
+   sudo pacman -S fontconfig freetype2 wayland libxcb libx11 libxkbcommon libxkbcommon-x11 pkgconf
    ```
-
-   Not verified: whether Arch's `libxkbcommon` package includes the x11 library the app links. If the build or start fails on it, run `pacman -Ql libxkbcommon | grep x11` and install whatever provides it.
 
    The app also needs a working Vulkan (or GL fallback) driver for your GPU. On Arch that is typically `vulkan-icd-loader` plus your vendor's driver (for example `mesa` with `vulkan-intel` or `vulkan-radeon`; these package names were not verified). The app reads the driver's manifests under `/usr/share/vulkan/icd.d` to pick the right GPU.
 
@@ -126,14 +125,15 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
 
    A package manager that builds this for you can set `ROOMIA_PACKAGE_MANAGER=NAME` (for example `pacman`) on the build; the About page's disabled Update button then says updates are handled by NAME instead of "Coming later" (`packaging/aur/NOTES.md`).
 
-7. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install both into the same folder:
+7. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install them into the same folder:
 
    ```sh
    install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 target/release/roomia-plugin-host ~/.local/bin/roomia-plugin-host
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` instead; cargo places it in `~/.cargo/bin`, which must be on your PATH too.
+   Skip the `roomia-app` line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` and `cargo install --path crates/roomia-plugin-host` instead; cargo places them in `~/.cargo/bin`, which must be on your PATH too.
 
 8. Check that it works:
 
@@ -193,7 +193,7 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
    cargo build --release
    ```
 
-   The binary is `target/release/roomia`.
+   The binaries are `target/release/roomia` and `target/release/roomia-plugin-host`.
 
 6. Optional, for the desktop app: install its development libraries. This is the list CI installs on Ubuntu:
 
@@ -217,14 +217,15 @@ The package is not on the AUR yet. The steps below build it by hand and also wor
 
    A package manager that builds this for you can set `ROOMIA_PACKAGE_MANAGER=NAME` (for example `apt`) on the build; the About page's disabled Update button then says updates are handled by NAME instead of "Coming later" (`packaging/aur/NOTES.md`).
 
-8. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install both into the same folder:
+8. Put the binaries on your PATH. The app looks for `roomia` next to itself first, then on PATH, so install them into the same folder:
 
    ```sh
    install -Dm755 target/release/roomia ~/.local/bin/roomia
+   install -Dm755 target/release/roomia-plugin-host ~/.local/bin/roomia-plugin-host
    install -Dm755 app/target/release/roomia-app ~/.local/bin/roomia-app
    ```
 
-   Skip the second line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`; open a new login shell if the folder was just created); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` instead; cargo places it in `~/.cargo/bin`, which must be on your PATH too.
+   Skip the `roomia-app` line if you did not build the app. `~/.local/bin` must be on your PATH (check with `echo $PATH`; open a new login shell if the folder was just created); the status line and the MCP server also call `roomia` by name. For the CLI alone you can run `cargo install --path crates/roomia-cli` and `cargo install --path crates/roomia-plugin-host` instead; cargo places them in `~/.cargo/bin`, which must be on your PATH too.
 
 9. Check that it works:
 
@@ -380,7 +381,6 @@ If a sandboxed call fails on Ubuntu with a bubblewrap error, roomia prints a hin
 
 Things this guide could not confirm from the code alone:
 
-- Whether Arch's `libxkbcommon` package includes the `libxkbcommon-x11` library the app links.
 - The Arch package list for the app and the Vulkan driver package names. Only the Ubuntu `-dev` list is confirmed by CI.
 - Whether Ubuntu 24.04's own `rustc` package is new enough. Use rustup.
 - Whether the `/etc/sysctl.d/` file name used above is read after every distro file that sets the same key.

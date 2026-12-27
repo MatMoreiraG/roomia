@@ -112,6 +112,8 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
         Action::Run { id } => {
             let paths = Paths::user()?;
             let (dir, manifest) = install::current(&paths, &id)?;
+            // The broker checks this again, but only after the user has answered.
+            broker::check_not_revoked(&paths, &manifest)?;
             let host = host_binary()?;
             let log_dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;
@@ -310,14 +312,11 @@ mod tests {
             &["remove", "hello"],
             &["export", "hello"],
             &["settings", "hello", "--print-defaults"],
-            &["secret", "set", "hello", "token"],
         ] {
             let cli = Cli::try_parse_from(["plugin"].into_iter().chain(arguments.iter().copied()))
                 .unwrap();
             assert!(matches!(cli.action, Action::Management(_)));
         }
-        assert!(
-            Cli::try_parse_from(["plugin", "secret", "set", "hello", "token", "value"]).is_err()
-        );
+        assert!(Cli::try_parse_from(["plugin", "secret", "set", "hello", "token"]).is_err());
     }
 }

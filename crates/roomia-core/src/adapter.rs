@@ -28,13 +28,14 @@ use crate::{
     },
     instances::Instance,
     jobs::{self, FreshSession, Jobs},
-    merge_queue::{self, MergeOutcome, PendingMerge},
+    merge_queue::{self, MergeOutcome, PendingMerge, Settled},
     platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{self, Budgets, Quota},
     roles::{self, Audit, Resolved},
     room::{CostEntry, Room, atomic_write},
     route::Settings,
     vault::Vault,
+    worker_folders::{self, WorkerCall},
     workspace::{self, Access, Workspace, Worktree},
 };
 
@@ -141,8 +142,16 @@ fn resolve_resume_session(
     }
 }
 
+/// Whether `session` was saved under another login folder than the one this call uses, so the CLI
+/// cannot find it.
+fn login_changed(jobs: &Jobs, adapter: &str, config: &Config, session: &str) -> Result<bool> {
+    Ok(worker_folders::supports(adapter)
+        && jobs.session_login(session)?.as_deref() != config.worker_login())
+}
+
 /// Check whether a `continue` call for `adapter` with `config` will start a fresh session because
-/// the target session's last context passed `max_context`.
+/// the target session was saved under another login folder, or because its last context passed
+/// `max_context`.
 pub fn max_context_fresh_warning(
     room: &Room,
     jobs: &Jobs,
@@ -150,12 +159,18 @@ pub fn max_context_fresh_warning(
     config: &Config,
 ) -> Option<String> {
     let options = &config.sessions;
-    if options.continuation == Continue::Latest(false) || options.max_context == 0 {
+    if options.continuation == Continue::Latest(false) {
         return None;
     }
     let costs = room.costs().ok()?;
     let agent = config.agent(adapter);
     let resume = resolve_resume_session(jobs, agent, adapter, config, &costs).ok()??;
+    if login_changed(jobs, adapter, config, &resume).ok()? {
+        return Some(worker_folders::LOGIN_CHANGED.into());
+    }
+    if options.max_context == 0 {
+        return None;
+    }
     let account_dir = config.account_dir(adapter);
     let last_context = costs
         .iter()
@@ -236,7 +251,7 @@ pub struct Turn {
     pub(crate) verification_denials: Vec<String>,
     pub(crate) worktree_merge_blocked: bool,
     pub(crate) cost_note: Option<String>,
-    /// How the check gate ended for a job checkout (issue 88).
+    /// How `[check]` ended in the merge queue for a job checkout (issues 88 and 350).
     pub(crate) check: Option<crate::check::GateOutcome>,
     /// The shell commands the agent ran, where the adapter's output shows them (#247). `None`
     /// when the adapter cannot see them: nothing is recorded then.
@@ -274,7 +289,7 @@ pub(crate) fn merge_warning(outcome: &MergeOutcome) -> Option<String> {
 impl Turn {
     /// Rebuild the turn a waiting caller needs from a finished job's result (`Jobs::wait`), the
     /// inverse of [`Self::result`] for the reply, the session, the usage and a blocked merge.
-    /// A job that ended `blocked` (merge or check gate) counts as a blocked merge.
+    /// A job that ended `blocked` counts as a blocked merge.
     pub fn from_job_result(result: &Value) -> Self {
         let text = |name: &str| result[name].as_str().map(str::to_owned);
         let tokens = |name: &str| result[name].as_u64().unwrap_or_default();
@@ -325,6 +340,21 @@ impl Turn {
         }
     }
 
+    /// This turn and the fix round after it as one: the later reply, with the usage and the time
+    /// of both.
+    pub(crate) fn followed_by(mut self, mut next: Self) -> Self {
+        next.add_verification_denials(self.verification_denials.drain(..));
+        let mut usage = self.usage;
+        usage.add(next.usage);
+        Self {
+            usage,
+            seconds: self.seconds + next.seconds,
+            warning: self.warning,
+            cost_note: self.cost_note.or(next.cost_note.clone()),
+            ..next
+        }
+    }
+
     pub fn result(&self, agent: &str, config: &Config) -> Value {
         let mut result = json!({
             "agent": config.agent(agent),
@@ -341,6 +371,9 @@ impl Turn {
         result["account"] = config.account_name(agent).into();
         if let Some(row) = config.model_row {
             result["model_row"] = json!(row);
+        }
+        if let Some(worker) = config.worker.as_ref().and_then(WorkerCall::record) {
+            result["worker"] = worker;
         }
         if let (Some(result), Value::Object(metrics)) =
             (result.as_object_mut(), json!(self.metrics))
@@ -370,19 +403,6 @@ impl Turn {
         result
     }
 }
-
-/// The check gate stopped the job; the text is the reason and the failure digest. The job ends
-/// `blocked` and keeps its checkout, so `roomia merge retry` can still land it.
-#[derive(Debug)]
-pub(crate) struct CheckBlocked(pub String);
-
-impl std::fmt::Display for CheckBlocked {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for CheckBlocked {}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -482,6 +502,9 @@ pub struct Config {
     pub from_saved: Option<String>,
     /// The row of the OpenCode model list this call took because it named no model.
     pub model_row: Option<ModelRow>,
+    /// The worker login and worker folder of a Claude or Codex call (#330). `config_dir` stays
+    /// the account the call counts for.
+    pub worker: Option<WorkerCall>,
 }
 
 /// Which row of an account's default models a call that named no model uses.
@@ -524,6 +547,7 @@ impl Default for Config {
             hidden_account_dirs: Vec::new(),
             from_saved: None,
             model_row: None,
+            worker: None,
         }
     }
 }
@@ -656,7 +680,8 @@ pub(crate) const ROOMIA_VARS: &[&str] = &[
 /// namespace, and single names where a prefix would reach other services' secrets
 /// (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_CLIENT_SECRET`). None of them passes a login: roomia never
 /// hands a CLI a key or token from the caller's environment ([`names_a_login`]). Each CLI signs in
-/// with its own login; an API key is used through OpenCode, which keeps it itself.
+/// with its own login, or an older account's saved token or key ([`Config::env`]); a new API key is
+/// used through OpenCode, which keeps it itself.
 pub(crate) fn adapter_env_allow(
     adapter: &str,
 ) -> (&'static [&'static str], &'static [&'static str]) {
@@ -789,6 +814,7 @@ pub(crate) fn restrict_env(cmd: &mut Command, prefixes: &[&str], names: &[&str])
 pub(crate) fn restrict_for(cmd: &mut Command, adapter: &str) {
     let (prefixes, names) = adapter_env_allow(adapter);
     restrict_env(cmd, prefixes, names);
+    cmd.env_remove(crate::wake_opencode::PASSWORD_ENV);
 }
 
 /// Whether `a` and `b` name the same variable. Windows ignores case in variable names (its own
@@ -895,6 +921,18 @@ impl Config {
         quota::account_dir(adapter, self.config_dir.as_deref())
     }
 
+    /// The worker login folder the call signs in with, when it uses one.
+    pub fn worker_login(&self) -> Option<&Path> {
+        self.worker.as_ref()?.login.as_deref()
+    }
+
+    /// The CLI options that give the call its worker folder.
+    pub(crate) fn worker_args(&self) -> &[String] {
+        self.worker
+            .as_ref()
+            .map_or(&[], |worker| worker.args.as_slice())
+    }
+
     pub fn matches_account(&self, adapter: &str, job: &jobs::SessionJob) -> bool {
         job.account.as_deref().unwrap_or(adapter) == self.account_name(adapter)
             && job
@@ -911,7 +949,8 @@ impl Config {
                     && entry.agent == adapter)
     }
 
-    pub(crate) fn interactive_session(&self, room: &Room, adapter: &str) -> Option<String> {
+    /// The session `roomia open` resumes for this agent.
+    pub fn interactive_session(&self, room: &Room, adapter: &str) -> Option<String> {
         let agent = self.agent(adapter);
         let session = room.session(agent);
         if self.instance.is_some() && session.is_some() {
@@ -1050,24 +1089,38 @@ impl Config {
         let names: Vec<&str> = names.iter().chain(ROOMIA_VARS).copied().collect();
         // Another account's directory gets none of the provider variables of the session roomia
         // runs in, only what the account sets in `env` below. No directory gets a login from
-        // the session ([`names_a_login`]).
-        let other_account = self.config_dir.as_deref().is_some_and(|dir| {
-            let dir = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
-            quota::primary_dir(adapter).as_deref() != Some(dir.as_path())
-        });
+        // the session ([`names_a_login`]). A worker login is one of its own.
+        let worker = self.worker_login();
+        let other_account = worker.is_some()
+            || self.config_dir.as_deref().is_some_and(|dir| {
+                let dir = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+                quota::primary_dir(adapter).as_deref() != Some(dir.as_path())
+            });
         restrict_env(cmd, if other_account { &[] } else { prefixes }, &names);
         for key in &self.env_remove {
             cmd.env_remove(key);
         }
         for (key, value) in &self.env.0 {
-            cmd.env(key, value);
+            // A token saved for the account's own folder would take the place of the sign-in in
+            // the worker login.
+            if worker.is_none() || !crate::accounts::AUTH_VARS.contains(&key.as_str()) {
+                cmd.env(key, value);
+            }
+        }
+        if worker.is_some() {
+            for key in crate::accounts::AUTH_VARS {
+                cmd.env_remove(key);
+            }
         }
         // A called agent is never the leader `roomia lead` named.
         cmd.env_remove("ROOMIA_LEADER");
-        if self.config_dir.is_none() {
+        // Nor does it get the password of an OpenCode leader's private server.
+        cmd.env_remove(crate::wake_opencode::PASSWORD_ENV);
+        let dir = worker.or(self.config_dir.as_deref());
+        if dir.is_none() {
             primary_env(cmd, adapter, quota::session_dir(adapter));
         }
-        if let Some(dir) = &self.config_dir {
+        if let Some(dir) = dir {
             match adapter {
                 "codex" => {
                     cmd.env("CODEX_HOME", dir);
@@ -1160,6 +1213,37 @@ fn mark_interrupted(room: &Room, marker: &Path, id: &str, interrupted: bool) -> 
         atomic_write(marker, &serde_json::to_vec(&sessions)?)?;
     }
     Ok(())
+}
+
+/// Whether a call of `adapter` with `config` would write nothing in the room checkout: it only
+/// reads, or it works in its own checkout. The scheduler makes no such jobs wait for each other on
+/// declared files (#350). The same test as [`run_call`]'s, taken before the job starts.
+pub(crate) fn stays_out_of_room_checkout(
+    room: &Room,
+    adapter: &str,
+    config: &Config,
+) -> Result<bool> {
+    let policy = RoomPolicy::load(room.path())?;
+    let mut role = Settings::load(room.path())?.resolve_adapter_role(
+        room,
+        &roles::Policy::load(room)?,
+        config.agent(adapter),
+        adapter,
+        config.role.as_deref(),
+        config.role_approved,
+    )?;
+    if config.read_only {
+        role.capabilities.restrict_to_read_only();
+    }
+    let scope = role.capabilities.scope();
+    if scope == roles::EditScope::ReadOnly
+        && !role.capabilities.can.contains(&roles::Action::Commit)
+    {
+        return Ok(true);
+    }
+    Ok(scope != roles::EditScope::Deliverables
+        && config.worktree.unwrap_or(policy.worktrees())
+        && worktree_unavailable(room)?.is_none())
 }
 
 /// Checks the input checkout before creating a private clone. Setup errors after these
@@ -1309,8 +1393,11 @@ pub(crate) fn call(
     room: &Room,
     config: &Config,
     prompt: &str,
-    run: impl FnMut(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
+    mut run: impl FnMut(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
 ) -> Result<Turn> {
+    if let Some(job) = MERGE_FIX.take() {
+        return fix_call(adapter, room, config, prompt, &mut run, &job);
+    }
     let mut worktree = None;
     let result = run_call(adapter, room, config, prompt, run, &mut worktree);
     let (mut turn, head) = match &worktree {
@@ -1329,12 +1416,18 @@ pub(crate) fn call(
             jobs::check_cancelled().with_context(|| worktree.recovery())?;
         }
         jobs.enter_merge(&id).with_context(|| worktree.recovery())?;
-        let checked = turn.check.as_mut().and_then(|check| check.passed.take());
-        let pending = PendingMerge::new(worktree, head).checked(checked);
-        let outcome = match crate::vault::declared_unfinished(&turn.text) {
-            Some(left) => merge_queue::park_unfinished(room, &jobs, &id, &pending, &left),
-            None => merge_queue::process(room, &jobs, &id, pending),
+        let pending = PendingMerge::new(worktree, head);
+        let settled = match crate::vault::declared_unfinished(&turn.text) {
+            Some(left) => Settled::new(merge_queue::park_unfinished(
+                room, &jobs, &id, &pending, &left,
+            )),
+            None => merge_queue::process_and_fix(room, &jobs, &id, pending)?,
         };
+        if let Some(fixed) = settled.turn {
+            turn = turn.followed_by(fixed);
+        }
+        turn.check = settled.check;
+        let outcome = settled.outcome;
         let landed = outcome.state.landed();
         let waiting_for_review = outcome.state == merge_queue::MergeState::WaitingForReview;
         turn.worktree_merge_blocked = !landed && !waiting_for_review;
@@ -1352,6 +1445,74 @@ pub(crate) fn call(
 thread_local! {
     static CONFLICT_CHECKOUT: RefCell<Option<String>> = const { RefCell::new(None) };
     static REVIEW_REVISION: RefCell<Option<String>> = const { RefCell::new(None) };
+    // The job whose fix round the next `call` runs; that call takes it.
+    static MERGE_FIX: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The agent of `job` and the call that resumes its session for a fix round, or why that is not
+/// possible.
+fn fix_author(room: &Room, jobs: &Jobs, job: &str) -> Result<(Instance, Config)> {
+    let (agent, config) = jobs.conflict_author(job)?;
+    let (instance, mut config) =
+        checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+    jobs.keep_limits(job, &mut config)?;
+    // The job already runs with this role: if it is above the agent's highest one, the user
+    // approved that before the job started.
+    config.role_approved = true;
+    let adapter = instance.adapter().name();
+    let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
+    anyhow::ensure!(
+        config.matches_account(adapter, &previous),
+        "the original account for job {job} changed"
+    );
+    let role = call_role(room, adapter, &config)?;
+    if let Some(reason) = crate::check::cannot_resume(
+        adapter,
+        &previous.session,
+        role.capabilities.session_continue,
+    ) {
+        bail!("{reason}");
+    }
+    Ok((instance, config))
+}
+
+/// Why a fix round cannot resume the session of `job`, or `None` when it can.
+pub(crate) fn cannot_fix(room: &Room, job: &str) -> Option<String> {
+    fix_author(room, &Jobs::new(room), job)
+        .err()
+        .map(|error| format!("{error:#}"))
+}
+
+/// Resumes the author of `job`, whose tests failed in the merge queue, in its checkout and
+/// session with `prompt`, and seals what it leaves (#350). The job holds a chair.
+pub(crate) fn fix_failed_merge(room: &Room, job: &str, prompt: &str) -> Result<Turn> {
+    let jobs = Jobs::new(room);
+    let (instance, config) = fix_author(room, &jobs, job)?;
+    jobs.as_job(job, || {
+        let previous = MERGE_FIX.replace(Some(job.into()));
+        let result = instance.adapter().adapter(config).call(room, prompt);
+        MERGE_FIX.set(previous);
+        result
+    })
+    .map_err(|error| match Worktree::load(room, job) {
+        Ok(worktree) if !jobs.stopped_at_limit(job) => error.context(worktree.recovery()),
+        _ => error,
+    })
+}
+
+fn call_role(room: &Room, adapter: &str, config: &Config) -> Result<Resolved> {
+    let role = Settings::load(room.path())?.resolve_adapter_role(
+        room,
+        &roles::Policy::load(room)?,
+        config.agent(adapter),
+        adapter,
+        config.role.as_deref(),
+        config.role_approved,
+    )?;
+    if let Some(reason) = crate::contract::role_refusal(adapter, role.role) {
+        bail!("{reason}");
+    }
+    Ok(role)
 }
 
 pub fn send_back_for_review(room: &Room, selector: &str, note: &str) -> Result<Value> {
@@ -1378,7 +1539,7 @@ fn check_send_back_note(room: &Room, note: &str) -> Result<()> {
         && let Some(request) = crate::prompt_checks::asks_to_run_tests(note)
     {
         bail!(
-            "The send-back note asks the agent to run tests ({request}). The check gate runs them."
+            "The send-back note asks the agent to run tests ({request}). The merge queue runs them."
         );
     }
     Ok(())
@@ -1524,17 +1685,10 @@ fn checkout_call_config(
     {
         let account = crate::accounts::find(login)?
             .with_context(|| format!("account {login} no longer exists"))?;
-        // roomia reads and keeps no login: an account set up with a saved token or key must
-        // sign in again with its CLI's own login. Its old saved file goes, unread.
-        if account.auth != "login" {
-            let _ = crate::accounts::drop_old_secret(&account.dir);
-        }
-        anyhow::ensure!(
-            account.auth == "login",
-            "account {login} was set up with a saved {}; roomia no longer reads or keeps one. \
-             Run `roomia account login {login}` to sign it in with its CLI's own login.",
-            account.auth
-        );
+        // An account set up earlier with a saved token or key still signs in with it (#340); one
+        // that uses its CLI's own login gives nothing here.
+        let env = crate::accounts::saved_login_env(&account)?;
+        config.env.0.extend(env);
     }
     config.hidden_account_dirs = crate::accounts::all()
         .iter()
@@ -1556,6 +1710,160 @@ fn unattended_ask(quota: &Quota, ask: Option<quota::AskCrossing>, approved: bool
         .into()),
         _ => Ok(()),
     }
+}
+
+fn call_lock(room: &Room, name: &str, access: Access) -> Result<crate::state::UnlockOnDrop> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(room.path().join(name))?;
+    workspace::acquire(&lock, access)?;
+    Ok(crate::state::UnlockOnDrop(lock))
+}
+
+/// The user's own CLI configuration in the home: folders, and the file [`CLAUDE_JSON`].
+const CLI_CONFIG: [&str; 4] = [".claude", CLAUDE_JSON, ".codex", ".agents"];
+const CLAUDE_JSON: &str = ".claude.json";
+
+/// What the sandbox binds read-only for the worker part of a call: the global worker folders and,
+/// with a worker login, the user's own CLI folders where the sandbox would otherwise leave them
+/// writable. That is with the `[sandbox] home` `real`, and on Linux also with `hide-secrets` when
+/// the call edits the shared checkout: the whole root is writable there, `~/.agents` is not
+/// hidden, and a missing folder could be made. A private home does not show those folders.
+pub(crate) fn worker_read_only(
+    adapter: &str,
+    room: &Room,
+    config: &Config,
+    role: &Resolved,
+) -> Result<Vec<PathBuf>> {
+    let mut paths: Vec<_> = worker_folders::global_dir().into_iter().collect();
+    if config.worker_login().is_none() {
+        return Ok(paths);
+    }
+    // As in `role_command_with`: an untrusted room doesn't choose the mode.
+    let home = if role.trusted {
+        crate::call_policy::sandbox_home(room.path())?.0
+    } else {
+        SandboxHome::HideSecrets
+    };
+    // As in `linux::native_workspace`.
+    let writable_root = cfg!(target_os = "linux")
+        && role.protection.isolated.is_none()
+        && role.capabilities.scope() == roles::EditScope::Workspace;
+    if home == SandboxHome::Real || (home == SandboxHome::HideSecrets && writable_root) {
+        let settings = Settings::load(room.path())?;
+        let sandbox = settings.sandbox_mode(config.agent(adapter), role.trusted);
+        if writable_root
+            && platform::effective_sandbox_mode(Some(role), sandbox) != SandboxMode::Off
+        {
+            reserve_cli_config(&config.home)?;
+        }
+        let own = CLI_CONFIG
+            .into_iter()
+            .map(|name| config.home.join(name))
+            .chain(quota::primary_dir(adapter))
+            .chain(config.account_dir(adapter))
+            // One linked to `/dev/null` has nothing to protect, and can't be mounted.
+            .filter(|path| !platform::is_device(path));
+        paths.extend(own);
+    }
+    Ok(paths)
+}
+
+/// Makes the user's own CLI folders and `~/.claude.json` that are missing in `home`, for a sandbox
+/// with a writable root. A mount needs something to cover, and bubblewrap would make it on the
+/// host itself, with an empty `.claude.json` that is not valid JSON. Existing ones never change.
+fn reserve_cli_config(home: &Path) -> Result<()> {
+    for name in CLI_CONFIG {
+        let path = home.join(name);
+        let made = if name == CLAUDE_JSON {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            roomia_platform::fs::create_private(&mut options)
+                .open(&path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, b"{}\n"))
+        } else {
+            fs::create_dir(&path)
+        };
+        if let Err(error) = made
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error).with_context(|| format!("cannot create {}", path.display()));
+        }
+        // The agent could make what a broken link points to.
+        roomia_platform::fs::canonicalize(&path).with_context(|| {
+            format!(
+                "cannot keep {} read-only for the agent: it is a broken link",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Reads the quota of the call's account.
+fn quota_reader(
+    adapter: &str,
+    room: &Room,
+    config: &Config,
+) -> impl Fn(DateTime<Utc>) -> Quota + use<> {
+    let (adapter, home, room, dir, model) = (
+        adapter.to_owned(),
+        config.home.clone(),
+        room.path().to_owned(),
+        config.config_dir.clone(),
+        config.effective_model(adapter),
+    );
+    let account = config.account_name(&adapter).to_owned();
+    move |now| {
+        let mut quota = match adapter.as_str() {
+            "claude" => quota::read_claude_account(&home, &room, dir.as_deref(), now),
+            "codex" => quota::read_codex_account(&home, dir.as_deref(), now),
+            "agy" => quota::read_agy(&home, &room, now).for_model(model.as_deref()),
+            _ => unreachable!("unsupported quota limits"),
+        };
+        quota.agent.clone_from(&account);
+        quota
+    }
+}
+
+/// Starts the watch that stops the call at the quota share of its account. Claude and Codex
+/// update their readings during calls; agy can only use externally refreshed ones.
+fn watch_share(
+    adapter: &str,
+    room: &Room,
+    config: &Config,
+    settings: &Settings,
+    baseline: Option<&Quota>,
+    checked_at: DateTime<Utc>,
+) -> Option<crate::share_watch::Guard> {
+    if !matches!(adapter, "claude" | "codex" | "agy") {
+        return None;
+    }
+    let read = quota_reader(adapter, room, config);
+    let path = room.path().to_owned();
+    let dir = config.config_dir.clone();
+    let account = config.account_name(adapter).to_owned();
+    let adapter = adapter.to_owned();
+    let settings = settings.clone();
+    let limits = move || {
+        settings.account_limits(
+            &path,
+            &adapter,
+            &account,
+            dir.as_deref(),
+            &Budgets::load(Some(&path)),
+        )
+    };
+    let first = limits();
+    Some(crate::share_watch::start(
+        Box::new(move |now| read(now).with_limits(limits())),
+        first,
+        baseline,
+        checked_at,
+        Instant::now() + crate::share_watch::INTERVAL,
+    ))
 }
 
 fn run_call(
@@ -1608,6 +1916,7 @@ fn run_call(
         role.capabilities.restrict_to_read_only();
     }
     config.apply_role(adapter, &role.name, &role.capabilities)?;
+    worker_folders::bind(&mut config, adapter, room, role_policy.trusted)?;
     // A `from_saved` job without saved work is refused before the call waits for a chair:
     // waiting cannot give it saved work, and every chair may be held by finished jobs.
     if let Some(parent) = config.from_saved.as_deref() {
@@ -1634,35 +1943,23 @@ fn run_call(
         .map(|id| Worktree::load(room, &id))
         .transpose()?;
     let resolving = conflict_checkout.is_some();
-    let open_lock = |name: String| {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(room.path().join(name))
-    };
     // Fresh calls of one agent run side by side and only share the agent lock. A call that
     // continues a stored session holds the session lock for its whole run, so two calls never
     // resume one session, and takes the agent lock alone until it has picked that session, so
     // it never picks one a running call is still writing.
     let continues = config.sessions.continuation != Continue::Latest(false);
     let _session_lock = continues
-        .then(|| -> Result<_> {
-            let lock = open_lock(format!(".{agent}.session.lock"))?;
-            workspace::acquire(&lock, Access::Exclusive)?;
-            Ok(crate::state::UnlockOnDrop(lock))
-        })
+        .then(|| call_lock(room, &format!(".{agent}.session.lock"), Access::Exclusive))
         .transpose()?;
-    let lock = open_lock(format!(".{agent}.lock"))?;
-    workspace::acquire(
-        &lock,
+    let agent_lock = call_lock(
+        room,
+        &format!(".{agent}.lock"),
         if continues {
             Access::Exclusive
         } else {
             Access::Shared
         },
     )?;
-    let agent_lock = crate::state::UnlockOnDrop(lock);
     let capabilities = &role.capabilities;
     // Adapters enforce the resolved scope. Even deliverables-only roles can write to
     // workspace/deliverables, which other writers can also edit.
@@ -1694,21 +1991,54 @@ fn run_call(
         jobs::update_cli(|cli| *cli = Default::default());
         let unavailable = match worktree_unavailable(room)? {
             Some(reason) => Some(reason),
-            None => match Worktree::create_from(room, &job, saved.as_ref()) {
-                Ok(created) => {
-                    *worktree = Some(created);
-                    None
+            None => {
+                // Only a fresh call starts from the pending work on its files (#350): saved work
+                // has its own start, and a continued session starts from the room branch.
+                let parents = if saved.is_some() || continues {
+                    Vec::new()
+                } else {
+                    jobs.pin_parents(room, &job).unwrap_or_else(|error| {
+                        eprintln!("roomia: could not look for pending work: {error:#}");
+                        Vec::new()
+                    })
+                };
+                match Worktree::create_with(room, &job, saved.as_ref(), &parents) {
+                    Ok(created) => {
+                        let used = created.parents().to_vec();
+                        *worktree = Some(created);
+                        jobs.record_parents(&job, &used)?;
+                        if used.is_empty()
+                            && let Some(parent) = parents.first()
+                        {
+                            jobs.append_warning(
+                                &job,
+                                format!(
+                                    "the job started from the room branch without the pending \
+                                     work of job {} on its files: it landed meanwhile or does \
+                                     not merge cleanly",
+                                    parent.job
+                                ),
+                            )?;
+                        }
+                        None
+                    }
+                    // The leader can change the checkout between checking it and creating the
+                    // worktree.
+                    Err(error) => match worktree_unavailable(room)? {
+                        Some(reason) if saved.is_none() => Some(reason),
+                        _ => return Err(error),
+                    },
                 }
-                // The leader can change the checkout between checking it and creating the worktree.
-                Err(error) => match worktree_unavailable(room)? {
-                    Some(reason) if saved.is_none() => Some(reason),
-                    _ => return Err(error),
-                },
-            },
+            }
         };
         fallback_warning = unavailable
             .filter(|_| requested.is_some())
             .map(|reason| format!("worktree unavailable: {reason}; used the shared checkout"));
+    }
+    // The job was queued expecting its own checkout and writes the room's after all: later jobs
+    // on its files wait for it.
+    if writes_workspace && worktree.is_none() && !resolving {
+        jobs.record_shared_checkout(&job)?;
     }
     if let Some(saved) = &saved {
         anyhow::ensure!(
@@ -1765,26 +2095,7 @@ fn run_call(
         &Budgets::load(Some(room.path())),
     );
     limits.validate(config.account_name(adapter))?;
-    let read_quota = {
-        let (adapter, home, room, dir, model) = (
-            adapter.to_owned(),
-            config.home.clone(),
-            room.path().to_owned(),
-            config.config_dir.clone(),
-            config.effective_model(adapter),
-        );
-        let account = config.account_name(&adapter).to_owned();
-        move |now| {
-            let mut quota = match adapter.as_str() {
-                "claude" => quota::read_claude_account(&home, &room, dir.as_deref(), now),
-                "codex" => quota::read_codex_account(&home, dir.as_deref(), now),
-                "agy" => quota::read_agy(&home, &room, now).for_model(model.as_deref()),
-                _ => unreachable!("unsupported quota limits"),
-            };
-            quota.agent.clone_from(&account);
-            quota
-        }
-    };
+    let read_quota = quota_reader(adapter, room, &config);
     let measured = matches!(adapter, "claude" | "codex");
     let options = &config.sessions;
     let costs = if options.continuation == Continue::Latest(false) {
@@ -1824,6 +2135,16 @@ fn run_call(
     {
         bail!("{reason}");
     }
+    let other_login = resume
+        .as_deref()
+        .map(|session| login_changed(&jobs, adapter, &config, session))
+        .transpose()?
+        .unwrap_or(false);
+    anyhow::ensure!(
+        !(other_login && (resolving || revising)),
+        "the session of this job was saved under another login folder of its account, and its CLI \
+         cannot resume it from this one"
+    );
     let worktree = conflict_checkout.as_ref().or(worktree.as_ref());
     let isolated_room = if let Some(worktree) = worktree {
         role.protection.use_worktree(worktree);
@@ -1846,7 +2167,7 @@ fn run_call(
         report.is_some(),
     )?;
     if worktree.is_some() && !resolving {
-        prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared. Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
+        prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared (`paths`, or access edit and move; end a folder with /). Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
         if vault.exists() && !config.read_only {
             prompt.to_mut().push_str(&format!(
                 " Optional: to rewrite a vault note in full, put it in {}/<note name>.md; it is checked and filed after the merge.",
@@ -1858,27 +2179,46 @@ fn run_call(
         prompt.to_mut().push_str("\n\n");
         prompt.to_mut().push_str(line);
     }
+    if let Some(worktree) = worktree.filter(|_| !resolving && !revising)
+        && !worktree.parents().is_empty()
+    {
+        let pending: Vec<String> = worktree
+            .parents()
+            .iter()
+            .map(|parent| format!("job {} at commit {}", parent.job, parent.commit))
+            .collect();
+        prompt.to_mut().push_str(&format!(
+            "\n\nYour checkout starts from the room branch plus work on your files that is not on it yet: {}. Build on it and do not undo it. Your own change lands only after that work landed.",
+            pending.join(", ")
+        ));
+    }
     let last_context = previous().find_map(|entry| entry.metrics.context_end);
-    if options.max_context > 0 && last_context.is_some_and(|size| size > options.max_context) {
+    let mut fresh_warning = None;
+    if other_login {
+        fresh_warning = Some(worker_folders::LOGIN_CHANGED.to_owned());
+    } else if options.max_context > 0 && last_context.is_some_and(|size| size > options.max_context)
+    {
         let compact_available = options.on_max_context == OnMaxContext::Compact
             && can_compact(room, adapter, options.max_context, &config);
         if let Some(fresh) = check_max_context(last_context, options, compact_available) {
-            let warning = fresh.warning();
-            note = Some(note.map_or_else(|| warning.clone(), |note| format!("{note} {warning}")));
             jobs.record_fresh_session(&job, fresh.fresh)?;
-            jobs.append_warning(&job, warning)?;
-            if let Some((id, previous_session)) =
-                previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
-            {
-                let summary = jobs.previous_task(id, previous_session)?;
-                prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
-            }
+            fresh_warning = Some(fresh.warning());
         } else {
             session.compact = Some(options.max_context);
             session.resume.clone_from(&resume);
         }
     } else {
         session.resume.clone_from(&resume);
+    }
+    if let Some(warning) = fresh_warning {
+        note = Some(note.map_or_else(|| warning.clone(), |note| format!("{note} {warning}")));
+        jobs.append_warning(&job, warning)?;
+        if let Some((id, previous_session)) =
+            previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
+        {
+            let summary = jobs.previous_task(id, previous_session)?;
+            prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
+        }
     }
     let marker = room.path().join(format!(".{agent}.interrupted"));
     let interrupted = read_interrupted(&marker)?;
@@ -1987,6 +2327,19 @@ fn run_call(
         ));
     }
     jobs::update_cli(|cli| *cli = Default::default());
+    if scope == roles::EditScope::Workspace || role.capabilities.room_writes {
+        role.protection.reserve_worker_folders()?;
+    }
+    let read_only = worker_read_only(adapter, room, &config, &role)?;
+    role.protection.keep_read_only(read_only);
+    // Only the CLI needs the options of the worker folder, built for the checkout it runs in.
+    let mut call_config = config.clone();
+    worker_folders::prepare(
+        &mut call_config,
+        adapter,
+        &run_room.workspace(),
+        role.trusted,
+    )?;
     let before = Audit::capture(&role)?;
     let read_only_call = (!writes_workspace)
         .then(|| workspace::ReadOnlyCall::start(room))
@@ -1995,44 +2348,20 @@ fn run_call(
         run_room.workspace(),
         role.protection.delivery_dirs(),
     );
-    // Claude and Codex update during calls. Agy can only use externally refreshed readings.
-    // The check gate's fix rounds start the same watch (`GateCall::watch`).
-    let start_watch = |baseline: Option<&Quota>,
-                       checked_at: DateTime<Utc>,
-                       now: Instant|
-     -> Option<crate::share_watch::Guard> {
-        (measured || adapter == "agy").then(|| {
-            let read = read_quota.clone();
-            let path = room.path().to_owned();
-            let dir = config.config_dir.clone();
-            let adapter = adapter.to_owned();
-            let settings = settings.clone();
-            crate::share_watch::start(
-                Box::new(move |now| {
-                    let quota = read(now);
-                    let limits = settings.account_limits(
-                        &path,
-                        &adapter,
-                        &quota.agent,
-                        dir.as_deref(),
-                        &Budgets::load(Some(&path)),
-                    );
-                    quota.with_limits(limits)
-                }),
-                limits.clone(),
-                baseline,
-                checked_at,
-                now + crate::share_watch::INTERVAL,
-            )
-        })
-    };
     let started = Instant::now();
     let started_at = SystemTime::now();
     session.save_to = Some((Jobs::new(room), job.clone()));
     let mut result = {
         let _watch = writes_workspace.then(|| activity::watch_room(run_room));
-        let _share = start_watch(quota.as_ref(), quota_checked_at, Instant::now());
-        run(run_room, &config, &role, &mut session, &prompt)
+        let _share = watch_share(
+            adapter,
+            room,
+            &config,
+            &settings,
+            quota.as_ref(),
+            quota_checked_at,
+        );
+        run(run_room, &call_config, &role, &mut session, &prompt)
             .map_err(|error| explain_timeout(agent, error))
     };
     let seconds = started.elapsed().as_secs_f64();
@@ -2272,62 +2601,9 @@ fn run_call(
         return result.map(|turn| (turn, None));
     }
     if let Some(worktree) = worktree {
-        let mut turn = result?;
-        let paths = jobs.declared_paths(&job);
-        harvest_outbox(&vault, &job, worktree);
-        let mut head = worktree.seal(&job, &paths).context(WorktreeSealFailed)?;
-        if policy.check.enabled
-            && let Some(started) = worktree_before.as_ref()
-        {
-            let gate = GateCall {
-                adapter,
-                agent,
-                room,
-                run_room,
-                config: &config,
-                role: &role,
-                policy: &policy,
-                jobs: &jobs,
-                job: &job,
-                worktree,
-                started,
-                vault: &vault,
-                marker: &marker,
-                watch: &|| start_watch(None, Utc::now(), Instant::now()),
-            };
-            (turn, head) = check_gate(&gate, &mut run, turn, head).map_err(|error| {
-                // A fix round past the hard token cap stops the job like the first round.
-                if let Some(round) = error
-                    .downcast_ref::<roles::HardCapReached>()
-                    .map(|cap| cap.tokens)
-                {
-                    StoppedRun {
-                        tokens: used_tokens.saturating_add(round),
-                        ..stopped
-                    }
-                    .stop(error, true, None)
-                } else {
-                    error
-                }
-            })?;
-        }
+        let turn = result?;
+        let head = seal_turn(&jobs, &job, &vault, worktree, &turn)?;
         jobs.save_merge_result(&job, turn.result(adapter, &config))?;
-        if let Some(check) = turn
-            .check
-            .as_ref()
-            .filter(|check| check.state == crate::check::GateState::Blocked)
-        {
-            let text = check.blocked_text();
-            return Err(CheckBlocked(if check.timed_out {
-                format!(
-                    "{text}\n`roomia merge retry {job}` is safe: the check hit its time limit, \
-                     which is not a code failure"
-                )
-            } else {
-                text
-            })
-            .into());
-        }
         return Ok((turn, Some(head)));
     }
     if let Err(error) = &result {
@@ -2354,6 +2630,34 @@ fn run_call(
 fn harvest_outbox(vault: &Vault, job: &str, worktree: &Worktree) {
     if let Err(error) = vault.harvest_outbox(job, &worktree.path) {
         eprintln!("Warning: could not harvest the outbox of job {job}: {error:#}");
+    }
+}
+
+/// Commits what the agent left in the checkout of `job` and shows it to the leader. Returns the
+/// job head.
+fn seal_turn(
+    jobs: &Jobs,
+    job: &str,
+    vault: &Vault,
+    worktree: &Worktree,
+    turn: &Turn,
+) -> Result<String> {
+    let paths = jobs.declared_paths(job);
+    harvest_outbox(vault, job, worktree);
+    let head = worktree.seal(job, &paths).context(WorktreeSealFailed)?;
+    record_provisional(jobs, job, worktree, &turn.text, &head);
+    Ok(head)
+}
+
+/// Lets the leader read what the agent left as soon as it stops, before the merge queue (#350).
+/// A failure only warns: the job goes on to the queue either way.
+fn record_provisional(jobs: &Jobs, job: &str, worktree: &Worktree, reply: &str, head: &str) {
+    let base = worktree.review_base();
+    let recorded = worktree
+        .review_diff(base, head)
+        .and_then(|diff| jobs.record_provisional(job, reply, base, head, &diff));
+    if let Err(error) = recorded {
+        eprintln!("Warning: could not save the provisional result of job {job}: {error:#}");
     }
 }
 
@@ -2422,15 +2726,14 @@ impl StoppedRun<'_> {
     }
 }
 
-/// What the check gate needs from the call that just finished in a job checkout.
-struct GateCall<'a> {
+/// What a fix round needs of the job whose tests failed in the merge queue.
+struct FixCall<'a> {
     adapter: &'a str,
     agent: &'a str,
     room: &'a Room,
     run_room: &'a Room,
     config: &'a Config,
     role: &'a Resolved,
-    policy: &'a RoomPolicy,
     jobs: &'a Jobs,
     job: &'a str,
     worktree: &'a Worktree,
@@ -2442,142 +2745,98 @@ struct GateCall<'a> {
     watch: &'a dyn Fn() -> Option<crate::share_watch::Guard>,
 }
 
-/// Runs the room's check on the sealed head and, while it fails and the limits allow, resumes
-/// the agent's session with the failure digest (issue 88). Returns the last turn, with the
-/// usage of every round, and the head the check ran on last.
-fn check_gate(
-    call: &GateCall<'_>,
+/// The adapter call of [`fix_failed_merge`]: resumes the job's session with `prompt` alone,
+/// without the text, the vault notes and the quota check of a new call, then seals the checkout
+/// and saves the job's result.
+fn fix_call(
+    adapter: &str,
+    room: &Room,
+    config: &Config,
+    prompt: &str,
     run: &mut impl FnMut(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
-    first: Turn,
-    head: String,
-) -> Result<(Turn, String)> {
-    let policy = &call.policy.check;
-    let cannot_resume = crate::check::cannot_resume(
-        call.adapter,
-        &first.session_id,
-        call.role.capabilities.session_continue,
-    );
-    let tokens = first
-        .usage
-        .input_tokens
-        .saturating_add(first.usage.output_tokens);
-    // The fix rounds get their own allowance; what the first run used never refuses a round.
-    let limits = crate::check::Limits {
-        max_resumes: policy.max_resumes,
-        stop_without_progress: policy.stop_without_progress,
-        budget: policy
-            .token_budget
-            .then(|| crate::check::fix_allowance(tokens)),
+    job: &str,
+) -> Result<Turn> {
+    let jobs = Jobs::new(room);
+    let worktree = Worktree::load(room, job)?;
+    let settings = Settings::load(room.path())?;
+    let mut role = call_role(room, adapter, config)?;
+    let mut config = config.clone();
+    if !role.trusted {
+        if let Some(dir) = &config.config_dir {
+            crate::instances::require_account_dir(adapter, config.account_name(adapter), dir)?;
+        }
+        config.args.clear();
+    }
+    config.apply_role(adapter, &role.name, &role.capabilities)?;
+    worker_folders::bind(&mut config, adapter, room, role.trusted)?;
+    worker_folders::prepare(&mut config, adapter, &worktree.path, role.trusted)?;
+    let agent = config.agent(adapter);
+    // Shared: the fix rounds of other jobs resume other sessions and run side by side, while a
+    // call that continues a stored session of this agent could pick this one.
+    let _session_lock = call_lock(room, &format!(".{agent}.session.lock"), Access::Shared)?;
+    let costs = room.costs()?;
+    let session = jobs
+        .session_job_with_costs(job, Some(agent), &costs)?
+        .session;
+    let totals = costs
+        .iter()
+        .rev()
+        .filter(|entry| config.cost_agent(adapter, entry) && entry.session == session)
+        .find_map(|entry| {
+            entry
+                .session_totals
+                .or_else(|| entry.job.is_none().then(|| entry.usage()))
+        });
+    role.protection.use_worktree(&worktree);
+    let read_only = worker_read_only(adapter, room, &config, &role)?;
+    role.protection.keep_read_only(read_only);
+    let run_room = room.in_worktree(&worktree.path);
+    let vault = Vault::at(room.path(), &room.workspace()).fenced(room.fence());
+    let call = FixCall {
+        adapter,
+        agent,
+        room,
+        run_room: &run_room,
+        config: &config,
+        role: &role,
+        jobs: &jobs,
+        job,
+        worktree: &worktree,
+        started: &worktree.started(),
+        vault: &vault,
+        marker: &room.path().join(format!(".{agent}.interrupted")),
+        watch: &|| watch_share(adapter, room, &config, &settings, None, Utc::now()),
     };
-    let state = std::cell::RefCell::new((first, head));
-    let cancelled = || jobs::cancellable() && jobs::check_cancelled().is_err();
-    let mut passed = None;
-    let mut round = 0;
-    let mut outcome = crate::check::gate(
-        &limits,
-        cannot_resume.as_deref(),
-        tokens,
-        || {
-            let head = state.borrow().1.clone();
-            let changed = match call.worktree.sealed_paths(&head) {
-                Ok(changed) => changed,
-                Err(error) => return crate::check::CheckRun::Skipped(format!("{error:#}")),
-            };
-            let run = crate::check::nothing_changed(&changed).unwrap_or_else(|| {
-                crate::check::run_outcome_with_progress(
-                    call.room,
-                    call.policy,
-                    &call.worktree.path,
-                    &changed,
-                    cancelled,
-                    |cmd| {
-                        let _ = call
-                            .jobs
-                            .set_phase(call.job, &merge_queue::testing_phase(cmd));
-                    },
-                )
-            });
-            // The checkout was sealed before the check, so whatever is dirty now is the
-            // check's own output; it must not be committed with the job.
-            match call.worktree.discard_check_leftovers() {
-                Ok(_) => {
-                    let check = crate::check::from_outcome(
-                        &run,
-                        policy.error_lines,
-                        call.policy.merge.test_timeout,
-                    );
-                    if run.is_passed() {
-                        passed = Some(crate::check::PassedCheck {
-                            run,
-                            sandboxed: call.policy.merge.sandbox_tests,
-                        });
-                    }
-                    check
-                }
-                Err(error) => crate::check::CheckRun::Skipped(format!(
-                    "could not clean the checkout after the check: {error:#}"
-                )),
-            }
-        },
-        |prompt| {
-            round += 1;
-            let (session, totals, spent) = {
-                let state = state.borrow();
-                let turn = &state.0;
-                (
-                    turn.session_id.clone(),
-                    turn.session_totals,
-                    turn.usage
-                        .input_tokens
-                        .saturating_add(turn.usage.output_tokens),
-                )
-            };
-            let report = |spent| {
-                let _ = call.jobs.set_phase(
-                    call.job,
-                    &format!("fixing round {round} ({spent} tokens spent)"),
-                );
-            };
-            report(spent);
-            let mut next = fix_round(call, run, &session, totals, prompt)?;
-            let tokens = next
-                .usage
-                .input_tokens
-                .saturating_add(next.usage.output_tokens);
-            report(spent.saturating_add(tokens));
-            let paths = call.jobs.declared_paths(call.job);
-            harvest_outbox(call.vault, call.job, call.worktree);
-            let head = call
-                .worktree
-                .seal(call.job, &paths)
-                .context(WorktreeSealFailed)?;
-            let mut state = state.borrow_mut();
-            let (previous, _) = &mut *state;
-            next.add_verification_denials(previous.verification_denials.drain(..));
-            let mut usage = previous.usage;
-            usage.add(next.usage);
-            // `fix_round` already recorded this round's shell commands on the job.
-            let merged = Turn {
-                usage,
-                seconds: previous.seconds + next.seconds,
-                warning: previous.warning.take(),
-                cost_note: previous.cost_note.take().or(next.cost_note.clone()),
-                ..next
-            };
-            *state = (merged, head);
-            Ok(tokens)
-        },
-    )?;
-    outcome.passed = passed;
-    let (mut turn, head) = state.into_inner();
-    turn.check = Some(outcome);
-    Ok((turn, head))
+    let before = jobs.saved_usage(job)?;
+    let started = Instant::now();
+    let turn = fix_round(&call, run, &session, totals, prompt).map_err(|error| {
+        // A fix round past the hard token cap stops the job like the first round.
+        let Some(round) = error
+            .downcast_ref::<roles::HardCapReached>()
+            .map(|cap| cap.tokens)
+        else {
+            return error;
+        };
+        StoppedRun {
+            room,
+            jobs: &jobs,
+            job,
+            worktree: Some(&worktree),
+            account: config.account_name(adapter),
+            tokens: roles::weighted_tokens(before).saturating_add(round),
+            seconds: started.elapsed().as_secs_f64(),
+        }
+        .stop(error, true, None)
+    })?;
+    seal_turn(&jobs, job, &vault, &worktree, &turn)?;
+    jobs.save_fix_result(job, turn.result(adapter, &config))?;
+    Ok(turn)
 }
 
 /// One fix round: resumes the agent's session in its checkout with `prompt`, audited and
 /// logged like a call of its own.
 fn fix_round(
-    call: &GateCall<'_>,
+    call: &FixCall<'_>,
     run: &mut impl FnMut(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
     session_id: &str,
     totals: Option<Usage>,
@@ -2919,6 +3178,11 @@ pub(crate) fn role_command_with(
     let (mut mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
     hide.extend(settings.config_dirs());
     hide.extend(config.hidden_account_dirs.iter().cloned());
+    let worker_login = config.worker_login();
+    if worker_login.is_some() && agent == "codex" {
+        // Codex reads the user's own skills from here, whatever its home folder is.
+        hide.push(".agents/skills".into());
+    }
     config.env_args(&mut cmd, agent);
     if let Some(id) = jobs::current_id() {
         cmd.env("ROOMIA_JOB", id)
@@ -2967,7 +3231,7 @@ pub(crate) fn role_command_with(
     // The sandbox hides the session bus; a CLI with its login in the keyring gets it from here.
     #[cfg(target_os = "linux")]
     let keyring = platform::effective_sandbox_mode(Some(role), sandbox) != SandboxMode::Off
-        && platform::keyring::needs_proxy(agent, &mut cmd)?;
+        && platform::keyring::needs_proxy(agent)?;
     #[cfg(not(target_os = "linux"))]
     let keyring = false;
     platform::sandbox(
@@ -2980,7 +3244,11 @@ pub(crate) fn role_command_with(
             hooks: Some(&hooks),
             native: !matches!(agent, "opencode" | "copilot" | "cursor" | "devin" | "local"),
             keyring,
-            cli: Some(agent),
+            cli: Some(if worker_login.is_some() && agent == "codex" {
+                "codex-worker"
+            } else {
+                agent
+            }),
         },
         sandbox,
         HomeMounts {
@@ -2989,10 +3257,10 @@ pub(crate) fn role_command_with(
             hide: &hide,
         },
         move || {
-            let mut dirs = match &config.config_dir {
+            let mut dirs = match worker_login.or(config.config_dir.as_deref()) {
                 // OpenCode's account keeps its XDG folders below it (see `env_args`).
                 Some(dir) if agent == "opencode" => crate::adapters::opencode::account_state(dir)?,
-                Some(dir) => vec![dir.clone()],
+                Some(dir) => vec![dir.to_owned()],
                 None => writable()?,
             };
             for dir in additional_writable()? {
@@ -4468,6 +4736,63 @@ mod tests {
         );
     }
 
+    /// #340: a follow-up on a job hands the CLI the key saved for its account, and a login account
+    /// gets none, whether from a file left in its folder or from the caller's environment.
+    #[test]
+    fn a_follow_up_call_signs_in_with_the_saved_key_of_its_account() -> Result<()> {
+        const CHILD: &str = "ROOMIA_SAVED_LOGIN_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let home = crate::canonical_tempdir()?;
+            let output = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "adapter::tests::a_follow_up_call_signs_in_with_the_saved_key_of_its_account",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join(".config"))
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .env("XDG_STATE_HOME", home.path().join("state"))
+                .env("XDG_CACHE_HOME", home.path().join("cache"))
+                .env("ANTHROPIC_API_KEY", "inherited")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {stderr}"
+            );
+            return Ok(());
+        }
+
+        let root = quota::config_root().context("no config folder")?;
+        let dir = root.join("accounts/claude2");
+        roomia_platform::fs::create_private_dir(&dir)?;
+        let file = dir.join(".roomia-secret");
+        roomia_platform::fs::write_private(&file, b"sk-fake-saved\n")?;
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path())?;
+        for (auth, key) in [("key", Some("sk-fake-saved")), ("login", None)] {
+            let accounts = json!({"claude2": {"service": "claude", "dir": dir, "auth": auth}});
+            fs::write(root.join("accounts.json"), accounts.to_string())?;
+            let config = Config::default();
+            let (_, config) =
+                checkout_call_config(&room, "claude2", config, Continue::Latest(false))?;
+            assert!(!format!("{config:?}").contains("sk-fake-saved"));
+            assert!(config.hidden_account_dirs.contains(&dir));
+            let mut cmd = Command::new("true");
+            config.env_args(&mut cmd, "claude");
+            let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(
+                envs[std::ffi::OsStr::new("ANTHROPIC_API_KEY")],
+                key.map(std::ffi::OsStr::new),
+                "{auth}"
+            );
+        }
+        assert_eq!(fs::read_to_string(file)?, "sk-fake-saved\n");
+        Ok(())
+    }
+
     #[test]
     fn prompt_appends_the_selected_notes_and_reply_budget() -> Result<()> {
         let dir = crate::canonical_tempdir()?;
@@ -4936,7 +5261,6 @@ mod tests {
         init_git_repo(temp.path())?;
         let room = Room::init(temp.path())?;
         let config = Config::default();
-        let policy = RoomPolicy::load(room.path())?;
         let role_policy = crate::roles::Policy::load(&room)?;
         let role =
             role_policy.resolve(&room, "codex", "codex", &Default::default(), None, false)?;
@@ -4945,18 +5269,17 @@ mod tests {
         let job_id = job_record["id"].as_str().expect("job id");
         let worktree = Worktree::create(&room, job_id)?;
         let run_room = room.in_worktree(&worktree.path);
-        let started = worktree.snapshot()?;
+        let started = worktree.started();
         let vault = Vault::at(room.path(), &room.workspace());
         let marker = room.path().join(".codex.interrupted");
         let watches = std::cell::Cell::new(0);
-        let gate = GateCall {
+        let call = FixCall {
             adapter: "codex",
             agent: "codex",
             room: &room,
             run_room: &run_room,
             config: &config,
             role: &role,
-            policy: &policy,
             jobs: &jobs,
             job: job_id,
             worktree: &worktree,
@@ -4970,7 +5293,7 @@ mod tests {
         };
         let mut watched_when_run = 0;
         let _ = fix_round(
-            &gate,
+            &call,
             &mut |_room, _config, _role, _session, _prompt| {
                 watched_when_run = watches.get();
                 bail!("stop here");
@@ -5011,7 +5334,6 @@ mod tests {
         init_git_repo(temp.path())?;
         let room = Room::init(temp.path())?;
         let config = Config::default();
-        let policy = RoomPolicy::load(room.path())?;
         let role_policy = crate::roles::Policy::load(&room)?;
         let role =
             role_policy.resolve(&room, "codex", "codex", &Default::default(), None, false)?;
@@ -5020,17 +5342,16 @@ mod tests {
         let job_id = job_record["id"].as_str().expect("job id");
         let worktree = Worktree::create(&room, job_id)?;
         let run_room = room.in_worktree(&worktree.path);
-        let started = worktree.snapshot()?;
+        let started = worktree.started();
         let vault = Vault::at(room.path(), &room.workspace());
         let marker = room.path().join(".codex.interrupted");
-        let gate = GateCall {
+        let call = FixCall {
             adapter: "codex",
             agent: "codex",
             room: &room,
             run_room: &run_room,
             config: &config,
             role: &role,
-            policy: &policy,
             jobs: &jobs,
             job: job_id,
             worktree: &worktree,
@@ -5042,7 +5363,7 @@ mod tests {
         let log_file = fs::File::create(temp.path().join("fix.log"))?;
         let outcome = jobs::with_test_output(job_id, log_file, true, || {
             fix_round(
-                &gate,
+                &call,
                 &mut |_room, _config, _role, _session, _prompt| {
                     crate::platform::linux::set_worker_stop(true);
                     bail!("job cancelled");
@@ -5740,6 +6061,115 @@ mod tests {
             json!({"last_context": 121_425, "max_context": 120_000})
         );
         assert_eq!(record["warnings"], json!([preflight_warning]));
+        Ok(())
+    }
+
+    fn worker_config(login: &Path) -> Config {
+        Config {
+            worker: Some(WorkerCall {
+                login: Some(login.to_owned()),
+                args: vec!["--worker-option".into()],
+                ..WorkerCall::default()
+            }),
+            ..Config::default()
+        }
+    }
+
+    /// #330: the worker login takes the place of the account's folder and of its saved token.
+    #[test]
+    fn a_worker_login_replaces_the_account_folder_and_its_token() {
+        for (adapter, variable) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
+            let config = Config {
+                config_dir: Some("/accounts/two".into()),
+                env: SecretEnv(vec![
+                    ("CLAUDE_CODE_OAUTH_TOKEN".into(), "saved".into()),
+                    ("OPENAI_API_KEY".into(), "saved".into()),
+                    ("OTHER".into(), "kept".into()),
+                ]),
+                ..worker_config(Path::new("/logins/two"))
+            };
+            let mut cmd = Command::new(adapter);
+            config.env_args(&mut cmd, adapter);
+            let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            let value = |name: &str| env.get(OsStr::new(name)).copied().flatten();
+            assert_eq!(value(variable), Some(OsStr::new("/logins/two")));
+            assert_eq!(value("CLAUDE_CODE_OAUTH_TOKEN"), None);
+            assert_eq!(value("OPENAI_API_KEY"), None);
+            assert_eq!(value("OTHER"), Some(OsStr::new("kept")));
+            assert_eq!(
+                config.account_dir(adapter),
+                Some(PathBuf::from("/accounts/two"))
+            );
+        }
+    }
+
+    /// #330: a session saved under one login folder is not resumed from another, in either
+    /// direction, and the job says so.
+    #[test]
+    fn a_session_of_another_login_folder_starts_fresh() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = |worker: bool, continuation: Continue| Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            sessions: SessionOptions {
+                continuation,
+                max_context: 0,
+                ..SessionOptions::default()
+            },
+            ..if worker {
+                worker_config(Path::new("/logins/codex"))
+            } else {
+                Config::default()
+            }
+        };
+        let run = |config: &Config, id: &str| -> Result<(Option<String>, String)> {
+            let mut seen = (None, String::new());
+            call(
+                "codex",
+                &room,
+                config,
+                "Task",
+                |_, _, _, session, prompt| {
+                    seen = (session.resume.clone(), prompt.to_owned());
+                    turn(Some(id), Some("Reply"), Usage::default())
+                },
+            )?;
+            Ok(seen)
+        };
+        let newest = || -> Result<String> {
+            room.costs()?
+                .into_iter()
+                .next_back()
+                .and_then(|entry| entry.job)
+                .context("job id")
+        };
+
+        run(&config(false, Continue::Latest(false)), "old-1")?;
+        let changed = config(true, Continue::Job(newest()?));
+        assert_eq!(
+            max_context_fresh_warning(&room, &jobs, "codex", &changed).as_deref(),
+            Some(worker_folders::LOGIN_CHANGED)
+        );
+        let (resume, prompt) = run(&changed, "new-1")?;
+        assert_eq!(resume, None);
+        assert!(prompt.contains("Previous task\nTask"), "{prompt}");
+        let result = jobs.result(&format!("id {}", newest()?))?;
+        assert_eq!(result["warnings"], json!([worker_folders::LOGIN_CHANGED]));
+        assert_eq!(result["worker"]["login"], "worker");
+
+        // The same login folder resumes it.
+        let same = config(true, Continue::Job(newest()?));
+        assert_eq!(
+            max_context_fresh_warning(&room, &jobs, "codex", &same),
+            None
+        );
+        assert_eq!(run(&same, "new-1")?.0.as_deref(), Some("new-1"));
+
+        // Back in the account's own folder, it is out of reach again.
+        let back = config(false, Continue::Job(newest()?));
+        assert_eq!(run(&back, "old-2")?.0, None);
         Ok(())
     }
 

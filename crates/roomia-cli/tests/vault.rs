@@ -90,10 +90,17 @@ impl Project {
         let path = self.path();
         let home = self.dir.path().join("home");
         fs::create_dir_all(&home)?;
-        // The home folder first, then where git lives: /usr/bin and /bin, or on Windows the
-        // folder of Git for Windows.
+        // The home folder first, then the programs the fixtures need: on Unix a folder holding
+        // only git and grep, on Windows the folder of Git for Windows. Never /usr/bin: roomia
+        // would run the agents installed there to list their models, tens of seconds a time.
         let system: Vec<PathBuf> = if cfg!(unix) {
-            vec!["/usr/bin".into(), "/bin".into()]
+            let tools = self.dir.path().join("tools");
+            if !tools.exists() {
+                fs::create_dir(&tools)?;
+                roomia_core::link_test_program(&tools, "git", &roomia_core::test_git_program())?;
+                roomia_core::link_test_program(&tools, "grep", Path::new("/usr/bin/grep"))?;
+            }
+            vec![tools]
         } else {
             let git = roomia_core::test_git_program();
             git.parent().map(Path::to_path_buf).into_iter().collect()
@@ -985,7 +992,7 @@ fn garden_auto_fixture(
 const GARDEN_FAKE_SLOW: &str = r#"#!/bin/sh
 set -eu
 job="$ROOMIA_JOB_ROOM/jobs/$ROOMIA_JOB"
-/usr/bin/sleep 0.5
+/usr/bin/sleep 0.2
 for i in $(/usr/bin/seq 1 100); do
     if [ -f "$job.wait" ]; then
         printf '%s\n' '{"type":"thread.started","thread_id":"fixture-garden"}'

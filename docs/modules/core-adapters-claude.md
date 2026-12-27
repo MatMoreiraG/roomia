@@ -8,6 +8,7 @@ The Claude adapter connects Roomia to the **Claude Code** CLI. It builds prompts
 2. **Command construction** – `Claude::headless_cmd` assembles the CLI command:
    * Adds resume ID, model, effort, compact flag.
    * Adds allowed/disallowed tools based on the caller’s `role` and sandbox requirement.
+   * With a worker login, adds the options of the worker folder before the routing args. See [worker-folders](worker-folders.md).
    * Appends the prompt and `--output-format stream-json`.
 3. **Calling** – `Adapter::call` (implemented for `Claude`) invokes `adapter::call` which:
    * Determines sandbox necessity (`adapter::sandbox_required`).

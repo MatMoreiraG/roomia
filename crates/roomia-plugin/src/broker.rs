@@ -4,10 +4,11 @@ use roomia_core::platform::os::fs::FileLock as _;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
-    io::{Read, Write},
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -25,7 +26,7 @@ use crate::{
     manifest::{self, Manifest},
     net,
     revocation::Revocations,
-    room_status, secrets,
+    room_status,
     settings::{self, Settings},
     storage::{self, Storage},
 };
@@ -35,12 +36,11 @@ use frames::{
 };
 use roomia_core::room::Room;
 
-const CAPABILITIES: [Capability; 6] = [
+const CAPABILITIES: [Capability; 5] = [
     Capability::Settings,
     Capability::Timer,
     Capability::Net,
     Capability::Storage,
-    Capability::Secrets,
     Capability::RoomStatus,
 ];
 const LATEST_SEEN_FILE: &str = "latest-seen";
@@ -52,6 +52,11 @@ const MAX_REFUSALS: usize = 256;
 /// `result` of the record written before a `net.fetch` starts.
 const NET_STARTED: &str = "started";
 const MAX_RUNTIME_STDERR_BYTES: usize = 4096;
+/// Restarts of a crashing runtime within `RESTART_WINDOW` before the plugin is quarantined.
+const MAX_RESTARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Characters of a crash reason kept for the activity log and the user.
+const MAX_REASON_CHARS: usize = 300;
 
 pub fn default_log_dir() -> Option<PathBuf> {
     roomia_plugin_log::default_dir()
@@ -128,7 +133,81 @@ impl Snapshot {
     }
 }
 
-/// Why a dangerous capability is denied before the grants are consulted.
+/// Refuse a plugin whose module hash or ID the marketplace revoked (design load check, step 2).
+/// Every start checks this. Call it earlier to refuse before asking the user anything.
+pub fn check_not_revoked(paths: &Paths, manifest: &Manifest) -> Result<()> {
+    let revocations = crate::market::client::revocations_for(paths)?;
+    refuse_revoked(revocations.as_ref(), manifest)
+}
+
+fn refuse_revoked(revocations: Option<&Revocations>, manifest: &Manifest) -> Result<()> {
+    if let Some(list) = revocations
+        && let Err(revoked) = list.check(manifest)
+    {
+        bail!(
+            "plugin {} is revoked by the marketplace and does not load: {}",
+            manifest.id,
+            revoked.reason()
+        );
+    }
+    Ok(())
+}
+
+/// The runtime process died, broke the protocol, or was stopped by a trap or a limit. Errors of
+/// the broker itself and errors the plugin returned are never this type.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+struct Crash {
+    reason: String,
+    /// The process went away without an answer. Only then does its exit status say why.
+    died: bool,
+}
+
+impl Crash {
+    fn died(reason: impl ToString) -> Self {
+        Self {
+            reason: reason.to_string(),
+            died: true,
+        }
+    }
+
+    fn answered(reason: impl ToString) -> Self {
+        Self {
+            reason: reason.to_string(),
+            died: false,
+        }
+    }
+}
+
+fn send(output: &mut impl Write, request: &Request) -> Result<()> {
+    write_frame(output, request).map_err(|error| match error.kind() {
+        // The broker's own frame is too large. The runtime did nothing wrong.
+        io::ErrorKind::InvalidData => error.into(),
+        _ => Crash::died(error).into(),
+    })
+}
+
+fn receive(input: &mut impl Read) -> Result<Response> {
+    match read_frame(input) {
+        Ok(Some(response)) => Ok(response),
+        Ok(None) => Err(Crash::died("plugin host closed its output before replying").into()),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(Crash::answered(error).into())
+        }
+        Err(error) => Err(Crash::died(error).into()),
+    }
+}
+
+/// The plugin cannot go on after a trap or a limit. Any other error is an answer.
+fn host_failure(error: HostError) -> anyhow::Error {
+    match error {
+        HostError::Trap(_) | HostError::Limit(_) => Crash::answered(error).into(),
+        _ => error.into(),
+    }
+}
+
+/// Why a capability is denied before the grants are consulted. `Revoked` denies every
+/// capability, the others only the dangerous ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Block {
     Revoked,
@@ -146,6 +225,19 @@ impl Block {
     }
 }
 
+/// Load the current revocation index at the runtime launch boundary and enforce it. `held` is
+/// the one the broker was built with, kept when none is found now.
+fn revocations_before_launch(
+    paths: &Paths,
+    manifest: &Manifest,
+    held: Option<Revocations>,
+    load: impl FnOnce(&Paths) -> Result<Option<Revocations>>,
+) -> Result<Option<Revocations>> {
+    let revocations = load(paths)?.or(held);
+    refuse_revoked(revocations.as_ref(), manifest)?;
+    Ok(revocations)
+}
+
 /// Common imports backed by broker state.
 pub enum CommonCall {
     SettingsGet(String),
@@ -154,7 +246,6 @@ pub enum CommonCall {
     StorageSet(String, Vec<u8>),
     StorageDelete(String),
     StorageList(String),
-    SecretGet(String),
     Room,
     Jobs(u16),
     Quotas,
@@ -169,7 +260,6 @@ impl CommonCall {
             Import::StorageSet(key, bytes) => Self::StorageSet(key, bytes),
             Import::StorageDelete(key) => Self::StorageDelete(key),
             Import::StorageList(prefix) => Self::StorageList(prefix),
-            Import::SecretGet(name) => Self::SecretGet(name),
             Import::Room => Self::Room,
             Import::Jobs(limit) => Self::Jobs(limit),
             Import::Quotas => Self::Quotas,
@@ -187,7 +277,6 @@ impl CommonCall {
             | Self::StorageSet(..)
             | Self::StorageDelete(_)
             | Self::StorageList(_) => "storage",
-            Self::SecretGet(_) => "secrets",
             Self::Room | Self::Jobs(_) | Self::Quotas => "room-status",
         }
     }
@@ -198,7 +287,6 @@ pub enum CommonValue {
     Setting(Option<Value>),
     Keys(Vec<String>),
     Bytes(Option<Vec<u8>>),
-    Secret(secrets::Secret),
     Room(room_status::Room),
     Jobs(Vec<room_status::Job>),
     Quotas(Vec<room_status::Quota>),
@@ -211,7 +299,6 @@ impl From<CommonValue> for ImportValue {
             CommonValue::Setting(value) => Self::Setting(value),
             CommonValue::Keys(keys) => Self::Keys(keys),
             CommonValue::Bytes(bytes) => Self::Bytes(bytes),
-            CommonValue::Secret(secret) => Self::Secret(frames::Secret(secret.as_str().to_owned())),
             CommonValue::Room(room) => Self::Room(room),
             CommonValue::Jobs(jobs) => Self::Jobs(jobs),
             CommonValue::Quotas(quotas) => Self::Quotas(quotas),
@@ -255,14 +342,14 @@ pub struct CommonCapabilities {
     manifest: Manifest,
     settings: Settings,
     storage: PathBuf,
+    paths: Paths,
     room: Option<Room>,
     /// Greatest clock reading this broker has seen, for the lease clock-regression check.
     /// The `latest-seen` file next to the grants keeps it across boots and brokers.
     latest_seen: Cell<Option<chrono::DateTime<Utc>>>,
     /// The latest verified revocation index, when the host has one. None means no check.
     revocations: Option<Revocations>,
-    #[cfg(test)]
-    test_secret: Option<fn() -> secrets::Secret>,
+    origin: install::OriginWatch,
 }
 
 impl CommonCapabilities {
@@ -286,15 +373,15 @@ impl CommonCapabilities {
             manifest,
             settings,
             storage: paths.storage.clone(),
+            paths: paths.clone(),
             room,
             latest_seen: Cell::new(None),
             revocations,
-            #[cfg(test)]
-            test_secret: None,
+            origin: install::OriginWatch::default(),
         })
     }
 
-    /// Use a verified revocation index for every later dangerous request.
+    /// Use a verified revocation index for every later request.
     pub fn set_revocations(&mut self, revocations: Revocations) {
         self.revocations = Some(revocations);
     }
@@ -324,20 +411,21 @@ impl CommonCapabilities {
         latest_seen
     }
 
-    /// A dangerous permission is blocked for a revoked plugin, an expired lease or a clock
-    /// that went back. A runtime request cannot ask the user, so it fails closed.
+    /// A revoked plugin is blocked from everything. An expired lease or a clock that went back
+    /// blocks the dangerous permissions only, and the common ones keep working. A runtime
+    /// request cannot ask the user, so it fails closed.
     fn block(&self, permission: &str) -> Option<Block> {
         let now = Utc::now();
         let latest_seen = self.observe(now);
-        if !crate::manifest::DANGEROUS.contains(&permission) {
-            return None;
-        }
         if self
             .revocations
             .as_ref()
             .is_some_and(|list| list.check(&self.manifest).is_err())
         {
             return Some(Block::Revoked);
+        }
+        if !crate::manifest::DANGEROUS.contains(&permission) {
+            return None;
         }
         match crate::lease::check(
             std::slice::from_ref(&self.manifest),
@@ -359,7 +447,30 @@ impl CommonCapabilities {
                 .is_granted(&self.manifest, permission, Utc::now())
     }
 
-    /// The error for a refused import. A blocked dangerous capability names its cause.
+    /// `has_grant` for one call. Every capability is also refused once the plugin is installed
+    /// from another origin, or an adoption that replaces it is unfinished, even if something
+    /// granted the old one again.
+    fn may_call(&self, permission: &str) -> bool {
+        self.has_grant(permission) && !self.origin_replaced()
+    }
+
+    fn origin_replaced(&self) -> bool {
+        self.origin.replaced(&self.paths.plugins, &self.manifest)
+    }
+
+    /// Capabilities the user has granted, also while their lease is expired.
+    fn consents(&self) -> BTreeSet<Capability> {
+        CAPABILITIES
+            .into_iter()
+            .filter(|capability| {
+                self.grants
+                    .grants
+                    .has_consent(&self.manifest, capability.permission())
+            })
+            .collect()
+    }
+
+    /// The error for a refused import. A blocked capability names its cause.
     fn denial(&self, capability: Capability) -> HostError {
         match self.block(capability.permission()) {
             Some(block) => HostError::DeniedWithReason(block.message().into()),
@@ -368,10 +479,26 @@ impl CommonCapabilities {
     }
 
     pub fn import(&mut self, call: CommonCall) -> std::result::Result<CommonValue, CommonError> {
-        if self.grants.refresh().is_err() || !self.has_grant(call.permission()) {
+        let Ok(_held) = self.refresh_grants(call.permission()) else {
+            return Err(CommonError::Denied);
+        };
+        if !self.may_call(call.permission()) {
             return Err(CommonError::Denied);
         }
         self.import_granted(call)
+    }
+
+    /// Reload the grants for one call. For storage, keep the returned file until the call is
+    /// done: `install::remove` and an origin adoption revoke the grants and then delete or move
+    /// the storage, and a write that was allowed just before would bring the folder back.
+    fn refresh_grants(&mut self, permission: &str) -> Result<Option<File>> {
+        let held = if permission == "storage" {
+            Grants::hold(&self.grants.path)?
+        } else {
+            None
+        };
+        self.grants.refresh()?;
+        Ok(held)
     }
 
     fn import_granted(&self, call: CommonCall) -> std::result::Result<CommonValue, CommonError> {
@@ -399,17 +526,6 @@ impl CommonCapabilities {
                     return Err(CommonError::Limit("storage.list matches over 16384 keys"));
                 }
                 CommonValue::Keys(keys)
-            }
-            CommonCall::SecretGet(name) => {
-                let entry = secrets::Entry::new(&self.manifest, &name)
-                    .map_err(|_| CommonError::Invalid("secret name is not declared"))?;
-                #[cfg(test)]
-                if let Some(read_secret) = self.test_secret {
-                    return Ok(CommonValue::Secret(read_secret()));
-                }
-                CommonValue::Secret(entry.get().map_err(|_| {
-                    CommonError::Failed("secret is missing or the keyring is unavailable")
-                })?)
             }
             CommonCall::Room => CommonValue::Room(room(0)?.room),
             CommonCall::Jobs(limit) => CommonValue::Jobs(room(limit)?.jobs),
@@ -441,25 +557,55 @@ struct Broker {
     timers: BTreeMap<u32, Timer>,
     /// Refusal records written this session, for the per-session cap.
     refusals: usize,
+    /// The grants the running process knows of. One missing from disk was revoked since.
+    consents: BTreeSet<Capability>,
+    /// Whether the running process answered the load. Before that, bwrap itself may have failed.
+    loaded: bool,
 }
 
 impl Broker {
+    /// Whether the user took a grant away and the plugin has not dealt with it yet.
+    fn revoked_meanwhile(&mut self) -> Result<bool> {
+        self.common.grants.refresh()?;
+        Ok(!self.consents.is_subset(&self.common.consents()))
+    }
+
+    /// Take every grant away, as `Revoked::quarantine` does for a marketplace ban. The runtime
+    /// process is already gone.
+    fn quarantine(&mut self, reason: &str) -> Result<()> {
+        let manifest = &self.common.manifest;
+        Grants::update(&self.common.grants.path, |grants| {
+            Ok(grants.revoke(manifest, None))
+        })?;
+        self.log.append(
+            Entry::new(Kind::Quarantine, "runtime.crash")
+                .decision(Decision::Denied)
+                .result(reason),
+        )?;
+        self.log.flush()?;
+        Ok(())
+    }
+
     fn effective(&mut self) -> Result<BTreeSet<Capability>> {
         self.common.grants.refresh()?;
-        Ok(CAPABILITIES
+        let mut effective: BTreeSet<_> = CAPABILITIES
             .into_iter()
             .filter(|capability| self.common.has_grant(capability.permission()))
-            .collect())
+            .collect();
+        if !effective.is_empty() && self.common.origin_replaced() {
+            effective.clear();
+        }
+        Ok(effective)
     }
 
     fn import(&mut self, call: Import, output: &mut impl Write) -> Result<()> {
         let capability = call.capability();
         let name = call.name();
-        let grants = self.common.grants.refresh();
-        let granted = grants.is_ok() && self.common.has_grant(capability.permission());
+        let grants = self.common.refresh_grants(capability.permission());
+        let granted = grants.is_ok() && self.common.may_call(capability.permission());
         if capability == Capability::Net {
             self.net_import(call, granted, output)?;
-            return grants;
+            return grants.map(drop);
         }
         let result = if !granted {
             Err(self.common.denial(capability))
@@ -475,6 +621,8 @@ impl Broker {
                 None => Err(HostError::Unavailable(capability)),
             }
         };
+        // Release the grants before the reply: the runtime may be slow to read it.
+        let grants = grants.map(drop);
         match result {
             Err(HostError::Denied(_) | HostError::DeniedWithReason(_)) => {
                 self.refuse(name, Decision::Denied, "denied")?
@@ -484,7 +632,7 @@ impl Broker {
             }
             _ => {}
         }
-        write_frame(output, &Request::ImportResult(result))?;
+        send(output, &Request::ImportResult(result))?;
         grants
     }
 
@@ -557,7 +705,7 @@ impl Broker {
             None => granted,
             Some(ApprovalDecision::Deny) => false,
             Some(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession) => {
-                refresh.is_ok() && self.common.has_grant(permission)
+                refresh.is_ok() && self.common.may_call(permission)
             }
         };
         let decision = approval.map(|decision| {
@@ -595,9 +743,22 @@ impl Broker {
                     .net
                     .as_ref()
                     .ok_or(HostError::Unavailable(Capability::Net))?;
-                let config = self.common.grants.path.parent().unwrap_or(Path::new("."));
-                self.net
-                    .fetch(scope, &manifest.id, config, request, &mut audit)
+                let grants = &self.common.grants.path;
+                let config = grants.parent().unwrap_or(Path::new("."));
+                let live = || {
+                    Grants::read(grants)
+                        .is_ok_and(|grants| grants.is_granted(manifest, permission, Utc::now()))
+                        && !self.common.origin_replaced()
+                };
+                let result =
+                    self.net
+                        .fetch(scope, &manifest.id, config, request, &mut audit, &live);
+                // A response that came in as the grant went away is not delivered either.
+                if live() {
+                    result
+                } else {
+                    Err(self.common.denial(Capability::Net))
+                }
             })
         };
         let entry = audit.entry(&result, decision);
@@ -608,7 +769,7 @@ impl Broker {
             self.log.append(entry)?;
             self.log.flush()?;
         }
-        write_frame(
+        send(
             output,
             &Request::ImportResult(result.map(ImportValue::NetResponse)),
         )?;
@@ -665,19 +826,19 @@ impl Broker {
         request: Request,
     ) -> Result<Activity> {
         let loading = matches!(request, Request::BrokeredLoad(_));
-        write_frame(output, &request)?;
+        send(output, &request)?;
         loop {
-            match read_frame(input)? {
-                Some(Response::Import(call)) => self.import(call, output)?,
-                Some(Response::Loaded(reply)) if loading => {
-                    return Ok(reply.map_err(|failure| failure.error)?);
+            match receive(input)? {
+                Response::Import(call) => self.import(call, output)?,
+                Response::Loaded(reply) if loading => {
+                    self.loaded = true;
+                    return reply.map_err(|failure| host_failure(failure.error));
                 }
-                Some(Response::Called(reply)) if !loading => {
-                    reply.result?;
+                Response::Called(reply) if !loading => {
+                    reply.result.map_err(host_failure)?;
                     return Ok(reply.activity);
                 }
-                Some(_) => bail!("unexpected plugin host response"),
-                None => bail!("plugin host closed its output before replying"),
+                _ => return Err(Crash::answered("unexpected plugin host response").into()),
             }
         }
     }
@@ -688,7 +849,11 @@ impl Broker {
         output: &mut impl Write,
         component_path: PathBuf,
     ) -> Result<()> {
+        // A restarted runtime starts with no timers and has not answered yet.
+        self.timers.clear();
+        self.loaded = false;
         let mut effective = self.effective()?;
+        self.consents = self.common.consents();
         let declared = CAPABILITIES
             .into_iter()
             .filter(|capability| grants::declared(&self.common.manifest, capability.permission()))
@@ -723,6 +888,8 @@ impl Broker {
                 continue;
             }
             effective = current;
+            // The plugin has handled every revocation so far, so a later crash is its own.
+            self.consents = self.common.consents();
             if effective.contains(&Capability::Settings) && self.refresh_settings() {
                 activity = self.exchange(
                     input,
@@ -757,7 +924,9 @@ impl Broker {
                 Request::Call(Call::OnEvent(Event::Timer(id))),
             )?;
         }
-        self.exchange(input, output, Request::Call(Call::Shutdown))?;
+        // The broker is stopping the plugin, so dying now is an error but not a `Crash`.
+        self.exchange(input, output, Request::Call(Call::Shutdown))
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
         Ok(())
     }
 }
@@ -780,11 +949,11 @@ pub fn run(
         manifest,
         settings,
         storage: paths.storage.clone(),
+        paths: paths.clone(),
         room: None,
         latest_seen: Cell::new(None),
         revocations: crate::market::client::revocations_for(&paths)?,
-        #[cfg(test)]
-        test_secret: None,
+        origin: install::OriginWatch::default(),
     };
     run_session(host, dir, common, log_dir, |_| {}, None)
 }
@@ -907,18 +1076,198 @@ fn read_runtime_stderr(mut input: impl Read) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn run_session(
-    host: &Path,
-    dir: &Path,
-    common: CommonCapabilities,
-    log_dir: &Path,
-    mut report: impl FnMut(RuntimeNotice),
-    approver: Option<Arc<dyn Approver>>,
+/// Start times of the restarts within the last `RESTART_WINDOW`.
+#[derive(Default)]
+struct Restarts(Vec<Instant>);
+
+impl Restarts {
+    /// Whether a crash at `now` is answered with a restart, which then counts.
+    fn allow(&mut self, now: Instant) -> bool {
+        self.0.retain(|&t| now.duration_since(t) < RESTART_WINDOW);
+        if self.0.len() >= MAX_RESTARTS {
+            return false;
+        }
+        self.0.push(now);
+        true
+    }
+}
+
+/// How one runtime process ended. An error that is not a crash is returned as an error.
+enum Exit {
+    Clean,
+    Crashed(anyhow::Error),
+}
+
+/// Whether `program` was told to stop from outside, as a logout or `kill` does: by SIGHUP, SIGINT
+/// or SIGTERM. When such a signal reaches the runtime inside the sandbox and not bwrap itself,
+/// bwrap exits with 128 + the signal. SIGKILL stays a crash in both forms: the kernel also sends
+/// it when the plugin uses up the memory.
+///
+/// Ask only about a process that died without an answer (`Crash::died`). A plugin cannot cause
+/// one of these ends: its component may import nothing that exits or signals (the runtime refuses
+/// WASI), a trap or a limit is an answer, and the runtime's own exit codes are 0, 1 and, for a
+/// panic, 101. An abort or a fault is another signal.
+#[cfg(unix)]
+fn told_to_stop(program: &OsStr, status: &ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+    let bwrap = Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == "bwrap");
+    let signal = status
+        .signal()
+        .or_else(|| status.code().filter(|_| bwrap).map(|code| code - 128));
+    matches!(signal, Some(1 | 2 | 15))
+}
+
+#[cfg(not(unix))]
+fn told_to_stop(_program: &OsStr, _status: &ExitStatus) -> bool {
+    false
+}
+
+/// Whether a session that ended with `error` counts as a crash of the plugin.
+fn is_crash(error: &anyhow::Error, program: &OsStr, status: &ExitStatus) -> bool {
+    error
+        .downcast_ref::<Crash>()
+        .is_some_and(|crash| !(crash.died && told_to_stop(program, status)))
+}
+
+/// An error as one bounded line without control characters. The runtime chose part of it.
+fn crash_reason(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .chars()
+        .take(MAX_REASON_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Run the plugin until it ends. A crash is answered with a restart, at most `MAX_RESTARTS`
+/// times within `RESTART_WINDOW`, and then with quarantine. `relaunch` repeats the launch checks
+/// before each restart, and its error ends the run. A normal end, a stop from outside and a crash
+/// after a revocation never restart. Closing the app ends this thread and, through
+/// bwrap's `--die-with-parent`, the runtime.
+fn supervise(
+    broker: &mut Broker,
+    mut launch: RuntimeLaunch,
+    mut relaunch: impl FnMut(&mut Broker) -> Result<RuntimeLaunch>,
+    report: &mut impl FnMut(RuntimeNotice),
 ) -> Result<()> {
+    let id = broker.common.manifest.id.clone();
+    let mut restarts = Restarts::default();
+    loop {
+        let error = match run_process(broker, &mut launch, report)? {
+            Exit::Clean => return Ok(()),
+            Exit::Crashed(error) => error,
+        };
+        if broker.revoked_meanwhile()? {
+            return Err(error.context(format!(
+                "plugin {id} stopped after a permission was revoked and was not restarted"
+            )));
+        }
+        let reason = crash_reason(&error);
+        if !restarts.allow(Instant::now()) {
+            let crashes = MAX_RESTARTS + 1;
+            broker.quarantine(&reason).with_context(|| {
+                format!("plugin {id} crashed {crashes} times and could not be quarantined")
+            })?;
+            bail!(
+                "plugin {id} crashed {crashes} times within 10 minutes and was quarantined: all \
+                 its grants were removed. Grant its permissions again to use it. Last crash: \
+                 {reason}"
+            );
+        }
+        launch = relaunch(broker)
+            .with_context(|| format!("plugin {id} crashed and was not restarted ({reason})"))?;
+        eprintln!("plugin {id} crashed and is restarted: {reason}");
+        broker
+            .log
+            .append(Entry::new(Kind::Load, "runtime.restart").result(reason))?;
+        broker.log.flush()?;
+    }
+}
+
+/// Start one runtime process and drive it from load to shutdown.
+fn run_process(
+    broker: &mut Broker,
+    launch: &mut RuntimeLaunch,
+    report: &mut impl FnMut(RuntimeNotice),
+) -> Result<Exit> {
+    let command = &mut launch.command;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("starting {}", command.get_program().to_string_lossy()))?;
+    let mut output = child.stdin.take().expect("child stdin is piped");
+    let mut input = child.stdout.take().expect("child stdout is piped");
+    let stderr = child.stderr.take().expect("child stderr is piped");
+    let reader = match thread::Builder::new().spawn(move || read_runtime_stderr(stderr)) {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).context("starting plugin stderr reader");
+        }
+    };
+    let mut session = broker.session(&mut input, &mut output, launch.component_path.clone());
+    drop(output);
+    drop(input);
+    if session.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    let stderr = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("plugin stderr reader panicked"))?;
+    let status = status?;
+    let mut sandbox_failed = false;
+    if let Some(stderr) = stderr {
+        // Not the plugin's fault: bwrap could not set the sandbox up, and will not next time.
+        sandbox_failed = !broker.loaded && stderr.starts_with("bwrap:");
+        if !status.success() {
+            let message = format!("plugin sandbox or host failed: {stderr}");
+            session = match session {
+                Ok(()) => Err(anyhow::anyhow!(message)),
+                Err(error) => Err(error.context(message)),
+            };
+        }
+        report(RuntimeNotice::Stderr(stderr));
+    }
+    match session {
+        Ok(()) => {
+            ensure!(status.success(), "plugin host exited unsuccessfully");
+            Ok(Exit::Clean)
+        }
+        Err(error)
+            if !sandbox_failed && is_crash(&error, launch.command.get_program(), &status) =>
+        {
+            Ok(Exit::Crashed(error))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A package that passed the launch checks.
+struct Checked {
+    /// The canonical package folder.
+    dir: PathBuf,
+    component: PathBuf,
+    verified: bool,
+}
+
+/// What must hold before every start of the runtime, restarts included: the plugin is not on the
+/// revocation list found now, and its module and origin on disk are still those of the manifest.
+fn check_launch(
+    common: &mut CommonCapabilities,
+    dir: &Path,
+    load: impl FnOnce(&Paths) -> Result<Option<Revocations>>,
+) -> Result<Checked> {
     let manifest = &common.manifest;
+    common.revocations =
+        revocations_before_launch(&common.paths, manifest, common.revocations.take(), load)?;
     roomia_plugin_log::check_id(&manifest.id)?;
     let dir = roomia_core::platform::os::fs::canonicalize(dir)?;
-    let path = verified_component(&dir, manifest)?;
+    let component = verified_component(&dir, manifest)?;
     let pin = install::read_pin(&dir, manifest)?;
     ensure!(
         pin.as_ref()
@@ -927,11 +1276,25 @@ fn run_session(
         "plugin {} changed origin on disk",
         manifest.id
     );
-    let verified = pin.is_some_and(|pin| pin.verified);
-    let RuntimeLaunch {
-        mut command,
-        component_path,
-    } = runtime_launch(host, &dir, path)?;
+    Ok(Checked {
+        dir,
+        component,
+        verified: pin.is_some_and(|pin| pin.verified),
+    })
+}
+
+fn run_session(
+    host: &Path,
+    dir: &Path,
+    mut common: CommonCapabilities,
+    log_dir: &Path,
+    mut report: impl FnMut(RuntimeNotice),
+    approver: Option<Arc<dyn Approver>>,
+) -> Result<()> {
+    let load = crate::market::client::revocations_for;
+    let checked = check_launch(&mut common, dir, load)?;
+    let launch = runtime_launch(host, &checked.dir, checked.component)?;
+    let manifest = &common.manifest;
     fs::create_dir_all(log_dir)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -956,60 +1319,24 @@ fn run_session(
     )?;
     let mut broker = Broker {
         common,
-        approvals: Approvals::new(verified, approver),
+        approvals: Approvals::new(checked.verified, approver),
         settings_error: None,
         log,
         net: net::Client::default(),
         timers: BTreeMap::new(),
         refusals: 0,
+        consents: BTreeSet::new(),
+        loaded: false,
     };
     broker.refresh_settings();
-    let child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("starting {}", command.get_program().to_string_lossy()));
-    let mut child = match child {
-        Ok(child) => child,
-        Err(error) => {
-            broker.log.close()?;
-            return Err(error);
-        }
+    let relaunch = |broker: &mut Broker| {
+        let checked = check_launch(&mut broker.common, dir, load)?;
+        broker.approvals.set_verified(checked.verified);
+        runtime_launch(host, &checked.dir, checked.component)
     };
-    let mut output = child.stdin.take().expect("child stdin is piped");
-    let mut input = child.stdout.take().expect("child stdout is piped");
-    let stderr = child.stderr.take().expect("child stderr is piped");
-    let reader = match thread::Builder::new().spawn(move || read_runtime_stderr(stderr)) {
-        Ok(reader) => reader,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            broker.log.close()?;
-            return Err(error).context("starting plugin stderr reader");
-        }
-    };
-    let session = broker.session(&mut input, &mut output, component_path);
-    drop(output);
-    drop(input);
-    if session.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait();
+    let result = supervise(&mut broker, launch, relaunch, &mut report);
     let closed = broker.log.close();
-    let stderr = reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("plugin stderr reader panicked"))?;
-    if let Some(stderr) = stderr {
-        report(RuntimeNotice::Stderr(stderr.clone()));
-        if status.as_ref().is_ok_and(|status| !status.success()) {
-            let message = format!("plugin sandbox or host failed: {stderr}");
-            session.with_context(|| message.clone())?;
-            bail!("{message}");
-        }
-    }
-    session?;
-    ensure!(status?.success(), "plugin host exited unsuccessfully");
+    result?;
     closed?;
     Ok(())
 }
@@ -1024,7 +1351,7 @@ mod tests {
     };
     use frames::{CallReply, MAX_RESPONSE_FRAME_BYTES};
     use roomia_plugin_log::{Filter, show, verify};
-    use std::{io::Cursor, sync::Mutex};
+    use std::{cell::RefCell, io::Cursor, sync::Mutex};
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1100,10 +1427,11 @@ mod tests {
                     BTreeMap::from([("name".into(), Value::Str("private-value".into()))]),
                 ),
                 storage: dir.join("plugin-data"),
+                paths: Paths::from_roots(dir, dir),
                 room: None,
                 latest_seen: Cell::new(None),
                 revocations: None,
-                test_secret: None,
+                origin: install::OriginWatch::default(),
             },
             approvals: Approvals::new(true, None),
             settings_error: None,
@@ -1111,6 +1439,365 @@ mod tests {
             net: net::Client::default(),
             timers: BTreeMap::new(),
             refusals: 0,
+            consents: BTreeSet::new(),
+            loaded: false,
+        }
+    }
+
+    /// Supervise a shell script in place of the runtime. Returns how often it was started.
+    #[cfg(unix)]
+    fn supervised(broker: &mut Broker, dir: &Path, body: &str) -> (Result<()>, usize) {
+        supervised_with(broker, dir, body, |_| Ok(()))
+    }
+
+    /// `supervised` with `check` before each restart.
+    #[cfg(unix)]
+    fn supervised_with(
+        broker: &mut Broker,
+        dir: &Path,
+        body: &str,
+        mut check: impl FnMut(&mut Broker) -> Result<()>,
+    ) -> (Result<()>, usize) {
+        let launch = || {
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!("echo start >> starts\n{body}"))
+                .current_dir(dir);
+            RuntimeLaunch {
+                command,
+                component_path: "plugin.wasm".into(),
+            }
+        };
+        let relaunch = |broker: &mut Broker| check(broker).map(|()| launch());
+        let result = supervise(broker, launch(), relaunch, &mut |_| {});
+        let starts = fs::read_to_string(dir.join("starts")).unwrap();
+        (result, starts.lines().count())
+    }
+
+    /// Supervise a runtime that loads, sends one reply per call and waits for its input to end.
+    #[cfg(unix)]
+    fn answered(
+        broker: &mut Broker,
+        dir: &Path,
+        replies: Vec<std::result::Result<(), HostError>>,
+    ) -> (Result<()>, usize) {
+        let mut frames = Vec::new();
+        write_frame(&mut frames, &Response::Loaded(Ok(Activity::default()))).unwrap();
+        for result in replies {
+            let reply = CallReply {
+                result,
+                activity: Activity::default(),
+            };
+            write_frame(&mut frames, &Response::Called(reply)).unwrap();
+        }
+        fs::write(dir.join("replies"), frames).unwrap();
+        supervised(broker, dir, "cat replies\ncat > /dev/null")
+    }
+
+    #[cfg(unix)]
+    fn grant_count(dir: &Path) -> usize {
+        Grants::read(&dir.join(grants::FILE_NAME))
+            .unwrap()
+            .grant_count("hello")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crashing_runtime_is_restarted_three_times_and_then_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let (result, starts) = supervised(&mut broker, dir.path(), "echo broken >&2\nexit 3");
+        let error = result.unwrap_err().to_string();
+        assert_eq!(starts, 1 + MAX_RESTARTS);
+        assert!(error.contains("quarantined"), "{error}");
+        assert!(error.contains("broken"), "{error}");
+        assert_eq!(grant_count(dir.path()), 0);
+        broker.log.close().unwrap();
+        let records = show(dir.path(), "hello", &Filter::default())
+            .unwrap()
+            .records;
+        assert_eq!(
+            records.iter().map(|record| record.kind).collect::<Vec<_>>(),
+            [Kind::Load, Kind::Load, Kind::Load, Kind::Quarantine]
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.result.contains("broken"))
+        );
+        assert!(verify(dir.path(), "hello").unwrap().is_intact());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trap_is_a_crash_but_a_plugin_error_and_a_normal_end_are_not() {
+        let trap = || Err(HostError::Trap("unreachable".into()));
+        for (replies, expected_starts, fails) in [
+            // Init, then shutdown because the plugin set no timer.
+            (vec![Ok(()), Ok(())], 1, false),
+            (vec![trap()], 1 + MAX_RESTARTS, true),
+            (vec![Err(HostError::Guest("no room".into()))], 1, true),
+            // The broker was already stopping the plugin.
+            (vec![Ok(()), trap()], 1, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut broker = broker(dir.path());
+            let (result, starts) = answered(&mut broker, dir.path(), replies);
+            assert_eq!(result.is_err(), fails, "{result:?}");
+            assert_eq!(starts, expected_starts, "{result:?}");
+            let quarantined = expected_starts > 1;
+            assert_eq!(grant_count(dir.path()) == 0, quarantined, "{result:?}");
+            broker.log.close().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_that_dies_after_a_revocation_is_not_restarted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let after = dir.path().join("after.toml");
+        fs::copy(dir.path().join(grants::FILE_NAME), &after).unwrap();
+        Grants::update(&after, |grants| {
+            assert_eq!(grants.revoke(&manifest(), Some("net")), 1);
+            Ok(())
+        })
+        .unwrap();
+        let body = format!("cp after.toml {}\nexit 3", grants::FILE_NAME);
+        let (result, starts) = supervised(&mut broker, dir.path(), &body);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("was not restarted"), "{error}");
+        assert_eq!(starts, 1);
+        assert_eq!(grant_count(dir.path()), 1);
+        broker.log.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_from_outside_and_a_sandbox_failure_are_not_crashes() {
+        for body in [
+            "kill -TERM $$",
+            "echo 'bwrap: No permissions to create new namespace' >&2\nexit 1",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut broker = broker(dir.path());
+            let (result, starts) = supervised(&mut broker, dir.path(), body);
+            assert!(result.is_err(), "{body}");
+            assert_eq!(starts, 1, "{body}");
+            assert_eq!(grant_count(dir.path()), 2, "{body}");
+            broker.log.close().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_bwrap_reports_a_stop_from_outside_by_its_exit_code() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let exit = |code: i32| ExitStatus::from_raw(code << 8);
+        let bwrap = OsStr::new("/usr/bin/bwrap");
+        let other = OsStr::new("/usr/bin/roomia-plugin-host");
+        for signal in [1, 2, 15] {
+            assert!(told_to_stop(bwrap, &ExitStatus::from_raw(signal)));
+            assert!(told_to_stop(other, &ExitStatus::from_raw(signal)));
+            assert!(told_to_stop(bwrap, &exit(128 + signal)));
+            assert!(!told_to_stop(other, &exit(128 + signal)));
+            assert!(!told_to_stop(bwrap, &exit(signal)));
+        }
+        // The runtime's own codes, an abort, SIGKILL and a fault.
+        for code in [0, 1, 101, 134, 137, 139] {
+            assert!(!told_to_stop(bwrap, &exit(code)), "{code}");
+        }
+        assert!(!told_to_stop(bwrap, &ExitStatus::from_raw(9)));
+    }
+
+    /// A trap or a broken frame comes from a runtime that is still there, so no exit status
+    /// afterwards turns it into a stop from outside.
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_that_traps_or_breaks_the_protocol_crashed_whatever_the_exit_status() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let bwrap = OsStr::new("bwrap");
+        let mut truncated = Vec::new();
+        write_frame(&mut truncated, &Response::Loaded(Ok(Activity::default()))).unwrap();
+        truncated.pop();
+        for status in [143 << 8, 15].map(ExitStatus::from_raw) {
+            for error in [
+                host_failure(HostError::Trap("unreachable".into())),
+                host_failure(HostError::Limit(frames::Limit::Fuel)),
+                receive(&mut [1, 0, 0, 0, 0xff].as_slice()).unwrap_err(),
+            ] {
+                assert!(is_crash(&error, bwrap, &status), "{error}");
+            }
+            for input in [&[][..], &truncated] {
+                let error = receive(&mut &*input).unwrap_err().context("stderr");
+                assert!(!is_crash(&error, bwrap, &status), "{error:#}");
+                assert!(is_crash(&error, bwrap, &ExitStatus::from_raw(137 << 8)));
+            }
+            let answer = host_failure(HostError::Guest("no room".into()));
+            assert!(!is_crash(&answer, bwrap, &status));
+        }
+    }
+
+    /// `hello` as it is on disk after an install, with `manifest()` as its manifest.
+    #[cfg(unix)]
+    fn package(dir: &Path, common: &mut CommonCapabilities) -> PathBuf {
+        let package = dir.join("package");
+        fs::create_dir(&package).unwrap();
+        let module = b"module";
+        fs::write(package.join("plugin.wasm"), module).unwrap();
+        common.manifest.module = Some("plugin.wasm".into());
+        common.manifest.module_sha256 = Some(sha256_hex(module));
+        package
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_repeats_the_launch_checks_and_stops_when_one_fails() {
+        for (broken, reason) in [
+            ("nothing", "quarantined"),
+            ("module", "module SHA-256 mismatch"),
+            ("origin", "changed origin on disk"),
+            ("revoked", "does not load: withdrawn"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut broker = broker(dir.path());
+            let package = package(dir.path(), &mut broker.common);
+            check_launch(&mut broker.common, &package, |_| Ok(None)).unwrap();
+            match broken {
+                "module" => fs::write(package.join("plugin.wasm"), b"other").unwrap(),
+                "origin" => {
+                    let hash = broker.common.manifest.module_sha256.as_ref().unwrap();
+                    let commit = "a".repeat(40);
+                    let origin = format!("folder-{}", "b".repeat(64));
+                    let pin = format!(
+                        "commit = '{commit}'\nmodule_sha256 = '{hash}'\norigin = '{origin}'\n"
+                    );
+                    fs::write(package.join(".roomia-pin.toml"), pin).unwrap();
+                }
+                _ => {}
+            }
+            let (result, starts) =
+                supervised_with(&mut broker, dir.path(), "exit 3", |broker: &mut Broker| {
+                    let load =
+                        |_: &Paths| Ok((broken == "revoked").then(|| revoked_index(dir.path())));
+                    check_launch(&mut broker.common, &package, load).map(drop)
+                });
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains(reason), "{broken}: {error}");
+            let restarts = if broken == "nothing" { MAX_RESTARTS } else { 0 };
+            assert_eq!(starts, 1 + restarts, "{broken}");
+            broker.log.close().unwrap();
+        }
+    }
+
+    /// The real sandbox around a script in place of the runtime. `None` where it cannot start.
+    #[cfg(target_os = "linux")]
+    fn sandboxed(body: &str, after_exit: impl Fn(&Path)) -> Option<(String, usize, usize)> {
+        let bwrap = roomia_core::platform::linux::find_bwrap()?;
+        let works = Command::new(bwrap)
+            .args(["--unshare-all", "--ro-bind", "/", "/", "true"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !works {
+            eprintln!("skipped: bwrap cannot start here");
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let Broker {
+            mut common, log, ..
+        } = broker(dir.path());
+        log.close().unwrap();
+        let package = package(dir.path(), &mut common);
+        // The grants belong to the module hash.
+        Grants::update(&common.grants.path, |grants| {
+            grants.grant(&common.manifest, "timer", By::Terminal, Utc::now())
+        })
+        .unwrap();
+        common.grants.refresh().unwrap();
+        let host = dir.path().join("host");
+        // Written by another process: a test that forks meanwhile would inherit a file open for
+        // writing here, and running it would fail with ETXTBSY.
+        let write = r#"printf '%s\n' '#!/usr/bin/sh' 'echo ran >&2' "$1" > "$2" && chmod 755 "$2""#;
+        let written = Command::new("/bin/sh")
+            .args(["-c", write, "sh", body])
+            .arg(&host)
+            .status()
+            .unwrap();
+        assert!(written.success());
+        let mut starts = 0;
+        let report = |_| {
+            starts += 1;
+            after_exit(&package);
+        };
+        let logs = dir.path().join("run-log");
+        let error = run_session(&host, &package, common, &logs, report, None).unwrap_err();
+        Some((format!("{error:#}"), starts, grant_count(dir.path())))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_from_outside_to_the_sandboxed_runtime_is_not_a_crash() {
+        // Not HUP and INT: a test started in the background may inherit them as ignored.
+        for (signal, expected_starts) in [("TERM", 1), ("KILL", 1 + MAX_RESTARTS)] {
+            let Some((error, starts, grants)) = sandboxed(&format!("kill -{signal} $$"), |_| {})
+            else {
+                return;
+            };
+            assert_eq!(starts, expected_starts, "{signal}: {error}");
+            assert_eq!(grants == 0, signal == "KILL", "{signal}: {error}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_module_changed_while_the_plugin_ran_is_not_started_again() {
+        let change = |package: &Path| fs::write(package.join("plugin.wasm"), b"other").unwrap();
+        let Some((error, starts, grants)) = sandboxed("exit 3", change) else {
+            return;
+        };
+        assert!(error.contains("was not restarted"), "{error}");
+        assert!(error.contains("module SHA-256 mismatch"), "{error}");
+        assert_eq!(starts, 1);
+        assert!(grants > 0);
+    }
+
+    #[test]
+    fn restarts_older_than_the_window_do_not_count() {
+        let start = Instant::now();
+        let mut restarts = Restarts::default();
+        for minute in 0..MAX_RESTARTS as u64 {
+            assert!(restarts.allow(start + Duration::from_secs(60 * minute)));
+        }
+        assert!(!restarts.allow(start + RESTART_WINDOW - Duration::from_secs(1)));
+        assert!(restarts.allow(start + RESTART_WINDOW));
+        assert!(!restarts.allow(start + RESTART_WINDOW));
+    }
+
+    #[test]
+    fn a_revoked_id_or_module_does_not_load() {
+        let hash = format!("module_sha256 = '{}'", "a".repeat(64));
+        for target in ["id = 'hello'", hash.as_str()] {
+            let dir = tempfile::tempdir().unwrap();
+            let Broker {
+                mut common, log, ..
+            } = broker(dir.path());
+            log.close().unwrap();
+            common.set_revocations(revoked_index_of(dir.path(), target));
+            let log_dir = dir.path().join("run-log");
+            // Neither the host nor the component exists, so only the ban can be the reason.
+            let error = run_session(
+                Path::new("missing-host"),
+                &dir.path().join("missing-plugin"),
+                common,
+                &log_dir,
+                |_| {},
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("does not load: withdrawn"), "{error}");
+            assert!(!log_dir.exists());
         }
     }
 
@@ -1289,10 +1976,16 @@ mod tests {
     }
 
     fn revoked_index(dir: &Path) -> Revocations {
+        revoked_index_of(dir, "id = 'hello'")
+    }
+
+    fn revoked_index_of(dir: &Path, target: &str) -> Revocations {
         use ed25519_dalek::{Signer, SigningKey};
         let key = SigningKey::from_bytes(&[7; 32]);
-        let text = "generated = 1\ntimestamp = '2026-12-12T10:04:00Z'\n\
-                    [[revocations]]\nid = 'hello'\nreason = 'withdrawn'\n";
+        let text = format!(
+            "generated = 1\ntimestamp = '2026-12-12T10:04:00Z'\n\
+             [[revocations]]\n{target}\nreason = 'withdrawn'\n"
+        );
         crate::revocation::verify(
             &key.verifying_key(),
             text.as_bytes(),
@@ -1334,14 +2027,20 @@ mod tests {
     }
 
     #[test]
-    fn revoked_plugin_is_denied_a_dangerous_capability_only() {
+    fn revoked_plugin_is_denied_every_capability() {
         let dir = tempfile::tempdir().unwrap();
         let mut broker = broker(dir.path());
         let approver = recording_approver(&mut broker);
         broker.common.set_revocations(revoked_index(dir.path()));
         assert!(denial_text(post(&mut broker)).contains("revoked"));
         assert!(approver.requests.lock().unwrap().is_empty());
-        assert_eq!(call(&mut broker, Import::TimerClear(1)), TIMER_OK);
+        assert!(denial_text(call(&mut broker, Import::TimerClear(1))).contains("revoked"));
+        // An expired lease keeps the common permissions, but not those of a revoked plugin.
+        Grants::update(&dir.path().join(grants::FILE_NAME), |grants| {
+            grants.renew(&manifest(), Utc::now() - chrono::TimeDelta::days(10))
+        })
+        .unwrap();
+        assert!(denial_text(call(&mut broker, Import::TimerClear(1))).contains("revoked"));
         broker.log.close().unwrap();
         let records = show(dir.path(), "hello", &Filter::default())
             .unwrap()
@@ -1446,6 +2145,154 @@ mod tests {
     }
 
     #[test]
+    fn revoking_net_during_a_fetch_denies_it() {
+        thread_local! {
+            static GRANTS: RefCell<PathBuf> = RefCell::default();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        GRANTS.set(dir.path().join(grants::FILE_NAME));
+        // The lookup runs inside the fetch, after every check that comes before it.
+        broker.net = net::Client::with_resolver(|_, _| {
+            GRANTS.with_borrow(|path| {
+                Grants::update(path, |grants| {
+                    assert_eq!(grants.revoke(&manifest(), Some("net")), 1);
+                    Ok(())
+                })
+                .unwrap()
+            });
+            Vec::new()
+        });
+        assert_eq!(
+            call(
+                &mut broker,
+                Import::NetFetch(NetRequest {
+                    method: "GET".into(),
+                    url: "https://example.test/".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            ),
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
+        );
+        broker.log.close().unwrap();
+        let records = show(dir.path(), "hello", &Filter::default())
+            .unwrap()
+            .records;
+        assert_eq!(records[0].result, NET_STARTED);
+        assert_eq!(records[1].decision, Some(Decision::Denied));
+    }
+
+    /// Install a later version of `hello` from another origin, as an adoption does. The grants
+    /// of the running plugin's origin stay, like ones made again afterwards.
+    fn install_from_another_origin(paths: &Paths) {
+        let dir = paths.plugins.join("hello/0.2.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(manifest::FILE_NAME),
+            MANIFEST.replace("version = \"0.1.0\"", "version = \"0.2.0\""),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".roomia-pin.toml"),
+            format!(
+                "commit = '{}'\nmodule_sha256 = '{}'\norigin = 'folder-{}'\n",
+                "b".repeat(40),
+                "a".repeat(64),
+                "c".repeat(64),
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_replaced_origin_is_refused_every_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let approver = recording_approver(&mut broker);
+        assert_eq!(call(&mut broker, Import::TimerClear(1)), TIMER_OK);
+        assert!(!broker.effective().unwrap().is_empty());
+
+        install_from_another_origin(&broker.common.paths);
+        assert_eq!(
+            post(&mut broker),
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
+        );
+        assert!(approver.requests.lock().unwrap().is_empty());
+        assert_eq!(
+            call(&mut broker, Import::TimerClear(1)),
+            Request::ImportResult(Err(HostError::Denied(Capability::Timer)))
+        );
+        // No timer or settings events either.
+        assert!(broker.effective().unwrap().is_empty());
+        broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn replacing_the_origin_during_a_fetch_denies_it() {
+        thread_local! {
+            static PATHS: RefCell<Option<Paths>> = RefCell::default();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        PATHS.set(Some(broker.common.paths.clone()));
+        // The lookup runs inside the fetch, after every check that comes before it.
+        broker.net = net::Client::with_resolver(|_, _| {
+            PATHS.with_borrow(|paths| install_from_another_origin(paths.as_ref().unwrap()));
+            Vec::new()
+        });
+        assert_eq!(
+            call(
+                &mut broker,
+                Import::NetFetch(NetRequest {
+                    method: "GET".into(),
+                    url: "https://example.test/".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            ),
+            Request::ImportResult(Err(HostError::Denied(Capability::Net)))
+        );
+        broker.log.close().unwrap();
+    }
+
+    #[test]
+    fn a_storage_call_waits_for_a_revocation_in_progress() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&dir.path().join("data"), &dir.path().join("config"));
+        let text = MANIFEST.replace(
+            "common = [\"settings\", \"timer\"]",
+            "common = [\"storage\"]",
+        );
+        let parse = || Manifest::parse(Path::new("manifest.toml"), &text).unwrap();
+        let manifest = parse();
+        Grants::update(&paths.grants(), |grants| {
+            grants.grant(&manifest, "storage", By::Terminal, Utc::now())
+        })?;
+        let mut common = CommonCapabilities::open(&paths, parse(), None)?;
+        let (started, revoking) = std::sync::mpsc::channel();
+        let (path, manifest) = (paths.grants(), &manifest);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                Grants::update(&path, |grants| {
+                    started.send(()).unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                    assert_eq!(grants.revoke(manifest, Some("storage")), 1);
+                    Ok(())
+                })
+                .unwrap();
+            });
+            revoking.recv().unwrap();
+            assert!(matches!(
+                common.import(CommonCall::StorageSet("key".into(), b"value".to_vec())),
+                Err(CommonError::Denied)
+            ));
+        });
+        assert!(!paths.storage.exists());
+        Ok(())
+    }
+
+    #[test]
     fn file_revocation_changes_the_next_frame_and_denials_are_logged() {
         let dir = tempfile::tempdir().unwrap();
         let mut broker = broker(dir.path());
@@ -1530,19 +2377,13 @@ mod tests {
         let path = dir.path().join(grants::FILE_NAME);
         let text = MANIFEST.replace(
             "common = [\"settings\", \"timer\"]",
-            "common = [\"storage\", \"secrets\", \"room-status\"]",
+            "common = [\"storage\", \"room-status\"]",
         );
-        broker.common.manifest = Manifest::parse(
-            Path::new("manifest.toml"),
-            &format!("{text}\n[secrets.names]\ntoken = 'Token'\n"),
-        )
-        .unwrap();
+        broker.common.manifest = Manifest::parse(Path::new("manifest.toml"), &text).unwrap();
         broker.common.room = Some(Room::init(dir.path().join("room"))?);
-        broker.common.test_secret = Some(|| secrets::Secret::for_test("test credential"));
 
         for import in [
             Import::StorageSet("key".into(), b"value".to_vec()),
-            Import::SecretGet("token".into()),
             Import::Room,
         ] {
             let capability = import.capability();
@@ -1553,7 +2394,7 @@ mod tests {
         }
         assert!(!broker.common.storage.exists());
         Grants::update(&path, |grants| {
-            for permission in ["storage", "secrets", "room-status"] {
+            for permission in ["storage", "room-status"] {
                 grants.grant(
                     &broker.common.manifest,
                     permission,
@@ -1578,10 +2419,6 @@ mod tests {
             ),
             (Import::StorageDelete("key".into()), ImportValue::Unit),
             (Import::StorageGet("key".into()), ImportValue::Bytes(None)),
-            (
-                Import::SecretGet("token".into()),
-                ImportValue::Secret(frames::Secret("test credential".into())),
-            ),
             (Import::Jobs(5), ImportValue::Jobs(vec![])),
         ] {
             assert_eq!(call(&mut broker, import), Request::ImportResult(Ok(value)));
@@ -1594,12 +2431,6 @@ mod tests {
             call(&mut broker, Import::Quotas),
             Request::ImportResult(Ok(ImportValue::Quotas(_)))
         ));
-        assert_eq!(
-            call(&mut broker, Import::SecretGet("other".into())),
-            Request::ImportResult(Err(HostError::Invalid(
-                "secret name is not declared".into()
-            )))
-        );
 
         // A grant remains on disk for the same ID and module hash.
         broker.common.manifest = manifest();
@@ -1615,7 +2446,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (Kind::Refuse, "storage.set", Some(Decision::Denied)),
-                (Kind::Refuse, "secrets.get", Some(Decision::Denied)),
                 (Kind::Refuse, "room-status.room", Some(Decision::Denied)),
                 (Kind::Refuse, "storage.get", Some(Decision::Denied)),
             ]
@@ -1712,11 +2542,11 @@ mod tests {
         let paths = Paths::from_roots(&dir.path().join("data"), &dir.path().join("config"));
         let text = MANIFEST.replace(
             "common = [\"settings\", \"timer\"]",
-            "common = [\"settings\", \"storage\", \"room-status\", \"secrets\"]",
+            "common = [\"settings\", \"storage\", \"room-status\"]",
         );
         let manifest = Manifest::parse(
             Path::new("manifest.toml"),
-            &format!("{text}\n[secrets.names]\ntoken = 'Token'\n[settings]\nsize = 2\n"),
+            &format!("{text}\n[settings]\nsize = 2\n"),
         )
         .unwrap();
         let room = Room::init(dir.path().join("room"))?;
@@ -1724,14 +2554,13 @@ mod tests {
         for call in [
             CommonCall::SettingsKeys,
             CommonCall::StorageSet("key".into(), b"value".to_vec()),
-            CommonCall::SecretGet("token".into()),
             CommonCall::Room,
         ] {
             assert!(matches!(common.import(call), Err(CommonError::Denied)));
         }
         assert!(!paths.storage.exists());
         Grants::update(&paths.grants(), |grants| {
-            for permission in ["settings", "storage", "secrets", "room-status"] {
+            for permission in ["settings", "storage", "room-status"] {
                 grants.grant(&common.manifest, permission, By::Terminal, Utc::now())?;
             }
             Ok(())
@@ -1747,10 +2576,6 @@ mod tests {
         assert!(matches!(
             common.import(CommonCall::StorageGet("key".into())),
             Ok(CommonValue::Bytes(Some(bytes))) if bytes == b"value"
-        ));
-        assert!(matches!(
-            common.import(CommonCall::SecretGet("other".into())),
-            Err(CommonError::Invalid(_))
         ));
         assert!(matches!(
             common.import(CommonCall::Room),

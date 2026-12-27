@@ -2249,7 +2249,6 @@ impl GraphState {
         );
     }
 
-    #[cfg(test)]
     pub fn awake(&self) -> bool {
         self.runner.as_ref().is_some_and(SimRunner::awake)
     }
@@ -3905,11 +3904,10 @@ impl MemoryTab {
             .insert(&request.path, result.map(Arc::new), capacity);
     }
 
-    /// Bodies held now, and their bytes (tests and reports).
-    #[cfg(test)]
+    /// Bodies held now, and their bytes (tests, reports and the memory log).
     pub fn body_cache_stats(&self) -> (usize, usize) {
         let bodies = self.bodies.borrow();
-        (bodies.len(), bodies.resident_bytes())
+        (bodies.held(), bodies.resident_bytes())
     }
 
     /// Drops the bodies the new snapshot no longer vouches for: gone, edited (another content
