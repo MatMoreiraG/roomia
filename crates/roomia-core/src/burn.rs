@@ -45,6 +45,16 @@ pub struct Sample {
     /// older than a reading that was just captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured: Option<DateTime<Utc>>,
+    /// Only status-line readings carry a session. A first report can seed a baseline
+    /// without proving that the session spent anything since the last reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<LeaderReading>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LeaderReading {
+    pub session: String,
+    pub activity: bool,
 }
 
 pub(crate) fn sample(window: &Window) -> Option<Sample> {
@@ -58,19 +68,16 @@ pub(crate) fn sample(window: &Window) -> Option<Sample> {
         used,
         resets_at: window.resets_at,
         captured: None,
+        leader: None,
     })
 }
 
 /// The history file of the account whose config dir is `dir` (the adapter's default when `None`).
 pub fn path(home: &Path, adapter: &str, dir: Option<&Path>) -> PathBuf {
-    let key = dir.map_or_else(
-        || "default".to_owned(),
-        |dir| {
-            crate::state::path_digest(
-                &roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()),
-            )
-        },
-    );
+    path_for_key(home, adapter, &crate::leader_usage::account_key(dir))
+}
+
+pub(crate) fn path_for_key(home: &Path, adapter: &str, key: &str) -> PathBuf {
     cache_dir(home)
         .join("readings")
         .join(format!("{adapter}-{key}.jsonl"))
@@ -88,6 +95,28 @@ pub fn load(path: &Path) -> Vec<Sample> {
 /// The status line and the MCP server both record, so the read, append and trim run under a lock
 /// on the readings folder; otherwise a sample is appended twice or a trim drops another's append.
 pub fn record(path: &Path, quota: &Quota) -> anyhow::Result<()> {
+    record_samples(path, quota, None)
+}
+
+pub(crate) fn record_leader(
+    path: &Path,
+    quota: &Quota,
+    session_id: &str,
+    at: DateTime<Utc>,
+    activity: bool,
+) -> anyhow::Result<()> {
+    let leader = LeaderReading {
+        session: crate::state::digest(session_id.as_bytes()),
+        activity,
+    };
+    record_samples(path, quota, Some((at, leader)))
+}
+
+fn record_samples(
+    path: &Path,
+    quota: &Quota,
+    leader: Option<(DateTime<Utc>, LeaderReading)>,
+) -> anyhow::Result<()> {
     if !quota.windows.iter().any(|window| sample(window).is_some()) {
         return Ok(());
     }
@@ -104,6 +133,14 @@ pub fn record(path: &Path, quota: &Quota) -> anyhow::Result<()> {
         .windows
         .iter()
         .filter_map(sample)
+        .map(|mut sample| {
+            if let Some((at, reading)) = &leader
+                && sample.at == *at
+            {
+                sample.leader = Some(reading.clone());
+            }
+            sample
+        })
         .filter(|sample| {
             old.iter()
                 .filter(|kept| kept.window == sample.window)

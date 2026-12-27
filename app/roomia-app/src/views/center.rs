@@ -2608,6 +2608,10 @@ impl RoomiaApp {
             };
             [
                 (words::fact_leader_session(), value(usage.session)),
+                (
+                    roomia_i18n::t("center.fact_leader_quota", "Session quota use"),
+                    usage.session_share.summary(),
+                ),
                 (words::fact_leader_today(), value(usage.today)),
                 (words::fact_leader_week(), value(usage.week)),
             ]
