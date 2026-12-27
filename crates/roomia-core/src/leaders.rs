@@ -12,6 +12,7 @@
 //!
 //! [`end`] signals a leader only after that check, through a process file descriptor opened
 //! before the check, so the signal can never reach a process that took the id afterwards.
+//! macOS and Windows differ: see [`end`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -593,14 +594,26 @@ pub struct LeftoverProcess {
 /// that the process is still the recorded leader (start time and run id), each sent through a
 /// process file descriptor opened before that check. A successful result confirms the leader
 /// exited. Other processes carrying its run id get a grace period, except known clipboard helpers.
+///
+/// macOS has no such descriptor: the start time is read again right before each signal.
+/// Windows has no signals: the leader, checked by start time, and the processes under it are
+/// ended at once, apart from the runners of the room's jobs.
 pub fn end(record: &Record, grace: Grace) -> Result<Ended> {
+    let spare: Vec<u32> = if cfg!(windows) {
+        crate::jobs::statusline_jobs(&record.room)
+            .into_iter()
+            .filter_map(|job| job.pid)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut signals = Vec::new();
     for (signal, wait) in [
         (process::Signal::Hangup, grace.hangup),
         (process::Signal::Terminate, grace.term),
         (process::Signal::Kill, grace.kill),
     ] {
-        match process::signal_verified(record.pid, record.birth, &record.run, signal)? {
+        match process::signal_verified(record.pid, record.birth, &record.run, signal, &spare)? {
             process::Sent::Gone => break,
             process::Sent::Sent => signals.push(signal.name()),
         }
@@ -798,6 +811,7 @@ mod process {
         birth: Option<u64>,
         run: &str,
         signal: Signal,
+        _spare: &[u32],
     ) -> Result<Sent> {
         let mut unverified = None;
         let sent = os::signal_checked(
@@ -865,14 +879,34 @@ mod process {
     }
 }
 
+/// The leader's processes on macOS and Windows; other systems refuse to end one.
+///
+/// Windows: the start time is checked and the process ended through one open handle, so a
+/// reused id is never reached. Its environment is not read, so the run id is not checked.
+/// macOS: the start time and run id are checked, but there is no process handle to signal
+/// through, so the start time is read once more right before each signal.
 #[cfg(not(target_os = "linux"))]
 mod process {
+    use std::{collections::BTreeMap, ffi::OsString, path::Path};
+
     use anyhow::{Result, bail};
+    use roomia_platform::process as os;
 
     use super::{LeftoverProcess, Liveness};
 
+    #[cfg(windows)]
+    pub(super) fn exited(pid: u32, birth: Option<u64>) -> Result<bool> {
+        Ok(os::exited(pid, birth)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn exited(pid: u32, birth: Option<u64>) -> Result<bool> {
+        Ok(!os::is_running(os::Identity { pid, birth }))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub(super) fn exited(_pid: u32, _birth: Option<u64>) -> Result<bool> {
-        bail!("checking whether the leader exited needs Linux")
+        bail!("checking whether the leader exited needs Linux, macOS or Windows")
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -884,67 +918,196 @@ mod process {
 
     impl Signal {
         pub(super) fn name(self) -> &'static str {
+            // Windows has no signals: the first step already ends the process.
+            if cfg!(windows) {
+                return "terminate";
+            }
             match self {
                 Self::Hangup => "SIGHUP",
                 Self::Terminate => "SIGTERM",
                 Self::Kill => "SIGKILL",
             }
         }
+
+        #[cfg(target_os = "macos")]
+        fn stop(self) -> os::Stop {
+            match self {
+                Self::Hangup => os::Stop::Hangup,
+                Self::Terminate => os::Stop::Terminate,
+                Self::Kill => os::Stop::Kill,
+            }
+        }
     }
 
-    #[expect(dead_code, reason = "only Linux can signal another leader")]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        expect(dead_code, reason = "this system cannot signal another leader")
+    )]
     pub(super) enum Sent {
         Sent,
         Gone,
     }
 
-    /// A gone process is gone anywhere. A live one is verified by its start time and the run
-    /// id in its environment where the platform can read another process's environment
-    /// (macOS); elsewhere it stays unverified.
+    /// A gone process is gone anywhere. A live one is verified by its start time alone on
+    /// Windows, and on macOS also by the run id in its environment.
     pub(super) fn liveness(pid: u32, birth: Option<u64>, run: &str) -> Liveness {
-        use roomia_platform::process;
-
         if pid == 0 || run.is_empty() {
             return Liveness::Gone;
         }
-        let Some(current) = process::birth(pid) else {
+        let Some(current) = os::birth(pid) else {
             return Liveness::Gone;
         };
         if birth.is_some_and(|birth| birth != current) {
             return Liveness::Gone;
         }
-        let marker = format!("{}={run}", super::RUN_VAR);
-        match process::environment(pid) {
-            Ok(env) if env.is_empty() => {
-                Liveness::Unverified("its environment is empty (still starting?)".into())
-            }
-            Ok(env) if !env.iter().any(|item| *item == *marker) => Liveness::Gone,
+        if cfg!(windows) {
+            return match birth {
+                Some(_) => Liveness::Running,
+                None => Liveness::Unverified("no start time was recorded".into()),
+            };
+        }
+        let marker = OsString::from(format!("{}={run}", super::RUN_VAR));
+        match os::environment(pid) {
+            Ok(env) if env.is_empty() => Liveness::Unverified(
+                "its environment is empty (still starting, or hidden by the system)".into(),
+            ),
+            Ok(env) if !env.contains(&marker) => Liveness::Gone,
             Ok(_) if birth.is_some() => Liveness::Running,
             Ok(_) => Liveness::Unverified("no start time was recorded".into()),
             Err(error) => Liveness::Unverified(format!("its environment cannot be read: {error}")),
         }
     }
 
+    /// Stop `pid` only if it is the recorded leader. On Windows this ends its whole process
+    /// tree at once, apart from the processes in `spare`.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn signal_verified(
+        pid: u32,
+        birth: Option<u64>,
+        run: &str,
+        signal: Signal,
+        spare: &[u32],
+    ) -> Result<Sent> {
+        match liveness(pid, birth, run) {
+            Liveness::Running => {}
+            Liveness::Gone => return Ok(Sent::Gone),
+            Liveness::Unverified(why) => {
+                bail!("process {pid} is not verified as the recorded leader ({why}); not signalled")
+            }
+        }
+        let Some(birth) = birth else {
+            bail!("no start time was recorded for process {pid}; not signalled");
+        };
+        #[cfg(windows)]
+        {
+            let _ = signal;
+            match os::end_tree(pid, birth, spare) {
+                Ok(true) => Ok(Sent::Sent),
+                Ok(false) => Ok(Sent::Gone),
+                Err(error) => bail!("could not end the leader (process {pid}): {error}"),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Only the recorded process is signalled, as on Linux.
+            let _ = spare;
+            if os::birth(pid) != Some(birth) {
+                return Ok(Sent::Gone);
+            }
+            if os::stop_process(pid, signal.stop()) {
+                return Ok(Sent::Sent);
+            }
+            let error = std::io::Error::last_os_error();
+            if exited(pid, Some(birth))? {
+                Ok(Sent::Gone)
+            } else {
+                bail!("could not signal process {pid}: {error}")
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub(super) fn signal_verified(
         _pid: u32,
         _birth: Option<u64>,
         _run: &str,
         _signal: Signal,
+        _spare: &[u32],
     ) -> Result<Sent> {
-        bail!("ending another leader needs Linux")
+        bail!("ending another leader needs Linux, macOS or Windows")
     }
 
     pub(super) fn tree_cpu_ms(_pid: u32) -> Option<u64> {
         None
     }
 
-    pub(super) fn ancestors(pid: u32) -> Vec<u32> {
-        vec![pid]
+    fn parents(all: &[os::ProcInfo]) -> BTreeMap<u32, u32> {
+        all.iter().map(|info| (info.pid, info.parent)).collect()
     }
 
-    pub(super) fn carrying(_run: &str, _old_leader: u32) -> Vec<LeftoverProcess> {
-        Vec::new()
+    /// `pid` and its ancestors.
+    pub(super) fn ancestors(pid: u32) -> Vec<u32> {
+        super::ancestor_chain(pid, &parents(&os::list()), os::birth)
     }
+
+    /// Live processes carrying the run id, apart from the current process tree and known
+    /// clipboard helpers. Empty on Windows, where environments are not read.
+    pub(super) fn carrying(run: &str, old_leader: u32) -> Vec<LeftoverProcess> {
+        if cfg!(windows) || run.is_empty() {
+            return Vec::new();
+        }
+        let marker = OsString::from(format!("{}={run}", super::RUN_VAR));
+        let all = os::list();
+        let parents = parents(&all);
+        let app_pid = std::process::id();
+        let candidates: Vec<(u32, u32, String)> = all
+            .into_iter()
+            .filter(|info| {
+                !info.exited && !super::parent_chain_reaches(&parents, info.pid, app_pid)
+            })
+            .filter(|info| os::environment(info.pid).is_ok_and(|env| env.contains(&marker)))
+            .filter_map(|info| {
+                let name = os::command_line(info.pid).and_then(|args| {
+                    let name = Path::new(args.first()?).file_name()?;
+                    Some(name.to_string_lossy().into_owned())
+                });
+                if matches!(name.as_deref(), Some("wl-copy" | "xclip" | "xsel")) {
+                    return None;
+                }
+                let name = name
+                    .map(|name| name.chars().filter(|c| !c.is_control()).collect())
+                    .unwrap_or_else(|| "unknown process".into());
+                Some((info.pid, info.parent, name))
+            })
+            .collect();
+        super::filter_leftover_candidates(&parents, &candidates, app_pid, old_leader)
+    }
+}
+
+/// `pid` and its ancestors by `parents`. A parent id can outlive its process and be reused,
+/// so a parent counts only when it is known to have started no later than its child.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn ancestor_chain(
+    pid: u32,
+    parents: &BTreeMap<u32, u32>,
+    birth: impl Fn(u32) -> Option<u64>,
+) -> Vec<u32> {
+    let mut found = vec![pid];
+    let mut current = pid;
+    while current > 1 && found.len() < 64 {
+        let Some(&parent) = parents.get(&current) else {
+            break;
+        };
+        let older = birth(parent)
+            .zip(birth(current))
+            .is_some_and(|(parent, child)| parent <= child);
+        if parent == 0 || found.contains(&parent) || !older {
+            break;
+        }
+        found.push(parent);
+        current = parent;
+    }
+    found
 }
 
 /// What a program lets roomia do with a running leader's session. Each program's facts live in
@@ -1142,6 +1305,205 @@ mod wake_tests {
         assert!(devin.contains("one wait"), "{devin}");
         assert!(!wake_instruction("cursor").is_empty());
         assert!(!wake_instruction("something-else").is_empty());
+    }
+}
+
+/// Ending a leader on every system that can. The stand-in leader is this test binary, since
+/// macOS may hide the environment of its own programs and Windows has no `sleep`.
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod takeover_tests {
+    use std::process::{Child, Command, Stdio};
+
+    use roomia_platform::process as os;
+
+    use super::*;
+
+    const ROLE: &str = "ROOMIA_TEST_STAND_IN";
+    const REPORT: &str = "ROOMIA_TEST_STAND_IN_REPORT";
+
+    /// Not a test by itself: what a stand-in process runs. It writes its helper's process id
+    /// (0 without one) once it runs, then waits to be ended.
+    #[test]
+    fn stand_in_leader_process() {
+        let Ok(role) = std::env::var(ROLE) else {
+            return;
+        };
+        let report = PathBuf::from(std::env::var_os(REPORT).unwrap());
+        let helper = (role == "parent").then(|| spawn("child", &report.with_extension("child")));
+        let id = helper.as_ref().map_or(0, Child::id);
+        let staged = report.with_extension("new");
+        fs::write(&staged, id.to_string()).unwrap();
+        fs::rename(staged, &report).unwrap();
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    /// Start a stand-in that inherits this process's run id, if it has one.
+    fn spawn(role: &str, report: &Path) -> Child {
+        command(role, report).spawn().unwrap()
+    }
+
+    fn command(role: &str, report: &Path) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["stand_in_leader_process", "--nocapture"])
+            .env(ROLE, role)
+            .env(REPORT, report)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// A started stand-in leader, its record and its helper's process id. Dropping it kills
+    /// the leader.
+    struct StandIn {
+        child: Child,
+        record: Record,
+        helper: u32,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if self.helper != 0 {
+                os::stop_process(self.helper, os::Stop::Kill);
+            }
+        }
+    }
+
+    fn stand_in(role: &str) -> StandIn {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("ready");
+        let run = new_run_id();
+        let child = command(role, &report).env(RUN_VAR, &run).spawn().unwrap();
+        assert!(wait_until(Duration::from_secs(30), || report.exists()));
+        let helper = fs::read_to_string(&report).unwrap().parse().unwrap();
+        let record = Record {
+            room: dir.path().to_owned(),
+            account: "work".into(),
+            program: "claude".into(),
+            pid: child.id(),
+            birth: birth(child.id()),
+            wrapper: std::process::id(),
+            run,
+            session: None,
+            transcript: None,
+            workspace: dir.path().to_owned(),
+            started: Utc::now(),
+            resumed: None,
+            fork: false,
+            picked: false,
+            room_id: None,
+        };
+        let stand_in = StandIn {
+            child,
+            record,
+            helper,
+            _dir: dir,
+        };
+        let record = &stand_in.record;
+        assert!(wait_started(
+            record.pid,
+            record.birth,
+            &record.run,
+            Duration::from_secs(5)
+        ));
+        stand_in
+    }
+
+    #[test]
+    fn only_the_process_with_the_recorded_start_time_is_ended() {
+        let mut leader = stand_in("child");
+        let record = leader.record.clone();
+
+        // The id now belongs to "another" process: nothing is signalled.
+        let reused = Record {
+            birth: record.birth.map(|birth| birth + 1),
+            ..record.clone()
+        };
+        assert_eq!(
+            end(&reused, Grace::default()).unwrap(),
+            Ended::Gone { signals: vec![] }
+        );
+        assert!(leader.child.try_wait().unwrap().is_none(), "it was ended");
+
+        let unknown = Record {
+            birth: None,
+            ..record.clone()
+        };
+        let error = end(&unknown, Grace::default()).unwrap_err();
+        assert!(error.to_string().contains("not verified"), "{error:#}");
+        assert!(leader.child.try_wait().unwrap().is_none(), "it was ended");
+
+        let ended = end(&record, Grace::default()).unwrap();
+        assert!(
+            matches!(&ended, Ended::Gone { signals } if !signals.is_empty()),
+            "{ended:?}"
+        );
+        leader.child.wait().unwrap();
+        assert_eq!(liveness(&record), Liveness::Gone);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn what_the_leader_started_is_reported_not_signalled() {
+        let leader = stand_in("parent");
+        let ended = end(
+            &leader.record,
+            Grace {
+                children: Duration::from_millis(200),
+                ..Grace::default()
+            },
+        )
+        .unwrap();
+        let Ended::LeftOver { processes, .. } = &ended else {
+            panic!("expected a left-over helper, got {ended:?}");
+        };
+        assert_eq!(processes.len(), 1, "{processes:?}");
+        assert_eq!(processes[0].pid, leader.helper);
+        assert!(os::birth(leader.helper).is_some(), "it was signalled");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ending_a_leader_ends_what_it_started() {
+        let leader = stand_in("parent");
+        assert!(os::birth(leader.helper).is_some());
+        assert!(matches!(
+            end(&leader.record, Grace::default()).unwrap(),
+            Ended::Gone { .. }
+        ));
+        assert_eq!(os::birth(leader.helper), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_spared_process_outlives_the_tree() {
+        let leader = stand_in("parent");
+        let record = &leader.record;
+        let birth = record.birth.unwrap();
+        assert!(os::end_tree(record.pid, birth, &[leader.helper]).unwrap());
+        assert!(os::exited(record.pid, record.birth).unwrap());
+        assert!(os::birth(leader.helper).is_some(), "it was ended");
+    }
+
+    #[test]
+    fn a_reused_parent_id_is_not_an_ancestor() {
+        // 30 -> 20 -> 10, where the id 10 now belongs to a process younger than 20.
+        let parents = BTreeMap::from([(30, 20), (20, 10), (10, 1)]);
+        let chain = |ten| {
+            ancestor_chain(30, &parents, |pid| match pid {
+                30 => Some(300),
+                20 => Some(200),
+                10 => Some(ten),
+                _ => None,
+            })
+        };
+        assert_eq!(chain(100), [30, 20, 10]);
+        assert_eq!(chain(250), [30, 20]);
     }
 }
 

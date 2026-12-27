@@ -163,6 +163,8 @@ pub mod process {
     pub use crate::linux::{
         ancestors, environ_has, exe_name, exited, process_gone, signal_checked, tree_cpu_ms,
     };
+    #[cfg(windows)]
+    pub use crate::windows::{end_tree, exited};
 
     /// A process id with its start time, so a reused pid is told apart.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

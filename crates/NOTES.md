@@ -141,6 +141,13 @@ signals the parent inherited as ignored stay ignored for the CLI. The exit code 
   `wl-copy`, `xclip` and `xsel` skipped by executable name. Any other process still running is
   reported by name and PID as `LeftOver`. The app can ask the user to continue once the leader
   has exited.
+- **macOS and Windows** (#362). macOS verifies start time and run id like Linux and signals only
+  the recorded process, but has no process descriptor: the start time is read again right before
+  each signal, which leaves a very small window. Windows does not read environments, so pid and
+  creation time alone verify the leader; the check and the end use one open handle. Ending it
+  there ends its whole process tree at once (a CLI may run under a `.cmd` shim), apart from the
+  app itself and the runners of the room's jobs, and no leftovers are listed. Other systems
+  refuse. Processor use is not read on either, so the mid-reply check only has the transcript.
 - **Mid-reply check** (`leaders::activity`): busy when the session's transcript (known for Claude
   Code through its status line) changed in the last 15 s, or the leader's process tree used at
   least 10% of the processor over the sample (the app samples 0.8 s). An estimate: a leader
