@@ -1103,8 +1103,7 @@ mod tests {
         let config_dir = workspace.join("account");
         fs::create_dir(&config_dir)?;
         let (program, args) = agent.status_command().unwrap();
-        let timeout = Duration::from_millis(300);
-        let account = config_dir.display();
+        let timeout = Duration::from_millis(if cfg!(windows) { 1000 } else { 300 });
         let check = |program: &Path, args: &[&str]| {
             agent.probe_status(
                 program.as_os_str(),
@@ -1115,24 +1114,40 @@ mod tests {
             )
         };
         let program_path = workspace.join(program);
+        #[cfg(windows)]
+        let program_path = program_path.with_extension("cmd");
         assert_eq!(
             check(&program_path, args),
             LoginState::Unknown,
             "missing executable"
         );
-        // Execute the installed shell so a concurrent fork holding a writable
-        // descriptor to the freshly written fixture cannot cause ETXTBSY.
-        let script = program_path.to_string_lossy().into_owned();
-        let shell_args: Vec<_> = std::iter::once(script.as_str())
+        #[cfg(unix)]
+        let shell = roomia_platform::shell::posix();
+        #[cfg(unix)]
+        let script = program_path.to_string_lossy();
+        #[cfg(unix)]
+        let shell_args: Vec<_> = std::iter::once(script.as_ref())
             .chain(args.iter().copied())
             .collect();
-        for (body, expected) in [
+        #[cfg(unix)]
+        let cases = [
             ("exit 0", LoginState::LoggedIn),
             ("exit 1", LoginState::LoggedOut),
             ("exit 7", LoginState::Unknown),
             ("kill -TERM \"$$\"", LoginState::Unknown),
             ("exec /bin/sleep 5", LoginState::Unknown),
-        ] {
+        ];
+        // Git's sh uses POSIX paths for $PWD. A batch file sees the native paths passed
+        // to the CLI and exercises the same launch path as a non-npm .cmd wrapper.
+        #[cfg(windows)]
+        let cases = [
+            ("exit /b 0", LoginState::LoggedIn),
+            ("exit /b 1", LoginState::LoggedOut),
+            ("exit /b 7", LoginState::Unknown),
+            (":wait\r\ngoto wait", LoginState::Unknown),
+        ];
+        for (body, expected) in cases {
+            #[cfg(unix)]
             fs::write(
                 &program_path,
                 format!(
@@ -1146,19 +1161,41 @@ mod tests {
                      test -z \"$(ls -A)\" || exit 8\n\
                      printf '%s' \"$PWD\" > '{account}/cwd' || exit 8\n\
                      {body}\n",
+                    account = config_dir.display(),
                     workspace = workspace.display()
                 ),
             )?;
+            #[cfg(windows)]
+            fs::write(
+                &program_path,
+                format!(
+                    "@echo off\r\n\
+                     echo {MARKER}\r\n\
+                     echo {MARKER} 1>&2\r\n\
+                     if not \"%*\"==\"{expected_args}\" exit /b 8\r\n\
+                     if /i not \"%{variable}%\"==\"%~dp0account\" exit /b 8\r\n\
+                     if /i not \"%PWD%\"==\"%CD%\" exit /b 8\r\n\
+                     if /i \"%CD%\\\"==\"%~dp0\" exit /b 8\r\n\
+                     if /i \"%CD%\"==\"%~dp0account\" exit /b 8\r\n\
+                     for /f \"delims=\" %%F in ('dir /a /b 2^>nul') do exit /b 8\r\n\
+                     >\"%~dp0account\\cwd\" echo %CD%\r\n\
+                     {body}\r\n"
+                ),
+            )?;
             let started = std::time::Instant::now();
-            let shell = roomia_platform::shell::posix();
+            // On Unix, running the installed shell avoids ETXTBSY if a concurrent fork
+            // inherited a writable descriptor to the fixture.
+            #[cfg(unix)]
             let state = check(Path::new(shell.get_program()), &shell_args);
+            #[cfg(windows)]
+            let state = check(&program_path, args);
             assert_eq!(state, expected, "{body}");
             let cwd = fs::read_to_string(config_dir.join("cwd"))?;
-            assert!(!Path::new(&cwd).exists());
+            assert!(!Path::new(cwd.trim_end()).exists());
             fs::remove_file(config_dir.join("cwd"))?;
             assert!(!format!("{state:?}").contains(MARKER));
             assert!(!serde_json::to_string(&state)?.contains(MARKER));
-            if body.starts_with("exec /bin/sleep") {
+            if body == cases.last().unwrap().0 {
                 assert!(started.elapsed() >= timeout);
                 assert!(started.elapsed() < Duration::from_secs(4));
             }

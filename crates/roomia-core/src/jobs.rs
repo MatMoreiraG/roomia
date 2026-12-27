@@ -6971,6 +6971,7 @@ impl Jobs {
     }
 
     /// Records the leader's approval for a merge this process runs.
+    #[cfg(test)]
     pub(crate) fn approve_review(
         &self,
         room: &Room,
@@ -6981,7 +6982,7 @@ impl Jobs {
         self.approve_review_by(room, Reviewer::Leader, selector, receipt, reason)
     }
 
-    /// As [`Jobs::approve_review`], for the party `by`.
+    /// Records the approval of `by` for a merge this process runs.
     pub(crate) fn approve_review_by(
         &self,
         room: &Room,

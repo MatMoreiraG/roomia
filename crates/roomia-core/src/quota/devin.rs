@@ -69,6 +69,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const READY_AFTER: Duration = Duration::from_secs(8);
 const WINDOWS: [&str; 2] = ["Daily", "Weekly"];
 /// The folder devin starts in, under roomia's cache folder.
+#[cfg(unix)]
 const FOLDER: &str = "devin-quota-cwd";
 
 pub fn read_devin(home: &Path, now: DateTime<Utc>) -> Quota {
@@ -406,9 +407,8 @@ fn duration(text: &str) -> Option<TimeDelta> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     #[cfg(unix)]
-    use std::path::PathBuf;
+    use std::{fs, path::PathBuf};
 
     use super::*;
     use crate::quota::Reading;
@@ -566,13 +566,10 @@ mod tests {
         assert_eq!(usage.windows[1].used, 7.0);
     }
 
+    #[cfg(unix)]
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "pseudo-terminals need ConPTY, not ported to Windows yet"
-    )]
     fn devin_starts_in_an_empty_private_folder() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::canonical_tempdir().unwrap();
         let cache = dir.path().join("cache");
         let folder = cache.join(FOLDER);
         fs::create_dir_all(folder.join(".devin")).unwrap();
@@ -600,18 +597,15 @@ mod tests {
             fs::canonicalize(&folder).unwrap()
         );
         assert_eq!(lines.next().unwrap().trim(), "0");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&folder).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o700);
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_link_in_place_of_the_folder_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::canonical_tempdir().unwrap();
         let target = dir.path().join("workspace");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("keep"), "").unwrap();
@@ -634,7 +628,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn linked_ancestors_are_refused_before_creating_or_moving_anything() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::canonical_tempdir().unwrap();
         let target = dir.path().join("elsewhere");
         let folder = target.join(FOLDER);
         fs::create_dir_all(&folder).unwrap();
@@ -652,7 +646,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_nonempty_folder_is_preserved_beside_the_empty_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::canonical_tempdir().unwrap();
         let folder = dir.path().join(FOLDER);
         fs::create_dir_all(folder.join("sub")).unwrap();
         fs::write(folder.join("sub/keep"), "data").unwrap();
@@ -669,7 +663,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn replacing_the_folder_before_spawn_cannot_redirect_devin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::canonical_tempdir().unwrap();
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("touch started");
         prepare_command(dir.path(), &mut cmd).unwrap();
@@ -689,7 +683,7 @@ mod tests {
     #[test]
     fn an_empty_folder_is_reused_and_made_private() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::canonical_tempdir().unwrap();
         let folder = dir.path().join(FOLDER);
         fs::create_dir(&folder).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
@@ -701,13 +695,10 @@ mod tests {
         assert!(moved_aside(dir.path()).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "pseudo-terminals need ConPTY, not ported to Windows yet"
-    )]
     fn a_trust_question_gets_no_answer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::canonical_tempdir().unwrap();
         let script = dir.path().join("trust.sh");
         fs::write(
             &script,
