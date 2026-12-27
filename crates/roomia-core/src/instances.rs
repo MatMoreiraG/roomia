@@ -199,6 +199,14 @@ impl Agent {
         let mut cmd = login_check_command(program);
         cmd.args(args).current_dir(workspace);
         config.env_args(&mut cmd, self.name());
+        let _probe = if matches!(self, Self::Claude | Self::Codex) {
+            let Ok(dir) = crate::adapter::probe_directory(&mut cmd) else {
+                return LoginState::Unknown;
+            };
+            Some(dir)
+        } else {
+            None
+        };
         match quiet_exit_code(cmd, timeout) {
             Some(0) => LoginState::LoggedIn,
             Some(1) => LoginState::LoggedOut,
@@ -1114,7 +1122,7 @@ mod tests {
         );
         // Execute the installed shell so a concurrent fork holding a writable
         // descriptor to the freshly written fixture cannot cause ETXTBSY.
-        let script = format!("./{program}");
+        let script = program_path.to_string_lossy().into_owned();
         let shell_args: Vec<_> = std::iter::once(script.as_str())
             .chain(args.iter().copied())
             .collect();
@@ -1132,13 +1140,22 @@ mod tests {
                      printf '%s\\n' '{MARKER}' >&2\n\
                      test \"$*\" = '{expected_args}' || exit 8\n\
                      test \"${variable}\" = '{account}' || exit 8\n\
-                     {body}\n"
+                     test \"$PWD\" = \"$(pwd)\" || exit 8\n\
+                     test \"$PWD\" != '{workspace}' || exit 8\n\
+                     test \"$PWD\" != '{account}' || exit 8\n\
+                     test -z \"$(ls -A)\" || exit 8\n\
+                     printf '%s' \"$PWD\" > '{account}/cwd' || exit 8\n\
+                     {body}\n",
+                    workspace = workspace.display()
                 ),
             )?;
             let started = std::time::Instant::now();
             let shell = roomia_platform::shell::posix();
             let state = check(Path::new(shell.get_program()), &shell_args);
             assert_eq!(state, expected, "{body}");
+            let cwd = fs::read_to_string(config_dir.join("cwd"))?;
+            assert!(!Path::new(&cwd).exists());
+            fs::remove_file(config_dir.join("cwd"))?;
             assert!(!format!("{state:?}").contains(MARKER));
             assert!(!serde_json::to_string(&state)?.contains(MARKER));
             if body.starts_with("exec /bin/sleep") {
