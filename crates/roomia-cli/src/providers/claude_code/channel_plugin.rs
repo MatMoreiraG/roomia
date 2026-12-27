@@ -231,7 +231,11 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// `.claude/settings.local.json` moves with the folder and is never opened: it can hold the
 /// user's own keys. A journal from an older version may still carry a copy of it, which is
 /// ignored.
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PluginSnapshot {
     pub folder: PathBuf,
@@ -239,7 +243,11 @@ pub(crate) struct PluginSnapshot {
     installs: std::collections::BTreeMap<String, Vec<Value>>,
 }
 
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn snapshot(folder: &Path, registry: &Path) -> Result<PluginSnapshot, String> {
     let mut installs = std::collections::BTreeMap::new();
     if let Some(file) = read_registry(registry)? {
@@ -258,7 +266,11 @@ pub(crate) fn snapshot(folder: &Path, registry: &Path) -> Result<PluginSnapshot,
     Ok(snapshot)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 impl PluginSnapshot {
     pub(crate) fn at(&self, folder: &Path, registry: PathBuf) -> Self {
         let mut moved = self.clone();
@@ -311,7 +323,11 @@ impl PluginSnapshot {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let read = || {
         fs::read(path)
@@ -326,7 +342,11 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn read_registry(path: &Path) -> Result<Option<Value>, String> {
     let Some(bytes) = read_optional(path)? else {
         return Ok(None);
@@ -347,7 +367,11 @@ fn read_registry(path: &Path) -> Result<Option<Value>, String> {
     ))
 }
 
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn rows_for(file: &Value, id: &str, folder: &Path) -> Result<Vec<Value>, String> {
     let Some(rows) = file["plugins"].get(id) else {
         return Ok(Vec::new());
@@ -361,7 +385,11 @@ fn rows_for(file: &Value, id: &str, folder: &Path) -> Result<Vec<Value>, String>
         .collect())
 }
 
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn for_project(row: &Value, folder: &Path) -> bool {
     row["scope"].as_str() == Some("local")
         && row["projectPath"]
@@ -370,13 +398,21 @@ fn for_project(row: &Value, folder: &Path) -> bool {
 }
 
 /// Clear the Roomia install records before the workspace moves.
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn clear_for_move(snapshot: &PluginSnapshot) -> Result<(), String> {
     snapshot.change_installations(false)
 }
 
 /// Restore the snapshot at its original or remapped folder.
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn restore(snapshot: &PluginSnapshot) -> Result<(), String> {
     if !snapshot.folder.is_dir() {
         return Err(format!(
@@ -387,7 +423,11 @@ pub(crate) fn restore(snapshot: &PluginSnapshot) -> Result<(), String> {
     snapshot.change_installations(true)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
 

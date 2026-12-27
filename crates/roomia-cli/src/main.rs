@@ -582,13 +582,13 @@ enum Action {
 enum RoomsAction {
     /// Rename this room's project folder in place. Jobs, retained checkouts, the merge queue,
     /// trust and saved leader sessions follow it. A running leader or job defers the rename.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     Rename {
         /// New folder name, in the same parent folder.
         name: String,
     },
     /// Resume an interrupted rename by its journal operation ID.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     #[command(hide = true)]
     RecoverRename { operation: String },
     /// Check this room at its current folder against its registered identity and move saved
@@ -1577,7 +1577,7 @@ fn reviewer() -> Reviewer {
 /// `roomia rooms rename NAME`. The core journal moves the project folder and repairs the stores
 /// it covers; the saved leader sessions are staged before it and moved once it commits. A saved
 /// leader folder outside the project (the shell's folder) is kept as it is.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn rename_room(room: &Room, name: &str) -> Result<()> {
     use roomia_core::{leaders, room_locator};
 
@@ -2106,12 +2106,12 @@ fn run(
 ) -> Result<()> {
     match command {
         Action::Status { json, all } => status_command(json, all, room_path)?,
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         Action::Rooms {
             action: Some(RoomsAction::Rename { name }),
             ..
         } => rooms_rename(name, room_path)?,
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         Action::Rooms {
             action: Some(RoomsAction::RecoverRename { operation }),
             ..
@@ -2566,14 +2566,14 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn rooms_rename(name: String, room_path: &Path) -> Result<()> {
     human_command()?;
     rename_room(&Room::open(room_path)?, &name)?;
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn rooms_recover_rename(operation: String) -> Result<()> {
     human_command()?;
     let outcome = roomia_core::room_locator::recover_rename_with(

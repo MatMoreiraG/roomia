@@ -489,10 +489,12 @@ impl RoomiaApp {
         if dialog.busy || dialog.renamed {
             return;
         }
-        if self
-            .leaders
-            .get(&dialog.room)
-            .is_some_and(|leader| leader.live())
+        // On Windows `rename` refuses anyway, so never ask to end a leader for it.
+        if !cfg!(windows)
+            && self
+                .leaders
+                .get(&dialog.room)
+                .is_some_and(|leader| leader.live())
         {
             dialog.error = Some(words::active_leader().into());
             cx.notify();
