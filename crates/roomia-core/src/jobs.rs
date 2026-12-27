@@ -465,6 +465,9 @@ pub(crate) struct Job {
     /// The optional fields the call gave, kept apart from the text `task` carries them in.
     #[serde(default, skip_serializing_if = "Brief::is_empty")]
     brief: Brief,
+    /// Optional byte provenance for the final prompt sent to the adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_parts: Option<Vec<PromptPart>>,
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
     status: Status,
@@ -1059,6 +1062,7 @@ impl Job {
             chair_freed: None,
             task: task.into(),
             brief: Brief::default(),
+            prompt_parts: None,
             started: now,
             finished: None,
             status: Status::Running,
@@ -2077,6 +2081,15 @@ pub(crate) struct JobSnapshot {
     pub merges: crate::merge_queue::MergeRecords,
 }
 
+/// A metadata-only description of text in the final prompt sent for a job.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub(crate) struct PromptPart {
+    pub name: String,
+    pub author: String,
+    pub start: u64,
+    pub end: u64,
+}
+
 /// The optional fields of a call, beside or instead of its free-text task. Each holds only what
 /// the caller wrote: an absent one means "none supplied", never "none exist".
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -2115,6 +2128,91 @@ impl Brief {
         } else {
             Cow::Owned(format!("{task}\n\n{}", sections.join("\n")))
         }
+    }
+
+    pub(crate) fn prompt_parts(&self, final_prompt: &str) -> Vec<PromptPart> {
+        let sections = self.sections();
+        if sections.is_empty() {
+            return vec![PromptPart {
+                name: "task".into(),
+                author: "caller".into(),
+                start: 0,
+                end: final_prompt.len() as u64,
+            }];
+        }
+
+        let names = [
+            supplied(&self.goal).map(|_| "goal"),
+            (!self
+                .decided
+                .iter()
+                .filter(|item| !item.trim().is_empty())
+                .collect::<Vec<_>>()
+                .is_empty())
+            .then_some("decided"),
+            supplied(&self.limits).map(|_| "limits"),
+            supplied(&self.location).map(|_| "where"),
+            supplied(&self.done).map(|_| "done"),
+        ];
+        let names = names.into_iter().flatten().collect::<Vec<_>>();
+
+        let suffix = sections.join("\n");
+        let (free_len, separated) = if final_prompt == suffix {
+            (0usize, false)
+        } else if let Some(free) = final_prompt.strip_suffix(&format!("\n\n{suffix}")) {
+            (free.len(), true)
+        } else {
+            (0usize, false)
+        };
+
+        let mut result = Vec::new();
+        if separated {
+            if free_len > 0 {
+                result.push(PromptPart {
+                    name: "task".into(),
+                    author: "caller".into(),
+                    start: 0,
+                    end: free_len as u64,
+                });
+            }
+        } else if final_prompt != suffix {
+            result.push(PromptPart {
+                name: "task".into(),
+                author: "caller".into(),
+                start: 0,
+                end: 0,
+            });
+            result.last_mut().unwrap().end = final_prompt.len() as u64;
+        }
+
+        let mut current = if separated {
+            free_len + 2
+        } else {
+            0usize
+        };
+        for (index, (name, text)) in names.into_iter().zip(sections).enumerate() {
+            if index > 0 {
+                current += 1;
+            }
+            let start = if index == 0 && separated {
+                free_len
+            } else {
+                current
+            };
+            let end = if index == 0 && separated {
+                free_len + 2 + text.len()
+            } else {
+                current + text.len()
+            };
+            result.push(PromptPart {
+                name: format!("brief_{name}"),
+                author: "caller".into(),
+                start: start as u64,
+                end: end as u64,
+            });
+            current = end;
+        }
+        result
     }
 
     fn sections(&self) -> Vec<String> {
@@ -2473,6 +2571,18 @@ impl Jobs {
             serde_json::from_slice(&fs::read(&path).with_context(|| format!("reading job {id}"))?)?;
         ensure!(job.id == id, "job record does not match {id}");
         Ok(job)
+    }
+
+    pub(crate) fn prompt_parts(&self, id: &str, final_prompt: &str) -> Result<Vec<PromptPart>> {
+        let job = self.read(id)?;
+        Ok(job.brief.prompt_parts(final_prompt))
+    }
+
+    pub(crate) fn record_prompt_parts(&self, id: &str, parts: Vec<PromptPart>) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.prompt_parts = Some(parts);
+        self.save(&job)
     }
 
     fn save(&self, job: &Job) -> Result<()> {
@@ -3930,6 +4040,7 @@ impl Jobs {
             chair_freed: None,
             task: task.into(),
             brief: Brief::default(),
+            prompt_parts: None,
             started,
             finished: None,
             status: Status::Handoff,
@@ -9716,6 +9827,45 @@ mod tests {
                         Limits: No new files\nWhere: merge_queue.rs\nDone when: Zero is refused";
         assert_eq!(brief.prompt(""), sections);
         assert_eq!(brief.prompt("Free text"), format!("Free text\n\n{sections}"));
+    }
+
+    #[test]
+    fn prompt_parts_partition_unicode_and_legacy_records() -> Result<()> {
+        let brief = Brief {
+            goal: Some("São Paulo".into()),
+            decided: vec!["日本語".into()],
+            limits: Some("No secrets".into()),
+            ..Brief::default()
+        };
+        let task = "Tarefa — café";
+        let final_prompt = brief.prompt(task);
+        let parts = brief.prompt_parts(&final_prompt);
+        let mut cursor = 0usize;
+        for part in &parts {
+            assert_eq!(part.start as usize, cursor, "{part:?}");
+            assert!(part.end as usize <= final_prompt.len());
+            cursor = part.end as usize;
+        }
+        assert_eq!(cursor, final_prompt.len());
+        assert_eq!(&final_prompt.as_bytes()[parts[0].start as usize..parts[0].end as usize], "Tarefa — café".as_bytes());
+
+        let mut job = Job::running(
+            "legacy".into(),
+            "codex",
+            &Config::default(),
+            "legacy task",
+            process::id(),
+        );
+        let mut value = serde_json::to_value(&job)?;
+        value.as_object_mut().unwrap().remove("prompt_parts");
+        let legacy: Job = serde_json::from_value(value)?;
+        assert_eq!(legacy.task, "legacy task");
+        assert!(legacy.prompt_parts.is_none());
+        job.prompt_parts = Some(parts);
+        let encoded = serde_json::to_string(&job)?;
+        assert!(encoded.contains("\"prompt_parts\""));
+        assert!(!encoded.contains("São Paulo"));
+        Ok(())
     }
 
     #[test]
