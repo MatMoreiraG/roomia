@@ -2010,14 +2010,18 @@ impl RoomiaApp {
     }
 
     fn sync_project(&self, cx: &mut Context<Self>) {
-        let source = match self.shell.details() {
-            Some(Details::Ready(room)) => ProjectSource::Workspace(room.workspace.clone()),
-            Some(Details::Loading) => ProjectSource::Loading,
-            Some(Details::Failed(_)) => ProjectSource::Unavailable,
-            None => ProjectSource::NoRoom,
+        let (source, room) = match self.shell.details() {
+            Some(Details::Ready(room)) => (
+                ProjectSource::Workspace(room.workspace.clone()),
+                Some(room.room.clone()),
+            ),
+            Some(Details::Loading) => (ProjectSource::Loading, None),
+            Some(Details::Failed(_)) => (ProjectSource::Unavailable, None),
+            None => (ProjectSource::NoRoom, None),
         };
         let knobs = self.auto.knobs();
         let config = project::ProjectConfig {
+            room,
             every: self.poll_every(self.settings.poll.files_ms),
             file_cap: knobs.project_file_cap,
             editor: self.settings.editor.command.clone(),
