@@ -10,7 +10,8 @@ use chrono::{DateTime, FixedOffset, Local, SecondsFormat};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CODE_WRITER, Vault, atomic_write, filing_fields, index, list_notes,
+    CODE_WRITER, DecisionProvenance, Stamp, Vault, atomic_write, ensure_titled, filing_fields,
+    index, list_notes,
     note::{Note, NoteType, frontmatter_range, replace_field},
 };
 
@@ -64,6 +65,117 @@ pub(super) struct PendingNote {
 }
 
 impl Vault {
+    /// Record a decision without letting an inferred candidate silently become accepted.
+    ///
+    /// Repeated records with the same summary are idempotent. An owner-confirmed record may
+    /// accept an existing proposal only when its body and scope match; it never replaces the
+    /// proposal's text or any accepted note.
+    pub fn record_decision(
+        &self,
+        note: &Note,
+        stamp: &Stamp<'_>,
+        provenance: DecisionProvenance,
+    ) -> Result<Option<PathBuf>> {
+        if !self.exists() {
+            return Ok(None);
+        }
+        let (kind, summary) = filing_fields(note)?;
+        ensure!(kind == NoteType::Decision, "expected a decision note");
+        ensure_titled(note, kind, summary)?;
+        ensure!(!stamp.writer.trim().is_empty(), "the writer is empty");
+
+        let _lock = self.lock()?;
+        self.audit_locked(None, stamp.job)?;
+
+        let mut paths = Vec::new();
+        list_notes(&self.root, &self.root, &mut paths);
+        let mut proposed = None;
+        let mut other = None;
+        for path in paths
+            .into_iter()
+            .filter(|path| path.starts_with("decisions/"))
+        {
+            let Some(bytes) = self.read_vault_file(&path)? else {
+                continue;
+            };
+            let existing = Note::parse(std::str::from_utf8(&bytes)?);
+            if existing.kind() != Some(super::schema::Kind::Decision)
+                || existing.summary() != Some(summary)
+            {
+                continue;
+            }
+            if provenance == DecisionProvenance::OwnerConfirmed
+                && (existing.body != note.body || existing.scope() != note.scope())
+            {
+                bail!(
+                    "decision conflict for {summary:?}: the existing decision has different body or scope"
+                );
+            }
+            if existing.status() == Some("accepted") || existing.note_type() == Some("rule") {
+                return Ok(Some(self.root.join(path)));
+            }
+            if existing.status() == Some("proposed") {
+                proposed.get_or_insert((path, bytes, existing));
+            } else {
+                other.get_or_insert((path, bytes, existing));
+            }
+        }
+
+        if let Some((path, before, existing)) = proposed.or(other) {
+            if provenance == DecisionProvenance::OwnerConfirmed
+                && existing.status() == Some("proposed")
+            {
+                ensure!(
+                    existing.writer().is_some_and(|writer| writer != CODE_WRITER),
+                    "this decision is not owned by an author"
+                );
+                if existing.scope() == Some("room") {
+                    ensure!(
+                        self.active_room_rules_count()? < super::retrieve::MAX_ROOM_RULES,
+                        "cannot accept another room rule: {} standing rules already exist",
+                        super::retrieve::MAX_ROOM_RULES
+                    );
+                }
+                let after =
+                    replace_field(std::str::from_utf8(&before)?, "status", Some("accepted"));
+                let file = self.root.join(&path);
+                atomic_write(&file, after.as_bytes())?;
+                if let Err(error) =
+                    self.commit_paths(stamp.writer, "Confirm a vault decision", &[&path])
+                {
+                    atomic_write(&file, &before)?;
+                    return Err(error);
+                }
+            }
+            return Ok(Some(self.root.join(path)));
+        }
+
+        let mut candidate = note.clone();
+        let status = match provenance {
+            DecisionProvenance::OwnerConfirmed => "accepted",
+            DecisionProvenance::Inferred => "proposed",
+        };
+        candidate
+            .frontmatter
+            .get_or_insert_with(Default::default)
+            .set("status", super::note::Value::Text(status.to_owned()));
+        if provenance == DecisionProvenance::OwnerConfirmed
+            && candidate.scope() == Some("room")
+        {
+            ensure!(
+                self.active_room_rules_count()? < super::retrieve::MAX_ROOM_RULES,
+                "cannot add another room rule: {} standing rules already exist",
+                super::retrieve::MAX_ROOM_RULES
+            );
+        }
+        let path = self.file(&candidate, stamp)?;
+        if let Err(error) = self.commit_paths(stamp.writer, "Record a vault decision", &[&path]) {
+            self.remove_uncommitted_note(&path);
+            return Err(error);
+        }
+        Ok(Some(self.root.join(path)))
+    }
+
     /// Save an authorized note change, or queue it for the current job's landing.
     pub fn change_note(&self, actor: NoteActor<'_>, name: &str, change: NoteChange) -> Result<()> {
         if !self.exists() {
