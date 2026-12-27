@@ -32,9 +32,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
+use anyhow::ensure;
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeDelta, Utc};
-use roomia_platform::process::{Identity, Stop, stop_group};
 #[cfg(unix)]
 use nix::{
     dir::Dir,
@@ -42,16 +43,17 @@ use nix::{
     fcntl::{OFlag, openat, renameat},
     sys::stat::{Mode, mkdirat},
 };
+use roomia_platform::process::{Identity, Stop, stop_group};
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::process::CommandExt, path::Component};
 
-#[cfg(unix)]
-use crate::leaders::new_run_id;
 use super::{
     Quota, cache_dir,
     cli_usage::{self, Spec, Usage, UsageWindow, strip_ansi},
 };
 use crate::adapters::devin::{CLI, quota as unknown};
+#[cfg(unix)]
+use crate::leaders::new_run_id;
 
 /// How long a reading is used before `roomia quota` reads it again: starting devin takes a few
 /// seconds, so this is minutes, not seconds.
@@ -395,10 +397,11 @@ fn duration(text: &str) -> Option<TimeDelta> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::fs;
     #[cfg(unix)]
     use std::path::PathBuf;
+
+    use super::*;
     use crate::quota::Reading;
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/devin-usage.txt");
@@ -620,6 +623,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
     fn linked_ancestors_are_refused_before_creating_or_moving_anything() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("elsewhere");

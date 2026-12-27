@@ -1265,27 +1265,7 @@ fn run_process(
         Err(error) => Err(error),
     }
 }
-    #[cfg(unix)]
-    #[test]
-    fn a_ban_after_launch_checks_prevents_the_runtime_from_starting() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut broker = broker(dir.path());
-        let package = package(dir.path(), &mut broker.common);
-        check_launch(&mut broker.common, &package, |_| Ok(None)).unwrap();
 
-        let marker = dir.path().join("started");
-        let mut command = Command::new("/bin/sh");
-        command.arg("-c").arg("touch started").current_dir(dir.path());
-        let error = spawn_runtime(&mut broker.common, &mut command, |_| {
-            Ok(Some(revoked_index(dir.path())))
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("does not load: withdrawn"));
-        assert!(!marker.exists());
-        broker.log.close().unwrap();
-    }
-
-    #[cfg(unix)]
 /// A package that passed the launch checks.
 struct Checked {
     /// The canonical package folder.
@@ -1688,6 +1668,26 @@ mod tests {
         common.manifest.module = Some("plugin.wasm".into());
         common.manifest.module_sha256 = Some(sha256_hex(module));
         package
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ban_after_launch_checks_prevents_the_runtime_from_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let package = package(dir.path(), &mut broker.common);
+        check_launch(&mut broker.common, &package, |_| Ok(None)).unwrap();
+
+        let marker = dir.path().join("started");
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("touch started").current_dir(dir.path());
+        let error = spawn_runtime(&mut broker.common, &mut command, |_| {
+            Ok(Some(revoked_index(dir.path())))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("does not load: withdrawn"));
+        assert!(!marker.exists());
+        broker.log.close().unwrap();
     }
 
     #[cfg(unix)]
