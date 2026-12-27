@@ -115,13 +115,15 @@ pub fn cache_claude_status(
     limits: &Value,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    cache_claude_status_in(
-        &claude_cache_dir(home, dir),
-        session_id,
-        total_api_duration_ms,
-        limits,
-        now,
-    )
+    let cache = claude_cache_dir(home, dir);
+    let Some(activity) = update_status(&cache, session_id, total_api_duration_ms, limits, now)?
+    else {
+        return Ok(false);
+    };
+    let saved = read_claude_windows(&cache, None, now);
+    let history = crate::burn::path(home, "claude", dir);
+    let _ = crate::burn::record_leader(&history, &saved, session_id, now, activity);
+    Ok(true)
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -135,6 +137,7 @@ struct StatusSession {
     total_api_duration_ms: u64,
 }
 
+#[cfg(test)]
 fn cache_claude_status_in(
     cache: &Path,
     session_id: &str,
@@ -142,6 +145,17 @@ fn cache_claude_status_in(
     limits: &Value,
     now: DateTime<Utc>,
 ) -> Result<bool> {
+    Ok(update_status(cache, session_id, total_api_duration_ms, limits, now)?.is_some())
+}
+
+/// Whether the accepted reading followed API activity, or only seeded a window.
+fn update_status(
+    cache: &Path,
+    session_id: &str,
+    total_api_duration_ms: u64,
+    limits: &Value,
+    now: DateTime<Utc>,
+) -> Result<Option<bool>> {
     let readings = CLAUDE_WINDOWS.map(|(key, _)| {
         let usage = limits[key]["used_percentage"]
             .as_f64()
@@ -154,7 +168,7 @@ fn cache_claude_status_in(
         .iter()
         .all(|&(usage, reset)| usage.is_none() && reset.is_none())
     {
-        return Ok(false);
+        return Ok(None);
     }
 
     fs::create_dir_all(cache)?;
@@ -162,7 +176,7 @@ fn cache_claude_status_in(
     // A status line can wait for the next refresh if another process owns the cache.
     if let Err(error) = lock.try_lock_file() {
         return match error {
-            std::fs::TryLockError::WouldBlock => Ok(false),
+            std::fs::TryLockError::WouldBlock => Ok(None),
             _ => Err(error.into()),
         };
     }
@@ -231,7 +245,7 @@ fn cache_claude_status_in(
     if changed {
         save_claude_windows(&path, &windows)?;
     }
-    Ok(changed)
+    Ok(changed.then_some(new_api_activity))
 }
 
 pub fn read_claude(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {

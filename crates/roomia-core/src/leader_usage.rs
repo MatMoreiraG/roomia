@@ -57,15 +57,19 @@ impl TokenTotals {
     /// includes cache writes.
     pub fn summary(&self) -> String {
         use crate::cost_summary::tokens;
-        format!(
-            "{} in · {} cached · {} out",
-            tokens(
-                self.input_tokens
-                    .saturating_add(self.cache_creation_input_tokens)
-            ),
-            tokens(self.cache_read_input_tokens),
-            tokens(self.output_tokens)
+        roomia_i18n::t(
+            "center.leader_tokens",
+            "{input} in · {cached} cached · {output} out",
         )
+        .replace(
+            "{input}",
+            &tokens(
+                self.input_tokens
+                    .saturating_add(self.cache_creation_input_tokens),
+            ),
+        )
+        .replace("{cached}", &tokens(self.cache_read_input_tokens))
+        .replace("{output}", &tokens(self.output_tokens))
     }
 }
 
@@ -174,39 +178,153 @@ pub fn room_key(room: &Path) -> String {
     account_key(Some(room))
 }
 
+/// Observed percentage points of the current windows since the session's first reading.
+/// The provider reports account usage, so other work between readings can affect the delta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct SessionShare {
+    pub five_hour: Option<f32>,
+    pub weekly: Option<f32>,
+}
+
+impl SessionShare {
+    pub fn summary(self) -> String {
+        use roomia_i18n::t;
+        let percent = |value: Option<f32>| match value {
+            Some(value) => format!("{value:.1}%"),
+            None => t("leader_usage.unknown", "unknown").to_owned(),
+        };
+        t("leader_usage.windows", "5 h {five_hour} · weekly {weekly}")
+            .replace("{five_hour}", &percent(self.five_hour))
+            .replace("{weekly}", &percent(self.weekly))
+    }
+}
+
+fn session_share(
+    samples: &[crate::burn::Sample],
+    session_id: &str,
+    now: DateTime<Utc>,
+) -> SessionShare {
+    let session = crate::state::digest(session_id.as_bytes());
+    let points = |window: &str| {
+        let mut readings = samples
+            .iter()
+            .filter(|sample| sample.window == window)
+            .rev();
+        let last = readings.next()?;
+        let reset = last.resets_at?;
+        if reset <= now || last.at > now || session_id.is_empty() {
+            return None;
+        }
+        let mut first = last;
+        loop {
+            let leader = first.leader.as_ref()?;
+            if leader.session != session || !(0.0..=100.0).contains(&first.used) {
+                return None;
+            }
+            if !leader.activity {
+                break;
+            }
+            // A trimmed history cannot establish where this session began.
+            let previous = readings.next()?;
+            if previous.resets_at? != reset {
+                break;
+            }
+            if previous.at >= first.at || previous.used > first.used {
+                return None;
+            }
+            first = previous;
+        }
+        (first.at < last.at).then_some(last.used - first.used)
+    };
+    SessionShare {
+        five_hour: points("5 h"),
+        weekly: points("Weekly"),
+    }
+}
+
 /// The leader tokens of one room. Each total covers whole sessions: `today` (since 00:00 UTC) and
 /// `week` count every token of the sessions last recorded in that window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct RoomUsage {
     /// The most recently recorded session.
     pub session: TokenTotals,
+    pub session_share: SessionShare,
     pub session_updated_at: i64,
     pub today: TokenTotals,
     pub week: TokenTotals,
 }
 
+impl RoomUsage {
+    pub fn session_summary(self) -> String {
+        roomia_i18n::t(
+            "leader_usage.session",
+            "Leader session {tokens} · observed quota use {windows}",
+        )
+        .replace("{tokens}", &self.session.summary())
+        .replace("{windows}", &self.session_share.summary())
+    }
+}
+
 /// `None` when no session was recorded for the room.
 pub fn room_usage(entries: &[Entry], room_key: &str, now: DateTime<Utc>) -> Option<RoomUsage> {
-    let room = || {
-        entries
-            .iter()
-            .filter(|entry| entry.room_key.as_deref() == Some(room_key))
-    };
-    let latest = room().max_by_key(|entry| entry.updated_at)?;
+    let room = entries
+        .iter()
+        .filter(|entry| entry.room_key.as_deref() == Some(room_key));
+    totals(room, now).map(|(usage, _)| usage)
+}
+
+fn totals<'a>(
+    room: impl Iterator<Item = &'a Entry> + Clone,
+    now: DateTime<Utc>,
+) -> Option<(RoomUsage, &'a Entry)> {
+    let latest = room.clone().max_by_key(|entry| entry.updated_at)?;
     let today = now.date_naive().and_time(NaiveTime::MIN).and_utc();
     let since = |start: DateTime<Utc>| {
-        room()
+        room.clone()
             .filter(|entry| entry.updated_at >= start.timestamp())
             .fold(TokenTotals::default(), |sum, entry| {
                 sum.saturating_add(entry.tokens)
             })
     };
-    Some(RoomUsage {
+    let usage = RoomUsage {
         session: latest.tokens,
+        session_share: SessionShare::default(),
         session_updated_at: latest.updated_at,
         today: since(today),
         week: since(now - TimeDelta::days(7)),
-    })
+    };
+    Some((usage, latest))
+}
+
+/// Match the latest room session to its own account's history. An estimate already
+/// has the selected account's readings, so it can pass them along with its key.
+pub fn for_room(
+    home: &Path,
+    room: &Path,
+    now: DateTime<Utc>,
+    account: Option<(&str, &[crate::burn::Sample])>,
+) -> Option<RoomUsage> {
+    let file = path(home);
+    if !file.is_absolute() {
+        return None;
+    }
+    let entries = load(&file);
+    let key = room_key(room);
+    let matching = entries.iter().filter(|entry| {
+        entry.room_key.as_deref() == Some(&key)
+            && account.is_none_or(|(id, _)| entry.adapter == "claude" && entry.account_key == id)
+    });
+    let (mut usage, latest) = totals(matching, now)?;
+    let id = &latest.account_key;
+    if let Some((_, samples)) = account {
+        usage.session_share = session_share(samples, &latest.session_id, now);
+    } else if latest.adapter == "claude"
+        && (id == "default" || (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())))
+    {
+        let history = crate::burn::path_for_key(home, "claude", id);
+        usage.session_share = session_share(&crate::burn::load(&history), &latest.session_id, now);
+    }
+    Some(usage)
 }
 
 pub fn load(path: &Path) -> Vec<Entry> {
@@ -499,6 +617,43 @@ mod tests {
         assert_eq!(raw.lines().count(), 2);
         assert_eq!(load(&file), vec![updated, other]);
         Ok(())
+    }
+
+    #[test]
+    fn session_share_needs_two_matching_readings_in_a_live_period() {
+        use crate::burn::{LeaderReading, Sample};
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let sample = |minutes, used, window: &str| Sample {
+            at: now - TimeDelta::minutes(minutes),
+            window: window.into(),
+            used,
+            resets_at: Some(now + TimeDelta::hours(1)),
+            captured: None,
+            leader: Some(LeaderReading {
+                session: crate::state::digest(b"one"),
+                activity: minutes != 20,
+            }),
+        };
+        let mut samples = [
+            sample(20, 12.0, "5 h"),
+            sample(10, 15.0, "5 h"),
+            sample(5, 17.0, "5 h"),
+            sample(5, 60.0, "Weekly"),
+        ];
+        let share = session_share(&samples, "one", now);
+        assert_eq!(share.five_hour, Some(5.0));
+        assert_eq!(share.weekly, None);
+        assert_eq!(session_share(&samples[1..], "one", now).five_hour, None);
+        assert_eq!(session_share(&samples, "two", now), SessionShare::default());
+        assert_eq!(
+            session_share(&samples, "one", now + TimeDelta::hours(1)),
+            SessionShare::default()
+        );
+        samples[2].resets_at = Some(now + TimeDelta::hours(4));
+        assert_eq!(session_share(&samples, "one", now).five_hour, None);
+        samples[2].resets_at = samples[1].resets_at;
+        samples[1].leader = None;
+        assert_eq!(session_share(&samples, "one", now).five_hour, None);
     }
 
     #[test]
