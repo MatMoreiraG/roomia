@@ -3940,13 +3940,16 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     // An installed clipboard tool may fail here (no display), and the reply says so.
     let (_, paste) = message.split_once("paste: ").unwrap();
     assert!(!paste.contains('\n'));
-    // Only where no installed wl-copy comes before the fixture's (and Windows has none).
+    // Only where no installed wl-copy comes before the fixture's (and Windows has none), and
+    // there is no pbcopy, which roomia tries first on macOS.
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let installed = roomia_core::platform::os::programs::helper_dirs()
         .into_iter()
         .filter(|dir| home.as_ref().is_none_or(|home| !dir.starts_with(home)))
-        .any(|dir| dir.join("wl-copy").exists());
-    if cfg!(unix) && !installed {
+        .any(|dir| dir.join("wl-copy").exists() || dir.join("pbcopy").exists());
+    let fixture_copies = cfg!(unix) && !installed;
+    if fixture_copies {
+        assert!(message.starts_with("Open agy and paste: "), "{message}");
         assert_eq!(fs::read_to_string(clipboard)?, paste);
     }
 
@@ -4013,7 +4016,13 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     );
     let cli = run(&["handoff", "gemini", "Second task"])?.wait_with_output()?;
     assert!(cli.status.success());
-    assert!(String::from_utf8(cli.stdout)?.starts_with("Open agy and paste: "));
+    // An installed clipboard tool may fail here, and then the output must say so.
+    let stdout = String::from_utf8(cli.stdout)?;
+    assert!(
+        stdout.starts_with("Open agy and paste: ")
+            || !fixture_copies && stdout.starts_with("Nothing was copied to the clipboard."),
+        "{stdout}"
+    );
     Ok(())
 }
 
