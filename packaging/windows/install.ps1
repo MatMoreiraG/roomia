@@ -40,12 +40,18 @@ Do not run the administrator step.
 
 .PARAMETER SkipApp
 Do not build the desktop app, which takes the longest, or add its shortcut.
+
+.PARAMETER SkipRoomwrap
+Do not build roomwrap. roomia then refuses to start the sandboxed roles until
+roomwrap is installed next to it; CI uses this while roomwrap's repository is
+private.
 #>
 [CmdletBinding()]
 param(
     [string]$RoomwrapRev = 'fc86091779e678534626750c3a45f6cdf8bfdd5f',
     [switch]$SkipLoopback,
-    [switch]$SkipApp
+    [switch]$SkipApp,
+    [switch]$SkipRoomwrap
 )
 
 $ErrorActionPreference = 'Stop'
@@ -99,22 +105,27 @@ if (-not $SkipApp) {
     Run 'cargo' @('install', '--locked', '--root', $root, '--path', (Join-Path $repo 'app\roomia-app'))
 }
 
-Write-Host "Installing roomwrap ($RoomwrapRev)..."
-$roomwrapArgs = @('install', '--locked', '--root', $root, '--git', $RoomwrapRepo, '--force')
-if ($RoomwrapRev -cmatch '^[0-9a-f]{40}$') {
-    $roomwrapArgs += @('--rev', $RoomwrapRev)
-} elseif ($RoomwrapRev -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
-    $roomwrapArgs += @('--tag', $RoomwrapRev)
+if ($SkipRoomwrap) {
+    Write-Warning 'Skipped roomwrap: the sandboxed roles will not start until it is installed next to roomia.exe.'
 } else {
-    throw "-RoomwrapRev must be a full commit hash or a release tag like v1.2.3, not '$RoomwrapRev'."
+    Write-Host "Installing roomwrap ($RoomwrapRev)..."
+    $roomwrapArgs = @('install', '--locked', '--root', $root, '--git', $RoomwrapRepo, '--force')
+    if ($RoomwrapRev -cmatch '^[0-9a-f]{40}$') {
+        $roomwrapArgs += @('--rev', $RoomwrapRev)
+    } elseif ($RoomwrapRev -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+        $roomwrapArgs += @('--tag', $RoomwrapRev)
+    } else {
+        throw "-RoomwrapRev must be a full commit hash or a release tag like v1.2.3, not '$RoomwrapRev'."
+    }
+    $roomwrapArgs += 'roomwrap'
+    Run 'cargo' $roomwrapArgs
 }
-$roomwrapArgs += 'roomwrap'
-Run 'cargo' $roomwrapArgs
 
 $roomia = Join-Path $bin 'roomia.exe'
 $roomwrap = Join-Path $bin 'roomwrap.exe'
 $app = Join-Path $bin 'roomia-app.exe'
-$files = @($roomia, $roomwrap, (Join-Path $bin 'roomia-plugin-host.exe'))
+$files = @($roomia, (Join-Path $bin 'roomia-plugin-host.exe'))
+if (-not $SkipRoomwrap) { $files += $roomwrap }
 if (-not $SkipApp) { $files += $app }
 foreach ($installed in $files) {
     if (-not (Test-Path -LiteralPath $installed -PathType Leaf)) {
@@ -122,6 +133,7 @@ foreach ($installed in $files) {
     }
 }
 foreach ($name in @('roomia', 'roomwrap')) {
+    if ($SkipRoomwrap -and $name -eq 'roomwrap') { continue }
     $found = (Get-Command $name -ErrorAction SilentlyContinue).Source
     $expected = Join-Path $bin "$name.exe"
     if (-not $found) {
