@@ -56,8 +56,9 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         }
     }
     report_session(&input);
-    record_leader_usage(&input, home.as_deref(), now);
-    let Some(room) = discover(explicit, &input) else {
+    let room = discover(explicit, &input);
+    record_leader_usage(&input, home.as_deref(), room.as_deref(), now);
+    let Some(room) = room else {
         return;
     };
     let settings = Settings::load(&room).unwrap_or_default();
@@ -160,7 +161,12 @@ fn report_session(input: &Value) {
     }
 }
 
-fn record_leader_usage(input: &Value, home: Option<&Path>, now: DateTime<Utc>) {
+fn record_leader_usage(
+    input: &Value,
+    home: Option<&Path>,
+    room: Option<&Path>,
+    now: DateTime<Utc>,
+) {
     if home.is_none()
         && !env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute())
     {
@@ -185,6 +191,7 @@ fn record_leader_usage(input: &Value, home: Option<&Path>, now: DateTime<Utc>) {
         session_id,
         "claude",
         &account_key,
+        room.map(roomia_core::leader_usage::room_key).as_deref(),
         now.timestamp(),
     );
 }

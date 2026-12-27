@@ -5,6 +5,7 @@
 //! `$XDG_CACHE_HOME/roomia/leader-usage.jsonl`. Prompt text, transcript file paths and credentials
 //! are never stored.
 
+use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use roomia_platform::fs::FileLock as _;
 use std::{
     collections::HashSet,
@@ -38,6 +39,34 @@ impl TokenTotals {
             && self.cache_creation_input_tokens == 0
             && self.output_tokens == 0
     }
+
+    fn saturating_add(self, other: Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            cache_read_input_tokens: self
+                .cache_read_input_tokens
+                .saturating_add(other.cache_read_input_tokens),
+            cache_creation_input_tokens: self
+                .cache_creation_input_tokens
+                .saturating_add(other.cache_creation_input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+        }
+    }
+
+    /// `12k in · 340k cached · 8k out`. "In" is what was not read from the cache, so it
+    /// includes cache writes.
+    pub fn summary(&self) -> String {
+        use crate::cost_summary::tokens;
+        format!(
+            "{} in · {} cached · {} out",
+            tokens(
+                self.input_tokens
+                    .saturating_add(self.cache_creation_input_tokens)
+            ),
+            tokens(self.cache_read_input_tokens),
+            tokens(self.output_tokens)
+        )
+    }
 }
 
 /// One session's latest recorded token totals in `leader-usage.jsonl`.
@@ -46,6 +75,10 @@ pub struct Entry {
     pub session_id: String,
     pub adapter: String,
     pub account_key: String,
+    /// [`room_key`] of the room the session was last seen in. Absent outside a room and in
+    /// entries written before rooms were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_key: Option<String>,
     #[serde(flatten)]
     pub tokens: TokenTotals,
     pub updated_at: i64,
@@ -136,6 +169,46 @@ pub fn path(home: &Path) -> PathBuf {
     crate::quota::cache_dir(home).join("leader-usage.jsonl")
 }
 
+/// Stable, path-free key for a room folder.
+pub fn room_key(room: &Path) -> String {
+    account_key(Some(room))
+}
+
+/// The leader tokens of one room. Each total covers whole sessions: `today` (since 00:00 UTC) and
+/// `week` count every token of the sessions last recorded in that window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RoomUsage {
+    /// The most recently recorded session.
+    pub session: TokenTotals,
+    pub session_updated_at: i64,
+    pub today: TokenTotals,
+    pub week: TokenTotals,
+}
+
+/// `None` when no session was recorded for the room.
+pub fn room_usage(entries: &[Entry], room_key: &str, now: DateTime<Utc>) -> Option<RoomUsage> {
+    let room = || {
+        entries
+            .iter()
+            .filter(|entry| entry.room_key.as_deref() == Some(room_key))
+    };
+    let latest = room().max_by_key(|entry| entry.updated_at)?;
+    let today = now.date_naive().and_time(NaiveTime::MIN).and_utc();
+    let since = |start: DateTime<Utc>| {
+        room()
+            .filter(|entry| entry.updated_at >= start.timestamp())
+            .fold(TokenTotals::default(), |sum, entry| {
+                sum.saturating_add(entry.tokens)
+            })
+    };
+    Some(RoomUsage {
+        session: latest.tokens,
+        session_updated_at: latest.updated_at,
+        today: since(today),
+        week: since(now - TimeDelta::days(7)),
+    })
+}
+
 pub fn load(path: &Path) -> Vec<Entry> {
     fs::read_to_string(path)
         .unwrap_or_default()
@@ -172,7 +245,14 @@ pub fn record(path: &Path, entry: &Entry) -> anyhow::Result<bool> {
         if is_throttled(&entries[pos], entry.updated_at) {
             return Ok(false);
         }
-        entries[pos] = entry.clone();
+        let room_key = entry
+            .room_key
+            .clone()
+            .or_else(|| entries[pos].room_key.take());
+        entries[pos] = Entry {
+            room_key,
+            ..entry.clone()
+        };
         let mut kept_one = false;
         entries.retain(|existing| {
             if existing.session_id != entry.session_id {
@@ -223,6 +303,7 @@ pub fn record_transcript(
     session_id: &str,
     adapter: &str,
     account_key: &str,
+    room_key: Option<&str>,
     now_unix: i64,
 ) -> anyhow::Result<bool> {
     if session_id.is_empty() {
@@ -244,6 +325,7 @@ pub fn record_transcript(
             session_id: session_id.to_owned(),
             adapter: adapter.to_owned(),
             account_key: account_key.to_owned(),
+            room_key: room_key.map(str::to_owned),
             tokens,
             updated_at: now_unix,
         },
@@ -368,6 +450,7 @@ mod tests {
             session_id: "sess-1".into(),
             adapter: "claude".into(),
             account_key: "default".into(),
+            room_key: None,
             tokens: TokenTotals {
                 input_tokens: 10,
                 cache_read_input_tokens: 20,
@@ -419,6 +502,38 @@ mod tests {
     }
 
     #[test]
+    fn room_usage_counts_only_the_rooms_sessions_by_window() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        let entry = |session: &str, room: Option<&str>, input, age: TimeDelta| Entry {
+            session_id: session.into(),
+            adapter: "claude".into(),
+            account_key: "default".into(),
+            room_key: room.map(Into::into),
+            tokens: TokenTotals {
+                input_tokens: input,
+                ..TokenTotals::default()
+            },
+            updated_at: (now - age).timestamp(),
+        };
+        let entries = [
+            entry("latest", Some("a"), 1, TimeDelta::zero()),
+            entry("this week", Some("a"), 2, TimeDelta::days(2)),
+            entry("older", Some("a"), 4, TimeDelta::days(8)),
+            entry("other room", Some("b"), 8, TimeDelta::zero()),
+            entry("no room", None, 16, TimeDelta::zero()),
+        ];
+        let usage = room_usage(&entries, "a", now).map(|usage| {
+            (
+                usage.session.input_tokens,
+                usage.today.input_tokens,
+                usage.week.input_tokens,
+            )
+        });
+        assert_eq!(usage, Some((1, 1, 3)));
+        assert_eq!(room_usage(&entries, "c", now), None);
+    }
+
+    #[test]
     fn record_transcript_reads_file_and_skips_when_throttled() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let usage_file = dir.path().join("leader-usage.jsonl");
@@ -445,6 +560,7 @@ mod tests {
             "sess-a",
             "claude",
             "default",
+            None,
             1_800_000_000
         )?);
         // Throttled: even if the transcript path is gone, it returns Ok(false) without reading.
@@ -455,6 +571,7 @@ mod tests {
             "sess-a",
             "claude",
             "default",
+            None,
             1_800_000_045
         )?);
         let entries = load(&usage_file);
