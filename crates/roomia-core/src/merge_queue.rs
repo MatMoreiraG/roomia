@@ -660,10 +660,18 @@ fn process_and_fix_with(
             .and_then(|policy| jobs.after_queue_test(id, &policy.check, why.as_deref(), run));
         let (prompt, rounds) = match next {
             // The note stays out of the digest: the next failure is compared with that one.
-            Ok((Next::Resume(prompt), rounds)) => match outcome.batch_note.take() {
-                Some(note) => (format!("{prompt}\n\n{note}"), rounds),
-                None => (prompt, rounds),
-            },
+            Ok((Next::Resume(mut prompt), rounds)) => {
+                if let Some(note) = outcome.batch_note.take() {
+                    prompt = format!("{prompt}\n\n{note}");
+                }
+                if let Some(dropped) = jobs.dropped_note(id) {
+                    prompt.push_str(&format!(
+                        "\n\nThe reviewer left part of your change out on purpose. Do not bring \
+                         it back; make what was kept work without it. In short: {dropped}."
+                    ));
+                }
+                (prompt, rounds)
+            }
             Ok((Next::Ended(check), _)) => {
                 if check.state == GateState::Blocked {
                     outcome.reason = Some(blocked_reason(id, outcome.reason.as_deref(), &check));
@@ -772,22 +780,31 @@ pub fn revert_job(room: &Room, by: jobs::Reviewer, selector: &str) -> Result<Val
 }
 
 pub fn approve_review(room: &Room, selector: &str, receipt: &str, reason: &str) -> Result<Value> {
-    approve_review_by(room, jobs::Reviewer::Leader, selector, receipt, reason)
+    approve_review_by(room, jobs::Reviewer::Leader, selector, receipt, reason, &[])
 }
 
-/// As [`approve_review`], for the party `by`: `[merge] approver` may allow only the user.
+/// As [`approve_review`], for the party `by`: `[merge] approver` may allow only the user. `drop`
+/// names changes of the diff to leave out, by their [`Jobs::review_units`] ids.
 pub fn approve_review_by(
     room: &Room,
     by: jobs::Reviewer,
     selector: &str,
     receipt: &str,
     reason: &str,
+    drop: &[usize],
 ) -> Result<Value> {
     let jobs = Jobs::new(room);
-    let (id, pending, diff) = jobs.approve_review_by(room, by, selector, receipt, reason)?;
+    let (id, pending, diff) = jobs.approve_review_by(room, by, selector, receipt, reason, drop)?;
     let commit = pending.head.clone();
+    // Read before the merge: a fix round opens a new review.
+    let dropped = jobs.dropped_note(&id);
     let outcome = land(room, &jobs, &id, pending)?;
-    Ok(serde_json::json!({"id": id, "approved_commit": commit, "diff": diff, "merge": outcome}))
+    let mut result =
+        serde_json::json!({"id": id, "approved_commit": commit, "diff": diff, "merge": outcome});
+    if let Some(dropped) = dropped {
+        result["dropped"] = dropped.into();
+    }
+    Ok(result)
 }
 
 /// Merges a job whose approval [`Jobs::hand_off_approval`] recorded, in the runner it started
@@ -5509,6 +5526,57 @@ mod tests {
             fs::read_to_string(fx.project.join("seed"))?,
             "resolved change\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_approval_with_a_dropped_change_lands_the_rest_and_saves_the_whole() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[room]\nchairs = 1\n[merge]\nreview = 'leader'\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit seed and add a file",
+            |id| {
+                let worktree = Worktree::create(&fx.room, id)?;
+                commit(&worktree.path, "seed", "job change\n")?;
+                commit(&worktree.path, "extra", "extra\n")?;
+                let head = worktree.seal(id, &[])?;
+                jobs.enter_merge(id)?;
+                let pending = PendingMerge::new(worktree, head);
+                assert_eq!(fx.process(id, pending).state, MergeState::WaitingForReview);
+                Ok(id.to_owned())
+            },
+            |_| serde_json::json!({"text": "agent reply"}),
+        )?;
+        let shown = jobs.review_diff(&fx.room, &id)?;
+        let reviewed = shown["commit"].as_str().unwrap().to_owned();
+        let units = jobs.review_units(&fx.room, &id, &reviewed)?;
+        assert_eq!(units.len(), 2, "{units:?}");
+        assert_eq!(units[0].label(), "extra (whole: new file)");
+
+        let approved = approve_review_by(
+            &fx.room,
+            jobs::Reviewer::Leader,
+            &id,
+            shown["receipt"].as_str().unwrap(),
+            "Without the extra file",
+            &[1],
+        )?;
+        assert_eq!(
+            approved["merge"]["state"], "accepted_unverified",
+            "{approved}"
+        );
+        assert_ne!(approved["approved_commit"], reviewed.as_str());
+        assert!(approved["dropped"].as_str().unwrap().contains("extra"));
+        assert_eq!(
+            fs::read_to_string(fx.project.join("seed"))?,
+            "job change\n"
+        );
+        assert!(!fx.project.join("extra").exists());
+        let saved = format!("roomia/dropped/{id}-{}:extra", &reviewed[..12]);
+        assert_eq!(git(&fx.project, &["show", &saved])?.trim(), "extra");
         Ok(())
     }
 

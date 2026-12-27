@@ -15,6 +15,7 @@ use gpui::{
 use roomia_core::{
     jobs::{NextStep, ReviewState, Reviewer, Status},
     models::display_name,
+    workspace::hunks::send_back_note,
 };
 
 use super::{
@@ -25,7 +26,7 @@ use crate::state::{
     Details,
     job_read::{self, JobCommand, ReviewCommand},
     jobs::{
-        DiffLoad, Dot, Fold, JobDetail, LineKind, Loaded, Stage, TagKind, against_estimate,
+        DiffLoad, Dot, Fold, JobDetail, LineKind, Loaded, Marks, Stage, TagKind, against_estimate,
         cancellable, deviation_summary, done_and_left, duration, local_time, no_diff_reason,
         outcome_line, quota_line, result_label, short_time, verdict_line,
     },
@@ -181,7 +182,7 @@ impl RoomiaApp {
     fn jobs_diff_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let panel = self.job_panel(window, cx);
-        let diff = self.job_diff_pane(cx);
+        let diff = self.job_diff_pane(window, cx);
         div()
             .track_focus(&self.jobs_diff_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -199,7 +200,7 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn job_diff_pane(&self, cx: &mut Context<Self>) -> Div {
+    fn job_diff_pane(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -261,8 +262,8 @@ impl RoomiaApp {
             Some(DiffLoad::Ready(doc)) => uniform_list(
                 "job-diff",
                 doc.len(),
-                cx.processor(|this, range: Range<usize>, _window: &mut Window, _| {
-                    this.job_diff_rows(range)
+                cx.processor(|this, range: Range<usize>, _window: &mut Window, cx| {
+                    this.job_diff_rows(range, cx)
                 }),
             )
             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
@@ -293,40 +294,217 @@ impl RoomiaApp {
                     .line_height(px(s.text_small * 1.5))
                     .child(body),
             )
+            .children(self.job_line_note(window, cx))
     }
 
-    fn job_diff_rows(&self, range: Range<usize>) -> Vec<AnyElement> {
+    /// The diff's lines. For a waiting job, the first line of each change has its keep or drop
+    /// control after the text, and a click on a line of a hunk writes a note on it (#170).
+    fn job_diff_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(DiffLoad::Ready(doc)) = self.jobs.diff() else {
             return Vec::new();
         };
-        let s = &self.theme.sizes;
-        let c = &self.theme.colors;
+        let marks = self.jobs.open().and_then(|id| self.jobs.marks(id));
+        let editing = marks.and_then(Marks::editing).map(|(line, _)| line);
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
         range
-            .filter_map(|ix| doc.line(ix))
-            .map(|(line, kind)| {
+            .filter_map(|ix| doc.line(ix).map(|line| (ix, line)))
+            .map(|(ix, (line, kind))| {
+                let unit = doc.unit_at(ix);
+                let dropped =
+                    unit.is_some_and(|unit| marks.is_some_and(|marks| marks.is_dropped(unit.id)));
                 let color = match kind {
+                    _ if dropped => c.faint,
                     LineKind::File => c.text,
                     LineKind::Hunk => c.accent_2,
                     LineKind::Added => c.diff_added,
                     LineKind::Removed => c.diff_removed,
                     LineKind::Plain => c.muted,
                 };
+                let takes_note = unit.is_some()
+                    && matches!(kind, LineKind::Added | LineKind::Removed | LineKind::Plain);
+                let toggle = doc.unit_from(ix).map(|unit| {
+                    let id = unit.id;
+                    let label = match (dropped, unit.whole.is_some()) {
+                        (false, false) => text::drop_change(),
+                        (false, true) => text::drop_file(),
+                        (true, false) => text::keep_change(),
+                        (true, true) => text::keep_file(),
+                    };
+                    div()
+                        .id(ElementId::NamedInteger("job-diff-drop".into(), id as u64))
+                        .flex_none()
+                        .px(px(s.pad_small))
+                        .rounded(px(theme.radii.row))
+                        .bg(hsla(if dropped {
+                            c.warn.alpha(theme.opacity.pill_soft)
+                        } else {
+                            c.hover
+                        }))
+                        .text_color(hsla(if dropped { c.warn } else { c.text }))
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some((_, marks)) = this.jobs.marked_diff() {
+                                marks.toggle_drop(id);
+                                cx.notify();
+                            }
+                        }))
+                });
+                let noted = marks.is_some_and(|marks| marks.has_note(ix));
                 div()
+                    .id(ElementId::NamedInteger("job-diff-line".into(), ix as u64))
                     .h(px(s.text_small * 1.5))
                     .px(px(s.pad))
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
                     .whitespace_nowrap()
                     .text_color(hsla(color))
                     .when(kind == LineKind::File, |el| {
                         el.font_weight(FontWeight::SEMIBOLD)
                     })
-                    .child(if line.is_empty() {
+                    .when(takes_note, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(hsla(c.hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.note_job_line(ix, window, cx);
+                            }))
+                    })
+                    .when(editing == Some(ix), |el| el.bg(hsla(c.hover)))
+                    .child(div().flex_none().child(if line.is_empty() {
                         " ".to_owned()
                     } else {
                         line
+                    }))
+                    .children(toggle)
+                    .when(noted, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_color(hsla(c.accent_3))
+                                .child(text::noted()),
+                        )
                     })
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// A click on a line of a waiting job's diff: its note is typed under the diff.
+    fn note_job_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((doc, marks)) = self.jobs.marked_diff() else {
+            return;
+        };
+        if marks.edit(&doc, ix) {
+            self.jobs_line_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Under a waiting job's diff: how to write a note, or the line's note being typed.
+    fn job_line_note(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let Some(DiffLoad::Ready(doc)) = self.jobs.diff() else {
+            return None;
+        };
+        if doc.units.is_empty() {
+            return None;
+        }
+        let marks = self.jobs.marks(self.jobs.open()?)?;
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let footer = div()
+            .flex_none()
+            .h(px(s.button + s.pad))
+            .flex()
+            .items_center()
+            .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(s.text_small));
+        let Some((_, place)) = marks.editing() else {
+            return Some(
+                footer
+                    .text_color(hsla(c.faint))
+                    .child(text::line_note_hint()),
+            );
+        };
+        let focused = self.jobs_line_focus.is_focused(window);
+        let (before, after) = marks.input.split();
+        let empty = before.is_empty() && after.is_empty();
+        let shown = match (focused, empty) {
+            (true, _) => format!("{before}▏{after}"),
+            (false, true) => text::line_note_placeholder().to_owned(),
+            (false, false) => format!("{before}{after}"),
+        };
+        let input = div()
+            .id("job-line-note")
+            .track_focus(&self.jobs_line_focus)
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .px(px(s.pad_small))
+            .py(px(s.tiny))
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(if focused { c.accent } else { c.line }))
+            .cursor_text()
+            .text_color(hsla(if empty && !focused { c.faint } else { c.text }))
+            .child(shown)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.jobs_line_focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(
+                cx.listener(|this, event: &KeyDownEvent, _, cx| this.jobs_line_key(event, cx)),
+            );
+        Some(
+            footer
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(hsla(c.muted))
+                        .child(place),
+                )
+                .child(input),
+        )
+    }
+
+    /// Keys in the line note: Enter keeps it (an empty one removes it), Escape leaves it as it
+    /// was. Neither closes the diff.
+    fn jobs_line_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        if stroke.modifiers.control || stroke.modifiers.platform {
+            return;
+        }
+        let typed = line_input::typed(
+            stroke.key_char.as_deref(),
+            stroke.modifiers.control,
+            stroke.modifiers.platform,
+        );
+        let Some((_, marks)) = self.jobs.marked_diff() else {
+            return;
+        };
+        match marks.input.key(&stroke.key, typed) {
+            Outcome::Edited => {}
+            Outcome::Submit => {
+                marks.save_note();
+                self.focus_pending = true;
+            }
+            Outcome::Cancel => {
+                marks.cancel_note();
+                self.focus_pending = true;
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn job_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1006,17 +1184,32 @@ impl RoomiaApp {
 
         let typed = self.jobs.note.text().trim().to_owned();
         let typed = (!typed.is_empty()).then_some(typed);
+        // What was picked on the diff counts only while that diff is the one that was shown.
+        let marks = receipt.as_ref().and_then(|_| self.jobs.marks(id));
+        let dropped = marks.map(Marks::dropped).unwrap_or_default();
+        let all_dropped = marks.is_some_and(Marks::drops_everything);
+        let line_notes = marks.map(Marks::notes).unwrap_or_default();
         let why = if typed.is_none() {
-            Some(text::need_note())
+            Some(if line_notes.is_empty() {
+                text::need_note()
+            } else {
+                text::need_reason()
+            })
         } else {
             receipt.is_none().then(text::open_first)
         };
+        let dropped_count = dropped.len();
+        let note_count = line_notes.len();
         let approve = receipt
             .zip(typed.clone())
-            .filter(|_| idle)
-            .map(|(receipt, reason)| ReviewCommand::Approve { receipt, reason });
-        let send_back = typed
-            .clone()
+            .filter(|_| idle && !all_dropped)
+            .map(|(receipt, reason)| ReviewCommand::Approve {
+                receipt,
+                reason,
+                dropped,
+            });
+        let send_back = (typed.is_some() || !line_notes.is_empty())
+            .then(|| send_back_note(typed.as_deref().unwrap_or_default(), &line_notes))
             .filter(|_| idle)
             .map(|note| ReviewCommand::SendBack { note });
         let ask_leader = (idle && !review.asked_leader).then(|| ReviewCommand::AskLeader {
@@ -1076,6 +1269,28 @@ impl RoomiaApp {
             )))
             .when(review.asked_leader, |el| {
                 el.child(hint(text::sent_to_leader()))
+            })
+            // What the diff's picks do to these buttons, below them so they stay in place.
+            .when(dropped_count > 0, |el| {
+                let text: SharedString = if all_dropped {
+                    text::all_dropped().into()
+                } else {
+                    text::dropped_warning(dropped_count).into()
+                };
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(text),
+                )
+            })
+            .when(note_count > 0, |el| {
+                el.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(text::line_notes(note_count)),
+                )
             })
     }
 
@@ -1167,6 +1382,13 @@ impl RoomiaApp {
         let binary = self.roomia.clone();
         let visible_for = secs(self.settings.jobs.cancel_error_visible_s);
         let decides = !matches!(command, ReviewCommand::Mark { .. });
+        // These take what was picked on the diff with them.
+        let uses_marks = matches!(
+            command,
+            ReviewCommand::Approve { .. }
+                | ReviewCommand::SendBack { .. }
+                | ReviewCommand::Reject { .. }
+        );
         cx.spawn(async move |this, cx| {
             let (run_room, run_id) = (room.clone(), id.clone());
             let result = cx
@@ -1177,6 +1399,9 @@ impl RoomiaApp {
             let alive = this.update(cx, |app, cx| {
                 app.jobs
                     .finish_command(&id, result, Instant::now(), visible_for);
+                if !failed && uses_marks && app.shell.selected() == Some(room.as_path()) {
+                    app.jobs.clear_marks(&id);
+                }
                 if !failed
                     && decides
                     && app.shell.selected() == Some(room.as_path())
@@ -1573,6 +1798,64 @@ mod text {
             "jobs.review.need_note",
             "Approve, send back and reject need a reason or note.",
         )
+    }
+
+    pub fn need_reason() -> &'static str {
+        t(
+            "jobs.review.need_reason",
+            "Approve and reject need a reason; Send back can go with the line notes alone.",
+        )
+    }
+
+    pub fn all_dropped() -> &'static str {
+        t(
+            "jobs.review.all_dropped",
+            "Every change is dropped; reject the job instead.",
+        )
+    }
+
+    pub fn dropped_warning(count: usize) -> String {
+        t(
+            "jobs.review.dropped_warning",
+            "Approve leaves out {count} change(s), saved apart. What is kept may depend on them; the merge gate runs the tests.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+
+    pub fn line_notes(count: usize) -> String {
+        t(
+            "jobs.review.line_notes",
+            "Send back takes {count} line note(s) along.",
+        )
+        .replace("{count}", &count.to_string())
+    }
+
+    pub fn drop_change() -> &'static str {
+        t("jobs.diff.drop", "Drop")
+    }
+
+    pub fn keep_change() -> &'static str {
+        t("jobs.diff.keep", "Dropped: keep")
+    }
+
+    pub fn drop_file() -> &'static str {
+        t("jobs.diff.drop_file", "Drop whole file")
+    }
+
+    pub fn keep_file() -> &'static str {
+        t("jobs.diff.keep_file", "Dropped: keep whole file")
+    }
+
+    pub fn noted() -> &'static str {
+        t("jobs.diff.noted", "✎ note")
+    }
+
+    pub fn line_note_hint() -> &'static str {
+        t("jobs.diff.line_note_hint", "Click a line to write a note on it.")
+    }
+
+    pub fn line_note_placeholder() -> &'static str {
+        t("jobs.diff.line_note_placeholder", "Note on this line")
     }
 
     pub fn diff_title() -> &'static str {

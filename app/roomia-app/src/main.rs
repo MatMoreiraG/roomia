@@ -8,7 +8,8 @@
 //! profile. Room settings changes are
 //! logged in the room's `profile-changes.jsonl` as `user (app)`. It never writes the registry or
 //! job files. Its own state is one file, the room remembered for `startup.room = "last"`. The
-//! processes it starts are a room's leader, `roomia --room ROOM lead ACCOUNT` in a terminal, when
+//! processes it starts are itself (the window runs in a child that a waiting parent watches, see
+//! `crash::supervise`), a room's leader, `roomia --room ROOM lead ACCOUNT` in a terminal, when
 //! the user clicks Start, and the roomia commands behind Refresh and Cancel.
 
 mod crash;
@@ -220,6 +221,9 @@ fn main() -> ExitCode {
     if args.list_rooms {
         return list_rooms(args.all);
     }
+    // Only the window runs under a waiting parent. In the parent this never returns; keep it
+    // ahead of everything that starts a thread or prints.
+    crash::supervise();
 
     // The first hardware read happens here too; parsing is lenient, so warnings ride along
     // for the Performance page instead of refusing the file.

@@ -60,6 +60,17 @@
 "jobs.diff.title" = "Diff"
 "jobs.diff.reading" = "Lendo o diff..."
 "jobs.diff.empty" = "O diff está vazio."
+"jobs.diff.drop" = "Descartar"
+"jobs.diff.keep" = "Descartado: manter"
+"jobs.diff.drop_file" = "Descartar o arquivo inteiro"
+"jobs.diff.keep_file" = "Descartado: manter o arquivo inteiro"
+"jobs.diff.noted" = "✎ nota"
+"jobs.diff.line_note_hint" = "Clique em uma linha para escrever uma nota."
+"jobs.diff.line_note_placeholder" = "Nota nesta linha"
+"jobs.review.all_dropped" = "Todas as mudanças foram descartadas; em vez disso, rejeite a tarefa."
+"jobs.review.dropped_warning" = "Aprovar deixa {count} mudança(s) de fora, salvas à parte. O que fica pode depender delas; o merge gate roda os testes."
+"jobs.review.line_notes" = "Devolver leva junto {count} nota(s) de linha."
+"jobs.review.need_reason" = "Aprovar e rejeitar exigem um motivo; Devolver pode ir só com as notas de linha."
 
 # Sidebar
 "sidebar.select_folder" = "Selecionar pasta"

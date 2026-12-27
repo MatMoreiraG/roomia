@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -15,6 +15,7 @@ use roomia_core::{
     jobs::{Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
     models::display_name,
     view::{JobView, QuotaAttemptView, UsageChange},
+    workspace::hunks::{LineNote, Unit, line_anchor},
 };
 
 use super::{line_input::LineInput, merge::Diff, room::JobState};
@@ -218,9 +219,52 @@ pub struct DiffDoc {
     lines: Vec<(Range<usize>, LineKind)>,
     /// The longest line's position, which sets the width the list scrolls sideways.
     pub longest: usize,
+    /// The changes of a waiting job that can be kept or dropped (#170); none for another job.
+    pub units: Vec<Unit>,
 }
 
 impl DiffDoc {
+    /// This diff with the changes of it that can be dropped.
+    pub fn with_units(mut self, units: Vec<Unit>) -> Self {
+        self.units = units;
+        self
+    }
+
+    /// The change line `ix` belongs to.
+    pub fn unit_at(&self, ix: usize) -> Option<&Unit> {
+        self.units.iter().find(|unit| unit.covers(ix))
+    }
+
+    /// The change line `ix` is the first line of, where its keep or drop control goes.
+    pub fn unit_from(&self, ix: usize) -> Option<&Unit> {
+        self.units
+            .iter()
+            .find(|unit| unit.spans.first().is_some_and(|span| span.start == ix))
+    }
+
+    /// Line `ix` as it is in the diff, without its line end; empty past the last one.
+    fn raw(&self, ix: usize) -> &str {
+        self.lines
+            .get(ix)
+            .map_or("", |(range, _)| &self.text[range.clone()])
+    }
+
+    /// The file and line a note on line `ix` names, without the note's text.
+    pub fn place(&self, ix: usize) -> Option<LineNote> {
+        let anchor = line_anchor(|line| self.raw(line), ix)?;
+        let span = self
+            .unit_at(ix)?
+            .spans
+            .iter()
+            .find(|span| (span.start..span.end).contains(&ix))?;
+        Some(LineNote {
+            path: span.path.clone(),
+            line: anchor.line,
+            removed: anchor.removed,
+            text: String::new(),
+        })
+    }
+
     pub fn new(commit: String, receipt: String, text: String) -> Self {
         let mut lines = Vec::new();
         let (mut start, mut in_hunk) = (0, false);
@@ -254,6 +298,7 @@ impl DiffDoc {
             text,
             lines,
             longest,
+            units: Vec::new(),
         }
     }
 
@@ -277,6 +322,118 @@ impl DiffDoc {
             shown = shown.replace('\t', "    ");
         }
         Some((shown, *kind))
+    }
+}
+
+/// What the user picked on one commit of one job's diff: the changes to drop and the notes on
+/// its lines. It outlives the diff view, so closing it loses nothing.
+#[derive(Debug, Default)]
+pub struct Marks {
+    commit: String,
+    dropped: BTreeSet<usize>,
+    /// How many changes the diff has.
+    units: usize,
+    /// By line of the diff, so they are read in the diff's order.
+    notes: BTreeMap<usize, LineNote>,
+    /// The line whose note is being typed.
+    editing: Option<(usize, LineNote)>,
+    pub input: LineInput,
+}
+
+impl Marks {
+    fn of(doc: &DiffDoc) -> Self {
+        Self {
+            commit: doc.commit.clone(),
+            units: doc.units.len(),
+            ..Self::default()
+        }
+    }
+
+    /// The ids of the changes to drop, as an approval takes them.
+    pub fn dropped(&self) -> Vec<usize> {
+        self.dropped.iter().copied().collect()
+    }
+
+    pub fn is_dropped(&self, unit: usize) -> bool {
+        self.dropped.contains(&unit)
+    }
+
+    /// Nothing would land, so only a rejection makes sense.
+    pub fn drops_everything(&self) -> bool {
+        self.units > 0 && self.dropped.len() >= self.units
+    }
+
+    pub fn toggle_drop(&mut self, unit: usize) {
+        if !self.dropped.remove(&unit) {
+            self.dropped.insert(unit);
+        }
+    }
+
+    /// The line notes, in the diff's order, with the one being typed as it reads now, so what
+    /// is on screen is what gets sent.
+    pub fn notes(&self) -> Vec<LineNote> {
+        let mut notes = self.notes.clone();
+        if let Some((line, note)) = &self.editing {
+            let text = self.input.text().trim().to_owned();
+            if text.is_empty() {
+                notes.remove(line);
+            } else {
+                notes.insert(
+                    *line,
+                    LineNote {
+                        text,
+                        ..note.clone()
+                    },
+                );
+            }
+        }
+        notes.into_values().collect()
+    }
+
+    pub fn has_note(&self, line: usize) -> bool {
+        self.notes.contains_key(&line)
+    }
+
+    /// The line being written on and its `FILE:LINE`.
+    pub fn editing(&self) -> Option<(usize, String)> {
+        self.editing
+            .as_ref()
+            .map(|(line, note)| (*line, note.place()))
+    }
+
+    /// Opens the note of line `ix`, keeping what was typed on the line left behind. Returns
+    /// whether the line can take a note.
+    pub fn edit(&mut self, doc: &DiffDoc, ix: usize) -> bool {
+        let Some(place) = doc.place(ix) else {
+            return false;
+        };
+        if self.editing.as_ref().is_some_and(|(line, _)| *line == ix) {
+            return true;
+        }
+        self.save_note();
+        self.input = LineInput::new(self.notes.get(&ix).map_or("", |note| &note.text));
+        self.editing = Some((ix, place));
+        true
+    }
+
+    /// Keeps the typed note; an empty one removes the line's note.
+    pub fn save_note(&mut self) {
+        let Some((line, mut note)) = self.editing.take() else {
+            return;
+        };
+        note.text = self.input.text().trim().to_owned();
+        if note.text.is_empty() {
+            self.notes.remove(&line);
+        } else {
+            self.notes.insert(line, note);
+        }
+        self.input = LineInput::default();
+    }
+
+    /// Leaves the line's note as it was.
+    pub fn cancel_note(&mut self) {
+        self.editing = None;
+        self.input = LineInput::default();
     }
 }
 
@@ -740,6 +897,8 @@ pub struct JobsTab {
     shown: HashMap<String, Shown>,
     /// The reason or note typed for approve, send back and reject, for the open job.
     pub note: LineInput,
+    /// The dropped changes and line notes of each job's diff, by job id (#170).
+    marks: HashMap<String, Marks>,
     /// The collapsed parts of the open report that were expanded.
     expanded: Vec<Fold>,
 }
@@ -822,6 +981,11 @@ impl JobsTab {
                     status: self.status_of(id),
                 };
                 self.shown.insert(id.to_owned(), shown);
+                // What was picked names lines and changes of one commit only.
+                let marks = self.marks.entry(id.to_owned()).or_default();
+                if marks.commit != doc.commit || marks.units != doc.units.len() {
+                    *marks = Marks::of(&doc);
+                }
                 DiffLoad::Ready(Arc::new(doc))
             }
             Err(error) => DiffLoad::Failed(error),
@@ -838,6 +1002,26 @@ impl JobsTab {
     /// The receipt of the diff of `id` that was on screen.
     pub fn receipt(&self, id: &str) -> Option<&str> {
         self.shown.get(id).map(|shown| shown.receipt.as_str())
+    }
+
+    /// What was picked on the diff of `id`.
+    pub fn marks(&self, id: &str) -> Option<&Marks> {
+        self.marks.get(id)
+    }
+
+    /// The diff on screen, once read, and what was picked on it.
+    pub fn marked_diff(&mut self) -> Option<(Arc<DiffDoc>, &mut Marks)> {
+        let id = self.open.as_deref()?;
+        let doc = match &self.diff {
+            Some((diff, DiffLoad::Ready(doc))) if diff == id => doc.clone(),
+            _ => return None,
+        };
+        Some((doc, self.marks.get_mut(id)?))
+    }
+
+    /// Forgets what was picked, after a decision used it.
+    pub fn clear_marks(&mut self, id: &str) {
+        self.marks.remove(id);
     }
 
     pub fn open(&self) -> Option<&str> {
@@ -959,7 +1143,7 @@ impl JobsTab {
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
-    use roomia_core::adapter::Effort;
+    use roomia_core::{adapter::Effort, workspace::hunks::Span};
 
     use super::*;
 
@@ -1395,6 +1579,79 @@ mod tests {
         };
         tab.set_rows(room, rows(vec![running]));
         assert_eq!(tab.receipt("a1"), None);
+    }
+
+    #[test]
+    fn dropped_changes_and_line_notes_stay_with_the_commit_they_were_picked_on() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(
+            room,
+            rows(vec![JobRow::from_view(&view("a1", Status::Review, None))]),
+        );
+        tab.toggle("a1");
+        let unit = |id, start, end| Unit {
+            id,
+            header: Some("@@".into()),
+            whole: None,
+            spans: vec![Span {
+                path: "x".into(),
+                start,
+                end,
+            }],
+        };
+        let doc = |commit: &str| {
+            let text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n\
+                        @@ -9 +9 @@\n-nine\n+9\n";
+            Ok(DiffDoc::new(commit.into(), "r1".into(), text.into())
+                .with_units(vec![unit(1, 3, 6), unit(2, 6, 9)]))
+        };
+        tab.open_diff();
+        assert!(tab.set_diff(room, "a1", doc("c1")));
+
+        let (diff, marks) = tab.marked_diff().unwrap();
+        assert_eq!(diff.unit_from(6).map(|unit| unit.id), Some(2));
+        assert_eq!(diff.unit_from(4), None);
+        // A header line takes no note.
+        assert!(!marks.edit(&diff, 3));
+        assert!(marks.edit(&diff, 5));
+        assert_eq!(marks.editing(), Some((5, "x:1".into())));
+        marks.input = LineInput::new(" keep the old name ");
+        // Moving to another line keeps what was typed.
+        assert!(marks.edit(&diff, 7));
+        assert!(marks.has_note(5));
+        // The line being typed counts as it reads now.
+        marks.input = LineInput::new("why?");
+        assert_eq!(marks.notes().len(), 2);
+        marks.cancel_note();
+        assert_eq!(marks.notes().len(), 1);
+        assert_eq!(marks.notes()[0].text, "keep the old name");
+        marks.toggle_drop(2);
+        assert_eq!(marks.dropped(), [2]);
+        assert!(!marks.drops_everything());
+        marks.toggle_drop(1);
+        assert!(marks.drops_everything());
+        marks.toggle_drop(1);
+
+        // The same commit shown again keeps them.
+        assert!(tab.close_diff());
+        tab.open_diff();
+        assert!(tab.set_diff(room, "a1", doc("c1")));
+        assert_eq!(tab.marks("a1").unwrap().dropped(), [2]);
+        assert_eq!(tab.marks("a1").unwrap().notes().len(), 1);
+        // An emptied note goes away.
+        let (diff, marks) = tab.marked_diff().unwrap();
+        assert!(marks.edit(&diff, 5));
+        marks.input = LineInput::default();
+        marks.save_note();
+        assert!(marks.notes().is_empty());
+
+        // Another commit starts clean: its lines and changes are others.
+        assert!(tab.set_diff(room, "a1", doc("c2")));
+        assert_eq!(tab.marks("a1").unwrap().dropped(), Vec::<usize>::new());
+        tab.clear_marks("a1");
+        assert!(tab.marks("a1").is_none());
     }
 
     #[test]

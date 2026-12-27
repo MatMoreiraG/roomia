@@ -177,6 +177,10 @@ struct ReviewRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt: Option<String>,
     verdict: Option<ReviewVerdict>,
+    /// The approval left changes out (#170): which, and where the whole work is saved. `commit`
+    /// is then the commit built with the kept ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped: Option<String>,
     #[serde(flatten)]
     followup: reviewed::Followup,
 }
@@ -6678,7 +6682,12 @@ impl Jobs {
             if review.commit == pending.head {
                 return Ok(None);
             }
-            if mode == ReviewMode::Leader && job.fix_head.as_ref() == Some(&pending.head) {
+            // After a partial approval a fix round could bring the dropped work back inside
+            // the declaration, so its commit is always reviewed.
+            if mode == ReviewMode::Leader
+                && review.dropped.is_none()
+                && job.fix_head.as_ref() == Some(&pending.head)
+            {
                 let changed = worktree.paths_between(&review.commit, &pending.head)?;
                 let mut outside = worktree.undeclared(&job.paths, changed);
                 outside.extend(worktree.left_out_files(&job.paths)?);
@@ -7013,6 +7022,7 @@ impl Jobs {
             requested: now,
             receipt: None,
             verdict: None,
+            dropped: None,
             followup: Default::default(),
         });
         job.marks.keep(&pending.head);
@@ -7065,6 +7075,26 @@ impl Jobs {
         Ok(result)
     }
 
+    /// The changes of the diff in review that can be dropped from it or take a line note (#170).
+    /// `commit` is the one the diff showed; another one in review by now is an error.
+    pub fn review_units(
+        &self,
+        room: &Room,
+        selector: &str,
+        commit: &str,
+    ) -> Result<Vec<crate::workspace::hunks::Unit>> {
+        let _lock = self.lock()?;
+        let job = self.review_job(selector)?;
+        let review = job.reviews.last().context("missing review request")?;
+        ensure!(review.commit == commit, "job commit changed. {REVIEW_HINT}");
+        crate::workspace::Worktree::load(room, &job.id)?.units(&review.base, commit)
+    }
+
+    /// What the last approval of the job left out, when it left anything out.
+    pub(crate) fn dropped_note(&self, id: &str) -> Option<String> {
+        self.read(id).ok()?.reviews.pop()?.dropped
+    }
+
     /// Records the leader's approval for a merge this process runs.
     #[cfg(test)]
     pub(crate) fn approve_review(
@@ -7074,10 +7104,11 @@ impl Jobs {
         receipt: &str,
         reason: &str,
     ) -> Result<(String, PendingMerge, String)> {
-        self.approve_review_by(room, Reviewer::Leader, selector, receipt, reason)
+        self.approve_review_by(room, Reviewer::Leader, selector, receipt, reason, &[])
     }
 
-    /// Records the approval of `by` for a merge this process runs.
+    /// Records the approval of `by` for a merge this process runs. `drop` names the changes of
+    /// the diff to leave out, by their [`Jobs::review_units`] ids.
     pub(crate) fn approve_review_by(
         &self,
         room: &Room,
@@ -7085,10 +7116,11 @@ impl Jobs {
         selector: &str,
         receipt: &str,
         reason: &str,
+        drop: &[usize],
     ) -> Result<(String, PendingMerge, String)> {
         let _lock = self.lock()?;
         let (job, pending, diff) =
-            self.record_approval(room, by, selector, receipt, reason, |job, pending| {
+            self.record_approval(room, by, selector, receipt, reason, drop, |job, pending| {
                 job.pid = process::id();
                 job.leader_call = Some(this_process());
                 let review = job.reviews.last().context("missing review request")?;
@@ -7106,11 +7138,13 @@ impl Jobs {
         receipt: &str,
         reason: &str,
     ) -> Result<Value> {
-        self.hand_off_approval_by(room, Reviewer::Leader, selector, receipt, reason, None)
+        self.hand_off_approval_by(room, Reviewer::Leader, selector, receipt, reason, &[], None)
     }
 
-    /// As [`Jobs::hand_off_approval`], for the party `by`. A caller that is not roomia itself
-    /// (the app) names the `roomia` program to run as `program`.
+    /// As [`Jobs::hand_off_approval`], for the party `by`, leaving out the changes `drop` (ids
+    /// of [`Jobs::review_units`]). A caller that is not roomia itself (the app) names the
+    /// `roomia` program to run as `program`.
+    #[allow(clippy::too_many_arguments)]
     pub fn hand_off_approval_by(
         &self,
         room: &Room,
@@ -7118,13 +7152,14 @@ impl Jobs {
         selector: &str,
         receipt: &str,
         reason: &str,
+        drop: &[usize],
         program: Option<&Path>,
     ) -> Result<Value> {
         let _lock = self.lock()?;
         // Dropped before the jobs lock on any error, so an unrecorded runner never starts work.
         let mut runner = None;
         let (job, pending, ()) =
-            self.record_approval(room, by, selector, receipt, reason, |job, _| {
+            self.record_approval(room, by, selector, receipt, reason, drop, |job, _| {
                 let spawned = self.spawn_review_runner(room, &job.id, program)?;
                 job.pid = runner.insert(spawned).id();
                 // Nobody waits for this merge, so its end must reach the leader as a notice.
@@ -7135,18 +7170,27 @@ impl Jobs {
         if let Some(runner) = runner {
             runner.release();
         }
-        Ok(json!({
+        let mut result = json!({
             "id": job.id,
             "status": job.status,
             "phase": job.phase(),
             "approved_commit": pending.head,
             "next": "The merge runs in the background. A notice follows when it lands or stops; job_status shows its progress.",
-        }))
+        });
+        if let Some(note) = job
+            .reviews
+            .last()
+            .and_then(|review| review.dropped.as_deref())
+        {
+            result["dropped"] = note.into();
+        }
+        Ok(result)
     }
 
     /// Checks the receipt and records the approval. Once every check has passed, `assign` sets
     /// the `pid` of the process that will merge and returns what its caller needs; an error there
     /// records nothing. The caller holds the jobs lock.
+    #[allow(clippy::too_many_arguments)]
     fn record_approval<T>(
         &self,
         room: &Room,
@@ -7154,6 +7198,7 @@ impl Jobs {
         selector: &str,
         receipt: &str,
         reason: &str,
+        drop: &[usize],
         assign: impl FnOnce(&mut Job, &PendingMerge) -> Result<T>,
     ) -> Result<(Job, PendingMerge, T)> {
         ensure!(
@@ -7162,13 +7207,24 @@ impl Jobs {
         );
         let verdict = review_verdict(ReviewAction::Approved, reason)?;
         let mut job = self.review_job(selector)?;
-        let (pending, changed) = self.review_checkout(room, &mut job)?;
+        let (mut pending, changed) = self.review_checkout(room, &mut job)?;
         ensure!(!changed, "job commit changed. {REVIEW_HINT}");
         let review = job.reviews.last_mut().context("missing review request")?;
         ensure!(
             review.receipt.as_deref() == Some(receipt),
             "supply the receipt from the current diff. {REVIEW_HINT}"
         );
+        // With changes left out, another commit is approved: built now, and the checkout moves
+        // to it only once nothing else can refuse the approval.
+        let mut partial = None;
+        if !drop.is_empty() {
+            let ids: std::collections::BTreeSet<usize> = drop.iter().copied().collect();
+            let (kept, names) = pending
+                .worktree
+                .commit_without(&review.base, &pending.head, &ids)?;
+            review.commit.clone_from(&kept);
+            partial = Some((std::mem::replace(&mut pending.head, kept), names));
+        }
         let approved_at = verdict.at;
         review.receipt = None;
         review.verdict = Some(verdict);
@@ -7176,6 +7232,21 @@ impl Jobs {
         job.marks.set(by, &review.commit, approved_at);
         start_approved_merge(&mut job, approved_at);
         let assigned = assign(&mut job, &pending)?;
+        if let Some((whole, names)) = partial {
+            let worktree = &pending.worktree;
+            let (branch, patch) = worktree.save_dropped(room, &whole, &pending.head)?;
+            worktree.take_commit(&whole, &pending.head)?;
+            let count = names.len();
+            let note = format!(
+                "the approval dropped {count} change(s): {}. The whole work is on branch \
+                 {branch}; the dropped part alone is in {}",
+                first_few(names.into_iter(), count),
+                patch.display()
+            );
+            job.warnings.push(note.clone());
+            let review = job.reviews.last_mut().context("missing review request")?;
+            review.dropped = Some(note);
+        }
         job.stamp_process();
         job.seen_at = None;
         job.yield_chair();
@@ -9558,6 +9629,7 @@ mod tests {
             requested: Utc::now(),
             receipt: None,
             verdict: Some(verdict),
+            dropped: None,
             followup: Default::default(),
         });
         jobs.save(&job)?;
@@ -10925,6 +10997,7 @@ mod tests {
                 at: Utc::now(),
                 log_offset: None,
             }),
+            dropped: None,
             followup: Default::default(),
         });
         assert!(!refused.holds_merge_chair());
@@ -12547,6 +12620,7 @@ mod tests {
             requested: Utc::now() - chrono::TimeDelta::minutes(1),
             receipt: None,
             verdict: Some(review_verdict(action, "tighten it")?),
+            dropped: None,
             followup: Default::default(),
         });
         jobs.save(&job)

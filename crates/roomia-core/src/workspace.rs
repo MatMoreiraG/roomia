@@ -24,6 +24,7 @@ use crate::{
 };
 
 pub mod build_cache;
+pub mod hunks;
 #[cfg(any(
     windows,
     target_os = "macos",

@@ -11,7 +11,8 @@ The app shows a warning while the volume of that folder has less than 10 GiB fre
 | `crashes/<timestamp>-stale.md` | Written at the next start when the previous run left its marker behind (killed, power loss, fatal signal). |
 | `crashes/<timestamp>-signal.md` | Written by the signal handler for SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTERM, SIGHUP, SIGINT and SIGQUIT: signal, si_code, sender pid and uid, sender name, fault address and a copy of the heartbeat. |
 | `crashes/<timestamp>-exit.md` | Written by the atexit hook when `exit()` runs without a clean finish: backtrace and the report fields. |
-| `app-run.json` | Run marker (pid, start time, version, boot_id, signal report path, exit report path). Removed on a clean exit. |
+| `crashes/<timestamp>-end.md` | Written by the waiting parent when the app ends with a signal or a non-zero exit code: how it ended and the last 8 KiB of stderr. |
+| `app-run.json` | Run marker (pid, start time, version, boot_id, signal report path, exit report path, and the end report path once written). Removed on a clean exit. |
 | `app-heartbeat.json` | Rewritten every 5 s with RSS, uptime, system-wide CPU (`cpu_pct`), app and child CPU, allocator statistics, free disk space of the crash folder's volume (`disk_free_kib`), load average, AC, battery, NVIDIA runtime_status, last frame, last tick, last event and the last events. |
 | `app.log`, `app.log.1` | stderr of the app; rotated at 5 MB. |
 
@@ -26,6 +27,18 @@ default action and raises the signal again, so the exit status is what the sende
 - On glibc builds, `mallinfo2` reports allocator statistics in bytes. `arena` is memory obtained
   outside `mmap`, `hblkhd` is memory in mapped allocations, `uordblks` is memory in use and
   `fordblks` is free memory held by the allocator.
+
+## The waiting parent
+
+`roomia-app` starts itself once more and runs the window in that child, so two `roomia-app`
+processes show. The parent only copies stderr through and waits; it records the end even after
+SIGKILL, then exits with the child's code (128 + the signal for a signal). It passes SIGHUP and
+SIGTERM on to the child and ignores SIGINT and SIGQUIT, which a terminal sends to both.
+
+It records nothing when it dies with the child (a session or cgroup teardown that kills both, a
+power loss); the `-stale.md` report still covers that. Killing only the parent with SIGKILL
+leaves the app running and unwatched. Text written to stderr in the instant before death may be
+missing from the tail.
 
 ## Memory history
 
@@ -85,7 +98,9 @@ The `-stale.md` file has:
 - When found, and the old run's pid, start time and version.
 - The last heartbeat, and whether the machine booted again since that run.
 - The old run's exit report path when it exists.
-- A Likely cause section: the signal, exit report, reboot or SIGKILL, and a hung UI thread.
+- How it ended and the end report path, when the waiting parent wrote one.
+- A Likely cause section: the signal, exit report, reboot, recorded ending or SIGKILL, and a
+  hung UI thread.
 - The parsed heartbeat, then its last 40 events.
 - The old run's signal report when it wrote one.
 
@@ -115,5 +130,7 @@ Each command has a 3 s timeout and keeps at most 200 lines. Startup does not wai
   available there.
 - Its alternate stack covers the main thread only; a stack overflow on another thread may leave no
   file (the next start still writes a `-stale.md` report).
-- A kill with SIGKILL or a power loss gives only the `-stale.md` report with the last heartbeat
-  (up to 5 s old). Its journal commands run in the background and may add lines a few seconds later.
+- A kill with SIGKILL gives the `-end.md` report and, at the next start, the `-stale.md` report
+  with the last heartbeat (up to 5 s old). A power loss gives only the latter. Its journal
+  commands run in the background and may add lines a few seconds later.
+- The stderr tail can hold paths and names: clean it like the rest before sharing.

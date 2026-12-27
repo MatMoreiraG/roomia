@@ -81,21 +81,38 @@ pub fn answer_unanswered(binary: Result<PathBuf, String>, path: &Path) {
 /// receipt, so this is only for "Open diff".
 pub fn diff(path: &Path, id: &str) -> Result<DiffDoc, String> {
     let room = Room::open(path).map_err(|error| format!("{error:#}"))?;
-    let mut shown = Jobs::new(&room)
-        .show_diff(&room, &format!("id {id}"))
+    let jobs = Jobs::new(&room);
+    let selector = format!("id {id}");
+    let mut shown = jobs
+        .show_diff(&room, &selector)
         .map_err(|error| format!("{error:#}"))?;
+    let waiting = shown["waiting"] == true;
     let mut take = |key: &str| match shown[key].take() {
         serde_json::Value::String(text) => text,
         _ => String::new(),
     };
-    Ok(DiffDoc::new(take("commit"), take("receipt"), take("diff")))
+    let (commit, receipt, text) = (take("commit"), take("receipt"), take("diff"));
+    // Only a waiting job's changes can be picked. A diff they cannot be read for is still shown,
+    // and is then approved or rejected whole.
+    let units = if waiting {
+        jobs.review_units(&room, &selector, &commit)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(DiffDoc::new(commit, receipt, text).with_units(units))
 }
 
 /// What the user does to a job from the Jobs tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewCommand {
     Mark { receipt: String },
-    Approve { receipt: String, reason: String },
+    /// `dropped` names the changes of the diff to leave out.
+    Approve {
+        receipt: String,
+        reason: String,
+        dropped: Vec<usize>,
+    },
     SendBack { note: String },
     Reject { reason: String },
     AskLeader { reason: String },
@@ -122,12 +139,17 @@ pub fn review(
         ReviewCommand::Mark { receipt } => {
             jobs.mark_reviewed(&room, &selector, Reviewer::User, &receipt)
         }
-        ReviewCommand::Approve { receipt, reason } => jobs.hand_off_approval_by(
+        ReviewCommand::Approve {
+            receipt,
+            reason,
+            dropped,
+        } => jobs.hand_off_approval_by(
             &room,
             Reviewer::User,
             &selector,
             &receipt,
             &reason,
+            &dropped,
             Some(&program()?),
         ),
         ReviewCommand::SendBack { note } => {
