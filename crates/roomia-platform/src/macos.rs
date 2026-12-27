@@ -5,6 +5,8 @@ use std::{
     io,
     mem::{MaybeUninit, size_of},
     os::unix::ffi::OsStringExt,
+    sync::OnceLock,
+    time::Duration,
 };
 
 use crate::process::{ProcInfo, Terminal};
@@ -214,6 +216,85 @@ pub(crate) fn list() -> Vec<ProcInfo> {
             })
         })
         .collect()
+}
+
+/// CPU time and resident memory of this process, the free memory and the load average.
+pub(crate) fn load() -> crate::load::Load {
+    crate::load::Load {
+        cpu_time: cpu_time(),
+        rss_bytes: resident_bytes(),
+        available_bytes: available_bytes(),
+        load_average: load_average(),
+    }
+}
+
+fn cpu_time() -> Option<Duration> {
+    let mut usage = MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: the out pointer is a live rusage.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: getrusage filled the struct when it returns 0.
+    let usage = unsafe { usage.assume_init() };
+    let span = |time: libc::timeval| {
+        Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+    };
+    Some(span(usage.ru_utime) + span(usage.ru_stime))
+}
+
+fn resident_bytes() -> Option<u64> {
+    let pid = i32::try_from(std::process::id()).ok()?;
+    let mut info = MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let size = size_of::<libc::proc_taskinfo>() as i32;
+    // SAFETY: the buffer is a live proc_taskinfo of `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    // SAFETY: proc_pidinfo filled the whole struct when it reports its full size.
+    (written == size).then(|| unsafe { info.assume_init() }.pti_resident_size)
+}
+
+/// Free and inactive pages: what the system can hand out without swapping.
+// libc points at the `mach2` crate for `mach_host_self`; it is not a dependency here.
+#[allow(deprecated)]
+fn available_bytes() -> Option<u64> {
+    // Each `mach_host_self` call adds a reference to the port, so ask once.
+    static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
+    // SAFETY: mach_host_self has no preconditions.
+    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+    let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: the buffer is a live vm_statistics64 and `count` is its size in integers.
+    let result = unsafe {
+        libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            stats.as_mut_ptr().cast(),
+            &mut count,
+        )
+    };
+    if result != libc::KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: the struct was zeroed, which is valid, and the call succeeded.
+    let stats = unsafe { stats.assume_init() };
+    let pages = u64::from(stats.free_count) + u64::from(stats.inactive_count);
+    // SAFETY: sysconf has no preconditions.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    pages.checked_mul(u64::try_from(page_size).ok()?)
+}
+
+fn load_average() -> Option<f32> {
+    let mut load = [0.0f64; 1];
+    // SAFETY: the buffer holds the one value asked for.
+    let read = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
+    (read == 1).then_some(load[0] as f32)
 }
 
 #[cfg(test)]
