@@ -1897,7 +1897,8 @@ fn scripted_conversation() -> Result<()> {
         .iter()
         .find(|tool| tool["name"] == "call_agent")
         .unwrap();
-    assert_eq!(call["inputSchema"]["required"], json!(["task"]));
+    // `task` or `goal`, which the call checks itself.
+    assert_eq!(call["inputSchema"]["required"], json!([]));
     assert!(call["inputSchema"].get("then").is_none());
     assert!(
         call["inputSchema"]["properties"]
@@ -5858,6 +5859,69 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
         assert_eq!(prompt.contains(report), expect_report, "{args}: {prompt}");
         assert_eq!(prompt.contains(footer), !expect_report, "{args}: {prompt}");
     }
+    Ok(())
+}
+
+/// The optional fields only add their own text: a call without them, or with blank ones, sends
+/// the prompt it always did. No vault, so earlier jobs add no pointers between the calls.
+#[test]
+fn call_agent_optional_fields_extend_the_task_and_nothing_else() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\n",
+    )?;
+    let last_prompt = dir.path().join("last-prompt");
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+for prompt do :; done
+printf '%s' "$prompt" > '{}'
+echo '{{"type":"thread.started","thread_id":"fixture"}}'
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+"#,
+            last_prompt.display()
+        ),
+    )?;
+    roomia_core::make_test_program(&fake)?;
+    let prompt_of = |args: Value| -> Result<String> {
+        let mut call = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex"});
+        call.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let reply = transcript(&room, dir.path(), &[tool(1, "call_agent", call)], false)?;
+        assert_eq!(data(&reply[0])["text"], "done");
+        Ok(fs::read_to_string(&last_prompt)?)
+    };
+    let plain = prompt_of(json!({"task": "Answer"}))?;
+    let blank = prompt_of(json!({"task": "Answer", "goal": "", "decided": []}))?;
+    assert_eq!(blank.as_bytes(), plain.as_bytes());
+    assert!(!plain.contains("Goal:"), "{plain}");
+    let full = prompt_of(json!({
+        "task": "Answer", "goal": "Be brief", "decided": ["No tables"],
+        "limits": "Read nothing", "where": "No file", "done": "One line"
+    }))?;
+    let added = "Answer\n\nGoal: Be brief\nDecided:\n- No tables\nLimits: Read nothing\n\
+                 Where: No file\nDone when: One line";
+    assert!(full.contains(added), "{full}");
+    let goal_only = prompt_of(json!({"goal": "Be brief"}))?;
+    assert!(goal_only.contains("Goal: Be brief"), "{goal_only}");
+    let neither = transcript(
+        &room,
+        dir.path(),
+        &[tool(
+            1,
+            "call_agent",
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","done":"One line"}),
+        )],
+        false,
+    )?;
+    assert!(content(&neither[0]).contains("call_agent needs a task or a goal"));
     Ok(())
 }
 

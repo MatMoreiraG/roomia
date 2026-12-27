@@ -1,5 +1,6 @@
 use roomia_platform::fs::FileLock as _;
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
@@ -459,6 +460,9 @@ pub(crate) struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chair_freed: Option<DateTime<Utc>>,
     task: String,
+    /// The optional fields the call gave, kept apart from the text `task` carries them in.
+    #[serde(default, skip_serializing_if = "Brief::is_empty")]
+    brief: Brief,
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
     status: Status,
@@ -2066,8 +2070,75 @@ pub(crate) struct JobSnapshot {
     pub merges: crate::merge_queue::MergeRecords,
 }
 
+/// The optional fields of a call, beside or instead of its free-text task. Each holds only what
+/// the caller wrote: an absent one means "none supplied", never "none exist".
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Brief {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// What is already decided, rejected alternatives included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decided: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<String>,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<String>,
+}
+
+impl Brief {
+    /// Whether the call supplied a goal that says something.
+    pub fn has_goal(&self) -> bool {
+        supplied(&self.goal).is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sections().is_empty()
+    }
+
+    /// The task the agent gets: the free text as written, then one section per supplied field.
+    /// With no field supplied it is the free text, byte for byte.
+    pub fn prompt<'a>(&self, task: &'a str) -> Cow<'a, str> {
+        let sections = self.sections();
+        if sections.is_empty() {
+            Cow::Borrowed(task)
+        } else if task.is_empty() {
+            Cow::Owned(sections.join("\n"))
+        } else {
+            Cow::Owned(format!("{task}\n\n{}", sections.join("\n")))
+        }
+    }
+
+    fn sections(&self) -> Vec<String> {
+        let decided: String = self
+            .decided
+            .iter()
+            .filter(|item| !item.trim().is_empty())
+            .map(|item| format!("\n- {item}"))
+            .collect();
+        [
+            supplied(&self.goal).map(|text| format!("Goal: {text}")),
+            (!decided.is_empty()).then(|| format!("Decided:{decided}")),
+            supplied(&self.limits).map(|text| format!("Limits: {text}")),
+            supplied(&self.location).map(|text| format!("Where: {text}")),
+            supplied(&self.done).map(|text| format!("Done when: {text}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+/// A blank field counts as not supplied.
+fn supplied(field: &Option<String>) -> Option<&str> {
+    field.as_deref().filter(|text| !text.trim().is_empty())
+}
+
 #[derive(Default)]
 pub struct Submission {
+    /// The call's optional fields; the task already carries their text.
+    pub brief: Brief,
     pub plan_task: Option<TaskRef>,
     pub outside_plan_reason: Option<String>,
     pub model_reason: Option<String>,
@@ -3822,6 +3893,7 @@ impl Jobs {
             dismissed: None,
             chair_freed: None,
             task: task.into(),
+            brief: Brief::default(),
             started,
             finished: None,
             status: Status::Handoff,
@@ -3977,6 +4049,7 @@ impl Jobs {
     }
 
     fn apply_submission(job: &mut Job, submission: Submission, link: Option<&PlanLink>) {
+        job.brief = submission.brief;
         job.paths = submission.paths;
         job.access = submission.access;
         job.decision = submission.decision;
@@ -9519,6 +9592,32 @@ mod tests {
             Some(0x0123_4567_89ab_4def)
         );
         assert_eq!(parse_boot(""), None);
+    }
+
+    #[test]
+    fn a_brief_adds_only_what_the_call_supplied() {
+        let task = "  Fix it.\nKeep the spacing.  \n";
+        assert_eq!(Brief::default().prompt(task).as_bytes(), task.as_bytes());
+        let blank = Brief {
+            goal: Some(" ".into()),
+            decided: vec![String::new()],
+            done: Some("\n".into()),
+            ..Brief::default()
+        };
+        assert!(blank.is_empty() && !blank.has_goal());
+        assert_eq!(blank.prompt(task).as_bytes(), task.as_bytes());
+
+        let brief = Brief {
+            goal: Some("Cap the gates".into()),
+            decided: vec!["Default 2".into(), "Rejected: a file lock".into()],
+            limits: Some("No new files".into()),
+            location: Some("merge_queue.rs".into()),
+            done: Some("Zero is refused".into()),
+        };
+        let sections = "Goal: Cap the gates\nDecided:\n- Default 2\n- Rejected: a file lock\n\
+                        Limits: No new files\nWhere: merge_queue.rs\nDone when: Zero is refused";
+        assert_eq!(brief.prompt(""), sections);
+        assert_eq!(brief.prompt("Free text"), format!("Free text\n\n{sections}"));
     }
 
     #[test]
