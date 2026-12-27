@@ -661,7 +661,7 @@
 "room_actions.preset_remove_all" = "Remove the room and its data"
 "room_actions.preset_reset" = "Reset the room"
 "room_actions.removed_partial" = "Removed {names}. {error}"
-"room_actions.rename_linux_only" = "Renaming a room needs Linux with GNU libc."
+"room_actions.rename_linux_only" = "Renaming a room needs Windows, macOS or Linux with GNU libc."
 "room_actions.room_folder_changed" = "Room folder changed at {path}."
 "room_actions.room_holds_project" = "The room folder {path} holds the project, so Roomia deletes nothing in it."
 "room_actions.room_inside_project" = "The room folder {path} is inside the project outside .roomia."
