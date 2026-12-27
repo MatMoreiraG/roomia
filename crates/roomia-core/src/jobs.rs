@@ -1053,6 +1053,7 @@ impl Job {
             dismissed: None,
             chair_freed: None,
             task: task.into(),
+            brief: Brief::default(),
             started: now,
             finished: None,
             status: Status::Running,

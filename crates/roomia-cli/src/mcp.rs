@@ -1868,7 +1868,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
         name.unwrap_or("auto"),
         task,
         calls::Options {
-            brief: brief.clone(),
+            brief,
             approval_prompt: (!connection.called_agent).then_some(&prompt),
             approvals: Default::default(),
             model,
