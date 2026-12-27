@@ -911,7 +911,12 @@ mod tests {
         let reason = refused.unwrap_err();
         assert!(reason.contains("1 older job gates"), "{reason}");
         assert!(queued.starts_with("4096 "), "{queued}");
-        assert!(queued.ends_with(" 100\n"), "{queued}");
+        // The arrival stays the fourth field, where older versions read it; the boot follows.
+        let fields: Vec<&str> = queued.split_whitespace().collect();
+        let boot = current_boot().map(|boot| format!("{BOOT_FIELD}{boot}"));
+        assert_eq!(fields.get(3), Some(&"100"), "{queued}");
+        assert_eq!(fields.get(4).copied(), boot.as_deref(), "{queued}");
+        assert!(fields.len() <= 5 && queued.ends_with('\n'), "{queued}");
         assert!(admitted.is_ok());
         assert!(!own.exists());
         assert!(mark.exists());
