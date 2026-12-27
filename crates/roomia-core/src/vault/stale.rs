@@ -277,36 +277,48 @@ impl Project {
     /// Why the note is `state`, in words, from its worst anchor: `34 lines of src/a.rs
     /// changed`, `src/a.rs#fn run changed`, `src/a.rs is gone`. For the refresh queue.
     pub(super) fn describe(&self, entry: &Entry, state: Staleness) -> String {
+        let Some((shown, lines)) = self.evidence(entry, state) else {
+            return state.label().to_owned();
+        };
+        if state == Staleness::AnchorLost {
+            return format!("{shown} is gone");
+        }
+        match lines {
+            // Only a folder anchor is shown with a trailing `/`.
+            Some(changed) if shown.ends_with('/') => {
+                format!("{changed} lines under {shown} changed")
+            }
+            Some(changed) => format!("{changed} lines of {shown} changed"),
+            None => format!("{shown} changed"),
+        }
+    }
+
+    /// The anchor that put the note in `state`, as [`Self::describe`] shows it, and the lines
+    /// changed under it when git can count them. `None` for a note without anchors.
+    pub(super) fn evidence(
+        &self,
+        entry: &Entry,
+        state: Staleness,
+    ) -> Option<(String, Option<usize>)> {
         let anchor = entry
             .anchors
             .iter()
             .find(|anchor| self.anchor_state(entry, anchor) == state)
-            .or_else(|| entry.anchors.first());
-        let Some(anchor) = anchor else {
-            return state.label().to_owned();
-        };
+            .or_else(|| entry.anchors.first())?;
         let current = anchor.current_path();
         let shown = match &anchor.needle {
             Some(needle) => format!("{current}#{needle}"),
             None if anchor.folder => format!("{current}/"),
             None => current.to_owned(),
         };
-        if state == Staleness::AnchorLost {
-            return format!("{shown} is gone");
-        }
         let base = entry.checked.as_deref().and_then(|c| self.resolve(c));
-        match (&anchor.needle, base) {
-            (None, Some(base)) if self.repo.is_some() => {
-                match self.numstat(&base, &anchor.path, current) {
-                    Some(changed) if !anchor.folder => {
-                        format!("{changed} lines of {shown} changed")
-                    }
-                    Some(changed) => format!("{changed} lines under {shown} changed"),
-                    None => format!("{shown} changed"),
-                }
+        let lines = match (&anchor.needle, base) {
+            (None, Some(base)) if self.repo.is_some() && state != Staleness::AnchorLost => {
+                self.numstat(&base, &anchor.path, current)
             }
-            _ => format!("{shown} changed"),
-        }
+            _ => None,
+        };
+        Some((shown, lines))
     }
 
     /// The state of one anchor of `entry`, as [`Self::note_state`] reads it.

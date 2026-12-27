@@ -1,6 +1,6 @@
 //! The room vault's notes, backlinks, search, graph and plain user-note editor.
 
-use std::{ops::Range, path::Path, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc, time::Instant};
 
 type RunOutcome = Arc<std::sync::Mutex<Option<Result<(usize, usize), String>>>>;
 
@@ -10,8 +10,10 @@ use gpui::{
     StyledText, Window, deferred, div, prelude::*, px, uniform_list,
 };
 use roomia_core::vault::{
+    affects::Look,
     note::Value,
     obsidian::{self, ObsidianVault},
+    schema::Kind,
     stale::Staleness,
 };
 
@@ -24,11 +26,12 @@ use crate::state::line_input::{edit_chars, typed};
 use crate::{
     state::dropdown::TopCard,
     state::memory::{
-        self, BodyRequest, BodyView, MemoryNote, MemoryView, NoteRefresh, NoteReview, OutcomeTone,
-        VaultResultKind, is_proposed, is_unverified, note_title, outcome_tone, resolve_link,
-        thousands,
+        self, AffectsRequest, AffectsView, BodyRequest, BodyView, MemoryNote, MemoryView,
+        NoteRefresh, NoteReview, OutcomeTone, VaultResultKind, is_proposed, is_unverified,
+        note_title, outcome_tone, resolve_link, thousands,
     },
     state::memory_index::Backlinks,
+    state::memory_read,
     state::note_blocks::{Block, Span},
     state::note_body::{self, SearchJob},
     theme::Color,
@@ -324,6 +327,119 @@ mod words {
     }
     pub fn linked_from() -> &'static str {
         t("memory.linked_from", "Linked from")
+    }
+    pub fn affects_title() -> &'static str {
+        t("memory.affects_title", "What this affects")
+    }
+    pub fn affects_title_of(file: &str) -> String {
+        t("memory.affects_title_of", "What this affects: {file}").replace("{file}", file)
+    }
+    pub fn affects_reading() -> &'static str {
+        t("memory.affects_reading", "Reading the project…")
+    }
+    pub fn affects_failed(error: &str) -> String {
+        t("memory.affects_failed", "Could not be read: {error}").replace("{error}", error)
+    }
+    pub fn affects_untied() -> &'static str {
+        t(
+            "memory.affects_untied",
+            "Not tied to code, nothing checks it",
+        )
+    }
+    pub fn affects_little(lines: Option<usize>) -> String {
+        match lines {
+            Some(1) => t("memory.affects_little_line", "Changed a little: 1 line").to_owned(),
+            Some(count) => t(
+                "memory.affects_little_lines",
+                "Changed a little: {count} lines",
+            )
+            .replace("{count}", &count.to_string()),
+            None => t("memory.affects_little", "Changed a little").to_owned(),
+        }
+    }
+    pub fn affects_needs_look(reason: &str) -> String {
+        t("memory.affects_needs_look", "Needs a look: {reason}").replace("{reason}", reason)
+    }
+    pub fn affects_changed(path: &str, lines: Option<usize>) -> String {
+        match lines {
+            Some(1) => t("memory.affects_changed_line", "1 line of {path} changed").to_owned(),
+            Some(count) => t(
+                "memory.affects_changed_lines",
+                "{count} lines of {path} changed",
+            )
+            .replace("{count}", &count.to_string()),
+            None => t("memory.affects_changed", "{path} changed").to_owned(),
+        }
+        .replace("{path}", path)
+    }
+    pub fn affects_gone(path: &str) -> String {
+        t("memory.affects_gone", "{path} is gone").replace("{path}", path)
+    }
+    pub fn affects_unknown(path: &str) -> String {
+        t(
+            "memory.affects_unknown",
+            "nothing to compare {path} with, so changes are not seen",
+        )
+        .replace("{path}", path)
+    }
+    pub fn affects_used_by() -> &'static str {
+        t(
+            "memory.affects_used_by",
+            "Used by (imports only; other kinds of use are not seen)",
+        )
+    }
+    pub fn affects_further(count: usize) -> String {
+        match count {
+            1 => t("memory.affects_further_one", "and 1 more file uses those").to_owned(),
+            _ => t(
+                "memory.affects_further",
+                "and {count} more files use those",
+            )
+            .replace("{count}", &count.to_string()),
+        }
+    }
+    pub fn affects_tests() -> &'static str {
+        t(
+            "memory.affects_tests",
+            "Tests that use it (not a coverage measure)",
+        )
+    }
+    pub fn affects_inside() -> &'static str {
+        t("memory.affects_inside", "Inside this file")
+    }
+    pub fn affects_command(command: &str) -> String {
+        t(
+            "memory.affects_command",
+            "A job that changes this file is tested with: {command}",
+        )
+        .replace("{command}", command)
+    }
+    pub fn affects_no_command() -> &'static str {
+        t(
+            "memory.affects_no_command",
+            "Test command for a job that changes this file: none found",
+        )
+    }
+    pub fn affects_untrusted() -> &'static str {
+        t(
+            "memory.affects_untrusted",
+            "The workspace is not trusted, so jobs land without running it",
+        )
+    }
+    pub fn affects_decisions() -> &'static str {
+        t("memory.affects_decisions", "Decisions, rules and problems")
+    }
+    pub fn affects_tied() -> &'static str {
+        t("memory.affects_tied", "Tied to or linking to this file")
+    }
+    pub fn affects_room_rules() -> &'static str {
+        t("memory.affects_room_rules", "Room rules (apply everywhere)")
+    }
+    pub fn affects_none(what: &str) -> String {
+        t("memory.affects_none", "{what}: none found").replace("{what}", what)
+    }
+    pub fn affects_none_found() -> &'static str {
+        t("memory.affects_none_found", "none found")
     }
     pub fn saving() -> &'static str {
         t("memory.saving", "Saving…")
@@ -2317,6 +2433,9 @@ impl RoomiaApp {
                     .child(note_metadata(selected)),
             )
             .child(body)
+            .when_some(self.memory_affects_section(selected, cx), |el, section| {
+                el.child(section)
+            })
             .child(
                 div()
                     .flex_none()
@@ -2346,6 +2465,181 @@ impl RoomiaApp {
             .flex_col()
             .child(body_el)
             .into_any_element()
+    }
+
+    /// "What this affects", above "Linked from" on a file note: who uses the file, its tests,
+    /// and the decisions, rules and problems about it. `None` for any other note.
+    fn memory_affects_section(
+        &self,
+        selected: &MemoryNote,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if selected.note.kind() != Some(Kind::File) {
+            return None;
+        }
+        if let Some(request) = self.memory.request_affects(&selected.path, Instant::now()) {
+            Self::load_affects(request, cx);
+        }
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let line = |text: String, color: Color| {
+            div()
+                .flex_none()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(hsla(color))
+                .child(text)
+                .into_any_element()
+        };
+        let heading = |text: String| {
+            div()
+                .flex_none()
+                .min_w_0()
+                .whitespace_normal()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(c.muted))
+                .child(text)
+                .into_any_element()
+        };
+        let section = div()
+            .flex_none()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .pt(px(s.pad_small))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(s.text_small));
+        let found = match self.memory.affects_view(&selected.path) {
+            AffectsView::Nothing => return None,
+            AffectsView::Ready(found) => found,
+            AffectsView::Reading => {
+                return Some(
+                    section
+                        .child(heading(words::affects_title().to_owned()))
+                        .child(line(words::affects_reading().to_owned(), c.faint))
+                        .into_any_element(),
+                );
+            }
+            AffectsView::Failed(error) => {
+                return Some(
+                    section
+                        .child(heading(words::affects_title().to_owned()))
+                        .child(line(words::affects_failed(&error), c.bad))
+                        .into_any_element(),
+                );
+            }
+        };
+
+        let mut rows = vec![heading(words::affects_title_of(&found.file))];
+        let look = match &found.look {
+            Look::Fresh => None,
+            Look::Untied => Some((words::affects_untied().to_owned(), c.faint)),
+            Look::Little { lines } => Some((words::affects_little(*lines), c.muted)),
+            Look::Changed { path, lines } => Some((
+                words::affects_needs_look(&words::affects_changed(path, *lines)),
+                c.warn,
+            )),
+            Look::Gone { path } => Some((
+                words::affects_needs_look(&words::affects_gone(path)),
+                c.bad,
+            )),
+            Look::Unknown { path } => Some((
+                words::affects_needs_look(&words::affects_unknown(path)),
+                c.warn,
+            )),
+        };
+        if let Some((text, color)) = look {
+            rows.push(line(text, color));
+        }
+
+        rows.push(heading(words::affects_used_by().to_owned()));
+        for user in &found.users {
+            rows.push(affects_row(
+                "affects-user",
+                user.file.clone(),
+                user.note.clone(),
+                &theme,
+                cx,
+            ));
+        }
+        if found.users.is_empty() {
+            rows.push(line(words::affects_none_found().to_owned(), c.faint));
+        }
+        if found.further > 0 {
+            rows.push(line(words::affects_further(found.further), c.muted));
+        }
+
+        rows.push(heading(words::affects_tests().to_owned()));
+        if found.tested_inside {
+            rows.push(line(words::affects_inside().to_owned(), c.text));
+        }
+        for test in &found.tests {
+            rows.push(affects_row(
+                "affects-test",
+                test.file.clone(),
+                test.note.clone(),
+                &theme,
+                cx,
+            ));
+        }
+        if !found.tested_inside && found.tests.is_empty() {
+            rows.push(line(words::affects_none_found().to_owned(), c.faint));
+        }
+        if found.commands.is_empty() {
+            rows.push(line(words::affects_no_command().to_owned(), c.faint));
+        } else {
+            for command in &found.commands {
+                rows.push(line(words::affects_command(command), c.muted));
+            }
+            if !found.trusted {
+                rows.push(line(words::affects_untrusted().to_owned(), c.warn));
+            }
+        }
+
+        rows.push(heading(words::affects_decisions().to_owned()));
+        for (id, title, notes) in [
+            ("affects-tied", words::affects_tied(), &found.tied),
+            (
+                "affects-rule",
+                words::affects_room_rules(),
+                &found.room_rules,
+            ),
+        ] {
+            if notes.is_empty() {
+                rows.push(line(words::affects_none(title), c.faint));
+                continue;
+            }
+            rows.push(line(title.to_owned(), c.muted));
+            for path in notes {
+                let label = self
+                    .memory
+                    .notes()
+                    .iter()
+                    .find(|note| note.path == *path)
+                    .map_or_else(|| path.clone(), note_title);
+                rows.push(affects_row(id, label, Some(path.clone()), &theme, cx));
+            }
+        }
+        Some(section.children(rows).into_any_element())
+    }
+
+    /// Reads what a file note's file affects off the UI thread.
+    fn load_affects(request: AffectsRequest, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let (room, path) = (request.room.clone(), request.path.clone());
+            let found = cx
+                .background_executor()
+                .spawn(async move { memory_read::affects(&room, &path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.memory.finish_affects(&request, found);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn memory_editor_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2728,6 +3022,37 @@ impl RoomiaApp {
             self.fonts.ui.clone(),
         )
     }
+}
+
+/// One row of "What this affects". Opens `note` on a click; plain text for a file with none.
+fn affects_row(
+    kind: &str,
+    label: String,
+    note: Option<String>,
+    theme: &crate::theme::Theme,
+    cx: &mut Context<RoomiaApp>,
+) -> AnyElement {
+    let s = &theme.sizes;
+    let c = &theme.colors;
+    let row = div().flex_none().min_w_0().pl(px(s.pad_small));
+    let Some(path) = note else {
+        return row
+            .text_color(hsla(c.text))
+            .child(label)
+            .into_any_element();
+    };
+    let hover = c.text;
+    row.id(SharedString::from(format!("{kind}-{path}")))
+        .cursor_pointer()
+        .text_color(hsla(c.accent_2))
+        .hover(move |style| style.text_color(hsla(hover)))
+        .child(label)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.memory.open_link(&path);
+            this.memory_input = super::MemoryInput::None;
+            cx.notify();
+        }))
+        .into_any_element()
 }
 
 fn note_metadata(note: &MemoryNote) -> String {

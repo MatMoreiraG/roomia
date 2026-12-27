@@ -13,6 +13,7 @@ use std::{
 use chrono::Utc;
 use roomia_core::vault::{
     Listed,
+    affects::Affects,
     garden::{
         GardenPlan, GardenRun, GardenSummary, ReviewAgent, ReviewPlan, ReviewSummary,
         cheap_reviewer, garden_summary, review_summary,
@@ -3690,6 +3691,39 @@ pub struct MemoryTab {
     body_search: BodySearch,
     /// When this room's last staleness pass started (see [`MemoryTab::take_staleness_due`]).
     staleness_at: Option<Instant>,
+    /// What the file of the selected file note affects (see [`MemoryTab::request_affects`]).
+    affects: RefCell<AffectsSlot>,
+}
+
+/// The last file note asked about and its answer.
+#[derive(Debug, Default)]
+struct AffectsSlot {
+    path: String,
+    /// The `generation` and the time of the last request.
+    generation: u64,
+    asked: Option<Instant>,
+    loading: bool,
+    answer: Option<Result<Option<Arc<Affects>>, String>>,
+}
+
+/// An answer the note view needs, for the view to read off the UI thread with
+/// `memory_read::affects` and hand back to [`MemoryTab::finish_affects`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffectsRequest {
+    pub room: PathBuf,
+    pub path: String,
+    epoch: u64,
+}
+
+/// What the note view shows about what a file note's file affects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AffectsView {
+    /// Being read (or not asked yet).
+    Reading,
+    Ready(Arc<Affects>),
+    /// The note names no file.
+    Nothing,
+    Failed(String),
 }
 
 /// A body the note view needs, for the view to read off the UI thread with
@@ -3760,6 +3794,7 @@ impl Default for MemoryTab {
             bodies: RefCell::default(),
             body_search: BodySearch::default(),
             staleness_at: None,
+            affects: RefCell::default(),
         }
     }
 }
@@ -3845,6 +3880,61 @@ impl MemoryTab {
         self.bodies.get_mut().clear();
         self.body_search.clear();
         self.staleness_at = None;
+        *self.affects.get_mut() = AffectsSlot::default();
+    }
+
+    /// A read of what the file of the file note at `path` affects, for the view to start: `None`
+    /// while one is running or the last answer still holds. An answer holds until the notes
+    /// change or [`STALENESS_EVERY`] passes, so edits made outside the app show.
+    pub fn request_affects(&self, path: &str, now: Instant) -> Option<AffectsRequest> {
+        let room = self.room.clone()?;
+        let mut slot = self.affects.borrow_mut();
+        if slot.path != path {
+            *slot = AffectsSlot {
+                path: path.to_owned(),
+                ..AffectsSlot::default()
+            };
+        } else if slot.loading
+            || (slot.generation == self.generation
+                && slot
+                    .asked
+                    .is_some_and(|at| now.saturating_duration_since(at) < STALENESS_EVERY))
+        {
+            return None;
+        }
+        slot.generation = self.generation;
+        slot.asked = Some(now);
+        slot.loading = true;
+        Some(AffectsRequest {
+            room,
+            path: path.to_owned(),
+            epoch: self.epoch,
+        })
+    }
+
+    /// Keeps a finished read. One for a room or a note that has been left is dropped.
+    pub fn finish_affects(
+        &mut self,
+        request: &AffectsRequest,
+        result: Result<Option<Affects>, String>,
+    ) {
+        let slot = self.affects.get_mut();
+        if request.epoch != self.epoch || slot.path != request.path {
+            return;
+        }
+        slot.loading = false;
+        slot.answer = Some(result.map(|found| found.map(Arc::new)));
+    }
+
+    /// The answer for `path`. The last one stays while a newer one is read.
+    pub fn affects_view(&self, path: &str) -> AffectsView {
+        let slot = self.affects.borrow();
+        match slot.answer.as_ref().filter(|_| slot.path == path) {
+            Some(Ok(Some(found))) => AffectsView::Ready(Arc::clone(found)),
+            Some(Ok(None)) => AffectsView::Nothing,
+            Some(Err(error)) => AffectsView::Failed(error.clone()),
+            None => AffectsView::Reading,
+        }
     }
 
     /// Whether the refresh about to start should also run the staleness pass: the room's first
@@ -6799,6 +6889,38 @@ pub(crate) mod tests {
         tab.search.clear();
         assert!(tab.search_job().is_none());
         assert_eq!(tab.visible_indices().len(), full.len());
+    }
+
+    #[test]
+    fn what_a_file_affects_is_read_once_and_kept_while_read_again() {
+        let mut tab = MemoryTab::default();
+        let start = Instant::now();
+        tab.show_room(Path::new("/tmp/a"));
+        let first = tab.request_affects("files/a.rs.md", start).expect("a read");
+        assert_eq!(tab.request_affects("files/a.rs.md", start), None, "running");
+        assert_eq!(tab.affects_view("files/a.rs.md"), AffectsView::Reading);
+
+        tab.finish_affects(&first, Err("no".into()));
+        assert_eq!(
+            tab.affects_view("files/a.rs.md"),
+            AffectsView::Failed("no".into())
+        );
+        assert_eq!(tab.request_affects("files/a.rs.md", start), None, "holds");
+
+        let later = start + STALENESS_EVERY;
+        assert!(tab.request_affects("files/a.rs.md", later).is_some());
+        assert_eq!(
+            tab.affects_view("files/a.rs.md"),
+            AffectsView::Failed("no".into()),
+            "the last answer stays"
+        );
+
+        let other = tab.request_affects("files/b.rs.md", later).expect("a read");
+        tab.finish_affects(&first, Ok(None));
+        assert_eq!(tab.affects_view("files/b.rs.md"), AffectsView::Reading);
+        tab.show_room(Path::new("/tmp/b"));
+        tab.finish_affects(&other, Ok(None));
+        assert_eq!(tab.affects_view("files/b.rs.md"), AffectsView::Reading);
     }
 
     #[test]
