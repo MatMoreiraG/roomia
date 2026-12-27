@@ -169,6 +169,24 @@ mod words {
         .replace("{section}", section)
         .replace("{count}", count)
     }
+    pub fn anchor_lost() -> &'static str {
+        t(
+            "memory.stale_anchor_lost",
+            "anchor lost: the code it points to is gone",
+        )
+    }
+    pub fn staleness_unknown() -> &'static str {
+        t(
+            "memory.stale_unknown",
+            "unknown: nothing to compare its code with",
+        )
+    }
+    pub fn not_tied_to_code() -> &'static str {
+        t(
+            "memory.not_tied_to_code",
+            "not tied to code, nothing checks it",
+        )
+    }
     pub fn rebuild_local() -> &'static str {
         t(
             "memory.rebuild_local",
@@ -2169,7 +2187,7 @@ impl RoomiaApp {
         let can_back = self.memory.can_go_back();
         let backlinks = links.to(&selected.path);
         let status = selected.note.status();
-        let show_outdated = selected.state == Staleness::MaybeOutdated;
+        let mark = staleness_mark(selected.state, !loaded.note.paths().is_empty());
         let show_unverified = is_unverified(selected);
         let mut actions = div()
             .flex()
@@ -2272,7 +2290,7 @@ impl RoomiaApp {
                             .child(note_title(selected)),
                     ),
             )
-            .when(status.is_some() || show_outdated || show_unverified, |el| {
+            .when(status.is_some() || mark.is_some() || show_unverified, |el| {
                 el.child(
                     div()
                         .flex_none()
@@ -2287,11 +2305,11 @@ impl RoomiaApp {
                             };
                             row.child(pill(&theme, status.to_owned(), text, background))
                         })
-                        .when(show_outdated, |row| {
-                            let color = staleness_color(selected.state, &theme);
+                        .when_some(mark, |row, mark| {
+                            let color = mark.color(&theme);
                             row.child(pill(
                                 &theme,
-                                selected.state.label(),
+                                mark.text(),
                                 color,
                                 color.alpha(theme.opacity.pill_soft),
                             ))
@@ -3030,6 +3048,49 @@ fn staleness_color(state: Staleness, theme: &crate::theme::Theme) -> Color {
     }
 }
 
+/// What the note view says about whether the note still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StalenessMark {
+    MaybeOutdated,
+    AnchorLost,
+    Unknown,
+    /// No `paths`: core counts such a note as fresh, but nothing ever checks it.
+    NotTiedToCode,
+}
+
+impl StalenessMark {
+    fn text(self) -> &'static str {
+        match self {
+            Self::MaybeOutdated => Staleness::MaybeOutdated.label(),
+            Self::AnchorLost => words::anchor_lost(),
+            Self::Unknown => words::staleness_unknown(),
+            Self::NotTiedToCode => words::not_tied_to_code(),
+        }
+    }
+
+    fn color(self, theme: &crate::theme::Theme) -> Color {
+        match self {
+            Self::MaybeOutdated => staleness_color(Staleness::MaybeOutdated, theme),
+            Self::AnchorLost => staleness_color(Staleness::AnchorLost, theme),
+            // `faint`, the list's color for unknown, is too weak for a mark with a reason.
+            Self::Unknown | Self::NotTiedToCode => theme.colors.muted,
+        }
+    }
+}
+
+/// The mark for a note in `state`; `has_paths` is whether its `paths` names any code.
+fn staleness_mark(state: Staleness, has_paths: bool) -> Option<StalenessMark> {
+    if !has_paths {
+        return Some(StalenessMark::NotTiedToCode);
+    }
+    match state {
+        Staleness::Fresh | Staleness::Drift => None,
+        Staleness::Unknown => Some(StalenessMark::Unknown),
+        Staleness::MaybeOutdated => Some(StalenessMark::MaybeOutdated),
+        Staleness::AnchorLost => Some(StalenessMark::AnchorLost),
+    }
+}
+
 fn outcome_color(tone: OutcomeTone, theme: &crate::theme::Theme) -> Color {
     match tone {
         OutcomeTone::Good => theme.colors.good,
@@ -3062,4 +3123,39 @@ fn encode_uri_path(path: &Path) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod staleness_mark_tests {
+    use super::{Staleness, StalenessMark, staleness_mark};
+
+    #[test]
+    fn anchor_lost_and_unknown_are_marked_with_their_reason() {
+        let lost = staleness_mark(Staleness::AnchorLost, true);
+        assert_eq!(lost, Some(StalenessMark::AnchorLost));
+        assert!(lost.is_some_and(|mark| mark.text().contains(':')));
+        let unknown = staleness_mark(Staleness::Unknown, true);
+        assert_eq!(unknown, Some(StalenessMark::Unknown));
+        assert!(unknown.is_some_and(|mark| mark.text().contains(':')));
+        assert_eq!(
+            staleness_mark(Staleness::MaybeOutdated, true),
+            Some(StalenessMark::MaybeOutdated)
+        );
+    }
+
+    #[test]
+    fn a_note_without_paths_is_marked_whatever_its_state() {
+        for state in [Staleness::Fresh, Staleness::Unknown] {
+            assert_eq!(
+                staleness_mark(state, false),
+                Some(StalenessMark::NotTiedToCode)
+            );
+        }
+    }
+
+    #[test]
+    fn a_checked_note_that_holds_has_no_mark() {
+        assert_eq!(staleness_mark(Staleness::Fresh, true), None);
+        assert_eq!(staleness_mark(Staleness::Drift, true), None);
+    }
 }
