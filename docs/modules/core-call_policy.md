@@ -18,7 +18,7 @@ This module defines how Roomia evaluates and configures a call before it is disp
 Captures the difference between a call's requested model/effort and the account's `call_defaults` (the "star" entry in `settings.json`). Fields: `default_model`, `requested_model`, `default_effort`, `requested_effort`. Method `detail()` returns a human-readable string for the approval card.
 
 ### `check_call_default(account, default, model, effort, model_reason)`
-Compares the call's model and effort against the account's `call_defaults`. If the call matches the default (or an `approved_models` entry at the default effort), returns `Ok(None)`. If it differs and no `model_reason` is given, refuses with a precise error message. With a non-empty `model_reason`, returns `Ok(Some(diff))` so the caller can ask for approval in the app.
+Compares the call's model and effort against the account's `call_defaults`. If the call matches the default (or an `approved_models` entry at the default effort), returns `Ok(None)`. If it differs and no `model_reason` is given, refuses with a precise error message. With a non-empty `model_reason`, returns `Ok(Some(diff))` so the caller can ask for approval.
 
 ### `CallVerdict`
 Result of `model_verdict`:

@@ -104,7 +104,7 @@ Methods:
 
 ### `Grant` struct
 - `role: Role` — the role the call gets.
-- `above: Option<Role>` — the ceiling when `role > ceiling` (user must approve in app).
+- `above: Option<Role>` — the ceiling when `role > ceiling` (user must approve).
 
 ### `Resolved` struct
 The role a call runs with, plus sandbox protection:
@@ -153,7 +153,7 @@ Checks a role name in a job record: non-empty, ≤ 64 chars, alphanumeric/unders
 2. `Assignment::take` reads an agent's table in `routing.toml` and computes its `ceiling` (highest role without asking). Legacy keys (`default_role`, `max_role`, `roles`, `lock_role`) supported.
 3. `Policy::ceiling` returns the effective ceiling: assignment's ceiling if trusted or ≤ built-in default; else built-in default.
 4. `Policy::default_for` returns the role for calls without explicit role: ceiling if enabled, else junior (while senior off).
-5. `Policy::grant` checks an explicit role request. If `requested > ceiling`, returns `Grant { role: requested, above: Some(ceiling) }` — the call waits for user approval in the app. If `requested ≤ ceiling`, `above = None`.
+5. `Policy::grant` checks an explicit role request. If `requested > ceiling`, returns `Grant { role: requested, above: Some(ceiling) }` — the call waits for user approval. If `requested ≤ ceiling`, `above = None`.
 6. `Policy::resolve` is the final step: verifies `approved` when `above` is set, builds `Protection` (sandbox mounts), returns `Resolved` with capabilities and protection.
 7. `Resolved::check_usage` enforces the hard token cap during the call; `usage_warning` warns at the soft threshold.
 8. `canonicalize_routing` / `canonicalize_room` migrate old names (`viewer`/`contributor`/`operator`) to new (`intern`/`junior`/`senior`) on read/write.
@@ -163,7 +163,7 @@ Checks a role name in a job record: non-empty, ≤ 64 chars, alphanumeric/unders
 - `Policy::from_table` refuses non-boolean `roles.senior`.
 - Untrusted folder: `roles.senior = true` ignored (added to `ignored`), `[limits]` ignored, `[sandbox] home` (non-hide-secrets) ignored, `[protect] paths` removals ignored.
 - `Policy::requested` refuses a disabled role outright with a message saying no approval was asked; do not repeat the call.
-- `Policy::resolve` refuses when `above` is set but `approved = false` (user did not approve in app).
+- `Policy::resolve` refuses when `above` is set but `approved = false` (user did not approve).
 - `Assignment::take` refuses unrecognized role names in `role`/`default_role`/`max_role`/`roles` (skips unknown names in `roles` array).
 - `Resolved::check_usage` returns `HardCapReached` when weighted tokens exceed `hard_max_tokens` (or `max_tokens`). The job stops at the limit (`stopped_at_limit`), not as a failure.
 - `valid_name` rejects `"auto"` and `"leader"` in job records (reserved).
@@ -182,7 +182,7 @@ let assignment = Assignment::take(&mut agent_table)?;
 let grant = policy.grant("opencode", "opencode", &assignment, Some("senior"))?;
 // grant.role = Senior, grant.above = Some(Junior)
 
-// In the dispatch path, after user approves in the app:
+// In the dispatch path, after the user approves:
 let resolved = policy.resolve(
     &room,
     "opencode",
