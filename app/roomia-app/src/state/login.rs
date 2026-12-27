@@ -291,9 +291,7 @@ impl Scope {
                 settings: Settings::load(room.path()).unwrap_or_default(),
             };
         }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let home = roomia_platform::dirs::home().unwrap_or_else(|| PathBuf::from("/"));
         Self {
             path: home.clone(),
             workspace: home,
@@ -522,6 +520,7 @@ mod tests {
             }
             assert_eq!(program, "/bin/sh");
             assert_eq!(args[0], "-c");
+            assert!(args[1].to_str().unwrap().starts_with("trap : INT\n"));
             args[2..].to_vec()
         };
 
