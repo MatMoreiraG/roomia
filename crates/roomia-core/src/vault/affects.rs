@@ -533,7 +533,7 @@ mod tests {
         fixture.write(
             "src/lib.rs",
             "pub mod core_thing;\npub mod far;\npub mod user;\npub mod inline;\npub mod single;\n\
-             pub mod whole;\npub mod mixed;\npub mod not_test;\n",
+             pub mod whole;\npub mod mixed;\npub mod shared;\n",
         );
         for (name, body) in [
             // Imports `core_thing` in test code only, in the three ways it can be written.
@@ -552,8 +552,9 @@ mod tests {
                 "use crate::core_thing::b;\n#[cfg(test)]\nmod tests {\n    \
                  use crate::core_thing::a;\n}\n",
             ),
+            // Imports it under `cfg`s that an ordinary build can meet.
             (
-                "not_test",
+                "shared",
                 "#[cfg(any(test, unix))]\nuse crate::core_thing::a;\n\
                  #[cfg(not(test))]\nuse crate::core_thing::b;\n",
             ),
@@ -570,7 +571,7 @@ mod tests {
         let files = |rows: &[FileRow]| rows.iter().map(|row| row.file.clone()).collect::<Vec<_>>();
         assert_eq!(
             files(&found.users),
-            ["src/mixed.rs", "src/not_test.rs", "src/user.rs"]
+            ["src/mixed.rs", "src/shared.rs", "src/user.rs"]
         );
         assert_eq!(
             files(&found.tests),
