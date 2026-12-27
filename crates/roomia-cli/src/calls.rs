@@ -25,7 +25,10 @@ use roomia_core::{
         Settings as GeneralSettings, SettingsFile,
     },
     worker_folders::{self, WorkerCall},
-    workspace::{self, LeftoverState},
+    workspace::{
+        self, LeftoverState,
+        hunks::{self, LineNote},
+    },
 };
 use serde_json::{Value, json};
 
@@ -3036,12 +3039,45 @@ pub fn approve_review(
     id: &str,
     receipt: &str,
     reason: &str,
+    drop: &[usize],
 ) -> Result<Value> {
-    let result = merge_queue::approve_review_by(room, by, id, receipt, reason)?;
+    let result = merge_queue::approve_review_by(room, by, id, receipt, reason, drop)?;
     if let Some(id) = result["id"].as_str() {
         crate::plan::advance(room, id);
     }
     Ok(result)
+}
+
+/// The send-back note with the line notes of `--line FILE:LINE NOTE`, given as pairs in `lines`.
+/// Each file must be one the diff in review changes.
+pub fn send_back_note(room: &Room, id: &str, note: &str, lines: &[String]) -> Result<String> {
+    if lines.is_empty() {
+        return Ok(note.into());
+    }
+    let notes = lines
+        .chunks_exact(2)
+        .map(|pair| LineNote::parse(&pair[0], &pair[1]))
+        .collect::<Result<Vec<_>>>()?;
+    let shown = Jobs::new(room).show_diff(room, id)?;
+    ensure!(
+        shown["waiting"] == true,
+        "job {id} is not waiting for review"
+    );
+    let units = Jobs::new(room).review_units(
+        room,
+        &format!("id {}", shown["id"].as_str().unwrap_or_default()),
+        shown["commit"].as_str().unwrap_or_default(),
+    )?;
+    for note in &notes {
+        ensure!(
+            units
+                .iter()
+                .any(|unit| unit.spans.iter().any(|span| span.path == note.path)),
+            "the diff of job {id} does not change {}",
+            note.path
+        );
+    }
+    Ok(hunks::send_back_note(note, &notes))
 }
 
 pub fn send_back_review(room: &Room, id: &str, note: &str) -> Result<Value> {

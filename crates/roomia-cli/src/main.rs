@@ -1020,12 +1020,19 @@ enum MergeAction {
         receipt: String,
         #[arg(long)]
         reason: String,
+        /// Changes to leave out, by the numbers merge review lists (`--drop 2,3`). The rest
+        /// goes through the merge queue; the whole work stays saved on a branch.
+        #[arg(long = "drop", value_delimiter = ',', value_name = "N")]
+        dropped: Vec<usize>,
     },
     /// Resume the job in the same chair, checkout and session with a review note.
     SendBack {
         id: String,
-        #[arg(long)]
-        note: String,
+        #[arg(long, required_unless_present = "line")]
+        note: Option<String>,
+        /// A note on one line of the diff; FILE:-LINE names a removed line. Repeatable.
+        #[arg(long, num_args = 2, value_names = ["FILE:LINE", "NOTE"])]
+        line: Vec<String>,
     },
     /// Free the chair and preserve the changes as saved work.
     Reject {
@@ -2344,6 +2351,24 @@ fn run(
                 review["commit"].as_str().unwrap_or_default()
             )?;
             writeln!(out, "{}", review["diff"].as_str().unwrap_or_default())?;
+            if review["waiting"] == true {
+                let units = Jobs::new(&room).review_units(
+                    &room,
+                    &format!("id {}", review["id"].as_str().unwrap_or_default()),
+                    review["commit"].as_str().unwrap_or_default(),
+                );
+                match units {
+                    Ok(units) if !units.is_empty() => {
+                        writeln!(out, "Changes `merge approve --drop N,N` can leave out:")?;
+                        for unit in units {
+                            writeln!(out, "  {}  {}", unit.id, unit.label())?;
+                        }
+                        writeln!(out)?;
+                    }
+                    Ok(_) => {}
+                    Err(error) => writeln!(out, "Changes cannot be listed: {error:#}\n")?,
+                }
+            }
             let kind = if review["waiting"] == true {
                 "Approval"
             } else {
@@ -2372,22 +2397,24 @@ fn run(
                     id,
                     receipt,
                     reason,
+                    dropped,
                 },
         } => {
             human_command()?;
+            let room = Room::open(room_path)?;
             println!(
                 "{}",
-                calls::approve_review(&Room::open(room_path)?, reviewer(), &id, &receipt, &reason)?
+                calls::approve_review(&room, reviewer(), &id, &receipt, &reason, &dropped)?
             );
         }
         Action::Merge {
-            action: MergeAction::SendBack { id, note },
+            action: MergeAction::SendBack { id, note, line },
         } => {
             human_command()?;
-            println!(
-                "{}",
-                calls::send_back_review(&Room::open(room_path)?, &id, &note)?
-            );
+            let room = Room::open(room_path)?;
+            let note =
+                calls::send_back_note(&room, &id, note.as_deref().unwrap_or_default(), &line)?;
+            println!("{}", calls::send_back_review(&room, &id, &note)?);
         }
         Action::Merge {
             action: MergeAction::Reject { id, reason },
