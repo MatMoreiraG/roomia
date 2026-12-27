@@ -13963,6 +13963,66 @@ mod tests {
         Ok(())
     }
 
+    /// A child of two pending jobs starts from a merge of their commits that the room branch
+    /// never gets, so the fork from the room branch alone would count a parent's file as its own.
+    #[test]
+    fn each_landed_job_lists_only_its_own_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+
+        let first = sealed_job(&room, "first", &["seed.txt"], |_| {})?;
+        let second = sealed_job(&room, "second", &["extra.txt"], |job| {
+            job.access = Some(JobAccess {
+                edit: vec!["extra.txt".into()],
+                ..JobAccess::default()
+            });
+        })?;
+        seated(&jobs, "child", 2)?;
+        let mut job = jobs.read("child")?;
+        job.role = Some("junior".into());
+        job.access = Some(JobAccess {
+            edit: vec!["seed.txt".into(), "extra.txt".into(), "own.txt".into()],
+            ..JobAccess::default()
+        });
+        jobs.save(&job)?;
+        let parents = jobs.pin_parents(&room, "child")?;
+        assert_eq!(parents.len(), 2);
+        let worktree = crate::workspace::Worktree::create_with(&room, "child", None, &parents)?;
+        jobs.record_parents("child", worktree.parents())?;
+        fs::write(worktree.path.join("own.txt"), "child\n")?;
+        let head = worktree.seal("child", &[])?;
+        jobs.enter_merge("child")?;
+        let child = PendingMerge::new(worktree, head);
+
+        for (id, pending) in [("first", first), ("second", second), ("child", child)] {
+            let outcome = crate::merge_queue::process(&room, &jobs, id, pending);
+            assert!(outcome.state.landed(), "{id}: {outcome:?}");
+        }
+
+        for (id, own) in [
+            ("first", "seed.txt"),
+            ("second", "extra.txt"),
+            ("child", "own.txt"),
+        ] {
+            let changes = reviewed::findings(&room, id, Utc::now())?
+                .changes
+                .context("changes")?
+                .map_err(anyhow::Error::msg)?;
+            let paths: Vec<&str> = changes.iter().map(|file| file.path.as_str()).collect();
+            assert_eq!(paths, [own], "{id}");
+
+            let shown = jobs.show_diff(&room, &format!("id {id}"))?;
+            let diff = shown["diff"].as_str().context("diff")?;
+            for file in ["seed.txt", "extra.txt", "own.txt"] {
+                assert_eq!(diff.contains(file), file == own, "{id}: {diff}");
+            }
+        }
+        Ok(())
+    }
+
     fn set_review_mode(room: &Room, mode: &str) -> Result<()> {
         let path = room.path().join("room.toml");
         let mut table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;

@@ -276,8 +276,13 @@ pub fn findings(room: &Room, id: &str, now: DateTime<Utc>) -> Result<Findings> {
 enum Source {
     /// Waiting for review: the request's commit, in the job checkout.
     Review,
-    /// Two commits of the project: what `commit` adds to `from`.
-    Project { from: String, commit: String },
+    /// Commits of the project: what `commit` adds to `from`. `base` is where a landed job
+    /// started.
+    Project {
+        from: String,
+        commit: String,
+        base: Option<String>,
+    },
     /// Sealed in the job checkout and not landed (merging or blocked).
     Checkout { commit: String },
 }
@@ -330,9 +335,9 @@ impl Job {
                 let (git_dir, _) = crate::workspace::sealed_git(room, &self.id)?;
                 crate::workspace::merge_numstat(&git_dir, &review.base, &review.commit)
             }
-            Source::Project { from, commit } => {
+            Source::Project { from, commit, base } => {
                 let project = crate::room_locator::checkout_project(room)?;
-                crate::workspace::numstat_from(&project, &from, &commit)
+                crate::workspace::numstat_from(&project, &from, &commit, base.as_deref())
             }
             Source::Checkout { commit } => {
                 crate::workspace::sealed_numstat(room, &self.id, &commit)
@@ -366,6 +371,7 @@ impl Job {
                     Ok(Source::Project {
                         from: format!("{}^1", landing.commit),
                         commit: landing.commit,
+                        base: None,
                     })
                 } else {
                     Err(NoDiff::NotKept)
@@ -375,8 +381,13 @@ impl Job {
                 if from == to {
                     return Err(NoDiff::NothingChanged);
                 }
+                let base = self
+                    .merge
+                    .as_ref()
+                    .and_then(|merge| merge["source"]["base"].as_str())
+                    .map(str::to_owned);
                 return text("head")
-                    .map(|commit| Source::Project { from, commit })
+                    .map(|commit| Source::Project { from, commit, base })
                     .ok_or(NoDiff::NotKept);
             }
         }
@@ -387,6 +398,7 @@ impl Job {
             return Ok(Source::Project {
                 from: review.base.clone(),
                 commit: review.commit.clone(),
+                base: None,
             });
         }
         text("head")
@@ -506,10 +518,11 @@ impl Jobs {
                 result["waiting"] = true.into();
                 return Ok(result);
             }
-            Source::Project { from, commit } => {
+            Source::Project { from, commit, base } => {
                 drop(lock);
                 let project = crate::room_locator::checkout_project(room)?;
-                let (base, diff) = crate::workspace::diff_from(&project, &from, &commit)?;
+                let (base, diff) =
+                    crate::workspace::diff_from(&project, &from, &commit, base.as_deref())?;
                 (base, commit, diff)
             }
             Source::Checkout { commit } => {

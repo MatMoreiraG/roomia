@@ -545,7 +545,10 @@ made with the receipt of a diff that party was shown, before or after landing: `
 then `roomia merge mark-reviewed ID --receipt R`, MCP `job_review_diff` then `job_mark_reviewed`, or
 the app's Jobs tab. An approval sets the approver's mark, and an approved record from before the marks
 counts as the leader's. A landed job with no mark reads "not reviewed"; a job that did not run in its
-own checkout keeps no diff and gets no tag. A send-back drops both marks. `[merge] approver = "user"`
+own checkout keeps no diff and gets no tag. A landed job's changed files and diff start at its
+recorded `source.base`, or at the newer room commit it took in since (`own_start` in
+`workspace.rs`), never just at its fork from the room branch, which would count a pending parent's
+files. A send-back drops both marks. `[merge] approver = "user"`
 (default `any`) lets only the user approve; the leader can still send back and reject. The CLI is the
 user only from the user's own terminal, MCP is always the leader, and the app is the user.
 

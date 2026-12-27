@@ -4435,19 +4435,50 @@ fn patch_text(patch: Vec<u8>) -> String {
     }
 }
 
-/// What the commit `head` of the project adds since it forked from `from`, and the commit the
-/// diff starts at. For a landed job `from` is the room branch before the landing, so work that
-/// was already there is left out.
-pub(crate) fn diff_from(project: &Path, from: &str, head: &str) -> Result<(String, String)> {
-    let base = git_text(project, &["merge-base", from, head])?;
-    let diff = patch_text(patch_between(project, &base, head)?);
-    Ok((base, diff))
+/// The commit the own changes of `head` start at. For a landed job `from` is the room branch
+/// before the landing and `base` the commit the job started from.
+///
+/// The fork of `head` from `from` alone is not enough: a job started from pending jobs has their
+/// commits, or a merge of them that the room branch never gets, in `base`, and the fork lies
+/// before some of that work. So the diff starts at `base`, unless the job took in newer room
+/// commits since (a conflict resolution or a rebase), which the fork then shows.
+fn own_start(project: &Path, from: &str, head: &str, base: Option<&str>) -> Result<String> {
+    let base = base.filter(|base| {
+        is_commit_id(base) && is_ancestor(project, base, head).unwrap_or(false)
+    });
+    let Some(base) = base else {
+        return git_text(project, &["merge-base", from, head]);
+    };
+    for fork in git_text(project, &["merge-base", "--all", from, head])?.lines() {
+        if !is_ancestor(project, fork, base)? {
+            return Ok(fork.to_owned());
+        }
+    }
+    Ok(base.to_owned())
 }
 
-/// The files `head` changes against where it left `from`, as [`diff_from`] shows them.
-pub(crate) fn numstat_from(project: &Path, from: &str, head: &str) -> Result<Vec<ChangedFile>> {
-    let base = git_text(project, &["merge-base", from, head])?;
-    merge_numstat(project, &base, head)
+/// What the commit `head` of the project adds itself (see [`own_start`]), and the commit the
+/// diff starts at, so work of others that was already in `from` or in `base` is left out.
+pub(crate) fn diff_from(
+    project: &Path,
+    from: &str,
+    head: &str,
+    base: Option<&str>,
+) -> Result<(String, String)> {
+    let start = own_start(project, from, head, base)?;
+    let diff = patch_text(patch_between(project, &start, head)?);
+    Ok((start, diff))
+}
+
+/// The files `head` changes itself, as [`diff_from`] shows them.
+pub(crate) fn numstat_from(
+    project: &Path,
+    from: &str,
+    head: &str,
+    base: Option<&str>,
+) -> Result<Vec<ChangedFile>> {
+    let start = own_start(project, from, head, base)?;
+    merge_numstat(project, &start, head)
 }
 
 fn worktree_git(
