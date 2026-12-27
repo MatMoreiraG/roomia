@@ -1544,6 +1544,7 @@ pub(crate) fn restrict_build_env(command: &mut Command) {
         "CARGO_HOME",
         "CARGO_TARGET_DIR",
         "CARGO_BUILD_JOBS",
+        "CARGO_INCREMENTAL",
         "RUST_TEST_THREADS",
     ]
     .to_vec();
@@ -1565,19 +1566,24 @@ fn apply_thread_limit(command: &mut Command, threads: Option<usize>) {
         return;
     };
     let value = threads.to_string();
-    let windows = cfg!(windows);
     for var in THREAD_LIMIT_VARS {
-        let already_set = command.get_envs().any(|(key, val)| {
-            val.is_some()
-                && if windows {
-                    key.eq_ignore_ascii_case(var)
-                } else {
-                    key == var
-                }
-        });
-        if !already_set {
-            command.env(var, &value);
-        }
+        set_env_default(command, var, &value);
+    }
+}
+
+/// Sets `var` on `command` unless its environment already holds it.
+fn set_env_default(command: &mut Command, var: &str, value: &str) {
+    let windows = cfg!(windows);
+    let already_set = command.get_envs().any(|(key, val)| {
+        val.is_some()
+            && if windows {
+                key.eq_ignore_ascii_case(var)
+            } else {
+                key == var
+            }
+    });
+    if !already_set {
+        command.env(var, value);
     }
 }
 
@@ -1602,6 +1608,8 @@ fn execute(
     command.envs(&opts.env);
     restrict_build_env(&mut command);
     apply_thread_limit(&mut command, opts.gate_test_threads);
+    // Incremental state slows a gate build and fills the target folder (#339).
+    set_env_default(&mut command, "CARGO_INCREMENTAL", "0");
     if let Some(sandbox) = sandbox {
         command = sandbox(command);
     }
@@ -3194,6 +3202,31 @@ error: 1 target failed:
             command_env(&jobs_set, "CARGO_BUILD_JOBS").as_deref(),
             Some("5")
         );
+    }
+
+    #[test]
+    fn gate_commands_build_without_incremental_unless_it_is_set() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = "printf 'I=%s\\n' \"${CARGO_INCREMENTAL-unset}\"";
+
+        // The user's own value wins; CI sets it to 0.
+        let inherited = std::env::var("CARGO_INCREMENTAL").ok();
+        let mut options = opts(Duration::from_secs(5), false, 40);
+        let outcome = run(dir.path(), &[cmd("", script)], &options);
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(
+            outcome.excerpt.trim(),
+            format!("I={}", inherited.as_deref().unwrap_or("0"))
+        );
+
+        // The room's value wins over both.
+        options
+            .env
+            .insert("CARGO_INCREMENTAL".to_string(), "1".to_string());
+        let outcome = run(dir.path(), &[cmd("", script)], &options);
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(outcome.excerpt.trim(), "I=1");
+        Ok(())
     }
 
     #[test]
