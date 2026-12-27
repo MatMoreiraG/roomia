@@ -73,6 +73,13 @@ if (-not (Test-Path (Join-Path $repo 'crates\roomia-cli\Cargo.toml'))) {
     throw "Run this script from a roomia checkout; $repo is not one."
 }
 
+# Windows keeps a running program's file locked, so an upgrade would stop halfway with old and
+# new files side by side.
+$running = Get-Process -Name 'roomia', 'roomia-app', 'roomia-plugin-host' -ErrorAction SilentlyContinue
+if ($running) {
+    throw "Close roomia first: $(($running.Name | Sort-Object -Unique) -join ', ') is running."
+}
+
 # Where cargo installs, chosen here and passed with --root, so the files checked and run below
 # are the ones just built, never whatever PATH or a cargo config points to.
 if ($env:CARGO_INSTALL_ROOT) {
@@ -177,7 +184,10 @@ exit 0
 if (-not $SkipApp) {
     # The shortcut starts the app in the user's folder, from the file just installed.
     $programs = [Environment]::GetFolderPath('Programs')
-    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $programs 'roomia.lnk'))
+    $link = Join-Path $programs 'roomia.lnk'
+    # A fresh shortcut: CreateShortcut opens an existing one and would keep its arguments.
+    Remove-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
     $shortcut.TargetPath = $app
     $shortcut.WorkingDirectory = $env:USERPROFILE
     $shortcut.Description = 'roomia'
