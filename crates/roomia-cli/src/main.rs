@@ -4152,9 +4152,14 @@ fn interactive_command(
 fn open_command(agent: &str, room: &Room) -> Result<String> {
     let (instance, config) = interactive_instance(agent, room)?;
     interactive_command(&instance, &config, room)?;
+    let program = roomia_core::jobs::runner_path(
+        env::current_exe().ok().as_deref(),
+        env::var_os("PATH"),
+    )
+    .context("could not find the roomia program")?;
     Ok(format!(
         "{} --room {} open {} --run",
-        shell_quote(&env::current_exe()?.to_string_lossy()),
+        shell_quote(&program.to_string_lossy()),
         shell_quote(&room.path().to_string_lossy()),
         shell_quote(instance.name()),
     ))

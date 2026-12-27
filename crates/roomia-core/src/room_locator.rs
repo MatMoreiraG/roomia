@@ -56,13 +56,35 @@ fn workspace_key_unfenced(base: &Path, root: &Path, directory: &DirectoryId) -> 
         return Ok(owner.key.clone());
     }
     if slot.retired {
-        return Ok(state::digest(&serde_json::to_vec(&(
-            "replacement workspace",
-            legacy,
-            directory,
-        ))?));
+        return directory.saved_digest(
+            |directory| {
+                Ok(state::digest(&serde_json::to_vec(&(
+                    "replacement workspace",
+                    &legacy,
+                    directory,
+                ))?))
+            },
+            |key| workspace_key_stored(base, key),
+        );
     }
     Ok(legacy)
+}
+
+/// Whether any lease, ledger, queue, rename marker or integration checkout uses `key`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn workspace_key_stored(base: &Path, key: &str) -> Result<bool> {
+    for name in [
+        format!("workspaces/{key}.lock"),
+        format!("workspaces/{key}.json"),
+        format!("workspaces/{key}.queue"),
+        format!("renames/by-workspace/{key}"),
+        format!("worktrees/{key}.integration"),
+    ] {
+        if base.join(name).try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -399,6 +421,36 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn a_replacement_workspace_key_survives_a_new_anonymous_device_number() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = Path::new("/project");
+        fs::create_dir(base.path().join("workspaces"))?;
+        fs::write(
+            workspace_slots_path(base.path()),
+            r#"{"/project":{"retired":true,"active":null}}"#,
+        )?;
+        let on = |device: u64| -> Result<DirectoryId> {
+            Ok(serde_json::from_value(
+                serde_json::json!({ "device": device, "inode": 7 }),
+            )?)
+        };
+        let key = |device| workspace_key_unfenced(base.path(), root, &on(device)?);
+        assert_eq!(key(49)?, key(50)?);
+
+        // A key saved with the device number in it, by an earlier version.
+        let saved = crate::state::digest(&serde_json::to_vec(&(
+            "replacement workspace",
+            crate::state::path_digest(root),
+            on(49)?,
+        ))?);
+        fs::write(base.path().join(format!("workspaces/{saved}.lock")), "")?;
+        assert_eq!(key(49)?, saved);
+        assert_eq!(key(50)?, saved);
+        Ok(())
+    }
 
     #[test]
     fn discovers_nested_and_standalone_moves_without_changing_bindings() -> Result<()> {
