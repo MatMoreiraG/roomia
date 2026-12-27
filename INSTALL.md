@@ -387,7 +387,7 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
    tool_timeout_sec = 660
    ```
 
-   For Antigravity and Copilot, `roomia lead agy` and `roomia lead copilot` register the MCP server and load the room’s startup cards through session-local rules. For Devin, register the roomia MCP server with `devin mcp add` and start the leader with `roomia lead devin`; a Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin. The [MCP notes](crates/NOTES.md#mcp) cover Claude Code’s instruction length setting and the Codex startup and compaction hook.
+   For Antigravity and Copilot, `roomia lead agy` and `roomia lead copilot` register the MCP server and load the room’s startup cards through session-local rules. agy stops a tool call after three minutes, so `roomia lead agy` registers the server with a 180 s call limit: `call_agent` and `job_continue` then start jobs in the background even when asked to wait. For Devin, register the roomia MCP server with `devin mcp add` and start the leader with `roomia lead devin`; a Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin. The [MCP notes](crates/NOTES.md#mcp) cover Claude Code’s instruction length setting and the Codex startup and compaction hook.
 
 4. Make a first call. From your shell:
 
