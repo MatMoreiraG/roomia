@@ -2159,19 +2159,21 @@ impl Worktree {
         } else {
             Vec::new()
         };
-        self.land_with_deliverables(room, candidate, &deliverables, None)
+        self.land_with_deliverables(room, candidate, None, &deliverables, None)
     }
 
-    /// `turn` is the lock file of the merge queue's turn. The Git command that moves the branch
-    /// keeps it locked until it exits, also when this process is killed meanwhile.
+    /// `parent` is the room head `candidate` was tested on. `turn` is the lock file of the merge
+    /// queue's turn. The Git command that moves the branch keeps it locked until it exits, also
+    /// when this process is killed meanwhile.
     pub(crate) fn land_with_deliverables(
         &self,
         room: &Room,
         candidate: &Candidate,
+        parent: Option<&str>,
         deliverables: &[PathBuf],
         turn: Option<&File>,
     ) -> Result<Landed, LandError> {
-        self.land_members(room, candidate, deliverables, &[], turn)
+        self.land_members(room, candidate, parent, deliverables, &[], turn)
     }
 
     /// Lands `commit`, the [`batch_candidate`] of the sealed `members` (#350), as
@@ -2186,7 +2188,7 @@ impl Worktree {
     ) -> Result<Landed, LandError> {
         let (first, _) = members.first().context("a batch without jobs")?;
         let candidate = Candidate::Merge(commit.into());
-        first.land_members(room, &candidate, &[], members, Some(turn))
+        first.land_members(room, &candidate, None, &[], members, Some(turn))
     }
 
     /// `members` are the jobs of a batch, this one included, with their sealed commits.
@@ -2194,6 +2196,7 @@ impl Worktree {
         &self,
         room: &Room,
         candidate: &Candidate,
+        parent: Option<&str>,
         deliverables: &[PathBuf],
         members: &[(&Self, &str)],
         turn: Option<&File>,
@@ -2258,10 +2261,16 @@ impl Worktree {
             }
             // The landed tree is the candidate's tree, so a branch that only moved along the
             // candidate's history still lands exactly what was tested. A branch reset below
-            // the job's starting commit would bring dropped room commits back, so that counts
-            // as moved, and so does one that no longer holds a parent's work.
+            // the job's starting commit, or below the parent commit that was tested, would
+            // bring dropped room commits back, so that counts as moved, and so does one that
+            // no longer holds a parent's work.
             Candidate::FastForward(sha) => {
-                if !is_ancestor(project, self.room_start(), &current)?
+                let before_parent = match parent {
+                    Some(parent) if parent != current => !is_ancestor(project, parent, &current)?,
+                    _ => false,
+                };
+                if before_parent
+                    || !is_ancestor(project, self.room_start(), &current)?
                     || !is_ancestor(project, &current, sha)?
                     || !self.unlanded_parents(&current)?.is_empty()
                 {
@@ -6265,6 +6274,41 @@ mod tests {
         }
         assert_eq!(room_head(&project)?, older);
         assert!(!project.join("room-result").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_forward_refuses_a_room_branch_reset_below_the_tested_parent() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "reset-parent")?;
+        let older = commit_file(&project, "first", "kept")?;
+        let tested = commit_file(&project, "second", "discarded")?;
+        let repo = project.to_str().context("utf-8 test path")?;
+        worktree_git(
+            &job.path,
+            ["fetch", "-q", "--no-write-fetch-head", "--", repo, &tested],
+        )?;
+        worktree_git(&job.path, ["merge", "-q", "--ff-only", &tested])?;
+        fs::write(job.path.join("result"), "job work")?;
+        let head = job.seal("reset-parent", &[".".into()])?;
+        let candidate = job.candidate(&tested)?;
+        assert_eq!(candidate, Candidate::FastForward(head.clone()));
+
+        worktree_git(&project, ["reset", "-q", "--hard", &older])?;
+        match job.land_with_deliverables(&room, &candidate, Some(&tested), &[], None) {
+            Err(LandError::HeadMoved(at)) => assert_eq!(at, older),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(room_head(&project)?, older);
+        assert!(!project.join("second").exists());
+        assert!(!project.join("result").exists());
+
+        worktree_git(&project, ["reset", "-q", "--hard", &tested])?;
+        let landed = job.land_with_deliverables(&room, &candidate, Some(&tested), &[], None)?;
+        assert_eq!(landed.from, tested);
+        assert_eq!(landed.to, head);
+        assert_eq!(room_head(&project)?, head);
         Ok(())
     }
 

@@ -1195,7 +1195,8 @@ fn finish_unchanged(
         ));
     }
     // The branch does not move, so there is no turn to hold.
-    let landed = worktree.land_with_deliverables(room, &Candidate::UpToDate, &deliverables, None);
+    let landed =
+        worktree.land_with_deliverables(room, &Candidate::UpToDate, None, &deliverables, None);
     let landed = match landed {
         Ok(landed) => landed,
         Err(LandError::Failed(error)) => return Err(error),
@@ -2343,12 +2344,15 @@ fn find_batch(queue: &Queue, step: &Step<'_>, jobs: &Jobs) -> Result<Option<Foun
         return Ok(None);
     }
     let policy = RoomPolicy::load(room.path())?;
-    if !policy.merge.batch || !fits_a_batch(room, jobs, &step.entry, step.pending)? {
+    if !policy.merge.batch {
+        return Ok(None);
+    }
+    let parent = project_head(room)?;
+    if !fits_a_batch(room, jobs, &step.entry, step.pending)? {
         return Ok(None);
     }
     let worktree = &step.pending.worktree;
     let target = worktree.merge_source().target;
-    let parent = project_head(room)?;
     if landed_outside::branch_head(&room.workspace(), &target).as_ref() != Some(&parent)
         || (policy.merge.land_when_dirty == LandWhenDirty::Never
             && !worktree.main_dirty_paths()?.is_empty())
@@ -2981,7 +2985,13 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             outcome
         };
         let turn = Some(&step.turn.lock.0);
-        match worktree.land_with_deliverables(step.room, &candidate, &deliverables, turn) {
+        match worktree.land_with_deliverables(
+            step.room,
+            &candidate,
+            Some(&parent),
+            &deliverables,
+            turn,
+        ) {
             Ok(landed) => {
                 let (state, reason) = landing_after(&tested);
                 step.log
