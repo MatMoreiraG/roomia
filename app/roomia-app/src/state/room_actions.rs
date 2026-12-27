@@ -340,7 +340,18 @@ mod words {
     pub fn rename_linux_only() -> &'static str {
         t(
             "room_actions.rename_linux_only",
-            "Renaming a room needs Windows, macOS or Linux with GNU libc.",
+            "Renaming a room needs macOS or Linux with GNU libc.",
+        )
+    }
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
+    pub fn rename_not_on_windows() -> &'static str {
+        t(
+            "room_actions.rename_not_on_windows",
+            "Renaming a room is not available on Windows yet. Nothing was changed.",
         )
     }
 }
@@ -900,7 +911,8 @@ pub fn check_name(current: &str, name: &str) -> Result<(), String> {
 
 /// Renames the room's project folder inside its parent through core's rename journal, with the
 /// saved leader sessions staged before and moved after, as `roomia rooms rename` does. Refused
-/// while a leader of the room runs; the journal refuses while a job of it runs.
+/// while a leader of the room runs; the journal refuses while a job of it runs. Refused on
+/// Windows before anything is written, as core's rename is.
 #[cfg(any(
     windows,
     target_os = "macos",
@@ -909,6 +921,10 @@ pub fn check_name(current: &str, name: &str) -> Result<(), String> {
 pub fn rename(room_path: &Path, name: &str) -> Result<Renamed, String> {
     use roomia_core::room_locator;
 
+    // Enrolling, the leader sweep and the session staging below all write before core is asked.
+    if cfg!(windows) {
+        return Err(words::rename_not_on_windows().into());
+    }
     let name = name.trim();
     let room = Room::open(room_path).map_err(text_of)?;
     let id = match room.id().map_err(text_of)? {
@@ -1347,13 +1363,29 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_is_refused_on_windows_before_anything_is_written() {
+        let temp = tempfile::tempdir().unwrap();
+        if isolated(
+            "state::room_actions::tests::a_rename_is_refused_on_windows_before_anything_is_written",
+            temp.path(),
+            None,
+        ) {
+            return;
+        }
+        let room = Room::init(temp.path().join("first")).unwrap();
+        let before = tree(temp.path(), Path::new(""));
+        assert_eq!(
+            rename(room.path(), "final").unwrap_err(),
+            words::rename_not_on_windows()
+        );
+        assert_eq!(tree(temp.path(), Path::new("")), before);
+    }
+
     /// The folder holding `git`, for the child's PATH: the rename journal checks the room marker
     /// with Git.
-    #[cfg(any(
-        windows,
-        target_os = "macos",
-        all(target_os = "linux", target_env = "gnu")
-    ))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     fn git_dir() -> PathBuf {
         let path = std::env::var_os("PATH").unwrap();
         std::env::split_paths(&path)
@@ -1366,11 +1398,7 @@ mod tests {
 
     /// A rename keeps the pane slots, the selection (the focused pane and the remembered room) and
     /// the saved leader sessions, read again as after a restart.
-    #[cfg(any(
-        windows,
-        target_os = "macos",
-        all(target_os = "linux", target_env = "gnu")
-    ))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     #[test]
     fn a_rename_keeps_pane_slots_selection_and_sessions_after_a_restart() {
         use crate::state::{panes, settings};

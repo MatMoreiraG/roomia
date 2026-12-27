@@ -724,6 +724,11 @@ pub fn rename_with(
     name: &str,
     participant: Option<&dyn RenameParticipant>,
 ) -> Result<RenameOutcome> {
+    // The rename holds locks on folders inside the project, and NTFS refuses to rename a folder
+    // with open handles inside. Refuse before any marker or trust change, so no room is left fenced.
+    if cfg!(windows) {
+        bail!("renaming a room is not available on Windows yet; nothing was changed");
+    }
     room.verify_directory()?;
     let id = room.id()?.context("room must be enrolled before rename")?;
     start(

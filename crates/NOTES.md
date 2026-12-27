@@ -58,7 +58,7 @@ rename keeps its entry too. Registering or opening the room at its new folder ad
 (the identity binding and registry entry follow it) when the recorded folder is gone and the
 directory identity matches.
 
-`roomia rooms rename NAME` (Linux, GNU libc) renames the room's project folder inside its parent
+`roomia rooms rename NAME` (macOS, and Linux with GNU libc) renames the room's project folder inside its parent
 through the core rename journal (`room_locator::rename`), which repairs retained checkouts, the
 merge queue, the integration checkout, the registry, the workspace binding and trust. The CLI
 refuses while a leader of the room runs (`leaders::blocking_for`), sweeps records of exited
@@ -66,6 +66,9 @@ leaders, stages the saved leader sessions before the move (`leaders::stage_histo
 moves them after the commit (`commit_history_move`). A saved leader folder outside the project
 (the shell's folder) is kept. `roomia rooms recover-rename OPERATION` (hidden) finishes an
 interrupted rename and then moves saved sessions left under the original key.
+Windows has no rename: the journal holds locks on `<room>` and `<room>/jobs` across the folder move,
+and NTFS refuses to move a folder with open handles inside. Core (`rename_with`) and the app refuse
+before writing anything. `recover-rename` is not built there, since it takes the same locks.
 `roomia rooms relink [--workspace DIR]` verifies the room at its current folder by marker and
 directory identity, adopts a move made outside Roomia when the recorded folder is gone and the
 directory identity matches, and moves saved sessions left under an earlier key. Adoption updates
