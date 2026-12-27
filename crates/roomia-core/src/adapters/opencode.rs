@@ -970,9 +970,9 @@ fn models_with(
 
 /// Session support of `roomia lead opencode` (`leaders::support`). Checked against OpenCode
 /// 2.2.6's `--help`: `--session ID` continues a session ("or creates it if it does not exist"),
-/// `--continue` takes the last one; no fork option, and its CLI docs list none. The accepted id
-/// format is not documented, so roomia does not set one and the running session's id stays
-/// unknown: resuming it is not offered.
+/// `--continue` takes the last one; no fork option, and its CLI docs list none. The arguments alone
+/// set no id (`sets_session_id` is false). `roomia lead` picks a `ses_` id only for a launch with
+/// its private server, after creating that session there, so only a recorded id can be resumed.
 pub const LEAD_SESSIONS: crate::leaders::SessionSupport = crate::leaders::SessionSupport {
     sets_session_id: false,
     resume_by_id: true,
