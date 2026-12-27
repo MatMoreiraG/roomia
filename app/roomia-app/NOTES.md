@@ -241,8 +241,9 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   (`roomia_core::vault::affects`) read on the background executor through `memory_read::affects`;
   nothing is executed and no model is called. The tab keeps one answer and asks again when the
   snapshot changes or after `STALENESS_EVERY`; core re-reads the project only when `HEAD` or the
-  uncommitted changes differ. It sees imports only (`#[cfg(test)]` imports count as ordinary use)
-  and tracked files only, so an empty part says "none found", never that nothing breaks.
+  uncommitted changes differ. It sees imports only (a Rust file whose imports of the file are all
+  in `#[cfg(test)]` code is listed under tests) and tracked files only, so an empty part says
+  "none found", never that nothing breaks.
 - **New note** creates an unstructured text file in `user/`, opens its editor and saves it to the
   vault repository as `user`. Agent notes are never editable. Obsidian opens the selected room's
   vault when its command is installed and its `obsidian.json` (read only, never written) lists the

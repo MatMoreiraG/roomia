@@ -124,6 +124,9 @@ pub struct FileEntry {
     pub imports: Vec<ImportEntry>,
     /// Other files that import or re-export from this file (feeds *Imported by*).
     pub imported_by: Vec<ImportedByEntry>,
+    /// Files of `imported_by` whose imports of this file are all in Rust test-only code
+    /// (`#[cfg(test)]`).
+    pub test_only_importers: Vec<String>,
     /// `pub use` re-exports in this file that resolve to another file.
     pub reexported_from: Vec<ReexportEntry>,
     /// Full item outline populated when `lines > outline_min_lines`.
@@ -414,6 +417,9 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
     let mut parse_failures: Vec<ParseFailure> = Vec::new();
     let mut all_edges: BTreeSet<ImportEdge> = BTreeSet::new();
     let mut reverse_edges: BTreeMap<String, BTreeSet<ImportedByEntry>> = BTreeMap::new();
+    // Rust imports as `(target, importer)`, by whether test-only code holds them.
+    let mut test_uses: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut code_uses: BTreeSet<(String, String)> = BTreeSet::new();
 
     for rel in &tracked {
         let lang = file_langs[rel.as_str()].as_str();
@@ -463,6 +469,9 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
                     extract_items(&ast.items, scope_mod, &[], &mut ctx);
                     entry.defines = ctx.defines;
                     entry.outline = ctx.outline;
+                    if is_test_only(&ast.attrs) {
+                        ctx.uses.iter_mut().for_each(|raw| raw.test = true);
+                    }
                     ctx.uses
                 }
                 Some(Err(err)) => {
@@ -498,6 +507,12 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
                 if let Some(target) = target_file.as_deref()
                     && target != rel
                 {
+                    let uses = if raw.test {
+                        &mut test_uses
+                    } else {
+                        &mut code_uses
+                    };
+                    uses.insert((target.to_owned(), rel.clone()));
                     all_edges.insert(ImportEdge {
                         from: rel.clone(),
                         to: target.to_owned(),
@@ -596,6 +611,12 @@ pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
     for file in &mut files {
         if let Some(importers) = reverse_edges.remove(&file.path) {
             file.imported_by = importers.into_iter().collect();
+        }
+    }
+    for (target, from) in test_uses.difference(&code_uses) {
+        // `files` follows `tracked`, which is sorted.
+        if let Ok(at) = files.binary_search_by(|file| file.path.cmp(target)) {
+            files[at].test_only_importers.push(from.clone());
         }
     }
 
@@ -1770,6 +1791,31 @@ struct RawUse {
     alias: Option<String>,
     glob: bool,
     line: usize,
+    /// Inside test-only code; the fallback scanner never sets it.
+    test: bool,
+}
+
+/// Whether `attrs` hold a `cfg` that only a test build meets: `test`, `all(test, ..)`, or an
+/// `any` of such. `not(..)` never counts.
+fn is_test_only(attrs: &[Attribute]) -> bool {
+    fn needs_test(meta: &Meta) -> bool {
+        let Meta::List(list) = meta else {
+            return meta.path().is_ident("test");
+        };
+        let Ok(inner) = list.parse_args_with(
+            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+        ) else {
+            return false;
+        };
+        if list.path.is_ident("all") {
+            inner.iter().any(needs_test)
+        } else {
+            list.path.is_ident("any") && !inner.is_empty() && inner.iter().all(needs_test)
+        }
+    }
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg") && attr.parse_args::<Meta>().is_ok_and(|meta| needs_test(&meta))
+    })
 }
 
 struct ExtractCtx<'a> {
@@ -1911,6 +1957,7 @@ fn extract_items(
                 let (line, _) = span_lines(u.span(), ctx.line_index);
                 let reexport = is_public_vis(&u.vis);
                 let mut prefix = Vec::new();
+                let first = ctx.uses.len();
                 expand_use_tree(
                     &u.tree,
                     &mut prefix,
@@ -1920,6 +1967,9 @@ fn extract_items(
                     line,
                     &mut ctx.uses,
                 );
+                if is_test_only(&u.attrs) {
+                    ctx.uses[first..].iter_mut().for_each(|raw| raw.test = true);
+                }
             }
             _ => {}
         }
@@ -2186,7 +2236,11 @@ fn extract_mod(m: &ItemMod, scope_mod: &[String], name_prefix: &[String], ctx: &
         child_scope.push(ident.clone());
         let mut child_prefix = name_prefix.to_vec();
         child_prefix.push(ident);
+        let first = ctx.uses.len();
         extract_items(inline_items, &child_scope, &child_prefix, ctx);
+        if is_test_only(&m.attrs) {
+            ctx.uses[first..].iter_mut().for_each(|raw| raw.test = true);
+        }
     }
 }
 
@@ -2250,6 +2304,7 @@ fn expand_use_tree(
                 alias: None,
                 glob: false,
                 line,
+                test: false,
             });
         }
         UseTree::Rename(r) => {
@@ -2266,6 +2321,7 @@ fn expand_use_tree(
                 alias: Some(r.rename.to_string()),
                 glob: false,
                 line,
+                test: false,
             });
         }
         UseTree::Glob(_) => {
@@ -2277,6 +2333,7 @@ fn expand_use_tree(
                 alias: None,
                 glob: true,
                 line,
+                test: false,
             });
         }
         UseTree::Group(g) => {
@@ -2356,6 +2413,7 @@ fn fallback_scan_rust(
                         alias,
                         glob,
                         line: line_no,
+                        test: false,
                     });
                 }
             }
