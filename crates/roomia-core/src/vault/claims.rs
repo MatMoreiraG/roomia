@@ -1,0 +1,635 @@
+//! Claims: one stored record per statement about the code, with the lines that prove it.
+//!
+//! A claim is a TOML file, `vault/claims/<id>.toml`, meant to be read by hand: the statement, who
+//! wrote it, and for each piece of evidence the file, commit, enclosing symbol, quoted lines and
+//! their SHA-256. The file name is the id. It is not markdown, so nothing that reads notes sees
+//! it, and filing one changes no note.
+//!
+//! [`Vault::check_claims`] compares the evidence with the working tree, uncommitted changes
+//! included. Nothing is stored: a claim is current when every quoted excerpt is still there word
+//! for word, in the same file (renames followed) and the same symbol, wherever its lines went.
+//! Anything else needs a look, with the reason and the original excerpt. A place is never
+//! guessed: lines that now sit in another file, in another symbol or in several places need a
+//! look even though the text is the same.
+
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, HashMap},
+    fmt::{self, Write as _},
+    fs, io,
+    path::Path,
+    rc::Rc,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{
+    NoteActor, Vault,
+    coverage::scan_secrets,
+    hex, index,
+    inventory::{self, OutlineEntry},
+    slug,
+    stale::Project,
+    write::{single_line, write_numbered_as},
+};
+use crate::languages::LanguageSet;
+
+/// The vault folder of the claim records.
+pub const CLAIMS_FOLDER: &str = "claims";
+/// The most lines one piece of evidence may quote.
+pub const EXCERPT_LINES: usize = 60;
+/// Files larger than this are not searched for lines that left their own file.
+const SEARCHED_BYTES: u64 = 4 << 20;
+
+/// One statement about the code and what it rests on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    /// The record's file name without `.toml`.
+    #[serde(skip)]
+    pub id: String,
+    pub text: String,
+    pub writer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    /// `YYYY-MM-DD`.
+    pub created: String,
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
+}
+
+/// Quoted lines of one file, as they were when the claim was written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    /// Relative to the workspace.
+    pub file: String,
+    /// The commit checked out when the lines were quoted; none without git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The lines were not in `revision` yet: they came from uncommitted changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncommitted: bool,
+    /// The innermost item holding the lines, such as `Vault::lock`, when the language has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// The first quoted line, 1-based. For the reader: the check goes by the excerpt.
+    pub line: usize,
+    /// SHA-256 of `excerpt`; tells an edited record from an edited file.
+    pub fingerprint: String,
+    pub excerpt: String,
+}
+
+/// The records of a vault. A file that cannot be read is listed, not skipped in silence.
+#[derive(Debug, Default)]
+pub struct Claims {
+    pub claims: Vec<Claim>,
+    /// Record id and why it could not be read.
+    pub unreadable: Vec<(String, String)>,
+}
+
+/// A line of a workspace file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub file: String,
+    /// 1-based.
+    pub line: usize,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.file, self.line)
+    }
+}
+
+/// Whether evidence still holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The lines are unchanged and are here now.
+    Current(Place),
+    NeedsLook(Reason),
+}
+
+/// Why evidence needs a look.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The record's excerpt does not match its own fingerprint.
+    RecordEdited,
+    /// The file is gone (or unreadable) and its lines were not found elsewhere.
+    FileGone,
+    /// The file, under its current name, no longer holds the lines.
+    Changed { file: String },
+    /// The lines left their file and are now, once, in another one.
+    Moved(Place),
+    /// The lines are now in another item, or in none (`now`).
+    OtherSymbol { now: Option<String>, place: Place },
+    /// The lines are there several times and nothing tells which ones were meant.
+    Ambiguous { file: String, places: usize },
+    /// The file does not parse, so the symbol cannot be confirmed.
+    Unparsed { file: String },
+}
+
+impl Reason {
+    /// The reason in words, for the evidence it is about.
+    pub fn explain(&self, evidence: &Evidence) -> String {
+        match self {
+            Self::RecordEdited => {
+                "the record was edited: its excerpt no longer matches its fingerprint".to_owned()
+            }
+            Self::FileGone => format!("{} is gone", evidence.file),
+            Self::Changed { file } => format!("the quoted lines are no longer in {file}"),
+            Self::Moved(place) => format!("the quoted lines are now at {place}"),
+            Self::OtherSymbol { now, place } => {
+                let was = evidence.symbol.as_deref().unwrap_or_default();
+                match now {
+                    Some(now) => {
+                        format!("the quoted lines are now in `{now}`, not `{was}` ({place})")
+                    }
+                    None => format!("the quoted lines are no longer in `{was}` ({place})"),
+                }
+            }
+            Self::Ambiguous { file, places } => {
+                format!("{file} now holds the quoted lines {places} times")
+            }
+            Self::Unparsed { file } => {
+                format!("{file} does not parse, so the place cannot be confirmed")
+            }
+        }
+    }
+}
+
+/// One piece of evidence, as stored, and whether it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceCheck {
+    pub evidence: Evidence,
+    pub verdict: Verdict,
+}
+
+impl EvidenceCheck {
+    /// `current: src/a.rs:12`, or `needs a look: REASON` followed by the original excerpt.
+    pub fn describe(&self) -> String {
+        let evidence = &self.evidence;
+        let reason = match &self.verdict {
+            Verdict::Current(place) => return format!("current: {place}"),
+            Verdict::NeedsLook(reason) => reason.explain(evidence),
+        };
+        let mut out = format!("needs a look: {reason}\n");
+        let _ = write!(out, "quoted from {}:{}", evidence.file, evidence.line);
+        if let Some(revision) = &evidence.revision {
+            let short: String = revision.chars().take(10).collect();
+            let _ = write!(out, " at {short}");
+            if evidence.uncommitted {
+                out.push_str(" plus uncommitted changes");
+            }
+        }
+        out.push(':');
+        for line in evidence.excerpt.lines() {
+            out.push_str("\n    ");
+            out.push_str(line);
+        }
+        out
+    }
+}
+
+/// A claim's evidence, checked against the working tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimCheck {
+    pub id: String,
+    pub evidence: Vec<EvidenceCheck>,
+}
+
+impl ClaimCheck {
+    /// Every piece of evidence holds. A claim without evidence is never current.
+    pub fn is_current(&self) -> bool {
+        !self.evidence.is_empty()
+            && self
+                .evidence
+                .iter()
+                .all(|check| matches!(check.verdict, Verdict::Current(_)))
+    }
+
+    pub fn label(&self) -> &'static str {
+        if self.is_current() {
+            "current"
+        } else {
+            "needs a look"
+        }
+    }
+}
+
+impl Vault {
+    /// Quotes lines `first` to `last` (1-based, inclusive) of a workspace file as evidence.
+    ///
+    /// Refused when the check could not find them again for certain (the same lines appear twice
+    /// in the same symbol) and when they seem to hold a secret, since the record keeps them.
+    pub fn quote(&self, file: &str, first: usize, last: usize) -> Result<Evidence> {
+        let rel = index::normalize(file.trim())
+            .filter(|path| !path.is_empty())
+            .with_context(|| format!("{file} is not a path inside the workspace"))?;
+        let mut checker = Checker::open(self);
+        let source = checker
+            .source(&rel)
+            .with_context(|| format!("could not read {rel}"))?;
+        let lines: Vec<&str> = source.text.lines().collect();
+        ensure!(
+            first >= 1 && first <= last && last <= lines.len(),
+            "{rel} has {} lines: cannot quote {first} to {last}",
+            lines.len()
+        );
+        let (mut first, mut last) = (first, last);
+        while first < last && lines[first - 1].trim().is_empty() {
+            first += 1;
+        }
+        while first < last && lines[last - 1].trim().is_empty() {
+            last -= 1;
+        }
+        let quoted = &lines[first - 1..last];
+        ensure!(
+            quoted.len() <= EXCERPT_LINES,
+            "evidence quotes at most {EXCERPT_LINES} lines"
+        );
+        let excerpt = quoted.join("\n");
+        ensure!(
+            excerpt.contains(char::is_alphanumeric),
+            "lines {first} to {last} of {rel} have no words to recognise them by"
+        );
+        ensure!(
+            scan_secrets(&excerpt).is_empty(),
+            "lines {first} to {last} of {rel} seem to hold a secret"
+        );
+        let symbol = source
+            .outline(&checker.langs)
+            .and_then(|outline| enclosing(outline, first, quoted.len()))
+            .map(str::to_owned);
+        match locate(&source, &checker.langs, &excerpt, symbol.as_deref()) {
+            Located::At(line) if line == first => {}
+            Located::Unsure(Reason::Ambiguous { places, .. }) => {
+                bail!("{rel} holds these lines {places} times: quote more lines around them")
+            }
+            _ => bail!("could not find lines {first} to {last} of {rel} again"),
+        }
+        let revision = checker.project.head().map(str::to_owned);
+        let committed = revision
+            .as_deref()
+            .and_then(|head| checker.project.blob(head, &rel))
+            .map(|old| String::from_utf8_lossy(&old).into_owned())
+            .unwrap_or_default();
+        let uncommitted = revision.is_some() && occurrences(&committed, &excerpt).is_empty();
+        Ok(Evidence {
+            file: rel,
+            revision,
+            uncommitted,
+            symbol,
+            line: first,
+            fingerprint: fingerprint(&excerpt),
+            excerpt,
+        })
+    }
+
+    /// Files a claim under a slug of its text and commits only that record.
+    pub fn file_claim(
+        &self,
+        actor: NoteActor<'_>,
+        text: &str,
+        evidence: Vec<Evidence>,
+    ) -> Result<Claim> {
+        ensure!(self.exists(), "this room has no vault");
+        let text = single_line(text);
+        ensure!(!text.is_empty(), "the claim is empty");
+        ensure!(!evidence.is_empty(), "a claim needs evidence");
+        ensure!(
+            scan_secrets(&text).is_empty(),
+            "the claim seems to hold a secret"
+        );
+        let mut claim = Claim {
+            id: String::new(),
+            text,
+            writer: actor.writer().to_owned(),
+            job: actor.job().map(str::to_owned),
+            created: Local::now().format("%Y-%m-%d").to_string(),
+            evidence,
+        };
+        let bytes = toml::to_string(&claim)?;
+
+        let _lock = self.lock()?;
+        let folder = self.root.join(CLAIMS_FOLDER);
+        fs::create_dir_all(&folder)?;
+        ensure!(
+            fs::symlink_metadata(&folder)?.is_dir(),
+            "invalid vault folder {}",
+            folder.display()
+        );
+        let name = write_numbered_as(&folder, &slug(&claim.text), "toml", bytes.as_bytes())?;
+        let path = format!("{CLAIMS_FOLDER}/{name}");
+        if let Err(error) = self.commit_paths(actor.writer(), "File a claim", &[&path]) {
+            self.remove_uncommitted_note(&path);
+            return Err(error);
+        }
+        claim.id = name.trim_end_matches(".toml").to_owned();
+        Ok(claim)
+    }
+
+    /// Every stored claim, by id.
+    pub fn claims(&self) -> Result<Claims> {
+        let mut found = Claims::default();
+        if !self.exists() {
+            return Ok(found);
+        }
+        let _lock = self.lock_shared()?;
+        let entries = match fs::read_dir(self.root.join(CLAIMS_FOLDER)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(found),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = name.strip_suffix(".toml") else {
+                continue;
+            };
+            match read_claim(&entry.path(), id) {
+                Ok(claim) => found.claims.push(claim),
+                Err(error) => found.unreadable.push((id.to_owned(), format!("{error:#}"))),
+            }
+        }
+        found.claims.sort_by(|a, b| a.id.cmp(&b.id));
+        found.unreadable.sort();
+        Ok(found)
+    }
+
+    /// Checks claims against the working tree as it is now. Reads only; nothing is saved.
+    pub fn check_claims(&self, claims: &[Claim]) -> Vec<ClaimCheck> {
+        let mut checker = Checker::open(self);
+        claims
+            .iter()
+            .map(|claim| ClaimCheck {
+                id: claim.id.clone(),
+                evidence: claim
+                    .evidence
+                    .iter()
+                    .map(|evidence| EvidenceCheck {
+                        evidence: evidence.clone(),
+                        verdict: checker.check(evidence),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+fn read_claim(path: &Path, id: &str) -> Result<Claim> {
+    let mut claim: Claim = toml::from_str(&fs::read_to_string(path)?)?;
+    id.clone_into(&mut claim.id);
+    ensure!(!claim.evidence.is_empty(), "the claim has no evidence");
+    for evidence in &claim.evidence {
+        ensure!(
+            index::normalize(&evidence.file).as_deref() == Some(evidence.file.as_str()),
+            "{} is not a path inside the workspace",
+            evidence.file
+        );
+    }
+    Ok(claim)
+}
+
+fn fingerprint(excerpt: &str) -> String {
+    hex(&Sha256::digest(excerpt.as_bytes()))
+}
+
+/// A workspace file read once per check.
+struct Source {
+    path: String,
+    text: String,
+    /// The file's items, read when first asked for; `None` inside when it does not parse.
+    outline: OnceCell<Option<Vec<OutlineEntry>>>,
+}
+
+impl Source {
+    fn outline(&self, langs: &LanguageSet) -> Option<&[OutlineEntry]> {
+        self.outline
+            .get_or_init(|| {
+                let found = inventory::preview(&self.path, &self.text, langs);
+                (!found.syn_failed).then_some(found.outline)
+            })
+            .as_deref()
+    }
+}
+
+/// The lines (1-based) where `excerpt` starts in `text`, compared whole line by whole line.
+fn occurrences(text: &str, excerpt: &str) -> Vec<usize> {
+    let lines: Vec<&str> = text.lines().collect();
+    let wanted: Vec<&str> = excerpt.lines().collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    lines
+        .windows(wanted.len())
+        .enumerate()
+        .filter(|(_, window)| *window == wanted.as_slice())
+        .map(|(start, _)| start + 1)
+        .collect()
+}
+
+/// The innermost item covering `count` lines from `line`.
+fn enclosing(outline: &[OutlineEntry], line: usize, count: usize) -> Option<&str> {
+    let last = line + count.max(1) - 1;
+    outline
+        .iter()
+        .filter(|item| item.start_line <= line && last <= item.end_line)
+        .min_by_key(|item| item.end_line - item.start_line)
+        .map(|item| item.name.as_str())
+}
+
+enum Located {
+    At(usize),
+    /// The file does not hold the lines.
+    Missing,
+    Unsure(Reason),
+}
+
+/// Finds `excerpt` in `source`. Copies elsewhere in the file do not matter while exactly one is
+/// inside `symbol`; without a symbol the excerpt must be there exactly once.
+fn locate(source: &Source, langs: &LanguageSet, excerpt: &str, symbol: Option<&str>) -> Located {
+    let mut hits = occurrences(&source.text, excerpt);
+    let Some(&line) = hits.first() else {
+        return Located::Missing;
+    };
+    let file = source.path.clone();
+    if let Some(symbol) = symbol {
+        let Some(outline) = source.outline(langs) else {
+            return Located::Unsure(Reason::Unparsed { file });
+        };
+        let count = excerpt.lines().count();
+        hits.retain(|hit| enclosing(outline, *hit, count) == Some(symbol));
+        if hits.is_empty() {
+            return Located::Unsure(Reason::OtherSymbol {
+                now: enclosing(outline, line, count).map(str::to_owned),
+                place: Place { file, line },
+            });
+        }
+    }
+    match hits.as_slice() {
+        [line] => Located::At(*line),
+        _ => Located::Unsure(Reason::Ambiguous {
+            file,
+            places: hits.len(),
+        }),
+    }
+}
+
+/// The project while a batch of evidence is checked; files, renames and changed paths are read
+/// once.
+struct Checker<'a> {
+    workspace: &'a Path,
+    project: Project,
+    langs: LanguageSet,
+    sources: HashMap<String, Option<Rc<Source>>>,
+    /// Old path to new, by the evidence's revision.
+    renames: HashMap<String, BTreeMap<String, String>>,
+    /// Files that may have received moved lines, by the evidence's revision.
+    candidates: HashMap<Option<String>, Rc<Vec<String>>>,
+}
+
+impl<'a> Checker<'a> {
+    fn open(vault: &'a Vault) -> Self {
+        Self {
+            workspace: &vault.workspace,
+            project: Project::open(&vault.workspace),
+            langs: LanguageSet::load(vault.root.parent()),
+            sources: HashMap::new(),
+            renames: HashMap::new(),
+            candidates: HashMap::new(),
+        }
+    }
+
+    fn check(&mut self, evidence: &Evidence) -> Verdict {
+        if fingerprint(&evidence.excerpt) != evidence.fingerprint {
+            return Verdict::NeedsLook(Reason::RecordEdited);
+        }
+        let mut file = self.follow(evidence);
+        let mut source = self.source(&file);
+        if source.is_none()
+            && let Some(renamed) = self.renamed_by_hand(&file)
+        {
+            source = self.source(&renamed);
+            file = renamed;
+        }
+        if let Some(source) = &source {
+            let symbol = evidence.symbol.as_deref();
+            match locate(source, &self.langs, &evidence.excerpt, symbol) {
+                Located::At(line) => return Verdict::Current(Place { file, line }),
+                Located::Unsure(reason) => return Verdict::NeedsLook(reason),
+                Located::Missing => {}
+            }
+        }
+        Verdict::NeedsLook(match self.elsewhere(evidence, &file) {
+            Some(place) => Reason::Moved(place),
+            None if source.is_some() => Reason::Changed { file },
+            None => Reason::FileGone,
+        })
+    }
+
+    /// The evidence's file after the renames git sees since its revision. A revision that is
+    /// gone (rewritten history) leaves the path as it was.
+    fn follow(&mut self, evidence: &Evidence) -> String {
+        let Some(revision) = &evidence.revision else {
+            return evidence.file.clone();
+        };
+        self.renames
+            .entry(revision.clone())
+            .or_insert_with(|| {
+                self.project
+                    .resolve(revision)
+                    .map(|base| self.project.renames(&base))
+                    .unwrap_or_default()
+            })
+            .get(&evidence.file)
+            .unwrap_or(&evidence.file)
+            .clone()
+    }
+
+    /// The untracked file a missing `file` was renamed to without telling git: the only one with
+    /// exactly the content `file` has at HEAD.
+    fn renamed_by_hand(&mut self, file: &str) -> Option<String> {
+        let old = self.project.blob(self.project.head()?, file)?;
+        let old = String::from_utf8_lossy(&old);
+        let mut same = None;
+        for path in self.candidates(None).iter() {
+            if self
+                .searched(path)
+                .is_some_and(|source| source.text.lines().eq(old.lines()))
+            {
+                if same.is_some() {
+                    return None;
+                }
+                same = Some(path.clone());
+            }
+        }
+        same
+    }
+
+    /// Where the lines are when exactly one other changed or new file holds them, once.
+    fn elsewhere(&mut self, evidence: &Evidence, current: &str) -> Option<Place> {
+        let mut found = None;
+        for path in self.candidates(evidence.revision.as_deref()).iter() {
+            if path == current {
+                continue;
+            }
+            let Some(source) = self.searched(path) else {
+                continue;
+            };
+            for line in occurrences(&source.text, &evidence.excerpt) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(Place {
+                    file: path.clone(),
+                    line,
+                });
+            }
+        }
+        found
+    }
+
+    /// Files changed since `revision` (none given: only new files git does not track).
+    fn candidates(&mut self, revision: Option<&str>) -> Rc<Vec<String>> {
+        let key = revision.map(str::to_owned);
+        if let Some(known) = self.candidates.get(&key) {
+            return Rc::clone(known);
+        }
+        let mut files = self.project.untracked();
+        if let Some(base) = revision.and_then(|revision| self.project.resolve(revision)) {
+            files.extend(self.project.changed_since(&base));
+        }
+        let files = Rc::new(files);
+        self.candidates.insert(key, Rc::clone(&files));
+        files
+    }
+
+    /// [`Self::source`], leaving out files too large to search.
+    fn searched(&mut self, rel: &str) -> Option<Rc<Source>> {
+        let size = fs::metadata(self.workspace.join(rel)).ok()?.len();
+        if size > SEARCHED_BYTES {
+            return None;
+        }
+        self.source(rel)
+    }
+
+    fn source(&mut self, rel: &str) -> Option<Rc<Source>> {
+        if let Some(known) = self.sources.get(rel) {
+            return known.clone();
+        }
+        let source = fs::read(self.workspace.join(rel)).ok().map(|bytes| {
+            Rc::new(Source {
+                path: rel.to_owned(),
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+                outline: OnceCell::new(),
+            })
+        });
+        self.sources.insert(rel.to_owned(), source.clone());
+        source
+    }
+}
+
+#[cfg(test)]
+mod tests;
