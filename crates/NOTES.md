@@ -549,6 +549,13 @@ own checkout keeps no diff and gets no tag. A send-back drops both marks. `[merg
 (default `any`) lets only the user approve; the leader can still send back and reject. The CLI is the
 user only from the user's own terminal, MCP is always the leader, and the app is the user.
 
+Handoff and next step (#226, `jobs/reviewed.rs`). The user can send a job waiting for review to the
+leader's mailbox (app "Send to leader review", `roomia merge ask-leader ID [--reason]`), once per
+commit; the job keeps waiting. A rejection's reply lists `next_steps`. For a rejected job the user
+picks one (app buttons, `roomia merge next-step ID redo|stronger|effort|later|leader`; `leader` only
+when the user rejected, in the app). The choice goes to the leader's mailbox, and the leader places
+the call; `later` sends nothing. Roomia starts no call by itself and locks no tool.
+
 `[merge] on_conflict` can resume the job's session (`same_agent`) or call `resolver_agent` (`resolver`) once in the kept checkout, then rerun the merge gate and park the job with a reason if the call or gate fails or a conflict remains. A merging job holds no chair, so the queue first waits for one (queued jobs leave it the next free one), lends it to the resolver and frees it again. No chair wait has a time limit (#349): a queued job, a conflict resolution and a send-back wait until a chair is free, the job is cancelled or the process is stopped. One wait ends with an error (#359, `Jobs::ensure_chair_can_free`): a leader waits for the job in the foreground (`leader_call` on the record names that process; background, handed-off and unattended work has none) and every chair the job could take is held by a job in review, a blocked job with a session or an open conversation, which only that leader can settle. The error names them. Queued time is not elapsed time, never counts against an estimate or limit and records no overrun; a queued job whose process died is marked failed.
 
 At most eight jobs of a room are unfinished at once (`MAX_UNFINISHED` in `jobs.rs`, #350), because a merging job holds no chair. Running, fixing and merging jobs count, also while they wait for the merge queue or a chair to fix; jobs in leader review, blocked, parked, finished or waiting for a job they started from do not. At the cap a new call stays queued even with a free chair, with the reason as its `phase` in `room_status` and `job_status`, and starts when the count drops. The cap never holds a fix round, an approved review, a send-back, a job that moves to a fallback agent or a conflict resolver (`uncapped` on the queued record), so the count can pass eight for a while.
