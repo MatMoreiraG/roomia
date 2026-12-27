@@ -64,7 +64,9 @@ impl Vault {
             return Ok(Selection::default());
         }
         let room = self.root.parent().context("the vault has no room folder")?;
-        let checks = Vault::at(room, checkout).check_claims(&claims);
+        let checks = Vault::at(room, checkout)
+            .fenced(self.fence.clone())
+            .check_claims(&claims);
 
         let wanted: BTreeSet<String> = paths
             .iter()

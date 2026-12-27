@@ -2356,6 +2356,19 @@ fn run_call(
                 .push_str(&format!("{sep}Draft: {} ({ask})", draft.display()));
         }
     }
+    // Facts come from stored claims alone, so they do not depend on the wiki.
+    if !resolving {
+        let checkout = run_room.workspace();
+        let declared = jobs.declared_paths(&job);
+        match vault.select_facts(&checkout, task, &declared) {
+            Ok(selection) if !selection.text.is_empty() => {
+                prompt.to_mut().push_str("\n\n");
+                prompt.to_mut().push_str(&selection.text);
+            }
+            Ok(_) => {}
+            Err(error) => jobs.append_warning(&job, format!("no facts given: {error:#}"))?,
+        }
+    }
     if let Some(form) = report {
         // The report replaces the Draft line, the verification line and the footer.
         prompt.to_mut().push_str("\n\n");
@@ -5184,6 +5197,110 @@ mod tests {
             "{seen}"
         );
         assert!(seen.contains("Your final reply is your report"), "{seen}");
+        Ok(())
+    }
+
+    const CLAIMED: &str = "pub fn hold_lock() {\n    let first = open();\n    wait(first);\n}\n";
+
+    /// Stores a claim on line 2 of `file`.
+    fn claim_line(vault: &Vault, text: &str, file: &str) -> Result<()> {
+        let actor = crate::vault::NoteActor::Agent {
+            writer: "claude2",
+            job: "j4x9z",
+        };
+        let evidence = vault.quote(file, 2, 2)?;
+        vault.file_claim(actor, text, vec![evidence])?;
+        Ok(())
+    }
+
+    /// The prompt of a call about `src/lock.rs` in a room with the wiki off and, if asked, one
+    /// claim on `claimed`.
+    fn prompt_with_claim(claimed: Option<&str>) -> Result<String> {
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path().join(".roomia"))?;
+        fs::write(room.path().join("room.toml"), "[vault]\nwiki = false\n")?;
+        let workspace = room.workspace();
+        let vault = Vault::init(room.path(), &workspace)?;
+        fs::create_dir(workspace.join("src"))?;
+        fs::write(workspace.join("src/lock.rs"), CLAIMED)?;
+        fs::write(workspace.join("src/other.rs"), CLAIMED)?;
+        if let Some(file) = claimed {
+            claim_line(&vault, "Opening comes first", file)?;
+        }
+        let config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        let mut seen = String::new();
+        call(
+            "codex",
+            &room,
+            &config,
+            "Fix src/lock.rs",
+            |_, _, _, _, prompt| {
+                seen = prompt.to_owned();
+                turn(Some("sess-facts"), Some("ok"), Usage::default())
+            },
+        )?;
+        let tmp = temp.path().to_str().context("temp path")?;
+        Ok(seen.replace(tmp, "$TMP"))
+    }
+
+    #[test]
+    fn facts_join_the_prompt_and_no_facts_leave_it_byte_identical() -> Result<()> {
+        let block = "\n\nFacts about this code, checked against your checkout:\n\
+                     - Opening comes first (src/lock.rs:2)";
+        let without = prompt_with_claim(None)?;
+        // A claim the task does not touch adds nothing.
+        assert_eq!(prompt_with_claim(Some("src/other.rs"))?, without);
+        let with = prompt_with_claim(Some("src/lock.rs"))?;
+        assert!(with.contains(block), "{with}");
+        assert_eq!(with.replacen(block, "", 1), without);
+        Ok(())
+    }
+
+    #[test]
+    fn facts_are_checked_in_the_jobs_own_checkout() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        let vault = Vault::init(room.path(), &project)?;
+        fs::create_dir(project.join("src"))?;
+        fs::write(project.join("src/lock.rs"), CLAIMED)?;
+        git_out(&project, &["add", "src/lock.rs"])?;
+        git_out(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-qm",
+                "lock",
+            ],
+        )?;
+        // Untracked, so current in the workspace and absent from the job's checkout.
+        fs::write(project.join("src/draft.rs"), CLAIMED)?;
+        claim_line(&vault, "Opening comes first", "src/lock.rs")?;
+        claim_line(&vault, "Only in the workspace", "src/draft.rs")?;
+
+        let mut seen = String::new();
+        call(
+            "codex",
+            &room,
+            &checkout_config(&temp),
+            "Fix src/lock.rs and src/draft.rs",
+            |_, _, _, _, prompt| {
+                seen = prompt.to_owned();
+                turn(Some("sess-own"), Some("ok"), Usage::default())
+            },
+        )?;
+        assert!(seen.contains("Checkout own."), "{seen}");
+        assert!(
+            seen.contains("\n- Opening comes first (src/lock.rs:2)"),
+            "{seen}"
+        );
+        assert!(!seen.contains("Only in the workspace"), "{seen}");
         Ok(())
     }
 
