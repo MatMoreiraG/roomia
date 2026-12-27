@@ -25,6 +25,7 @@ pub mod claims;
 mod config;
 pub(crate) mod coverage;
 pub mod explain;
+pub mod explain_reply;
 pub mod garden;
 mod generated;
 pub mod index;
