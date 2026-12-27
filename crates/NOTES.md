@@ -615,6 +615,11 @@ warning to a call that uses a worktree when `roomia_platform::fs::available_spac
 worktrees folder is below `workspace::LOW_DISK_BYTES` (10 GiB); no value means no
 warning. The app uses the same threshold for the crash folder's volume (#224). Setting the environment variable `ROOMIA_MIN_FREE_DISK=0` turns the warning off; the CLI test fixtures set it because the test disk is smaller than 10 GiB.
 
+App end record (#224, `app/roomia-app/src/crash.rs`): `crash::supervise` runs the window in a
+child of `roomia-app` (marked by `ROOMIA_APP_SUPERVISED`) and the parent writes `-end.md` with the
+signal or code and the stderr tail, using `process::install_forwarding`. It must be called before
+any thread starts. The pid in `app-run.json` is the child's.
+
 Check (#88, #350, `roomia-core/src/check.rs`). The merge queue is the only automatic test run: a
 finished job is never tested in its own checkout, and nothing lands without passing on the exact
 commit that lands. `[check] enabled = true` decides what follows when the queue's tests fail;
