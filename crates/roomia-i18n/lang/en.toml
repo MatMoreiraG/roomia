@@ -4,7 +4,6 @@
 
 "approvals.apply_to_all" = "Apply to all pending ({count})"
 "approvals.approve" = "Approve"
-"approvals.countdown_auto_approve" = "{seconds} s left. With no answer the call is approved automatically."
 "approvals.countdown_refuse" = "{seconds} s left. With no answer the call is refused."
 "approvals.deny" = "Deny"
 "approvals.title" = "Approve this call?"
