@@ -409,6 +409,8 @@ pub struct RoomiaApp {
     approvals: crate::state::approvals::Approvals,
     /// The previous run's crash to show on the first screen (`views::crash_notice`), if any.
     crash_notice: Option<LastCrash>,
+    /// The low disk space warning (`views::crash_notice`).
+    low_disk: crate::crash::LowDiskNotice,
     /// Move keyboard focus on the next frame, after a tab or room change.
     focus_pending: bool,
     /// The debug FPS overlay's numbers while it is on (`fps_overlay`); `None` costs nothing.
@@ -624,6 +626,7 @@ impl RoomiaApp {
             takeover: None,
             approvals: Default::default(),
             crash_notice,
+            low_disk: Default::default(),
             focus_pending: false,
             fps: fps_on.then(Default::default),
             fps_epoch: Instant::now(),
@@ -1522,6 +1525,9 @@ impl RoomiaApp {
                         cx.notify();
                     }
                     crate::crash::tick();
+                    if app.low_disk.update(crate::crash::low_disk()) {
+                        cx.notify();
+                    }
                     app.auto_tick(sample, cx);
                     app.sync_project(cx);
                     app.poll_every(app.settings.poll.files_ms)
@@ -2233,6 +2239,7 @@ impl Render for RoomiaApp {
                     .flatten(),
             )
             .children(self.login_overlay(cx))
+            .children(self.low_disk_overlay(cx))
             .children(self.crash_notice_overlay(cx))
             .children(self.approval_overlay(cx))
             .children(self.takeover_overlay(cx))

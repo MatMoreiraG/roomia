@@ -901,8 +901,8 @@ pub mod fs {
         imp::replace(tmp, dest)
     }
 
-    /// Bytes still available to this user on the volume holding `path`; `None` when unknown
-    /// (always on Windows).
+    /// Bytes still available to this user on the volume holding the folder `path`; `None` when
+    /// unknown.
     pub fn available_space(path: &Path) -> Option<u64> {
         imp::available_space(path)
     }
