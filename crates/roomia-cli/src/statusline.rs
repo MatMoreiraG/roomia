@@ -482,6 +482,7 @@ mod tests {
     -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         // A `.roomia` that links to a room stored elsewhere is named after its project.
+        let _state = crate::temp_state();
         let stored = roomia_core::room::Room::init(dir.path().join("store/a1b2"))?;
         fs::create_dir(dir.path().join("proj"))?;
         let link = dir.path().join("proj/.roomia");
@@ -866,6 +867,7 @@ mod tests {
         // A room with its own workspace is named after that workspace.
         let project = dir.path().join("project");
         fs::create_dir(&project)?;
+        let _state = crate::temp_state();
         let room = roomia_core::room::Room::init_with_workspace(
             dir.path().join("rooms/room"),
             Some(&project),

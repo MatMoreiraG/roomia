@@ -22,6 +22,8 @@ module_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 fn market(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_roomia"))
         .current_dir(root)
+        .env_clear()
+        .env("HOME", root.join("home"))
         .args(["plugin", "market"])
         .args(args)
         .output()
@@ -93,9 +95,10 @@ fn commands_that_write_plugin_state_stop_when_an_adoption_cannot_be_finished() {
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
             .current_dir(root)
+            .env_clear()
+            .env("HOME", root.join("home"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_CONFIG_HOME", root.join("config"))
-            .env_remove("ROOMIA_ROLE")
             .stdin(std::process::Stdio::null())
             .arg("plugin")
             .args(args)

@@ -852,6 +852,7 @@ fn vault_garden_dispatches_in_background_and_waits_by_id() -> Result<()> {
     project.git(&["init", "--quiet"])?;
     project.git(&["add", "src/lib.rs"])?;
     let room = project.path().join(".roomia");
+    let _state = TestStateHome::set(project.dir.path().join("home/state"));
     Room::init(&room)?;
     project.stdout(".", &["trust"])?;
     project.stdout(".", &["vault", "init"])?;
@@ -960,6 +961,7 @@ fn garden_auto_fixture(
     project.git(&["init", "--quiet"])?;
     project.git(&["add", "--all"])?;
     let room = project.path().join(".roomia");
+    let _state = TestStateHome::set(project.dir.path().join("home/state"));
     Room::init(&room)?;
     project.stdout(".", &["trust"])?;
     project.stdout(".", &["vault", "init"])?;

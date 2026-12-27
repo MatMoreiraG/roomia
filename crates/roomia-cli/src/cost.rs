@@ -257,6 +257,7 @@ mod tests {
     #[test]
     fn groups_and_sums_per_agent_rows() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path())?;
         let now = Utc::now();
         room.log_cost(entry("codex", None, 100, 20, 10, now))?;
@@ -283,6 +284,7 @@ mod tests {
     #[test]
     fn account_field_creates_a_separate_agent_row() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path())?;
         let now = Utc::now();
         room.log_cost(entry("codex", Some("work"), 80, 10, 12, now))?;
@@ -309,6 +311,7 @@ mod tests {
     #[test]
     fn adds_a_total_row_across_all_entries() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path())?;
         let now = Utc::now();
         room.log_cost(entry("codex", None, 100, 20, 10, now))?;
@@ -328,6 +331,7 @@ mod tests {
     #[test]
     fn since_excludes_entries_before_the_cutoff() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path())?;
         let now = Utc::now();
         room.log_cost(entry("codex", None, 999, 99, 99, now - TimeDelta::hours(2)))?;

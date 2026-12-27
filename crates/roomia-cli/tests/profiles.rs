@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use roomia_core::{room::Room, route::Settings};
+use roomia_core::{TestStateHome, room::Room, route::Settings};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -44,6 +44,11 @@ impl Fixture {
 
     fn room(&self) -> PathBuf {
         self.project().join(".roomia")
+    }
+
+    /// Keeps in-process calls in the state folder `run` gives the child.
+    fn state_home(&self) -> TestStateHome {
+        TestStateHome::set(self.home().join("state"))
     }
 
     fn profile(&self, name: &str, text: &str) -> Result<()> {
@@ -246,6 +251,7 @@ fn init_without_a_name_uses_standard_and_matches_a_room_made_before_profiles() -
         config.contains("[profile]\nname = \"standard\"\n"),
         "{config}"
     );
+    let _state = fixture.state_home();
     let legacy = Room::init(fixture.home().join("legacy"))?;
     assert_eq!(
         fs::read_to_string(room.join("routing.toml"))?,
@@ -466,6 +472,7 @@ fn room_refuses_to_start_and_lists_every_problem() -> Result<()> {
 #[test]
 fn rooms_without_a_profile_still_start() -> Result<()> {
     let fixture = Fixture::new()?;
+    let _state = fixture.state_home();
     Room::init(fixture.room())?;
     let output = fixture.roomia(&["mcp"])?;
     assert!(output.status.success(), "{}", stderr(&output));
