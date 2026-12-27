@@ -520,7 +520,7 @@ fn scan_line(line: &str, targets: &mut Vec<String>, code: &mut Option<usize>) {
 }
 
 /// Every `*.md` below `dir`, skipping dot folders (`.git`, `.drafts`, `.trash`) and the
-/// top-level templates folder, whose files are templates, not notes.
+/// top-level templates and wiki folders, whose files are templates and pages, not notes.
 pub(super) fn list_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -534,7 +534,8 @@ pub(super) fn list_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let templates = dir == root && name == super::schema::TEMPLATES_FOLDER;
-            if !name.starts_with('.') && !templates {
+            let wiki = dir == root && name == super::pages::WIKI_FOLDER;
+            if !name.starts_with('.') && !templates && !wiki {
                 list_markdown(root, &path, out);
             }
         } else if kind.is_file()
