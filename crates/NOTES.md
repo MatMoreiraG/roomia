@@ -1181,6 +1181,11 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
     symbol, several copies, file does not parse, record edited by hand.
   - Without git the check goes by text at the same path, so a rename reads as file gone. A
     revision lost to rewritten history only loses the renames. Results are not cached.
+  - `Vault::select_facts(checkout, task, paths)` (`vault/select.rs`, slice 3.2; nothing calls it
+    yet) picks the facts of one call: claims checked in `checkout`, only current ones, served by a
+    path the task or `paths` names or by an item the task names (plain words need backticks).
+    Named item first, then file, file name, folder, newest, id; at most 480 tokens
+    (`contract::prompt_tokens`), header included; empty when nothing matches. No wiki, no model.
 - **`roomia vault notes PATH`**: PATH is relative to the current folder when that is inside the
   workspace, else to the workspace; an absolute path must be inside it; `.` lists every anchored
   note. A note matches when an anchor is PATH, sits under it, or is a folder covering it. Left

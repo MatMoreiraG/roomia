@@ -44,6 +44,7 @@ pub mod retrieve;
 mod route;
 mod scaffold;
 pub mod schema;
+pub mod select;
 mod session;
 pub mod stale;
 mod template;
