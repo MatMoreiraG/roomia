@@ -2907,19 +2907,24 @@ mod tests {
         let lease = store.workspace_lease(&binding.workspace_key)?;
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename lock is busy"));
-        assert!(
-            format!("{error:#}").contains(&format!("process PID {pid} (")),
-            "{error:#}"
-        );
+        // Only Linux can list a lock's holders.
+        if cfg!(target_os = "linux") {
+            assert!(
+                format!("{error:#}").contains(&format!("process PID {pid} (")),
+                "{error:#}"
+            );
+        }
         drop(lease);
         let guard = open_directory(&room)?;
         guard.try_lock_file()?;
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename room is busy"));
-        assert!(
-            format!("{error:#}").contains(&format!("PID {pid}")),
-            "{error:#}"
-        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                format!("{error:#}").contains(&format!("PID {pid}")),
+                "{error:#}"
+            );
+        }
         // Unlock before closing: a child that a parallel test forked may still share the file.
         guard.unlock_file()?;
         drop(guard);
@@ -2949,9 +2954,15 @@ mod tests {
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("is still live"));
         assert!(
-            format!("{error:#}").contains(&format!("legacy runner PID {pid} (")),
+            format!("{error:#}").contains("deferred while legacy runner "),
             "{error:#}"
         );
+        if cfg!(target_os = "linux") {
+            assert!(
+                format!("{error:#}").contains(&format!("legacy runner PID {pid} (")),
+                "{error:#}"
+            );
+        }
         runner.unlock_file()?;
         drop(runner);
         fs::remove_file(runner_path)?;

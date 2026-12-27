@@ -469,6 +469,22 @@ fn is_refusal(error: &anyhow::Error) -> bool {
     error.is::<Refused>() || error.is::<program_folders::Refused>()
 }
 
+/// Refuse a symbolic link at a CLI input, which dotfile managers create, and say how to fix it.
+/// `what` completes "unsafe CLI ...", and `kind` names what the link must be replaced with.
+fn ensure_not_linked(
+    metadata: &std::fs::Metadata,
+    path: &Path,
+    what: &str,
+    kind: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        !metadata.is_symlink(),
+        "unsafe CLI {what}: {} is a symbolic link; replace the link with the real {kind}",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Reserve a name even when the user has no configuration there yet. A missing name
 /// would let the agent plant a file for the next CLI run. Never open an existing file.
 fn reserve_cli_file(path: &Path) -> Result<()> {
@@ -486,6 +502,7 @@ fn reserve_cli_file(path: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     let metadata = std::fs::symlink_metadata(path)?;
+    ensure_not_linked(&metadata, path, "configuration", "file")?;
     anyhow::ensure!(
         metadata.is_file(),
         "unsafe CLI configuration: {}",
@@ -541,8 +558,10 @@ fn cli_input_mounts(cli: Option<&str>, writable: &[PathBuf]) -> Result<Vec<PathB
         make_missing(&dir, folders)?;
         for name in folders {
             let path = dir.join(name);
+            let metadata = std::fs::symlink_metadata(&path)?;
+            ensure_not_linked(&metadata, &path, "directory", "folder")?;
             anyhow::ensure!(
-                std::fs::symlink_metadata(&path)?.is_dir(),
+                metadata.is_dir(),
                 "unsafe CLI directory: {}",
                 path.display()
             );
@@ -1160,6 +1179,44 @@ mod tests {
         std::os::unix::fs::symlink(&outside, account.join("settings.json"))?;
         assert!(mounts("claude").unwrap_err().is::<Refused>());
         assert_eq!(std::fs::read_to_string(outside)?, "fixture");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_cli_input_names_the_path_and_the_fix() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir()?;
+        let root = roomia_platform::fs::canonicalize(fixture.path())?;
+        let outside_file = root.join("outside.json");
+        std::fs::write(&outside_file, "{}")?;
+        let outside_folder = root.join("outside");
+        std::fs::create_dir(&outside_folder)?;
+        for (name, target, what, kind) in [
+            ("settings.json", &outside_file, "configuration", "file"),
+            ("skills", &outside_folder, "directory", "folder"),
+        ] {
+            let account = root.join(format!("account-{kind}"));
+            std::fs::create_dir(&account)?;
+            let link = account.join(name);
+            symlink(target, &link)?;
+            let error = program_mounts(
+                Some("claude"),
+                &Command::new("claude"),
+                std::slice::from_ref(&account),
+            )
+            .unwrap_err();
+            assert!(error.is::<Refused>());
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "unsafe CLI {what}: {} is a symbolic link; replace the link with the real \
+                     {kind}",
+                    link.display()
+                )
+            );
+        }
         Ok(())
     }
 
