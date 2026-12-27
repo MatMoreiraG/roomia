@@ -1,6 +1,10 @@
-//! The Memory tab's wiki parts screen: pick parts and an agent, with a running token total.
+//! The Memory tab's wiki parts screen: pick parts and an agent, with a running token total,
+//! and generate their pages.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use chrono::Utc;
 use gpui::{
@@ -14,7 +18,7 @@ use roomia_core::vault::{
 
 use super::{
     RoomiaApp,
-    memory::words as memory_words,
+    memory::{NOTE_REFRESH_POLL, words as memory_words},
     room_menu::check_box,
     widgets::{button, hsla, toggle},
 };
@@ -22,7 +26,7 @@ use crate::{
     state::{
         memory::{MemoryView, thousands},
         memory_read,
-        wiki_parts::{WikiRead, age},
+        wiki_parts::{ExplainDone, WikiRead, age},
     },
     theme::Color,
 };
@@ -68,13 +72,52 @@ mod words {
     pub fn generate() -> &'static str {
         t("wiki_parts.generate", "Generate")
     }
-    pub fn generate_unavailable() -> &'static str {
+    pub fn stop() -> &'static str {
+        t("wiki_parts.stop", "Stop")
+    }
+    pub fn pick_first() -> &'static str {
+        t("wiki_parts.pick_first", "Check parts and pick an agent.")
+    }
+    pub fn starting() -> &'static str {
+        t("wiki_parts.starting", "Starting...")
+    }
+    pub fn calling(number: usize, total: usize) -> String {
+        t("wiki_parts.calling", "Call {number} of {total}...")
+            .replace("{number}", &number.to_string())
+            .replace("{total}", &total.to_string())
+    }
+    pub fn stopping() -> &'static str {
+        t("wiki_parts.stopping", "Stopping after the current call...")
+    }
+    pub fn running_elsewhere() -> &'static str {
         t(
-            "wiki_parts.generate_unavailable",
-            "Generating is not available yet: the command does not exist.",
+            "wiki_parts.running_elsewhere",
+            "Generate is running in another room.",
         )
     }
+    pub fn done(made: usize, pages: usize, claims: usize) -> String {
+        t(
+            "wiki_parts.done",
+            "Done: {made} calls, {pages} pages, {claims} claims.",
+        )
+        .replace("{made}", &made.to_string())
+        .replace("{pages}", &pages.to_string())
+        .replace("{claims}", &claims.to_string())
+    }
+    pub fn stopped(made: usize, pages: usize, claims: usize, left: usize) -> String {
+        t(
+            "wiki_parts.stopped",
+            "Stopped: {made} calls, {pages} pages, {claims} claims; {left} calls left.",
+        )
+        .replace("{made}", &made.to_string())
+        .replace("{pages}", &pages.to_string())
+        .replace("{claims}", &claims.to_string())
+        .replace("{left}", &left.to_string())
+    }
 }
+
+/// Where the thread of a run leaves how it ended.
+type ExplainOutcome = Arc<Mutex<Option<Result<ExplainDone, String>>>>;
 
 impl RoomiaApp {
     /// The header button: opens the screen and reads it again, or goes back to the notes.
@@ -252,8 +295,115 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The running total, the agent pick and the Generate button, disabled until there is a
-    /// command for it to run.
+    /// Generate: `roomia vault explain --apply` for the checked parts on a background thread,
+    /// its progress drawn each second, the screen and the notes read again at the end.
+    fn generate_wiki(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let Some(request) = self.memory.wiki.start_run(&room) else {
+            return;
+        };
+        let binary = self.roomia.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome: ExplainOutcome = Arc::default();
+            let run_outcome = outcome.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let result = memory_read::run_explain(binary, &room, &request);
+                    if let Ok(mut slot) = run_outcome.lock() {
+                        *slot = Some(result);
+                    }
+                })
+                .detach();
+            loop {
+                cx.background_executor().timer(NOTE_REFRESH_POLL).await;
+                let ended = outcome.lock().ok().and_then(|mut slot| slot.take());
+                let alive = this.update(cx, |app, cx| {
+                    cx.notify();
+                    let Some(result) = ended else {
+                        return true;
+                    };
+                    if app.memory.wiki.finish_run(result, app.shell.selected()) {
+                        if app.memory.view == MemoryView::Wiki {
+                            app.read_wiki_parts(None, cx);
+                        }
+                        app.read_memory(cx);
+                    }
+                    false
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The Generate button, or Stop while a run of this room goes, and what became of it.
+    fn wiki_run_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let wiki = &self.memory.wiki;
+        let (action, note, color) = match wiki.run() {
+            Some((room, control)) if Some(room) == self.shell.selected() => {
+                let stop = button(&theme, "memory-wiki-stop", words::stop(), false);
+                if control.stopped() {
+                    let stop = stop.cursor_default().text_color(hsla(c.faint));
+                    (stop, words::stopping().to_owned(), c.muted)
+                } else {
+                    let stop = stop.on_click(cx.listener(|this, _, _, cx| {
+                        this.memory.wiki.stop_run();
+                        cx.notify();
+                    }));
+                    let note = control.call().map_or_else(
+                        || words::starting().to_owned(),
+                        |(number, total)| words::calling(number, total),
+                    );
+                    (stop, note, c.muted)
+                }
+            }
+            run => {
+                let generate = button(&theme, "memory-wiki-generate", words::generate(), false);
+                let ready = run.is_none() && wiki.total().0 > 0 && wiki.agent().is_some();
+                let generate = if ready {
+                    generate
+                        .on_click(cx.listener(|this, _, _, cx| this.generate_wiki(cx)))
+                } else {
+                    generate.cursor_default().text_color(hsla(c.faint))
+                };
+                let (note, color) = match wiki.ended() {
+                    _ if run.is_some() => (words::running_elsewhere().to_owned(), c.faint),
+                    Some(Ok(done)) if done.stopped => (
+                        words::stopped(done.made, done.pages, done.claims, done.left),
+                        c.warn,
+                    ),
+                    Some(Ok(done)) => (words::done(done.made, done.pages, done.claims), c.good),
+                    Some(Err(error)) => (error.clone(), c.bad),
+                    None if ready => (String::new(), c.faint),
+                    None => (words::pick_first().to_owned(), c.faint),
+                };
+                (generate, note, color)
+            }
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(s.pad_small))
+            .child(action)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(color))
+                    .child(note),
+            )
+    }
+
+    /// The running total, the agent pick and Generate.
     fn wiki_footer(
         &self,
         all: usize,
@@ -320,24 +470,6 @@ impl RoomiaApp {
                     .child(words::total(&format!("{count}/{all}"), &thousands(tokens))),
             )
             .child(picks)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.pad_small))
-                    .child(
-                        button(&theme, "memory-wiki-generate", words::generate(), false)
-                            .cursor_default()
-                            .text_color(hsla(c.faint)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(words::generate_unavailable()),
-                    ),
-            )
+            .child(self.wiki_run_row(cx))
     }
 }

@@ -6,7 +6,7 @@ use std::{
     fs::{OpenOptions, TryLockError},
     path::{Component, Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -20,6 +20,7 @@ use roomia_core::{
     vault::{
         NewNote, NoteActor, NoteChange, Vault,
         claims::{Claim, ClaimCheck},
+        explain_run::{Answer, Progress},
         garden::{self, Batch, GardenAuthor, GardenRun},
         install_block, inventory,
         lint::LintReport,
@@ -554,9 +555,12 @@ fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Resul
         (agent == "auto").then_some(garden::ROUTE_KIND),
         format!("{}{}", garden::BATCH_REASON_PREFIX, batch.id),
         None,
+        false,
     )
 }
 
+/// With `alone` the packet is all the call gets: a fresh session, and
+/// [`crate::calls::Options::packet`].
 fn call_garden_job(
     room: &Room,
     agent: &str,
@@ -564,6 +568,7 @@ fn call_garden_job(
     kind: Option<&str>,
     reason: String,
     model: Option<&str>,
+    alone: bool,
 ) -> Result<GardenCall> {
     let started = crate::calls::call(
         room,
@@ -582,6 +587,8 @@ fn call_garden_job(
                 ..Default::default()
             }),
             no_report: true,
+            packet: alone,
+            continuation: alone.then_some(roomia_core::call_policy::Continue::Latest(false)),
             background: Some(true),
             interactive: false,
             plan: Some(crate::calls::PlanMembership::Outside(reason)),
@@ -654,6 +661,7 @@ fn call_reviewer(room: &Room, packet: &str, note: &str) -> Result<GardenCall> {
         Some("review"),
         format!("{}{note}", garden::REVIEW_REASON_PREFIX),
         None,
+        false,
     )
 }
 
@@ -716,6 +724,7 @@ pub fn review(
                 (agent == "auto").then_some("review"),
                 format!("{}{}", garden::PENDING_REVIEW_REASON_PREFIX, note.note),
                 model,
+                false,
             )?;
             let tokens = if call.tokens == 0 {
                 note.tokens
@@ -758,6 +767,130 @@ pub fn review(
         plan.limit
     );
     Ok(out)
+}
+
+/// Why the jobs of an explain run belong to no plan.
+const EXPLAIN_REASON: &str = "roomia vault explain: one writer call of the wiki";
+
+/// `roomia vault explain --part NAME... [--apply --agent A]`: the wiki pages of the chosen
+/// parts, from one read-only job per planned call, going on from the run log. Without `--apply`
+/// only what is left is shown. Lines are printed as things happen; the app reads them. With
+/// `stop_on_stdin`, a line or the end of standard input stops the run once the call that is out
+/// has its reply.
+pub fn explain(
+    room: &Room,
+    parts: &[String],
+    agent: Option<&str>,
+    language: Option<&str>,
+    apply: bool,
+    stop_on_stdin: bool,
+) -> Result<()> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    let planned = vault.explain_plan(&parts.iter().cloned().collect())?;
+    let language = language.map_or_else(app_language, str::to_owned);
+    if !apply {
+        let calls = planned.remaining()?.len();
+        let estimate = planned.estimate();
+        say(&format!(
+            "Explain: {calls} calls to make, of {} for these parts; about {} tokens from \
+             nothing; pages in {language}.",
+            estimate.writer_calls,
+            estimate.writing.read + estimate.writing.written,
+        ));
+        say("Nothing sent; run again with `--apply --agent NAME`.");
+        return Ok(());
+    }
+    let agent = agent.context("name the agent to call with --agent")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    if stop_on_stdin {
+        stop_on_input(stop.clone());
+    }
+    let done = vault.run_explain(
+        &planned,
+        &language,
+        |prompt| {
+            let reason = EXPLAIN_REASON.to_owned();
+            let call = call_garden_job(room, agent, prompt, None, reason, None, true)?;
+            Ok(Answer {
+                text: call.text,
+                writer: call.account,
+                job: call.job.unwrap_or_default(),
+            })
+        },
+        || stop.load(Ordering::Relaxed),
+        explain_step,
+    )?;
+    if !done.kept.is_empty() {
+        say(&format!(
+            "Kept as a person left them: {}",
+            done.kept.join(", ")
+        ));
+    }
+    let end = if done.stopped || done.failed.is_some() {
+        "stopped"
+    } else {
+        "done"
+    };
+    say(&format!(
+        "Explain {end}: {} calls made, {} left, {} pages written, {} claims filed",
+        done.made, done.left, done.pages, done.claims
+    ));
+    if let Some(error) = done.failed {
+        bail!(
+            "explaining stopped at a failed call (what was answered is saved; run it again to \
+             go on): {error}"
+        );
+    }
+    Ok(())
+}
+
+/// The app's language setting, which the pages follow.
+fn app_language() -> String {
+    roomia_core::settings::SettingsFile::load_default()
+        .ok()
+        .map(|file| file.settings().language.clone())
+        .filter(|language| !language.is_empty())
+        .unwrap_or_else(|| "en".to_owned())
+}
+
+fn stop_on_input(stop: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        // A line or the end of input: the app closes its end to stop, and also when it quits.
+        let _ = std::io::stdin().read_line(&mut String::new());
+        stop.store(true, Ordering::Relaxed);
+    });
+}
+
+/// Prints a line. A reader that went away must not end a run with a paid reply in hand.
+fn say(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn explain_step(step: Progress<'_>) {
+    match step {
+        Progress::Calls(total) => say(&format!("Explain: {total} calls to make.")),
+        Progress::LeftOut { file, reason } => say(&format!("  left out {file}: {reason}")),
+        Progress::Calling {
+            number,
+            total,
+            files,
+        } => say(&format!("Explain call {number} of {total}: {files} files")),
+        Progress::Answered {
+            notes,
+            claims,
+            rejected,
+        } => {
+            say(&format!("  {notes} notes, {claims} claims"));
+            for refused in rejected {
+                let file = refused.file.as_deref().unwrap_or("the reply");
+                let line = refused
+                    .line
+                    .map_or_else(String::new, |line| format!(" (reply line {line})"));
+                say(&format!("  refused {file}{line}: {}", refused.reason));
+            }
+        }
+    }
 }
 
 /// The day's garden spending and limit, for the budget check before each call.

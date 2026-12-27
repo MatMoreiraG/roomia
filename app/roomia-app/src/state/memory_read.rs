@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     hash::{Hash, Hasher},
+    io::{BufRead, BufReader, Read},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -33,7 +34,7 @@ use super::vault_index_sync::{
     DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan, stat_walk,
     stat_walk_periodic,
 };
-use super::wiki_parts::WikiRead;
+use super::wiki_parts::{ExplainDone, ExplainRequest, WikiRead};
 
 /// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.
 const ROOT_MAPS: [&str; 2] = ["Start.md", "Guide.md"];
@@ -760,17 +761,103 @@ fn run_cli(mut command: std::process::Command, what: &str) -> Result<String, Str
         .output()
         .map_err(|error| words::could_not_run(&error.to_string()))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let error = stderr
-            .lines()
-            .rev()
-            .find(|line| line.starts_with("Error"))
-            .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
-            .map(|line| line.trim_start_matches("Error: ").to_owned())
-            .unwrap_or_else(|| words::command_failed(what));
-        return Err(error);
+        return Err(error_line(&String::from_utf8_lossy(&output.stderr), what));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The last `Error` line of a failed command, or its last line with text.
+fn error_line(stderr: &str, what: &str) -> String {
+    stderr
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("Error"))
+        .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
+        .map(|line| line.trim_start_matches("Error: ").to_owned())
+        .unwrap_or_else(|| words::command_failed(what))
+}
+
+fn explain_command(
+    binary: &Path,
+    room: &Path,
+    agent: &str,
+    parts: &[String],
+) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["vault", "explain", "--apply", "--stop-on-stdin", "--agent"])
+        .arg(agent)
+        .args(parts.iter().map(|part| format!("--part={part}")))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    command
+}
+
+/// The last line of `roomia vault explain --apply`: `Explain done|stopped: A calls made, B left,
+/// C pages written, D claims filed`.
+fn explain_done(line: &str) -> Option<ExplainDone> {
+    let (stopped, rest) = match line.strip_prefix("Explain done: ") {
+        Some(rest) => (false, rest),
+        None => (true, line.strip_prefix("Explain stopped: ")?),
+    };
+    let mut counts = rest.split(", ").map(|count| {
+        count
+            .split_whitespace()
+            .next()
+            .and_then(|number| number.parse::<usize>().ok())
+    });
+    Some(ExplainDone {
+        stopped,
+        made: counts.next()??,
+        left: counts.next()??,
+        pages: counts.next()??,
+        claims: counts.next()??,
+    })
+}
+
+/// `roomia vault explain --apply` for Generate. The request's control gets each printed line and
+/// holds the command's standard input, which a stop closes. Blocking for the whole run: call it
+/// off the UI thread.
+pub fn run_explain(
+    binary: Result<PathBuf, String>,
+    room_path: &Path,
+    request: &ExplainRequest,
+) -> Result<ExplainDone, String> {
+    const WHAT: &str = "roomia vault explain";
+    let binary = binary.map_err(|error| words::no_binary(&error))?;
+    let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+    let mut child = explain_command(&binary, room_path, &request.agent, &request.parts)
+        .spawn()
+        .map_err(|error| words::could_not_run(&error.to_string()))?;
+    if let Some(stdin) = child.stdin.take() {
+        request.control.hold(stdin);
+    }
+    // Read aside, so a command that writes much of it cannot block on a full pipe.
+    let errors = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    });
+    let mut done = None;
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            request.control.line(&line);
+            done = explain_done(&line).or(done);
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|error| words::could_not_run(&error.to_string()))?;
+    if !status.success() {
+        let errors = errors.and_then(|thread| thread.join().ok());
+        return Err(error_line(&errors.unwrap_or_default(), WHAT));
+    }
+    done.ok_or_else(|| words::command_failed(WHAT))
 }
 
 /// Lines in the room's garden log now, so a refresh reads only the runs it appends.
@@ -954,6 +1041,46 @@ mod tests {
                 "1000"
             ]
         );
+    }
+
+    #[test]
+    fn explain_command_runs_the_cli_apply_path_for_the_parts() {
+        let command = super::explain_command(
+            std::path::Path::new("/opt/roomia"),
+            std::path::Path::new("/work/room"),
+            "codex",
+            &["crates/core".to_owned(), ".".to_owned()],
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--room",
+                "/work/room",
+                "vault",
+                "explain",
+                "--apply",
+                "--stop-on-stdin",
+                "--agent",
+                "codex",
+                "--part=crates/core",
+                "--part=."
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_explain_line_gives_the_counts() {
+        let line = "Explain stopped: 2 calls made, 3 left, 4 pages written, 5 claims filed";
+        let done = super::ExplainDone {
+            stopped: true,
+            made: 2,
+            left: 3,
+            pages: 4,
+            claims: 5,
+        };
+        assert_eq!(super::explain_done(line), Some(done));
+        assert_eq!(super::explain_done("Explain call 1 of 2: 3 files"), None);
     }
 
     #[test]

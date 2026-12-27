@@ -1,6 +1,15 @@
-//! The Memory tab's wiki parts screen: the listed parts, the checked rows and the agent pick.
+//! The Memory tab's wiki parts screen: the listed parts, the checked rows, the agent pick and
+//! the run of Generate.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    process::ChildStdin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use chrono::{DateTime, Utc};
 use roomia_core::vault::{
@@ -33,6 +42,79 @@ pub enum WikiRead {
     },
 }
 
+/// What the app and the thread running `roomia vault explain` share.
+#[derive(Debug, Default)]
+pub struct RunControl {
+    stopped: AtomicBool,
+    /// The command's standard input; closing it stops the run.
+    stdin: Mutex<Option<ChildStdin>>,
+    /// The number of the call that is out and how many the run has.
+    call: Mutex<Option<(usize, usize)>>,
+}
+
+impl RunControl {
+    /// Keeps the command's standard input open until a stop.
+    pub fn hold(&self, stdin: ChildStdin) {
+        if let Ok(mut held) = self.stdin.lock()
+            && !self.stopped()
+        {
+            *held = Some(stdin);
+        }
+    }
+
+    /// Asks the run to end once the call that is out has its reply.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        if let Ok(mut held) = self.stdin.lock() {
+            held.take();
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Reads a line the command printed.
+    pub fn line(&self, line: &str) {
+        if let Some(call) = call_of(line)
+            && let Ok(mut held) = self.call.lock()
+        {
+            *held = Some(call);
+        }
+    }
+
+    pub fn call(&self) -> Option<(usize, usize)> {
+        self.call.lock().ok().and_then(|held| *held)
+    }
+}
+
+/// `(K, N)` of `Explain call K of N: ...`.
+fn call_of(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("Explain call ")?;
+    let (number, rest) = rest.split_once(" of ")?;
+    let (total, _) = rest.split_once(':')?;
+    Some((number.parse().ok()?, total.parse().ok()?))
+}
+
+/// What Generate asks `roomia vault explain` for.
+#[derive(Debug)]
+pub struct ExplainRequest {
+    pub agent: String,
+    pub parts: Vec<String>,
+    pub control: Arc<RunControl>,
+}
+
+/// How a run that ended without a failure went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExplainDone {
+    /// A stop or the wiki being turned off ended it early.
+    pub stopped: bool,
+    pub made: usize,
+    pub left: usize,
+    pub pages: usize,
+    pub claims: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WikiParts {
     /// The last read; `None` while one runs.
@@ -42,15 +124,66 @@ pub struct WikiParts {
     agent: Option<String>,
     /// Counts reads, so only the answer to the latest one is kept.
     request: u64,
+    /// The room of the run that is going, and its control.
+    run: Option<(PathBuf, Arc<RunControl>)>,
+    /// How the last run of the shown room ended.
+    ended: Option<Result<ExplainDone, String>>,
 }
 
 impl WikiParts {
-    /// Forgets the read and the picks: another room is shown.
+    /// Forgets the read and the picks: another room is shown. A run goes on.
     pub fn clear(&mut self) {
         *self = Self {
             request: self.request + 1,
+            run: self.run.take(),
             ..Self::default()
         };
+    }
+
+    /// Starts Generate for `room`, the shown one: nothing while a run goes or without a checked
+    /// part and an agent.
+    pub fn start_run(&mut self, room: &Path) -> Option<ExplainRequest> {
+        if self.run.is_some() || self.total().0 == 0 {
+            return None;
+        }
+        let agent = self.agent.clone()?;
+        let control = Arc::<RunControl>::default();
+        self.run = Some((room.to_owned(), control.clone()));
+        self.ended = None;
+        Some(ExplainRequest {
+            agent,
+            parts: self.chosen.iter().cloned().collect(),
+            control,
+        })
+    }
+
+    /// The room of the run that is going, and its control.
+    pub fn run(&self) -> Option<(&Path, &RunControl)> {
+        self.run
+            .as_ref()
+            .map(|(room, control)| (room.as_path(), control.as_ref()))
+    }
+
+    pub fn stop_run(&self) {
+        if let Some((_, control)) = &self.run {
+            control.stop();
+        }
+    }
+
+    /// Ends the run. Its outcome is kept, and true returned, only when its room is `shown`.
+    pub fn finish_run(&mut self, ended: Result<ExplainDone, String>, shown: Option<&Path>) -> bool {
+        let Some((room, _)) = self.run.take() else {
+            return false;
+        };
+        let here = shown == Some(room.as_path());
+        if here {
+            self.ended = Some(ended);
+        }
+        here
+    }
+
+    pub fn ended(&self) -> Option<&Result<ExplainDone, String>> {
+        self.ended.as_ref()
     }
 
     /// Starts a read and returns its number for [`Self::finish`].
@@ -190,6 +323,34 @@ mod tests {
         wiki.clear();
         wiki.finish(first, read(&[("a", 10)], &[]));
         assert!(wiki.read().is_none());
+    }
+
+    #[test]
+    fn one_run_at_a_time_and_it_outlives_a_change_of_room() {
+        let mut wiki = WikiParts::default();
+        let request = wiki.start();
+        wiki.finish(request, read(&[("a", 10), ("b", 20)], &["one"]));
+        assert!(wiki.start_run(Path::new("/first")).is_none());
+        wiki.toggle("b");
+        let run = wiki.start_run(Path::new("/first")).expect("a run");
+        assert_eq!(
+            (run.agent.as_str(), run.parts),
+            ("one", vec!["b".to_owned()])
+        );
+        assert!(wiki.start_run(Path::new("/first")).is_none());
+
+        run.control.line("Explain: 3 calls to make.");
+        assert_eq!(run.control.call(), None);
+        run.control.line("Explain call 2 of 3: 5 files");
+        assert_eq!(run.control.call(), Some((2, 3)));
+
+        wiki.clear();
+        wiki.stop_run();
+        assert!(run.control.stopped());
+        assert_eq!(wiki.run().map(|(room, _)| room), Some(Path::new("/first")));
+        let shown = Some(Path::new("/second"));
+        assert!(!wiki.finish_run(Ok(ExplainDone::default()), shown));
+        assert!(wiki.run().is_none() && wiki.ended().is_none());
     }
 
     #[test]

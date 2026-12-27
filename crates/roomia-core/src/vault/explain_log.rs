@@ -38,6 +38,11 @@ pub struct Entry {
     pub commit: Option<String>,
     /// `None` while the call is out, and for good when it was stopped before its reply.
     pub reply: Option<Vec<ReplyNote>>,
+    /// The account that answered and its job; empty until then.
+    #[serde(default)]
+    pub writer: String,
+    #[serde(default)]
+    pub job: String,
 }
 
 /// What tells one range from another: a file whose size changed is asked about again.
@@ -94,6 +99,8 @@ impl RunLog {
             at,
             commit: commit.map(str::to_owned),
             reply: None,
+            writer: String::new(),
+            job: String::new(),
         };
         let same = self
             .entries
@@ -111,6 +118,17 @@ impl RunLog {
         };
         self.save()?;
         Ok(number)
+    }
+
+    /// Notes who answered call `number`; [`Self::finish`] saves it.
+    pub fn sign(&mut self, number: usize, writer: &str, job: &str) -> Result<()> {
+        let entry = self
+            .entries
+            .get_mut(number)
+            .context("no such call in the run log")?;
+        writer.clone_into(&mut entry.writer);
+        job.clone_into(&mut entry.job);
+        Ok(())
     }
 
     /// Records the notes call `number` got. A file of the call without a note stays to be asked.

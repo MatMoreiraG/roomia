@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -185,6 +185,39 @@ fn load(records: &Path) -> Result<BTreeMap<String, Written>> {
     serde_json::from_slice(&data).with_context(|| format!("could not read {}", records.display()))
 }
 
+/// The ranges and skipped paths of the parts named. A name that no listed part has is an error.
+pub(super) fn only(split: &Split, names: &BTreeSet<String>) -> Result<Split> {
+    ensure!(!names.is_empty(), "name at least one part");
+    let crates = crate_roots(&split.ranges);
+    let listed: BTreeSet<&str> = split
+        .ranges
+        .iter()
+        .map(|range| part_of(&range.file, &crates))
+        .collect();
+    if let Some(unknown) = names.iter().find(|name| !listed.contains(name.as_str())) {
+        let listed: Vec<&str> = listed.into_iter().collect();
+        bail!(
+            "no part named {unknown}; the parts are: {}",
+            listed.join(", ")
+        );
+    }
+    let chosen = |path: &str| names.contains(part_of(path, &crates));
+    Ok(Split {
+        ranges: split
+            .ranges
+            .iter()
+            .filter(|range| chosen(&range.file))
+            .cloned()
+            .collect(),
+        skipped: split
+            .skipped
+            .iter()
+            .filter(|skipped| chosen(&skipped.file))
+            .cloned()
+            .collect(),
+    })
+}
+
 /// The folders below the root with a `Cargo.toml` that is explained.
 pub(super) fn crate_roots<'a>(
     ranges: impl IntoIterator<Item = &'a SourceRange>,
@@ -276,8 +309,6 @@ fn uncommitted(workspace: &Path) -> Vec<(DateTime<Utc>, String)> {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::ensure;
-
     use super::*;
 
     const WRITTEN: &str = "2020-01-01T00:00:00Z";

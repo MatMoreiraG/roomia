@@ -1895,6 +1895,7 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             worktree,
             read_only,
             no_report: !report,
+            packet: false,
             tier: cx.tier()?,
             kind: cx.kind()?,
             timeout,
