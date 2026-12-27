@@ -507,6 +507,11 @@ impl Catalog {
                 };
                 update_cache::<CatalogCache<Self>>(&catalog_path(program, config), |cache| {
                     cache.refresh_result(Utc::now(), || {
+                        let _probe = if program == "codex" {
+                            Some(adapter::probe_directory(&mut cmd).map_err(|e| format!("{e:#}"))?)
+                        } else {
+                            None
+                        };
                         capture_catalog_result(cmd, parse, CATALOG_TIMEOUT)
                     })
                 })
@@ -748,9 +753,6 @@ pub(crate) fn catalog_command(program: &str, config: &Config) -> Command {
         ..Config::default()
     }
     .env_args(&mut cmd, program);
-    if program == "codex" {
-        cmd.current_dir(std::env::temp_dir());
-    }
     cmd.env("NO_COLOR", "1");
     cmd
 }

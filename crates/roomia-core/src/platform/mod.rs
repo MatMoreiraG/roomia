@@ -370,9 +370,7 @@ fn build_vars_in(
 /// `~/.grok/downloads/agent-host-…`; agy keeps its shims in `bin`, `builtin` and
 /// `plugin_cli_shims`; Copilot imports a newer `pkg/*/index.js` and its plugins; Claude its
 /// `local` install and `plugins`; OpenCode installs packages and ripgrep and loads every
-/// `plugin`/`tool` script of its config. In a worker login, Codex reads its global instructions
-/// and command rules, which every later call would follow, so those are files or folders here too
-/// (`worker_folders` makes them). Rows are (CLI, state folder, names): the state folder is
+/// `plugin`/`tool` script of its config. Rows are (CLI, state folder, names): the state folder is
 /// the CLI's own (the first writable one, a second account's included) when empty, every
 /// writable folder when `*`, else the one of that name. A missing name is not bound, so the CLI's
 /// adapter makes empty the ones it loads once present (Copilot's `pkg`, Devin's `plugins_cache`,
@@ -380,11 +378,6 @@ fn build_vars_in(
 const STATE_CODE: &[(&str, &str, &[&str])] = &[
     ("agy", "", &["bin", "builtin", "plugin_cli_shims"]),
     ("claude", "", &["local", "plugins"]),
-    (
-        "codex-worker",
-        "",
-        &["AGENTS.md", "AGENTS.override.md", "rules"],
-    ),
     ("copilot", "", &["installed-plugins", "pkg"]),
     ("cursor", ".cursor", &["extensions"]),
     (
@@ -461,6 +454,96 @@ fn is_refusal(error: &anyhow::Error) -> bool {
     error.is::<Refused>() || error.is::<program_folders::Refused>()
 }
 
+/// Reserve a name even when the user has no configuration there yet. A missing name
+/// would let the agent plant a file for the next CLI run. Never open an existing file.
+fn reserve_cli_file(path: &Path) -> Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    match roomia_platform::fs::create_private(&mut options).open(path) {
+        Ok(mut file) => {
+            if path.extension() == Some(OsStr::new("json")) {
+                file.write_all(b"{}\n")?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "unsafe CLI configuration: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            metadata.nlink() == 1,
+            "linked CLI configuration: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// The first writable directory is the selected account, including a worker login
+/// or a custom config directory. Keep its CLI inputs fixed across calls.
+fn cli_input_mounts(cli: Option<&str>, writable: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let (files, folders): (&[&str], &[&str]) = match cli {
+        Some("claude") => (
+            &[
+                ".claude.json",
+                ".env",
+                ".mcp.json",
+                "CLAUDE.md",
+                "settings.json",
+                "settings.local.json",
+            ],
+            &["agents", "commands", "hooks", "plugins", "rules", "skills"],
+        ),
+        Some("codex" | "codex-worker") => (
+            &[
+                ".env",
+                "AGENTS.md",
+                "AGENTS.override.md",
+                "config.toml",
+                "hooks.json",
+            ],
+            &["agents", "hooks", "rules", "skills"],
+        ),
+        _ => return Ok(Vec::new()),
+    };
+    let mut mounts = Vec::new();
+    if let Some(dir) = writable.first().filter(|dir| dir.is_dir()) {
+        let dir = roomia_platform::fs::canonicalize(dir)?;
+        for name in files {
+            let path = dir.join(name);
+            reserve_cli_file(&path)?;
+            mounts.push(path);
+        }
+        make_missing(&dir, folders)?;
+        for name in folders {
+            let path = dir.join(name);
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&path)?.is_dir(),
+                "unsafe CLI directory: {}",
+                path.display()
+            );
+            mounts.push(path);
+        }
+    }
+    // Claude's primary account also has a separate global file holding MCP settings.
+    if cli == Some("claude") {
+        for path in writable.iter().filter(|path| path.ends_with(".claude.json")) {
+            reserve_cli_file(path)?;
+            mounts.push(path.clone());
+        }
+    }
+    Ok(mounts)
+}
+
 /// What a sandbox binds over the CLI's writable state, see [`installed_program_mounts`].
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct StateMounts {
@@ -517,7 +600,10 @@ pub(crate) fn installed_program_mounts(
         chain.push(link);
     }
     let mut mounts = StateMounts::default();
-    let mut read_only = std::collections::BTreeSet::new();
+    let mut read_only: std::collections::BTreeSet<_> = cli_input_mounts(cli, writable)
+        .map_err(refused)?
+        .into_iter()
+        .collect();
     let mut pinned = std::collections::BTreeSet::new();
     let link_refused = |entry: &Path, why: &str| -> Result<()> {
         if std::fs::symlink_metadata(entry).is_ok_and(|meta| meta.is_symlink()) {
@@ -999,6 +1085,60 @@ pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_inputs_are_reserved_without_changing_existing_config() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let account = roomia_platform::fs::canonicalize(fixture.path())?;
+        let config = account.join("config.toml");
+        std::fs::write(&config, "model = 'fixture'")?;
+        for cli in ["codex", "codex-worker"] {
+            let mounts = program_mounts(
+                Some(cli),
+                &Command::new("codex"),
+                std::slice::from_ref(&account),
+            )?;
+            for name in [
+                ".env",
+                "AGENTS.md",
+                "AGENTS.override.md",
+                "config.toml",
+                "hooks.json",
+                "hooks",
+                "rules",
+                "skills",
+            ] {
+                let path = account.join(name);
+                assert!(path.exists() && mounts.read_only.contains(&path), "{name}");
+            }
+            assert!(!mounts.read_only.contains(&account.join("sessions")));
+            assert_eq!(std::fs::read_to_string(&config)?, "model = 'fixture'");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_cli_inputs_refuse_the_sandbox() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let account = fixture.path().join("account");
+        std::fs::create_dir(&account)?;
+        let outside = fixture.path().join("outside");
+        std::fs::write(&outside, "fixture")?;
+        let mounts = |cli| {
+            program_mounts(
+                Some(cli),
+                &Command::new(cli),
+                std::slice::from_ref(&account),
+            )
+        };
+        std::fs::hard_link(&outside, account.join("config.toml"))?;
+        assert!(mounts("codex").unwrap_err().is::<Refused>());
+        std::os::unix::fs::symlink(&outside, account.join("settings.json"))?;
+        assert!(mounts("claude").unwrap_err().is::<Refused>());
+        assert_eq!(std::fs::read_to_string(outside)?, "fixture");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_cli_installed_in_its_writable_state_is_bound_read_only() -> Result<()> {
@@ -1091,7 +1231,25 @@ mod tests {
             Some(bin.as_os_str()),
             &[claude.clone(), grok.clone()],
         )?;
-        assert_eq!(state.read_only, [claude.join("plugins")]);
+        assert!(state.read_only.contains(&claude.join("plugins")));
+        for name in [
+            ".claude.json",
+            ".env",
+            ".mcp.json",
+            "CLAUDE.md",
+            "agents",
+            "commands",
+            "hooks",
+            "rules",
+            "settings.json",
+            "settings.local.json",
+            "skills",
+        ] {
+            let path = claude.join(name);
+            assert!(path.exists() && state.read_only.contains(&path), "{name}");
+        }
+        assert!(!state.read_only.contains(&claude.join("sessions")));
+        assert!(!state.read_only.contains(&grok.join("skills")));
         assert_eq!(state.private.len(), 5);
         assert!(
             state
