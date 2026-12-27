@@ -2311,21 +2311,36 @@ struct FoundBatch {
 }
 
 /// Whether the job can land in a batch exactly as it was queued. One that cannot loses nothing:
-/// its own turn says what is wrong with it.
-fn fits_a_batch(room: &Room, jobs: &Jobs, entry: &Entry, pending: &PendingMerge) -> Result<bool> {
+/// its own turn says what is wrong with it. `Some` says why it cannot.
+fn unfit_for_batch(
+    room: &Room,
+    jobs: &Jobs,
+    entry: &Entry,
+    pending: &PendingMerge,
+) -> Result<Option<&'static str>> {
     let (id, worktree) = (&entry.id, &pending.worktree);
-    Ok(!entry.alone
-        && !jobs.merges_alone(id)
-        && !jobs::cancelled_record(room.path(), id)
-        && !jobs::closed_record(room.path(), id)
-        && !jobs.merge_taken_over(id, entry.pid, entry.birth)
-        && jobs.recorded_landing(id).is_none()
-        && jobs.review_approved_at(id) == entry.approved_at
-        && pending.head == entry.head
-        && worktree.sealed_head()? == entry.head
-        && !jobs.needs_merge_review(id, pending)?
-        && worktree.ensure_no_untracked_files(&[]).is_ok()
-        && worktree.fixture_only_change()?.is_none())
+    let why = if entry.alone || jobs.merges_alone(id) {
+        "it must merge alone"
+    } else if jobs::cancelled_record(room.path(), id) || jobs::closed_record(room.path(), id) {
+        "it was cancelled or closed"
+    } else if jobs.merge_taken_over(id, entry.pid, entry.birth) {
+        "another process took over its merge"
+    } else if jobs.recorded_landing(id).is_some() {
+        "its landing is already recorded"
+    } else if jobs.review_approved_at(id) != entry.approved_at {
+        "its review approval changed"
+    } else if pending.head != entry.head || worktree.sealed_head()? != entry.head {
+        "its commit changed since it was queued"
+    } else if jobs.needs_merge_review(id, pending)? {
+        "it needs a review before it merges"
+    } else if worktree.ensure_no_untracked_files(&[]).is_err() {
+        "its checkout has untracked files"
+    } else if worktree.fixture_only_change()?.is_some() {
+        "it changes only test fixtures"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(why))
 }
 
 /// Collects the entries right behind the first one that can share its test run, in queue order,
@@ -2340,34 +2355,48 @@ fn find_batch(queue: &Queue, step: &Step<'_>, jobs: &Jobs) -> Result<Option<Foun
         .skip_while(|path| *path != step.path)
         .skip(1)
         .peekable();
-    if behind.peek().is_none() || step.cancel.requested() {
+    if step.cancel.requested() {
         return Ok(None);
     }
     let policy = RoomPolicy::load(room.path())?;
     if !policy.merge.batch {
         return Ok(None);
     }
+    let none = |why: &str| {
+        step.log.line(format!("no batch: {why}"));
+        Ok(None)
+    };
+    if behind.peek().is_none() {
+        return none("no other job is queued behind this one");
+    }
     let parent = project_head(room)?;
-    if !fits_a_batch(room, jobs, &step.entry, step.pending)? {
-        return Ok(None);
+    if let Some(why) = unfit_for_batch(room, jobs, &step.entry, step.pending)? {
+        return none(&format!("this job cannot join one: {why}"));
     }
     let worktree = &step.pending.worktree;
     let target = worktree.merge_source().target;
-    if landed_outside::branch_head(&room.workspace(), &target).as_ref() != Some(&parent)
-        || (policy.merge.land_when_dirty == LandWhenDirty::Never
-            && !worktree.main_dirty_paths()?.is_empty())
+    if landed_outside::branch_head(&room.workspace(), &target).as_ref() != Some(&parent) {
+        return none(&format!(
+            "the target branch {target} is not at the room's HEAD"
+        ));
+    }
+    if policy.merge.land_when_dirty == LandWhenDirty::Never
+        && !worktree.main_dirty_paths()?.is_empty()
     {
-        return Ok(None);
+        return none("the room checkout has uncommitted changes and land_when_dirty is never");
     }
     let mut partners = Vec::new();
     let mut commit = None;
     for path in behind.take(batch::MAX_MEMBERS - 1) {
         match next_member(step, jobs, path, &partners, &target, &parent) {
-            Ok(Some((partner, merged))) => {
+            Ok(Ok((partner, merged))) => {
                 partners.push(partner);
                 commit = Some(merged);
             }
-            Ok(None) => break,
+            Ok(Err(why)) => {
+                step.log.line(why);
+                break;
+            }
             // The jobs before it can still share a run.
             Err(error) => {
                 step.log.line(format!(
@@ -2387,7 +2416,7 @@ fn find_batch(queue: &Queue, step: &Step<'_>, jobs: &Jobs) -> Result<Option<Foun
 }
 
 /// The job of the entry at `path` when it fits behind the first one and `partners`, with the
-/// commit on `parent` that lands them all.
+/// commit on `parent` that lands them all, else the merge log line that says why not.
 fn next_member(
     step: &Step<'_>,
     jobs: &Jobs,
@@ -2395,38 +2424,48 @@ fn next_member(
     partners: &[Partner],
     target: &str,
     parent: &str,
-) -> Result<Option<(Partner, String)>> {
+) -> Result<std::result::Result<(Partner, String), String>> {
     let (room, own) = (step.room, &step.entry);
     let Some(entry) = read_entry(path)? else {
-        return Ok(None);
+        return Ok(Err(format!(
+            "no batch with entry {}: it left the queue",
+            file_name(path)
+        )));
     };
-    if entry.state != EntryState::Queued
-        || entry.recovered > 0
-        || !valid_id(&entry.id)
-        || entry.part != own.part
+    let no = |why: &str| Ok(Err(format!("no batch with job {}: {why}", entry.id)));
+    if entry.state != EntryState::Queued {
+        return no("it is not waiting in the queue");
+    }
+    if entry.recovered > 0 {
+        return no("its entry was recovered from a dead process");
+    }
+    if !valid_id(&entry.id)
         || entry.id == own.id
         || partners.iter().any(|other| other.entry.id == entry.id)
-        || entry.room.path(path)? != room.path()
-        || !entry.holder_alive(room.path())
     {
-        return Ok(None);
+        return no("its job id is invalid or already in the batch");
+    }
+    if entry.part != own.part {
+        return no("it is in another part of a failed batch");
+    }
+    if entry.room.path(path)? != room.path() {
+        return no("it comes from another room");
+    }
+    if !entry.holder_alive(room.path()) {
+        return no("its queue process is not running");
     }
     let pending = PendingMerge::new(Worktree::load(room, &entry.id)?, entry.head.clone());
-    if pending.worktree.merge_source().target != target
-        || !fits_a_batch(room, jobs, &entry, &pending)?
-    {
-        return Ok(None);
+    if pending.worktree.merge_source().target != target {
+        return no("it targets another branch");
+    }
+    if let Some(why) = unfit_for_batch(room, jobs, &entry, &pending)? {
+        return no(why);
     }
     let mut members = vec![(&step.pending.worktree, own.head.as_str())];
     members.extend(partners.iter().map(Partner::sealed));
     members.push((&pending.worktree, entry.head.as_str()));
     let Some(commit) = workspace::batch_candidate(parent, &members)? else {
-        step.log.line(format!(
-            "no batch with job {}: it does not merge cleanly with what is before it, or one of \
-             them adds nothing",
-            entry.id
-        ));
-        return Ok(None);
+        return no("it does not merge cleanly with what is before it, or one of them adds nothing");
     };
     let partner = Partner {
         pending,
@@ -2434,7 +2473,7 @@ fn next_member(
         log: MergeLog::new(room, &entry.id),
         entry,
     };
-    Ok(Some((partner, commit)))
+    Ok(Ok((partner, commit)))
 }
 
 /// What [`run_batch`] did with the first entry.
@@ -7526,7 +7565,10 @@ mod tests {
         let log = fx.log(BATCHED[0])?;
         assert!(log.contains("no batch with job r3abc"), "{log}");
         let log = fx.log(BATCHED[1])?;
-        assert!(!log.contains("batch"), "{log}");
+        assert!(
+            log.contains("no batch: no other job is queued behind this one"),
+            "{log}"
+        );
         // Neither was in a batch, so both may still join another one.
         let jobs = Jobs::new(&fx.room);
         assert!(BATCHED.iter().all(|id| !jobs.merges_alone(id)));

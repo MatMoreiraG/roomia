@@ -42,7 +42,10 @@ when memory is tight.
 in order, acquire an `admission::Gate` reservation (wait or give up on cancel), call
 `starting`, run `run_one`, and stop early on cancel. `run_one` runs `execute` once; if the
 command was killed by a signal it sleeps `kill_pause` and runs it once more without marking
-a retry; then, on a plain nonzero exit, retries once when `retry_failed` is set. The overall
+a retry; then, on a plain nonzero exit, retries once when `retry_failed` is set. With it, a
+plain `cargo test` command runs with `--no-fail-fast`, and the retry runs only the failed tests
+(`-- --exact`) when `FailedTests::retryable` reads a name for every failure; a compile error, a
+target that stopped, a doctest or more than 50 failures rerun the whole command. The overall
 state is the worst of any timeout, then any failure, then `Unverified` if commands were
 skipped by a cancel, then `PassedOnRetry`, then `Passed`.
 
