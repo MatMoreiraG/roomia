@@ -1,6 +1,9 @@
 //! The first-screen notice about the previous run's crash (`crash.rs`, `state::last_crash`).
 //! It appears once at start after a run that did not exit cleanly, in plain words, with a button
 //! for the report folder and a Dismiss button. A clean start draws nothing.
+//!
+//! It also draws the low disk space warning at the bottom: with a full disk no report can be
+//! written. The reading comes from the heartbeat thread (`crash::low_disk`).
 
 use gpui::{
     AnyElement, BoxShadow, Context, FontWeight, ParentElement, Styled, div, prelude::*, px,
@@ -29,6 +32,16 @@ mod words {
             .replace("{kind}", kind)
             .replace("{when}", when)
     }
+    pub fn low_disk_title() -> &'static str {
+        t("disk_notice.title", "Free disk space is low")
+    }
+    pub fn low_disk_text(free: &str) -> String {
+        t(
+            "disk_notice.text",
+            "{free} left on the disk with the crash reports. When it is full, the app can stop without writing a report.",
+        )
+        .replace("{free}", free)
+    }
 }
 
 impl RoomiaApp {
@@ -37,6 +50,53 @@ impl RoomiaApp {
         if self.crash_notice.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// The low disk space warning, or `None` while space is fine or after a dismissal.
+    pub(super) fn low_disk_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let free = self.low_disk.shown()?;
+        let theme = &self.theme;
+        let colors = &theme.colors;
+        let sizes = &theme.sizes;
+        let dismiss = button(theme, "disk-dismiss", words::dismiss(), false)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.low_disk.dismiss();
+                cx.notify();
+            }));
+        let card = div()
+            .id("low-disk")
+            .w(px(sizes.crash_notice_width))
+            .p(px(sizes.pad + sizes.small))
+            .flex()
+            .flex_col()
+            .gap(px(sizes.pad_small))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(colors.crash))
+            .bg(hsla(colors.card_base))
+            .text_size(px(sizes.text_label))
+            .text_color(hsla(colors.text))
+            .child(
+                div()
+                    .text_size(px(sizes.text_title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(colors.crash))
+                    .child(words::low_disk_title()),
+            )
+            .child(words::low_disk_text(&free))
+            .child(div().flex().justify_end().child(dismiss));
+        Some(
+            div()
+                .id("low-disk-notice")
+                .absolute()
+                .bottom(px(sizes.gap))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     /// The notice over the first screen, or `None` after a clean start or a dismissal.

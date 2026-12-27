@@ -142,6 +142,8 @@
 "crash_notice.kind_on_when" = "{kind} on {when}."
 "crash_notice.open_report_folder" = "Open report folder"
 "crash_notice.title" = "The app stopped last time"
+"disk_notice.text" = "{free} left on the disk with the crash reports. When it is full, the app can stop without writing a report."
+"disk_notice.title" = "Free disk space is low"
 "existing.busy_confirm" = "End it anyway and resume here"
 "existing.busy_text" = "It looks busy: {evidence}. Ending it now stops that reply; what it already wrote stays in the session. The session is resumed here once the other process is confirmed gone."
 "existing.busy_title" = "The other leader looks mid-reply"

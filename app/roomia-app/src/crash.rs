@@ -1,6 +1,10 @@
 //! Crash evidence at near-zero cost: a panic hook, a run marker, a heartbeat, a rotated log,
 //! signal handlers and an exit hook. Everything lands in `$XDG_STATE_HOME/roomia` (default
-//! `~/.local/state/roomia`). See `docs/crash-report.md` for the report format.
+//! `~/.local/state/roomia`, or `%LOCALAPPDATA%\roomia\state` on Windows without `HOME`). See
+//! `docs/crash-report.md` for the report format.
+//!
+//! The heartbeat also reads the free space of the crash folder's volume; [`low_disk`] hands a
+//! low reading to the UI, which never touches the disk for it.
 //!
 //! Call [`init`] once from `main`, after `gpu::prepare` (which must run before any thread
 //! starts), and [`finish`] on a clean exit. Other code calls [`event`], [`set_room`], [`frame`],
@@ -14,13 +18,14 @@ use std::{
     process::Stdio,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use gpui::{Context, DisplayEvent, Window};
+use roomia_core::workspace;
 use roomia_platform::crash as platform_crash;
 use serde_json::Value;
 
@@ -257,6 +262,7 @@ pub fn render_heartbeat(beat: &Value) -> String {
         ("Time", "time", ""),
         ("Uptime", "uptime_s", " s"),
         ("RSS", "rss_kib", " KiB"),
+        ("Free disk space", "disk_free_kib", " KiB"),
         ("CPU", "cpu_pct", " %"),
         ("Load average", "loadavg", ""),
         ("AC online", "ac", ""),
@@ -783,13 +789,55 @@ static LAST_CRASH: OnceLock<Option<LastCrash>> = OnceLock::new();
 /// Unix milliseconds of the last UI render and the last UI poll tick; 0 for none yet.
 static LAST_FRAME_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_TICK_MS: AtomicI64 = AtomicI64::new(0);
+/// Free bytes at the last heartbeat when they were low, else [`DISK_NOT_LOW`].
+static LOW_DISK_FREE: AtomicU64 = AtomicU64::new(DISK_NOT_LOW);
+const DISK_NOT_LOW: u64 = u64::MAX;
 
 pub(crate) fn state_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME")?).join(".local/state"),
-    };
-    Some(base.join("roomia"))
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("roomia"));
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => Some(PathBuf::from(home).join(".local/state/roomia")),
+        // Windows usually has no HOME.
+        None => roomia_platform::dirs::state_root(),
+    }
+}
+
+/// The free bytes on the crash folder's volume when the last heartbeat found them low. Never
+/// blocks: it reads what the heartbeat thread stored.
+pub fn low_disk() -> Option<u64> {
+    let free = LOW_DISK_FREE.load(Ordering::Relaxed);
+    (free != DISK_NOT_LOW).then_some(free)
+}
+
+/// The low-space notice: the last low reading and whether the user dismissed it.
+#[derive(Debug, Default)]
+pub struct LowDiskNotice {
+    free: Option<u64>,
+    dismissed: bool,
+}
+
+impl LowDiskNotice {
+    /// Takes the newest [`low_disk`] reading; true when what is shown changed. A dismissal
+    /// lasts until the space is no longer low.
+    pub fn update(&mut self, low: Option<u64>) -> bool {
+        let before = self.shown();
+        self.free = low;
+        self.dismissed &= low.is_some();
+        self.shown() != before
+    }
+
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
+    }
+
+    /// The free space to show, as text; `None` while there is nothing to show.
+    pub fn shown(&self) -> Option<String> {
+        self.free
+            .filter(|_| !self.dismissed)
+            .map(workspace::human_bytes)
+    }
 }
 
 /// Records what the app is doing. Cheap; never blocks (an event is dropped if the ring is busy).
@@ -1018,6 +1066,10 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
         ),
         Err(_) => (None, Vec::new()),
     };
+    let disk_free = roomia_platform::fs::available_space(&global.dir.join("crashes"));
+    let off = workspace::disk_warning_off();
+    let low = workspace::low_disk(disk_free).filter(|_| !off);
+    LOW_DISK_FREE.store(low.unwrap_or(DISK_NOT_LOW), Ordering::Relaxed);
     let json = serde_json::json!({
         "pid": std::process::id(),
         "time": Utc::now().to_rfc3339(),
@@ -1026,6 +1078,7 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
         "rss_anon_kb": rss_anon_kb,
         "rss_file_kb": rss_file_kb,
         "rss_shmem_kb": rss_shmem_kb,
+        "disk_free_kib": disk_free.map(|bytes| bytes / 1024),
         "cpu_pct": cpu_pct,
         "app_cpu_pct": app_cpu_pct,
         "children_cpu_pct": children_cpu_pct,
@@ -1285,7 +1338,7 @@ mod tests {
         .unwrap();
         fs::write(
             &beat,
-            r#"{"pid":4242,"time":"2026-12-12T10:05:00+00:00","last_event":"room reload","ac":false,"nvidia":{"0000:01:00.0":"suspended"},"events":["+5 ms: start"]}"#,
+            r#"{"pid":4242,"time":"2026-12-12T10:05:00+00:00","last_event":"room reload","ac":false,"disk_free_kib":12,"nvidia":{"0000:01:00.0":"suspended"},"events":["+5 ms: start"]}"#,
         )
         .unwrap();
         let stale = check_stale_marker(
@@ -1301,6 +1354,7 @@ mod tests {
         assert!(text.contains("previous run ended without a clean exit"));
         assert!(text.contains("- Last event: room reload"));
         assert!(text.contains("- AC online: no"));
+        assert!(text.contains("- Free disk space: 12 KiB"));
         assert!(text.contains("- NVIDIA runtime_status: 0000:01:00.0 suspended"));
         assert!(text.contains("- +5 ms: start"));
         assert!(text.contains("- Boot: same boot as now"));
@@ -1415,6 +1469,7 @@ mod tests {
         for want in [
             "- Time: t",
             "- RSS: 10 KiB",
+            "- Free disk space: unknown\n",
             "- CPU: 12.5 %",
             "- Battery: unknown\n",
             "- AC online: yes",
@@ -1424,6 +1479,45 @@ mod tests {
         ] {
             assert!(text.contains(want), "missing {want:?} in\n{text}");
         }
+    }
+
+    #[test]
+    fn the_heartbeat_records_the_free_space_of_the_crash_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("crashes")).unwrap();
+        let global = Global {
+            dir: dir.path().to_owned(),
+            start: Instant::now(),
+            ring: Mutex::new(Ring::new(1)),
+            room: Mutex::new(String::new()),
+        };
+        let mut beat = Beat {
+            sensors: Sensors::default(),
+            cpu: None,
+            process_cpu: None,
+            clock_ticks_per_second: 0.0,
+            power: (None, Vec::new()),
+        };
+        let text = heartbeat_json(&global, &mut beat);
+        let json: Value = serde_json::from_str(&text).unwrap();
+        assert!(json["disk_free_kib"].as_u64().is_some(), "{json}");
+    }
+
+    #[test]
+    fn a_dismissed_low_disk_notice_returns_only_after_space_was_fine() {
+        let gib = 1024 * 1024 * 1024;
+        let mut notice = LowDiskNotice::default();
+        assert!(!notice.update(None));
+        assert!(notice.update(Some(3 * gib)));
+        assert_eq!(notice.shown().as_deref(), Some("3.0 GiB"));
+        // A change too small to read does not repaint.
+        assert!(!notice.update(Some(3 * gib + 1)));
+        notice.dismiss();
+        assert_eq!(notice.shown(), None);
+        assert!(!notice.update(Some(gib)));
+        assert!(!notice.update(None));
+        assert!(notice.update(Some(gib)));
+        assert_eq!(notice.shown().as_deref(), Some("1.0 GiB"));
     }
 
     #[test]
