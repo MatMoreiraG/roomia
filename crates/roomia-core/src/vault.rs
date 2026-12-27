@@ -156,6 +156,13 @@ pub struct Stamp<'a> {
     pub checked: Option<&'a str>,
 }
 
+/// Whether a recorded decision was confirmed by its owner or inferred as a candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionProvenance {
+    OwnerConfirmed,
+    Inferred,
+}
+
 /// The inventory `roomia vault inventory` writes in the room folder.
 pub const INVENTORY_FILE: &str = "vault-inventory.json";
 
