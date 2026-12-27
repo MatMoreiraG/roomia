@@ -717,12 +717,44 @@ impl FromStr for Approver {
     }
 }
 
+/// `[merge] unanswered_review`: what happens to a job that waits for review when nobody answers
+/// within `unanswered_after` (#226).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnansweredReview {
+    /// It keeps waiting.
+    #[default]
+    Wait,
+    /// It goes to the merge queue, and stays tagged not reviewed.
+    Land,
+    /// It leaves review as a parked merge and frees its chair.
+    Park,
+}
+
+impl FromStr for UnansweredReview {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "wait" => Ok(Self::Wait),
+            "land" => Ok(Self::Land),
+            "park" => Ok(Self::Park),
+            _ => bail!("unanswered_review must be wait, land or park"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePolicy {
     #[serde(default)]
     pub review: ReviewMode,
     #[serde(default)]
     pub approver: Approver,
+    #[serde(default)]
+    pub unanswered_review: UnansweredReview,
+    /// How long a review waits before `unanswered_review` applies; zero is at once.
+    #[serde(default)]
+    pub unanswered_after: Duration,
     pub on_conflict: OnConflict,
     pub resolver_agent: String,
     pub test_timeout: Duration,
@@ -758,6 +790,8 @@ impl Default for MergePolicy {
         Self {
             review: ReviewMode::default(),
             approver: Approver::default(),
+            unanswered_review: UnansweredReview::default(),
+            unanswered_after: Duration::ZERO,
             on_conflict: OnConflict::AskLeader,
             resolver_agent: String::new(),
             test_timeout: Duration::from_secs(600),
@@ -779,6 +813,10 @@ impl MergePolicy {
         let mut policy = Self::default();
         policy.review = parsed(table, "review")?.unwrap_or(policy.review);
         policy.approver = parsed(table, "approver")?.unwrap_or(policy.approver);
+        policy.unanswered_review =
+            parsed(table, "unanswered_review")?.unwrap_or(policy.unanswered_review);
+        policy.unanswered_after =
+            duration(table, "unanswered_after")?.unwrap_or(policy.unanswered_after);
         policy.on_conflict = parsed(table, "on_conflict")?.unwrap_or(policy.on_conflict);
         policy.resolver_agent = field(table, "resolver_agent")?.unwrap_or(policy.resolver_agent);
         policy.test_timeout = duration(table, "test_timeout")?.unwrap_or(policy.test_timeout);
@@ -2125,6 +2163,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
             policy.merge,
             MergePolicy {
                 gate_test_threads: Some(2),
+                unanswered_after: Duration::from_secs(30 * 60),
                 ..MergePolicy::default()
             }
         );

@@ -760,6 +760,17 @@ pub fn land(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> Result
     }
 }
 
+/// Reverts the landed job `selector` for `by` (#170) and waits for the merge: a new commit that
+/// takes back that job's own changes, through the merge queue like any other job. Later changes
+/// that overlap them refuse it at once. See [`Jobs::hand_off_revert`] for a caller that must not
+/// wait.
+pub fn revert_job(room: &Room, by: jobs::Reviewer, selector: &str) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let (id, pending, reverted) = jobs.prepare_revert(room, selector, by)?;
+    let outcome = land(room, &jobs, &id, pending)?;
+    Ok(serde_json::json!({"id": id, "reverts": reverted, "merge": outcome}))
+}
+
 pub fn approve_review(room: &Room, selector: &str, receipt: &str, reason: &str) -> Result<Value> {
     approve_review_by(room, jobs::Reviewer::Leader, selector, receipt, reason)
 }
@@ -2863,6 +2874,11 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                 ),
                 _ if step.entry.resolution.is_some() => format!(
                     "a conflict remains after one resolution round (CONFLICT in {}); nothing landed",
+                    conflicts.join(", ")
+                ),
+                _ if jobs.is_revert(&step.entry.id) => format!(
+                    "the revert no longer applies to the room branch (CONFLICT in {}); nothing \
+                     landed, and no agent resolves a revert",
                     conflicts.join(", ")
                 ),
                 OnConflict::SameAgent | OnConflict::Resolver => {
@@ -8136,6 +8152,176 @@ mod tests {
         // A closed job has no parked merge left to close or retry.
         assert!(jobs.close_merge(&fx.room, &id, "again", false).is_err());
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
+        Ok(())
+    }
+
+    /// A finished job that landed `content` in `file`.
+    fn landed_job(fx: &Fixture, jobs: &Jobs, file: &str, content: &str) -> Result<String> {
+        jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, file, content)?;
+                jobs.save_reply(id, "Done: x")?;
+                jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+                jobs.enter_merge(id)?;
+                let outcome = fx.process(id, pending);
+                assert!(outcome.state.landed(), "{outcome:?}");
+                jobs.finish_merge(id, true, None)?;
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "reply"}),
+        )
+    }
+
+    #[test]
+    fn a_revert_takes_back_only_that_jobs_changes() -> Result<()> {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let id = landed_job(&fx, &jobs, "feature", "job work\n")?;
+        commit(&fx.project, "later", "later work\n")?;
+        fs::write(fx.project.join("seed"), "uncommitted\n")?;
+        let before = fx.head()?;
+
+        let reverted = revert_job(&fx.room, jobs::Reviewer::User, &id)?;
+
+        assert_eq!(reverted["reverts"], id.as_str(), "{reverted}");
+        assert!(!fx.project.join("feature").exists(), "{reverted}");
+        assert_eq!(
+            fs::read_to_string(fx.project.join("later"))?,
+            "later work\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.project.join("seed"))?,
+            "uncommitted\n"
+        );
+        // A new commit on top: nothing is rewritten.
+        assert_ne!(fx.head()?, before);
+        git(
+            &fx.project,
+            &["merge-base", "--is-ancestor", &before, "HEAD"],
+        )?;
+
+        let again = revert_job(&fx.room, jobs::Reviewer::Leader, &id).unwrap_err();
+        assert!(
+            format!("{again:#}").contains("nothing to revert"),
+            "{again:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_revert_that_later_work_overlaps_is_refused_and_changes_nothing() -> Result<()> {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let id = landed_job(&fx, &jobs, "feature", "job work\n")?;
+        commit(&fx.project, "feature", "later edit\n")?;
+        let before = fx.head()?;
+
+        let error = revert_job(&fx.room, jobs::Reviewer::User, &id).unwrap_err();
+
+        let error = format!("{error:#}");
+        assert!(error.contains("cannot revert job"), "{error}");
+        assert!(error.contains("feature"), "{error}");
+        assert_eq!(fx.head()?, before);
+        assert_eq!(
+            fs::read_to_string(fx.project.join("feature"))?,
+            "later edit\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_that_never_landed_cannot_be_reverted() -> Result<()> {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let id = parked_job(&fx, &jobs, true)?;
+        let error = revert_job(&fx.room, jobs::Reviewer::User, &id).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("only a landed job"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    /// A job that waits for review after changing `seed`.
+    fn reviewed_job(fx: &Fixture, jobs: &Jobs) -> Result<String> {
+        jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit seed",
+            |id| {
+                let pending = fx.pending(id, "seed", "job change\n")?;
+                jobs.enter_merge(id)?;
+                assert_eq!(fx.process(id, pending).state, MergeState::WaitingForReview);
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "agent reply"}),
+        )
+    }
+
+    #[test]
+    fn an_unanswered_review_waits_unless_the_room_says_otherwise() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nreview = 'leader'\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let id = reviewed_job(&fx, &jobs)?;
+        let later = chrono::Utc::now() + chrono::Duration::days(30);
+        assert!(jobs.answer_unanswered(&fx.room, later, None)?.is_empty());
+        assert!(jobs.waiting_for_review(&id));
+        assert_eq!(fx.head()?, fx.base);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unanswered_review_is_parked_after_the_delay() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config(
+            "[merge]\nreview = 'leader'\nunanswered_review = 'park'\nunanswered_after = '1h'\n",
+        )?;
+        let jobs = Jobs::new(&fx.room);
+        let id = reviewed_job(&fx, &jobs)?;
+        let now = chrono::Utc::now();
+        assert!(jobs.answer_unanswered(&fx.room, now, None)?.is_empty());
+        assert!(jobs.waiting_for_review(&id));
+
+        let later = now + chrono::Duration::hours(2);
+        let done = jobs.answer_unanswered(&fx.room, later, None)?;
+
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(done[0]["action"], "parked", "{done:?}");
+        let view = jobs.status(Some(&format!("id {id}")))?;
+        assert_eq!(view["status"], "blocked", "{view}");
+        assert_eq!(view["merge"]["state"], "parked", "{view}");
+        assert_eq!(fx.head()?, fx.base);
+        assert!(jobs.answer_unanswered(&fx.room, later, None)?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unanswered_review_that_lands_reads_not_reviewed() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nreview = 'leader'\nunanswered_review = 'land'\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let id = reviewed_job(&fx, &jobs)?;
+
+        // A stand-in runner that exits at once: the test does its work below.
+        let done = jobs.answer_unanswered(
+            &fx.room,
+            chrono::Utc::now(),
+            Some(Path::new("/bin/true")),
+        )?;
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(done[0]["action"], "landing", "{done:?}");
+        run_handed_off_approval(&fx.room, &id)?;
+
+        assert_eq!(fs::read_to_string(fx.project.join("seed"))?, "job change\n");
+        let record = fs::read(fx.room.path().join("jobs").join(format!("{id}.json")))?;
+        let review = jobs::review_state(&record, jobs::Status::Done).context("a record")?;
+        assert!(review.tags.not_reviewed, "{:?}", review.tags);
+        assert!(!review.tags.leader && !review.tags.user);
         Ok(())
     }
 

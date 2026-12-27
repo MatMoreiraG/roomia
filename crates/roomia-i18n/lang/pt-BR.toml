@@ -43,6 +43,7 @@
 "jobs.review.approve" = "Aprovar"
 "jobs.review.send_back" = "Devolver"
 "jobs.review.reject" = "Rejeitar"
+"jobs.review.revert" = "Reverter"
 "jobs.review.user_marked" = "Você marcou esta tarefa como revisada."
 "jobs.review.open_first" = "Abra o diff primeiro."
 "jobs.review.note_placeholder" = "Motivo ou nota"

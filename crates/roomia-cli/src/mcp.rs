@@ -153,7 +153,11 @@ impl Connection {
         if self.called_agent {
             return None;
         }
-        let mut inbox = Jobs::new(room).inbox(false).ok()?;
+        let jobs = Jobs::new(room);
+        // `[merge] unanswered_review`, for leaders with no channel watch; a failure leaves the
+        // reviews waiting.
+        let _ = jobs.answer_unanswered(room, Utc::now(), None);
+        let mut inbox = jobs.inbox(false).ok()?;
         inbox.unread.retain(|event| {
             event.job.as_ref().is_none_or(|id| {
                 !delivered

@@ -2,6 +2,10 @@
 //! diff that party was shown (the receipt rule), before or after the job lands.
 
 use super::*;
+use crate::workspace::Worktree;
+
+/// The agent name of a job roomia runs itself: a revert has no agent.
+const REVERT_AGENT: &str = "roomia";
 
 /// A party that reviews jobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +201,10 @@ pub(super) struct Followup {
     pub(super) rejected_by: Option<Reviewer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next_step: Option<NextStep>,
+    /// Nobody answered: `[merge] unanswered_review = "land"` wrote the approval, so it is no
+    /// party's review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unanswered: bool,
 }
 
 /// What a reader of a job record shows about its review.
@@ -209,6 +217,20 @@ pub struct ReviewState {
     pub rejected_by: Option<Reviewer>,
     /// The step the user chose for the rejected work.
     pub next_step: Option<NextStep>,
+    /// The job landed commits of its own that a revert job can take back.
+    pub revertible: bool,
+}
+
+/// The job that the revert job in this record takes back, unless that revert came to nothing:
+/// rejected, failed or dismissed without landing. Read like [`review_state`].
+pub fn standing_revert(record: &[u8], status: Status) -> Option<String> {
+    let mut job: Job = serde_json::from_slice(record).ok()?;
+    job.status = status;
+    let nothing = !job.merge_landed()
+        && (job.review_rejected()
+            || job.status == Status::Failed
+            || (job.dismissed.is_some() && !job.status.pending()));
+    if nothing { None } else { job.reverts }
 }
 
 /// The review state in the bytes of a job record (`jobs/ID.json`), for read-only readers.
@@ -229,6 +251,7 @@ pub fn review_state(record: &[u8], status: Status) -> Option<ReviewState> {
             .review_rejected()
             .then(|| followup.rejected_by.unwrap_or(Reviewer::Leader)),
         next_step: followup.next_step,
+        revertible: job.merge_landed() && matches!(job.diff_source(), Ok(Source::Project { .. })),
     })
 }
 
@@ -296,6 +319,7 @@ impl Job {
             leader = self
                 .reviews
                 .last()
+                .filter(|review| !review.followup.unanswered)
                 .and_then(|review| review.verdict.as_ref())
                 .is_some_and(|verdict| verdict.action == ReviewAction::Approved);
         }
@@ -462,6 +486,326 @@ impl Jobs {
         )?;
         self.save(&job)?;
         Ok(json!({"id": job.id, "sent_to": "leader"}))
+    }
+
+    /// Applies `[merge] unanswered_review` to every review that nobody answered within
+    /// `unanswered_after` by `now`, and lists what it did. No daemon does this: the leader's MCP
+    /// server, the app and `roomia jobs` call it. A landing runs in a detached `job-run` process
+    /// of `program` (this program without one). One job's error does not stop the others.
+    pub fn answer_unanswered(
+        &self,
+        room: &Room,
+        now: DateTime<Utc>,
+        program: Option<&Path>,
+    ) -> Result<Vec<Value>> {
+        let policy = RoomPolicy::load(room.path())?.merge;
+        let choice = policy.unanswered_review;
+        if choice == UnansweredReview::Wait || !self.0.is_dir() {
+            return Ok(Vec::new());
+        }
+        let after = chrono::Duration::from_std(policy.unanswered_after)
+            .context("[merge] unanswered_after is too long")?;
+        let due = |job: &Job| {
+            job.status == Status::Review
+                && job.reviews.last().is_some_and(|review| {
+                    review.verdict.is_none() && now - review.requested >= after
+                })
+        };
+        let waiting: Vec<String> = self
+            .records_cached()?
+            .into_iter()
+            .filter(|job| due(job))
+            .map(|job| job.id)
+            .collect();
+        let mut done = Vec::new();
+        for id in waiting {
+            let answered = (|| -> Result<Option<&'static str>> {
+                let _lock = self.lock()?;
+                let mut job = self.read(&id)?;
+                // A party may have answered since the scan.
+                if !due(&job) {
+                    return Ok(None);
+                }
+                let waited = if policy.unanswered_after.is_zero() {
+                    String::new()
+                } else {
+                    format!(
+                        " within {}",
+                        crate::call_policy::format_duration(policy.unanswered_after)
+                    )
+                };
+                let why = format!("nobody answered the review{waited}; [merge] unanswered_review");
+                match choice {
+                    UnansweredReview::Wait => Ok(None),
+                    UnansweredReview::Park => {
+                        self.park_unanswered(&mut job, &why)?;
+                        Ok(Some("parked"))
+                    }
+                    UnansweredReview::Land => Ok(self
+                        .land_unanswered(room, &mut job, &why, program)?
+                        .then_some("landing")),
+                }
+            })();
+            match answered {
+                Ok(Some(action)) => done.push(json!({"id": id, "action": action})),
+                Ok(None) => {}
+                Err(error) => done.push(json!({"id": id, "error": format!("{error:#}")})),
+            }
+        }
+        Ok(done)
+    }
+
+    /// Sends an unanswered review to the merge queue with no party's mark, so the job reads "not
+    /// reviewed". `false` leaves it waiting. The caller holds the jobs lock.
+    fn land_unanswered(
+        &self,
+        room: &Room,
+        job: &mut Job,
+        why: &str,
+        program: Option<&Path>,
+    ) -> Result<bool> {
+        let (pending, changed) = self.review_checkout(room, job)?;
+        // A changed commit opened a new review, whose wait starts over.
+        if changed {
+            return Ok(false);
+        }
+        let review = job.reviews.last_mut().context("missing review request")?;
+        // These wait in every review mode: silence never brings discarded room changes back, or
+        // lands work written on a job that never landed.
+        if !pending.worktree.dropped_parents().is_empty()
+            || pending.worktree.discarded(&review.base)?
+            || pending.worktree.restores_discarded(&pending.head)?
+        {
+            return Ok(false);
+        }
+        let verdict = review_verdict(ReviewAction::Approved, &format!("{why} = \"land\""))?;
+        let approved_at = verdict.at;
+        review.receipt = None;
+        review.verdict = Some(verdict);
+        review.followup.unanswered = true;
+        start_approved_merge(job, approved_at);
+        // Dropped before the jobs lock on an error, so an unrecorded runner never starts work.
+        let runner = self.spawn_review_runner(room, &job.id, program)?;
+        job.pid = runner.id();
+        job.background = Some(true);
+        job.leader_call = None;
+        job.stamp_process();
+        job.seen_at = None;
+        job.yield_chair();
+        self.save(job)?;
+        runner.release();
+        Ok(true)
+    }
+
+    /// Takes an unanswered review out of review as a parked merge, which frees its chair.
+    /// `roomia merge retry` sends it to review again. The caller holds the jobs lock.
+    fn park_unanswered(&self, job: &mut Job, why: &str) -> Result<()> {
+        let commit = job
+            .reviews
+            .last()
+            .context("missing review request")?
+            .commit
+            .clone();
+        let reason = format!(
+            "{why} = \"park\"; nothing landed. `roomia merge retry {}` sends it to review again",
+            job.id
+        );
+        let outcome = MergeOutcome {
+            state: MergeState::Parked,
+            reason: Some(reason.clone()),
+            head: Some(commit),
+            ..MergeOutcome::default()
+        };
+        let merge = outcome.to_value();
+        apply_merge_result(job, &outcome, &merge)?;
+        job.merge = Some(merge);
+        job.status = Status::Blocked;
+        job.error = Some(reason);
+        job.phase = None;
+        job.plan = None;
+        job.seen_at = None;
+        job.stages.record_ended(Utc::now());
+        job.end_conversation();
+        if let Some(chair) = job.chair.take() {
+            job.vacated_chairs.insert(chair, job.started);
+        }
+        job.yielded_chair = None;
+        self.save(job)?;
+        self.note_vault_completion(job);
+        Ok(())
+    }
+
+    /// Makes the job that takes back what the landed job `selector` changed (#170): a checkout
+    /// of its own with one new commit on the room branch that reverses that job's own changes
+    /// (see [`crate::workspace::Worktree::commit_revert`]). The caller sends the returned commit
+    /// through the merge queue like any other. A conflict or nothing left to revert refuses,
+    /// with no job made. History is not rewritten, and the project's checkout is not touched.
+    pub(crate) fn prepare_revert(
+        &self,
+        room: &Room,
+        selector: &str,
+        by: Reviewer,
+    ) -> Result<(String, PendingMerge, String)> {
+        let _lock = self.lock()?;
+        let mut job = self.selected_job(selector)?;
+        ensure!(
+            job.merge_landed(),
+            "{}: only a landed job can be reverted",
+            job.id
+        );
+        // A revert that is still on its way would take the same changes back twice.
+        if let Some(other) = job.reverted_by.as_deref().and_then(|id| self.read(id).ok())
+            && !(other.merge_landed()
+                || other.review_rejected()
+                || other.status == Status::Failed
+                || (other.dismissed.is_some() && !other.status.pending()))
+        {
+            bail!(
+                "job {} is already being reverted by job {}; approve, retry or dismiss that one",
+                job.id,
+                other.id
+            );
+        }
+        let (from, head, base) = match job.diff_source() {
+            Ok(Source::Project { from, commit, base }) => (from, commit, base),
+            Ok(_) => bail!("{}: {}", job.id, NoDiff::NotKept.text()),
+            Err(why) => bail!("{}: {}", job.id, why.text()),
+        };
+        let project = crate::room_locator::checkout_project(room)?;
+        let landing = job
+            .landing_commit()
+            .with_context(|| format!("{}: {}", job.id, NoDiff::NothingChanged.text()))?;
+        ensure!(
+            crate::workspace::is_ancestor(&project, &landing, "HEAD")?,
+            "the current branch does not hold the work of job {}; switch to the branch it landed on",
+            job.id
+        );
+
+        let seed = RandomState::new().hash_one(Utc::now()) as u32 % ID_SPACE;
+        let (id, log) = self.reserve_id(seed)?;
+        drop(log);
+        let subject = format!(
+            "Revert \"{}\"",
+            crate::workspace::chair_subject(&job.id, false)
+        );
+        let prepared = (|| -> Result<(Worktree, String, Vec<PathBuf>)> {
+            let worktree = Worktree::create_with(room, &id, None, &[])?;
+            let committed = (|| -> Result<(String, Vec<PathBuf>)> {
+                let files = match worktree.commit_revert(&from, &head, base.as_deref(), &subject)? {
+                    Ok(files) => files,
+                    Err(conflicts) => bail!(
+                        "cannot revert job {}: later changes overlap it (CONFLICT in {}). Nothing \
+                         changed; revert it by hand or ask an agent to",
+                        job.id,
+                        conflicts.join(", ")
+                    ),
+                };
+                ensure!(
+                    !files.is_empty(),
+                    "nothing to revert: the room branch no longer holds the changes of job {}",
+                    job.id
+                );
+                Ok((worktree.seal(&id, &[])?, files))
+            })();
+            match committed {
+                Ok((sealed, files)) => Ok((worktree, sealed, files)),
+                Err(error) => {
+                    let _ = worktree.cleanup();
+                    Err(error)
+                }
+            }
+        })();
+        let (worktree, sealed, files) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = fs::remove_file(self.path(&id, "log")?);
+                return Err(error);
+            }
+        };
+
+        let who = match by {
+            Reviewer::Leader => "leader",
+            Reviewer::User => "user",
+        };
+        let task = format!(
+            "Revert job {} (asked by the {who}): {}",
+            job.id,
+            events::first_line(&job.task, 80)
+        );
+        let mut revert = Job::running(
+            id.clone(),
+            REVERT_AGENT,
+            &Config::default(),
+            &task,
+            process::id(),
+        );
+        revert.account = None;
+        revert.config_dir = None;
+        // Roomia wrote the commit: no shell ran, and it changes exactly these files.
+        revert.role = Some("junior".into());
+        revert.paths = files
+            .iter()
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect();
+        revert.reverts = Some(job.id.clone());
+        revert.result = Some(json!({"id": id, "agent": REVERT_AGENT}));
+        let now = Utc::now();
+        revert.status = Status::Merging;
+        revert.phase = Some("queued".into());
+        revert.merge_started = Some(now);
+        revert.stages.record_entered_merge_queue(now);
+        atomic_write(
+            &self.path(&id, "md")?,
+            format!(
+                "Done: reverted the changes of job {} in a new commit: {}\n",
+                job.id,
+                revert.paths.join(", ")
+            )
+            .as_bytes(),
+        )?;
+        self.save(&revert)?;
+        job.reverted_by = Some(id.clone());
+        self.save(&job)?;
+        Ok((id, PendingMerge::new(worktree, sealed), job.id))
+    }
+
+    /// Leaves the merge of the revert job `id` to a detached `job-run` process of `program`, for
+    /// a caller that must not wait for the queue and the tests.
+    fn hand_off_merge(&self, room: &Room, id: &str, program: Option<&Path>) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        // Dropped before the jobs lock on an error, so an unrecorded runner never starts work.
+        let runner = self.spawn_review_runner(room, id, program)?;
+        job.pid = runner.id();
+        job.background = Some(true);
+        job.stamp_process();
+        self.save(&job)?;
+        runner.release();
+        Ok(())
+    }
+
+    /// Reverts the landed job `selector` for `by` and returns once the merge is handed to a
+    /// `job-run` process of `program`. See [`Jobs::prepare_revert`] for what refuses at once.
+    pub fn hand_off_revert(
+        &self,
+        room: &Room,
+        selector: &str,
+        by: Reviewer,
+        program: Option<&Path>,
+    ) -> Result<Value> {
+        let (id, _, reverted) = self.prepare_revert(room, selector, by)?;
+        if let Err(error) = self.hand_off_merge(room, &id, program) {
+            self.finish_merge(&id, false, Some(format!("{error:#}")))?;
+            return Err(error.context(format!(
+                "job {id} holds the revert; run `roomia merge retry {id}`"
+            )));
+        }
+        Ok(json!({"id": id, "reverts": reverted, "status": "merging"}))
+    }
+
+    /// Whether job `id` is a revert: roomia wrote its commit, and no agent can resolve or fix it.
+    pub(crate) fn is_revert(&self, id: &str) -> bool {
+        self.read(id).is_ok_and(|job| job.reverts.is_some())
     }
 
     /// Records the step the user chose for a rejected job. All but `later` go to the leader's

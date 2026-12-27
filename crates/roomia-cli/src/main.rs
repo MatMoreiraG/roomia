@@ -1045,6 +1045,12 @@ enum MergeAction {
         /// redo, stronger, effort, later or leader (let the leader decide).
         step: roomia_core::jobs::NextStep,
     },
+    /// Revert a landed job: a new commit that takes back only that job's changes, through the
+    /// merge queue like any change. Refused when later changes overlap them. Leader or user.
+    Revert {
+        /// Landed job id to revert.
+        id: String,
+    },
     /// Re-queue a parked or blocked merge.
     Retry {
         /// Job id whose merge to retry.
@@ -2417,6 +2423,15 @@ fn run(
             println!("{}", Jobs::new(&room).choose_next_step(&room, &id, step)?);
         }
         Action::Merge {
+            action: MergeAction::Revert { id },
+        } => {
+            human_command()?;
+            println!(
+                "{}",
+                calls::revert_job(&Room::open(room_path)?, reviewer(), &id)?
+            );
+        }
+        Action::Merge {
             action: MergeAction::Retry { id },
         } => println!("{}", calls::retry_merge(&Room::open(room_path)?, &id)?),
         Action::Merge {
@@ -3146,6 +3161,12 @@ fn jobs_command(
 ) -> Result<()> {
     let room = Room::open(room_path)?;
     let jobs = Jobs::new(&room);
+    // Not from a called agent: `[merge] unanswered_review` is the leader's and the user's.
+    if human_command().is_ok()
+        && let Err(error) = jobs.answer_unanswered(&room, chrono::Utc::now(), None)
+    {
+        eprintln!("roomia: unanswered reviews were left waiting: {error:#}");
+    }
     if let Some(id) = wait_finish {
         let reply = if provisional {
             jobs.wait_provisional(&id, timeout)?
