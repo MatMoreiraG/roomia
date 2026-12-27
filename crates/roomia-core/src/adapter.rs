@@ -34,6 +34,7 @@ use crate::{
     roles::{self, Audit, Resolved},
     room::{CostEntry, Room, atomic_write},
     route::Settings,
+    test_runner,
     vault::Vault,
     worker_folders::{self, WorkerCall},
     workspace::{self, Access, Workspace, Worktree},
@@ -2369,6 +2370,30 @@ fn run_call(
             Err(error) => jobs.append_warning(&job, format!("no facts given: {error:#}"))?,
         }
     }
+    // The checks the merge queue runs on this job's work, so the agent does not run them
+    // itself. The gate resolves its commands from the paths that changed; the call only knows
+    // the paths it declared, which is the closest plan available before the work exists.
+    if !resolving && writes_workspace {
+        let mut changed: Vec<PathBuf> = jobs
+            .declared_paths(&job)
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        if let Some(access) = jobs.declared_access(&job) {
+            changed.extend(
+                access
+                    .edit
+                    .iter()
+                    .chain(&access.moved)
+                    .chain(&access.shared)
+                    .map(PathBuf::from),
+            );
+        }
+        if let Some(block) = gate_commands_block(room, &policy, &run_room.workspace(), &changed) {
+            prompt.to_mut().push_str("\n\n");
+            prompt.to_mut().push_str(&block);
+        }
+    }
     if let Some(form) = report {
         // The report replaces the Draft line, the verification line and the footer.
         prompt.to_mut().push_str("\n\n");
@@ -3347,6 +3372,50 @@ pub(crate) fn role_command_with(
 fn report_form(config: &Config, policy: &RoomPolicy, vault: &Vault) -> Option<ReportForm> {
     (config.prompt.report && vault.exists() && vault.report())
         .then(|| policy.report_form(config.estimate))
+}
+
+/// The most tokens the gate-commands block of one prompt takes, header included.
+const GATE_TOKENS: u64 = 480;
+
+/// The checks the merge queue's gate runs on a job's work, as a prompt block, so the agent
+/// knows they run automatically and does not run them itself. The commands are the same plan
+/// the gate resolves ([`test_runner::plan_with_closure`], as in `check::run` and
+/// `merge_queue`'s `test`) for `changed`, the paths the call declared it may touch. `None`
+/// when the plan is empty — `[tests]` unconfigured or no command for these paths — and the
+/// prompt stays as it was. Commands past [`GATE_TOKENS`] are counted, not listed.
+fn gate_commands_block(
+    room: &Room,
+    policy: &RoomPolicy,
+    checkout: &Path,
+    changed: &[PathBuf],
+) -> Option<String> {
+    let (cmds, _, _) = test_runner::plan_with_closure(room, &policy.tests, checkout, changed);
+    if cmds.is_empty() {
+        return None;
+    }
+    let mut block = String::from(
+        "Checks that run automatically when your work lands; the merge queue runs them, so do \
+         not run them yourself:",
+    );
+    let mut shown = 0;
+    for cmd in &cmds {
+        let line = if cmd.folder.as_os_str().is_empty() {
+            format!("- `{}`", cmd.command)
+        } else {
+            format!("- `{}` (in {})", cmd.command, cmd.folder.display())
+        };
+        if crate::contract::prompt_tokens(&format!("{block}\n{line}")) > GATE_TOKENS {
+            break;
+        }
+        block.push('\n');
+        block.push_str(&line);
+        shown += 1;
+    }
+    let rest = cmds.len() - shown;
+    if rest > 0 {
+        block.push_str(&format!("\n- …and {rest} more in [tests]"));
+    }
+    Some(block)
 }
 
 /// One-line summary of the call's resolved capabilities, placed at the end of every worker prompt.
@@ -5301,6 +5370,72 @@ mod tests {
             "{seen}"
         );
         assert!(!seen.contains("Only in the workspace"), "{seen}");
+        Ok(())
+    }
+
+    /// The prompt of a call in a room whose room.toml holds exactly `room_toml`.
+    fn prompt_in_room(room_toml: &str) -> Result<String> {
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path().join(".roomia"))?;
+        fs::write(room.path().join("room.toml"), room_toml)?;
+        let config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        let mut seen = String::new();
+        call("codex", &room, &config, "Fix it", |_, _, _, _, prompt| {
+            seen = prompt.to_owned();
+            turn(Some("sess-gate"), Some("ok"), Usage::default())
+        })?;
+        Ok(seen)
+    }
+
+    #[test]
+    fn gate_commands_join_the_prompt_only_when_tests_are_configured() -> Result<()> {
+        let configured = "[tests]\ncommand = \"cargo test --workspace\"\n";
+        let seen = prompt_in_room(configured)?;
+        let block = "Checks that run automatically when your work lands; the merge queue runs \
+                     them, so do not run them yourself:\n- `cargo test --workspace`";
+        assert!(seen.contains(block), "{seen}");
+
+        // No [tests]: the gate lands without tests, so the prompt stays as it was.
+        let seen = prompt_in_room("")?;
+        assert!(!seen.contains("Checks that run automatically"), "{seen}");
+        Ok(())
+    }
+
+    #[test]
+    fn gate_commands_match_the_plan_for_the_declared_paths() -> Result<()> {
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path().join(".roomia"))?;
+        fs::write(
+            room.path().join("room.toml"),
+            "[tests]\ncommand = \"cargo test --workspace\"\n\
+             [tests.folders]\n\"crates/app\" = \"cargo test -p app\"\n",
+        )?;
+        let policy = RoomPolicy::load(room.path())?;
+        let checkout = room.workspace();
+        // Nothing declared: the plan falls back to the root command, as the gate's does.
+        let block = gate_commands_block(&room, &policy, &checkout, &[]).context("block")?;
+        assert_eq!(
+            block,
+            "Checks that run automatically when your work lands; the merge queue runs them, \
+             so do not run them yourself:\n- `cargo test --workspace`"
+        );
+        // A change under the folder selects its command instead of the root one.
+        let block = gate_commands_block(
+            &room,
+            &policy,
+            &checkout,
+            &[PathBuf::from("crates/app/src/main.rs")],
+        )
+        .context("block")?;
+        assert!(
+            block.contains("- `cargo test -p app` (in crates/app)"),
+            "{block}"
+        );
+        assert!(!block.contains("cargo test --workspace"), "{block}");
         Ok(())
     }
 
