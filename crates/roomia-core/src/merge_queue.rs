@@ -1999,6 +1999,22 @@ impl Step<'_> {
         }
     }
 
+    /// Records the stage times of a gate command on the jobs it tests. A job without a record
+    /// has none.
+    fn command_started(&self, cmd: &TestCmd, admitted: bool) {
+        let jobs = Jobs::new(self.room);
+        for id in self.ids() {
+            let _ = jobs.record_test_command_started(id, &cmd.folder, &cmd.command, admitted);
+        }
+    }
+
+    fn command_finished(&self, cmd: &TestCmd) {
+        let jobs = Jobs::new(self.room);
+        for id in self.ids() {
+            let _ = jobs.record_test_command_finished(id, &cmd.folder, &cmd.command);
+        }
+    }
+
     /// The job and those it is in a batch with, in queue order.
     fn ids(&self) -> Vec<&str> {
         let partners = self.partners.iter().map(|partner| &*partner.entry.id);
@@ -2127,7 +2143,11 @@ impl Step<'_> {
                 .as_ref()
                 .map(|wrap| wrap as &dyn Fn(Command) -> Command),
             || self.stopped(),
-            |cmd| self.phase(&testing_phase(cmd)),
+            |cmd| {
+                self.phase(&testing_phase(cmd));
+                self.command_started(cmd, opts.admission.is_some());
+            },
+            |cmd| self.command_finished(cmd),
             |reason| self.phase(reason),
         );
         run.covered = covered;
@@ -8151,6 +8171,37 @@ mod tests {
             jobs.close_merge(&fx.room, &empty, "no changes", true)?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_merge_gate_records_a_time_for_each_test_command() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[tests]\ncommand = \"true\"\n[merge]\nsandbox_tests = false\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "feature", "one\n")?;
+                jobs.save_reply(id, "reply")?;
+                jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+                jobs.enter_merge(id)?;
+                let outcome = fx.process(id, pending);
+                assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+                jobs.finish_merge(id, true, None)?;
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "reply"}),
+        )?;
+        let view = jobs.status(Some(&format!("id {id}")))?;
+        let runs = &view["stages"]["test_commands"];
+        assert_eq!(runs.as_array().map(Vec::len), Some(1), "{view}");
+        assert_eq!(runs[0]["command"], "true");
+        assert!(runs[0]["started"].is_string());
+        assert!(runs[0]["finished"].is_string());
         Ok(())
     }
 
