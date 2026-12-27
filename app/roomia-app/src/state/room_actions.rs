@@ -1475,7 +1475,10 @@ mod tests {
         );
         let renamed = rename(&old, "final").unwrap();
         let new = roomia_platform::fs::canonicalize(temp.path().join("final")).unwrap();
-        assert_eq!(renamed.room.canonicalize().unwrap(), new);
+        assert_eq!(
+            roomia_platform::fs::canonicalize(&renamed.room).unwrap(),
+            new
+        );
         assert_eq!((renamed.sessions, renamed.warning), (1, None));
 
         // While the app runs, the open panes follow the room in place.
