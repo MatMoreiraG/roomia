@@ -9,6 +9,7 @@ use std::{
 
 use roomia_platform::process::{birth, pid_is_running};
 
+use crate::jobs::{current_boot, from_earlier_boot};
 use crate::state::UnlockOnDrop;
 
 #[derive(Debug, PartialEq)]
@@ -210,7 +211,8 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(100);
 
 /// One running gate's entry in the ledger. The file `<pid>` holds
-/// `RESERVED_MB START_UNIX_SECS PROCESS_BIRTH`. A dash means the birth time was unavailable.
+/// `RESERVED_MB START_UNIX_SECS PROCESS_BIRTH boot=BOOT`. A dash means the birth time was
+/// unavailable. Entries of older versions, and of systems that name no boot, have no `boot=`.
 /// Dropping it removes the file.
 #[derive(Debug)]
 pub struct Reservation {
@@ -232,11 +234,11 @@ pub enum Admission {
 }
 
 /// The extension of the file `<pid>.waiting`, by which a gate that does not yield says it
-/// waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH`, like a ledger entry.
+/// waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH boot=BOOT`, like a ledger entry.
 const WAITING: &str = "waiting";
 
 /// The extension of the file `<pid>.queued`, by which a gate that yields keeps its place while
-/// it waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH ARRIVAL_NANOS`.
+/// it waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH ARRIVAL_NANOS boot=BOOT`.
 const QUEUED: &str = "queued";
 
 /// A mark not rewritten for this long no longer counts, so a waiter that stopped asking without
@@ -270,11 +272,31 @@ fn unix_secs() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// The text of this process's ledger entry or waiting mark.
-fn own_record(mb: u64) -> String {
+/// The text of this process's ledger entry or waiting mark; a queue mark also says when it
+/// arrived. The boot comes last, where older versions do not look.
+fn own_record(mb: u64, arrived: Option<u64>) -> String {
     let process_birth =
         birth(std::process::id()).map_or_else(|| "-".to_owned(), |value| value.to_string());
-    format!("{mb} {} {process_birth}\n", unix_secs())
+    let mut record = format!("{mb} {} {process_birth}", unix_secs());
+    if let Some(arrived) = arrived {
+        record.push_str(&format!(" {arrived}"));
+    }
+    if let Some(boot) = current_boot() {
+        record.push_str(&format!(" {BOOT_FIELD}{boot}"));
+    }
+    record.push('\n');
+    record
+}
+
+const BOOT_FIELD: &str = "boot=";
+
+/// Whether a ledger entry or mark was written before the last reboot.
+fn written_before_reboot(text: &str) -> bool {
+    let boot = text
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix(BOOT_FIELD))
+        .and_then(|boot| boot.parse().ok());
+    from_earlier_boot(boot)
 }
 
 /// A live, fresh mark of another process.
@@ -307,7 +329,9 @@ fn live_marks(
         }
         let text = fs::read_to_string(&path).ok();
         if let (Some(pid), Some(text)) = (pid, text) {
-            let mut fields = text.split_whitespace();
+            let mut fields = text
+                .split_whitespace()
+                .filter(|field| !field.starts_with(BOOT_FIELD));
             let mut number = || fields.next().map(|field| field.parse::<u64>().ok());
             let (mb, written, recorded_birth, arrived) = (
                 number().flatten(),
@@ -317,6 +341,7 @@ fn live_marks(
             );
             if let (Some(peak_mb), Some(written)) = (mb, written)
                 && unix_secs().abs_diff(written) < MARK_STALE.as_secs()
+                && !written_before_reboot(&text)
                 && pid_is_running(pid)
                 && recorded_birth.is_none_or(|recorded| {
                     process_birth(pid).is_none_or(|current| current == recorded)
@@ -439,6 +464,7 @@ fn live_entries(
             let mb = fields.next().and_then(|field| field.parse::<u64>().ok());
             let recorded_birth = fields.nth(1).and_then(|field| field.parse::<u64>().ok());
             if let Some(mb) = mb
+                && !written_before_reboot(&text)
                 && pid_is_running(pid)
                 && recorded_birth.is_none_or(|recorded| {
                     process_birth(pid).is_none_or(|current| current == recorded)
@@ -467,7 +493,7 @@ pub fn running_gates(gate: &Gate) -> usize {
         let _lock = UnlockOnDrop(lock);
         if !gate.yields {
             let mark = mark_path(&gate.dir, std::process::id());
-            let _ = fs::write(mark, own_record(UNKNOWN_PEAK));
+            let _ = fs::write(mark, own_record(UNKNOWN_PEAK, None));
         }
         Ok(live_entries(&gate.dir, birth)?.1)
     };
@@ -520,18 +546,17 @@ fn try_admit(
     };
     let pid = std::process::id();
     if let Some(reason) = refusal {
-        let record = own_record(cost.peak_mb);
         // Best effort: an error here would read as an unusable ledger and admit the gate.
         let _ = if *yields {
-            let record = format!("{} {arrived}\n", record.trim_end());
+            let record = own_record(cost.peak_mb, Some(arrived));
             fs::write(queued_path(dir, pid), record)
         } else {
-            fs::write(mark_path(dir, pid), record)
+            fs::write(mark_path(dir, pid), own_record(cost.peak_mb, None))
         };
         return Ok(Err(reason));
     }
     let path = dir.join(pid.to_string());
-    fs::write(&path, own_record(cost.peak_mb))?;
+    fs::write(&path, own_record(cost.peak_mb, None))?;
     let _ = fs::remove_file(if *yields {
         queued_path(dir, pid)
     } else {
@@ -886,7 +911,12 @@ mod tests {
         let reason = refused.unwrap_err();
         assert!(reason.contains("1 older job gates"), "{reason}");
         assert!(queued.starts_with("4096 "), "{queued}");
-        assert!(queued.ends_with(" 100\n"), "{queued}");
+        // The arrival stays the fourth field, where older versions read it; the boot follows.
+        let fields: Vec<&str> = queued.split_whitespace().collect();
+        let boot = current_boot().map(|boot| format!("{BOOT_FIELD}{boot}"));
+        assert_eq!(fields.get(3), Some(&"100"), "{queued}");
+        assert_eq!(fields.get(4).copied(), boot.as_deref(), "{queued}");
+        assert!(fields.len() <= 5 && queued.ends_with('\n'), "{queued}");
         assert!(admitted.is_ok());
         assert!(!own.exists());
         assert!(mark.exists());
@@ -1174,6 +1204,8 @@ mod tests {
         assert!(fields.next().unwrap().parse::<u64>().is_ok());
         let expected_birth = birth(pid).map_or_else(|| "-".to_owned(), |value| value.to_string());
         assert_eq!(fields.next(), Some(expected_birth.as_str()));
+        let expected_boot = current_boot().map(|boot| format!("{BOOT_FIELD}{boot}"));
+        assert_eq!(fields.next(), expected_boot.as_deref());
         assert_eq!(fields.next(), None);
         assert!(waits.lock().unwrap().is_empty());
         drop(reservation);
@@ -1202,6 +1234,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let entry = write_own_entry(dir.path(), "4096 0 123\n");
         assert_eq!(live_entries(dir.path(), |_| Some(124)).unwrap(), (0, 0));
+        assert!(!entry.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removes_entries_of_an_earlier_boot_even_with_a_matching_birth() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = current_boot().unwrap();
+        let entry = write_own_entry(dir.path(), &format!("4096 0 123 boot={current}\n"));
+        assert_eq!(live_entries(dir.path(), |_| Some(123)).unwrap(), (4096, 1));
+        let earlier = current ^ 1;
+        fs::write(&entry, format!("4096 0 123 boot={earlier}\n")).unwrap();
+        assert_eq!(live_entries(dir.path(), |_| Some(123)).unwrap(), (0, 0));
         assert!(!entry.exists());
     }
 

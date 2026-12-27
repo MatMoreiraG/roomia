@@ -617,13 +617,51 @@ pub(crate) fn ofd_lock_held(file: &File) -> io::Result<bool> {
     Ok(i32::from(request.l_type) != libc::F_UNLCK)
 }
 
-/// Whether the kernel's lock table lists a BSD `flock` on `file`, without taking a lock.
-pub(crate) fn flock_listed(file: &File) -> io::Result<bool> {
+/// `MAJOR:MINOR:INODE` of `file` as the kernel's lock table writes it. The device there is the
+/// filesystem's (the superblock's), which on btrfs is not the `st_dev` that `stat` reports for
+/// a subvolume. `/proc/self/mountinfo` names it for the mount the file was opened on; `st_dev`
+/// stands in where that cannot be read.
+///
+/// btrfs numbers inodes per subvolume, so the key also fits a file with the same number in
+/// another subvolume of the filesystem (a snapshot, for one): the table cannot tell them apart.
+fn lock_table_key(file: &File) -> io::Result<String> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file.metadata()?;
-    let dev = metadata.dev();
-    let key = format!("{:02x}:{:02x}:{}", major(dev), minor(dev), metadata.ino());
+    let (device_major, device_minor) = mount_device(file).unwrap_or_else(|| {
+        let dev = metadata.dev();
+        (major(dev), minor(dev))
+    });
+    Ok(format!(
+        "{device_major:02x}:{device_minor:02x}:{}",
+        metadata.ino()
+    ))
+}
+
+/// The superblock device of the mount `file` was opened on.
+fn mount_device(file: &File) -> Option<(u64, u64)> {
+    let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+    // A mount point need not be UTF-8.
+    let mountinfo = fs::read("/proc/self/mountinfo").ok()?;
+    device_of_mount(&fdinfo, &String::from_utf8_lossy(&mountinfo))
+}
+
+/// The device `mountinfo` gives the mount that `fdinfo` names.
+fn device_of_mount(fdinfo: &str, mountinfo: &str) -> Option<(u64, u64)> {
+    let id = fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))?
+        .trim();
+    let mount = mountinfo
+        .lines()
+        .find(|line| line.split_ascii_whitespace().next() == Some(id))?;
+    let (major, minor) = mount.split_ascii_whitespace().nth(2)?.split_once(':')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Whether the kernel's lock table lists a BSD `flock` on `file`, without taking a lock.
+pub(crate) fn flock_listed(file: &File) -> io::Result<bool> {
+    let key = lock_table_key(file)?;
     let locks = match fs::read_to_string("/proc/locks") {
         Ok(locks) => locks,
         Err(error)
@@ -651,12 +689,8 @@ pub(crate) fn lock_holders(file: &File) -> io::Result<Vec<u32>> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file.metadata()?;
-    let dev = metadata.dev();
-    let key = format!("{:02x}:{:02x}:{}", major(dev), minor(dev), metadata.ino());
-    let held_on = |line: &str| {
-        let mut fields = line.split_ascii_whitespace();
-        !fields.clone().any(|field| field == "->") && fields.any(|field| field == key)
-    };
+    let identity = (metadata.dev(), metadata.ino());
+    let waits = |line: &str| line.split_ascii_whitespace().any(|field| field == "->");
     let mut holders = BTreeSet::new();
     for entry in fs::read_dir("/proc")?.flatten() {
         let Some(pid) = entry
@@ -673,9 +707,13 @@ pub(crate) fn lock_holders(file: &File) -> io::Result<Vec<u32>> {
             let Ok(info) = fs::read_to_string(descriptor.path()) else {
                 continue;
             };
+            // Which file is locked is asked of the descriptor, not read from the line: on
+            // btrfs the line's device is not the one `stat` reports.
             if info
                 .lines()
-                .any(|line| line.starts_with("lock:") && held_on(line))
+                .any(|line| line.starts_with("lock:") && !waits(line))
+                && fs::metadata(entry.path().join("fd").join(descriptor.file_name()))
+                    .is_ok_and(|open| (open.dev(), open.ino()) == identity)
             {
                 holders.insert(pid);
                 break;
@@ -686,10 +724,12 @@ pub(crate) fn lock_holders(file: &File) -> io::Result<Vec<u32>> {
         && let Ok(locks) = fs::read_to_string("/proc/locks")
     {
         // `1: FLOCK  ADVISORY  WRITE 1234 08:02:5678 0 EOF`
+        let key = lock_table_key(file)?;
         holders.extend(
             locks
                 .lines()
-                .filter(|line| held_on(line))
+                .filter(|line| !waits(line))
+                .filter(|line| line.split_ascii_whitespace().any(|field| field == key))
                 .filter_map(|line| line.split_ascii_whitespace().nth(4)?.parse::<u32>().ok()),
         );
     }
@@ -1065,8 +1105,11 @@ mod tests {
         let holder = File::create(&path)?;
         let probe = File::open(&path)?;
         assert!(lock_holders(&probe)?.is_empty());
+        assert!(!flock_listed(&probe)?);
         holder.lock_file()?;
         assert_eq!(lock_holders(&probe)?, vec![std::process::id()]);
+        // On btrfs this holds only with the superblock's device.
+        assert!(flock_listed(&probe)?);
         holder.unlock_file()?;
         let ofd = fs::OpenOptions::new().write(true).open(&path)?;
         assert!(ofd_try_lock(&ofd)?);
@@ -1074,6 +1117,19 @@ mod tests {
         ofd_unlock(&ofd);
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn takes_the_lock_table_device_from_the_mount() {
+        // A btrfs subvolume: `stat` would report another device than 0:29 (`00:1d`).
+        let mountinfo = "22 1 0:21 / /proc rw shared:5 - proc proc rw\n\
+                         36 1 0:29 /@home /home rw shared:1 - btrfs /dev/sda2 rw,subvol=/@home\n\
+                         361 1 8:2 / /boot rw - ext4 /dev/sda1 rw\n";
+        let fdinfo = "pos:\t0\nflags:\t0100000\nmnt_id:\t36\nino:\t257\n";
+        assert_eq!(device_of_mount(fdinfo, mountinfo), Some((0, 29)));
+        assert_eq!(device_of_mount("mnt_id:\t361\n", mountinfo), Some((8, 2)));
+        assert_eq!(device_of_mount("mnt_id:\t7\n", mountinfo), None);
+        assert_eq!(device_of_mount("pos:\t0\n", mountinfo), None);
     }
 
     #[test]

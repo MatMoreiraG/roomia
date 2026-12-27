@@ -4791,6 +4791,7 @@ impl Workspace {
                     id: id.into(),
                     pid: process::id(),
                     birth: jobs::process_birth(process::id()),
+                    boot: jobs::current_boot(),
                     finished: false,
                     overlapped,
                     own: Paths::new(),
@@ -5011,6 +5012,9 @@ struct Participant {
     id: String,
     pid: u32,
     birth: Option<u64>,
+    /// The boot `birth` counts from; ledgers of older versions do not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<u64>,
     finished: bool,
     #[serde(default)]
     overlapped: bool,
@@ -5032,7 +5036,7 @@ impl Ledger {
             if call.finished {
                 return false;
             }
-            if jobs::same_process(call.pid, call.birth) {
+            if jobs::same_process(call.pid, jobs::birth_here(call.birth, call.boot)) {
                 return true;
             }
             self.pending.insert(call.key.clone());
