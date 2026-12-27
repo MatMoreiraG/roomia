@@ -284,14 +284,35 @@ pub struct StageTimes {
     pub agent_finished: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_gate_finished: Option<DateTime<Utc>>,
+    /// The first commit of what the agent left in its own checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sealed: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for_review: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_approved: Option<DateTime<Utc>>,
+    /// The first entry in the merge queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entered_merge_queue: Option<DateTime<Utc>>,
+    /// When admission first let a merge gate command of the job start. `None` without admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_memory_granted: Option<DateTime<Utc>>,
+    /// Every merge gate test command, in the order they started; a later gate run adds to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_commands: Vec<TestCommandTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<DateTime<Utc>>,
+}
+
+/// When one run of a merge gate test command started and ended, retries included.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TestCommandTime {
+    pub folder: PathBuf,
+    pub command: String,
+    pub started: DateTime<Utc>,
+    /// `None` while it runs, and for good when its process died.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<DateTime<Utc>>,
 }
 
 impl StageTimes {
@@ -307,9 +328,12 @@ impl StageTimes {
             && self.agent_started.is_none()
             && self.agent_finished.is_none()
             && self.check_gate_finished.is_none()
+            && self.commit_sealed.is_none()
             && self.waiting_for_review.is_none()
             && self.review_approved.is_none()
             && self.entered_merge_queue.is_none()
+            && self.gate_memory_granted.is_none()
+            && self.test_commands.is_empty()
             && self.ended.is_none()
     }
 
@@ -331,6 +355,14 @@ impl StageTimes {
 
     fn record_check_gate_finished(&mut self, at: DateTime<Utc>) -> bool {
         Self::set_once(&mut self.check_gate_finished, at)
+    }
+
+    fn record_commit_sealed(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.commit_sealed, at)
+    }
+
+    fn record_gate_memory_granted(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.gate_memory_granted, at)
     }
 
     fn record_waiting_for_review(&mut self, at: DateTime<Utc>) -> bool {
@@ -4809,8 +4841,10 @@ impl Jobs {
         // Copies: a fix round replaces `ID.md` before its changes are sealed.
         atomic_write_private(&self.path(id, "provisional.md")?, reply.as_bytes())?;
         atomic_write_private(&self.path(id, "provisional.diff")?, diff.as_bytes())?;
+        let now = Utc::now();
+        job.stages.record_commit_sealed(now);
         job.provisional = Some(Provisional {
-            at: Utc::now(),
+            at: now,
             base: base.into(),
             commit: commit.into(),
         });
@@ -6528,6 +6562,51 @@ impl Jobs {
             self.save(&job)?;
         }
         Ok(())
+    }
+
+    /// Records that a merge gate test command of the job starts now; `admitted` says that
+    /// admission let it, so its memory was granted.
+    pub(crate) fn record_test_command_started(
+        &self,
+        id: &str,
+        folder: &Path,
+        command: &str,
+        admitted: bool,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.status != Status::Merging {
+            return Ok(());
+        }
+        let now = Utc::now();
+        if admitted {
+            job.stages.record_gate_memory_granted(now);
+        }
+        job.stages.test_commands.push(TestCommandTime {
+            folder: folder.to_owned(),
+            command: command.into(),
+            started: now,
+            finished: None,
+        });
+        self.save(&job)
+    }
+
+    /// Records that the merge gate test command started last as `command` in `folder` ended.
+    pub(crate) fn record_test_command_finished(
+        &self,
+        id: &str,
+        folder: &Path,
+        command: &str,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        let Some(run) = job.stages.test_commands.iter_mut().rev().find(|run| {
+            run.finished.is_none() && run.folder == folder && run.command == command
+        }) else {
+            return Ok(());
+        };
+        run.finished = Some(Utc::now());
+        self.save(&job)
     }
 
     /// Whether `job` may still wait for leader review, so it has not entered the merge queue
@@ -14310,6 +14389,60 @@ mod tests {
     }
 
     #[test]
+    fn stage_timestamps_record_the_seal_and_the_merge_gate_commands() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        let id = "st010";
+        let pending = stopped_agent(&room, &jobs, id, true)?;
+        let sealed = jobs.read(id)?.stages.commit_sealed.context("sealed")?;
+        // A fix round seals again; the first time stays.
+        jobs.record_provisional(id, "again", "base", &pending.head, "")?;
+        assert_eq!(jobs.read(id)?.stages.commit_sealed, Some(sealed));
+
+        // Not merging yet: a command is no merge gate command.
+        let here = Path::new("");
+        jobs.record_test_command_started(id, here, "cargo test", true)?;
+        assert!(jobs.read(id)?.stages.test_commands.is_empty());
+
+        jobs.enter_merge(id)?;
+        jobs.record_test_command_started(id, here, "cargo test", false)?;
+        assert!(jobs.read(id)?.stages.gate_memory_granted.is_none());
+        jobs.record_test_command_finished(id, here, "cargo test")?;
+        jobs.record_test_command_started(id, here, "cargo clippy", true)?;
+        let granted = jobs.read(id)?.stages.gate_memory_granted;
+        assert!(granted.is_some());
+        jobs.record_test_command_started(id, here, "cargo test", true)?;
+        jobs.record_test_command_finished(id, here, "cargo test")?;
+
+        let job = jobs.read(id)?;
+        assert_eq!(job.stages.gate_memory_granted, granted);
+        let runs = &job.stages.test_commands;
+        let commands: Vec<_> = runs.iter().map(|run| run.command.as_str()).collect();
+        assert_eq!(commands, ["cargo test", "cargo clippy", "cargo test"]);
+        assert!(runs[0].finished.is_some_and(|end| end >= runs[0].started));
+        assert!(runs[1].finished.is_none());
+        assert!(runs[2].finished.is_some());
+
+        let view = jobs.view(&job, 100)?;
+        assert_eq!(view["stages"]["commit_sealed"], json!(sealed));
+        assert_eq!(view["stages"]["gate_memory_granted"], json!(granted));
+        assert_eq!(view["stages"]["test_commands"], json!(runs));
+        Ok(())
+    }
+
+    #[test]
+    fn stage_times_of_an_older_record_still_load() -> Result<()> {
+        let stages: StageTimes =
+            serde_json::from_value(json!({"called": "2026-12-01T10:00:00Z"}))?;
+        assert!(stages.called.is_some());
+        assert!(stages.commit_sealed.is_none());
+        assert!(stages.gate_memory_granted.is_none());
+        assert!(stages.test_commands.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn stage_timestamps_never_move_on_repeats_or_merge_timing() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
@@ -14329,6 +14462,9 @@ mod tests {
             waiting_for_review: Some(base + chrono::TimeDelta::seconds(30)),
             review_approved: Some(base + chrono::TimeDelta::seconds(90)),
             entered_merge_queue: Some(base + chrono::TimeDelta::seconds(91)),
+            commit_sealed: Some(base + chrono::TimeDelta::seconds(25)),
+            gate_memory_granted: Some(base + chrono::TimeDelta::seconds(92)),
+            test_commands: Vec::new(),
             ended: None,
         };
         let original = job.stages.clone();

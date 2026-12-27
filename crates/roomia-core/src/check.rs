@@ -123,6 +123,7 @@ pub(crate) fn run_outcome(
             .map(|wrap| wrap as &dyn Fn(Command) -> Command),
         &cancelled,
         |_| {},
+        |_| {},
         waiting_phase(
             room,
             phase_job(room, crate::jobs::current_id(), |name| {

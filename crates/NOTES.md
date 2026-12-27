@@ -1601,6 +1601,12 @@ agent run, dropped from `inbox` once the job moves on; the job's own notice stil
 that only holds provisional results does not hold back the leader's next tool call. Jobs in the
 shared checkout finish when their agent does, so they have none.
 
+Stage times (#350, `StageTimes` in `jobs.rs`, `stages` in a job view): each is written once. `commit_sealed`
+is the first seal of the agent's own checkout (`provisional.at` moves and is cleared).
+`entered_merge_queue` is the first queue entry. `gate_memory_granted` is when admission first let a
+merge gate command start, and stays empty without admission. `test_commands` lists each merge gate
+command with `started` and `finished`, one entry per gate run; the `check` gate is not in it.
+
 MCP call and result replies show previews for long agent text, workspace warnings and failures.
 Use `job_result {id, full: true}` for the full text and warnings, or read the job files on disk.
 
