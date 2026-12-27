@@ -1531,6 +1531,10 @@ the test fixtures pass the variable through their cleared environment.
 - `[merge] gate_test_threads` (optional integer, at least 1, unset by default) sets
   `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` on each gate check command unless the command
   environment already sets them.
+- Unset, a gate command that starts beside other gates of the room's ledger gets cores divided by
+  the gates then running as both variables (#268, `core_share`). A gate already running keeps what
+  it started with, and without admission there is no ledger and no share. The user's own
+  `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` pass through and win.
 
 ### Stop at a limit and hand back (comms revamp C13)
 

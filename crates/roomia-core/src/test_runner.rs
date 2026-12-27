@@ -53,7 +53,8 @@ pub struct RunOpts {
     /// Wait for memory and CPU before each command starts. `None` skips the check.
     pub admission: Option<admission::Gate>,
     /// Optional thread limit (`[merge] gate_test_threads`): adds `RUST_TEST_THREADS` and
-    /// `CARGO_BUILD_JOBS` to each command unless already set.
+    /// `CARGO_BUILD_JOBS` to each command unless already set. When `None` and other gates run
+    /// under `admission`, the limit is this gate's share of the cores.
     pub gate_test_threads: Option<usize>,
 }
 
@@ -1160,7 +1161,16 @@ pub(crate) fn run_with_progress(
                 None => None,
             };
             starting(cmd);
-            Some(run_one(checkout, cmd, opts, sandbox, &cancelled))
+            // Counted as the command starts; a gate already running keeps what it started with.
+            let share = opts.admission.as_ref().and_then(|gate| {
+                let cores = std::thread::available_parallelism().ok()?;
+                core_share(cores.get(), admission::admitted_gates(gate))
+            });
+            let opts = RunOpts {
+                gate_test_threads: opts.gate_test_threads.or(share),
+                ..opts.clone()
+            };
+            Some(run_one(checkout, cmd, &opts, sandbox, &cancelled))
         })
         .collect();
     // A cancel that skipped commands must not read as a pass for the ones that never ran.
@@ -1483,8 +1493,20 @@ impl FailedTests {
     }
 }
 
+/// How a gate command's output says a process ended by SIGKILL: cargo, Rust's `ExitStatus`
+/// (`{}`, then `{:?}`), roomia's own git errors, git, Go and Python's `subprocess`.
+const SIGKILL_FORMS: [&str; 7] = [
+    "signal: 9, SIGKILL",
+    "signal: 9 (SIGKILL)",
+    "unix_wait_status(9)",
+    "signal 9, SIGKILL",
+    "died of signal 9",
+    "signal: killed",
+    "<Signals.SIGKILL: 9>",
+];
+
 fn is_sigkill(text: &str) -> bool {
-    text.contains("(signal: 9, SIGKILL") || text.contains("signal: 9 (SIGKILL)")
+    SIGKILL_FORMS.iter().any(|form| text.contains(form))
 }
 
 /// Keep from the caller's environment only the base allow list and the toolchain variables a
@@ -1522,12 +1544,19 @@ pub(crate) fn restrict_build_env(command: &mut Command) {
         "CARGO_HOME",
         "CARGO_TARGET_DIR",
         "CARGO_BUILD_JOBS",
+        "RUST_TEST_THREADS",
     ]
     .to_vec();
     crate::adapter::restrict_env(command, &[], &names);
 }
 
 const THREAD_LIMIT_VARS: [&str; 2] = ["RUST_TEST_THREADS", "CARGO_BUILD_JOBS"];
+
+/// The threads of one gate command when `gates` run at once, its own included: an equal share
+/// of `cores`, at least 1. `None` for a gate that runs alone, which keeps every core.
+fn core_share(cores: usize, gates: usize) -> Option<usize> {
+    (gates > 1).then(|| (cores / gates).max(1))
+}
 
 /// Adds `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` to `command` when `threads` is set,
 /// leaving any variable already set in `command`'s environment untouched (issue 268).
@@ -1653,10 +1682,11 @@ fn execute(
         }
     };
     // A child killed under the shell (cargo's `signal: 9`, git's `died of signal 9`) leaves the
-    // shell alive, so the kill shows only in the output.
+    // shell alive, so the kill shows only in the output. The targets `--no-fail-fast` runs after
+    // a failure can push it out of the tail, so cargo's `failures:` block is read too.
     if !success
         && !timed_out
-        && (is_sigkill(&tail) || tail.contains("died of signal 9") || tests.signalled)
+        && (is_sigkill(&tail) || failures.as_deref().is_some_and(is_sigkill) || tests.signalled)
     {
         killed = true;
     }
@@ -2650,6 +2680,11 @@ mod tests {
         for line in [
             "error: process exited unexpectedly (signal: 9, SIGKILL: kill)",
             "git -c failed (signal: 9 (SIGKILL))",
+            "status: ExitStatus(unix_wait_status(9))",
+            "git was killed by a signal (signal 9, SIGKILL).",
+            "error: git-upload-pack died of signal 9",
+            "go: signal: killed",
+            "CalledProcessError: died with <Signals.SIGKILL: 9>.",
         ] {
             let script = format!("echo '{line}'; exit 101");
             let outcome = run(
@@ -2661,6 +2696,66 @@ mod tests {
             assert!(outcome.commands[0].killed && !outcome.commands[0].retried);
             assert!(outcome.killed());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_kill_pushed_out_of_the_tail_is_read_from_the_failures_block() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = "echo 'failures:'; echo 'git failed (signal: 9 (SIGKILL))'; \
+                      echo one; echo two; echo three; exit 101";
+        let outcome = run(
+            dir.path(),
+            &[cmd("", script)],
+            &opts(Duration::from_secs(5), false, 2),
+        );
+        assert!(outcome.commands[0].killed, "{}", outcome.excerpt);
+        Ok(())
+    }
+
+    #[test]
+    fn gates_side_by_side_share_the_cores() {
+        assert_eq!(core_share(16, 0), None);
+        assert_eq!(core_share(16, 1), None);
+        assert_eq!(core_share(16, 2), Some(8));
+        assert_eq!(core_share(16, 3), Some(5));
+        assert_eq!(core_share(1, 2), Some(1));
+    }
+
+    #[test]
+    fn a_gate_beside_another_limits_its_commands() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = tempfile::tempdir()?;
+        let mut options = gate_in(room.path());
+        let gate = options.admission.as_mut().unwrap();
+        gate.policy = admission::Policy {
+            reserve_desktop_mb: 0,
+            max_cpu_pressure: f64::INFINITY,
+            max_mem_pressure: f64::INFINITY,
+        };
+        // The ledger entry of another live gate.
+        fs::create_dir_all(&gate.dir)?;
+        let mut other = Command::new("sleep").arg("30").spawn()?;
+        fs::write(gate.dir.join(other.id().to_string()), "1 0\n")?;
+
+        let script =
+            "printf 'T=%s J=%s\\n' \"${RUST_TEST_THREADS-unset}\" \"${CARGO_BUILD_JOBS-unset}\"";
+        let outcome = run(dir.path(), &[cmd("", script)], &options);
+        other.kill()?;
+        other.wait()?;
+
+        let share = core_share(std::thread::available_parallelism()?.get(), 2)
+            .unwrap_or_default()
+            .to_string();
+        let expected = |name: &str| std::env::var(name).unwrap_or_else(|_| share.clone());
+        assert_eq!(
+            outcome.excerpt.trim(),
+            format!(
+                "T={} J={}",
+                expected("RUST_TEST_THREADS"),
+                expected("CARGO_BUILD_JOBS")
+            )
+        );
         Ok(())
     }
 
@@ -3106,19 +3201,29 @@ error: 1 target failed:
         let dir = tempfile::tempdir()?;
         let script =
             "printf 'T=%s J=%s\\n' \"${RUST_TEST_THREADS-unset}\" \"${CARGO_BUILD_JOBS-unset}\"";
+        // Set when the user sets them, or when this test runs in a gate beside another.
+        let inherited_threads = std::env::var("RUST_TEST_THREADS").ok();
         let inherited_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
 
         let unset = opts(Duration::from_secs(5), false, 40);
         let outcome = run(dir.path(), &[cmd("", script)], &unset);
         assert_eq!(outcome.state, TestState::Passed);
-        let expected_unset = format!("T=unset J={}", inherited_jobs.as_deref().unwrap_or("unset"));
+        let expected_unset = format!(
+            "T={} J={}",
+            inherited_threads.as_deref().unwrap_or("unset"),
+            inherited_jobs.as_deref().unwrap_or("unset")
+        );
         assert_eq!(outcome.excerpt.trim(), expected_unset);
 
         let mut capped = opts(Duration::from_secs(5), false, 40);
         capped.gate_test_threads = Some(3);
         let outcome = run(dir.path(), &[cmd("", script)], &capped);
         assert_eq!(outcome.state, TestState::Passed);
-        let expected_capped = format!("T=3 J={}", inherited_jobs.as_deref().unwrap_or("3"));
+        let expected_capped = format!(
+            "T={} J={}",
+            inherited_threads.as_deref().unwrap_or("3"),
+            inherited_jobs.as_deref().unwrap_or("3")
+        );
         assert_eq!(outcome.excerpt.trim(), expected_capped);
 
         let mut preset = opts(Duration::from_secs(5), false, 40);

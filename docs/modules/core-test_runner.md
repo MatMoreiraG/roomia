@@ -84,7 +84,8 @@ under a directory lock.
   `RUSTUP_*` prefixes) and passes only toolchain variables plus the room's `opts.env`, so
   merge tests do not see the caller's secrets. When `opts.gate_test_threads` is set,
   `execute` also sets `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` to that number unless the
-  command environment already sets them.
+  command environment already sets them. When it is unset and other gates run under
+  `admission`, each command gets its share of the cores instead.
 - `detect_config` refuses malformed config: a non-table `tests` or `tests.folders` section
   in `room.toml` is an error, and a non-UTF-8 folder path is refused.
 
