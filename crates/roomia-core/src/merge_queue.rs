@@ -3675,7 +3675,11 @@ impl Queue {
 
 /// Fences appending and acquiring the turn for the duration of a managed move. The same
 /// directory and lock inodes will be used when the workspace is opened at its new path.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn guard_rename(base: &Path, key: &str) -> Result<(UnlockOnDrop, UnlockOnDrop)> {
     let directory = base.join("workspaces");
     fs::create_dir_all(&directory)?;
@@ -3713,7 +3717,11 @@ pub(crate) fn guard_rename(base: &Path, key: &str) -> Result<(UnlockOnDrop, Unlo
 }
 
 /// Upgrade path records while the FIFO is frozen, keeping their filenames and all other fields.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn prepare_rename<'a>(
     base: &Path,
     workspace_key: &str,

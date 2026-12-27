@@ -846,6 +846,22 @@ pub mod fs {
         imp::set_dir_modified(dir, time)
     }
 
+    /// Rename siblings in the open directory, failing if the destination already exists.
+    /// The filesystem checks for a collision as part of the move.
+    pub fn rename_noreplace(parent: &File, source: &Path, target: &Path) -> io::Result<()> {
+        if !source.is_absolute()
+            || source.parent() != target.parent()
+            || source.file_name().is_none()
+            || target.file_name().is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected absolute sibling paths",
+            ));
+        }
+        imp::rename_noreplace(parent, source, target)
+    }
+
     /// Replace `dest` with `tmp`: a rename, retried where the platform reports a sharing
     /// violation.
     pub fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
@@ -1844,6 +1860,37 @@ mod tests {
             desktop::utf16_with_bom("a\u{e9}\u{1F600}"),
             [0xFF, 0xFE, 0x61, 0, 0xE9, 0, 0x3D, 0xD8, 0x00, 0xDE]
         );
+    }
+
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
+    #[test]
+    fn exclusive_rename_preserves_existing_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let parent = fs::open_dir_nofollow(&root).unwrap();
+        let source = root.join("room");
+        let target = root.join("new room");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("marker"), b"original").unwrap();
+
+        std::fs::create_dir(&target).unwrap();
+        assert!(fs::rename_noreplace(&parent, &source, &target).is_err());
+        assert!(target.is_dir());
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+        std::fs::remove_dir(&target).unwrap();
+
+        std::fs::write(&target, b"occupied").unwrap();
+        assert!(fs::rename_noreplace(&parent, &source, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"occupied");
+        std::fs::remove_file(&target).unwrap();
+
+        fs::rename_noreplace(&parent, &source, &target).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"original");
     }
 
     // Windows paths need a drive, so "/c" there is not the absolute path the rule asks for.

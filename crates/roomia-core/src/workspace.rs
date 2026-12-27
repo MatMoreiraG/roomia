@@ -24,7 +24,11 @@ use crate::{
 };
 
 pub mod build_cache;
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) mod rename;
 
 /// File in the job's state directory (`<job_dir>`) that lets a later process reattach to
@@ -3342,7 +3346,11 @@ fn integration_alternates(objects: &Path) -> Result<Vec<u8>> {
     Ok(format!("{text}\n").into_bytes())
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn prepare_integration_rename(
     base: &Path,
     location: &crate::room_locator::RoomLocation,
@@ -3366,7 +3374,11 @@ pub(crate) fn prepare_integration_rename(
     Ok(Some(FileEdit::new(location, &path, &before, after)?))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn verify_integration_rename(
     base: &Path,
     location: &crate::room_locator::RoomLocation,
@@ -3385,7 +3397,11 @@ pub(crate) fn verify_integration_rename(
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn integration_dependency(base: &Path, key: &str) -> Result<Option<PathBuf>> {
     let directory = base.join("worktrees");
     let path = integration_root(&directory, key).join("git/objects/info/alternates");
@@ -4626,7 +4642,11 @@ impl Holder {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn describe_workspace_holders(directory: &Path) -> Result<String> {
     Holder::active_in(directory, false)
 }
@@ -4850,18 +4870,30 @@ impl Workspace {
 
 /// The workspace namespace shared by the lease, merge queue, and integration checkout.
 pub(crate) fn storage_key(room: &Room, canonical: &Path) -> Result<String> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     {
         workspace_binding(room, canonical).map(|(key, _)| key)
     }
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    )))]
     {
         let _ = room;
         Ok(state::path_digest(canonical))
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn workspace_binding(
     room: &Room,
     canonical: &Path,
@@ -4875,7 +4907,11 @@ fn workspace_binding(
 struct WorkspaceState {
     root: PathBuf,
     path: PathBuf,
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     directory_id: crate::room_identity::DirectoryId,
 }
 
@@ -4888,7 +4924,11 @@ impl WorkspaceState {
             !directory.starts_with(room.path()),
             "workspace locks must be outside the room"
         );
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         {
             let (key, directory_id) = workspace_binding(room, &root)?;
             Ok(Self {
@@ -4897,7 +4937,11 @@ impl WorkspaceState {
                 directory_id,
             })
         }
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        )))]
         Ok(Self {
             path: directory.join(state::path_digest(&root)),
             root,
@@ -4905,7 +4949,11 @@ impl WorkspaceState {
     }
 
     fn verify_room(&self, _room: &Room) -> Result<()> {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         {
             _room.verify_directory()?;
             ensure!(
@@ -4918,7 +4966,11 @@ impl WorkspaceState {
     }
 
     fn is_current(&self) -> Result<bool> {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         {
             let Some((root, id)) = crate::room_locator::directory_at(&self.root, false)? else {
                 return Ok(false);
@@ -4932,7 +4984,11 @@ impl WorkspaceState {
                 .file_name()
                 .is_some_and(|name| name == key.as_str()))
         }
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        )))]
         Ok(true)
     }
 }

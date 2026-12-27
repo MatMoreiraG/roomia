@@ -408,7 +408,11 @@ fn enroll_locked(room: &Path, dir: &Path) -> Result<(RoomId, bool)> {
         };
         let workspace = roomia_platform::fs::canonicalize(configured.workspace())?;
         let workspace_directory = DirectoryId::of_path(&workspace)?;
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         let workspace_key = crate::room_locator::workspace_key(
             dir.parent()
                 .and_then(Path::parent)
@@ -416,7 +420,11 @@ fn enroll_locked(room: &Path, dir: &Path) -> Result<(RoomId, bool)> {
             &workspace,
             &workspace_directory,
         )?;
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        )))]
         let workspace_key = state::path_digest(&workspace);
         let room_key = if crate::registry::key_owner(registry, &room_key)?
             .is_some_and(|owner| owner != id.to_string())

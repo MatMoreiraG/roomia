@@ -23,11 +23,8 @@ use crate::{
     workspace::{self, describe_workspace_holders, git_command, rename as worktree_rename},
 };
 use anyhow::{Context, Result, bail, ensure};
-use nix::{
-    fcntl::{OFlag, RenameFlags, open, renameat2},
-    sys::stat::Mode,
-    unistd::{AccessFlags, access},
-};
+#[cfg(unix)]
+use nix::unistd::{AccessFlags, access};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 4;
@@ -210,7 +207,11 @@ impl FileEdit {
         after: Vec<u8>,
     ) -> Result<Self> {
         let parent = path.parent().context("repair file has no parent")?;
+        #[cfg(unix)]
         access(parent, AccessFlags::W_OK | AccessFlags::X_OK)
+            .with_context(|| format!("rename repair needs write access to {}", parent.display()))?;
+        #[cfg(windows)]
+        tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("rename repair needs write access to {}", parent.display()))?;
         Ok(Self {
             path: location.remap_path(path),
@@ -441,10 +442,10 @@ impl Store {
             .try_lock_file()
             .context("rename registry updates are busy")?;
         let updates = UnlockOnDrop(updates);
-        let prune = open_directory(dir)?;
+        let prune = roomia_platform::fs::open_dir_lock(dir)?;
         prune.try_lock_file().context("rename registry is busy")?;
         let prune = UnlockOnDrop(prune);
-        let identities = open_directory(&self.identities)?;
+        let identities = roomia_platform::fs::open_dir_lock(&self.identities)?;
         identities
             .try_lock_file()
             .context("room identity registry is busy")?;
@@ -1137,19 +1138,16 @@ fn replay_steps(
             if let Some(snapshot) = &journal.participant {
                 clear(snapshot)?;
             }
-            let old = location
-                .recorded_workspace
-                .file_name()
-                .context("workspace source has no name")?;
-            let new = location
-                .workspace
-                .file_name()
-                .context("workspace target has no name")?;
-            renameat2(parent, old, parent, new, RenameFlags::RENAME_NOREPLACE)
-                .context("atomic workspace rename failed")?;
+            roomia_platform::fs::rename_noreplace(
+                parent,
+                &location.recorded_workspace,
+                &location.workspace,
+            )
+            .context("atomic workspace rename failed")?;
             checkpoint(Checkpoint::Renamed);
         }
         // Sync even on replay, when the previous process may have died right after the syscall.
+        #[cfg(unix)]
         parent.sync_all()?;
         ensure!(
             matches_workspace(&location.workspace, journal)?,
@@ -1474,7 +1472,7 @@ fn guard_members(
 fn guard_jobs(room: &Path) -> Result<UnlockOnDrop> {
     let path = room.join("jobs");
     create_directory(&path)?;
-    let jobs = open_directory(&path)?;
+    let jobs = roomia_platform::fs::open_dir_lock(&path)?;
     jobs.try_lock_file().with_context(|| {
         format!(
             "rename jobs directory is busy at {}{}",
@@ -1498,21 +1496,22 @@ fn matches_workspace(path: &Path, journal: &Journal) -> Result<bool> {
 }
 
 fn guard_room(binding: &Binding, path: &Path) -> Result<UnlockOnDrop> {
-    let room = open_directory(path)?;
+    let directory = open_directory(path)?;
     ensure!(
-        DirectoryId::of_file(&room)? == binding.room_directory,
+        DirectoryId::of_file(&directory)? == binding.room_directory,
         "rename room identity changed"
     );
-    room.try_lock_file().with_context(|| {
+    let lock = roomia_platform::fs::open_dir_lock(path)?;
+    lock.try_lock_file().with_context(|| {
         format!(
             "rename room is busy at {}{}",
             path.display(),
-            holder_processes(&room)
+            holder_processes(&lock)
         )
     })?;
-    let room = UnlockOnDrop(room);
+    let lock = UnlockOnDrop(lock);
     verify_room(path, binding)?;
-    Ok(room)
+    Ok(lock)
 }
 
 fn verify_room(path: &Path, binding: &Binding) -> Result<()> {
@@ -1552,13 +1551,8 @@ fn read_marker_value(path: &Path) -> Result<Option<String>> {
 }
 
 fn open_directory(path: &Path) -> Result<File> {
-    Ok(open(
-        path,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening directory {}", path.display()))?
-    .into())
+    roomia_platform::fs::open_dir_nofollow(path)
+        .with_context(|| format!("opening directory {}", path.display()))
 }
 
 fn create_directory(path: &Path) -> Result<()> {
