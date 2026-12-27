@@ -3192,13 +3192,20 @@ impl Jobs {
                 if vault.garden_daily_tokens() > 0 {
                     kick_auto_garden(room.path());
                 }
-                match vault.queue_wiki_auto(&paths) {
-                    Ok(queued) if !queued.is_empty() => kick_auto_wiki(room.path()),
-                    Ok(_) => {}
-                    Err(error) => eprintln!(
-                        "Warning: could not queue the wiki refresh after job {}: {error:#}",
-                        job.id
-                    ),
+                // A job declared read-only landed nothing of its own. The wiki writers are
+                // such jobs: edits made while one ran must not start the next refresh.
+                let read_only = job.access.as_ref().is_some_and(|access| {
+                    access.edit.is_empty() && access.moved.is_empty() && access.shared.is_empty()
+                });
+                if landed.is_some() || !read_only {
+                    match vault.queue_wiki_auto(&paths) {
+                        Ok(queued) if !queued.is_empty() => kick_auto_wiki(room.path()),
+                        Ok(_) => {}
+                        Err(error) => eprintln!(
+                            "Warning: could not queue the wiki refresh after job {}: {error:#}",
+                            job.id
+                        ),
+                    }
                 }
             }
             if let Some(run_mut) = job.vault.as_mut() {

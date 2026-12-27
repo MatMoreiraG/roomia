@@ -782,31 +782,45 @@ pub fn explain_auto(room: &Room, language: Option<&str>) -> Result<()> {
         say("Auto wiki: wiki or wiki_auto_update is off.");
         return Ok(());
     }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(room.path().join(".vault-wiki-auto.lock"))
-        .context("could not open the auto-wiki lock")?;
-    match lock.try_lock_file() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            say("Auto wiki: a pass is already running.");
+    // A landing may queue parts while a pass is ending, and its own pass finds the lock held:
+    // so the queue is looked at again after the lock is let go.
+    loop {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(room.path().join(".vault-wiki-auto.lock"))
+            .context("could not open the auto-wiki lock")?;
+        match lock.try_lock_file() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                say("Auto wiki: a pass is already running.");
+                return Ok(());
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error).context("could not lock the auto-wiki pass");
+            }
+        }
+        let drained = drain_wiki_queue(room, &vault, language)?;
+        drop(lock);
+        let on = vault.wiki() && vault.wiki_auto_update();
+        if !drained || !on || !vault.wiki_auto_pending() {
             return Ok(());
         }
-        Err(TryLockError::Error(error)) => {
-            return Err(error).context("could not lock the auto-wiki pass");
-        }
     }
-    let _lock = lock;
+}
+
+/// Refreshes the queued parts until none is left (`true`), or until the pass has to end; what
+/// was not written then stays queued for the next landing.
+fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Result<bool> {
     let agent = match vault.wiki_agent() {
         Some(agent) => agent,
         None => {
             let agents = garden::review_agents(room)?;
             let Some(index) = garden::cheap_reviewer(&agents) else {
                 say("Auto wiki: no installed, enabled agent.");
-                return Ok(());
+                return Ok(false);
             };
             agents[index].agent.clone()
         }
@@ -843,25 +857,30 @@ pub fn explain_auto(room: &Room, language: Option<&str>) -> Result<()> {
                     "Explain {end}: {} calls made, {} left, {} pages written, {} claims filed",
                     done.made, done.left, done.pages, done.claims
                 ));
-                if let Some(error) = done.failed {
-                    say(&format!("Auto wiki stopped: {error}"));
-                    return Ok(());
+                if done.stopped || done.failed.is_some() {
+                    // The changed files were already forgotten from the run log: naming them
+                    // again would pay twice for the calls that were answered.
+                    vault.requeue_wiki_auto(&parts, &Default::default())?;
+                    if let Some(error) = done.failed {
+                        say(&format!("Auto wiki stopped: {error}"));
+                    }
+                    return Ok(false);
                 }
             }
             Ok(None) => {}
             Err(error) => {
+                vault.requeue_wiki_auto(&parts, &files)?;
                 let message = format!("{error:#}");
                 if message.contains("already going") {
-                    let _ = vault.requeue_wiki_auto(&parts, &files);
                     say("Auto wiki: an explain run is already going.");
                 } else {
                     say(&format!("Auto wiki stopped: {message}"));
                 }
-                return Ok(());
+                return Ok(false);
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// `roomia vault explain --part NAME... [--apply --agent A]`: the wiki pages of the chosen

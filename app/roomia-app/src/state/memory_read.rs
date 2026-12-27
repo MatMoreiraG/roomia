@@ -34,7 +34,7 @@ use super::vault_index_sync::{
     DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan, stat_walk,
     stat_walk_periodic,
 };
-use super::wiki_parts::{ExplainDone, ExplainRequest, WikiRead};
+use super::wiki_parts::{ExplainDone, ExplainRequest, WikiChange, WikiRead};
 
 /// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.
 const ROOT_MAPS: [&str; 2] = ["Start.md", "Guide.md"];
@@ -123,6 +123,8 @@ pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
         .into_iter()
         .map(MemoryNote::from)
         .filter(|note| include_logs || !is_log_path(&note.path))
+        // Empty notes are hidden from the tab and stay on disk.
+        .filter(|note| !note.note.is_unfilled())
         .collect();
     if vault.exists() {
         for name in ROOT_MAPS {
@@ -315,6 +317,7 @@ fn snapshot_from_index(
     for note in index
         .notes()
         .filter(|note| include_logs || !is_log_path(note.path()))
+        .filter(|note| !note.unfilled())
     {
         indexed.notes.push(stub_of(&note));
         indexed.facts.push(note.graph_note());
@@ -660,7 +663,8 @@ fn mark_leader(agents: &mut [ReviewAgent]) {
 pub fn wiki_parts(room_path: &Path) -> Result<WikiRead, String> {
     let room = open_room(room_path)?;
     let workspace = room.workspace();
-    if !Vault::at(room.path(), &workspace).wiki() {
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.wiki() {
         return Ok(WikiRead::Off);
     }
     let error = |error: anyhow::Error| format!("{error:#}");
@@ -673,12 +677,22 @@ pub fn wiki_parts(room_path: &Path) -> Result<WikiRead, String> {
     let listing = parts::list(&workspace, &records, &options).map_err(error)?;
     let mut agents = garden::review_agents(&room).map_err(error)?;
     mark_leader(&mut agents);
-    Ok(WikiRead::On { listing, agents })
+    Ok(WikiRead::On {
+        listing,
+        agents,
+        auto_update: vault.wiki_auto_update(),
+        saved_agent: vault.wiki_agent(),
+    })
 }
 
-/// Turns the room's wiki on or off: `[vault] wiki` in its room.toml. Memory is not affected.
-/// Blocking: call it off the UI thread.
-pub fn set_wiki(room_path: &Path, on: bool) -> Result<(), String> {
+/// Writes one wiki setting of the room, under `[vault]` in its room.toml. Memory is not
+/// affected. Blocking: call it off the UI thread.
+pub fn set_wiki(room_path: &Path, change: &WikiChange) -> Result<(), String> {
+    let (key, value) = match change {
+        WikiChange::Wiki(on) => ("vault.wiki", toml_edit::Value::from(*on)),
+        WikiChange::AutoUpdate(on) => ("vault.wiki_auto_update", toml_edit::Value::from(*on)),
+        WikiChange::Agent(name) => ("vault.wiki_agent", toml_edit::Value::from(name.as_str())),
+    };
     let room = open_room(room_path)?;
     let config = room.path().join("room.toml");
     let mut file = TomlFile::load(&config).map_err(|error| format!("{error:#}"))?;
@@ -687,7 +701,7 @@ pub fn set_wiki(room_path: &Path, on: bool) -> Result<(), String> {
             .map(drop)
             .map_err(|error| error.to_string())
     };
-    file.set("vault.wiki", toml_edit::Value::from(on), check)
+    file.set(key, value, check)
         .map_err(|error| error.to_string())
 }
 
@@ -1473,6 +1487,32 @@ mod tests {
         };
         assert_eq!(stats.removed, 1);
         assert_eq!(stats.reparsed, 0);
+    }
+
+    #[test]
+    fn an_empty_stub_is_hidden_from_both_reads_and_stays_on_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let (room_path, root) = indexed_vault(temp.path());
+        let empty = root.join("knowledge/empty.md");
+        let text = "---\ntype: concept\nsummary: \"empty: not described yet\"\nwriter: roomia\n\
+                    status: stub\n---\nempty: not described yet\n\n## What it is\n";
+        fs::write(&empty, text).unwrap();
+
+        let full = read(&room_path, true).unwrap();
+        let indexed = refresh_in(&room_path, true, None, None, &cache, HardwareLevel::Auto)
+            .unwrap()
+            .expect("a first snapshot");
+        for snapshot in [&full, &indexed] {
+            assert!(!snapshot.notes.is_empty());
+            assert!(
+                snapshot
+                    .notes
+                    .iter()
+                    .all(|note| note.path != "knowledge/empty.md")
+            );
+        }
+        assert_eq!(fs::read_to_string(&empty).unwrap(), text);
     }
 
     /// Acceptance (H13): the periodic refresh keeps stubs only, reads no `.md` when nothing

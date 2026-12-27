@@ -530,6 +530,7 @@ fn open_100k_synthetic_index_yields_records_without_any_md() {
                 faded: i % 11 == 0,
                 thick: false,
                 rebuilt: false,
+                unfilled: false,
             },
             folder: format!("area-{:02}/topic-{:03}", i % 37, i % 211),
             status: Some("active".to_owned()),

@@ -296,6 +296,13 @@ impl Vault {
         Ok(Some((pending.parts, pending.files)))
     }
 
+    /// Whether parts wait in the automatic refresh queue.
+    pub fn wiki_auto_pending(&self) -> bool {
+        self.root
+            .parent()
+            .is_some_and(|room| !load_pending_wiki(&room.join(AUTO_QUEUE_FILE)).parts.is_empty())
+    }
+
     /// Puts `parts` and `files` back into the automatic refresh queue.
     pub fn requeue_wiki_auto(
         &self,
@@ -379,17 +386,16 @@ impl Vault {
         ask: impl FnMut(&str) -> Result<Answer>,
         progress: impl FnMut(Progress<'_>),
     ) -> Option<Explained> {
-        let queued = match self.queue_wiki_auto(paths) {
+        match self.queue_wiki_auto(paths) {
             Ok(queued) if queued.is_empty() => return None,
-            Ok(queued) => queued,
+            Ok(_) => {}
             Err(error) => {
                 return Some(Explained {
                     failed: Some(format!("{error:#}")),
                     ..Explained::default()
                 });
             }
-        };
-        let _ = queued;
+        }
         let (parts, files) = match self.take_wiki_auto() {
             Ok(Some(taken)) => taken,
             Ok(None) => return None,
@@ -768,6 +774,19 @@ mod tests {
                 .refresh_wiki_after_landing(&changed, "en", fake, |_| {}),
             None
         );
+
+        // Two landings before a pass make one queued refresh, taken once.
+        fs::write(
+            fixture.room().join("room.toml"),
+            "[vault]\nwiki_auto_update = true\n",
+        )?;
+        fixture.vault.queue_wiki_auto(&changed)?;
+        fixture.vault.queue_wiki_auto(&changed)?;
+        assert!(fixture.vault.wiki_auto_pending());
+        let (parts, files) = fixture.vault.take_wiki_auto()?.context("queued")?;
+        assert_eq!((parts.len(), files.len()), (1, 1));
+        assert!(!fixture.vault.wiki_auto_pending());
+        assert_eq!(fixture.vault.take_wiki_auto()?, None);
 
         // Both on: refreshes only `one`, leaving `two` untouched.
         fs::write(

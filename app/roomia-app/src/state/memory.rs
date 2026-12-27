@@ -228,6 +228,8 @@ pub struct GraphNote {
     pub faded: bool,
     pub thick: bool,
     pub rebuilt: bool,
+    /// [`Note::is_unfilled`], read while the body is at hand: a snapshot leaves such notes out.
+    pub unfilled: bool,
 }
 
 impl GraphNote {
@@ -245,6 +247,7 @@ impl GraphNote {
             faded: is_faded(note),
             thick: is_thick_border(note),
             rebuilt: is_rebuilt(note),
+            unfilled: note.note.is_unfilled(),
         }
     }
 
