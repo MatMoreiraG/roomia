@@ -62,6 +62,10 @@ pub enum SkipReason {
     LongLine(usize),
     /// The name is not UTF-8, so it is listed with the odd bytes replaced.
     BadName,
+    /// A line seems to hold a secret, so no part of the file goes into a prompt.
+    Secret { kind: &'static str, line: usize },
+    /// The file no longer holds the planned lines.
+    Changed,
 }
 
 impl fmt::Display for SkipReason {
@@ -80,6 +84,10 @@ impl fmt::Display for SkipReason {
             Self::Empty => f.write_str("empty"),
             Self::LongLine(line) => write!(f, "line {line} is too long: minified or generated"),
             Self::BadName => f.write_str("its name is not UTF-8"),
+            Self::Secret { kind, line } => {
+                write!(f, "line {line} seems to hold a secret ({kind})")
+            }
+            Self::Changed => f.write_str("changed since the plan"),
         }
     }
 }
@@ -173,7 +181,7 @@ pub fn split(workspace: &Path, options: &inventory::Options) -> Result<Split> {
 }
 
 /// The text of a tracked file, never read from outside `root`.
-fn read(root: &Path, rel: &str) -> Result<String, SkipReason> {
+pub(super) fn read(root: &Path, rel: &str) -> Result<String, SkipReason> {
     let path = root.join(rel);
     let failed = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound => SkipReason::Missing,
