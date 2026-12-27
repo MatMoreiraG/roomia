@@ -1114,13 +1114,15 @@ mod tests {
             )
         };
         let program_path = workspace.join(program);
-        #[cfg(windows)]
-        let program_path = program_path.with_extension("cmd");
+        // Before the extension: cmd.exe exits 1 for a missing batch file, which reads as
+        // logged out.
         assert_eq!(
             check(&program_path, args),
             LoginState::Unknown,
             "missing executable"
         );
+        #[cfg(windows)]
+        let program_path = program_path.with_extension("cmd");
         #[cfg(unix)]
         let shell = roomia_platform::shell::posix();
         #[cfg(unix)]
