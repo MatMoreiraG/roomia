@@ -1312,21 +1312,20 @@ fn run_one(
                     names.join(", ")
                 ));
                 // The totals of the whole run, with the retried tests moved over.
-                counts = crate::test_output::counts(&cmd.command, &execution.tail).map(|mut all| {
-                    let recovered = all.failed.min(again.tests.passed);
-                    all.passed += recovered;
-                    all.failed -= recovered;
-                    all
-                });
+                counts =
+                    crate::test_output::counts(&cmd.command, &execution.tail).map(|mut all| {
+                        let recovered = all.failed.min(again.tests.passed);
+                        all.passed += recovered;
+                        all.failed -= recovered;
+                        all
+                    });
                 rerun = Some(again);
             }
         }
         first_failure = Some(first);
         execution = match rerun {
             Some(again) => again,
-            None if !cancelled() => {
-                execute(&folder, &cmd.command, opts, sandbox, cancelled, learn)
-            }
+            None if !cancelled() => execute(&folder, &cmd.command, opts, sandbox, cancelled, learn),
             None => execution,
         };
     }
@@ -2736,8 +2735,10 @@ error: 1 target failed:
     #[cfg(unix)]
     #[test]
     fn a_retry_that_fails_again_stays_failed() -> std::io::Result<()> {
-        let (outcome, args) =
-            retry_with_fake_cargo(ONE_FAILED, &format!("cat <<'END'\n{ONE_FAILED}\nEND\nexit 101"))?;
+        let (outcome, args) = retry_with_fake_cargo(
+            ONE_FAILED,
+            &format!("cat <<'END'\n{ONE_FAILED}\nEND\nexit 101"),
+        )?;
         assert_eq!(outcome.state, TestState::Failed);
         assert_eq!(args.len(), 2);
         Ok(())

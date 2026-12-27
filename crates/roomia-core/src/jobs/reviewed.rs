@@ -301,8 +301,8 @@ impl Jobs {
                 .filter(|shown| shown.receipt == receipt && shown.commit == commit)
                 .map(|shown| shown.commit.clone()),
         };
-        let commit =
-            commit.with_context(|| format!("supply the receipt from the job's diff. {SHOW_HINT}"))?;
+        let commit = commit
+            .with_context(|| format!("supply the receipt from the job's diff. {SHOW_HINT}"))?;
         job.marks.set(by, &commit, Utc::now());
         self.save(&job)?;
         Ok(json!({"id": job.id, "commit": commit, "marked_by": by, "reviewed": job.review_tags()}))
@@ -358,7 +358,10 @@ mod tests {
         let unchanged = state(Status::Done, "done", unchanged);
         assert_eq!(unchanged.no_diff, Some(NoDiff::NothingChanged));
         assert!(unchanged.tags.is_empty());
-        assert_eq!(state(Status::Done, "done", "").no_diff, Some(NoDiff::NotKept));
+        assert_eq!(
+            state(Status::Done, "done", "").no_diff,
+            Some(NoDiff::NotKept)
+        );
     }
 
     #[test]

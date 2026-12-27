@@ -1466,12 +1466,7 @@ fn call_tool(
         }
         "job_mark_reviewed" => {
             human_command()?;
-            Jobs::new(room).mark_reviewed(
-                room,
-                &cx.job()?,
-                Reviewer::Leader,
-                cx.string("receipt")?,
-            )
+            Jobs::new(room).mark_reviewed(room, &cx.job()?, Reviewer::Leader, cx.string("receipt")?)
         }
         "job_review_approve" => {
             human_command()?;

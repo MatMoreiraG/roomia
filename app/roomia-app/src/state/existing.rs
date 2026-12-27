@@ -611,7 +611,11 @@ mod tests {
     #[test]
     fn a_replaced_binary_that_can_still_write_blocks() {
         let details = [
-            job_process(300, &["/usr/bin/roomia", "--room", "/r", "call", "codex"], None),
+            job_process(
+                300,
+                &["/usr/bin/roomia", "--room", "/r", "call", "codex"],
+                None,
+            ),
             job_process(301, &["/usr/bin/roomia", "worker"], None),
         ];
         let leftovers = vec![

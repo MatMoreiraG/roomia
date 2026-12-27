@@ -84,8 +84,8 @@ impl<'a> Event<'a> {
         birth: Option<u64>,
         finished: Option<DateTime<Utc>>,
     ) -> Self {
-        let process = ((status.seated() || status == Status::Queued) && pid != 0)
-            .then_some(Process {
+        let process =
+            ((status.seated() || status == Status::Queued) && pid != 0).then_some(Process {
                 pid,
                 birth,
                 boot: None,
