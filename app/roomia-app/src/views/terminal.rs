@@ -35,7 +35,7 @@ use crate::{
         leader::{
             self, Launch, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching, WakeSetup,
         },
-        leader_status::LeaderStatus,
+        leader_status::{IdleMail, LeaderStatus},
         room::{Leader, RoomDetails},
         settings::ms,
         wake::{BindState, DeliveryStage},
@@ -199,6 +199,9 @@ pub struct LeaderPane {
     pub wake_delivery: Option<DeliveryStage>,
     /// Why this launch cannot be watched at all, such as a private OpenCode server failure.
     pub wake_unavailable: Option<String>,
+    pub idle_mail: IdleMail,
+    /// The leader has been idle with unread mail for `leader.idle_mail_s`.
+    pub idle_mail_shown: bool,
     pub status_record: Option<StatusRecord>,
     pub status: Option<LeaderStatus>,
     _events: Subscription,
@@ -581,6 +584,8 @@ impl RoomiaApp {
                 wake_failure: None,
                 wake_delivery: None,
                 wake_unavailable,
+                idle_mail: IdleMail::default(),
+                idle_mail_shown: false,
                 status_record: Some(status_record),
                 status: None,
                 _events: events,
@@ -695,6 +700,29 @@ impl RoomiaApp {
             pane.wake_failure = failure;
             pane.wake_delivery = delivery;
             cx.notify();
+        }
+    }
+
+    /// Applies one wake poll's reading to the pane's idle-mail notice. `reads` is the terminal's
+    /// output counter taken before `waiting` was read.
+    pub(super) fn observe_idle_mail(
+        &mut self,
+        room: &Path,
+        pid: Option<u32>,
+        reads: u64,
+        waiting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let delay = Duration::from_secs(self.settings.leader.idle_mail_s);
+        if let Some(pane) = self.leaders.get_mut(room)
+            && pane.live()
+            && pane.pid == pid
+        {
+            let shown = pane.idle_mail.observe(reads, waiting, Instant::now(), delay);
+            if shown != pane.idle_mail_shown {
+                pane.idle_mail_shown = shown;
+                cx.notify();
+            }
         }
     }
 

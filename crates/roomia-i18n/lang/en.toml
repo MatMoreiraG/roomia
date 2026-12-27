@@ -56,6 +56,8 @@
 "center.gate_blocked" = "blocked: {job_id}"
 "center.gate_testing" = "gate: {job_id} testing {minutes}m"
 "center.handoff_timed_out" = "No handoff yet"
+"center.idle_mail" = "idle, unread mail"
+"center.idle_mail_tip" = "The leader’s terminal is quiet and its mail is unread. Type in the terminal to ask it to read the mail."
 "center.keep_job_button" = "Keep"
 "center.last_pane_stays_open" = "The last pane stays open"
 "center.leader_configured" = "{account} ({program}), from the room settings"

@@ -342,6 +342,13 @@ pub fn should_run_tick(watcher: &Watcher, watermark: Watermark) -> bool {
     has_unread || has_open_deliveries(watcher)
 }
 
+/// Whether `room`'s leader has mail to read and is not waiting for it in `awaitmail` or
+/// `roomia mail await`. Mail that only announces a provisional result does not count. Reads the
+/// mailbox, so never call it on the UI thread.
+pub fn mail_waiting(room: &Path) -> bool {
+    leader_mail::gates_calls(room) && !leader_mail::listening(room)
+}
+
 /// How far the newest wake of a room's leader got, as its delivery record tells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryStage {
@@ -1025,6 +1032,17 @@ mod tests {
 
         registry.revoke(7).unwrap();
         assert!(matching_generations(&registry, &exact).is_empty());
+    }
+
+    #[test]
+    fn mail_waits_until_it_is_read() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        assert!(!mail_waiting(room.path()));
+        leader_mail::open(room.path())?.deliver(Envelope::new("1 job finished"))?;
+        assert!(mail_waiting(room.path()));
+        leader_mail::read_text(room.path())?;
+        assert!(!mail_waiting(room.path()));
+        Ok(())
     }
 
     #[test]
