@@ -973,6 +973,7 @@
 "updates.check_failed" = "Could not check: {reason}"
 "updates.coming_later" = "Coming later"
 "updates.curl_exited" = "curl exited with {status}"
+"updates.download_page" = "Open the download page"
 "updates.handled_by" = "Updates are handled by {name}"
 "updates.newer_available" = "New build available: {tag}"
 "updates.no_published_at" = "the release has no published_at"
