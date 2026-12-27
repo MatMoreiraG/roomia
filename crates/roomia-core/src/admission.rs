@@ -500,6 +500,18 @@ pub fn running_gates(gate: &Gate) -> usize {
     count().unwrap_or(0)
 }
 
+/// The gate commands admitted now, the caller's own included. Unlike [`running_gates`] it
+/// leaves no waiting mark. A ledger that cannot be used counts as none.
+pub(crate) fn admitted_gates(gate: &Gate) -> usize {
+    let count = || -> io::Result<usize> {
+        let lock = roomia_platform::fs::open_dir_lock(&gate.dir)?;
+        lock.lock_file()?;
+        let _lock = UnlockOnDrop(lock);
+        Ok(live_entries(&gate.dir, birth)?.1)
+    };
+    count().unwrap_or(0)
+}
+
 /// Removes this process's waiting mark when dropped, for a gate that does not yield.
 pub(crate) fn waiting_guard(gate: &Gate) -> Option<Reservation> {
     (!gate.yields).then(|| Reservation {
