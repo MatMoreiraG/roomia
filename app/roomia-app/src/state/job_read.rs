@@ -15,7 +15,7 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     adapter::{self, capture},
-    jobs::{self, Jobs, Reviewer},
+    jobs::{self, Jobs, NextStep, Reviewer},
     registry::RoomPaths,
     room::Room,
     view,
@@ -75,6 +75,8 @@ pub enum ReviewCommand {
     Approve { receipt: String, reason: String },
     SendBack { note: String },
     Reject { reason: String },
+    AskLeader { reason: String },
+    Next { step: NextStep },
 }
 
 /// Runs `command` on job `id` as the user. An approval or send-back returns once core has handed
@@ -107,7 +109,11 @@ pub fn review(
         ReviewCommand::SendBack { note } => {
             adapter::hand_off_send_back_by(&room, &selector, &note, &program()?)
         }
-        ReviewCommand::Reject { reason } => jobs.reject_review(&room, &selector, &reason),
+        ReviewCommand::Reject { reason } => {
+            jobs.reject_review_by(&room, Reviewer::User, &selector, &reason)
+        }
+        ReviewCommand::AskLeader { reason } => jobs.ask_leader_review(&room, &selector, &reason),
+        ReviewCommand::Next { step } => jobs.choose_next_step(&room, &selector, step),
     };
     done.map(drop).map_err(|error| format!("{error:#}"))
 }

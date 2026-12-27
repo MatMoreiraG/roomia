@@ -1164,7 +1164,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_review_reject",
-            "Leader only. Reject the changes with a reason, free the chair and leave saved work.",
+            "Leader only. Reject the changes with a reason, free the chair and leave saved work. The reply's next_steps lists what to do next.",
             json!({"id": job, "reason": string}),
             &["id", "reason"],
         ),

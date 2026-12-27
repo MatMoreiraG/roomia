@@ -22,7 +22,8 @@ use serde_json::{Value, json};
 mod reviewed;
 
 pub use reviewed::{
-    Decision, Findings, NoDiff, ReviewState, ReviewTags, Reviewer, Verdict, findings, review_state,
+    Decision, Findings, NextStep, NoDiff, ReviewState, ReviewTags, Reviewer, Verdict, findings,
+    review_state,
 };
 
 use crate::{
@@ -176,6 +177,8 @@ struct ReviewRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt: Option<String>,
     verdict: Option<ReviewVerdict>,
+    #[serde(flatten)]
+    followup: reviewed::Followup,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -7000,6 +7003,7 @@ impl Jobs {
             requested: now,
             receipt: None,
             verdict: None,
+            followup: Default::default(),
         });
         job.marks.keep(&pending.head);
         job.status = Status::Review;
@@ -7225,7 +7229,19 @@ impl Jobs {
         })
     }
 
+    /// The leader's rejection; see [`Jobs::reject_review_by`].
     pub fn reject_review(&self, room: &Room, selector: &str, reason: &str) -> Result<Value> {
+        self.reject_review_by(room, Reviewer::Leader, selector, reason)
+    }
+
+    /// Rejects the work and saves it. The reply's `next_steps` lists what `by` can do next.
+    pub fn reject_review_by(
+        &self,
+        room: &Room,
+        by: Reviewer,
+        selector: &str,
+        reason: &str,
+    ) -> Result<Value> {
         let verdict = review_verdict(ReviewAction::Rejected, reason)?;
         let lock = self.lock()?;
         let mut job = self.review_job(selector)?;
@@ -7237,8 +7253,13 @@ impl Jobs {
         review.commit = pending.head;
         review.receipt = None;
         let rejected_at = verdict.at;
-        job.error = Some(format!("Leader rejected the changes: {}", verdict.reason));
+        let who = match by {
+            Reviewer::Leader => "Leader",
+            Reviewer::User => "User",
+        };
+        job.error = Some(format!("{who} rejected the changes: {}", verdict.reason));
         review.verdict = Some(verdict);
+        review.followup.rejected_by = Some(by);
         job.status = Status::Blocked;
         job.stages.record_ended(rejected_at);
         job.phase = None;
@@ -7255,7 +7276,8 @@ impl Jobs {
         drop(lock);
         // The work is saved as commits; the job will not return to build in its checkout.
         crate::workspace::build_cache::release_at(self.0.parent().unwrap_or(&self.0), &job.id);
-        Ok(json!({"id": job.id, "verdict": "rejected", "work": job.work}))
+        Ok(json!({"id": job.id, "verdict": "rejected", "work": job.work,
+                  "next_steps": reviewed::next_steps(&job.id, &job.agent, by)}))
     }
 
     pub(crate) fn run_review_revision(
@@ -9516,6 +9538,7 @@ mod tests {
             requested: Utc::now(),
             receipt: None,
             verdict: Some(verdict),
+            followup: Default::default(),
         });
         jobs.save(&job)?;
         for tokens in [10, 5] {
@@ -10882,6 +10905,7 @@ mod tests {
                 at: Utc::now(),
                 log_offset: None,
             }),
+            followup: Default::default(),
         });
         assert!(!refused.holds_merge_chair());
         Ok(())
@@ -12503,6 +12527,7 @@ mod tests {
             requested: Utc::now() - chrono::TimeDelta::minutes(1),
             receipt: None,
             verdict: Some(review_verdict(action, "tighten it")?),
+            followup: Default::default(),
         });
         jobs.save(&job)
     }
@@ -14319,6 +14344,54 @@ mod tests {
 
     fn kinds(inbox: &Inbox) -> Vec<events::Kind> {
         inbox.unread.iter().map(|event| event.kind).collect()
+    }
+
+    #[test]
+    fn a_review_goes_to_the_leader_and_a_rejection_offers_next_steps() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        let id = "nx001";
+        let pending = stopped_agent(&room, &jobs, id, true)?;
+        jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+        jobs.enter_merge(id)?;
+        assert!(jobs.request_merge_review(id, &pending, None)?);
+        crate::leader_mail::read_text(room.path())?;
+        let state = |jobs: &Jobs| -> Result<ReviewState> {
+            let record = fs::read(jobs.path(id, "json")?)?;
+            review_state(&record, jobs.read(id)?.status).context("state")
+        };
+
+        assert!(
+            jobs.choose_next_step(&room, id, NextStep::Redo).is_err(),
+            "nothing was rejected yet"
+        );
+        jobs.ask_leader_review(&room, id, "check the\nseed")?;
+        let mail = crate::leader_mail::read_text(room.path())?;
+        assert!(
+            mail.contains("The user asks you to review job nx001"),
+            "{mail}"
+        );
+        assert!(mail.contains("Their reason: check the seed"), "{mail}");
+        assert!(state(&jobs)?.asked_leader);
+        assert!(jobs.ask_leader_review(&room, id, "").is_err());
+
+        let reply = jobs.reject_review_by(&room, Reviewer::User, id, "no tests")?;
+        assert_eq!(reply["next_steps"].as_array().context("steps")?.len(), 5);
+        assert_eq!(state(&jobs)?.rejected_by, Some(Reviewer::User));
+        crate::leader_mail::read_text(room.path())?;
+
+        jobs.choose_next_step(&room, id, NextStep::Later)?;
+        assert!(!crate::leader_mail::has_unread(room.path()));
+        jobs.choose_next_step(&room, id, NextStep::Redo)?;
+        let mail = crate::leader_mail::read_text(room.path())?;
+        assert!(mail.contains("call_agent codex with from_saved"), "{mail}");
+        assert!(mail.contains("Notes: no tests"), "{mail}");
+        assert_eq!(state(&jobs)?.next_step, Some(NextStep::Redo));
+        assert!(jobs.choose_next_step(&room, id, NextStep::Effort).is_err());
+
+        assert_eq!(reviewed::next_steps(id, "codex", Reviewer::Leader).len(), 4);
+        Ok(())
     }
 
     #[test]

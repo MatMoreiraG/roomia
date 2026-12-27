@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use roomia_core::{
-    jobs::{ReviewState, Status},
+    jobs::{NextStep, ReviewState, Reviewer, Status},
     models::display_name,
 };
 
@@ -962,6 +962,34 @@ impl RoomiaApp {
             })
             .child(row().child(open).child(mark))
             .when_some(why, |el, why| el.child(hint(why)));
+        if let Some(by) = review.rejected_by.filter(|_| status == Status::Blocked) {
+            let chosen = review.next_step;
+            let open = idle && matches!(chosen, None | Some(NextStep::Later));
+            let mut steps = vec![
+                (NextStep::Redo, "job-next-redo", text::next_redo()),
+                (NextStep::Stronger, "job-next-stronger", text::next_stronger()),
+                (NextStep::Effort, "job-next-effort", text::next_effort()),
+                (NextStep::Later, "job-next-later", text::next_later()),
+            ];
+            if by == Reviewer::User {
+                steps.push((NextStep::Leader, "job-next-leader", text::next_leader()));
+            }
+            let mut buttons = row();
+            for (step, button_id, label) in steps {
+                let command = open.then_some(ReviewCommand::Next { step });
+                buttons = buttons.child(self.command_button(id, button_id, label, command, cx));
+            }
+            return block
+                .child(hint(text::next_question()))
+                .child(buttons)
+                .when_some(chosen, |el, step| {
+                    el.child(hint(if step == NextStep::Later {
+                        text::left_for_later()
+                    } else {
+                        text::sent_to_leader()
+                    }))
+                });
+        }
         if status != Status::Review {
             return block;
         }
@@ -981,6 +1009,9 @@ impl RoomiaApp {
             .clone()
             .filter(|_| idle)
             .map(|note| ReviewCommand::SendBack { note });
+        let ask_leader = (idle && !review.asked_leader).then(|| ReviewCommand::AskLeader {
+            reason: typed.clone().unwrap_or_default(),
+        });
         let reject = typed
             .filter(|_| idle)
             .map(|reason| ReviewCommand::Reject { reason });
@@ -1023,7 +1054,19 @@ impl RoomiaApp {
                 .child(self.command_button(id, "job-send-back", text::send_back(), send_back, cx))
                 .child(self.command_button(id, "job-reject", text::reject(), reject, cx)),
         );
-        block.when_some(why, |el, why| el.child(hint(why)))
+        // Its own row, after everything that was there, so nothing moves.
+        block
+            .when_some(why, |el, why| el.child(hint(why)))
+            .child(row().child(self.command_button(
+                id,
+                "job-ask-leader",
+                text::ask_leader(),
+                ask_leader,
+                cx,
+            )))
+            .when(review.asked_leader, |el| {
+                el.child(hint(text::sent_to_leader()))
+            })
     }
 
     /// A button that runs `command` on job `id`; without one it is drawn disabled.
@@ -1461,6 +1504,42 @@ mod text {
 
     pub fn reject() -> &'static str {
         t("jobs.review.reject", "Reject")
+    }
+
+    pub fn ask_leader() -> &'static str {
+        t("jobs.review.ask_leader", "Send to leader review")
+    }
+
+    pub fn sent_to_leader() -> &'static str {
+        t("jobs.review.sent_to_leader", "Sent to the leader's mailbox.")
+    }
+
+    pub fn next_question() -> &'static str {
+        t("jobs.review.next_question", "Rejected. What next?")
+    }
+
+    pub fn next_redo() -> &'static str {
+        t("jobs.review.next_redo", "Redo with the same agent")
+    }
+
+    pub fn next_stronger() -> &'static str {
+        t("jobs.review.next_stronger", "Call a more capable agent")
+    }
+
+    pub fn next_effort() -> &'static str {
+        t("jobs.review.next_effort", "Raise the effort")
+    }
+
+    pub fn next_later() -> &'static str {
+        t("jobs.review.next_later", "Decide later")
+    }
+
+    pub fn next_leader() -> &'static str {
+        t("jobs.review.next_leader", "Let the leader decide")
+    }
+
+    pub fn left_for_later() -> &'static str {
+        t("jobs.review.left_for_later", "Left for later.")
     }
 
     pub fn user_marked() -> &'static str {

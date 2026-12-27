@@ -99,11 +99,116 @@ impl NoDiff {
     }
 }
 
+/// What to do with rejected work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextStep {
+    Redo,
+    Stronger,
+    Effort,
+    Later,
+    /// Only the user can hand the choice to the leader.
+    Leader,
+}
+
+impl NextStep {
+    const ALL: [Self; 5] = [
+        Self::Redo,
+        Self::Stronger,
+        Self::Effort,
+        Self::Later,
+        Self::Leader,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Redo => "redo",
+            Self::Stronger => "stronger",
+            Self::Effort => "effort",
+            Self::Later => "later",
+            Self::Leader => "leader",
+        }
+    }
+
+    /// How the leader carries the step out for job `id`, run by `agent`.
+    fn instruction(self, id: &str, agent: &str) -> String {
+        match self {
+            Self::Redo => format!(
+                "redo with the same agent: call_agent {agent} with from_saved = \"{id}\" and a task \
+                 made of the original one, a summary of that session (job_result {id}) and the notes"
+            ),
+            Self::Stronger => format!(
+                "call a more capable agent than {agent}: the same task, summary and notes, with \
+                 from_saved = \"{id}\""
+            ),
+            Self::Effort => format!(
+                "raise the effort: call {agent} with a higher effort (and effort_reason), the same \
+                 task, summary and notes, with from_saved = \"{id}\""
+            ),
+            Self::Later => format!(
+                "leave it and decide later: the work of {id} stays saved for from_saved = \"{id}\""
+            ),
+            Self::Leader => "let the leader decide".into(),
+        }
+    }
+}
+
+impl std::str::FromStr for NextStep {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|step| step.name() == text)
+            .ok_or_else(|| "expected redo, stronger, effort, later or leader".into())
+    }
+}
+
+/// The options offered after `by` rejected job `id`.
+pub(super) fn next_steps(id: &str, agent: &str, by: Reviewer) -> Vec<String> {
+    NextStep::ALL
+        .into_iter()
+        .filter(|step| by == Reviewer::User || *step != NextStep::Leader)
+        .map(|step| match by {
+            Reviewer::Leader => step.instruction(id, agent),
+            Reviewer::User => format!(
+                "roomia merge next-step {id} {}: {}",
+                step.name(),
+                match step {
+                    NextStep::Redo => "redo with the same agent from a session summary and notes",
+                    NextStep::Stronger => "call a more capable agent",
+                    NextStep::Effort => "raise the effort",
+                    NextStep::Later => "leave it and decide later",
+                    NextStep::Leader => "let the leader decide",
+                }
+            ),
+        })
+        .collect()
+}
+
+/// What happened to a review besides its verdict.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub(super) struct Followup {
+    /// When the user sent the job to the leader's mailbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked_leader: Option<DateTime<Utc>>,
+    /// Who rejected. Records from before this say nothing: the leader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rejected_by: Option<Reviewer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_step: Option<NextStep>,
+}
+
 /// What a reader of a job record shows about its review.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReviewState {
     pub tags: ReviewTags,
     pub no_diff: Option<NoDiff>,
+    /// The user sent the diff in review to the leader.
+    pub asked_leader: bool,
+    pub rejected_by: Option<Reviewer>,
+    /// The step the user chose for the rejected work.
+    pub next_step: Option<NextStep>,
 }
 
 /// The review state in the bytes of a job record (`jobs/ID.json`), for read-only readers.
@@ -111,9 +216,19 @@ pub struct ReviewState {
 pub fn review_state(record: &[u8], status: Status) -> Option<ReviewState> {
     let mut job: Job = serde_json::from_slice(record).ok()?;
     job.status = status;
+    let followup = job
+        .reviews
+        .last()
+        .map(|review| review.followup)
+        .unwrap_or_default();
     Some(ReviewState {
         tags: job.review_tags(),
         no_diff: job.diff_source().err(),
+        asked_leader: followup.asked_leader.is_some(),
+        rejected_by: job
+            .review_rejected()
+            .then(|| followup.rejected_by.unwrap_or(Reviewer::Leader)),
+        next_step: followup.next_step,
     })
 }
 
@@ -288,6 +403,13 @@ impl Job {
 
 const SHOW_HINT: &str = "Read the diff again with job_review_diff or roomia merge review.";
 
+fn mail_leader(room: &Room, summary: String, line: String) -> Result<()> {
+    let mut envelope = crate::mailbox::Envelope::new(summary);
+    envelope.jobs = vec![line];
+    crate::leader_mail::open(room.path())?.deliver(envelope)?;
+    Ok(())
+}
+
 impl Jobs {
     fn selected_job(&self, selector: &str) -> Result<Job> {
         let id = self
@@ -296,6 +418,77 @@ impl Jobs {
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         Ok(job)
+    }
+
+    /// Sends a job that waits for the user's review to the leader's mailbox, with the user's
+    /// `reason` when one was written. The job keeps waiting; it is sent once per commit.
+    pub fn ask_leader_review(&self, room: &Room, selector: &str, reason: &str) -> Result<Value> {
+        let _lock = self.lock()?;
+        let mut job = self.review_job(selector)?;
+        let review = job.reviews.last_mut().context("missing review request")?;
+        ensure!(
+            review.followup.asked_leader.is_none(),
+            "{} was already sent to the leader",
+            job.id
+        );
+        review.followup.asked_leader = Some(Utc::now());
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        let why = if reason.is_empty() {
+            String::new()
+        } else {
+            format!(" Their reason: {reason}")
+        };
+        mail_leader(
+            room,
+            format!("The user asks you to review job {}", job.id),
+            format!(
+                "{} ({}): {}. {REVIEW_HINT}{why}",
+                job.id,
+                job.agent,
+                events::first_line(&job.task, 80)
+            ),
+        )?;
+        self.save(&job)?;
+        Ok(json!({"id": job.id, "sent_to": "leader"}))
+    }
+
+    /// Records the step the user chose for a rejected job. All but `later` go to the leader's
+    /// mailbox, and only `later` can be followed by another choice.
+    pub fn choose_next_step(&self, room: &Room, selector: &str, step: NextStep) -> Result<Value> {
+        let _lock = self.lock()?;
+        let mut job = self.selected_job(selector)?;
+        ensure!(
+            job.status == Status::Blocked && job.review_rejected(),
+            "{} is not a rejected job",
+            job.id
+        );
+        let review = job.reviews.last_mut().context("missing review request")?;
+        ensure!(
+            matches!(review.followup.next_step, None | Some(NextStep::Later)),
+            "a next step for {} was already sent to the leader",
+            job.id
+        );
+        review.followup.next_step = Some(step);
+        if step != NextStep::Later {
+            let notes = review
+                .verdict
+                .as_ref()
+                .map(|verdict| {
+                    verdict
+                        .reason
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            mail_leader(
+                room,
+                format!("The user chose what to do with rejected job {}", job.id),
+                format!("{}. Notes: {notes}", step.instruction(&job.id, &job.agent)),
+            )?;
+        }
+        self.save(&job)?;
+        Ok(json!({"id": job.id, "next_step": step}))
     }
 
     /// The diff of a job, waiting for review or already landed, with the receipt that
