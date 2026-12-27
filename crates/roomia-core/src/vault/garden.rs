@@ -3036,50 +3036,69 @@ pub fn cheap_reviewer(agents: &[ReviewAgent]) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-/// The enabled, installed agents of `room` as [`ReviewAgent`]s, strongest first. Quotas are
-/// read from disk only (no probe, no agent call); the local model is never counted as having
-/// quota left, since checking it starts its helper.
+/// The enabled, installed agents of `room` and the extra accounts it can call (such as
+/// `claude2`) as [`ReviewAgent`]s, strongest first. An account routing.toml does not list is
+/// ranked as its service's built-in agent. Quotas are read from disk only (no probe, no agent
+/// call); the local model is never counted as having quota left, since checking it starts its
+/// helper.
 pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
-    use crate::{instances, route, view::Mode};
+    use crate::{accounts, instances, route, view::Mode};
     let settings = route::Settings::load(room.path())?;
     let workspace = room.workspace();
-    let mut installed: Vec<_> = instances::all(room, &settings)?
-        .into_iter()
-        .filter(|instance| instance.installed_in_mode(&workspace, Mode::ReadOnly))
-        .collect();
+    let mut installed = instances::all(room, &settings)?;
+    for account in accounts::all() {
+        if installed
+            .iter()
+            .any(|instance| instance.name() == account.name)
+        {
+            continue;
+        }
+        // An account this room cannot call, such as one not linked to it, is left out.
+        if let Ok(instance) = instances::Instance::resolve(room, &settings, &account.name) {
+            installed.push(instance);
+        }
+    }
+    installed.retain(|instance| instance.installed_in_mode(&workspace, Mode::ReadOnly));
     installed.sort_by_cached_key(instances::preference_rank);
     let budgets = crate::quota::Budgets::load(Some(room.path()));
-    let quotas: Vec<crate::quota::Quota> = installed
-        .iter()
-        .map(|instance| {
-            let mut quota = instance.quota_in(room.path(), &settings, &budgets, Mode::ReadOnly);
-            quota.agent = instance.name().to_owned();
-            quota
-        })
-        .collect();
+    // The routing.toml entry that ranks an instance.
+    let entry = |instance: &instances::Instance| {
+        if settings.ranking(instance.name()).is_some() {
+            instance.name().to_owned()
+        } else {
+            instance.adapter().name().to_owned()
+        }
+    };
     let call_defaults = crate::settings::SettingsFile::load_default()
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
     let mut left: BTreeSet<String> = BTreeSet::new();
-    for tier in route::Tier::ALL {
-        if let Ok(decision) = route::route_with_defaults(
-            "review one vault note",
-            Some(tier),
-            None,
-            &quotas,
-            &settings,
-            &call_defaults,
-            chrono::Utc::now(),
-            || false,
-        ) {
-            left.extend(decision.ranked.into_iter().map(|candidate| candidate.agent));
+    // Routed one at a time: accounts ranked by the same entry keep their own quota.
+    for instance in &installed {
+        let mut quota = instance.quota_in(room.path(), &settings, &budgets, Mode::ReadOnly);
+        quota.agent = entry(instance);
+        let routed = route::Tier::ALL.into_iter().any(|tier| {
+            route::route_with_defaults(
+                "review one vault note",
+                Some(tier),
+                None,
+                std::slice::from_ref(&quota),
+                &settings,
+                &call_defaults,
+                chrono::Utc::now(),
+                || false,
+            )
+            .is_ok_and(|decision| !decision.ranked.is_empty())
+        });
+        if routed {
+            left.insert(instance.name().to_owned());
         }
     }
     let mut agents: Vec<ReviewAgent> = installed
         .iter()
         .filter_map(|instance| {
             let name = instance.name();
-            let (tiers, enabled, weight) = settings.ranking(name)?;
+            let (tiers, enabled, weight) = settings.ranking(&entry(instance))?;
             enabled.then(|| ReviewAgent {
                 agent: name.to_owned(),
                 models: settings
