@@ -2185,25 +2185,17 @@ impl Brief {
             result.last_mut().unwrap().end = final_prompt.len() as u64;
         }
 
-        let mut current = if separated {
-            free_len + 2
-        } else {
-            0usize
-        };
+        let mut current = free_len;
         for (index, (name, text)) in names.into_iter().zip(sections).enumerate() {
-            if index > 0 {
-                current += 1;
-            }
-            let start = if index == 0 && separated {
-                free_len
+            let start = current;
+            let separator = if index == 0 && separated {
+                2
+            } else if index > 0 {
+                1
             } else {
-                current
+                0
             };
-            let end = if index == 0 && separated {
-                free_len + 2 + text.len()
-            } else {
-                current + text.len()
-            };
+            let end = start + separator + text.len();
             result.push(PromptPart {
                 name: format!("brief_{name}"),
                 author: "caller".into(),
@@ -9847,7 +9839,10 @@ mod tests {
             cursor = part.end as usize;
         }
         assert_eq!(cursor, final_prompt.len());
-        assert_eq!(&final_prompt.as_bytes()[parts[0].start as usize..parts[0].end as usize], "Tarefa — café".as_bytes());
+        assert_eq!(
+            &final_prompt.as_bytes()[parts[0].start as usize..parts[0].end as usize],
+            "Tarefa — café".as_bytes()
+        );
 
         let mut job = Job::running(
             "legacy".into(),
