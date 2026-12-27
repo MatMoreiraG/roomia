@@ -40,6 +40,8 @@ mod os {
 
     pub const BINARY: &str = "roomwrap.exe";
 
+    pub const INSTALL_HINT: &str = r"to install it, run `powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1` in a clone of the roomia repository (see INSTALL.md)";
+
     /// Secrets that only exist under these names on Windows, hidden besides
     /// [`super::super::SECRET_PATHS`].
     pub const SECRET_PATHS: &[&str] = &[
@@ -92,6 +94,8 @@ mod os {
     use std::{path::PathBuf, process::Command};
 
     pub const BINARY: &str = "roomwrap";
+
+    pub const INSTALL_HINT: &str = "to install it, run `sh packaging/macos/install.sh` in a clone of the roomia repository (see INSTALL.md)";
 
     /// Secrets that only exist under these names on macOS, hidden besides
     /// [`super::super::SECRET_PATHS`].
@@ -146,8 +150,9 @@ pub fn find_roomwrap() -> Option<PathBuf> {
 fn roomwrap() -> Result<PathBuf> {
     find_roomwrap().with_context(|| {
         format!(
-            "{}, roomia's sandbox, was not found next to roomia or in the system's program folders (see INSTALL.md)",
-            os::BINARY
+            "{}, roomia's sandbox, was not found next to roomia or in the system's program folders; {}",
+            os::BINARY,
+            os::INSTALL_HINT
         )
     })
 }
