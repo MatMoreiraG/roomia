@@ -107,6 +107,7 @@ use super::map_level::{
 use super::memory_index::{Backlinks, Derived};
 use super::note_body::{self, BodyCache, BodySearch, LoadedBody, SearchJob, SearchKey};
 use super::note_tree;
+use super::wiki_parts::WikiParts;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
 pub const FOLDERS: [&str; 16] = [
@@ -2421,6 +2422,8 @@ pub enum MemoryView {
     Notes,
     Bulletin,
     Graph,
+    /// The wiki parts screen.
+    Wiki,
 }
 
 /// What the sidebar's "Room vault" card previews. The arrow on the card steps through these.
@@ -3677,6 +3680,8 @@ pub struct MemoryTab {
     pub rebuild_choice: bool,
     /// The latest result for this room, in completion order.
     pub vault_result: Option<VaultResult>,
+    /// The wiki parts screen's read and picks. Not persisted.
+    pub wiki: WikiParts,
     pub error: Option<String>,
     pub graph: GraphState,
     /// The sidebar card's mode. A preference of the app: it survives a change of room.
@@ -3786,6 +3791,7 @@ impl Default for MemoryTab {
             note_review: NoteReview::Idle,
             rebuild_choice: false,
             vault_result: None,
+            wiki: WikiParts::default(),
             error: None,
             graph: GraphState::default(),
             preview: VaultPreview::default(),
@@ -3875,6 +3881,7 @@ impl MemoryTab {
         self.note_refresh.clear();
         self.note_review.clear();
         self.vault_result = None;
+        self.wiki.clear();
         self.error = None;
         self.graph = GraphState::default();
         self.bodies.get_mut().clear();
@@ -4354,7 +4361,7 @@ impl MemoryTab {
         }
         let previous = match self.view {
             MemoryView::Bulletin => Some(NavTarget::Bulletin),
-            MemoryView::Notes | MemoryView::Graph => self
+            MemoryView::Notes | MemoryView::Graph | MemoryView::Wiki => self
                 .selected
                 .as_deref()
                 .filter(|current| *current != path)
