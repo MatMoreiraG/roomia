@@ -19,6 +19,7 @@ use roomia_core::{
     room::Room,
     vault::{
         NewNote, NoteActor, NoteChange, Vault,
+        claims::{Claim, ClaimCheck},
         garden::{self, Batch, GardenAuthor, GardenRun},
         install_block, inventory,
         lint::LintReport,
@@ -335,8 +336,46 @@ pub fn list_claims(room: &Room) -> Result<String> {
     Ok(out)
 }
 
+/// The claim's label, id and text, then how each piece of its evidence stands.
+fn write_check(out: &mut String, claim: &Claim, check: &ClaimCheck) {
+    let _ = writeln!(out, "{}  {}: {}", check.label(), claim.id, claim.text);
+    for evidence in &check.evidence {
+        for line in evidence.describe().lines() {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
+}
+
+/// `roomia vault claim at FILE:LINE`: the claims that quote this line, wherever their lines were
+/// when they were written.
+pub fn claims_at(room: &Room, cwd: &Path, place: &str) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let (file, line) = place
+        .rsplit_once(':')
+        .and_then(|(file, line)| Some((file, line.parse::<usize>().ok()?)))
+        .filter(|(_, line)| *line > 0)
+        .with_context(|| format!("{place}: expected FILE:LINE"))?;
+    let file = workspace_relative(&workspace, cwd, Path::new(file))?;
+    let found = vault.claims_at(&file, line)?;
+    let mut out = String::new();
+    for (claim, check) in &found.claims {
+        write_check(&mut out, claim, check);
+    }
+    if out.is_empty() {
+        let _ = writeln!(out, "No claim quotes {file}:{line}.");
+    }
+    for (id, error) in &found.unreadable {
+        let _ = writeln!(out, "needs a look  {id}: unreadable: {error}");
+    }
+    Ok(out)
+}
+
 /// `roomia vault claim check [ID...]`: whether the quoted lines of each claim (all without ID)
-/// still hold in the workspace. Reads only.
+/// still hold in the workspace. No record changes.
 pub fn check_claims(room: &Room, ids: &[String]) -> Result<String> {
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
@@ -356,12 +395,7 @@ pub fn check_claims(room: &Room, ids: &[String]) -> Result<String> {
     }
     let mut out = String::new();
     for (claim, check) in found.claims.iter().zip(vault.check_claims(&found.claims)) {
-        let _ = writeln!(out, "{}  {}: {}", check.label(), claim.id, claim.text);
-        for evidence in &check.evidence {
-            for line in evidence.describe().lines() {
-                let _ = writeln!(out, "  {line}");
-            }
-        }
+        write_check(&mut out, claim, &check);
     }
     for (id, error) in &found.unreadable {
         let _ = writeln!(out, "needs a look  {id}: unreadable: {error}");
