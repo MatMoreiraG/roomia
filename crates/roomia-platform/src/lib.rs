@@ -963,6 +963,13 @@ pub mod lock {
         Vec::new()
     }
 
+    /// Whether the kernel's lock table lists a BSD `flock` on `file`, without taking a lock;
+    /// `false` when the table cannot be read.
+    #[cfg(target_os = "linux")]
+    pub fn flock_listed(file: &File) -> io::Result<bool> {
+        crate::linux::flock_listed(file)
+    }
+
     /// Whether some other holder has the lock on `path`, without taking it. A missing or
     /// unreadable file is not held.
     pub fn is_held(path: &Path) -> bool {
