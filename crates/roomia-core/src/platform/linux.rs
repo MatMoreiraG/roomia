@@ -3906,6 +3906,9 @@ exec "$@""#,
                 .env("HOME", home.path())
                 // Without this the daemon opens the real keyring and takes `pw` as its password.
                 .env("XDG_DATA_HOME", home.path().join("share"))
+                .env("XDG_CONFIG_HOME", home.path().join(".config"))
+                .env("XDG_STATE_HOME", home.path().join(".local/state"))
+                .env("XDG_CACHE_HOME", home.path().join(".cache"))
                 .env("XDG_RUNTIME_DIR", &runtime)
                 // Tokens in the caller's environment, which must not reach Copilot.
                 .env("COPILOT_GITHUB_TOKEN", "gho_callerstoken")

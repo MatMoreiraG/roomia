@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 use chrono::{Duration, Utc};
-use roomia_core::{room::Room, test_fixture_dir};
+use roomia_core::{TestStateHome, room::Room, test_fixture_dir};
 use serde_json::{Value, json};
 
 /// `sign_in` and `signed_in` are shell conditions on the arguments; `reply` prints the CLI's
@@ -61,6 +61,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0
 struct Fixture {
     dir: tempfile::TempDir,
     room: Room,
+    /// Keeps in-process calls in the state folder `roomia` gives the child.
+    _state: TestStateHome,
 }
 
 impl Fixture {
@@ -70,8 +72,13 @@ impl Fixture {
             Path::new(env!("CARGO_MANIFEST_DIR")),
             Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
         )?;
+        let state = TestStateHome::set(dir.path().join("state"));
         let room = Room::init(dir.path().join("room"))?;
-        let fixture = Self { dir, room };
+        let fixture = Self {
+            dir,
+            room,
+            _state: state,
+        };
         let strict = fixture.strict();
         fs::create_dir_all(&strict)?;
         fs::write(strict.join("instructions.md"), "Be strict.\n")?;

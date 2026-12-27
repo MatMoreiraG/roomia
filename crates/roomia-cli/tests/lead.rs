@@ -10,7 +10,7 @@ use std::{fs, path::Path, process::Command};
 use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result};
-use roomia_core::room::Room;
+use roomia_core::{TestStateHome, room::Room};
 use serde_json::{Value, json};
 
 #[cfg(unix)]
@@ -21,13 +21,20 @@ use terminal::terminal_output;
 struct Fixture {
     dir: tempfile::TempDir,
     room: Room,
+    /// Keeps in-process calls in the state folder `lead` gives the child.
+    _state: TestStateHome,
 }
 
 impl Fixture {
     fn new() -> Result<Self> {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+        let state = TestStateHome::set(dir.path().join("state"));
         let room = Room::init(dir.path().join("room"))?;
-        Ok(Self { dir, room })
+        Ok(Self {
+            dir,
+            room,
+            _state: state,
+        })
     }
 
     fn home(&self) -> &Path {

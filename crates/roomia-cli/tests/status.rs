@@ -34,6 +34,8 @@ fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result
     let root = roomia_core::canonical_tempdir()?;
     let project = root.path().join("project");
     fs::create_dir(&project)?;
+    let state = root.path().join("state");
+    let _state = TestStateHome::set(state.clone());
     let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
     let config = room.path().join("room.toml");
     let settings = fs::read_to_string(&config)?;
@@ -50,7 +52,6 @@ fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result
     )?;
     let log = room.path().join("agents/codex.lessons.log");
     let before = fs::read(&log)?;
-    let state = root.path().join("state");
     let registry = state.join("roomia/rooms");
     fs::create_dir_all(&registry)?;
     fs::write(

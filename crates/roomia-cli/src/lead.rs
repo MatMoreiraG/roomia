@@ -1007,6 +1007,7 @@ mod tests {
     #[test]
     fn room_only_move_and_unverified_workspace_enforce_verified_cwd() {
         let dir = tempfile::tempdir().unwrap();
+        let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room")).unwrap();
         let root = roomia_core::platform::os::fs::canonicalize(room.path()).unwrap();
         let inside = root.join("sub");

@@ -4597,6 +4597,11 @@ mod tests {
 
     #[test]
     fn the_room_page_marks_a_changed_setting_and_writes_through_core() {
+        if isolated_profile_test(
+            "state::settings_view::tests::the_room_page_marks_a_changed_setting_and_writes_through_core",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let room = dir.path();
         let standard = Profile::load(profile::STANDARD).unwrap();

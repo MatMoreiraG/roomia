@@ -2380,6 +2380,7 @@ mod tests {
             "common = [\"storage\", \"room-status\"]",
         );
         broker.common.manifest = Manifest::parse(Path::new("manifest.toml"), &text).unwrap();
+        let _state = roomia_core::TestStateHome::set(dir.path().join("state"));
         broker.common.room = Some(Room::init(dir.path().join("room"))?);
 
         for import in [
@@ -2549,6 +2550,7 @@ mod tests {
             &format!("{text}\n[settings]\nsize = 2\n"),
         )
         .unwrap();
+        let _state = roomia_core::TestStateHome::set(dir.path().join("state"));
         let room = Room::init(dir.path().join("room"))?;
         let mut common = CommonCapabilities::open(&paths, manifest, Some(room))?;
         for call in [

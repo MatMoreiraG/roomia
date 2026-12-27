@@ -106,6 +106,7 @@ mod tests {
     #[test]
     fn room_projection_reads_core_and_omits_unavailable_percentages() -> Result<()> {
         let temp = tempfile::tempdir()?;
+        let _state = roomia_core::TestStateHome::set(temp.path().join("state"));
         let room = CoreRoom::init(temp.path().join("test-room"))?;
         let jobs = room.path().join("jobs");
         std::fs::create_dir_all(&jobs)?;
