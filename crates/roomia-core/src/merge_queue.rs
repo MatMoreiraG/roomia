@@ -4835,6 +4835,20 @@ mod tests {
         Ok(())
     }
 
+    /// Waits for `ready` as long as the forked merge child lives, however loaded the machine
+    /// is: its alarm ends it after `CHILD_LIMIT`.
+    fn wait_while_alive(child: Pid, what: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
+        while !ready() {
+            let status = waitpid(child, Some(WaitPidFlag::WNOHANG))?;
+            ensure!(
+                status == WaitStatus::StillAlive,
+                "the merge child ended while waiting for {what}: {status:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
     /// The longest a forked merge child may live. Its jobs end in seconds; this is far above
     /// that and far below the gate's 600 s test timeout, so a hung child fails its test with a
     /// message instead of holding the whole test binary until the gate kills it.
@@ -5781,18 +5795,10 @@ mod tests {
         let b = fx.pending("b", "b", "b\n")?;
         let queue = fx.queue()?;
         let child = fork_merge(fx, "b", b)?;
-        // Waits as long as the child lives, however loaded the machine is: its alarm ends it
-        // after `CHILD_LIMIT`.
-        while !entry_of(&queue, INTERRUPTED)
-            .is_some_and(|entry| entry.recovered == 1 && entry.state == EntryState::Testing)
-        {
-            let status = waitpid(child, Some(WaitPidFlag::WNOHANG))?;
-            ensure!(
-                status == WaitStatus::StillAlive,
-                "the merge child ended before the recovery tested the dead entry: {status:?}"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        wait_while_alive(child, "the recovery to test the dead entry", || {
+            entry_of(&queue, INTERRUPTED)
+                .is_some_and(|entry| entry.recovered == 1 && entry.state == EntryState::Testing)
+        })?;
 
         let jobs = Jobs::new(&fx.room);
         let (_, pending) = jobs.begin_merge_retry(&fx.room, INTERRUPTED)?;
@@ -6037,7 +6043,7 @@ mod tests {
         let b_head = b.head.clone();
         let queue = fx.queue()?;
         let child = fork_merge(&fx, "b", b)?;
-        wait_until("the recovery to test the dead entry", || {
+        wait_while_alive(child, "the recovery to test the dead entry", || {
             entry_of(&queue, INTERRUPTED)
                 .is_some_and(|entry| entry.recovered == 1 && entry.state == EntryState::Testing)
         })?;
@@ -6048,7 +6054,7 @@ mod tests {
         let jobs = Jobs::new(&fx.room);
         assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
         jobs.close_merge(&fx.room, INTERRUPTED, "not wanted", false)?;
-        wait_until("the recovery to drop the entry", || {
+        wait_while_alive(child, "the recovery to drop the entry", || {
             entry_of(&queue, INTERRUPTED).is_none()
         })?;
         fs::write(&go, "")?;
