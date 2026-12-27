@@ -259,11 +259,13 @@ fn state_mounts(
     program: &Command,
     writable: &[PathBuf],
 ) -> Result<super::StateMounts> {
-    // With the whole root writable, the provider's own sandbox keeps the CLI in check, and
-    // these would only stop its own writes. Not so for a Codex worker login: its instructions and
-    // rules must not pass from one call to the next (#330), and its sessions stay writable.
+    // A native workspace still needs to protect the files that the next CLI run
+    // will obey, even when the provider handles its own program and session state.
     if native_workspace(policy) && policy.cli != Some("codex-worker") {
-        return Ok(super::StateMounts::default());
+        return Ok(super::StateMounts {
+            read_only: super::cli_input_mounts(policy.cli, writable).map_err(super::refused)?,
+            ..Default::default()
+        });
     }
     super::program_mounts(policy.cli, program, writable)
 }
@@ -3612,7 +3614,16 @@ mod tests {
                 assert!(matches!(found, Some("ro" | "hidden")), "{name}: {found:?}");
             }
             assert_eq!(rule(home.join(".agents/skills/x")), Some("ro"));
-            for name in ["AGENTS.md", "AGENTS.override.md", "rules/new"] {
+            for name in [
+                ".env",
+                "AGENTS.md",
+                "AGENTS.override.md",
+                "config.toml",
+                "hooks.json",
+                "hooks/new",
+                "rules/new",
+                "skills/new",
+            ] {
                 assert_eq!(rule(login.join(name)), Some("ro"), "{name}");
             }
             for name in ["sessions/new", "auth.json"] {

@@ -865,8 +865,9 @@ const APP_SERVER_REQUESTS: &str = concat!(
 /// Ask the account's Codex CLI for its rate limits and cache them. No model is called and no
 /// stored credential is read here; only the CLI's own app-server answers.
 pub fn refresh_quota(config: &Config) -> Result<()> {
-    let mut cmd = command("codex", &std::env::temp_dir());
+    let mut cmd = Command::new("codex");
     config.env_args(&mut cmd, "codex");
+    let _probe = adapter::probe_directory(&mut cmd)?;
     cmd.arg("app-server");
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
