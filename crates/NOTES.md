@@ -1833,6 +1833,8 @@ The CLI (`cli.rs`) displays old and new origin kind and digest, version, commit 
 
 Temporary entries made in the plugins folder under `.install.lock` are named `.install-tmp-*` (`locked_temp`) or `.adopt-stage-*`, and `sweep_leftovers` deletes only those. On macOS and Windows `paths.config` is the same folder, and the writers of grants, settings and net quotas keep `.tmp*` files there without that lock.
 
+`my_plugins.toml` in the plugins config folder (`list_file.rs`, #236) lists ID and source (HTTPS URL with its query, or full local path) under `[plugins]`. Install, adoption and `remove` update it, from the CLI and the app; a failed update is only a warning. `roomia plugin restore [FILE]` installs the missing IDs through `install_interactive`, so it asks what a normal install asks; the file holds no grants. A local path must exist on the other machine. Plugins installed before the list existed are not in it, because pins keep only a hash of the source.
+
 A running broker asks `install::OriginWatch` on every import and every 100 ms of a fetch whether its origin was replaced. The adoption marker is read each time. The installed manifests and pins are parsed again only when the inode or change time of the plugin folder, a manifest or a pin differs. A scan is not kept if something changed in the 2 s before it or a version was unreadable, nor on systems without a Unix change time.
 
 ## Plugin secrets removed

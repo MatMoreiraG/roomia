@@ -235,6 +235,9 @@ cleanup; slice 3 adds the app dialog; issue 324 removed the secrets steps)
   will go (counts and paths) and asks for confirmation; `--yes` skips the question and the
   terminal requirement but not the refusal inside a Roomia call. The command prints
   `Removed plugin ID.` only when everything succeeded. It does not use the keyring.
+- **`roomia plugin restore [FILE]`**: Roomia keeps `my_plugins.toml`, the ID and source of each
+  installed plugin, in its plugins config folder. `restore` installs the listed plugins that are
+  missing, with the same confirmations as `install`; the file carries no grants.
 
 ### Plugin secrets, removed
 
