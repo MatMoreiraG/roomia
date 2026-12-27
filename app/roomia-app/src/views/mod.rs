@@ -969,7 +969,8 @@ impl RoomiaApp {
     }
 
     /// Polls every room that has a live leader pane for wake registration updates and unread mail.
-    /// Returns before touching disk when no leader pane is live or nothing watchable is registered.
+    /// Touches no disk when no leader pane is live; wake ticks need a watchable registration, and
+    /// the idle-mail notice reads each live pane's mailbox unless it is turned off.
     fn watch_wake(wake: WakeHostHandle, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             let mut last_leaders_stamp = None::<std::time::SystemTime>;
@@ -981,6 +982,21 @@ impl RoomiaApp {
                     break;
                 };
                 cx.background_executor().timer(every).await;
+                // Output counters are read before the mailboxes, so later output is seen next poll.
+                let Ok((idle_on, terminals)) = this.read_with(cx, |app, cx| {
+                    let terminals = app
+                        .leaders
+                        .iter()
+                        .filter(|(_, pane)| pane.live())
+                        .map(|(room, pane)| {
+                            let reads = pane.view.read(cx).session().reads();
+                            (room.clone(), pane.pid, reads)
+                        })
+                        .collect::<Vec<_>>();
+                    (app.settings.leader.idle_mail_s > 0, terminals)
+                }) else {
+                    break;
+                };
                 let Ok(panes) = this.read_with(cx, |app, _| {
                     app.leaders
                         .iter()
@@ -1003,9 +1019,16 @@ impl RoomiaApp {
                     continue;
                 }
                 let wake_bg = wake.clone();
-                let (next_stamp, next_checked, registered, pending, unavailable, reports) = cx
+                let (next_stamp, next_checked, registered, pending, unavailable, reports, idle) = cx
                     .background_executor()
                     .spawn(async move {
+                        let idle: Vec<_> = terminals
+                            .into_iter()
+                            .map(|(room, pid, reads)| {
+                                let waiting = idle_on && crate::state::wake::mail_waiting(&room);
+                                (room, pid, reads, waiting)
+                            })
+                            .collect();
                         let leaders_dir = leaders::directory().ok();
                         let current_stamp = leaders_dir
                             .as_deref()
@@ -1096,17 +1119,22 @@ impl RoomiaApp {
                             pending_panes,
                             unavailable_panes,
                             changed_reports,
+                            idle,
                         )
                     })
                     .await;
                 last_leaders_stamp = next_stamp;
                 checked_panes = next_checked;
-                if !registered.is_empty()
-                    || !pending.is_empty()
-                    || !unavailable.is_empty()
-                    || !reports.is_empty()
-                {
-                    let alive = this.update(cx, |app, cx| {
+                let alive = this.update(cx, |app, cx| {
+                    // Every poll, since time alone can bring the notice up.
+                    for (room, pid, reads, waiting) in idle {
+                        app.observe_idle_mail(&room, pid, reads, waiting, cx);
+                    }
+                    if !registered.is_empty()
+                        || !pending.is_empty()
+                        || !unavailable.is_empty()
+                        || !reports.is_empty()
+                    {
                         for (room, pid, generation) in registered {
                             app.apply_wake_generation(&room, pid, generation, cx);
                         }
@@ -1120,10 +1148,10 @@ impl RoomiaApp {
                             app.set_wake_report(&room, pid, failure, delivery, cx);
                         }
                         cx.notify();
-                    });
-                    if alive.is_err() {
-                        break;
                     }
+                });
+                if alive.is_err() {
+                    break;
                 }
             }
         })

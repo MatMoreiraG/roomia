@@ -166,6 +166,15 @@ mod words {
             "leader running elsewhere",
         )
     }
+    pub fn idle_mail() -> &'static str {
+        t("center.idle_mail", "idle, unread mail")
+    }
+    pub fn idle_mail_tip() -> &'static str {
+        t(
+            "center.idle_mail_tip",
+            "The leader’s terminal is quiet and its mail is unread. Type in the terminal to ask it to read the mail.",
+        )
+    }
     pub fn wake_pending() -> &'static str {
         t("center.wake_pending", "wake pending")
     }
@@ -2090,6 +2099,24 @@ impl RoomiaApp {
                                 s.chair_tooltip_width,
                             )),
                     )
+                    .when(pane.idle_mail_shown, |el| {
+                        let id = format!("idle-mail-{}", selected.display());
+                        el.child(
+                            pill(
+                                &theme,
+                                words::idle_mail(),
+                                c.warn,
+                                c.warn.alpha(theme.opacity.pill_soft),
+                            )
+                            .id(SharedString::from(id))
+                            .tooltip(wrapped_tip(
+                                words::idle_mail_tip().into(),
+                                theme.clone(),
+                                self.fonts.ui.clone(),
+                                s.chair_tooltip_width,
+                            )),
+                        )
+                    })
                     .when(pane.wake_pending, |el| {
                             el.child(pill(
                                 &theme,

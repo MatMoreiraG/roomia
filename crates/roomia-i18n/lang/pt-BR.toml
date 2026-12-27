@@ -478,6 +478,8 @@
 "center.gate_blocked" = "bloqueada: {job_id}"
 "center.gate_testing" = "portão: {job_id} testando {minutes}m"
 "center.handoff_timed_out" = "Sem passagem ainda"
+"center.idle_mail" = "parado, mail não lido"
+"center.idle_mail_tip" = "O terminal do líder está quieto e o mail não foi lido. Digite no terminal para pedir que ele leia o mail."
 "center.keep_job_button" = "Manter"
 "center.last_pane_stays_open" = "O último painel permanece aberto"
 "center.leader_configured" = "{account} ({program}), das configurações da sala"
