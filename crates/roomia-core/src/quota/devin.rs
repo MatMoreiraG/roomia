@@ -23,9 +23,9 @@
 //! cannot set the terminal size a full-screen UI draws for.
 
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
@@ -35,15 +35,23 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use roomia_platform::process::{Identity, Stop, stop_group};
+#[cfg(unix)]
+use nix::{
+    dir::Dir,
+    errno::Errno,
+    fcntl::{OFlag, openat, renameat},
+    sys::stat::{Mode, mkdirat},
+};
+#[cfg(unix)]
+use std::{ffi::OsStr, os::unix::process::CommandExt, path::Component};
 
+#[cfg(unix)]
+use crate::leaders::new_run_id;
 use super::{
     Quota, cache_dir,
     cli_usage::{self, Spec, Usage, UsageWindow, strip_ansi},
 };
-use crate::{
-    adapters::devin::{CLI, quota as unknown},
-    leaders::new_run_id,
-};
+use crate::adapters::devin::{CLI, quota as unknown};
 
 /// How long a reading is used before `roomia quota` reads it again: starting devin takes a few
 /// seconds, so this is minutes, not seconds.
@@ -91,47 +99,82 @@ fn usage(cache: &Path) -> Result<Usage> {
 
 /// Start `cmd` in the empty folder under `cache` and read its usage screen.
 fn usage_from(cache: &Path, mut cmd: Command) -> Result<Usage> {
-    let folder = empty_folder(cache)?;
-    // `PWD` still names the caller's folder, which may be the workspace.
-    cmd.current_dir(&folder)
-        .env("PWD", &folder)
-        .env_remove("OLDPWD");
+    prepare_command(cache, &mut cmd)?;
     let text = read_screen(cmd, "/usage", TIMEOUT, |text| {
         parse(text, Utc::now()).is_ok()
     })?;
     parse(&text, Utc::now())
 }
 
-/// The folder devin starts in: a real folder (not a link), private to the user, with nothing in
-/// it. Its path stays the same, so a trust answer for it can last. Nothing is deleted: a folder
-/// that is not empty is moved aside, so a linked ancestor or a swapped folder cannot make roomia
-/// remove files.
-fn empty_folder(cache: &Path) -> Result<PathBuf> {
-    let folder = cache.join(FOLDER);
-    let context = || format!("could not prepare {}", folder.display());
-    roomia_platform::fs::create_private_dir(&folder).with_context(context)?;
-    ensure!(
-        fs::symlink_metadata(&folder)
-            .with_context(context)?
-            .is_dir(),
-        "{} must be a folder, not a link",
-        folder.display()
-    );
-    // Through a handle that refuses a link, so a swap since the check cannot redirect the
-    // change. Fails for a folder another user owns.
-    if let Some(private) = roomia_platform::fs::private_dir_permissions() {
-        roomia_platform::fs::open_dir_nofollow(&folder)
-            .and_then(|handle| handle.set_permissions(private))
-            .with_context(context)?;
+#[cfg(windows)]
+fn prepare_command(_cache: &Path, _cmd: &mut Command) -> Result<()> {
+    bail!("Devin quota requires a Unix pseudo-terminal")
+}
+
+#[cfg(unix)]
+fn prepare_command(cache: &Path, cmd: &mut Command) -> Result<()> {
+    let folder = empty_folder(cache)?;
+    // PWD is for the child and the trust prompt. Only the open directory selects the cwd.
+    cmd.env("PWD", cache.join(FOLDER)).env_remove("OLDPWD");
+    // SAFETY: the closure owns the directory until spawn and only calls fchdir after fork.
+    unsafe {
+        cmd.pre_exec(move || nix::unistd::fchdir(&folder).map_err(Into::into));
     }
-    if fs::read_dir(&folder)
-        .with_context(context)?
-        .next()
-        .is_some()
-    {
-        let aside = cache.join(format!("{FOLDER}-old-{}", new_run_id()));
-        fs::rename(&folder, aside).with_context(context)?;
-        roomia_platform::fs::create_private_dir(&folder).with_context(context)?;
+    Ok(())
+}
+
+/// Walk one component at a time, creating missing directories relative to their open parents.
+#[cfg(unix)]
+fn open_child(parent: &File, name: &OsStr) -> Result<File> {
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let open = || openat(parent, name, flags, Mode::empty());
+    match open() {
+        Err(Errno::ENOENT) => {
+            mkdirat(parent, name, Mode::from_bits_truncate(0o700))?;
+            Ok(open()?.into())
+        }
+        result => Ok(result?.into()),
+    }
+}
+
+#[cfg(unix)]
+fn is_empty(folder: &File) -> Result<bool> {
+    let mut entries = Dir::from_fd(folder.try_clone()?.into())?;
+    for entry in entries.iter() {
+        if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Keep the trusted name and preserve any files by moving a nonempty folder aside.
+#[cfg(unix)]
+fn empty_folder(cache: &Path) -> Result<File> {
+    let path = cache.join(FOLDER);
+    let context = || format!("could not prepare {}: expected folders, not a link", path.display());
+    let root = if cache.is_absolute() { "/" } else { "." };
+    let mut parent =
+        roomia_platform::fs::open_dir_nofollow(Path::new(root)).with_context(context)?;
+    for component in cache.components() {
+        match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => parent = open_child(&parent, name).with_context(context)?,
+            _ => bail!("invalid Devin cache path {}", cache.display()),
+        }
+    }
+
+    let name = OsStr::new(FOLDER);
+    let mut folder = open_child(&parent, name).with_context(context)?;
+    if !is_empty(&folder).with_context(context)? {
+        let aside = format!("{FOLDER}-old-{}", new_run_id());
+        renameat(&parent, name, &parent, aside.as_str()).with_context(context)?;
+        mkdirat(&parent, name, Mode::from_bits_truncate(0o700)).with_context(context)?;
+        folder = open_child(&parent, name).with_context(context)?;
+        ensure!(is_empty(&folder).with_context(context)?, "{} is not empty", path.display());
+    }
+    if let Some(private) = roomia_platform::fs::private_dir_permissions() {
+        folder.set_permissions(private).with_context(context)?;
     }
     Ok(folder)
 }
@@ -159,7 +202,11 @@ fn read_screen(
         .stderr(Stdio::from(slave));
     roomia_platform::process::take_terminal(&mut cmd);
     let program = cmd.get_program().to_string_lossy().into_owned();
-    let folder = cmd.get_current_dir().map(Path::to_owned);
+    let folder = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "PWD")
+        .and_then(|(_, value)| value)
+        .map(std::path::PathBuf::from);
     let child = cmd
         .spawn()
         .with_context(|| format!("could not start {program}"))?;
@@ -349,6 +396,9 @@ fn duration(text: &str) -> Option<TimeDelta> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::path::PathBuf;
     use crate::quota::Reading;
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/devin-usage.txt");
@@ -570,22 +620,56 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_linked_ancestor_gets_nothing_deleted() {
+    fn linked_ancestors_are_refused_before_creating_or_moving_anything() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("elsewhere");
-        fs::create_dir_all(target.join(FOLDER).join("sub")).unwrap();
-        fs::write(target.join(FOLDER).join("sub/keep"), "data").unwrap();
+        let folder = target.join(FOLDER);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("keep"), "data").unwrap();
         let cache = dir.path().join("cache");
         std::os::unix::fs::symlink(&target, &cache).unwrap();
-        let folder = empty_folder(&cache).unwrap();
+
+        assert!(empty_folder(&cache).is_err());
+        assert!(empty_folder(&cache.join("missing")).is_err());
+        assert!(!target.join("missing").exists());
+        assert_eq!(fs::read_to_string(folder.join("keep")).unwrap(), "data");
+        assert!(moved_aside(&target).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nonempty_folder_is_preserved_beside_the_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(FOLDER);
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("sub/keep"), "data").unwrap();
+        empty_folder(dir.path()).unwrap();
         assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
-        let aside = moved_aside(&target);
+        let aside = moved_aside(dir.path());
         assert_eq!(aside.len(), 1);
         assert_eq!(
             fs::read_to_string(aside[0].join("sub/keep")).unwrap(),
             "data"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_folder_before_spawn_cannot_redirect_devin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("touch started");
+        prepare_command(dir.path(), &mut cmd).unwrap();
+
+        let folder = dir.path().join(FOLDER);
+        let original = dir.path().join("original");
+        fs::rename(&folder, &original).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("keep"), "data").unwrap();
+
+        assert!(cmd.status().unwrap().success());
+        assert!(original.join("started").exists());
+        assert!(!folder.join("started").exists());
     }
 
     #[cfg(unix)]
@@ -597,8 +681,8 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         let before = fs::metadata(&folder).unwrap().ino();
-        assert_eq!(empty_folder(dir.path()).unwrap(), folder);
-        let after = fs::metadata(&folder).unwrap();
+        let handle = empty_folder(dir.path()).unwrap();
+        let after = handle.metadata().unwrap();
         assert_eq!(after.ino(), before);
         assert_eq!(after.mode() & 0o777, 0o700);
         assert!(moved_aside(dir.path()).is_empty());
