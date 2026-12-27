@@ -348,7 +348,7 @@
 "memory.no_sessions" = "No sessions recorded yet."
 "memory.no_vault_route_agent" = "No agent lists routes = [\"vault\"] in routing.toml"
 "memory.not_tied_to_code" = "not tied to code, nothing checks it"
-"memory.notes_need_writing" ="{count} notes need writing"
+"memory.notes_need_writing" = "{count} notes need writing"
 "memory.notes_pending" = "{count} notes pending"
 "memory.nothing_to_refresh" = "Nothing to refresh"
 "memory.nothing_to_review" = "Nothing to review"
