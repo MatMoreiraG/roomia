@@ -8486,7 +8486,10 @@ impl Drop for SpawnedRunner {
     }
 }
 
-fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
+/// The roomia program to run again. `current_exe` ends in ` (deleted)` once the binary has been
+/// replaced; the file now at that path is used, else `roomia` on `path`.
+#[doc(hidden)]
+pub fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
     let executable = |path: &Path| {
         path.metadata()
             .is_ok_and(|meta| roomia_platform::fs::is_executable(path, &meta))
