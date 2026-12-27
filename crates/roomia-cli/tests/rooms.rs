@@ -1,7 +1,7 @@
 use std::{fs, process::Command};
 
 use anyhow::{Result, ensure};
-use roomia_core::room::Room;
+use roomia_core::{TestStateHome, room::Room};
 use serde_json::{Value, json};
 
 #[test]
@@ -9,8 +9,9 @@ fn rooms_lists_each_room_and_json_prints_the_index() -> Result<()> {
     let root = roomia_core::canonical_tempdir()?;
     let project = root.path().join("project");
     fs::create_dir(&project)?;
-    let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
     let state = root.path().join("state");
+    let _state = TestStateHome::set(state.clone());
+    let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
     let registry = state.join("roomia/rooms");
     fs::create_dir_all(&registry)?;
     fs::write(

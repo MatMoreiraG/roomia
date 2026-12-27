@@ -1140,6 +1140,8 @@ mod tests {
                     "state::wake::tests::codex_leader_stays_pending_until_its_rollout_binds_the_thread",
                     "--nocapture",
                 ])
+                .env_clear()
+                .env("HOME", codex_home.path())
                 .env(CHILD, "1")
                 .env(HOME, codex_home.path())
                 .output()?;

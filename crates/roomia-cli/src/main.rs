@@ -4174,6 +4174,7 @@ fn tests_detect_previews_then_writes_without_replacing_existing_settings() -> Re
         sub.join("package.json"),
         r#"{"scripts":{"test":"echo ok"}}"#,
     )?;
+    let _state = temp_state();
     let room = Room::init_with_workspace(dir.path().join("room"), Some(&project))?;
     let path = room.path().join("room.toml");
     let original = fs::read_to_string(&path)?
@@ -4247,6 +4248,15 @@ fn with_test_home(test: &str, run: impl FnOnce(&std::path::Path)) {
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Sends this thread's state records to a temp folder of their own, outside every fixture room.
+/// Keep both halves for as long as the room is in use.
+#[cfg(test)]
+fn temp_state() -> (tempfile::TempDir, roomia_core::TestStateHome) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = roomia_core::TestStateHome::set(dir.path().join("state"));
+    (dir, state)
 }
 
 #[cfg(test)]

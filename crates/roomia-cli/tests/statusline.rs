@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Result;
 use chrono::{TimeDelta, Utc};
+use roomia_core::TestStateHome;
 use serde_json::json;
 
 fn roomia(home: &Path) -> Command {
@@ -23,6 +24,11 @@ fn roomia(home: &Path) -> Command {
         .env("TZ", "UTC")
         .current_dir(home);
     command
+}
+
+/// Keeps in-process calls in the state folder `roomia` gives the child.
+fn state_home(home: &Path) -> TestStateHome {
+    TestStateHome::set(home.join(".local/state"))
 }
 
 fn statusline(home: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
@@ -256,6 +262,7 @@ fn discovers_rooms_and_stays_silent_on_garbage_or_missing_room() -> Result<()> {
 fn standalone_shows_jobs_and_codex_quota_without_ingesting_stdin() -> Result<()> {
     let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
+    let _state = state_home(home);
     let room = roomia_core::room::Room::init(home.join(".roomia"))?;
     let sessions = home.join("leader/sessions");
     fs::create_dir_all(&sessions)?;
@@ -326,6 +333,7 @@ fn standalone_shows_jobs_and_codex_quota_without_ingesting_stdin() -> Result<()>
 fn standalone_keeps_an_unlinked_opencode_directory_separate_from_primary() -> Result<()> {
     let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
+    let _state = state_home(home);
     roomia_core::room::Room::init(home.join(".roomia"))?;
     let now = Utc::now();
     let cache = home.join(".cache/roomia");
@@ -439,6 +447,7 @@ fn saves_the_leaders_quota_from_a_folder_without_a_room() -> Result<()> {
 fn caches_claude_statusline_readings_per_account() -> Result<()> {
     let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
+    let _state = state_home(home);
     let room = roomia_core::room::Room::init(home.join(".roomia"))?;
     let second = home.join("second");
     fs::create_dir(&second)?;
@@ -493,6 +502,7 @@ fn caches_claude_statusline_readings_per_account() -> Result<()> {
 fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result<()> {
     let root = roomia_core::canonical_tempdir()?;
     let home = root.path();
+    let _state = state_home(home);
     let room = roomia_core::room::Room::init(home.join("project/.roomia"))?;
     let jobs_dir = home.join(".config/roomia/accounts/claude2");
     fs::create_dir_all(&jobs_dir)?;

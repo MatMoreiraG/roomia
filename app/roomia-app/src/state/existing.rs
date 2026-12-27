@@ -482,7 +482,7 @@ mod tests {
         rec.session = None;
         leaders::write(&records, &rec).unwrap();
 
-        let found = read(&records, &room, &BTreeSet::new(), &RoomPaths::read());
+        let found = read(&records, &room, &BTreeSet::new(), &RoomPaths::default());
         assert_eq!(found.len(), 1);
         let other = &found[0];
         assert_eq!(other.verified, Ok(()));
@@ -496,13 +496,13 @@ mod tests {
                 &records,
                 &room,
                 &BTreeSet::from([child.id()]),
-                &RoomPaths::read()
+                &RoomPaths::default()
             )
             .is_empty()
         );
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(read(&records, &room, &BTreeSet::new(), &RoomPaths::read()).is_empty());
+        assert!(read(&records, &room, &BTreeSet::new(), &RoomPaths::default()).is_empty());
     }
 
     #[test]
@@ -869,7 +869,7 @@ mod tests {
         let rec = record(&room, &workspace, child.id(), &run, "claude");
         let records = dir.path().join("leaders");
         leaders::write(&records, &rec).unwrap();
-        let other = read(&records, &room, &BTreeSet::new(), &RoomPaths::read()).remove(0);
+        let other = read(&records, &room, &BTreeSet::new(), &RoomPaths::default()).remove(0);
         assert_eq!(other.resume_blocked(), None);
         assert!(matches!(
             activity(&other.record, Duration::from_millis(800)),

@@ -828,6 +828,7 @@ mod tests {
         use std::{fs, time::SystemTime};
 
         let temp = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(temp.path())?;
         let directory = room.path().join("jobs");
         fs::create_dir_all(&directory)?;
@@ -923,6 +924,7 @@ mod tests {
     #[test]
     fn compose_notice_formats_short_normal_and_full() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
         std::fs::create_dir_all(room.path().join("jobs"))?;

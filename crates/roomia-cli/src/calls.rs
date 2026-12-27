@@ -3396,6 +3396,7 @@ mod tests {
     #[test]
     fn closing_an_unknown_job_by_hand_is_refused_before_anything_changes() -> Result<()> {
         let temp = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(temp.path())?;
         let error = acknowledge_outside(&room, "abcde", "fixed", Some("abcde")).unwrap_err();
         assert!(!format!("{error:#}").is_empty());
@@ -3494,6 +3495,7 @@ mod tests {
     #[test]
     fn review_work_is_not_pointed_at_a_role_the_adapter_contract_refuses() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path())?;
         let policy = roles::Policy::load(&room)?;
         for adapter in ["devin", "cursor"] {
@@ -3675,6 +3677,7 @@ mod tests {
     #[test]
     fn call_effort_overrides_agent_default_and_survives_the_job_plan() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path())?;
         fs::write(
             dir.path().join("routing.toml"),
@@ -3944,6 +3947,7 @@ reply_lines = 6
     #[test]
     fn call_default_approval_auto_approves_on_timeout_and_refuses_on_deny() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
         let settings = Settings::load(room.path())?;
         let instance = Instance::resolve(&room, &settings, "codex")?;
@@ -4062,6 +4066,7 @@ reply_lines = 6
     fn an_effort_above_the_default_is_refused_without_a_reason_and_never_asks_unattended()
     -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
         let settings = Settings::load(room.path())?;
         let instance = Instance::resolve(&room, &settings, "codex")?;
@@ -4122,6 +4127,7 @@ reply_lines = 6
     fn a_timeout_above_the_role_limit_is_refused_without_a_reason_and_never_asks_unattended()
     -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
         let settings = Settings::load(room.path())?;
         let instance = Instance::resolve(&room, &settings, "codex")?;
@@ -4200,6 +4206,7 @@ reply_lines = 6
     #[test]
     fn a_senior_call_without_expected_shell_runs_as_junior_and_says_so() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path())?;
         let settings = senior_settings(dir.path())?;
         let mut roles = roles::Policy::load(&room)?;
@@ -4243,6 +4250,7 @@ reply_lines = 6
     #[test]
     fn a_senior_call_with_a_list_or_shell_free_stays_senior() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path())?;
         let settings = senior_settings(dir.path())?;
         let mut roles = roles::Policy::load(&room)?;
@@ -4281,6 +4289,7 @@ reply_lines = 6
     #[test]
     fn a_senior_only_agent_is_not_downgraded_and_the_missing_list_is_noted() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path())?;
         let settings = senior_settings(dir.path())?;
         let mut roles = roles::Policy::load(&room)?;
@@ -4648,6 +4657,7 @@ reply_lines = 6
     #[test]
     fn plan_attempts_clears_blocked_default_effort_for_adapter_ignoring_effort() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
         let settings = Settings::load(room.path())?;
         let instance = Instance::resolve(&room, &settings, "local")?;
@@ -4690,6 +4700,7 @@ reply_lines = 6
     #[test]
     fn plan_attempts_dry_run_refuses_blocked_model_with_same_text() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
         let settings = Settings::load(room.path())?;
         let instance = Instance::resolve(&room, &settings, "local")?;
@@ -4750,6 +4761,7 @@ reply_lines = 6
     #[test]
     fn plan_attempts_approved_models_skips_reason_and_card() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
         let settings = Settings::load(room.path())?;
         let instance = Instance::resolve(&room, &settings, "codex")?;
@@ -4908,6 +4920,7 @@ reply_lines = 6
     #[test]
     fn collect_notices_carries_extra_warnings() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
         let settings = Settings::load(room.path())?;
         let instance = Instance::resolve(&room, &settings, "local")?;

@@ -6,6 +6,7 @@ use std::{fs, process::Command};
 use anyhow::{Result, ensure};
 use chrono::{TimeDelta, Utc};
 use roomia_core::{
+    TestStateHome,
     room::Room,
     view::{self, Mode, Options, RoomView},
 };
@@ -37,6 +38,7 @@ fn roomia(root: &std::path::Path, room: &Room, args: &[&str]) -> Result<std::pro
 #[test]
 fn job_dismiss_frees_the_chair_and_keeps_the_result_unread() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let _state = TestStateHome::set(root.path().join("state"));
     let project = root.path().join("project");
     fs::create_dir(&project)?;
     let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
@@ -81,6 +83,7 @@ fn job_dismiss_frees_the_chair_and_keeps_the_result_unread() -> Result<()> {
 #[test]
 fn job_dismiss_needs_an_id() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let _state = TestStateHome::set(root.path().join("state"));
     let project = root.path().join("project");
     fs::create_dir(&project)?;
     let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
