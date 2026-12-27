@@ -761,8 +761,19 @@ pub fn land(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> Result
 }
 
 pub fn approve_review(room: &Room, selector: &str, receipt: &str, reason: &str) -> Result<Value> {
+    approve_review_by(room, jobs::Reviewer::Leader, selector, receipt, reason)
+}
+
+/// As [`approve_review`], for the party `by`: `[merge] approver` may allow only the user.
+pub fn approve_review_by(
+    room: &Room,
+    by: jobs::Reviewer,
+    selector: &str,
+    receipt: &str,
+    reason: &str,
+) -> Result<Value> {
     let jobs = Jobs::new(room);
-    let (id, pending, diff) = jobs.approve_review(room, selector, receipt, reason)?;
+    let (id, pending, diff) = jobs.approve_review_by(room, by, selector, receipt, reason)?;
     let commit = pending.head.clone();
     let outcome = land(room, &jobs, &id, pending)?;
     Ok(serde_json::json!({"id": id, "approved_commit": commit, "diff": diff, "merge": outcome}))

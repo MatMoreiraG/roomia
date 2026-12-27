@@ -1,6 +1,8 @@
-//! The Jobs tab's reads and its one command. Like `read`, each is a plain blocking function the
-//! views run on background threads. Reads go through core's read-only job history: no lock, no
-//! writes, no child processes. Cancelling runs the `roomia` binary and never edits job files.
+//! The Jobs tab's reads and commands. Like `read`, each is a plain blocking function the views
+//! run on background threads. List and panel reads go through core's read-only job history: no
+//! lock, no writes, no child processes. Cancelling runs the `roomia` binary and never edits job
+//! files. Showing a diff and the review commands call core as the user: the app is the user's own
+//! screen, and core records the receipt and the decision.
 
 use std::{
     fs::File,
@@ -11,9 +13,15 @@ use std::{
 };
 
 use chrono::Utc;
-use roomia_core::{adapter::capture, registry::RoomPaths, room::Room, view};
+use roomia_core::{
+    adapter::{self, capture},
+    jobs::{self, Jobs, Reviewer},
+    registry::RoomPaths,
+    room::Room,
+    view,
+};
 
-use super::jobs::{JobDetail, JobRow, Stage};
+use super::jobs::{DiffDoc, JobDetail, JobRow, Stage};
 
 mod chat_tail;
 #[allow(unused_imports)]
@@ -29,16 +37,76 @@ pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
     let jobs = view::job_history(&room, Utc::now()).map_err(|error| format!("{error:#}"))?;
     Ok(jobs
         .iter()
-        .map(|job| JobRow {
-            stage: stage(&room, job),
-            ..JobRow::from_view(job)
+        .map(|job| {
+            let record = view::job_file(&room, &job.id, "json")
+                .ok()
+                .and_then(|path| std::fs::read(path).ok());
+            let record = record.as_deref();
+            JobRow {
+                stage: record.and_then(|record| Stage::of(job.status, record)),
+                review: record.and_then(|record| jobs::review_state(record, job.status)),
+                ..JobRow::from_view(job)
+            }
         })
         .collect())
 }
 
-fn stage(room: &Room, job: &view::JobView) -> Option<Stage> {
-    let record = view::job_file(room, &job.id, "json").ok()?;
-    Stage::of(job.status, &std::fs::read(record).ok()?)
+/// The diff of job `id`, waiting for review or landed, split into lines. Core records its
+/// receipt, so this is only for "Open diff".
+pub fn diff(path: &Path, id: &str) -> Result<DiffDoc, String> {
+    let room = Room::open(path).map_err(|error| format!("{error:#}"))?;
+    let mut shown = Jobs::new(&room)
+        .show_diff(&room, &format!("id {id}"))
+        .map_err(|error| format!("{error:#}"))?;
+    let mut take = |key: &str| match shown[key].take() {
+        serde_json::Value::String(text) => text,
+        _ => String::new(),
+    };
+    Ok(DiffDoc::new(take("commit"), take("receipt"), take("diff")))
+}
+
+/// What the user does to a job from the Jobs tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewCommand {
+    Mark { receipt: String },
+    Approve { receipt: String, reason: String },
+    SendBack { note: String },
+    Reject { reason: String },
+}
+
+/// Runs `command` on job `id` as the user. An approval or send-back returns once core has handed
+/// it to a `roomia job-run` process of the `binary`.
+pub fn review(
+    binary: Result<PathBuf, String>,
+    path: &Path,
+    id: &str,
+    command: ReviewCommand,
+) -> Result<(), String> {
+    let room = Room::open(path).map_err(|error| format!("{error:#}"))?;
+    let jobs = Jobs::new(&room);
+    let selector = format!("id {id}");
+    let program = || -> Result<PathBuf, String> {
+        let binary = binary.map_err(|error| format!("No roomia binary\n{error}"))?;
+        std::path::absolute(binary).map_err(|error| error.to_string())
+    };
+    let done = match command {
+        ReviewCommand::Mark { receipt } => {
+            jobs.mark_reviewed(&room, &selector, Reviewer::User, &receipt)
+        }
+        ReviewCommand::Approve { receipt, reason } => jobs.hand_off_approval_by(
+            &room,
+            Reviewer::User,
+            &selector,
+            &receipt,
+            &reason,
+            Some(&program()?),
+        ),
+        ReviewCommand::SendBack { note } => {
+            adapter::hand_off_send_back_by(&room, &selector, &note, &program()?)
+        }
+        ReviewCommand::Reject { reason } => jobs.reject_review(&room, &selector, &reason),
+    };
+    done.map(drop).map_err(|error| format!("{error:#}"))
 }
 
 /// One job's record, its final reply when there is one, and its raw log's path. At most

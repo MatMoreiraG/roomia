@@ -19,12 +19,17 @@ use chrono::{DateTime, FixedOffset, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod reviewed;
+
+pub use reviewed::{NoDiff, ReviewState, ReviewTags, Reviewer, review_state};
+
 use crate::{
     access::{FileWait, JobAccess},
     adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
     adapters::{agy, claude, codex, opencode},
     call_policy::{
-        CheckPolicy, Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode, RoomPolicy,
+        Approver, CheckPolicy, Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode,
+        RoomPolicy,
     },
     check::{CheckRun, GateOutcome, GateState, Limits, Next, Rounds, fix_allowance},
     cost_summary::{self, Comparison},
@@ -156,6 +161,10 @@ impl Status {
 
 pub const REVIEW_PHASE: &str = "waiting for leader review";
 pub(crate) const REVIEW_HINT: &str = "Read the diff with job_review_diff or roomia merge review.";
+/// Why anyone but the user is refused an approval with `[merge] approver = "user"`.
+const USER_ONLY: &str = "this room lets only the user approve a job before it lands \
+    ([merge] approver = \"user\"). Ask the user to approve it in the Jobs tab of the Roomia app, \
+    or with roomia merge review and roomia merge approve in their own terminal";
 
 #[derive(Clone, Deserialize, Serialize)]
 struct ReviewRequest {
@@ -502,6 +511,12 @@ pub(crate) struct Job {
     fresh_session: Option<FreshSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reviews: Vec<ReviewRequest>,
+    /// Who reviewed the job's work, the leader and the user each with their own mark.
+    #[serde(default, skip_serializing_if = "reviewed::Marks::is_empty")]
+    marks: reviewed::Marks,
+    /// The receipt of the diff last shown for a job that is not waiting for review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shown: Option<reviewed::ShownDiff>,
     /// The merge queue's serialized outcome (see `Jobs::record_merge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge: Option<Value>,
@@ -1022,6 +1037,8 @@ impl Job {
             continues: config.sessions.continuation != Continue::Latest(false),
             fresh_session: None,
             reviews: Vec::new(),
+            marks: Default::default(),
+            shown: None,
             merge: None,
             merge_started: None,
             merge_seconds: None,
@@ -3768,6 +3785,8 @@ impl Jobs {
             continues: false,
             fresh_session: None,
             reviews: Vec::new(),
+            marks: Default::default(),
+            shown: None,
             merge: None,
             merge_started: None,
             merge_seconds: None,
@@ -6834,7 +6853,13 @@ impl Jobs {
             job.label()
         );
         if job.status != Status::Review {
-            job.review_reason = Some(reason);
+            let room = self.0.parent().context("missing room")?;
+            let user_only = RoomPolicy::load(room)?.merge.approver == Approver::User;
+            job.review_reason = Some(if user_only {
+                format!("{reason}; only the user can approve it")
+            } else {
+                reason
+            });
             self.open_review(&mut job, pending, base)?;
         }
         Ok(true)
@@ -6868,6 +6893,7 @@ impl Jobs {
             receipt: None,
             verdict: None,
         });
+        job.marks.keep(&pending.head);
         job.status = Status::Review;
         job.stages.record_waiting_for_review(now);
         // A review waits for the leader, who may send it back: it holds its chair if it can.
@@ -6917,7 +6943,7 @@ impl Jobs {
         Ok(result)
     }
 
-    /// Records the approval for a merge this process runs.
+    /// Records the leader's approval for a merge this process runs.
     pub(crate) fn approve_review(
         &self,
         room: &Room,
@@ -6925,9 +6951,21 @@ impl Jobs {
         receipt: &str,
         reason: &str,
     ) -> Result<(String, PendingMerge, String)> {
+        self.approve_review_by(room, Reviewer::Leader, selector, receipt, reason)
+    }
+
+    /// As [`Jobs::approve_review`], for the party `by`.
+    pub(crate) fn approve_review_by(
+        &self,
+        room: &Room,
+        by: Reviewer,
+        selector: &str,
+        receipt: &str,
+        reason: &str,
+    ) -> Result<(String, PendingMerge, String)> {
         let _lock = self.lock()?;
         let (job, pending, diff) =
-            self.record_approval(room, selector, receipt, reason, |job, pending| {
+            self.record_approval(room, by, selector, receipt, reason, |job, pending| {
                 job.pid = process::id();
                 job.leader_call = Some(this_process());
                 let review = job.reviews.last().context("missing review request")?;
@@ -6936,8 +6974,8 @@ impl Jobs {
         Ok((job.id, pending, diff))
     }
 
-    /// Records the approval and leaves the merge to a detached runner (#326). Returns the job's
-    /// state without waiting for the queue or the tests.
+    /// Records the leader's approval and leaves the merge to a detached runner (#326). Returns
+    /// the job's state without waiting for the queue or the tests.
     pub fn hand_off_approval(
         &self,
         room: &Room,
@@ -6945,12 +6983,26 @@ impl Jobs {
         receipt: &str,
         reason: &str,
     ) -> Result<Value> {
+        self.hand_off_approval_by(room, Reviewer::Leader, selector, receipt, reason, None)
+    }
+
+    /// As [`Jobs::hand_off_approval`], for the party `by`. A caller that is not roomia itself
+    /// (the app) names the `roomia` program to run as `program`.
+    pub fn hand_off_approval_by(
+        &self,
+        room: &Room,
+        by: Reviewer,
+        selector: &str,
+        receipt: &str,
+        reason: &str,
+        program: Option<&Path>,
+    ) -> Result<Value> {
         let _lock = self.lock()?;
         // Dropped before the jobs lock on any error, so an unrecorded runner never starts work.
         let mut runner = None;
         let (job, pending, ()) =
-            self.record_approval(room, selector, receipt, reason, |job, _| {
-                let spawned = self.spawn_review_runner(room, &job.id)?;
+            self.record_approval(room, by, selector, receipt, reason, |job, _| {
+                let spawned = self.spawn_review_runner(room, &job.id, program)?;
                 job.pid = runner.insert(spawned).id();
                 // Nobody waits for this merge, so its end must reach the leader as a notice.
                 job.background = Some(true);
@@ -6975,11 +7027,17 @@ impl Jobs {
     fn record_approval<T>(
         &self,
         room: &Room,
+        by: Reviewer,
         selector: &str,
         receipt: &str,
         reason: &str,
         assign: impl FnOnce(&mut Job, &PendingMerge) -> Result<T>,
     ) -> Result<(Job, PendingMerge, T)> {
+        ensure!(
+            by == Reviewer::User
+                || RoomPolicy::load(room.path())?.merge.approver != Approver::User,
+            USER_ONLY
+        );
         let verdict = review_verdict(ReviewAction::Approved, reason)?;
         let mut job = self.review_job(selector)?;
         let (pending, changed) = self.review_checkout(room, &mut job)?;
@@ -6992,6 +7050,8 @@ impl Jobs {
         let approved_at = verdict.at;
         review.receipt = None;
         review.verdict = Some(verdict);
+        // An approval is a review of the diff whose receipt it gave.
+        job.marks.set(by, &review.commit, approved_at);
         let now = Utc::now();
         if let Some(finished) = job.finished.take() {
             job.started += (now - finished).max(chrono::Duration::zero());
@@ -7011,8 +7071,13 @@ impl Jobs {
 
     /// Starts `job-run` for a recorded review decision. The caller holds the jobs lock, which
     /// the runner needs before it can read the record, and saves the runner's PID there.
-    fn spawn_review_runner(&self, room: &Room, id: &str) -> Result<SpawnedRunner> {
-        let current = env::current_exe().ok();
+    fn spawn_review_runner(
+        &self,
+        room: &Room,
+        id: &str,
+        program: Option<&Path>,
+    ) -> Result<SpawnedRunner> {
+        let current = program.map(Path::to_owned).or_else(|| env::current_exe().ok());
         let runner = runner_path(current.as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, true)?;
@@ -7101,6 +7166,9 @@ impl Jobs {
             let review = job.reviews.last_mut().context("missing review request")?;
             review.receipt = None;
             review.verdict = Some(verdict);
+            // The agent works again: what was reviewed is not what comes back.
+            job.marks = Default::default();
+            job.shown = None;
             job.status = Status::Running;
             // As when a queued revision is seated: the wait for this chair is not runtime.
             job.started = Utc::now();
@@ -7136,6 +7204,7 @@ impl Jobs {
         room: &Room,
         selector: &str,
         note: &str,
+        program: Option<&Path>,
     ) -> Result<Value> {
         let mut verdict = review_verdict(ReviewAction::SentBack, note)?;
         let _lock = self.lock()?;
@@ -7149,6 +7218,8 @@ impl Jobs {
         let review = job.reviews.last_mut().context("missing review request")?;
         review.receipt = None;
         review.verdict = Some(verdict);
+        job.marks = Default::default();
+        job.shown = None;
         job.status = if chair.is_some() {
             Status::Running
         } else {
@@ -7165,7 +7236,7 @@ impl Jobs {
         // Nobody waits for this run, so its end must reach the leader as a notice.
         job.background = Some(true);
         job.leader_call = None;
-        let runner = self.spawn_review_runner(room, &job.id)?;
+        let runner = self.spawn_review_runner(room, &job.id, program)?;
         job.pid = runner.id();
         job.birth = process_birth(job.pid);
         self.save(&job)?;
@@ -7966,6 +8037,10 @@ impl Jobs {
         }
         if let Some(review) = job.reviews.last() {
             view["review"] = json!({"commit": review.commit, "verdict": review.verdict});
+        }
+        let tags = job.review_tags();
+        if !tags.is_empty() {
+            view["reviewed"] = json!(tags);
         }
         if job.status == Status::Review
             && let Some(reason) = &job.review_reason

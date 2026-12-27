@@ -52,6 +52,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # default_senior = "shared"  # lock for senior jobs when worktrees are off
 # worktrees = true  # each writing job gets its own Git checkout; false shares this one under locks
 # [merge]
+# approver = "any"  # user: only the user can approve a job that waits for review
 # on_conflict = "ask_leader"  # park, resume the job's session (same_agent), or call resolver_agent (resolver) once
 # resolver_agent = ""  # required when on_conflict = "resolver"
 # test_timeout = "10m"  # per command

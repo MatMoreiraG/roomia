@@ -4,18 +4,20 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
+    ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
 use chrono::{DateTime, Local, Utc};
 use roomia_core::{
-    jobs::{Status, elapsed},
+    jobs::{NoDiff, ReviewState, ReviewTags, Status, elapsed},
     models::display_name,
     view::{JobView, QuotaAttemptView, UsageChange},
 };
 
-use super::room::JobState;
+use super::{line_input::LineInput, room::JobState};
 use crate::theme::{Color, Theme};
 
 mod words {
@@ -99,6 +101,180 @@ mod words {
     pub fn quota_no_reading() -> &'static str {
         t("jobs_state.quota_no_reading", "no reading")
     }
+    pub fn tag_leader_reviewed() -> &'static str {
+        t("jobs_state.tag_leader_reviewed", "leader reviewed")
+    }
+    pub fn tag_user_reviewed() -> &'static str {
+        t("jobs_state.tag_user_reviewed", "user reviewed")
+    }
+    pub fn tag_not_reviewed() -> &'static str {
+        t("jobs_state.tag_not_reviewed", "not reviewed")
+    }
+    pub fn no_diff_running() -> &'static str {
+        t(
+            "jobs_state.no_diff_running",
+            "No diff yet: the job is still running.",
+        )
+    }
+    pub fn no_diff_unchanged() -> &'static str {
+        t(
+            "jobs_state.no_diff_unchanged",
+            "No diff: the job changed no files.",
+        )
+    }
+    pub fn no_diff_not_kept() -> &'static str {
+        t(
+            "jobs_state.no_diff_not_kept",
+            "No diff: roomia kept none for this job.",
+        )
+    }
+}
+
+/// The colour role of a review tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagKind {
+    Leader,
+    User,
+    NotReviewed,
+}
+
+impl TagKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Leader => words::tag_leader_reviewed(),
+            Self::User => words::tag_user_reviewed(),
+            Self::NotReviewed => words::tag_not_reviewed(),
+        }
+    }
+
+    pub fn color(self, theme: &Theme) -> Color {
+        let c = &theme.colors;
+        match self {
+            Self::Leader => c.accent_3,
+            Self::User => c.good,
+            Self::NotReviewed => c.warn,
+        }
+    }
+
+    /// The tags to draw, the leader's before the user's.
+    pub fn list(tags: ReviewTags) -> impl Iterator<Item = Self> {
+        [
+            (tags.leader, Self::Leader),
+            (tags.user, Self::User),
+            (tags.not_reviewed, Self::NotReviewed),
+        ]
+        .into_iter()
+        .filter_map(|(on, tag)| on.then_some(tag))
+    }
+}
+
+/// Why "Open diff" is disabled.
+pub fn no_diff_reason(why: NoDiff) -> &'static str {
+    match why {
+        NoDiff::StillRunning => words::no_diff_running(),
+        NoDiff::NothingChanged => words::no_diff_unchanged(),
+        NoDiff::NotKept => words::no_diff_not_kept(),
+    }
+}
+
+/// The longest line drawn, in characters: a minified file would stall the text layout.
+const DIFF_LINE_CHARS: usize = 4_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// A file header line.
+    File,
+    Hunk,
+    Added,
+    Removed,
+    Plain,
+}
+
+/// A diff split into lines once, off the UI thread, so that only visible rows cost anything.
+#[derive(Debug, PartialEq)]
+pub struct DiffDoc {
+    pub commit: String,
+    /// What Mark as reviewed and Approve hand back to core.
+    pub receipt: String,
+    text: String,
+    lines: Vec<(Range<usize>, LineKind)>,
+    /// The longest line's position, which sets the width the list scrolls sideways.
+    pub longest: usize,
+}
+
+impl DiffDoc {
+    pub fn new(commit: String, receipt: String, text: String) -> Self {
+        let mut lines = Vec::new();
+        let (mut start, mut in_hunk) = (0, false);
+        let (mut longest, mut longest_len) = (0, 0);
+        for raw in text.split_inclusive('\n') {
+            let line = raw.trim_end_matches(['\n', '\r']);
+            let kind = if line.starts_with("diff --git ") {
+                in_hunk = false;
+                LineKind::File
+            } else if line.starts_with("@@") {
+                in_hunk = true;
+                LineKind::Hunk
+            } else if !in_hunk {
+                LineKind::File
+            } else if line.starts_with('+') {
+                LineKind::Added
+            } else if line.starts_with('-') {
+                LineKind::Removed
+            } else {
+                LineKind::Plain
+            };
+            if line.len() > longest_len {
+                (longest, longest_len) = (lines.len(), line.len());
+            }
+            lines.push((start..start + line.len(), kind));
+            start += raw.len();
+        }
+        Self {
+            commit,
+            receipt,
+            text,
+            lines,
+            longest,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Line `ix` as drawn: tabs widened, and cut past [`DIFF_LINE_CHARS`].
+    pub fn line(&self, ix: usize) -> Option<(String, LineKind)> {
+        let (range, kind) = self.lines.get(ix)?;
+        let line = &self.text[range.clone()];
+        let mut shown = match line.char_indices().nth(DIFF_LINE_CHARS) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line.to_owned(),
+        };
+        if shown.contains('\t') {
+            shown = shown.replace('\t', "    ");
+        }
+        Some((shown, *kind))
+    }
+}
+
+/// The diff view over the history list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DiffLoad {
+    Loading,
+    Ready(Arc<DiffDoc>),
+    Failed(String),
+}
+
+/// A diff that was on screen, and the job's status then.
+#[derive(Debug)]
+struct Shown {
+    receipt: String,
+    status: Option<Status>,
 }
 
 /// Where a job's work is, when the status word does not say it (#350).
@@ -156,6 +332,8 @@ pub struct JobRow {
     pub phase: Option<String>,
     /// Set by `job_read::history` from the job record.
     pub stage: Option<Stage>,
+    /// Set like `stage`: the review tags and whether there is a diff to open.
+    pub review: Option<ReviewState>,
 }
 
 impl JobRow {
@@ -172,7 +350,12 @@ impl JobRow {
             merge_started: job.merge_started,
             phase: job.phase.clone(),
             stage: None,
+            review: None,
         }
+    }
+
+    pub fn tags(&self) -> ReviewTags {
+        self.review.map(|review| review.tags).unwrap_or_default()
     }
 
     pub fn seconds(&self, now: DateTime<Utc>) -> i64 {
@@ -390,9 +573,16 @@ pub struct JobsTab {
     rows: Option<Result<Vec<JobRow>, String>>,
     open: Option<String>,
     details: HashMap<String, Loaded>,
-    /// A cancel (Jobs panel or chair X) or a chair dismiss in progress, by job id.
+    /// A cancel (Jobs panel or chair X), a chair dismiss or a review command in progress, by
+    /// job id.
     pub running: Option<String>,
     command_error: Option<(String, String, Instant)>,
+    /// The job whose diff covers the list, with what was read of it.
+    diff: Option<(String, DiffLoad)>,
+    /// The diffs that were on screen, by job id: the receipt rule.
+    shown: HashMap<String, Shown>,
+    /// The reason or note typed for approve, send back and reject, for the open job.
+    pub note: LineInput,
 }
 
 impl JobsTab {
@@ -429,7 +619,66 @@ impl JobsTab {
             return false;
         }
         self.rows = Some(rows);
+        // A job that moved on (sent back, landed) needs its diff shown again.
+        let mut shown = std::mem::take(&mut self.shown);
+        shown.retain(|id, shown| shown.status == self.status_of(id));
+        self.shown = shown;
         true
+    }
+
+    fn status_of(&self, id: &str) -> Option<Status> {
+        self.row_list()
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.status)
+    }
+
+    /// "Open diff" on the open job. Returns its id to read.
+    pub fn open_diff(&mut self) -> Option<String> {
+        let id = self.open.clone()?;
+        self.diff = Some((id.clone(), DiffLoad::Loading));
+        Some(id)
+    }
+
+    /// The open job's diff view, while it is up.
+    pub fn diff(&self) -> Option<&DiffLoad> {
+        match &self.diff {
+            Some((id, load)) if self.open.as_deref() == Some(id.as_str()) => Some(load),
+            _ => None,
+        }
+    }
+
+    /// Applies a diff read. One for another room, job or a closed view is dropped, so its
+    /// receipt counts for nothing: nobody saw it.
+    pub fn set_diff(&mut self, room: &Path, id: &str, doc: Result<DiffDoc, String>) -> bool {
+        if self.room.as_deref() != Some(room)
+            || self.diff.as_ref().is_none_or(|(open, _)| open != id)
+        {
+            return false;
+        }
+        let load = match doc {
+            Ok(doc) => {
+                let shown = Shown {
+                    receipt: doc.receipt.clone(),
+                    status: self.status_of(id),
+                };
+                self.shown.insert(id.to_owned(), shown);
+                DiffLoad::Ready(Arc::new(doc))
+            }
+            Err(error) => DiffLoad::Failed(error),
+        };
+        self.diff = Some((id.to_owned(), load));
+        true
+    }
+
+    /// Back to the list. Returns whether the diff view was up.
+    pub fn close_diff(&mut self) -> bool {
+        self.diff.take().is_some()
+    }
+
+    /// The receipt of the diff of `id` that was on screen.
+    pub fn receipt(&self, id: &str) -> Option<&str> {
+        self.shown.get(id).map(|shown| shown.receipt.as_str())
     }
 
     pub fn open(&self) -> Option<&str> {
@@ -439,6 +688,8 @@ impl JobsTab {
     /// A click on a row: opens its panel, or closes it when it is already open. Returns the id
     /// to load when the panel needs a read.
     pub fn toggle(&mut self, id: &str) -> Option<String> {
+        self.diff = None;
+        self.note = LineInput::default();
         if self.open.as_deref() == Some(id) {
             self.open = None;
             return None;
@@ -453,6 +704,8 @@ impl JobsTab {
 
     pub fn close(&mut self) {
         self.open = None;
+        self.diff = None;
+        self.note = LineInput::default();
     }
 
     /// The open job's id when its detail is missing or older than its row (a running job that
@@ -849,6 +1102,50 @@ mod tests {
         tab.show_room(Path::new("/b"));
         assert!(tab.rows().is_none());
         assert!(tab.detail("a1").is_none());
+    }
+
+    #[test]
+    fn a_receipt_counts_only_for_a_diff_on_screen_and_until_the_job_moves_on() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        let waiting = JobRow::from_view(&view("a1", Status::Review, None));
+        tab.set_rows(room, rows(vec![waiting.clone()]));
+        tab.toggle("a1");
+        let doc = || {
+            Ok(DiffDoc::new(
+                "c1".into(),
+                "r1".into(),
+                "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-\told\n+new\n".into(),
+            ))
+        };
+
+        // A read that ends after the view closed gives nothing.
+        assert_eq!(tab.open_diff().as_deref(), Some("a1"));
+        assert!(tab.close_diff());
+        assert!(!tab.set_diff(room, "a1", doc()));
+        assert_eq!(tab.receipt("a1"), None);
+
+        tab.open_diff();
+        assert!(tab.set_diff(room, "a1", doc()));
+        assert_eq!(tab.receipt("a1"), Some("r1"));
+        let Some(DiffLoad::Ready(diff)) = tab.diff() else {
+            panic!("no diff");
+        };
+        let kinds: Vec<_> = (0..diff.len())
+            .filter_map(|ix| diff.line(ix))
+            .map(|(_, kind)| kind)
+            .collect();
+        use LineKind::{Added, File, Hunk, Removed};
+        assert_eq!(kinds, [File, File, File, Hunk, Removed, Added]);
+        assert_eq!(diff.line(4).unwrap().0, "-    old");
+
+        let running = JobRow {
+            status: Status::Running,
+            ..waiting
+        };
+        tab.set_rows(room, rows(vec![running]));
+        assert_eq!(tab.receipt("a1"), None);
     }
 
     #[test]

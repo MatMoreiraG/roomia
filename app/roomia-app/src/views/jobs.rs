@@ -1,15 +1,21 @@
-//! The Jobs tab: the selected room's job history, newest first, and a side panel for one job.
-//! Rows and details come from `state::job_read` on background threads; this file only draws.
+//! The Jobs tab: the selected room's job history, newest first, and a side panel for one job. It
+//! is also the review screen: "Open diff" puts the panel on the left and the job's diff on the
+//! right. Rows, details and diffs come from `state::job_read` on background threads; this file
+//! only draws.
 
 use std::{ops::Range, path::Path, time::Instant};
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight, IntoElement, ParentElement,
-    SharedString, Styled, Window, div, prelude::*, px, uniform_list,
+    AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight, IntoElement, KeyDownEvent,
+    ListHorizontalSizingBehavior, MouseButton, ParentElement, SharedString, Styled,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 
-use roomia_core::{jobs::Status, models::display_name};
+use roomia_core::{
+    jobs::{ReviewState, Status},
+    models::display_name,
+};
 
 use super::{
     RoomiaApp, Tab,
@@ -17,16 +23,17 @@ use super::{
 };
 use crate::state::{
     Details,
-    job_read::{self, JobCommand},
+    job_read::{self, JobCommand, ReviewCommand},
     jobs::{
-        Dot, JobDetail, Loaded, Stage, against_estimate, cancellable, deviation_summary, duration,
-        local_time, quota_line, result_label,
+        DiffLoad, Dot, JobDetail, LineKind, Loaded, Stage, TagKind, against_estimate, cancellable,
+        deviation_summary, duration, local_time, no_diff_reason, quota_line, result_label,
     },
+    line_input::{self, LineInput, Outcome},
     merge::{Diff, MergeEntry, QueueState, kind_color},
     open_external::{self, ProcessSpawner},
     settings::secs,
 };
-use crate::theme::Side;
+use crate::theme::{Side, Theme};
 
 /// Most lines shown for a job's task or reply in the detail panel before linking to the chat.
 const PREVIEW_LINES: usize = 3;
@@ -65,8 +72,36 @@ fn preview_text(
     (joined, cut)
 }
 
+/// A review tag, in the list and in the panel.
+fn tag_chip(theme: &Theme, tag: TagKind) -> Div {
+    let color = tag.color(theme);
+    div()
+        .flex_none()
+        .px(px(theme.sizes.tiny))
+        .rounded(px(theme.radii.row))
+        .bg(hsla(color.alpha(theme.opacity.pill_soft)))
+        .text_size(px(theme.sizes.text_small))
+        .text_color(hsla(color))
+        .child(tag.label())
+}
+
+/// A button of the review actions, faint when it cannot be used.
+fn review_button(
+    theme: &Theme,
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+) -> gpui::Stateful<Div> {
+    button(theme, id, label, false).when(!enabled, |el| {
+        el.text_color(hsla(theme.colors.faint)).cursor_default()
+    })
+}
+
 impl RoomiaApp {
-    pub(super) fn jobs_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn jobs_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.jobs.diff().is_some() {
+            return self.jobs_diff_view(window, cx);
+        }
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -128,7 +163,7 @@ impl RoomiaApp {
             .flex_col()
             .child(head)
             .child(body);
-        let panel = self.job_panel(cx);
+        let panel = self.job_panel(window, cx);
         div()
             .flex_1()
             .min_h_0()
@@ -138,6 +173,155 @@ impl RoomiaApp {
                 Side::Right => el.child(list).children(panel),
                 Side::Left => el.children(panel).child(list),
             })
+            .into_any_element()
+    }
+
+    /// The open job's report on the left, in place of the list, and its diff on the right.
+    fn jobs_diff_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let panel = self.job_panel(window, cx);
+        let diff = self.job_diff_pane(cx);
+        div()
+            .track_focus(&self.jobs_diff_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_job_diff(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .bg(hsla(theme.backdrop(theme.colors.base)))
+            .children(panel)
+            .child(diff)
+            .into_any_element()
+    }
+
+    fn job_diff_pane(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let load = self.jobs.diff();
+        let commit = match load {
+            Some(DiffLoad::Ready(doc)) => Some(doc.commit.chars().take(12).collect::<String>()),
+            _ => None,
+        };
+        let head = div()
+            .h(px(s.pane_head_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.pad_small))
+            .px(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .child(
+                div()
+                    .id("job-diff-back")
+                    .flex_none()
+                    .px(px(s.pad_small))
+                    .rounded(px(theme.radii.button))
+                    .cursor_pointer()
+                    .text_size(px(s.text_label))
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .child("←")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_job_diff(cx))),
+            )
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(text::diff_title()),
+            )
+            .when_some(commit, |el, commit| {
+                el.child(
+                    div()
+                        .font(self.fonts.mono.clone())
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(commit),
+                )
+            });
+        let message = |text: SharedString, color| {
+            div()
+                .px(px(s.pad))
+                .py(px(s.pad_small))
+                .text_size(px(s.text_label))
+                .text_color(hsla(color))
+                .child(text)
+                .into_any_element()
+        };
+        let body = match load {
+            Some(DiffLoad::Failed(error)) => message(error.clone().into(), c.bad),
+            Some(DiffLoad::Ready(doc)) if doc.is_empty() => {
+                message(text::empty_diff().into(), c.faint)
+            }
+            // Only the rows on screen are built.
+            Some(DiffLoad::Ready(doc)) => uniform_list(
+                "job-diff",
+                doc.len(),
+                cx.processor(|this, range: Range<usize>, _window: &mut Window, _| {
+                    this.job_diff_rows(range)
+                }),
+            )
+            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+            .with_width_from_item(Some(doc.longest))
+            .track_scroll(&self.jobs_diff_scroll)
+            .flex_1()
+            .min_h_0()
+            .into_any_element(),
+            _ => message(text::reading_diff().into(), c.faint),
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(head)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .py(px(s.tiny))
+                    .font(self.fonts.mono.clone())
+                    .text_size(px(s.text_small))
+                    .line_height(px(s.text_small * 1.5))
+                    .child(body),
+            )
+    }
+
+    fn job_diff_rows(&self, range: Range<usize>) -> Vec<AnyElement> {
+        let Some(DiffLoad::Ready(doc)) = self.jobs.diff() else {
+            return Vec::new();
+        };
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        range
+            .filter_map(|ix| doc.line(ix))
+            .map(|(line, kind)| {
+                let color = match kind {
+                    LineKind::File => c.text,
+                    LineKind::Hunk => c.accent_2,
+                    LineKind::Added => c.diff_added,
+                    LineKind::Removed => c.diff_removed,
+                    LineKind::Plain => c.muted,
+                };
+                div()
+                    .h(px(s.text_small * 1.5))
+                    .px(px(s.pad))
+                    .whitespace_nowrap()
+                    .text_color(hsla(color))
+                    .when(kind == LineKind::File, |el| {
+                        el.font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(if line.is_empty() { " ".to_owned() } else { line })
+                    .into_any_element()
+            })
+            .collect()
     }
 
     fn job_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -237,6 +421,7 @@ impl RoomiaApp {
                             .text_ellipsis()
                             .child(row.title.clone()),
                     )
+                    .children(TagKind::list(row.tags()).map(|tag| tag_chip(&theme, tag)))
                     .when(
                         row.landed_outside || self.outside_entry(&id).is_some(),
                         |el| {
@@ -255,9 +440,15 @@ impl RoomiaApp {
             .collect()
     }
 
-    fn job_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn job_panel(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.jobs.open()?.to_owned();
         let theme = self.theme.clone();
+        // Beside its diff the report is on the left, where the list was.
+        let side = if self.jobs.diff().is_some() {
+            Side::Left
+        } else {
+            theme.layout.jobs_panel
+        };
         let s = &theme.sizes;
         let c = &theme.colors;
         let detail = match self.jobs.detail(&id) {
@@ -323,6 +514,7 @@ impl RoomiaApp {
             .child(
                 self.icon_button("close-job", Icon::Close, cx)
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_job_diff(cx);
                         this.jobs.close();
                         cx.notify();
                     })),
@@ -344,9 +536,13 @@ impl RoomiaApp {
                     .text_color(hsla(c.bad))
                     .child(error.clone()),
             ),
-            Some(Loaded::Ready(detail)) => {
-                self.job_detail(body, detail, status.unwrap_or(detail.job.status), cx)
-            }
+            Some(Loaded::Ready(detail)) => self.job_detail(
+                body,
+                detail,
+                status.unwrap_or(detail.job.status),
+                window,
+                cx,
+            ),
         };
         Some(
             div()
@@ -356,7 +552,7 @@ impl RoomiaApp {
                 .flex()
                 .flex_col()
                 .bg(hsla(theme.backdrop(c.sidebar)))
-                .map(|el| match theme.layout.jobs_panel {
+                .map(|el| match side {
                     Side::Right => el.border_l_1(),
                     Side::Left => el.border_r_1(),
                 })
@@ -372,6 +568,7 @@ impl RoomiaApp {
         body: gpui::Stateful<Div>,
         detail: &JobDetail,
         status: roomia_core::jobs::Status,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let theme = self.theme.clone();
@@ -478,6 +675,12 @@ impl RoomiaApp {
             );
         }
 
+        let review = self
+            .jobs
+            .row_list()
+            .iter()
+            .find(|row| row.id == id)
+            .and_then(|row| row.review);
         let merge_entry = self.merge_entry(&id);
         // The note and its colour: a bypass warns, a hand landing is muted.
         let merge_note = job
@@ -544,13 +747,9 @@ impl RoomiaApp {
                 against_estimate(seconds, job.estimate_minutes),
             ))
             .child(actions)
-            .when_some(merge_note, |el, (note, color)| {
-                el.child(section(text::section_merge()))
-                    .child(text(note).text_color(hsla(color)))
-            })
-            .when_some(diff, |el, diff| {
-                el.child(section(text::section_changes()))
-                    .child(self.job_changed_files(diff, cx))
+            .when_some(review, |el, review| {
+                el.child(section(text::section_review()))
+                    .child(self.job_review(&id, status, review, window, cx))
             })
             .when_some(self.jobs.command_error(&id, now), |el, error| {
                 el.child(
@@ -559,6 +758,14 @@ impl RoomiaApp {
                         .text_color(hsla(c.bad))
                         .child(error.to_owned()),
                 )
+            })
+            .when_some(merge_note, |el, (note, color)| {
+                el.child(section(text::section_merge()))
+                    .child(text(note).text_color(hsla(color)))
+            })
+            .when_some(diff, |el, diff| {
+                el.child(section(text::section_changes()))
+                    .child(self.job_changed_files(diff, cx))
             })
             .when_some(error, |el, error| {
                 el.child(section(text::section_error()))
@@ -598,6 +805,248 @@ impl RoomiaApp {
                 el.child(section(text::section_reply()))
                     .child(note(&theme, text::no_reply()))
             })
+    }
+
+    /// The review actions of the open job: its tags, Open diff, Mark as reviewed and, for a job
+    /// that waits for review, approve, send back and reject.
+    fn job_review(
+        &self,
+        id: &str,
+        status: Status,
+        review: ReviewState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let idle = self.jobs.running.is_none();
+        // Present only once the diff was on screen: the receipt rule.
+        let receipt = self.jobs.receipt(id).map(ToOwned::to_owned);
+        let hint = |text: &'static str| {
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child(text)
+        };
+        let row = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(s.small))
+        };
+
+        let can_open = review.no_diff.is_none();
+        let open = review_button(&theme, "job-open-diff", text::open_diff(), can_open)
+            .when(can_open, |el| {
+                el.on_click(cx.listener(|this, _, window, cx| this.open_job_diff(window, cx)))
+            });
+        let mark = receipt
+            .clone()
+            .filter(|_| idle && can_open && !review.tags.user)
+            .map(|receipt| ReviewCommand::Mark { receipt });
+        let mark = self.command_button(id, "job-mark-reviewed", text::mark_reviewed(), mark, cx);
+        let why = review.no_diff.map(no_diff_reason).or_else(|| {
+            if review.tags.user {
+                Some(text::user_marked())
+            } else {
+                receipt.is_none().then(text::open_first)
+            }
+        });
+
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .when(!review.tags.is_empty(), |el| {
+                el.child(
+                    row().children(TagKind::list(review.tags).map(|tag| tag_chip(&theme, tag))),
+                )
+            })
+            .child(row().child(open).child(mark))
+            .when_some(why, |el, why| el.child(hint(why)));
+        if status != Status::Review {
+            return block;
+        }
+
+        let typed = self.jobs.note.text().trim().to_owned();
+        let typed = (!typed.is_empty()).then_some(typed);
+        let why = if typed.is_none() {
+            Some(text::need_note())
+        } else {
+            receipt.is_none().then(text::open_first)
+        };
+        let approve = receipt
+            .zip(typed.clone())
+            .filter(|_| idle)
+            .map(|(receipt, reason)| ReviewCommand::Approve { receipt, reason });
+        let send_back = typed
+            .clone()
+            .filter(|_| idle)
+            .map(|note| ReviewCommand::SendBack { note });
+        let reject = typed
+            .filter(|_| idle)
+            .map(|reason| ReviewCommand::Reject { reason });
+
+        let focused = self.jobs_note_focus.is_focused(window);
+        let (before, after) = self.jobs.note.split();
+        let empty = before.is_empty() && after.is_empty();
+        let shown = match (focused, empty) {
+            (true, _) => format!("{before}▏{after}"),
+            (false, true) => text::note_placeholder().to_owned(),
+            (false, false) => format!("{before}{after}"),
+        };
+        let input = div()
+            .id("job-review-note")
+            .track_focus(&self.jobs_note_focus)
+            .min_h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .py(px(s.tiny))
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(if focused { c.accent } else { c.line }))
+            .cursor_text()
+            .text_size(px(s.text_small))
+            .text_color(hsla(if empty && !focused { c.faint } else { c.text }))
+            .child(shown)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.jobs_note_focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(
+                cx.listener(|this, event: &KeyDownEvent, _, cx| this.jobs_note_key(event, cx)),
+            );
+
+        block = block.child(input).child(
+            row()
+                .child(self.command_button(id, "job-approve", text::approve(), approve, cx))
+                .child(self.command_button(id, "job-send-back", text::send_back(), send_back, cx))
+                .child(self.command_button(id, "job-reject", text::reject(), reject, cx)),
+        );
+        block.when_some(why, |el, why| el.child(hint(why)))
+    }
+
+    /// A button that runs `command` on job `id`; without one it is drawn disabled.
+    fn command_button(
+        &self,
+        id: &str,
+        button_id: &'static str,
+        label: &'static str,
+        command: Option<ReviewCommand>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let el = review_button(&self.theme, button_id, label, command.is_some());
+        let Some(command) = command else {
+            return el;
+        };
+        let id = id.to_owned();
+        el.on_click(cx.listener(move |this, _, _, cx| this.review_job(&id, command.clone(), cx)))
+    }
+
+    fn jobs_note_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        // Shortcuts pass, and so does the Escape that closes the diff around the panel.
+        if stroke.modifiers.control
+            || stroke.modifiers.platform
+            || (stroke.key == "escape" && self.jobs.diff().is_some())
+        {
+            return;
+        }
+        let typed = line_input::typed(
+            stroke.key_char.as_deref(),
+            stroke.modifiers.control,
+            stroke.modifiers.platform,
+        );
+        match self.jobs.note.key(&stroke.key, typed) {
+            Outcome::Edited | Outcome::Submit => {}
+            Outcome::Cancel => {
+                self.jobs.note = LineInput::default();
+                self.focus_pending = true;
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Shows the open job's diff, read off the UI thread.
+    fn open_job_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let Some(id) = self.jobs.open_diff() else {
+            return;
+        };
+        self.jobs_diff_scroll = UniformListScrollHandle::new();
+        self.jobs_diff_focus.focus(window, cx);
+        cx.spawn(async move |this, cx| {
+            let (read_room, read_id) = (room.clone(), id.clone());
+            let doc = cx
+                .background_executor()
+                .spawn(async move { job_read::diff(&read_room, &read_id) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.jobs.set_diff(&room, &id, doc) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Back to the list, from the arrow or Escape.
+    fn close_job_diff(&mut self, cx: &mut Context<Self>) {
+        if self.jobs.close_diff() {
+            self.focus_pending = true;
+            cx.notify();
+        }
+    }
+
+    /// Runs a review command on the selected room off the UI thread, then reads the room and its
+    /// history again. A decision that core took closes the diff.
+    fn review_job(&mut self, id: &str, command: ReviewCommand, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let Some(id) = self.jobs.start_command(id) else {
+            return;
+        };
+        let binary = self.roomia.clone();
+        let visible_for = secs(self.settings.jobs.cancel_error_visible_s);
+        let decides = !matches!(command, ReviewCommand::Mark { .. });
+        cx.spawn(async move |this, cx| {
+            let (run_room, run_id) = (room.clone(), id.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { job_read::review(binary, &run_room, &run_id, command) })
+                .await;
+            let failed = result.is_err();
+            let alive = this.update(cx, |app, cx| {
+                app.jobs
+                    .finish_command(&id, result, Instant::now(), visible_for);
+                if !failed
+                    && decides
+                    && app.shell.selected() == Some(room.as_path())
+                    && app.jobs.open() == Some(id.as_str())
+                {
+                    app.jobs.note = LineInput::default();
+                    app.close_job_diff(cx);
+                }
+                app.read_jobs(cx);
+                app.read_selected_room(cx);
+                cx.notify();
+            });
+            if failed && alive.is_ok() {
+                cx.background_executor().timer(visible_for).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn merge_entry(&self, id: &str) -> Option<&MergeEntry> {
@@ -876,6 +1325,61 @@ mod text {
 
     pub fn section_reply() -> &'static str {
         t("jobs.section.reply", "Reply")
+    }
+
+    pub fn section_review() -> &'static str {
+        t("jobs.section.review", "Review")
+    }
+
+    pub fn open_diff() -> &'static str {
+        t("jobs.review.open_diff", "Open diff")
+    }
+
+    pub fn mark_reviewed() -> &'static str {
+        t("jobs.review.mark_reviewed", "Mark as reviewed")
+    }
+
+    pub fn approve() -> &'static str {
+        t("jobs.review.approve", "Approve")
+    }
+
+    pub fn send_back() -> &'static str {
+        t("jobs.review.send_back", "Send back")
+    }
+
+    pub fn reject() -> &'static str {
+        t("jobs.review.reject", "Reject")
+    }
+
+    pub fn user_marked() -> &'static str {
+        t("jobs.review.user_marked", "You marked this job reviewed.")
+    }
+
+    pub fn open_first() -> &'static str {
+        t("jobs.review.open_first", "Open the diff first.")
+    }
+
+    pub fn note_placeholder() -> &'static str {
+        t("jobs.review.note_placeholder", "Reason or note")
+    }
+
+    pub fn need_note() -> &'static str {
+        t(
+            "jobs.review.need_note",
+            "Approve, send back and reject need a reason or note.",
+        )
+    }
+
+    pub fn diff_title() -> &'static str {
+        t("jobs.diff.title", "Diff")
+    }
+
+    pub fn reading_diff() -> &'static str {
+        t("jobs.diff.reading", "Reading the diff...")
+    }
+
+    pub fn empty_diff() -> &'static str {
+        t("jobs.diff.empty", "The diff is empty.")
     }
 
     pub fn no_reply() -> &'static str {

@@ -694,10 +694,35 @@ impl FromStr for ReviewMode {
     }
 }
 
+/// `[merge] approver`: who may approve a job that waits for review before it lands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approver {
+    /// The leader or the user.
+    #[default]
+    Any,
+    /// Only the user.
+    User,
+}
+
+impl FromStr for Approver {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "any" => Ok(Self::Any),
+            "user" => Ok(Self::User),
+            _ => bail!("approver must be any or user"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePolicy {
     #[serde(default)]
     pub review: ReviewMode,
+    #[serde(default)]
+    pub approver: Approver,
     pub on_conflict: OnConflict,
     pub resolver_agent: String,
     pub test_timeout: Duration,
@@ -732,6 +757,7 @@ impl Default for MergePolicy {
     fn default() -> Self {
         Self {
             review: ReviewMode::default(),
+            approver: Approver::default(),
             on_conflict: OnConflict::AskLeader,
             resolver_agent: String::new(),
             test_timeout: Duration::from_secs(600),
@@ -752,6 +778,7 @@ impl MergePolicy {
     fn take(table: &mut toml::Table) -> Result<Self> {
         let mut policy = Self::default();
         policy.review = parsed(table, "review")?.unwrap_or(policy.review);
+        policy.approver = parsed(table, "approver")?.unwrap_or(policy.approver);
         policy.on_conflict = parsed(table, "on_conflict")?.unwrap_or(policy.on_conflict);
         policy.resolver_agent = field(table, "resolver_agent")?.unwrap_or(policy.resolver_agent);
         policy.test_timeout = duration(table, "test_timeout")?.unwrap_or(policy.test_timeout);

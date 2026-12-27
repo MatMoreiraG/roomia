@@ -1525,7 +1525,19 @@ pub fn send_back_for_review(room: &Room, selector: &str, note: &str) -> Result<V
 /// the job's state at once.
 pub fn hand_off_send_back(room: &Room, selector: &str, note: &str) -> Result<Value> {
     check_send_back_note(room, note)?;
-    Jobs::new(room).hand_off_revision(room, selector, note)
+    Jobs::new(room).hand_off_revision(room, selector, note, None)
+}
+
+/// [`hand_off_send_back`] for a caller that is not roomia itself (the app): `program` is the
+/// `roomia` to run.
+pub fn hand_off_send_back_by(
+    room: &Room,
+    selector: &str,
+    note: &str,
+    program: &Path,
+) -> Result<Value> {
+    check_send_back_note(room, note)?;
+    Jobs::new(room).hand_off_revision(room, selector, note, Some(program))
 }
 
 /// The runner's part of [`hand_off_send_back`].
