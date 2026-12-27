@@ -37,6 +37,7 @@ pub mod metrics;
 pub mod note;
 pub mod obsidian;
 mod outbox;
+pub mod parts;
 pub mod ranges;
 pub mod retrieve;
 mod route;
