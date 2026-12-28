@@ -5,6 +5,7 @@ pub mod card_settlement;
 pub mod catalog;
 mod collect;
 pub mod dispatch_incident;
+pub mod equipment_move;
 pub mod event_announcement;
 pub mod label_printer;
 pub mod loyalty_audit;
