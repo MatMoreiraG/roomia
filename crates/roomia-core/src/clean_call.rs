@@ -700,6 +700,7 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use roomia_platform::fs::FileLock as _;
         use std::path::PathBuf;
 
         #[test]
@@ -1056,7 +1057,7 @@ wait
                 "{ran:?}"
             );
             assert!(fixture.folder.join("ready").exists());
-            fs::File::open(fixture.folder.join("lock"))?.try_lock()?;
+            fs::File::open(fixture.folder.join("lock"))?.try_lock_file()?;
             Ok(())
         }
 
