@@ -473,6 +473,13 @@ pub fn unset_routing(room: &Path, setting: &str, seen: &Seen, by: &str) -> Resul
     edit_one(room, setting, None, seen, by)
 }
 
+/// Removes one room.toml setting so its reader's default applies.
+pub fn unset_room(room: &Path, setting: &str, seen: &Seen, by: &str) -> Result<Change> {
+    let (file, _) = target(setting)?;
+    ensure!(file == RoomFile::Room, "{setting} is not a room setting");
+    edit_one(room, setting, None, seen, by)
+}
+
 fn edit_one(
     room: &Path,
     setting: &str,
@@ -495,6 +502,15 @@ fn edit_one(
     let from = lookup(&current, &keys).cloned().or(legacy);
     if let Some(value) = &value {
         set_item(&mut document, &keys, edit_item(value)?)?;
+        if file == RoomFile::Routing
+            && keys.len() == 2
+            && keys[1] == "role"
+            && let Some(agent) = document
+                .get_mut(&keys[0])
+                .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            crate::roles::drop_legacy_role_keys(agent);
+        }
     } else {
         remove_item(&mut document, &keys);
     }
