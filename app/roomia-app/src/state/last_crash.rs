@@ -44,7 +44,8 @@ pub struct LastCrash {
     pub kind: Kind,
     /// One plain sentence about why the run ended; no paths and no personal names.
     pub cause: String,
-    /// The last events before the end, oldest first, at most [`EVENTS_SHOWN`].
+    /// The last events before the end that say something about it, in plain words, oldest first,
+    /// at most [`EVENTS_SHOWN`].
     pub events: Vec<String>,
 }
 
@@ -281,14 +282,42 @@ fn plain(text: &str) -> String {
     }
 }
 
-/// The last events of a report, oldest first, at most [`EVENTS_SHOWN`].
+/// The last events of a report that say something, oldest first, at most [`EVENTS_SHOWN`].
 fn last_events(text: &str) -> Vec<String> {
     let mut events = markdown_events(text);
     if events.is_empty() {
         events = json_events(text);
     }
+    let mut events: Vec<String> = events.iter().filter_map(|event| worded(event)).collect();
     let skip = events.len().saturating_sub(EVENTS_SHOWN);
     events.split_off(skip)
+}
+
+/// An event of `crash.rs` in words for a person; `None` for one that says nothing about a crash,
+/// such as focus or window size changes, and for any not listed here.
+fn worded(event: &str) -> Option<String> {
+    let text = match event {
+        "room reload" => "The room was reloaded",
+        "merge queue refresh" => "The merge queue was refreshed",
+        "job finished" => "A job finished",
+        "theme changed" | "theme and fonts changed" => "The theme changed",
+        "system wake" => "The computer woke from sleep",
+        "AC plugged in" => "The power cable was plugged in",
+        "AC unplugged" => "The power cable was unplugged",
+        _ if event.starts_with("display ") && event.ends_with(" added") => "A screen was connected",
+        _ if event.starts_with("display ") && event.ends_with(" removed") => {
+            "A screen was disconnected"
+        }
+        _ => {
+            let ms = event
+                .strip_prefix("frame stall ")?
+                .strip_suffix(" ms")?
+                .parse::<f64>()
+                .ok()?;
+            return Some(format!("The window froze for {:.0} s", ms / 1000.0));
+        }
+    };
+    Some(text.to_owned())
 }
 
 /// The `- +N ms: text` lines under a `## Last … events` heading.
@@ -407,10 +436,7 @@ mod tests {
         );
         assert!(!crash.cause.contains('/'), "{}", crash.cause);
         assert!(!crash.cause.contains("home"), "{}", crash.cause);
-        assert_eq!(
-            crash.events,
-            ["room reload", "window created", "job finished"]
-        );
+        assert_eq!(crash.events, ["The room was reloaded", "A job finished"]);
         assert_eq!(crash.when, parse_time("2026-12-13T10:00:00+00:00"));
     }
 
@@ -434,7 +460,7 @@ mod tests {
         let crash = dead(dir.path()).unwrap();
         assert_eq!(crash.kind, Kind::Hang);
         assert!(crash.cause.contains("45 s"), "{}", crash.cause);
-        assert_eq!(crash.events, ["start", "room reload", "window focus lost"]);
+        assert_eq!(crash.events, ["The room was reloaded"]);
         assert_eq!(crash.when, parse_time("2026-12-13T10:05:00+00:00"));
     }
 
@@ -476,7 +502,7 @@ mod tests {
         let crash = dead(dir.path()).unwrap();
         assert_eq!(crash.kind, Kind::Signal);
         assert!(crash.cause.contains("SIGSEGV"), "{}", crash.cause);
-        assert_eq!(crash.events, ["start", "room reload"]);
+        assert_eq!(crash.events, ["The room was reloaded"]);
     }
 
     #[test]
@@ -498,6 +524,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         marker(dir.path(), 4242);
         assert_eq!(read_with(dir.path(), |_| true), None);
+    }
+
+    #[test]
+    fn events_are_worded_and_window_noise_is_left_out() {
+        assert_eq!(worded("window focus lost"), None);
+        assert_eq!(worded("window resized to 800x600"), None);
+        assert_eq!(
+            worded("frame stall 2400 ms").as_deref(),
+            Some("The window froze for 2 s")
+        );
+        assert_eq!(
+            worded("display 3 removed").as_deref(),
+            Some("A screen was disconnected")
+        );
     }
 
     #[test]

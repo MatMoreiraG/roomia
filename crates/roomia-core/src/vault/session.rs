@@ -42,7 +42,8 @@
 //! job and its full reply (`jobs/<id>.md`):
 //!
 //! - the summary: the first sentence of Done (also one outside the parsed report), else
-//!   `Asked: ` and the first sentence of the task;
+//!   `Asked: ` and the first sentence of the task. A failed job's summary starts with
+//!   `Error: ` and the cause;
 //! - *Header* (region `header`): the full task as a quote block, agent, model, effort, role,
 //!   chair, leader run, plan, outcome, duration, tokens, merge, error, violation, workspace
 //!   warning, changed files, and a raw link to `jobs/<id>.md`;
@@ -68,8 +69,9 @@
 //! earlier note listed, so overlapping leaders never take each other's jobs. A leader without
 //! a run id gets jobs with no `parent_session`, not listed yet, started after the latest leader
 //! note (else the run's start, else the last 24 hours). When `roomia lead` exits,
-//! [`Vault::leader_exit`] writes a skeleton (`writer: roomia`, [`NO_SUMMARY`]) if the run wrote
-//! no note or dispatched jobs after its last one. Day pages list leader sessions too.
+//! [`Vault::leader_exit`] writes a skeleton (`writer: roomia`, summarized by its job counts, or
+//! [`NO_SUMMARY`] without jobs) if the run wrote no note or dispatched jobs after its last one.
+//! Day pages list leader sessions too.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -95,6 +97,12 @@ use super::{
 const REPLY_LINES: usize = 60;
 /// Lines of the reply kept in *Raw reply*.
 const RAW_REPLY_LINES: usize = 40;
+/// Most characters of a failure's cause in a summary.
+const CAUSE_CHARS: usize = 120;
+/// How `Worktree::recovery` starts the text it puts before the cause of a failure.
+const RETAINED: &str = "Job worktree retained at ";
+/// How `activity::failure_note` starts; the list of files and the cause follow, each after `: `.
+const LEFT_FILES: &str = "The job changed or created these files before it failed";
 /// Rows an agent page lists.
 pub(crate) const AGENT_JOBS: usize = 50;
 const ATTEMPTS_HEAD: &str = "| # | Finished | Outcome | Error | Tokens | Went wrong |\n\
@@ -466,6 +474,50 @@ pub(crate) fn summary(report: &Report, task: &str) -> String {
     clip(text.trim(), SUMMARY_CHARS)
 }
 
+/// Why a job failed, in one line: the first line of `error` after the recovery steps of a kept
+/// checkout and the list of files left, which say nothing about the cause.
+fn error_cause(error: &str) -> Option<&str> {
+    let mut text = error.trim();
+    while let Some(start) = text.find(RETAINED) {
+        let block = &text[start..];
+        // The recovery steps end in one of these, then `: ` and what they wrap.
+        let after = ["`.: ", " has landed.: "]
+            .iter()
+            .filter_map(|mark| block.find(mark).map(|at| at + mark.len()))
+            .min();
+        match after {
+            Some(after) => text = &block[after..],
+            None => {
+                text = text[..start].trim_end_matches([':', ' ']);
+                break;
+            }
+        }
+    }
+    if text.starts_with(LEFT_FILES)
+        && let Some((_, after)) = text.split_once(": ")
+        && let Some((_, after)) = after.split_once(": ")
+    {
+        text = after;
+    }
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// The summary of a session note: [`summary`], led by the cause when the job failed, so day and
+/// agent pages say why.
+fn note_summary(job: &JobNote<'_>, report: &Report) -> String {
+    let text = summary(report, job.task);
+    let cause = (job.status == "failed")
+        .then(|| job.error.or(job.violation).and_then(error_cause))
+        .flatten();
+    match cause {
+        Some(cause) => {
+            let cause = clip(cause.trim_end_matches('.'), CAUSE_CHARS);
+            clip(&format!("Error: {cause}. {text}"), SUMMARY_CHARS)
+        }
+        None => text,
+    }
+}
+
 /// The first line of the last `Done:` label or `## Done` section in text that is not the parsed
 /// report: a report split by a list or a paragraph, written with headings, or sent with the
 /// report turned off.
@@ -713,7 +765,7 @@ pub(crate) fn render_session(
     let mut rows = attempt_rows(previous);
     rows.insert(job.attempt.max(1), attempt_row(job, report));
     let attempts = rows.keys().copied().max().unwrap_or(1);
-    let summary = summary(report, job.task);
+    let summary = note_summary(job, report);
     let raw = raw_link(job.id);
 
     let mut front = Frontmatter::default();
@@ -1002,7 +1054,7 @@ pub(crate) fn render_agent(
     Some(set_region(&text, "jobs", &lines.join("\n")))
 }
 
-/// What a leader session note writes in place of the leader's sections when it wrote none.
+/// What a leader session note writes when it has neither the leader's sections nor jobs.
 pub const NO_SUMMARY: &str = "The leader wrote no summary.";
 /// How far back a leader without a run id and without a previous note looks for jobs.
 const FALLBACK_HOURS: i64 = 24;
@@ -1182,20 +1234,44 @@ struct LeaderRender<'a> {
     rows: &'a [SessionRow],
 }
 
-fn leader_summary(sections: &LeaderSections) -> String {
+/// What a note without the leader's sections says about its jobs, such as
+/// `No leader summary. 3 jobs: 2 failed, 1 merged.`
+fn job_counts(jobs: &[&LeaderJob]) -> Option<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for job in jobs {
+        *counts.entry(job.status.as_str()).or_default() += 1;
+    }
+    let counts: Vec<String> = counts
+        .iter()
+        .map(|(status, count)| format!("{count} {status}"))
+        .collect();
+    let noun = if jobs.len() == 1 { "job" } else { "jobs" };
+    (!jobs.is_empty()).then(|| {
+        format!(
+            "No leader summary. {} {noun}: {}.",
+            jobs.len(),
+            counts.join(", ")
+        )
+    })
+}
+
+fn leader_summary(sections: &LeaderSections, jobs: &[&LeaderJob]) -> String {
     let text = match (&sections.done, &sections.asked) {
         (Some(done), _) if !done.trim().is_empty() => first_sentence(done),
         (_, Some(asked)) if !asked.trim().is_empty() => format!("Asked: {}", first_sentence(asked)),
         _ => sections
             .present()
             .first()
-            .map_or_else(|| NO_SUMMARY.to_owned(), |(_, text)| first_sentence(text)),
+            .map_or_else(
+                || job_counts(jobs).unwrap_or_else(|| NO_SUMMARY.to_owned()),
+                |(_, text)| first_sentence(text),
+            ),
     };
     clip(text.trim(), SUMMARY_CHARS)
 }
 
 fn render_leader(note: &LeaderRender<'_>) -> String {
-    let summary = leader_summary(note.sections);
+    let summary = leader_summary(note.sections, note.jobs);
     let mut front = Frontmatter::default();
     for (key, value) in [
         ("type", Value::Text(Kind::Session.name().into())),
@@ -1218,7 +1294,8 @@ fn render_leader(note: &LeaderRender<'_>) -> String {
     }
     let mut body = format!("{summary}\n");
     let present = note.sections.present();
-    if present.is_empty() {
+    // With jobs, the summary above already says that the leader's sections are missing.
+    if present.is_empty() && note.jobs.is_empty() {
         let _ = write!(body, "\n{NO_SUMMARY}\n");
     }
     for (name, text) in present {
@@ -1250,7 +1327,7 @@ impl Vault {
     }
 
     /// On `roomia lead` exit: when run `run` wrote no note, or dispatched jobs after its last
-    /// one, writes a skeleton note (jobs plus [`NO_SUMMARY`]) so the bulletin has no holes.
+    /// one, writes a skeleton note (jobs and their counts) so the bulletin has no holes.
     /// Returns its path, or `None` when nothing was missing.
     pub fn leader_exit(
         &self,
@@ -1615,7 +1692,8 @@ mod tests {
         assert_eq!(parsed.field("attempts"), Some("1"));
         assert_eq!(parsed.field("tokens_in"), Some("1200"));
         assert_eq!(parsed.field("parent_session"), Some("run-1"));
-        assert_eq!(parsed.summary(), Some("Asked: Fix the parser."));
+        let summary = "Error: agent exited with status 1. Asked: Fix the parser.";
+        assert_eq!(parsed.summary(), Some(summary));
         let header = get_region(&note, "header").expect("header");
         assert!(
             header.contains("> Fix the parser. Then test it.\n> Second line."),
@@ -1634,12 +1712,8 @@ mod tests {
         assert!(!note.contains("## Done"));
 
         let day = read(&fx.vault, "bulletin/2026-12-07.md");
-        assert!(
-            day.contains(
-                "- 09:59 [[Job ab12c (2026-12-07)]] claude2: failed. Asked: Fix the parser."
-            ),
-            "{day}"
-        );
+        let line = format!("- 09:59 [[Job ab12c (2026-12-07)]] claude2: failed. {summary}");
+        assert!(day.contains(&line), "{day}");
         let agent = read(&fx.vault, "agents/claude2.md");
         assert_eq!(Note::parse(&agent).field("adapter"), Some("claude"));
         assert!(
@@ -1649,6 +1723,15 @@ mod tests {
         // The legacy log entry is still written for today's readers.
         assert!(!fx.vault.root().join("log").exists());
         Ok(())
+    }
+
+    #[test]
+    fn a_failure_cause_skips_the_recovery_steps_and_the_left_files() {
+        let error = "Job worktree retained at /w on b.\nRun `git merge b`.: \
+                     The job changed or created these files before it failed, so a usable \
+                     result may exist: a.rs: the agent ran out of memory\nmore";
+        assert_eq!(error_cause(error), Some("the agent ran out of memory"));
+        assert_eq!(error_cause("  \n"), None);
     }
 
     #[test]
@@ -1889,7 +1972,8 @@ mod tests {
         let note = read(&fx.vault, &path);
         let parsed = Note::parse(&note);
         assert_eq!(parsed.field("writer"), Some("roomia"));
-        assert_eq!(parsed.summary(), Some(NO_SUMMARY));
+        assert_eq!(parsed.summary(), Some("No leader summary. 1 job: 1 done."));
+        assert!(!note.contains(NO_SUMMARY), "{note}");
         assert_eq!(parsed.field("started"), Some("2026-12-07T09:55:00+01:00"));
         assert_eq!(parsed.list("jobs"), ["a1"]);
         assert!(!note.contains("## What the person asked"));

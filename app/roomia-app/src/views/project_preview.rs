@@ -1,10 +1,11 @@
-//! The bounded, plain-text preview for the Project list selection.
+//! The bounded, highlighted text preview for the Project list selection.
 
 use std::{ops::Range, path::Path};
 
 use gpui::{
     AnyElement, Context, Div, IntoElement, ListHorizontalSizingBehavior, ParentElement,
-    SharedString, Styled, Task, UniformListScrollHandle, div, prelude::*, px, uniform_list,
+    HighlightStyle, SharedString, Styled, StyledText, Task, UniformListScrollHandle, div,
+    prelude::*, px, uniform_list,
 };
 use roomia_term::element::CellMetrics;
 
@@ -14,6 +15,7 @@ use super::{
 };
 use crate::{
     state::{
+        highlight::{TokenClass, class_color},
         line_claims::LineClaimsState,
         project_file::{Preview, load_preview, row_spans},
     },
@@ -41,6 +43,16 @@ mod words {
             "file too large, showing the first 200 KB",
         )
     }
+}
+
+/// What `ProjectPreview::rows` takes from the theme.
+#[derive(Clone, Copy)]
+struct RowStyle {
+    pad: f32,
+    raised: gpui::Hsla,
+    hover: gpui::Hsla,
+    /// Indexed by `TokenClass`.
+    colors: [gpui::Hsla; 8],
 }
 
 #[derive(Default)]
@@ -95,13 +107,18 @@ impl ProjectPreview {
         &self,
         range: Range<usize>,
         cell: CellMetrics,
-        pad: f32,
-        raised: gpui::Hsla,
-        hover: gpui::Hsla,
+        style: RowStyle,
         cx: &mut Context<ProjectView>,
     ) -> Vec<AnyElement> {
+        let RowStyle {
+            pad,
+            raised,
+            hover,
+            colors,
+        } = style;
         let Some(Ok(Preview::Text {
             rows,
+            tokens,
             line_numbers,
             max_cols,
             ..
@@ -116,6 +133,21 @@ impl ProjectPreview {
             .map(|(ix, line)| {
                 let line_number = line_numbers.get(ix).copied().unwrap_or(ix + 1);
                 let active = selected_line == Some(line_number);
+                let row = row_spans(line, tokens.get(ix).map_or(&[], Vec::as_slice));
+                let highlights = row
+                    .spans
+                    .iter()
+                    .filter(|span| span.class != TokenClass::Plain)
+                    .map(|span| {
+                        (
+                            span.range.clone(),
+                            HighlightStyle {
+                                color: Some(colors[span.class as usize]),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 div()
                     .id(("project-preview-line", ix))
                     .flex()
@@ -127,7 +159,7 @@ impl ProjectPreview {
                     .cursor_pointer()
                     .when(active, |el| el.bg(raised))
                     .hover(move |style| style.bg(hover))
-                    .child(row_spans(line, &[]).text)
+                    .child(StyledText::new(row.text).with_highlights(highlights))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.select_preview_line(line_number, window, cx);
                     }))
@@ -147,8 +179,23 @@ impl ProjectPreview {
         let s = &theme.sizes;
         let c = &theme.colors;
         let pad = s.pad;
-        let raised = hsla(c.raised);
-        let hover = hsla(c.hover);
+        let style = RowStyle {
+            pad,
+            raised: hsla(c.raised),
+            hover: hsla(c.hover),
+            // In the order of `TokenClass`.
+            colors: [
+                TokenClass::Plain,
+                TokenClass::Keyword,
+                TokenClass::Type,
+                TokenClass::String,
+                TokenClass::Number,
+                TokenClass::Attribute,
+                TokenClass::Comment,
+                TokenClass::Punctuation,
+            ]
+            .map(|class| hsla(class_color(class, theme))),
+        };
         let message = |text: SharedString| {
             div()
                 .flex_none()
@@ -212,7 +259,7 @@ impl ProjectPreview {
                                 "project-preview-lines",
                                 rows.len(),
                                 cx.processor(move |view, range, _, cx| {
-                                    view.preview.rows(range, cell, pad, raised, hover, cx)
+                                    view.preview.rows(range, cell, style, cx)
                                 }),
                             )
                             .with_horizontal_sizing_behavior(

@@ -846,14 +846,20 @@ fn note_facts(room: &Path, id: &str) -> Option<JobFacts> {
         model: field("model"),
         effort: field("effort"),
         role: field("role").map(crate::roles::canonical_owned),
-        task: note
-            .summary()
-            .and_then(|summary| summary.strip_prefix("Asked: "))
-            .and_then(first_line),
+        task: note.summary().and_then(asked_task).and_then(first_line),
         status: field("outcome"),
         started: field("started"),
         finished: None,
         source: FactsSource::SessionNote { path },
+    })
+}
+
+/// The task in a session note's summary: `Asked: <task>`, which a failed job's summary has
+/// after its `Error: <cause>. `.
+fn asked_task(summary: &str) -> Option<&str> {
+    summary.strip_prefix("Asked: ").or_else(|| {
+        let (_, task) = summary.strip_prefix("Error: ")?.split_once(". Asked: ")?;
+        Some(task)
     })
 }
 
@@ -906,6 +912,13 @@ mod tests {
 
     use super::*;
     use crate::workspace::{chair_subject, merge_subject};
+
+    #[test]
+    fn the_task_is_read_from_a_failed_jobs_summary_too() {
+        assert_eq!(asked_task("Asked: Fix it."), Some("Fix it."));
+        assert_eq!(asked_task("Error: no disk. Asked: Fix it."), Some("Fix it."));
+        assert_eq!(asked_task("Error: no disk. Fixed it."), None);
+    }
 
     const ROOMIA: &str = "Roomia";
     const PERSON: &str = "Pat Person";
