@@ -674,6 +674,8 @@
 "new_room.profile_prompt" = "Profile for the new room:"
 "new_room.source_builtin" = "built in"
 "new_room.source_file" = "your profile"
+"new_room.test_command" = "Test command (optional)"
+"new_room.test_command_note" = "Without a test command, work lands without being tested."
 "new_room.title" = "New room"
 "new_room.trust_folder" = "Trust folder"
 "plugin_adopt.confirm" = "Adopt and install"

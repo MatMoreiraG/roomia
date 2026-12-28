@@ -2,7 +2,8 @@
 //! also save a copy of the standard profile under a new name first. Once the profile is confirmed
 //! it asks, on a second step, whether to trust the folder, like `roomia init` does. A folder with
 //! content and no git is refused first, with the reason and a way to make a subfolder. A failure to
-//! create the room stays in the dialog, in full, until dismissed.
+//! create the room stays in the dialog, in full, until dismissed. The profile step also takes an
+//! optional test command, filled in when the profile or the folder's files tell it.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,7 @@ use gpui::{
     Styled, Window, div, prelude::*, px,
 };
 use roomia_core::{
-    profile::{self, Source, setup},
+    profile::{self, Profile, Source, setup},
     room::Room,
     trust,
 };
@@ -85,6 +86,15 @@ mod text {
     pub fn dismiss() -> &'static str {
         t("new_room.dismiss", "Dismiss")
     }
+    pub fn test_command() -> &'static str {
+        t("new_room.test_command", "Test command (optional)")
+    }
+    pub fn test_command_note() -> &'static str {
+        t(
+            "new_room.test_command_note",
+            "Without a test command, work lands without being tested.",
+        )
+    }
 }
 
 /// One profile of the list.
@@ -95,6 +105,8 @@ struct Choice {
     description: Option<String>,
     /// Why the profile cannot be used, when it cannot.
     error: Option<String>,
+    /// The `[tests] command` the profile sets, if it does.
+    test_command: Option<String>,
 }
 
 impl Choice {
@@ -107,6 +119,7 @@ impl Choice {
             },
             description,
             error: None,
+            test_command: None,
         }
     }
 }
@@ -193,6 +206,14 @@ pub(super) struct Dialog {
     step: Step,
     /// The name of a new profile or folder while its field is shown.
     naming: Option<(Naming, LineInput)>,
+    /// The test command as the user edited it; until then the field shows the default.
+    tests: Option<LineInput>,
+    /// Whether the keys go to the test command field.
+    tests_focused: bool,
+    /// The test command the folder's files make obvious.
+    suggested_test: Option<&'static str>,
+    /// The folder already holds a room, whose settings stay: no test command is asked.
+    has_room: bool,
     error: Option<SharedString>,
     busy: Busy,
 }
@@ -205,6 +226,11 @@ impl Dialog {
             .map(|entry| {
                 let mut choice = Choice::new(entry.name, &entry.source, entry.description);
                 choice.error = entry.error;
+                // A profile that does not load is already listed with its error.
+                choice.test_command = Profile::load(&choice.name).ok().and_then(|profile| {
+                    let command = profile.room_value("tests.command")?.as_str()?;
+                    Some(command.to_owned())
+                });
                 choice
             })
             .collect();
@@ -218,15 +244,54 @@ impl Dialog {
             FolderState::HasContent => Step::Refused,
             FolderState::Repository | FolderState::Empty => Step::Profile,
         };
+        let suggested_test = new_room::suggested_test_command(&folder);
+        let has_room = new_room::has_room_files(&folder);
         Ok(Self {
             folder,
             choices,
             selected,
             step,
             naming: None,
+            tests: None,
+            tests_focused: false,
+            suggested_test,
+            has_room,
             error: None,
             busy: Busy::No,
         })
+    }
+
+    /// What the selected profile sets as the test command; empty when it sets none.
+    fn profile_test_command(&self) -> &str {
+        self.choices
+            .iter()
+            .find(|choice| choice.name == self.selected)
+            .and_then(|choice| choice.test_command.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The test command field: what the user edited, else the profile's command, else the one
+    /// the folder suggests.
+    fn test_field(&self) -> LineInput {
+        self.tests.clone().unwrap_or_else(|| {
+            let profile = self.profile_test_command();
+            LineInput::new(if profile.is_empty() {
+                self.suggested_test.unwrap_or_default()
+            } else {
+                profile
+            })
+        })
+    }
+
+    /// The test command to write into the new room: the field's, when it differs from what the
+    /// profile already sets.
+    fn test_command(&self) -> Option<String> {
+        if self.has_room {
+            return None;
+        }
+        let text = self.test_field().text();
+        let text = text.trim();
+        (text != self.profile_test_command()).then(|| text.to_owned())
     }
 
     fn selectable(&self, name: &str) -> bool {
@@ -293,7 +358,19 @@ impl RoomiaApp {
             && dialog.selectable(name)
         {
             dialog.selected = name.to_owned();
+            dialog.tests_focused = false;
             dialog.error = None;
+            cx.notify();
+        }
+    }
+
+    /// A click on the test command field: the keys go to it.
+    fn focus_test_command(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.sidebar_state.new_room
+            && dialog.busy == Busy::No
+        {
+            dialog.naming = None;
+            dialog.tests_focused = true;
             cx.notify();
         }
     }
@@ -306,6 +383,7 @@ impl RoomiaApp {
         if dialog.busy != Busy::No {
             return;
         }
+        dialog.tests_focused = false;
         let Some((Naming::Profile, input)) = &dialog.naming else {
             dialog.naming = Some((Naming::Profile, LineInput::default()));
             dialog.error = None;
@@ -363,9 +441,12 @@ impl RoomiaApp {
             return;
         }
         dialog.error = None;
+        dialog.tests_focused = false;
         if let Some((Naming::Folder, input)) = &dialog.naming {
             match new_room::create_subfolder(&dialog.folder, &input.text()) {
                 Ok(folder) => {
+                    dialog.suggested_test = new_room::suggested_test_command(&folder);
+                    dialog.has_room = new_room::has_room_files(&folder);
                     dialog.folder = folder;
                     dialog.naming = None;
                     dialog.step = Step::Profile;
@@ -430,13 +511,18 @@ impl RoomiaApp {
         dialog.error = None;
         let folder = dialog.folder.clone();
         let profile_name = dialog.selected.clone();
+        let test_command = dialog.test_command();
         self.sidebar_state.creation_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let made = cx
                 .background_executor()
                 .spawn(async move {
-                    let room = new_room::create_room_with(&folder, &profile_name)?;
+                    let room = new_room::create_room_with(
+                        &folder,
+                        &profile_name,
+                        test_command.as_deref(),
+                    )?;
                     let trust_error = if trust {
                         record_trust(&room).err().map(|error| format!("{error:#}"))
                     } else {
@@ -504,6 +590,22 @@ impl RoomiaApp {
                     dialog.naming = None;
                     dialog.error = None;
                 }
+            }
+        } else if dialog.step == Step::Profile && dialog.tests_focused {
+            let typed = line_input::typed(
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers.control,
+                keystroke.modifiers.platform,
+            );
+            let mut input = dialog.test_field();
+            match input.key(&keystroke.key, typed) {
+                Outcome::Edited => {
+                    dialog.tests = Some(input);
+                    dialog.error = None;
+                }
+                Outcome::Submit => self.advance_to_trust(cx),
+                // Escape leaves the field and keeps its text.
+                Outcome::Cancel => dialog.tests_focused = false,
             }
         } else {
             match transition(dialog.step, &keystroke.key) {
@@ -627,6 +729,48 @@ impl RoomiaApp {
         });
         let naming_folder = matches!(dialog.naming, Some((Naming::Folder, _)));
 
+        let tests = (!dialog.has_room).then(|| {
+            let focused = dialog.tests_focused;
+            let (before, after) = dialog.test_field().split();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(s.small))
+                .child(text::test_command())
+                .child(
+                    div()
+                        .id("new-room-test-command")
+                        .h(px(s.button + s.small))
+                        .px(px(s.pad_small))
+                        .flex()
+                        .items_center()
+                        .rounded(px(theme.radii.button))
+                        .border_1()
+                        .border_color(if focused {
+                            hsla(c.accent)
+                        } else {
+                            hsla(c.line_soft)
+                        })
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font(self.fonts.mono.clone())
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.text))
+                        .child(before)
+                        .when(focused, |el| {
+                            el.child(div().w(px(1.)).h(px(s.text_small)).bg(hsla(c.accent_2)))
+                        })
+                        .child(after)
+                        .on_click(cx.listener(|this, _, _, cx| this.focus_test_command(cx))),
+                )
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(text::test_command_note()),
+                )
+        });
+
         // The whole error, wrapped, until it is dismissed.
         let failure = dialog.error.clone().map(|error| {
             div()
@@ -714,6 +858,7 @@ impl RoomiaApp {
                     .children(rows),
             )
             .children(profile_naming)
+            .children(tests)
             .children(profile_failure)
             .child(
                 div()
@@ -864,6 +1009,39 @@ mod tests {
         assert_eq!(transition(Step::Profile, "up"), Transition::Move(-1));
         assert_eq!(transition(Step::Profile, "down"), Transition::Move(1));
         assert_eq!(transition(Step::Profile, "x"), Transition::None);
+    }
+
+    #[test]
+    fn the_test_command_is_written_only_when_the_profile_does_not_already_set_it() {
+        let mut own = Choice::new("own".to_owned(), &Source::Builtin, None);
+        own.test_command = Some("make test".to_owned());
+        let plain = Choice::new("plain".to_owned(), &Source::Builtin, None);
+        let mut dialog = Dialog {
+            folder: PathBuf::new(),
+            choices: vec![plain, own],
+            selected: "plain".to_owned(),
+            step: Step::Profile,
+            naming: None,
+            tests: None,
+            tests_focused: false,
+            suggested_test: Some("cargo test"),
+            has_room: false,
+            error: None,
+            busy: Busy::No,
+        };
+        assert_eq!(dialog.test_command().as_deref(), Some("cargo test"));
+        dialog.tests = Some(LineInput::new("  "));
+        assert_eq!(dialog.test_command(), None);
+
+        dialog.tests = None;
+        dialog.selected = "own".to_owned();
+        assert_eq!(dialog.test_field().text(), "make test");
+        assert_eq!(dialog.test_command(), None);
+        dialog.tests = Some(LineInput::default());
+        assert_eq!(dialog.test_command().as_deref(), Some(""));
+
+        dialog.has_room = true;
+        assert_eq!(dialog.test_command(), None);
     }
 
     #[test]

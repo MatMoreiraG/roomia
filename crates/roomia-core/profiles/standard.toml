@@ -15,7 +15,7 @@
 #   (accounts come from `roomia account`), and legacy `routing.AGENT.limits` (use `[limits.AGENT]`).
 
 # One line shown by `roomia profile list`; free text, no unit.
-description = "roomia's defaults: every installed agent, four chairs, a checkout per writing job"
+description = "roomia's defaults: every installed agent, one or two chairs by the machine's size, a checkout per writing job"
 
 # The agents in the room. Each one must be installed, or the room refuses to start; built-in
 # agents left out are disabled. Without this list every built-in agent is in and routing skips
