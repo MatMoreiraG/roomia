@@ -399,6 +399,11 @@ pub struct RoomiaApp {
     roomia: Result<PathBuf, String>,
     /// The last failed start, by room.
     start_error: Option<(PathBuf, String)>,
+    /// The model and effort picked next to each Start button.
+    lead_picks: crate::state::settings::LeadPicks,
+    /// The cached model lists of the Start buttons whose chooser was opened, by account.
+    lead_catalogs:
+        std::collections::BTreeMap<String, crate::state::settings_models::AccountCatalog>,
     closing: Closing,
     /// Rooms with running jobs while the close dialog asks about them.
     close_rooms: Vec<PathBuf>,
@@ -627,6 +632,8 @@ impl RoomiaApp {
             switching: HashMap::new(),
             roomia,
             start_error: None,
+            lead_picks: crate::state::settings::lead_picks(),
+            lead_catalogs: std::collections::BTreeMap::new(),
             closing: Closing::Open,
             close_rooms: Vec::new(),
             close_focus: cx.focus_handle(),
