@@ -165,6 +165,16 @@ fn list_item(text: &str) -> Option<(Option<u64>, &str)> {
     Some((Some(number.parse().ok()?), item.trim_start()))
 }
 
+/// The file and line of a code span like `src/lib.rs:12` or `src/lib.rs:12-20`, as the wiki cites
+/// its evidence: a path from the project's root.
+pub fn code_place(code: &str) -> Option<(&str, u32)> {
+    let (path, lines) = code.rsplit_once(':')?;
+    let first = lines.split(['-', '–']).next()?;
+    let line = first.parse().ok().filter(|&line| line > 0)?;
+    let is_path = path.contains(['.', '/']) && !path.starts_with('/') && !path.contains(':');
+    is_path.then_some((path, line))
+}
+
 /// Closing delimiter of the same length as the opening one, allowing backticks inside code.
 fn code_span(text: &str) -> Option<(&str, &str)> {
     let width = text.bytes().take_while(|&byte| byte == b'\x60').count();
@@ -280,6 +290,23 @@ mod tests {
 
     fn text(prose: &str) -> Vec<Span> {
         vec![Span::Text(prose.into())]
+    }
+
+    #[test]
+    fn a_code_place_is_a_project_path_and_a_line() {
+        assert_eq!(code_place("src/lib.rs:12"), Some(("src/lib.rs", 12)));
+        assert_eq!(code_place("build.rs:3-9"), Some(("build.rs", 3)));
+        for other in [
+            "src/lib.rs",
+            "src/lib.rs:0",
+            "src/lib.rs:x",
+            "std::fs::read",
+            "/etc/hosts:1",
+            "http://a.b:80",
+            "key:1",
+        ] {
+            assert_eq!(code_place(other), None, "{other}");
+        }
     }
 
     #[test]

@@ -2013,6 +2013,13 @@ impl RoomiaApp {
         format!("{rooms}\n{selected}\n{theme}\n{settings}\n{leaders}\nPROJECT={project}")
     }
 
+    /// Shows the workspace file `path` on `line` in the Project tab.
+    fn open_code(&mut self, path: String, line: u32, cx: &mut Context<Self>) {
+        self.show_tab(Tab::Project, cx);
+        self.project
+            .update(cx, |project, cx| project.open_at(path, line, cx));
+    }
+
     fn sync_project(&self, cx: &mut Context<Self>) {
         let (source, room) = match self.shell.details() {
             Some(Details::Ready(room)) => (

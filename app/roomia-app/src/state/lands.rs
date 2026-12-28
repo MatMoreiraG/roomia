@@ -53,6 +53,12 @@ pub fn is_wiki(key: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether `path` is one of the pages directly under the wiki (`Home.md`, `All files.md`), which
+/// list the others.
+pub fn is_index_page(path: &str) -> bool {
+    is_wiki(path) && path.matches('/').count() == 1
+}
+
 /// How many lands a wiki of `pages` pages should have.
 fn wanted_lands(pages: usize) -> usize {
     if pages < MIN_DIVIDED {

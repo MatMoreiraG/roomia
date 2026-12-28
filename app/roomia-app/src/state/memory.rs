@@ -101,7 +101,7 @@ use super::graph_prepare::{
 };
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
 use super::hardware::Knobs;
-use super::lands::Lands;
+use super::lands::{Lands, is_wiki};
 use super::map_level::{
     Level, MAP_ZOOM, MapLevel, MapNote, assigned_slots, ghost_spot, region_members,
 };
@@ -2468,6 +2468,7 @@ impl VaultPreview {
 pub fn newest_note(notes: &[MemoryNote]) -> Option<&MemoryNote> {
     notes
         .iter()
+        .filter(|note| !is_wiki(&note.path))
         .filter_map(|note| {
             let stamp = [note.note.created(), note.note.checked()]
                 .into_iter()
@@ -3201,7 +3202,7 @@ pub fn stale_section(notes: &[MemoryNote]) -> Option<(String, usize)> {
 }
 
 fn is_stale(note: &MemoryNote) -> bool {
-    matches!(note.state, Staleness::MaybeOutdated | Staleness::AnchorLost)
+    !is_wiki(&note.path) && matches!(note.state, Staleness::MaybeOutdated | Staleness::AnchorLost)
 }
 
 impl NoteReview {
@@ -4440,7 +4441,13 @@ impl MemoryTab {
     /// The missing concepts (linked from several notes, explained by none) that fit the box text.
     pub fn finder_concepts(&self) -> Vec<MissingConcept> {
         self.with_finder_candidates(|candidates| {
-            let missing = missing_concepts(candidates, MISSING_CONCEPT_MIN_NOTES);
+            // The wiki's pages neither ask for a concept nor explain one.
+            let notes: Vec<Candidate> = (candidates.iter())
+                .filter(|note| !is_wiki(note.path))
+                .copied()
+                .collect();
+            let mut missing = missing_concepts(&notes, MISSING_CONCEPT_MIN_NOTES);
+            missing.retain(|concept| !is_wiki(&concept.term));
             concept_suggestions(&self.finder_query, &missing, 3)
                 .into_iter()
                 .cloned()
@@ -4712,11 +4719,14 @@ pub fn default_selection(notes: &[MemoryNote]) -> Option<String> {
 }
 
 pub fn is_proposed(note: &MemoryNote) -> bool {
-    note.note.status() == Some("proposed")
+    !is_wiki(&note.path) && note.note.status() == Some("proposed")
 }
 
 /// Collective note prose whose `verified_by` field is empty (stubs and removed notes excluded).
 pub fn is_unverified(note: &MemoryNote) -> bool {
+    if is_wiki(&note.path) {
+        return false;
+    }
     let Some(front) = &note.note.frontmatter else {
         return false;
     };
@@ -4734,7 +4744,7 @@ pub fn is_unverified(note: &MemoryNote) -> bool {
 }
 
 pub fn is_session_note(note: &MemoryNote) -> bool {
-    note.note.note_type() == Some("session")
+    (note.note.note_type() == Some("session") && !is_wiki(&note.path))
         || note.path.starts_with("sessions/")
         || note.path.starts_with("log/jobs/")
 }
@@ -5048,6 +5058,9 @@ pub fn note_title(note: &MemoryNote) -> String {
 }
 
 pub fn is_faded(note: &MemoryNote) -> bool {
+    if is_wiki(&note.path) {
+        return false;
+    }
     matches!(note.state, Staleness::MaybeOutdated | Staleness::AnchorLost)
         || matches!(
             note.note.status(),
@@ -6564,6 +6577,31 @@ pub(crate) mod tests {
         assert_eq!(tab.view, MemoryView::Bulletin);
         assert_eq!(tab.bulletin_filter.agent.as_deref(), Some("claude2"));
         assert!(!tab.can_go_back());
+    }
+
+    #[test]
+    fn a_wiki_page_never_counts_as_a_note_to_look_at() {
+        let front = "type: decision\nstatus: proposed\nverified_by: []\ncreated: 2026-12-01";
+        let mut page = note("wiki/files/a.rs.md", "", front);
+        page.state = Staleness::AnchorLost;
+        assert!(!is_proposed(&page) && !is_unverified(&page) && !is_faded(&page));
+        assert!(newest_note(std::slice::from_ref(&page)).is_none());
+        assert_eq!(stale_section(&[page]), None);
+
+        // Links between pages ask for no concept; the same links from notes do.
+        let concepts = |folder: &str| {
+            let mut tab = MemoryTab::default();
+            let room = Path::new("/tmp/room");
+            tab.show_room(room);
+            let body = "[[locking]] [[wiki/files/gone.rs]]";
+            let notes = (0..3).map(|i| note(&format!("{folder}/n{i}.md"), body, ""));
+            tab.set_snapshot(room, Ok(snapshot(notes.collect())));
+            tab.settle_graph();
+            let concepts = tab.finder_concepts().into_iter();
+            concepts.map(|concept| concept.term).collect::<Vec<_>>()
+        };
+        assert!(concepts("wiki/files").is_empty());
+        assert_eq!(concepts("knowledge"), ["locking"]);
     }
 
     #[test]

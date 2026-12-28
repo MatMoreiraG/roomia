@@ -27,6 +27,7 @@ use std::{
 use roomia_core::vault::{pages::WIKI_FOLDER, schema::TEMPLATES_FOLDER, stale::Staleness};
 
 use super::hardware::HardwareLevel;
+use super::lands::is_wiki;
 use super::vault_index::{
     BuildMeta, NoteSource, SourceNote, StatRow, VaultIndex, paths_from_name_status,
     paths_from_stat_walk,
@@ -66,23 +67,25 @@ impl IndexLock {
     }
 }
 
-/// Whether the vault-relative `path` is a note the index holds: what `Vault::all_notes(true)`
-/// lists plus the root maps (`Start.md`, `Guide.md`). Markdown, no dot folder or file anywhere,
-/// not the top `index.md`, nothing under the top templates or wiki folders.
-pub fn is_indexed_path(path: &str) -> bool {
+/// Whether the vault-relative `path` is in the index: the notes `Vault::all_notes(true)` lists, the
+/// root maps (`Start.md`, `Guide.md`) and, with `wiki` (the room's `[vault] wiki`), the wiki's
+/// pages, which only the app shows: core and the agents never read them as notes. Markdown, no dot
+/// folder or file anywhere, not the top `index.md`, nothing under the top templates folder.
+pub fn is_indexed_path(path: &str, wiki: bool) -> bool {
     path.ends_with(".md")
         && path != "index.md"
         && !path.starts_with(&format!("{TEMPLATES_FOLDER}/"))
-        && !path.starts_with(&format!("{WIKI_FOLDER}/"))
+        && (wiki || !is_wiki(path))
         && path
             .split('/')
             .all(|part| !part.is_empty() && !part.starts_with('.'))
 }
 
-/// Size and mtime of every indexed note under `root`, sorted by path. Reads no file content.
-pub fn stat_walk(root: &Path) -> Vec<StatRow> {
+/// Size and mtime of every indexed file under `root`, sorted by path: the notes and, with `wiki`,
+/// the wiki's pages (see [`is_indexed_path`]). Reads no file content.
+pub fn stat_walk(root: &Path, wiki: bool) -> Vec<StatRow> {
     let mut rows = Vec::new();
-    walk(root, root, &mut rows);
+    walk(root, root, wiki, &mut rows);
     rows.sort_by(|a, b| a.path.cmp(&b.path));
     rows
 }
@@ -93,7 +96,7 @@ pub fn stat_walk_periodic(level: HardwareLevel) -> bool {
     level != HardwareLevel::Light
 }
 
-fn walk(root: &Path, dir: &Path, rows: &mut Vec<StatRow>) {
+fn walk(root: &Path, dir: &Path, wiki: bool, rows: &mut Vec<StatRow>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -114,11 +117,11 @@ fn walk(root: &Path, dir: &Path, rows: &mut Vec<StatRow>) {
             continue;
         };
         if kind.is_dir() {
-            if rel != TEMPLATES_FOLDER && rel != WIKI_FOLDER {
-                walk(root, &path, rows);
+            if rel != TEMPLATES_FOLDER && (wiki || rel != WIKI_FOLDER) {
+                walk(root, &path, wiki, rows);
             }
         } else if kind.is_file()
-            && is_indexed_path(&rel)
+            && is_indexed_path(&rel, wiki)
             && let Ok(meta) = entry.metadata()
         {
             rows.push(StatRow {
@@ -142,18 +145,21 @@ pub fn mtime_ns(meta: &fs::Metadata) -> i64 {
 
 /// Reads notes from the vault on disk for `VaultIndex::update` and rebuilds. The staleness comes
 /// from the last full read (`states`), else from the old record, else `Unknown`: it depends on
-/// the project's code, not on the note file, and only the full read computes it.
+/// the project's code, not on the note file, and only the full read computes it. A wiki page is not
+/// a note and is never stale: its own text says which claims need a look.
 pub struct DiskSource<'a> {
     pub root: &'a Path,
     pub states: &'a HashMap<String, Staleness>,
     pub old: Option<&'a VaultIndex>,
+    /// Whether the wiki's pages are indexed; without them a page reads as gone.
+    pub wiki: bool,
     /// Files read, for the tests and the report.
     pub reads: usize,
 }
 
 impl NoteSource for DiskSource<'_> {
     fn read(&mut self, path: &str) -> Option<SourceNote> {
-        if !is_indexed_path(path) {
+        if !is_indexed_path(path, self.wiki) {
             return None;
         }
         let full = self.root.join(path);
@@ -161,15 +167,17 @@ impl NoteSource for DiskSource<'_> {
         let meta = fs::metadata(&full).ok().filter(fs::Metadata::is_file)?;
         self.reads += 1;
         let text = super::note_body::read_text(&full).ok()?;
-        let state = self
-            .states
-            .get(path)
-            .copied()
-            .or_else(|| {
+        let known = || {
+            self.states.get(path).copied().or_else(|| {
                 let old = self.old?;
                 Some(old.get(old.find(path)?)?.state())
             })
-            .unwrap_or(Staleness::Unknown);
+        };
+        let state = if is_wiki(path) {
+            Staleness::Fresh
+        } else {
+            known().unwrap_or(Staleness::Unknown)
+        };
         Some(SourceNote {
             path: path.to_owned(),
             text,
@@ -194,7 +202,7 @@ pub fn git_head(dir: &Path) -> Option<String> {
 /// The indexed `.md` paths changed between two commits, relative to `dir` (the vault root, which
 /// may sit inside a larger repository). `None` when git cannot tell (a commit is gone): the stat
 /// walk still catches every changed file, it only costs more.
-pub fn git_changed(dir: &Path, old: &str, new: &str) -> Option<Vec<String>> {
+pub fn git_changed(dir: &Path, old: &str, new: &str, wiki: bool) -> Option<Vec<String>> {
     let out = roomia_platform::programs::git()
         .args([
             "-c",
@@ -217,7 +225,7 @@ pub fn git_changed(dir: &Path, old: &str, new: &str) -> Option<Vec<String>> {
     Some(
         paths_from_name_status(&text, "")
             .into_iter()
-            .filter(|path| is_indexed_path(path))
+            .filter(|path| is_indexed_path(path, wiki))
             .collect(),
     )
 }
@@ -234,7 +242,8 @@ pub enum Refresh {
 /// The pure decision of a refresh. Paths to read again: the files `git diff` says changed since
 /// the index's HEAD (`diff`, when HEAD moved), the files the stat walk finds new, gone, or with
 /// a new size or mtime, and the notes whose staleness in the last full read (`states`) differs
-/// from their record. The header alone changing (HEAD, critical paths, map seed) still saves.
+/// from their record. The header alone changing (HEAD, critical paths, map seed, wiki on or off)
+/// still saves.
 pub fn refresh_plan(
     index: &VaultIndex,
     meta: &BuildMeta,
@@ -256,7 +265,8 @@ pub fn refresh_plan(
     let old = &index.header().meta;
     let header_moved = old.head != meta.head
         || old.critical_hash != meta.critical_hash
-        || old.map_seed != meta.map_seed;
+        || old.map_seed != meta.map_seed
+        || old.wiki != meta.wiki;
     if changed.is_empty() && !header_moved {
         Refresh::Keep
     } else {
