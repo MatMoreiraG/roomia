@@ -556,7 +556,7 @@ impl SettingsWindow {
                 settings.hidden_rooms = main.read(cx).hidden_room_labels();
                 settings.known.rooms = main.read(cx).known_room_folders();
                 if settings.view.sub == SubTab::AppAndRooms
-                    || (settings.view.page == Page::Room && settings.room.is_none())
+                    || (settings.view.tab == Tab::Room && settings.room.is_none())
                 {
                     cx.notify();
                 }
@@ -872,6 +872,7 @@ impl SettingsWindow {
         let misc = self.misc_source();
         self.room = room;
         self.room_page = None;
+        self.models_ui.pin_state = None;
         self.read_known(cx);
         if self.view.page == Page::Room {
             self.view.editing = None;
@@ -1642,6 +1643,17 @@ impl SettingsWindow {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
+        if self.view.sub == SubTab::AgentRouting && self.room.is_none() {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .bg(hsla(theme.backdrop(c.base)))
+                .child(self.file_header(Page::Room, cx))
+                .child(self.room_picker(cx))
+                .into_any_element();
+        }
         let mut list = div()
             .id(SharedString::from(format!(
                 "misc-rows-{}",
@@ -1674,7 +1686,10 @@ impl SettingsWindow {
                     }
                     let advanced = self.view.sub.is_advanced();
                     list = list.child(self.settings_section_header(group.name.clone()));
-                    if routing && !advanced && let Some(mark) = &group.pin_mark {
+                    if routing
+                        && !advanced
+                        && let Some(mark) = &group.pin_mark
+                    {
                         list = list.child(self.pin_mark_row(&group.name, mark));
                     }
                     if let Some(note) = &group.note {
@@ -2121,12 +2136,12 @@ impl SettingsWindow {
                 .text_color(hsla(c.warn))
                 .child(marker)
         });
-        let mut text = self.row_text(
-            row.field.label.into(),
-            marker,
-            row.field.restart,
-            row.field.help,
-        );
+        let label: SharedString = if self.misc_tab == MiscTab::Names {
+            row.key.clone().into()
+        } else {
+            row.field.label.into()
+        };
+        let mut text = self.row_text(label, marker, row.field.restart, row.field.help);
         if let Some(note) = &row.note {
             text = text.child(
                 div()
@@ -2944,11 +2959,12 @@ impl SettingsWindow {
                         .flex_none()
                         .px(px(s.pad))
                         .py(px(s.tiny))
+                        .rounded(px(theme.radii.row))
                         .text_size(px(s.text_label))
                         .cursor_pointer()
                         .text_color(hsla(c.text))
                         .hover(|style| style.bg(hsla(c.hover)))
-                        .child(div().child(name.clone()))
+                        .child(div().min_w_0().child(name.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pick_room(&folder, cx);
                         })),
@@ -2966,7 +2982,7 @@ impl SettingsWindow {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(420.0))
+                    .max_w(px(520.0))
                     .flex()
                     .flex_col()
                     .gap(px(s.small))
@@ -2982,12 +2998,14 @@ impl SettingsWindow {
                             .text_color(hsla(c.text))
                             .child(words::room_pick_title()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.muted))
-                            .child(words::room_pick_hint()),
-                    )
+                    .when(!self.known.rooms.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(words::room_pick_hint()),
+                        )
+                    })
                     .child(
                         div()
                             .id("room-pick-rows")

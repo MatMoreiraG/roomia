@@ -40,13 +40,6 @@ pub mod text {
         )
     }
 
-    pub fn marks_help() -> &'static str {
-        t(
-            "settings.models.marks_help",
-            "Blocked refuses the call, Ask needs a written reason, Direct runs without one.",
-        )
-    }
-
     pub fn models_heading() -> &'static str {
         t("settings.models.models_heading", "Models")
     }
@@ -60,6 +53,23 @@ pub mod text {
             ModelPermission::Blocked => t("settings.models.mark.blocked", "Blocked"),
             ModelPermission::Ask => t("settings.models.mark.ask", "Ask"),
             ModelPermission::Direct => t("settings.models.mark.direct", "Direct"),
+        }
+    }
+
+    pub fn permission_help(mark: ModelPermission) -> &'static str {
+        match mark {
+            ModelPermission::Blocked => t(
+                "settings.models.mark_help.blocked",
+                "Refuses any call that uses this model or effort.",
+            ),
+            ModelPermission::Ask => t(
+                "settings.models.mark_help.ask",
+                "Requires a written reason from the leader before starting; no approval prompt.",
+            ),
+            ModelPermission::Direct => t(
+                "settings.models.mark_help.direct",
+                "Runs right away without a written reason.",
+            ),
         }
     }
 
