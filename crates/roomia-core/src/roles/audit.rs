@@ -59,8 +59,8 @@ pub(crate) struct Protection {
     /// Paths outside the room that the sandbox binds read-only and the audit does not read.
     read_only: Vec<PathBuf>,
     pub(crate) isolated: Option<WorktreeMounts>,
-    /// Set once the sandbox of the current run is built with the room read-only for the agent.
-    /// Shared by clones: the command builder only borrows the role.
+    /// Set once the sandbox of the current run is built with the room's protected files read-only
+    /// for the agent. Shared by clones: the command builder only borrows the role.
     room_read_only: Arc<AtomicBool>,
 }
 
@@ -471,161 +471,192 @@ impl Audit {
         }
     }
 
-    pub(crate) fn violation(
+    pub(crate) fn violation<R: AuditReport>(
         &self,
         after: &Self,
         role: &super::Resolved,
-        report: &crate::workspace::Report,
+        mut report: R,
     ) -> Option<String> {
-        let capabilities = &role.capabilities;
-        let scope = capabilities.scope();
-        let room_file = |path: &Path| self.room_change(after, &role.protection.room, path);
-        let roomia_write = |path: &Path| room_file(path).is_some_and(|(_, explained)| explained);
-        let can_commit = capabilities.can.contains(&Action::Commit);
-        let isolated = role.protection.isolated.is_some();
-        let commits = (can_commit || isolated).then_some(&report.commit_blame);
-        let workspace_path = |bytes: &[u8]| {
-            role.protection
-                .workspace
-                .join(roomia_platform::fs::path_from_bytes(bytes))
-        };
-        let dirty_on_committed_paths = report.blame.iter().flatten().filter(|path| {
-            report.committed.contains(*path) && !roomia_write(&workspace_path(path))
-        });
-        let protected_git_changes = commits
-            .into_iter()
-            .flatten()
-            .chain(dirty_on_committed_paths)
-            .map(|bytes| workspace_path(bytes))
-            .filter(|path| role.protection.protects_workspace_path(path))
-            .collect::<BTreeSet<_>>();
-        let git = format!(
-            "git -C {}",
-            shell_quote(&role.protection.workspace.to_string_lossy())
-        );
-        let mut changes = Vec::new();
-        if isolated && !can_commit && !report.commit_blame.is_empty() {
-            changes.push("the job committed files without commit permission".into());
-        }
-        let mut undo = Vec::new();
-        // A sandbox that mounted the room read-only rules out the agent as the writer of the
-        // room's own files.
-        let room_read_only = scope == EditScope::ReadOnly && role.protection.room_read_only();
-        let not_the_jobs = |path: &Path| {
-            room_read_only
-                && path
-                    .strip_prefix(&role.protection.room)
-                    .ok()
-                    .and_then(Path::to_str)
-                    .is_some_and(|name| {
-                        writes::files(&role.protection.room).any(|file| file == name)
-                    })
-        };
-        for path in self
-            .files
-            .keys()
-            .chain(after.files.keys())
-            .chain(&protected_git_changes)
-            .collect::<BTreeSet<_>>()
-        {
-            if not_the_jobs(path) {
-                continue;
-            }
-            let hashes_changed = room_file(path).map_or_else(
-                || self.files.get(path) != after.files.get(path),
-                |(changed, _)| changed,
-            );
-            let relative = path.strip_prefix(&role.protection.workspace).ok();
-            // Git status can omit protected files. For a lone writer, the hashes suffice
-            // unless a commit explains the change and there is no attributed dirty write.
-            let blamed_write = hashes_changed
-                && !roomia_write(path)
-                && relative.map_or(!report.overlapped, |relative| {
-                    let bytes = roomia_platform::fs::git_path_bytes(relative);
-                    report
-                        .blame
-                        .as_ref()
-                        .is_some_and(|blame| blame.contains(&*bytes))
-                        || (!report.overlapped && !report.committed.contains(&*bytes))
-                });
-            // A landing can fall between these snapshots and the report's, which then says
-            // nothing about it. A read-only call cannot commit, so a clean committed path is
-            // not its write.
-            let blamed_write = blamed_write
-                && !(scope == EditScope::ReadOnly
-                    && relative
-                        .zip(self.head.as_deref())
-                        .is_some_and(|(relative, base)| {
-                            committed_since(&role.protection.workspace, base, relative)
-                        }));
-            if !blamed_write && !protected_git_changes.contains(path) {
-                continue;
-            }
-            changes.push(format!("protected path changed: {}", path.display()));
-            if blamed_write && let Some(relative) = relative {
-                let relative = shell_quote(&relative.to_string_lossy());
-                if self.files.contains_key(path) {
-                    undo.push(format!("{git} --literal-pathspecs restore --worktree -- {relative} (if the index has the original; otherwise restore from your pre-call copy)"));
-                } else {
-                    undo.push(format!(
-                        "{git} --literal-pathspecs clean -fdx -- {relative} (if untracked)"
-                    ));
-                }
-            }
-        }
-        if scope != EditScope::Workspace {
-            let deliveries = role.protection.delivery_dirs();
-            let mut paths = report
-                .blame
-                .iter()
+        let (violation, warnings) = {
+            let report = report.as_report();
+            let capabilities = &role.capabilities;
+            let scope = capabilities.scope();
+            let room_file = |path: &Path| self.room_change(after, &role.protection.room, path);
+            let roomia_write =
+                |path: &Path| room_file(path).is_some_and(|(_, explained)| explained);
+            let can_commit = capabilities.can.contains(&Action::Commit);
+            let isolated = role.protection.isolated.is_some();
+            let commits = (can_commit || isolated).then_some(&report.commit_blame);
+            let workspace_path = |bytes: &[u8]| {
+                role.protection
+                    .workspace
+                    .join(roomia_platform::fs::path_from_bytes(bytes))
+            };
+            let dirty_on_committed_paths = report.blame.iter().flatten().filter(|path| {
+                report.committed.contains(*path) && !roomia_write(&workspace_path(path))
+            });
+            let protected_git_changes = commits
+                .into_iter()
                 .flatten()
+                .chain(dirty_on_committed_paths)
                 .map(|bytes| workspace_path(bytes))
-                .filter(|path| !roomia_write(path))
-                .chain(
-                    commits
-                        .into_iter()
-                        .flatten()
-                        .map(|bytes| workspace_path(bytes)),
-                )
+                .filter(|path| role.protection.protects_workspace_path(path))
                 .collect::<BTreeSet<_>>();
-            if self.room_writes.is_some() && !report.overlapped {
-                paths.extend(writes::files(&role.protection.room).filter_map(|name| {
-                    let path = role.protection.room.join(name);
-                    let relative = path.strip_prefix(&role.protection.workspace).ok()?;
-                    let (changed, explained) = room_file(&path)?;
-                    (changed
-                        && !explained
-                        && !report
-                            .committed
-                            .contains(&*roomia_platform::fs::git_path_bytes(relative)))
-                    .then_some(path)
-                }));
+            let git = format!(
+                "git -C {}",
+                shell_quote(&role.protection.workspace.to_string_lossy())
+            );
+            let mut changes = Vec::new();
+            let mut warnings = Vec::new();
+            if isolated && !can_commit && !report.commit_blame.is_empty() {
+                changes.push("the job committed files without commit permission".into());
             }
-            for path in paths {
-                if not_the_jobs(&path) {
+            let mut undo = Vec::new();
+            // A sandbox that mounted the room read-only rules out the agent as the writer of the
+            // room's own files.
+            let room_read_only = scope == EditScope::ReadOnly && role.protection.room_read_only();
+            let not_the_jobs = |path: &Path| {
+                room_read_only
+                    && path
+                        .strip_prefix(&role.protection.room)
+                        .ok()
+                        .and_then(Path::to_str)
+                        .is_some_and(|name| {
+                            writes::files(&role.protection.room).any(|file| file == name)
+                        })
+            };
+            // The sandbox mounts the room config read-only for every role, so a change to
+            // `room.toml` (or another config path) during the call is not the agent's. Warn
+            // about it instead of blaming the role, but only when the sandbox protected it.
+            let sandboxed_config = |path: &Path| {
+                role.protection.room_read_only()
+                    && CONFIG_FILES.iter().any(|name| {
+                        let protected = role.protection.room.join(name);
+                        path == protected || path.starts_with(&protected)
+                    })
+            };
+            for path in self
+                .files
+                .keys()
+                .chain(after.files.keys())
+                .chain(&protected_git_changes)
+                .collect::<BTreeSet<_>>()
+            {
+                if not_the_jobs(path) {
                     continue;
                 }
-                if scope == EditScope::ReadOnly
-                    || !deliveries.iter().any(|dir| path.starts_with(dir))
+                let hashes_changed = room_file(path).map_or_else(
+                    || self.files.get(path) != after.files.get(path),
+                    |(changed, _)| changed,
+                );
+                let relative = path.strip_prefix(&role.protection.workspace).ok();
+                // Git status can omit protected files. For a lone writer, the hashes suffice
+                // unless a commit explains the change and there is no attributed dirty write.
+                let blamed_write = hashes_changed
+                    && !roomia_write(path)
+                    && relative.map_or(!report.overlapped, |relative| {
+                        let bytes = roomia_platform::fs::git_path_bytes(relative);
+                        report
+                            .blame
+                            .as_ref()
+                            .is_some_and(|blame| blame.contains(&*bytes))
+                            || (!report.overlapped && !report.committed.contains(&*bytes))
+                    });
+                // A landing can fall between these snapshots and the report's, which then says
+                // nothing about it. A read-only call cannot commit, so a clean committed path is
+                // not its write.
+                let blamed_write = blamed_write
+                    && !(scope == EditScope::ReadOnly
+                        && relative
+                            .zip(self.head.as_deref())
+                            .is_some_and(|(relative, base)| {
+                                committed_since(&role.protection.workspace, base, relative)
+                            }));
+                if sandboxed_config(path)
+                    && (hashes_changed || protected_git_changes.contains(path))
                 {
-                    changes.push(format!(
-                        "write outside the role's edit scope: {}",
-                        path.display()
+                    warnings.push(format!(
+                        "protected path changed: {} (the sandbox kept it read-only, so not by the {} role)",
+                        path.display(),
+                        role.name
                     ));
+                    continue;
+                }
+                if !blamed_write && !protected_git_changes.contains(path) {
+                    continue;
+                }
+                changes.push(format!("protected path changed: {}", path.display()));
+                if blamed_write && let Some(relative) = relative {
+                    let relative = shell_quote(&relative.to_string_lossy());
+                    if self.files.contains_key(path) {
+                        undo.push(format!("{git} --literal-pathspecs restore --worktree -- {relative} (if the index has the original; otherwise restore from your pre-call copy)"));
+                    } else {
+                        undo.push(format!(
+                            "{git} --literal-pathspecs clean -fdx -- {relative} (if untracked)"
+                        ));
+                    }
                 }
             }
+            if scope != EditScope::Workspace {
+                let deliveries = role.protection.delivery_dirs();
+                let mut paths = report
+                    .blame
+                    .iter()
+                    .flatten()
+                    .map(|bytes| workspace_path(bytes))
+                    .filter(|path| !roomia_write(path))
+                    .chain(
+                        commits
+                            .into_iter()
+                            .flatten()
+                            .map(|bytes| workspace_path(bytes)),
+                    )
+                    .collect::<BTreeSet<_>>();
+                if self.room_writes.is_some() && !report.overlapped {
+                    paths.extend(writes::files(&role.protection.room).filter_map(|name| {
+                        let path = role.protection.room.join(name);
+                        let relative = path.strip_prefix(&role.protection.workspace).ok()?;
+                        let (changed, explained) = room_file(&path)?;
+                        (changed
+                            && !explained
+                            && !report
+                                .committed
+                                .contains(&*roomia_platform::fs::git_path_bytes(relative)))
+                        .then_some(path)
+                    }));
+                }
+                for path in paths {
+                    if not_the_jobs(&path) || sandboxed_config(&path) {
+                        continue;
+                    }
+                    if scope == EditScope::ReadOnly
+                        || !deliveries.iter().any(|dir| path.starts_with(dir))
+                    {
+                        changes.push(format!(
+                            "write outside the role's edit scope: {}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            let violation = if changes.is_empty() {
+                None
+            } else {
+                if !undo.is_empty() {
+                    changes.push(format!("Review before undoing:\n{}", undo.join("\n")));
+                }
+                Some(format!(
+                    "{} role violation (observed during the call; concurrent changes may be involved):\n{}",
+                    role.name,
+                    changes.join("\n")
+                ))
+            };
+            (violation, warnings)
+        };
+        for warning in warnings {
+            report.add_warning(warning);
         }
-        if changes.is_empty() {
-            return None;
-        }
-        if !undo.is_empty() {
-            changes.push(format!("Review before undoing:\n{}", undo.join("\n")));
-        }
-        Some(format!(
-            "{} role violation (observed during the call; concurrent changes may be involved):\n{}",
-            role.name,
-            changes.join("\n")
-        ))
+        violation
     }
 }
 
