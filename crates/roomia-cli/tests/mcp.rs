@@ -8004,7 +8004,9 @@ fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
     fs::write(
         &codex,
         r#"#!/bin/sh
-case "$*" in
+# The prompt alone: the role's instructions are among the other arguments.
+for prompt do :; done
+case "$prompt" in
   *first*)
     : > solo-a
     printf 'a' > common
