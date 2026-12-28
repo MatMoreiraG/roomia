@@ -6,6 +6,10 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -55,6 +59,9 @@ pub(crate) struct Protection {
     /// Paths outside the room that the sandbox binds read-only and the audit does not read.
     read_only: Vec<PathBuf>,
     pub(crate) isolated: Option<WorktreeMounts>,
+    /// Set once the sandbox of the current run is built with the room read-only for the agent.
+    /// Shared by clones: the command builder only borrows the role.
+    room_read_only: Arc<AtomicBool>,
 }
 
 impl Protection {
@@ -94,7 +101,21 @@ impl Protection {
             fixed,
             read_only: Vec::new(),
             isolated: None,
+            room_read_only: Arc::default(),
         })
+    }
+
+    /// Forgets the sandbox of an earlier run.
+    pub(crate) fn clear_room_read_only(&self) {
+        self.room_read_only.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_room_read_only(&self) {
+        self.room_read_only.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn room_read_only(&self) -> bool {
+        self.room_read_only.load(Ordering::SeqCst)
     }
 
     /// Binds the existing ones of `paths` read-only in the sandbox.
@@ -487,6 +508,19 @@ impl Audit {
             changes.push("the job committed files without commit permission".into());
         }
         let mut undo = Vec::new();
+        // A sandbox that mounted the room read-only rules out the agent as the writer of the
+        // room's own files.
+        let room_read_only = scope == EditScope::ReadOnly && role.protection.room_read_only();
+        let not_the_jobs = |path: &Path| {
+            room_read_only
+                && path
+                    .strip_prefix(&role.protection.room)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .is_some_and(|name| {
+                        writes::files(&role.protection.room).any(|file| file == name)
+                    })
+        };
         for path in self
             .files
             .keys()
@@ -494,6 +528,9 @@ impl Audit {
             .chain(&protected_git_changes)
             .collect::<BTreeSet<_>>()
         {
+            if not_the_jobs(path) {
+                continue;
+            }
             let hashes_changed = room_file(path).map_or_else(
                 || self.files.get(path) != after.files.get(path),
                 |(changed, _)| changed,
@@ -565,6 +602,9 @@ impl Audit {
                 }));
             }
             for path in paths {
+                if not_the_jobs(&path) {
+                    continue;
+                }
                 if scope == EditScope::ReadOnly
                     || !deliveries.iter().any(|dir| path.starts_with(dir))
                 {
@@ -1229,6 +1269,98 @@ mod tests {
             !blamed.replace('\\', "/").contains("deploy/new"),
             "{blamed}"
         );
+        Ok(())
+    }
+
+    /// What the audit says about a call restricted to read-only during which `changed` were
+    /// written, in a repository whose room is its `.roomia` folder (#374). The room's files are
+    /// protected paths for an intern (rank 0); a junior (rank 1) may write them until the call
+    /// is restricted, so only the edit scope covers them.
+    fn read_only_blame(rank: u32, sandboxed: bool, changed: &[&str]) -> Result<Option<String>> {
+        let (dir, _) = repository()?;
+        let room = Room::init_with_workspace(dir.path().join(".roomia"), Some(dir.path()))?;
+        let mut called = role(&room, rank)?;
+        called.capabilities.restrict_to_read_only();
+        if sandboxed {
+            called.protection.mark_room_read_only();
+        }
+        let before = Audit::capture(&called)?;
+        for path in changed {
+            fs::write(dir.path().join(path), "edited by hand")?;
+        }
+        let after = Audit::capture(&called)?;
+        let mut report = crate::workspace::Report::read_only();
+        report.overlapped = false;
+        report.blame = Some(
+            changed
+                .iter()
+                .map(|path| path.as_bytes().to_vec())
+                .collect(),
+        );
+        Ok(before.violation(&after, &called, &report))
+    }
+
+    #[test]
+    fn a_sandboxed_read_only_call_is_not_blamed_for_a_room_file() -> Result<()> {
+        for rank in [0, 1] {
+            let blamed = read_only_blame(rank, true, &[".roomia/board.md"])?;
+            assert!(blamed.is_none(), "{}", blamed.unwrap());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsandboxed_read_only_call_is_blamed_for_a_room_file() -> Result<()> {
+        for rank in [0, 1] {
+            let blamed = read_only_blame(rank, false, &[".roomia/board.md"])?
+                .context("expected a violation")?;
+            assert_eq!(
+                blamed.contains("protected path changed"),
+                rank == 0,
+                "{blamed}"
+            );
+            assert!(
+                blamed.contains("write outside the role's edit scope"),
+                "{blamed}"
+            );
+            assert!(blamed.contains("board.md"), "{blamed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_sandboxed_read_only_call_is_still_blamed_for_workspace_files() -> Result<()> {
+        for rank in [0, 1] {
+            let changed = [".roomia/board.md", "lib.rs", "deploy/settings"];
+            let blamed = read_only_blame(rank, true, &changed)?
+                .context("expected a violation")?;
+            assert!(blamed.contains("protected path changed"), "{blamed}");
+            assert!(blamed.contains("lib.rs"), "{blamed}");
+            assert!(!blamed.contains("board.md"), "{blamed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_that_builds_no_sandbox_does_not_keep_the_room_read_only_mark() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let _state = state::test_state::StateHome::set(temp.path().join("state"));
+        let room = Room::init(temp.path().join("room"))?;
+        fs::write(
+            room.path().join("routing.toml"),
+            "[claude]\nsandbox = \"off\"\n",
+        )?;
+        let senior = role(&room, 2)?;
+        senior.protection.mark_room_read_only();
+        crate::adapter::role_command(
+            Command::new("true"),
+            "claude",
+            &crate::adapter::Config::default(),
+            &room,
+            &senior,
+            || Ok(Vec::new()),
+        )?;
+        assert!(!senior.protection.room_read_only());
         Ok(())
     }
 
