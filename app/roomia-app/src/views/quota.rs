@@ -224,15 +224,7 @@ impl RoomiaApp {
             QuotaStatus::Error(error) => (
                 div()
                     .id("quota-error")
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
                     .text_color(hsla(c.warn))
-                    .tooltip(tip(
-                        error.clone().into(),
-                        theme.clone(),
-                        self.fonts.ui.clone(),
-                    ))
                     .child(error.clone())
                     .into_any_element(),
                 None,
@@ -240,15 +232,7 @@ impl RoomiaApp {
             QuotaStatus::Availability(status) => (
                 div()
                     .id("quota-availability")
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
                     .text_color(hsla(if status.available { c.good } else { c.warn }))
-                    .tooltip(tip(
-                        status.text.clone().into(),
-                        theme.clone(),
-                        self.fonts.ui.clone(),
-                    ))
                     .child(status.text.clone())
                     .into_any_element(),
                 None,

@@ -99,6 +99,10 @@ fn read_with(dir: &Path, alive: impl Fn(u32) -> bool) -> Option<LastCrash> {
     }
     // A fatal signal records its own report; the marker names the file.
     if let Some((path, text)) = marker_report(&marker, "signal_report") {
+        // A request to stop (a logout, `kill`, a closed terminal) is not a crash.
+        if asked_to_stop(&text) {
+            return None;
+        }
         return Some(LastCrash {
             when: report_time(&text).or_else(|| file_time(&path)),
             kind: Kind::Signal,
@@ -130,6 +134,17 @@ fn read_with(dir: &Path, alive: impl Fn(u32) -> bool) -> Option<LastCrash> {
         });
     }
     None
+}
+
+/// Whether a signal report is about a normal termination signal. SIGQUIT is not one: its
+/// default action dumps core.
+fn asked_to_stop(text: &str) -> bool {
+    field(text, "Signal").is_some_and(|signal| {
+        matches!(
+            signal.split_whitespace().next(),
+            Some("SIGTERM" | "SIGINT" | "SIGHUP")
+        )
+    })
 }
 
 /// The report file the marker names, when it exists and has content.
@@ -462,6 +477,20 @@ mod tests {
         assert_eq!(crash.kind, Kind::Signal);
         assert!(crash.cause.contains("SIGSEGV"), "{}", crash.cause);
         assert_eq!(crash.events, ["start", "room reload"]);
+    }
+
+    #[test]
+    fn a_termination_signal_is_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        marker(dir.path(), 4242);
+        report(
+            dir.path(),
+            "20261213-100000-000-signal.md",
+            "# roomia-app crash report: stopped by a signal\n\n- Signal: SIGTERM (15)\n",
+        );
+        // The stale report the next start writes for the same run does not bring it back.
+        report(dir.path(), "20261213-100500-000-stale.md", "stale");
+        assert_eq!(dead(dir.path()), None);
     }
 
     #[test]

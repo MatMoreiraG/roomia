@@ -2704,7 +2704,8 @@ impl RoomiaApp {
             .flatten()
             .collect::<Vec<_>>()
         });
-        let label_width = s.sidebar_width * 0.36;
+        // Wide enough for "Session quota use" on one line.
+        let label_width = s.sidebar_width * 0.48;
         let issues = details
             .account_issues
             .iter()

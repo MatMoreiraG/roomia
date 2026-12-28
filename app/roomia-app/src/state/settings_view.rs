@@ -1403,7 +1403,10 @@ impl RoomPage {
             .unwrap_or_default()
             .into_iter()
             .map(|change| {
-                let when = change.at.format("%Y-%m-%d %H:%M UTC");
+                let when = change
+                    .at
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M");
                 let line = format!("{when}, {}: {}", change.by, change.reason);
                 (change.setting, line)
             })

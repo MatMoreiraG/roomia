@@ -696,7 +696,10 @@ impl Status {
         else {
             return None;
         };
-        let date = published.format("%Y-%m-%d").to_string();
+        let date = published
+            .with_timezone(&Local)
+            .format("%Y-%m-%d")
+            .to_string();
         match problem {
             Some(problem) if problem.kind == ProblemKind::Offline => {
                 Some(words::offline_showing(&date, &problem.text))
@@ -767,7 +770,12 @@ impl Listing {
                     .to_string(),
             ),
             (false, None, Some(published)) => {
-                words::cached_copy_published(&published.format("%Y-%m-%d").to_string())
+                words::cached_copy_published(
+                    &published
+                        .with_timezone(&Local)
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                )
             }
             (false, None, None) => words::not_refreshed().into(),
         }

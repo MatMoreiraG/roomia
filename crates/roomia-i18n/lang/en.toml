@@ -764,6 +764,7 @@
 "plugins.tab_community" = "Community plugins"
 "plugins.tab_marketplace" = "Marketplace"
 "plugins.tab_mine" = "My plugins"
+"plugins.what_a_plugin_does" = "A plugin adds a feature to Roomia. It runs sandboxed, with only the permissions you grant."
 "plugins.window_title" = "Plugins"
 "plugins.worker_stopped" = "Plugin worker stopped unexpectedly"
 "plugins_state.available_step_1" = "Available from step 1"
