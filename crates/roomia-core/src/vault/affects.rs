@@ -203,31 +203,42 @@ impl Vault {
             return Ok(None);
         };
 
+        let stem_of = |rel: &str| {
+            Path::new(rel)
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .map(str::to_lowercase)
+        };
         let mut file_notes = BTreeMap::new();
+        let mut other_aliases = BTreeSet::new();
+        // The note names and file paths of the other file notes.
         let mut other_names = BTreeSet::new();
         for (other, note) in &notes {
             if note.kind() != Some(Kind::File) || note.status() == Some("removed") {
                 continue;
             }
+            let about = file_of(other, note);
             if other != rel {
-                other_names.extend(note.aliases().into_iter().map(str::to_lowercase));
+                other_aliases.extend(note.aliases().into_iter().map(str::to_lowercase));
+                other_names.extend(stem_of(other));
+                other_names.extend(about.as_deref().map(str::to_lowercase));
             }
-            if let Some(about) = file_of(other, note) {
+            if let Some(about) = about {
                 file_notes.entry(about).or_insert_with(|| other.clone());
             }
         }
-        // The names a link to this note may use. An alias another file note shares names neither.
+        // The names a link to this note may use. A name or alias another file note shares names
+        // neither; the full path of the note or of its file always does.
         let mut names: BTreeSet<String> = note
             .aliases()
             .into_iter()
             .map(str::to_lowercase)
-            .filter(|alias| !other_names.contains(alias))
+            .filter(|alias| !other_aliases.contains(alias))
+            .chain(stem_of(rel))
+            .filter(|name| !other_names.contains(name))
             .collect();
         names.insert(rel.trim_end_matches(".md").to_lowercase());
         names.insert(file.to_lowercase());
-        if let Some(stem) = Path::new(rel).file_stem().and_then(OsStr::to_str) {
-            names.insert(stem.to_lowercase());
-        }
 
         let entry = entry.clone();
         let superseded = superseded_stems(&notes);
@@ -525,6 +536,48 @@ mod tests {
         let found = Fixture::new().affects();
         assert_eq!(found.tied, ["decisions/Keep the limit.md"]);
         assert_eq!(found.room_rules, ["decisions/Ask first.md"]);
+    }
+
+    #[test]
+    fn same_named_files_are_told_apart_by_exact_path() {
+        let fixture = Fixture::new();
+        for folder in ["a", "b"] {
+            fixture.write(&format!("src/{folder}/same.rs"), "pub fn same() {}\n");
+            fixture.note(
+                &format!("files/{folder}/same.rs.md"),
+                &format!(
+                    "---\ntype: file\nsummary: same.rs\nwriter: roomia\n\
+                     path: src/{folder}/same.rs\n---\nBody\n"
+                ),
+            );
+        }
+        for (name, front, body) in [
+            ("Anchored in a", "paths:\n  - src/a/same.rs\n", "Text."),
+            ("Bare name", "", "See [[same.rs]]."),
+            ("Note of a", "", "See [[files/a/same.rs]]."),
+            ("Path of b", "", "See [[src/b/same.rs]]."),
+        ] {
+            fixture.note(
+                &format!("decisions/{name}.md"),
+                &format!(
+                    "---\ntype: decision\nsummary: {name}\nwriter: claude\nstatus: accepted\n\
+                     {front}---\n{body}\n"
+                ),
+            );
+        }
+        let tied = |note: &str| {
+            fixture
+                .vault
+                .affects(note)
+                .expect("affects")
+                .expect("a file note")
+                .tied
+        };
+        assert_eq!(
+            tied("files/a/same.rs.md"),
+            ["decisions/Anchored in a.md", "decisions/Note of a.md"]
+        );
+        assert_eq!(tied("files/b/same.rs.md"), ["decisions/Path of b.md"]);
     }
 
     #[test]
