@@ -763,6 +763,8 @@ pub(super) struct Repair {
     /// The wiki's file pages: folded path below `wiki/files/` (no `.md`) to the page's vault path
     /// without `.md`.
     pages: BTreeMap<String, String>,
+    /// The folded vault path (no `.md`) of every wiki page: a link by that path opens it.
+    wiki: BTreeSet<String>,
 }
 
 impl Repair {
@@ -786,8 +788,6 @@ impl Repair {
         );
         let mut wiki = Vec::new();
         list_wiki(&root.join(WIKI_FOLDER), WIKI_FOLDER, &mut wiki);
-        // The wiki's own pages open too, so links to them are not broken.
-        notes.extend(wiki.iter().map(|rel| (rel.clone(), Note::parse(""))));
         Self::new(&notes, &wiki)
     }
 
@@ -805,7 +805,11 @@ impl Repair {
                 Some((fold(page.strip_prefix(&prefix)?), page.to_owned()))
             })
             .collect();
-        Self { names, pages }
+        let wiki = wiki
+            .iter()
+            .filter_map(|rel| rel.strip_suffix(".md").map(fold))
+            .collect();
+        Self { names, pages, wiki }
     }
 
     /// The link from a touched file to its own wiki page, when it has one.
@@ -922,6 +926,10 @@ impl Repair {
         };
         let name = target.split('#').next().unwrap_or_default().trim();
         if name.is_empty() || self.names.named(inner).is_some() || inner.contains('`') {
+            return None;
+        }
+        let path = link_name(inner);
+        if self.wiki.contains(path.strip_suffix(".md").unwrap_or(&path)) {
             return None;
         }
         let label = label.unwrap_or(target).trim();
