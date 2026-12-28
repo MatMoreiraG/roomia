@@ -2467,6 +2467,186 @@ impl SettingsFile {
     }
 }
 
+/// Why a typed text is not a value of its row's kind. Each front end words it itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextError {
+    Whole,
+    Decimal,
+    Toggle,
+}
+
+/// The value typed for a row of `kind`, as the file holds it. A list is split at commas.
+pub fn parse_row_text(kind: RowKind, text: &str) -> Result<Value, TextError> {
+    let text = text.trim();
+    match kind {
+        RowKind::Whole => text
+            .parse::<u64>()
+            .map(Value::from)
+            .map_err(|_| TextError::Whole),
+        RowKind::Decimal => text
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map(Value::from)
+            .ok_or(TextError::Decimal),
+        RowKind::List => Ok(Value::from(
+            text.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>(),
+        )),
+        RowKind::Toggle => match text {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(TextError::Toggle),
+        },
+        RowKind::Choice(_) | RowKind::ThemeFile | RowKind::Text => Ok(Value::from(text)),
+    }
+}
+
+/// The kind of a key [`SettingsFile::set`] takes.
+fn key_kind(key: &str) -> Option<RowKind> {
+    if let Some(field) = field(key) {
+        Some(match field.kind {
+            Kind::Bool => RowKind::Toggle,
+            Kind::Number { .. } => RowKind::Whole,
+            Kind::Choice(words) => RowKind::Choice(words),
+            Kind::Text => RowKind::Text,
+        })
+    } else if float_field(key).is_some() {
+        Some(RowKind::Decimal)
+    } else if parse_above_key(key).is_some() {
+        Some(RowKind::Choice(ABOVE_WORDS))
+    } else if key == HIDDEN_ROOMS_KEY {
+        Some(RowKind::List)
+    } else {
+        None
+    }
+}
+
+/// `model_permissions.accounts.ACCOUNT.models.ID` (or `.efforts.ID`) as account, table and id.
+/// The id is the rest of the key, so model ids containing `.` stay intact.
+fn parse_permission_key(key: &str) -> Option<(&str, &str, &str)> {
+    let rest = key.strip_prefix("model_permissions.accounts.")?;
+    let (at, table) = ["models", "efforts"]
+        .into_iter()
+        .filter_map(|table| Some((rest.find(&format!(".{table}."))?, table)))
+        .min()?;
+    let account = &rest[..at];
+    let id = &rest[at + table.len() + 2..];
+    (!account.trim().is_empty() && !id.trim().is_empty()).then_some((account, table, id))
+}
+
+fn no_setting(key: &str) -> SaveError {
+    SaveError::Invalid(format!("no setting {key}"))
+}
+
+impl SettingsFile {
+    /// Marks `model` for `account` and saves. The built-in mark is stored as no key. Returns
+    /// whether the file was written.
+    pub fn choose_model_permission(
+        &mut self,
+        account: &str,
+        model: &str,
+        mark: ModelPermission,
+    ) -> Result<bool, SaveError> {
+        let builtin = builtin_model_mark(account, model).unwrap_or_default();
+        let current = self
+            .settings
+            .model_permissions
+            .get(account)
+            .and_then(|entry| entry.models.get(model).copied());
+        let target = (mark != builtin).then_some(mark);
+        if current == target {
+            return Ok(false);
+        }
+        self.set_model_permission(account, model, target)?;
+        Ok(true)
+    }
+
+    /// The same for an effort, whose built-in mark is always `Ask`.
+    pub fn choose_effort_permission(
+        &mut self,
+        account: &str,
+        effort: &str,
+        mark: ModelPermission,
+    ) -> Result<bool, SaveError> {
+        let current = self
+            .settings
+            .model_permissions
+            .get(account)
+            .and_then(|entry| entry.efforts.get(effort).copied());
+        let target = (mark != ModelPermission::Ask).then_some(mark);
+        if current == target {
+            return Ok(false);
+        }
+        self.set_effort_permission(account, effort, target)?;
+        Ok(true)
+    }
+
+    /// The value in use for `key`, as text [`SettingsFile::set_text`] reads back.
+    pub fn get_text(&self, key: &str) -> Result<String, SaveError> {
+        if let Some((account, table, id)) = parse_permission_key(key) {
+            let mark = if table == "models" {
+                self.settings.model_mark(account, id)
+            } else {
+                self.settings.effort_mark(account, id)
+            };
+            return Ok(mark.as_str().to_owned());
+        }
+        key_kind(key).ok_or_else(|| no_setting(key))?;
+        Ok(match self.settings.value(key) {
+            // An agent without its own `above_default` entry asks.
+            None if parse_above_key(key).is_some() => "ask".to_owned(),
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => text,
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            Some(other) => other.to_string(),
+        })
+    }
+
+    /// Sets `key` from typed text and saves, with the checks of the Settings window.
+    pub fn set_text(&mut self, key: &str, text: &str) -> Result<(), SaveError> {
+        if let Some((account, table, id)) = parse_permission_key(key) {
+            let mark = ModelPermission::ALL
+                .into_iter()
+                .find(|mark| mark.as_str() == text.trim())
+                .ok_or_else(|| {
+                    SaveError::Invalid(format!("{key} must be one of blocked, ask, direct"))
+                })?;
+            if table == "models" {
+                self.choose_model_permission(account, id, mark)?;
+            } else {
+                self.choose_effort_permission(account, id, mark)?;
+            }
+            return Ok(());
+        }
+        let kind = key_kind(key).ok_or_else(|| no_setting(key))?;
+        let value = parse_row_text(kind, text).map_err(|error| {
+            let wanted = match error {
+                TextError::Whole => "a whole number",
+                TextError::Decimal => "a number",
+                TextError::Toggle => "true or false",
+            };
+            SaveError::Invalid(format!("{key} must be {wanted}"))
+        })?;
+        self.set(key, value)
+    }
+
+    /// Removes `key`, a mark included, so its default applies again, and saves.
+    pub fn unset_key(&mut self, key: &str) -> Result<(), SaveError> {
+        match parse_permission_key(key) {
+            Some((account, "models", id)) => self.set_model_permission(account, id, None),
+            Some((account, _, id)) => self.set_effort_permission(account, id, None),
+            None => self.unset(key),
+        }
+    }
+}
+
 fn legacy_path(path: &Path) -> Option<PathBuf> {
     (path.file_name()? == FILE_NAME).then(|| path.with_file_name(LEGACY_FILE))
 }
@@ -3533,6 +3713,27 @@ report = false
         assert_eq!(file.settings().poll.room_ms, 1000);
         let back: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back, json!({"roomia_binary": "/x"}));
+    }
+
+    #[test]
+    fn typed_text_sets_reads_and_unsets_keys_and_marks() {
+        let (_dir, path) = file("{}");
+        let mut settings = SettingsFile::load(&path).unwrap();
+        let mark = "model_permissions.accounts.codex.models.gpt-6.3-astra";
+        for (key, text) in [("poll.room_ms", "2000"), (mark, "blocked")] {
+            settings.set_text(key, text).unwrap();
+            assert_eq!(settings.get_text(key).unwrap(), text, "{key}");
+        }
+        assert!(settings.set_text("poll.room_ms", "soon").is_err());
+        assert!(settings.set_text("startup.tab", "nowhere").is_err());
+        assert!(settings.set_text(mark, "always").is_err());
+        assert!(settings.set_text("no.such", "1").is_err());
+        settings.unset_key("poll.room_ms").unwrap();
+        // The built-in mark is stored as no key.
+        settings.set_text(mark, "direct").unwrap();
+        assert!(settings.settings().model_permissions.is_empty());
+        assert_eq!(settings.get_text("poll.room_ms").unwrap(), "1000");
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "{}");
     }
 
     #[test]
