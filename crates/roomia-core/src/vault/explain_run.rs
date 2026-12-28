@@ -506,12 +506,16 @@ impl Vault {
                 break;
             }
             spent += estimate;
-            planned.push((claim.id.clone(), text, prompt));
+            let superseded = claim_key(&claim.text, &claim.evidence);
+            planned.push((claim.id.clone(), superseded, text, prompt));
         }
+        let room = self.root.parent().context("the vault is not in a room")?;
+        // Opened before the first call: an unreadable log fails here, with nothing paid.
+        let mut log = RunLog::open(&room.join(EXPLAIN_LOG_FILE))?;
         let mut out = Explained::default();
         let total = planned.len();
         progress(Progress::Calls(total));
-        for (number, (id, text, prompt)) in (1..).zip(&planned) {
+        for (number, (id, superseded, text, prompt)) in (1..).zip(&planned) {
             if stop() || !self.wiki() || !self.wiki_auto_update() {
                 out.stopped = true;
                 break;
@@ -557,12 +561,16 @@ impl Vault {
                 },
                 job: &answer.job,
             };
-            if let Err(error) = self.refresh_claim(
-                actor,
-                id,
-                Some(&reply_claim.text),
-                Some(reply_claim.evidence),
-            ) {
+            // The log lets go of the old claim first: a run killed in between still has it in
+            // its record, while the other order would let a resume file it a second time.
+            if let Err(error) = log.forget_claim(superseded).and_then(|()| {
+                self.refresh_claim(
+                    actor,
+                    id,
+                    Some(&reply_claim.text),
+                    Some(reply_claim.evidence),
+                )
+            }) {
                 out.failed = Some(format!("{error:#}"));
                 break;
             }
@@ -1353,6 +1361,443 @@ mod tests {
         let stale = fixture.vault.stale_claims()?;
         assert_eq!(stale.claims.len(), 1);
         assert_eq!(stale.claims[0].0.text, "Two returns one.");
+        Ok(())
+    }
+
+    #[test]
+    fn a_resume_after_a_selective_refresh_does_not_file_the_old_claim_again() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.room().join("room.toml"),
+            "[vault]\nwiki_auto_update = true\n",
+        )?;
+        // Both parts stay unfinished: only lib.rs gets a note, so the log keeps its claim.
+        for part in ["one", "two"] {
+            fixture.vault.run_explain(
+                &fixture.plan(&[part])?,
+                "en",
+                |_| {
+                    Ok(Answer {
+                        text: format!(
+                            "@@note {part}/src/lib.rs\nProsa.\n@@claim Old {part}.\n\
+                             @@quote {part}/src/lib.rs 1-1\n|fn {part}() {{}}\n@@end\n"
+                        ),
+                        writer: "fake".to_owned(),
+                        job: "j0001".to_owned(),
+                    })
+                },
+                || false,
+                |_| {},
+            )?;
+        }
+        let path = fixture.room().join(EXPLAIN_LOG_FILE);
+        let logged = RunLog::open(&path)?;
+        assert_eq!(logged.entries().len(), 2);
+
+        fs::write(
+            fixture.workspace.join("one/src/lib.rs"),
+            "fn one() { /* v2 */ }\n",
+        )?;
+        let done = fixture
+            .vault
+            .refresh_wiki_after_landing(
+                &["one/src/lib.rs".to_owned()],
+                "en",
+                |_| {
+                    Ok(Answer {
+                        text: "@@claim New one.\n@@quote one/src/lib.rs 1-1\n\
+                               |fn one() { /* v2 */ }\n"
+                            .to_owned(),
+                        writer: "fake".to_owned(),
+                        job: "j0002".to_owned(),
+                    })
+                },
+                |_| {},
+            )
+            .context("expected a refresh")?;
+        assert_eq!((done.made, done.claims, done.failed), (1, 1, None));
+        let refreshed = claim_records(&fixture)?;
+
+        // The resume files the logged claims before it looks at `stop`.
+        let planned = fixture.plan(&["one"])?;
+        let resumed = fixture
+            .vault
+            .run_explain(&planned, "en", fake, || true, |_| {})?;
+        assert_eq!(resumed.claims, 0);
+        assert_eq!(claim_records(&fixture)?, refreshed);
+        let after = RunLog::open(&path)?;
+        assert_eq!(after.entries()[0].ranges, logged.entries()[0].ranges);
+        assert_eq!(after.entries()[1], logged.entries()[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_refresh_drops_only_the_superseded_claim_from_the_log() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.room().join("room.toml"),
+            "[vault]\nwiki_auto_update = true\n",
+        )?;
+        // The part stays unfinished: only lib.rs gets a note, so the log keeps its claim.
+        let planned = fixture.plan(&["one"])?;
+        fixture.vault.run_explain(
+            &planned,
+            "en",
+            |_| {
+                Ok(Answer {
+                    text: "@@note one/src/lib.rs\nProsa.\n@@claim Old one.\n\
+                           @@quote one/src/lib.rs 1-1\n|fn one() {}\n@@end\n"
+                        .to_owned(),
+                    writer: "fake".to_owned(),
+                    job: "j0001".to_owned(),
+                })
+            },
+            || false,
+            |_| {},
+        )?;
+
+        // A claim on the same file that a killed run logged and never filed.
+        let path = fixture.room().join(EXPLAIN_LOG_FILE);
+        let mut log = RunLog::open(&path)?;
+        let mut notes = log.entries()[0].reply.clone().context("no reply")?;
+        let mut unfiled = notes[0].claims[0].clone();
+        unfiled.text = "Never filed.".to_owned();
+        notes[0].claims.push(unfiled);
+        log.finish(0, notes)?;
+        let logged = RunLog::open(&path)?;
+
+        fs::write(
+            fixture.workspace.join("one/src/lib.rs"),
+            "fn one() { /* v2 */ }\n",
+        )?;
+
+        // A rejected update leaves the log as it was.
+        let rejected = fixture
+            .vault
+            .refresh_stale_claims(
+                "en",
+                |_| {
+                    Ok(Answer {
+                        text: "I cannot.".to_owned(),
+                        writer: "fake".to_owned(),
+                        job: "j0002".to_owned(),
+                    })
+                },
+                || false,
+                |_| {},
+            )?
+            .context("expected a refresh")?;
+        assert_eq!(rejected.claims, 0);
+        assert_eq!(RunLog::open(&path)?.entries(), logged.entries());
+
+        let done = fixture
+            .vault
+            .refresh_stale_claims(
+                "en",
+                |_| {
+                    Ok(Answer {
+                        text: "@@claim New one.\n@@quote one/src/lib.rs 1-1\n\
+                               |fn one() { /* v2 */ }\n"
+                            .to_owned(),
+                        writer: "fake".to_owned(),
+                        job: "j0003".to_owned(),
+                    })
+                },
+                || false,
+                |_| {},
+            )?
+            .context("expected a refresh")?;
+        assert_eq!((done.claims, done.failed), (1, None));
+
+        // The resume files the claim that never was, and not the superseded one.
+        let resumed = fixture
+            .vault
+            .run_explain(&planned, "en", fake, || true, |_| {})?;
+        assert_eq!(resumed.claims, 1);
+        let texts: BTreeSet<String> = claim_records(&fixture)?
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(
+            texts,
+            BTreeSet::from(["Never filed.".to_owned(), "New one.".to_owned()])
+        );
+        Ok(())
+    }
+
+    /// Answers every file a prompt shows with a note and no claims.
+    fn explain_answer(prompt: &str) -> Result<Answer> {
+        let mut text = String::new();
+        for line in prompt.lines() {
+            if let Some(rest) = line.strip_prefix("### ")
+                && let Some(file) = rest.split(',').next()
+            {
+                text.push_str(&format!("@@note {file}\nProsa.\n@@end\n"));
+            }
+        }
+        Ok(Answer {
+            text,
+            writer: "fake".to_owned(),
+            job: "j0001".to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_mixed_refresh_rewrites_the_touched_claim_and_regenerates_only_the_rest() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.room().join("room.toml"),
+            "[vault]\nwiki_auto_update = true\n",
+        )?;
+        fixture.vault.run_explain(
+            &fixture.plan(&["one"])?,
+            "en",
+            explain_answer,
+            || false,
+            |_| {},
+        )?;
+        let actor = NoteActor::Agent {
+            writer: "fake",
+            job: "j0001",
+        };
+        fixture.vault.file_claim(
+            actor,
+            "One opens.",
+            vec![fixture.vault.quote("one/src/lib.rs", 1, 1)?],
+        )?;
+        fixture.vault.file_claim(
+            actor,
+            "Two is stable.",
+            vec![fixture.vault.quote("two/src/lib.rs", 1, 1)?],
+        )?;
+        let claims_before = claim_records(&fixture)?;
+        let lib_page = fixture.vault.root.join("wiki/files/one/src/lib.rs.md");
+        let lib_page_before = fs::read(&lib_page)?;
+        let records_before = fs::read(fixture.room().join(parts::RECORDS_FILE))?;
+
+        // Both files of `one` change; only the claim on lib.rs goes stale.
+        fs::write(
+            fixture.workspace.join("one/src/lib.rs"),
+            "fn one() { /* v2 */ }\n",
+        )?;
+        fs::write(
+            fixture.workspace.join("one/Cargo.toml"),
+            "[package]\n# v2\n",
+        )?;
+        let stale = fixture.vault.stale_claims()?;
+        assert_eq!(stale.claims.len(), 1);
+        assert_eq!(stale.claims[0].0.text, "One opens.");
+
+        let prompts = std::cell::RefCell::new(Vec::new());
+        let done = fixture
+            .vault
+            .refresh_wiki_after_landing(
+                &["one/src/lib.rs".to_owned(), "one/Cargo.toml".to_owned()],
+                "en",
+                |prompt| {
+                    prompts.borrow_mut().push(prompt.to_owned());
+                    if prompt.contains("Rewrite one claim") {
+                        return Ok(Answer {
+                            text: "@@claim One changed.\n@@quote one/src/lib.rs 1-1\n|fn one() { \
+                                   /* v2 */ }\n"
+                                .to_owned(),
+                            writer: "fake".to_owned(),
+                            job: "j0002".to_owned(),
+                        });
+                    }
+                    let mut text = String::new();
+                    for line in prompt.lines() {
+                        if let Some(rest) = line.strip_prefix("### ")
+                            && let Some(file) = rest.split(',').next()
+                        {
+                            text.push_str(&format!("@@note {file}\nProsa v2.\n@@end\n"));
+                        }
+                    }
+                    Ok(Answer {
+                        text,
+                        writer: "fake".to_owned(),
+                        job: "j0002".to_owned(),
+                    })
+                },
+                |_| {},
+            )
+            .context("expected a refresh")?;
+
+        // One claim call, then the part call for the file no claim touched — without the file
+        // the claim refresh owns.
+        let prompts = prompts.into_inner();
+        assert_eq!(prompts.len(), 2, "{prompts:#?}");
+        assert!(prompts[0].contains("Rewrite one claim"));
+        assert!(prompts[1].contains("### one/Cargo.toml,"));
+        assert!(!prompts[1].contains("one/src/lib.rs"), "{}", prompts[1]);
+        assert_eq!(
+            (done.made, done.left, done.claims, done.pages, done.failed),
+            (2, 0, 1, 1, None)
+        );
+
+        // Unchanged records: the untouched claim, the handled file's page and the parts record.
+        let claims_after = claim_records(&fixture)?;
+        assert_eq!(claims_after.len(), 2);
+        for (text, record) in &claims_before {
+            if text == "Two is stable." {
+                let kept = claims_after
+                    .iter()
+                    .find(|(other, _)| other == text)
+                    .context("kept claim")?;
+                assert_eq!(kept.1, *record);
+            }
+        }
+        assert!(claims_after.iter().any(|(text, _)| text == "One changed."));
+        assert_eq!(fs::read(&lib_page)?, lib_page_before);
+        let cargo_page =
+            fs::read_to_string(fixture.vault.root.join("wiki/files/one/Cargo.toml.md"))?;
+        assert!(cargo_page.contains("v2"), "{cargo_page}");
+        assert_eq!(
+            fs::read(fixture.room().join(parts::RECORDS_FILE))?,
+            records_before
+        );
+        // The changed files make the part out of date; the untouched part keeps its record.
+        let states = fixture.states()?;
+        assert!(matches!(states[0], State::OutOfDate { .. }), "{states:?}");
+        assert_eq!(states[1], State::NeverDone);
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_deferred_by_the_budget_still_owns_its_file() -> Result<()> {
+        let fixture = Fixture::new()?;
+        // One file big enough that only some of the claims quoting it fit the refresh budget.
+        let mut big = String::from("fn big() {\n    let marker = 1;\n    marker + 1\n}\n");
+        while big.len() < 45_000 {
+            big.push_str("    // padding to grow the file past the refresh budget\n");
+        }
+        fs::write(fixture.workspace.join("one/src/big.rs"), &big)?;
+        for args in [
+            &["add", "-A"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "big",
+            ][..],
+        ] {
+            let out = project_git(&fixture.workspace).args(args).output()?;
+            ensure!(out.status.success(), "git {args:?} failed");
+        }
+        fs::write(
+            fixture.room().join("room.toml"),
+            "[vault]\nwiki_auto_update = true\n",
+        )?;
+        fixture.vault.run_explain(
+            &fixture.plan(&["one"])?,
+            "en",
+            explain_answer,
+            || false,
+            |_| {},
+        )?;
+        let actor = NoteActor::Agent {
+            writer: "fake",
+            job: "j0001",
+        };
+        for n in 1..=4 {
+            fixture.vault.file_claim(
+                actor,
+                &format!("Big claim number {n}."),
+                vec![fixture.vault.quote("one/src/big.rs", 1, 3)?],
+            )?;
+        }
+        let claims_before = claim_records(&fixture)?;
+        let pages_before: Vec<(String, Vec<u8>)> = [
+            "wiki/files/one/src/big.rs.md",
+            "wiki/All files.md",
+            "wiki/Home.md",
+        ]
+        .iter()
+        .map(|page| {
+            let path = fixture.vault.root.join(page);
+            Ok(((*page).to_owned(), fs::read(&path)?))
+        })
+        .collect::<Result<_>>()?;
+
+        // The quoted lines change: every claim on the file goes stale at once.
+        let changed = big.replacen("    marker + 1\n", "    marker + 2\n", 1);
+        fs::write(fixture.workspace.join("one/src/big.rs"), changed)?;
+        let stale = fixture.vault.stale_claims()?;
+        assert_eq!(stale.claims.len(), 4);
+
+        let prompts = std::cell::RefCell::new(Vec::new());
+        let done = fixture
+            .vault
+            .refresh_wiki_after_landing(
+                &["one/src/big.rs".to_owned()],
+                "en",
+                |prompt| {
+                    prompts.borrow_mut().push(prompt.to_owned());
+                    Ok(Answer {
+                        text: concat!(
+                            "@@claim Big adds two now.\n",
+                            "@@quote one/src/big.rs 1-3\n",
+                            "|fn big() {\n",
+                            "|    let marker = 1;\n",
+                            "|    marker + 2\n",
+                        )
+                        .to_owned(),
+                        writer: "fake".to_owned(),
+                        job: "j0002".to_owned(),
+                    })
+                },
+                |_| {},
+            )
+            .context("expected a refresh")?;
+
+        // Only claim calls ran: the deferred claim still owns the file, so no part call — and
+        // no page write — repeats it.
+        let prompts = prompts.into_inner();
+        assert!(!prompts.is_empty());
+        assert!(
+            prompts
+                .iter()
+                .all(|prompt| prompt.contains("Rewrite one claim")),
+            "{prompts:#?}"
+        );
+        assert_eq!(done.made, prompts.len());
+        assert!(done.made < 4, "the budget deferred nothing: {done:?}");
+        assert_eq!((done.claims, done.pages, done.failed), (done.made, 0, None));
+        assert_eq!(done.left, 4 - done.made);
+        for page in &pages_before {
+            assert_eq!(
+                fs::read(fixture.vault.root.join(&page.0))?,
+                page.1,
+                "{} was written again",
+                page.0
+            );
+        }
+
+        // The deferred claim is still stale with its record as it was; the rest are current.
+        let stale = fixture.vault.stale_claims()?;
+        assert_eq!(stale.claims.len(), 1);
+        let deferred = &stale.claims[0].0.text;
+        let claims_after = claim_records(&fixture)?;
+        let before_record = &claims_before
+            .iter()
+            .find(|(text, _)| text == deferred)
+            .context("deferred claim before")?
+            .1;
+        let after_record = &claims_after
+            .iter()
+            .find(|(text, _)| text == deferred)
+            .context("deferred claim after")?
+            .1;
+        assert_eq!(before_record, after_record);
+        assert!(
+            claims_after
+                .iter()
+                .any(|(text, _)| text == "Big adds two now.")
+        );
         Ok(())
     }
 }

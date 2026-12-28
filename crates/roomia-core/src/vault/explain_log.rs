@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
+    claims::{ClaimKey, claim_key},
     explain::{Call, Plan},
     explain_reply::{Prompt, ReplyNote},
     ranges::{SkipReason, SourceRange},
@@ -196,6 +197,26 @@ impl RunLog {
         self.entries
             .retain(|entry| !entry.ranges.is_empty() || !entry.left_out.is_empty());
         self.save()
+    }
+
+    /// Drops the logged copies of the stored claim `superseded`, which a refresh is about to
+    /// rewrite, so a resumed run does not file it again. An untouched log is not written.
+    pub(super) fn forget_claim(&mut self, superseded: &ClaimKey) -> Result<()> {
+        let mut dropped = false;
+        for note in self
+            .entries
+            .iter_mut()
+            .flat_map(|entry| entry.reply.iter_mut().flatten())
+        {
+            let before = note.claims.len();
+            note.claims
+                .retain(|claim| claim_key(&claim.text, &claim.evidence) != *superseded);
+            dropped |= note.claims.len() != before;
+        }
+        if dropped {
+            self.save()?;
+        }
+        Ok(())
     }
 
     fn save(&self) -> Result<()> {
