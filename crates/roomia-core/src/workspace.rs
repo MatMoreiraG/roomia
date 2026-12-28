@@ -581,7 +581,7 @@ pub fn require_git_repository(folder: &Path) -> Result<()> {
         output.status.success(),
         "{} is not a git repository. roomia gives each chair its own git worktree, so the \
          project folder must be a git repository. roomia does not run `git init` for you. \
-         Run this in the folder, then try again:\n\n  git init && git add -A && git commit -m \"first commit\"",
+         Run this in the folder, then try again:\n\n  git init && git add -A && git commit --allow-empty -m \"first commit\"",
         folder.display()
     );
     Ok(())

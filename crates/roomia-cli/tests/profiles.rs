@@ -650,7 +650,11 @@ fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Resul
     assert!(stdout(&output).contains("mine is your default profile"));
     let text = fs::read_to_string(fixture.config().join("profiles/mine.toml"))?;
     assert!(text.contains("leader_may_change = []"), "{text}");
-    assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
+    let chairs = roomia_core::call_policy::RoomPolicy::default().chairs;
+    assert!(
+        text.contains(&format!("[room]\nchairs = {chairs}\n")),
+        "{text}"
+    );
     assert!(!legacy.exists());
     assert_eq!(fs::read_to_string(&archive)?, legacy_text);
     let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
@@ -750,7 +754,8 @@ fn setup_asks_each_setting_with_its_checkbox_and_asks_again_on_a_bad_answer() ->
     let short = fixture.run(&["setup", "--ask"], &[], Some("short\n"))?;
     assert!(short.status.success(), "{}", stderr(&short));
     let text = fs::read_to_string(fixture.config().join("profiles/short.toml"))?;
-    assert!(text.contains("chairs = 4"), "{text}");
+    let chairs = roomia_core::call_policy::RoomPolicy::default().chairs;
+    assert!(text.contains(&format!("chairs = {chairs}")), "{text}");
     assert!(!fixture.config().join("config.toml").exists());
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(fixture.config().join("settings.json"))?)?;

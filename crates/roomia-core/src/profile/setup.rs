@@ -17,6 +17,7 @@ use super::{
     valid_name,
 };
 use crate::{
+    call_policy::RoomPolicy,
     route::valid_agent_name,
     settings::{self, SettingsFile},
 };
@@ -64,7 +65,8 @@ pub fn room_questions() -> Vec<Question> {
         question(
             "room.chairs",
             "Chairs: jobs that run at once",
-            Some(Integer(4)),
+            // One or two by this machine's size, as a room with the setting unset.
+            Some(Integer(RoomPolicy::default().chairs as i64)),
         ),
         question(
             "workspace.worktrees",
@@ -310,7 +312,11 @@ mod tests {
         .text()?;
         let profile = Profile::parse("mine", Source::Builtin, &text)?;
         assert!(profile.leader_may_change.is_empty());
-        assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
+        let chairs = RoomPolicy::default().chairs;
+        assert!(
+            text.contains(&format!("[room]\nchairs = {chairs}\n")),
+            "{text}"
+        );
         assert!(
             !text.contains("[routing.claude]"),
             "no routing overrides asked: {text}"
