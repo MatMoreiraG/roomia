@@ -35,6 +35,9 @@ use crate::{
 
 /// How often a running test is asked for news.
 const POLL: Duration = Duration::from_millis(200);
+/// Sessions a Quick run covers (`QUICK` of `roomia scores test`); a bigger plan whose spend is
+/// unknown is warned about next to the Run button.
+const QUICK_SESSIONS: usize = 12;
 
 /// User-facing strings of the Model test window, routed through `roomia_i18n::t`.
 mod words {
@@ -112,6 +115,9 @@ mod words {
     pub fn show_plan() -> &'static str {
         t("model_test.show_plan", "Show the plan (free)")
     }
+    pub fn pick_missing(missing: &str) -> String {
+        t("model_test.pick_missing", "Still to pick: {missing}").replace("{missing}", missing)
+    }
     pub fn planning() -> &'static str {
         t("model_test.planning", "Making the plan…")
     }
@@ -145,6 +151,13 @@ mod words {
             "model_test.cost_unknown",
             "unknown, no job of this model has been measured",
         )
+    }
+    pub fn spend_unknown(sessions: usize) -> String {
+        t(
+            "model_test.spend_unknown",
+            "The size of the spend is unknown for {sessions} sessions: no job of this model has been measured. The Quick size runs fewer.",
+        )
+        .replace("{sessions}", &sessions.to_string())
     }
     pub fn cost_points(total: &str, session: &str) -> String {
         t(
@@ -474,6 +487,9 @@ mod words {
     }
     pub fn send_close() -> &'static str {
         t("model_test.send_close", "Close")
+    }
+    pub fn close() -> &'static str {
+        t("model_test.close", "Close")
     }
     pub fn source_line(source: &str, runs: u32, left_out: u32, first: &str, last: &str) -> String {
         t(
@@ -1046,6 +1062,19 @@ impl ScoresWindow {
         false
     }
 
+    /// The window's own close, from its button or Escape: the same question as the window
+    /// manager's close while a test runs, and a shown question is dropped first.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask_close.is_some() {
+            self.ask_close = None;
+            cx.notify();
+            return;
+        }
+        if self.may_close(AskClose::Window, cx) {
+            window.remove_window();
+        }
+    }
+
     fn filter_category(&mut self, category: Option<Category>, cx: &mut Context<Self>) {
         self.filter.category = category;
         self.read_notes(cx);
@@ -1232,18 +1261,50 @@ impl ScoresWindow {
             .child(text.into())
     }
 
+    /// What the plan still waits for, named as its rows are.
+    fn missing_picks(&self) -> String {
+        let picks = self.test.picks();
+        let mut missing = Vec::new();
+        if picks.agent.is_none() {
+            missing.push(words::agent());
+        }
+        if picks.model.is_none() {
+            missing.push(words::model());
+        }
+        if picks.effort.is_none() {
+            missing.push(words::effort());
+        }
+        if picks.size.is_none() {
+            missing.push(words::size());
+        }
+        if picks.size.is_some_and(Size::needs_category) && picks.category.is_none() {
+            missing.push(words::category());
+        }
+        missing.join(", ")
+    }
+
     fn plan_button(&self, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
+        let s = &theme.sizes;
         let ready = self.test.picks().request().is_some();
-        div().flex().child(
-            button(theme, "test-show-plan", words::show_plan(), ready)
-                .when(!ready, |el| {
-                    el.cursor_default().opacity(theme.opacity.stopped)
-                })
-                .when(ready, |el| {
-                    el.on_click(cx.listener(|this, _, _, cx| this.make_plan(cx)))
-                }),
-        )
+        let missing = (!ready).then(|| self.missing_picks());
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(s.small))
+            .child(
+                button(theme, "test-show-plan", words::show_plan(), ready)
+                    .when(!ready, |el| {
+                        el.cursor_default().opacity(theme.opacity.stopped)
+                    })
+                    .when(ready, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| this.make_plan(cx)))
+                    }),
+            )
+            .when_some(missing, |el, missing| {
+                el.child(note(theme, words::pick_missing(&missing)))
+            })
     }
 
     fn state(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1319,8 +1380,18 @@ impl ScoresWindow {
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .justify_end()
                     .gap(px(s.pad_small))
+                    .when_some(self.unknown_spend(planned), |el, sessions| {
+                        el.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(hsla(c.warn))
+                                .child(words::spend_unknown(sessions)),
+                        )
+                    })
                     .child(
                         button(theme, "test-cancel", words::cancel(), false).on_click(cx.listener(
                             |this, _, _, cx| {
@@ -1336,6 +1407,18 @@ impl ScoresWindow {
                         )
                     }),
             )
+    }
+
+    /// The sessions to run when their spend cannot be sized: the cost is unknown and there are
+    /// more than a Quick run's worth.
+    fn unknown_spend(&self, planned: &Planned) -> Option<usize> {
+        let unknown = planned
+            .plan
+            .cost
+            .as_ref()
+            .is_some_and(|cost| cost.kind == PriceKind::Unknown);
+        (planned.can_start() && unknown && planned.plan.to_run > QUICK_SESSIONS)
+            .then_some(planned.plan.to_run)
     }
 
     /// How far a run is, and its sessions with the newest first.
@@ -1857,6 +1940,22 @@ impl Render for ScoresWindow {
         }
         let s = &theme.sizes;
         let question = self.ask_close.map(|ask| self.close_question(ask, cx));
+        // A tiling desktop shows no title bar, so the window carries its own close.
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(theme.colors.line))
+            .child(self.title(words::window_title()))
+            .child(div().flex_1())
+            .child(
+                button(&theme, "test-close", words::close(), false)
+                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+            );
         let body = if self.offer.is_open() {
             self.offer(cx).into_any_element()
         } else {
@@ -1865,7 +1964,6 @@ impl Render for ScoresWindow {
                 .flex_col()
                 .p(px(s.pad))
                 .gap(px(s.pad))
-                .child(self.title(words::window_title()))
                 .child(words::private())
                 .child(note(&theme, words::needs()))
                 .child(self.picker(cx))
@@ -1880,6 +1978,7 @@ impl Render for ScoresWindow {
                 .into_any_element()
         };
         div()
+            .id("model-test-window")
             .size_full()
             .flex()
             .flex_col()
@@ -1887,7 +1986,14 @@ impl Render for ScoresWindow {
             .font(self.fonts.ui.clone())
             .text_size(px(s.text))
             .text_color(hsla(theme.colors.text))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .children(question)
+            .child(header)
             .child(body)
     }
 }

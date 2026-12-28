@@ -96,14 +96,26 @@ impl Size {
     }
 }
 
-/// What the person has picked so far. Nothing is picked for them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What the person has picked so far. The effort starts on the CLI's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picks {
     pub agent: Option<String>,
     pub model: Option<String>,
     pub effort: Option<EffortPick>,
     pub size: Option<Size>,
     pub category: Option<Category>,
+}
+
+impl Default for Picks {
+    fn default() -> Self {
+        Self {
+            agent: None,
+            model: None,
+            effort: Some(EffortPick::CliDefault),
+            size: None,
+            category: None,
+        }
+    }
 }
 
 /// One change of the picks.
@@ -364,7 +376,7 @@ impl Test {
                 if self.picks.agent.as_ref() != Some(&agent) {
                     // Another account has other models and efforts.
                     self.picks.model = None;
-                    self.picks.effort = None;
+                    self.picks.effort = Some(EffortPick::CliDefault);
                 }
                 self.picks.agent = Some(agent);
             }
@@ -1133,13 +1145,13 @@ mod tests {
     }
 
     #[test]
-    fn another_agent_clears_the_model_and_the_effort() {
+    fn another_agent_clears_the_model_and_resets_the_effort() {
         let mut test = picked();
         test.pick(Pick::Agent("claude".into()));
         assert_eq!(test.picks().model.as_deref(), Some("opus"));
         test.pick(Pick::Agent("codex".into()));
         assert_eq!(test.picks().model, None);
-        assert_eq!(test.picks().effort, None);
+        assert_eq!(test.picks().effort, Some(EffortPick::CliDefault));
         assert_eq!(test.picks().size, Some(Size::Quick));
     }
 

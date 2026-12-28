@@ -1477,7 +1477,7 @@ mod tests {
         );
         assert_eq!(
             direct_models(&settings, "claude2"),
-            ["claude-haiku-5-5", "my-model"]
+            ["claude-sonnet-5-6", "claude-haiku-5-5", "my-model"]
         );
         assert!(direct_models(&settings, "copilot").is_empty());
     }

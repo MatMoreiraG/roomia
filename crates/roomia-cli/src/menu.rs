@@ -1007,7 +1007,7 @@ mod tests {
         );
         let medium = Some(Effort::Medium);
         assert_eq!(found.len(), 3, "{found:?}");
-        assert!(found.contains(&("claude-sonnet-5-5".to_owned(), medium, false)));
+        assert!(found.contains(&("claude-sonnet-5-6".to_owned(), medium, false)));
         assert!(found.contains(&("listed".to_owned(), medium, true)));
         assert!(found.contains(&("tested".to_owned(), Some(Effort::High), true)));
 
