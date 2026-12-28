@@ -103,6 +103,8 @@ struct Connection {
     client: Mutex<Option<String>>,
     /// The posture the leader last saw on this connection, and when.
     shown: Mutex<Option<(Mode, DateTime<Utc>)>>,
+    /// The event seqs the last inbox footer on this connection counted.
+    footer_shown: Mutex<Vec<u64>>,
     /// Serialize replies.
     replies: Mutex<()>,
     /// Set by initialize: only a client that connected properly leads and gets reminders.
@@ -146,9 +148,9 @@ impl Connection {
         Some(line)
     }
 
-    /// The persistent inbox footer: unread events past the leader's cursor, on every tool reply
-    /// while there are any, leaving out the job results this reply delivers (`id X` selectors).
-    /// Called agents do not lead and get none.
+    /// The inbox footer: unread events past the leader's cursor, on a tool reply when they
+    /// differ from those of the last footer on this connection, leaving out the job results this
+    /// reply delivers (`id X` selectors). Called agents do not lead and get none.
     fn inbox(&self, room: &Room, delivered: &[String]) -> Option<String> {
         if self.called_agent {
             return None;
@@ -165,7 +167,14 @@ impl Connection {
                     .any(|selector| selector.strip_prefix("id ") == Some(id))
             })
         });
-        inbox.footer(Utc::now())
+        let footer = inbox.footer(Utc::now())?;
+        let unread: Vec<u64> = inbox.unread.iter().map(|event| event.seq).collect();
+        let mut shown = lock(&self.footer_shown);
+        if *shown == unread {
+            return None;
+        }
+        *shown = unread;
+        Some(footer)
     }
 
     fn ask(&self, message: &str, write: &impl Fn(Option<Value>)) -> Option<bool> {

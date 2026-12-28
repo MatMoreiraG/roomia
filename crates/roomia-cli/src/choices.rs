@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use roomia_core::{
     adapter::{Config, Effort},
     adapters::{codex, cursor, devin},
-    models::Catalog,
+    models::{Catalog, has_real_list},
     route::Settings,
 };
 
@@ -110,9 +110,9 @@ impl<'a> Choices<'a> {
             return Ok(None);
         }
         let Some(mut models) = self.models() else {
-            return Ok(Some(format!(
-                "{agent}: no model list available to verify {model:?}."
-            )));
+            // A program that never publishes a list has nothing missing to report.
+            return Ok(has_real_list(self.adapter.name())
+                .then(|| format!("{agent}: no model list available to verify {model:?}.")));
         };
         if models.contains(&model) {
             return Ok(None);
@@ -260,6 +260,31 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_missing_list_warns_only_where_one_is_published() {
+        for (adapter, warns) in [
+            (Agent::Claude, false),
+            (Agent::Copilot, false),
+            (Agent::Local, false),
+            (Agent::Codex, true),
+            (Agent::Cursor, true),
+            (Agent::Devin, true),
+            (Agent::Agy, true),
+            (Agent::Opencode, true),
+        ] {
+            let choices = Choices {
+                adapter,
+                configured: None,
+                catalog: None,
+                reported: Catalog::default(),
+            };
+            let warning = choices
+                .model_warning(adapter.name(), Some("some-model"), false)
+                .unwrap();
+            assert_eq!(warning.is_some(), warns, "{adapter:?}: {warning:?}");
+        }
     }
 
     #[test]

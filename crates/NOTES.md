@@ -1480,7 +1480,7 @@ in the room. A shell or panel can poll this command for job markers, unread resu
 leader's quota. Standalone mode takes no stdin and uses the adapter's regular quota source, such
 as Codex rollouts or the agy cache. Job state is also available through `roomia jobs` and MCP.
 
-The footer counts unread background results in the current room. MCP groups unread notices on active tool replies, and `job_result` returns failed jobs with their reason and any available output paths.
+The footer counts unread background results in the current room. MCP groups unread notices on active tool replies, showing the `inbox` footer only when the unread events differ from the last footer on that connection, and `job_result` returns failed jobs with their reason and any available output paths.
 
 The desktop app sets `ROOMIA_APP=1` for its `roomia lead` child. When `ROOMIA_APP` is present,
 `roomia statusline` leaves stdout empty in hook and standalone mode. It still saves the Claude

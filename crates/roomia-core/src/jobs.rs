@@ -2029,7 +2029,7 @@ struct InboxStamp {
 }
 
 impl Inbox {
-    /// One footer line for every tool reply while events are unread: how many, the first few,
+    /// One footer line for a tool reply while events are unread: how many, the first few,
     /// the oldest age and the last `seq`.
     pub fn footer(&self, now: DateTime<Utc>) -> Option<String> {
         let oldest = self
