@@ -223,9 +223,7 @@ fn room_value(room: &Room, key: &str) -> Result<String> {
         Some(toml::Value::String(text)) => text,
         Some(value) => value.to_string(),
         // The one wiki switch outside the field list; unset means on.
-        None if key == "vault.wiki" => Vault::at(room.path(), &room.workspace())
-            .wiki()
-            .to_string(),
+        None if key == "vault.wiki" => Vault::at(room.path(), &room.workspace()).wiki().to_string(),
         None => match fields::room_field(&key) {
             Some(field) => format!("(not set; default: {})", field.default.listing_text()),
             None => "(not set)".to_owned(),

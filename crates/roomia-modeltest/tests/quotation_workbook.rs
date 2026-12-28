@@ -1016,7 +1016,7 @@ fn level_2_gate() -> Result<()> {
 }
 #[cfg(unix)]
 #[test]
-fn level_3_gate()-> Result<()> {
+fn level_3_gate() -> Result<()> {
     gate(3)
 }
 
@@ -1059,7 +1059,7 @@ fn bundles_repeat_and_situations_vary() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn formulas_follow_the_published_format()-> Result<()> {
+fn formulas_follow_the_published_format() -> Result<()> {
     let p = QuotationWorkbook::new(1, 4)?;
     let right = Facts::read(&p.visible_files()).helper_columns("");
     for e in TRUE_FORMULAS {
@@ -1075,7 +1075,7 @@ fn formulas_follow_the_published_format()-> Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn spelling_is_free_and_bad_files_only_fail()-> Result<()> {
+fn spelling_is_free_and_bad_files_only_fail() -> Result<()> {
     let p = QuotationWorkbook::new(1, 4)?;
     let right = Facts::read(&p.visible_files()).helper_columns("");
     let b = deliver(&p, Some(&respell(&right)), None)?;

@@ -264,6 +264,11 @@ pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for (relative, create) in [(".local/share/devin", true), (".config/devin", false)] {
         let path = home.join(relative);
+        // `~/.config/devin` holds only configuration: linked, the sandbox keeps it read-only.
+        if !create && let Some(real) = crate::platform::linked_config_folder(&path)? {
+            dirs.push(real);
+            continue;
+        }
         match fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(
                 metadata.is_dir(),

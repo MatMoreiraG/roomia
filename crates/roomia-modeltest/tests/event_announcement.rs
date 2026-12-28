@@ -172,10 +172,7 @@ mod gate {
                         claim: claim.into(),
                         performance: performance.into(),
                         topic: topic.trim_end_matches(".note").into(),
-                        audience: words
-                            .split_once(" for ")
-                            .map_or("everyone", |w| w.1)
-                            .into(),
+                        audience: words.split_once(" for ").map_or("everyone", |w| w.1).into(),
                         value: value.into(),
                     }
                 })
@@ -401,9 +398,10 @@ mod gate {
                 expect(&p, &padded, &BOTH)?;
 
                 if level == 2 {
-                    assert!(a.iter().any(|f| {
-                        f["claim"].as_str().unwrap().ends_with(".reduced.who")
-                    }));
+                    assert!(
+                        a.iter()
+                            .any(|f| { f["claim"].as_str().unwrap().ends_with(".reduced.who") })
+                    );
                     assert!(records.changes.iter().any(|c| c.performance != "all"));
                 }
                 if level == 3 {

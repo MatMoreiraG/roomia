@@ -303,10 +303,8 @@ impl Event {
             let x = self.volunteer(&action.absent)?;
             let s = self.shift(&action.shift)?;
             let c = self.volunteer(&action.cover)?;
-            let valid = absences.contains(&x)
-                && base[x].contains(&s)
-                && reserves.contains(&c)
-                && c != x;
+            let valid =
+                absences.contains(&x) && base[x].contains(&s) && reserves.contains(&c) && c != x;
             ok[COVERAGE] &= valid && covers.insert((x, s), c).is_none();
         }
         for &x in &absences {
@@ -347,10 +345,8 @@ impl Event {
             rest
         };
         !self.solvable(&shifts, &absences, limit)
-            && (0..shifts.len())
-                .all(|i| self.solvable(&without(&shifts, i), &absences, limit))
-            && (0..absences.len())
-                .all(|i| self.solvable(&shifts, &without(&absences, i), limit))
+            && (0..shifts.len()).all(|i| self.solvable(&without(&shifts, i), &absences, limit))
+            && (0..absences.len()).all(|i| self.solvable(&shifts, &without(&absences, i), limit))
             && (!claim.spending || self.solvable(&shifts, &absences, u64::MAX))
     }
 
@@ -368,9 +364,10 @@ impl Event {
                 if absent.as_ref().is_some_and(|n| !self.absences.contains(n)) {
                     return false;
                 }
-                let apart = shifts.iter().enumerate().all(|(i, &a)| {
-                    shifts[i + 1..].iter().all(|&b| !self.fits(&[a], b))
-                });
+                let apart = shifts
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &a)| shifts[i + 1..].iter().all(|&b| !self.fits(&[a], b)));
                 let supply = (0..self.volunteers.len())
                     .filter(|&v| absent.as_ref() != Some(&self.volunteers[v].id))
                     .filter(|&v| shifts.iter().any(|&s| self.eligible(v, s)))

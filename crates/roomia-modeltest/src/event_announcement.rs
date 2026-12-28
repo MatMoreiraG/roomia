@@ -368,7 +368,9 @@ impl World {
                 original.id = format!("{letter}{:02}", i + 1);
             }
         }
-        world.lines.sort_by_key(|l| (l.performance, l.topic as usize));
+        world
+            .lines
+            .sort_by_key(|l| (l.performance, l.topic as usize));
         world
     }
 
@@ -576,7 +578,11 @@ impl World {
         }
         let register = |file: &str| {
             let mut text = String::from("record\tperformance\ttopic\tvalue\n");
-            for o in self.originals.iter().filter(|o| o.topic.register().0 == file) {
+            for o in self
+                .originals
+                .iter()
+                .filter(|o| o.topic.register().0 == file)
+            {
                 text.push_str(&format!(
                     "{}\t{}\t{}\t{}\n",
                     o.id,

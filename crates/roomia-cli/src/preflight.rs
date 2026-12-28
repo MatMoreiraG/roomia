@@ -2,6 +2,9 @@
 //! job exists (preflight). Both read what roomia already knows (the role policy `room_status`
 //! shows, the model choices, the quota reading `call_agent` makes); nothing here runs an agent.
 
+use std::path::Path;
+
+use anyhow::Result;
 use roomia_core::{
     adapter::{Config, Effort},
     adapters::{cursor, devin},
@@ -179,6 +182,52 @@ pub fn contract_check(
         },
         true,
     )
+}
+
+/// The CLI configuration the call reaches through symbolic links: refused before a job exists
+/// when the sandbox can't protect it. `None` when there is no link to report.
+pub fn linked_config_check(room: &Room, agent: Agent, config: &Config) -> Option<Check> {
+    let found = roomia_core::platform::linked_cli_config(
+        room,
+        agent.name(),
+        config,
+        config.role.as_deref(),
+    );
+    let (ok, detail) = match found {
+        Ok(links) if links.is_empty() => return None,
+        Ok(links) => (true, links.join("; ")),
+        Err(error) => (false, format!("{error:#}")),
+    };
+    Some(Check::new("cli_config", Some(ok), detail, true))
+}
+
+/// `roomia doctor`: the preflight checks of every agent of the room, without a call.
+pub fn doctor(room_path: &Path) -> Result<()> {
+    let room = Room::open(room_path)?;
+    let settings = Settings::load(room.path())?;
+    for name in settings.agents() {
+        println!("{name}");
+        let instance = match Instance::resolve(&room, &settings, name) {
+            Ok(instance) => instance,
+            Err(error) => {
+                println!("  FAIL  {error:#}");
+                continue;
+            }
+        };
+        let mut config = Config::default();
+        instance.configure(&mut config);
+        let mut found = checks(&room, &instance, None, false);
+        found.extend(linked_config_check(&room, instance.adapter(), &config));
+        for check in found.iter().filter(|check| check.ok.is_some()) {
+            let mark = if check.ok == Some(true) {
+                "ok  "
+            } else {
+                "FAIL"
+            };
+            println!("  {mark}  {}: {}", check.check, check.detail);
+        }
+    }
+    Ok(())
 }
 
 /// What this call may do once it starts, from the role policy, the agent's model choices and

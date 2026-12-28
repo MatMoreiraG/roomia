@@ -332,8 +332,7 @@ impl Instance {
                 // The whole request says no more than "infeasible" unless
                 // every part of it is needed for the conflict.
                 let padded = wanted == self.all()
-                    && (0..self.items.len())
-                        .any(|k| self.optimum(wanted & !(1 << k)).is_none());
+                    && (0..self.items.len()).any(|k| self.optimum(wanted & !(1 << k)).is_none());
                 self.optimum(wanted).is_none() && !padded
             }
             Certificate::EarliestArrival { item, arrival } => {
