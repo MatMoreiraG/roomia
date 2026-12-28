@@ -2175,7 +2175,7 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
-fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role() -> Result<()> {
+fn call_agent_refuses_test_requests_only_with_check_enabled_and_a_writing_role() -> Result<()> {
     skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -2193,7 +2193,7 @@ fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role(
         }
         Ok(transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?.remove(0))
     };
-    let refusal = "The merge queue check gate runs this room's tests when the job finishes and \
+    let refusal = "The merge queue runs this room's tests when the job finishes and \
                    sends failures back to the agent. Remove the request to run tests or clippy \
                    from the task. Ask for cargo fmt only. Test counts come from the merge record \
                    in job_result.\nThe offending line is \"Run `cargo test --workspace`.\"";
@@ -3849,7 +3849,7 @@ fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
         let card = data(reply);
         let card = card["card"].as_str().unwrap();
         if name != "leader" {
-            assert!(card.contains("The check gate runs the tests."), "{card}");
+            assert!(card.contains("The merge queue runs the tests."), "{card}");
             assert!(card.contains("the merge record of job_result"), "{card}");
         }
         rest = rest.strip_prefix(card).unwrap();
@@ -3908,7 +3908,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     ]);
     let replies = transcript(&room, dir.path(), &requests, false)?;
     let test_rule = "Never ask a called agent to run the test suite or clippy because the merge \
-                     queue check gate runs them and sends failures back.";
+                     queue runs them and sends failures back.";
     for (version, reply) in versions.iter().zip(&replies) {
         assert_eq!(reply["result"]["protocolVersion"], *version);
         let instructions = reply["result"]["instructions"].as_str().unwrap();
@@ -3927,7 +3927,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "gemini_handoff",
             "verbatim",
             "report unread finishes together.",
-            "The merge queue check gate runs the checks.",
+            "The merge queue runs the checks.",
             test_rule,
         ] {
             assert!(instructions.contains(fragment));

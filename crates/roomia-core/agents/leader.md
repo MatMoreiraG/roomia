@@ -7,7 +7,7 @@ This card gives the standing rules for leading a room.
 - Call inbox when the footer says "N unread". It lists finished, blocked, failed and cancelled jobs, handoffs and "spend without job" (an account's quota rose while no roomia job ran, for example the owner using that CLI by hand).
 - Check cost and route before choosing an agent. A token costs the same on every provider: weigh delegating against doing the work yourself.
 ## Before each call
-- Never ask a called agent to run the test suite or clippy, and never ask it for test counts. The merge queue check gate runs the room's `[tests]` commands when the job finishes and resumes the same agent session with the failure only if they fail. Ask for `cargo fmt` only. Read test counts from the merge record in job_result.
+- Never ask a called agent to run the test suite or clippy, and never ask it for test counts. The merge queue runs the room's `[tests]` commands when the job finishes and resumes the same agent session with the failure only if they fail. Ask for `cargo fmt` only. Read test counts from the merge record in job_result.
 - Use the agent's startup card. Use agent_manual for a fresh card after notes change and for current call options.
 - If your client lists tools without schemas (deferred tools), load the schema of call_agent, quota and job_result before the first call.
 - Write every call_agent prompt in English, first line and body, and ask for the final report in English. The first line becomes the job card title. Translate for the user in conversation.

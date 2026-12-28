@@ -450,7 +450,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
     RoomField {
         key: "check.enabled",
         section: "check",
-        label: "Check gate enabled",
+        label: "Check enabled",
         kind: FieldKind::Bool,
         applies: Applies::Live,
         default: DefaultValue::Bool(false),

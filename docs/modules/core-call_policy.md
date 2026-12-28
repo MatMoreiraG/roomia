@@ -118,7 +118,7 @@ Reads `[sandbox]` home and hide lists from a parsed `room.toml`.
 4. `check_call_default` enforces the account's `call_defaults`: a deviation without a `model_reason` is refused; with a reason it yields a `CallDefaultDiff` for the approval flow.
 5. `model_verdict` checks `model_permissions` marks and returns a `CallVerdict` (`Direct`, `Ask`, `Refuse`).
 6. `RoomPolicy` methods (`background`, `report_form`, `worktrees`, `runner`) turn the parsed policy into decisions the dispatcher uses.
-7. `MergePolicy`, `TestPolicy`, `CheckPolicy`, `AdmissionPolicy`, `LeaderPolicy` are sub-policies used by the merge queue, test runner, check gate, admission gate, and leader logic respectively.
+7. `MergePolicy`, `TestPolicy`, `CheckPolicy`, `AdmissionPolicy`, `LeaderPolicy` are sub-policies used by the merge queue, test runner, check and fix rounds, admission gate, and leader logic respectively.
 
 ## What It Refuses and Why
 

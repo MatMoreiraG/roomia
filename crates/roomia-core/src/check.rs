@@ -60,7 +60,7 @@ pub enum CheckRun {
     /// The check did not run; the reason says why.
     Skipped(String),
     /// A command was killed by a signal on its rerun too: not a code failure, so the agent is
-    /// not resumed. The text is the reason the gate blocks with.
+    /// not resumed. The text is the reason the job blocks with.
     Killed(String),
 }
 
@@ -226,7 +226,7 @@ pub fn from_outcome(outcome: &TestOutcome, error_lines: usize, timeout: Duration
                 .unwrap_or_else(|| "the check did not run".into()),
         ),
         TestState::Failed if outcome.killed() => CheckRun::Killed(
-            "the gate was killed by a signal (SIGKILL) on two runs in a row; most likely memory \
+            "the check was killed by a signal (SIGKILL) on two runs in a row; most likely memory \
              pressure, not a code failure, so the agent was not asked to fix anything. Run the \
              check again once memory is free"
                 .into(),
@@ -1043,7 +1043,7 @@ pub struct Limits {
     pub budget: Option<u64>,
 }
 
-/// How the check gate ended: the check passed, it was skipped, or it blocked the job.
+/// How the check ended: it passed, it was skipped, or it blocked the job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateState {
@@ -1052,7 +1052,7 @@ pub enum GateState {
     Blocked,
 }
 
-/// How the gate ended, stored on the job result as `check`.
+/// The end of a job's check, stored on the job result as `check`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateOutcome {
     pub state: GateState,
@@ -1064,7 +1064,7 @@ pub struct GateOutcome {
     /// Fix rounds: how often the agent's session was resumed.
     pub resumes: usize,
     pub passed_on_retry: bool,
-    /// Commands of a passing check whose output printed a skip note, so a green gate does not
+    /// Commands of a passing check whose output printed a skip note, so a green check does not
     /// hide a skipped case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
@@ -1089,8 +1089,8 @@ impl GateOutcome {
     /// The blocked job's error for the leader: the reason and the digest.
     pub fn blocked_text(&self) -> String {
         match &self.digest {
-            Some(digest) => format!("Check gate: {}\n{digest}", self.reason),
-            None => format!("Check gate: {}", self.reason),
+            Some(digest) => format!("Check: {}\n{digest}", self.reason),
+            None => format!("Check: {}", self.reason),
         }
     }
 }
@@ -1341,16 +1341,16 @@ mod tests {
         Ok(())
     }
 
-    /// The check gate's commands take ledger entries through the room's admission gate, the
+    /// The commands of `roomia check` take ledger entries through the room's admission gate, the
     /// same one the merge gate builds, so they count toward `max_parallel_gates` (issue 268).
     #[test]
-    fn the_check_gate_builds_run_opts_with_the_rooms_admission_gate() -> Result<()> {
+    fn the_check_builds_run_opts_with_the_rooms_admission_gate() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path().join("room"))?;
         let opts = run_opts(&room, &RoomPolicy::default());
         let gate = opts
             .admission
-            .expect("the check gate admits through the room's ledger");
+            .expect("the check admits through the room's ledger");
         assert_eq!(gate.dir, room.path().join("admission"));
         assert!(gate.yields);
         assert_eq!(opts.gate_test_threads, None);
@@ -1364,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_check_gate_shows_the_reason_as_the_job_phase() -> Result<()> {
+    fn a_waiting_check_shows_the_reason_as_the_job_phase() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path().join("room"))?;
         let record = room.path().join("jobs");
@@ -1412,10 +1412,10 @@ mod tests {
         Ok(())
     }
 
-    /// A gate killed by a signal twice blocks the job without a fix round or fix tokens.
+    /// A check killed by a signal twice blocks the job without a fix round or fix tokens.
     #[test]
     #[cfg_attr(not(unix), ignore = "POSIX signals; Windows has no kill -9")]
-    fn a_gate_killed_by_a_signal_blocks_without_resuming_the_agent() -> Result<()> {
+    fn a_check_killed_by_a_signal_blocks_without_resuming_the_agent() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let run = test_runner::run(
             dir.path(),
@@ -1672,7 +1672,7 @@ mod tests {
     }
 
     #[test]
-    fn a_green_gate_lists_commands_that_printed_a_skip_note() {
+    fn a_green_check_lists_commands_that_printed_a_skip_note() {
         let command = |name: &str, excerpt: &str| crate::test_runner::TestCommandOutcome {
             folder: Default::default(),
             command: name.into(),

@@ -2126,7 +2126,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
     }
 
     #[test]
-    fn parses_the_check_gate_limits() -> Result<()> {
+    fn parses_the_check_limits() -> Result<()> {
         let policy = RoomPolicy::parse("")?;
         assert_eq!(policy.check, CheckPolicy::default());
         assert!(!policy.check.enabled);

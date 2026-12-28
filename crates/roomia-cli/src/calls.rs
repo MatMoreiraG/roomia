@@ -993,7 +993,7 @@ struct CallContext<'a> {
     policy: RoomPolicy,
     roles: roles::Policy,
     jobs: Jobs,
-    /// The line of the task that asks to run tests, when the room's check gate is on.
+    /// The line of the task that asks to run tests, when the room's `[check]` is on.
     test_request: Option<String>,
     detached: bool,
     strict: bool,
@@ -1825,7 +1825,7 @@ fn authorize_attempt(
             return Ok(None);
         }
         let error = anyhow::anyhow!(
-            "The merge queue check gate runs this room's tests when the job finishes and \
+            "The merge queue runs this room's tests when the job finishes and \
                  sends failures back to the agent. Remove the request to run tests or clippy \
                  from the task. Ask for cargo fmt only. Test counts come from the merge record \
                  in job_result.\nThe offending line is \"{line}\""
