@@ -1203,6 +1203,26 @@ impl Worktree {
         Ok(Report::exclusive(Some(changes), true))
     }
 
+    /// What a failed call says about the checkout it keeps: the Git steps when it holds work to
+    /// save, else one line. Both start alike, so readers of job records see a kept checkout.
+    pub(crate) fn after_failure(&self) -> String {
+        // Anything that cannot be checked counts as work to save.
+        let nothing = self.parents.is_empty()
+            && matches!(self.verified_head(), Ok(head) if head == self.base)
+            && matches!(self.stop_paths(), Ok((paths, nested))
+                if paths.is_empty() && nested.is_empty());
+        if nothing {
+            format!(
+                "Job worktree retained at {} (nothing to save). Git steps: `roomia job {} \
+                 --recover`.",
+                shell_quote(&self.path.to_string_lossy()),
+                self.id()
+            )
+        } else {
+            self.recovery()
+        }
+    }
+
     pub(crate) fn recovery(&self) -> String {
         let worktree = shell_quote(&self.path.to_string_lossy());
         let private_git = shell_quote(&self.common_git_dir.to_string_lossy());

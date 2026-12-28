@@ -209,6 +209,9 @@ enum Action {
         /// Print the manual card for an agent, or all cards when no name is given.
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         manual: Option<String>,
+        /// Print JSON, as when the output is not a terminal.
+        #[arg(long)]
+        json: bool,
     },
     /// Add, review or promote lessons about an agent in this room.
     Lessons {
@@ -542,6 +545,9 @@ enum Action {
         /// people and stay out of the job's text.
         #[arg(long, conflicts_with_all = ["target", "timeout", "until"])]
         recover: bool,
+        /// Print a job as JSON, as when the output is not a terminal.
+        #[arg(long)]
+        json: bool,
     },
     /// Run a job in this process (internal).
     #[command(hide = true)]
@@ -2576,19 +2582,29 @@ fn run(
             action: CrashAction::Show { name },
         } => println!("{}", desktop::crash_show(name.as_deref())?),
         Action::Login { agent, yes } => login_command(agent, yes, room_path)?,
-        Action::Agents { manual: Some(name) } => println!(
-            "{}",
-            serde_json::to_string_pretty(&manual::read(
-                &Room::open(room_path)?,
-                (!name.is_empty()).then_some(name.as_str())
-            )?)?
-        ),
+        Action::Agents {
+            manual: Some(name),
+            json,
+        } => {
+            let room = Room::open(room_path)?;
+            refresh_model_list(&room, &name);
+            let value = manual::read(&room, (!name.is_empty()).then_some(name.as_str()))?;
+            if json || !io::stdout().is_terminal() {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("{}", manual_text(&value));
+            }
+        }
         Action::Lessons { action } => lessons_command(action, room_path)?,
         Action::Lesson { agent, lesson } => lesson_command(agent, lesson, room_path)?,
-        Action::Agents { manual: None } => println!(
-            "{}",
-            serde_json::to_string_pretty(&agent_roles(&Room::open(room_path)?)?)?
-        ),
+        Action::Agents { manual: None, json } => {
+            let value = agent_roles(&Room::open(room_path)?)?;
+            if json || !io::stdout().is_terminal() {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("{}", agents_text(&value));
+            }
+        }
         Action::Trust { path, list: false } => trust_command(path, explicit_room)?,
         Action::Trust { list: true, .. } => trust_list()?,
         Action::Untrust { path } => untrust_command(path, explicit_room)?,
@@ -2718,8 +2734,17 @@ fn run(
             timeout,
             until,
             recover,
+            json,
             ..
-        } => job_command(id, target, more, timeout, until, recover, room_path)?,
+        } => job_command(
+            id,
+            target,
+            more,
+            timeout,
+            until,
+            (recover, json),
+            room_path,
+        )?,
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
         Action::Tests {
             action: TestsAction::Detect { write },
@@ -3924,7 +3949,7 @@ fn job_command(
     more: Vec<String>,
     timeout: Option<Duration>,
     until: Option<WaitUntil>,
-    recover: bool,
+    (recover, json): (bool, bool),
     room_path: &Path,
 ) -> Result<()> {
     let room = Room::open(room_path)?;
@@ -3990,7 +4015,11 @@ fn job_command(
                 let id = status["id"].as_str().context("missing job id")?;
                 status["result"] = jobs.result(&format!("id {id}"))?;
             }
-            println!("{status}");
+            if json || !io::stdout().is_terminal() {
+                println!("{status}");
+            } else {
+                println!("{}", job_text(&status, &room));
+            }
         }
     }
     Ok(())
@@ -4647,6 +4676,9 @@ fn call_command(
         };
         briefing::decision(setup.as_ref(), ask, reason.as_deref())
     });
+    if model.is_none() && !dry_run {
+        refresh_model_list(&room, &agent);
+    }
     let result = calls::call(
         &room,
         &agent,
@@ -4688,7 +4720,8 @@ fn call_command(
             leader: std::env::var_os("ROOMIA_ROLE").is_none().then_some(menu),
             ..Default::default()
         },
-    )?;
+    )
+    .map_err(|error| cli_error(error, &agent))?;
     if menu::is_menu(&result) {
         println!("{}", menu::table(&result));
     } else if dry_run {
@@ -4721,11 +4754,245 @@ fn call_command(
                 }
             }
         }
+        if let Some(note) = untested_note(&result["merge"], &room) {
+            eprintln!("{note}");
+        }
         println!("{text}");
     } else {
         println!("{result}");
     }
     Ok(())
+}
+
+/// OpenCode's models are read from a cached list only. Before a person is shown them, read it
+/// from the CLI when it is missing or old.
+fn refresh_model_list(room: &Room, agent: &str) {
+    let Ok(settings) = Settings::load(room.path()) else {
+        return;
+    };
+    let Ok(instance) = roomia_core::instances::Instance::resolve(room, &settings, agent) else {
+        return;
+    };
+    if instance.adapter() == Agent::Opencode {
+        let mut config = roomia_core::adapter::Config::default();
+        instance.configure(&mut config);
+        roomia_core::adapters::opencode::listed_models(&config);
+    }
+}
+
+/// A call's error in the words of the command line: flags and commands, not MCP names.
+fn cli_error(error: anyhow::Error, agent: &str) -> anyhow::Error {
+    let text = format!("{error:#}");
+    let shown = cli_words(&text, agent);
+    if shown == text {
+        error
+    } else {
+        anyhow::anyhow!(shown)
+    }
+}
+
+fn cli_words(text: &str, agent: &str) -> String {
+    if let Some((call, _)) = text.split_once(" call must declare its file access") {
+        return format!(
+            "{call} call must declare its file access; no job was started. Name the files with \
+             --edit, --move or --read PATH, for example:\n  roomia call {agent} \"task\" --edit \
+             src/a.rs --read docs/\nA call that only reads declares --read. A trailing / marks a \
+             folder and . is the whole workspace."
+        );
+    }
+    let mut text = text.to_owned();
+    // A kept checkout with nothing to save: the cause first, then where the checkout is.
+    if let Some(start) = text.find("Job worktree retained at ")
+        && text[start..].contains(" (nothing to save). Git steps: ")
+        && let Some(end) = text[start..].find("`.: ")
+    {
+        let place = &text[start..start + end + 2];
+        let cause = format!("{}{}", &text[..start], &text[start + end + 4..]);
+        text = format!("{cause}\n{place}");
+    }
+    for (mcp, cli) in [
+        (
+            "allow_unknown_model (CLI --allow-unknown-model)",
+            "--allow-unknown-model",
+        ),
+        ("agent_manual for ", "`roomia agents --manual` for "),
+        ("agent_manual", "`roomia agents --manual`"),
+        ("call_agent", "roomia call"),
+        ("model_reason", "--model-reason"),
+        ("role_reason", "--role-reason"),
+        ("caps_reason", "--caps-reason"),
+        ("expected_shell", "--expected-shell"),
+        ("shell_free", "--shell-free"),
+        ("override_quota_prediction", "--override-quota-prediction"),
+        ("allow_unknown_model", "--allow-unknown-model"),
+    ] {
+        text = text.replace(mcp, cli);
+    }
+    text
+}
+
+/// What to say when work landed and no test command was there to check it.
+fn untested_note(merge: &serde_json::Value, room: &Room) -> Option<String> {
+    let reason = merge["reason"]
+        .as_str()
+        .filter(|reason| reason.starts_with("no test command"))?;
+    (merge["state"] == "accepted_unverified").then(|| {
+        format!(
+            "Nothing was tested: {reason}. Set `command` under [tests] in {}, or run `roomia \
+             tests detect --write`.",
+            room.path().join("room.toml").display()
+        )
+    })
+}
+
+fn agents_text(value: &serde_json::Value) -> String {
+    let header = ["agent", "adapter", "role", "max", ""];
+    let mut cells = vec![header.map(str::to_owned).to_vec()];
+    for agent in value["agents"].as_array().into_iter().flatten() {
+        let text = |key: &str| agent[key].as_str().unwrap_or_default().to_owned();
+        let mut marks = Vec::new();
+        if agent["pinned"] == true {
+            marks.push("pinned".to_owned());
+        }
+        if let Some(reason) = agent["reserved"].as_str() {
+            marks.push(format!("reserved: {reason}"));
+        }
+        if let Some(error) = agent["permission_error"].as_str() {
+            marks.push(error.to_owned());
+        }
+        cells.push(vec![
+            text("agent"),
+            text("adapter"),
+            text("default_role"),
+            text("max_role"),
+            marks.join("; "),
+        ]);
+    }
+    let mut lines = menu::aligned(&cells);
+    lines.extend(value["trust_notice"].as_str().map(str::to_owned));
+    lines.push("Models and manual of one: roomia agents --manual AGENT (--json: all)".to_owned());
+    lines.join("\n")
+}
+
+fn manual_text(value: &serde_json::Value) -> String {
+    if let Some(agents) = value["agents"].as_array() {
+        let mut lines: Vec<String> = agents
+            .iter()
+            .map(|agent| {
+                format!(
+                    "{}: {}",
+                    agent["agent"].as_str().unwrap_or_default(),
+                    agent["summary"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        lines.push("One card: roomia agents --manual AGENT".to_owned());
+        return lines.join("\n");
+    }
+    let agent = value["agent"].as_str().unwrap_or_default();
+    let mut lines = vec![value["card"].as_str().unwrap_or_default().trim().to_owned()];
+    // The leader card has no models.
+    if value.get("efforts").is_none() {
+        return lines.join("\n");
+    }
+    let list = |key: &str| {
+        value[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+    };
+    let models = list("models");
+    lines.push(String::new());
+    if models.is_empty() {
+        lines.push("Models: no list from this CLI; --model takes any name it accepts.".to_owned());
+    } else {
+        let total = value["models_total"].as_u64().unwrap_or_default();
+        lines.push(format!("Models ({} of {total}):", models.len()));
+        lines.extend(models.iter().map(|model| {
+            format!("  roomia call {agent} \"TASK\" --model {model} --model-reason \"WHY\"")
+        }));
+    }
+    let efforts = list("efforts");
+    if !efforts.is_empty() {
+        lines.push(format!("Efforts (--effort): {}", efforts.join(", ")));
+    }
+    lines.join("\n")
+}
+
+/// `roomia job ID` for a person.
+fn job_text(job: &serde_json::Value, room: &Room) -> String {
+    let text = |key: &str| job[key].as_str().unwrap_or_default();
+    let id = text("id");
+    let head: Vec<&str> = ["label", "agent", "model", "status", "phase"]
+        .into_iter()
+        .map(text)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut lines = vec![format!("{} (id {id})", head.join(" · "))];
+    let task: String = text("task")
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(100)
+        .collect();
+    lines.push(format!("task: {task}"));
+    if let Some(error) = job["error"].as_str() {
+        match error.split_once("Job worktree retained at ") {
+            Some((before, kept)) => {
+                let cause = ["`.: ", " has landed.: "]
+                    .iter()
+                    .filter_map(|mark| kept.find(mark).map(|at| at + mark.len()))
+                    .min()
+                    .map_or("", |at| &kept[at..]);
+                let path = kept
+                    .split([' ', '\n'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches('\'');
+                lines.push(format!("error: {before}{cause}"));
+                lines.push(format!(
+                    "checkout kept at {path}; Git steps: roomia job {id} --recover"
+                ));
+            }
+            None => lines.push(format!("error: {error}")),
+        }
+    }
+    lines.extend(job["message"].as_str().map(str::to_owned));
+    if job["status"] == "running"
+        && let Some(last) = job["progress"]["text"]
+            .as_str()
+            .and_then(|progress| progress.lines().last())
+    {
+        lines.push(format!("latest: {last}"));
+    }
+    let result = &job["result"];
+    let merge = if result["merge"].is_null() {
+        &job["merge"]
+    } else {
+        &result["merge"]
+    };
+    if let Some(state) = merge["state"].as_str() {
+        let reason = merge["reason"]
+            .as_str()
+            .map_or_else(String::new, |reason| format!(": {reason}"));
+        lines.push(format!("merge: {state}{reason}"));
+    }
+    lines.extend(untested_note(merge, room));
+    if let Some(warning) = result["warning"]
+        .as_str()
+        .and_then(|text| text.lines().next())
+    {
+        lines.push(format!("warning: {warning}"));
+    }
+    if let Some(reply) = result["text"].as_str() {
+        lines.push(String::new());
+        lines.push(reply.to_owned());
+    }
+    lines.push(format!("Full record: roomia job {id} --json"));
+    lines.join("\n")
 }
 
 #[cfg(not(target_os = "linux"))]

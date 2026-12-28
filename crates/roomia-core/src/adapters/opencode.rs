@@ -445,7 +445,9 @@ fn state_dirs_with(
     linked_config: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
-    for (var, relative, optional) in [
+    // Every folder is made here, the config one too: OpenCode makes a missing one on start,
+    // and inside the sandbox that fails on a read-only file system.
+    for (var, relative, is_config) in [
         ("XDG_DATA_HOME", ".local/share/opencode", false),
         ("XDG_CACHE_HOME", ".cache/opencode", false),
         ("XDG_STATE_HOME", ".local/state/opencode", false),
@@ -454,9 +456,6 @@ fn state_dirs_with(
         let custom = xdg_var(var).filter(|path| path.is_absolute());
         let (base, tail) = if let Some(base) = custom {
             if !base.try_exists()? {
-                if optional {
-                    continue;
-                }
                 fs::create_dir_all(&base)?;
             }
             let base = roomia_platform::fs::canonicalize(&base)?;
@@ -475,7 +474,7 @@ fn state_dirs_with(
             _ => &[],
         };
         // A config folder reached through a link (dotfiles) is read-only in the sandbox.
-        if optional
+        if is_config
             && linked_config
             && let Some(real) = crate::platform::linked_config_folder(&path)?
         {
@@ -494,9 +493,6 @@ fn state_dirs_with(
                     component_path.display()
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if optional {
-                        break;
-                    }
                     fs::create_dir_all(&component_path)?;
                 }
                 Err(error) => return Err(error.into()),
@@ -1894,7 +1890,7 @@ custom/unknown
         let dir = tempfile::tempdir()?;
         let account = roomia_platform::fs::canonicalize(dir.path())?;
         let dirs = account_state(&account)?;
-        let expected: Vec<_> = ["data", "cache", "state"]
+        let expected: Vec<_> = ["data", "cache", "state", "config"]
             .map(|sub| account.join(sub).join("opencode"))
             .into();
         assert_eq!(dirs, expected);
@@ -1906,8 +1902,6 @@ custom/unknown
         ] {
             assert!(account.join(loader).is_dir(), "{loader}");
         }
-        std::fs::create_dir_all(account.join("config/opencode"))?;
-        assert_eq!(account_state(&account)?.len(), 4);
         assert!(account.join("config/opencode/plugin").is_dir());
         Ok(())
     }
@@ -1919,8 +1913,8 @@ custom/unknown
         let data = xdg.path().join("data");
         let cache = xdg.path().join("cache");
         let state = xdg.path().join("state");
+        // None of the folders exists yet.
         let config = xdg.path().join("config");
-        fs::create_dir_all(config.join("opencode"))?;
         let home_canon = roomia_platform::fs::canonicalize(home.path())?;
         let xdg_var = |var: &str| match var {
             "XDG_DATA_HOME" => Some(data.clone()),

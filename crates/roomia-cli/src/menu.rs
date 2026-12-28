@@ -185,6 +185,8 @@ pub struct Inputs {
     pub offers: Vec<Offer>,
     /// Per agent, how many of its models have no mark and no test results.
     pub unmarked: Vec<(String, usize)>,
+    /// Per agent, those of them a call can name: `roomia call` lists each with its command.
+    pub others: Vec<(String, Vec<String>)>,
     /// Agents that take no model, so they have no row.
     pub no_model: Vec<String>,
     pub observations: Vec<Observation>,
@@ -251,13 +253,13 @@ fn configurations(
     found
 }
 
-/// How many of the `known` models have no mark and no row.
-fn count_unmarked(
+/// The `known` models that have no mark and no row.
+fn unmarked_models<'a>(
     settings: &Settings,
     account: &str,
-    known: &BTreeSet<String>,
+    known: &'a BTreeSet<String>,
     found: &[(String, Option<Effort>, bool)],
-) -> usize {
+) -> Vec<&'a String> {
     let marks = settings.model_permissions.get(account);
     known
         .iter()
@@ -266,7 +268,7 @@ fn count_unmarked(
                 && settings.model_mark(account, model) == ModelPermission::Ask
                 && !found.iter().any(|(listed, _, _)| listed == *model)
         })
-        .count()
+        .collect()
 }
 
 /// The results of the newest edition in the store. Without a store there are none.
@@ -336,9 +338,15 @@ pub fn gather(source: &Source, accounts: &[(Instance, Effort)], no_model: Vec<St
                 })
                 .collect(),
         };
-        let unmarked = count_unmarked(settings, account, &known, &found);
-        if unmarked > 0 {
-            inputs.unmarked.push((agent.to_owned(), unmarked));
+        let unmarked = unmarked_models(settings, account, &known, &found);
+        if !unmarked.is_empty() {
+            inputs.unmarked.push((agent.to_owned(), unmarked.len()));
+            let callable = unmarked
+                .into_iter()
+                .filter(|model| refuse_model_above_plan(file, instance, Some(model)).is_ok())
+                .cloned()
+                .collect();
+            inputs.others.push((agent.to_owned(), callable));
         }
         let mut quotas: BTreeMap<String, Quota> = BTreeMap::new();
         for (model, effort, ask) in found {
@@ -404,6 +412,66 @@ pub struct Menu {
     tested: bool,
     /// What has no row, and why.
     unlisted: Vec<String>,
+    /// [`Inputs::others`].
+    others: Vec<(String, Vec<String>)>,
+}
+
+/// Most unmarked models of one agent that `roomia call` lists.
+const MAX_COMMANDS: usize = 20;
+
+/// `text` as one word of a POSIX shell command.
+fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:#@".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+/// The `roomia call` command that starts this model for the call a menu answers. A task that
+/// does not fit one line is left as `"TASK"`.
+fn call_line(
+    scope: &Scope,
+    agent: &str,
+    model: &str,
+    effort: Option<&str>,
+    reason: bool,
+) -> String {
+    let task = if scope.task.chars().count() <= 80 && !scope.task.contains(['\n', '\r']) {
+        shell_word(&scope.task)
+    } else {
+        "\"TASK\"".to_owned()
+    };
+    let mut line = format!(
+        "roomia call {} {task} --model {}",
+        shell_word(agent),
+        shell_word(model)
+    );
+    let mut flag = |flag: &str, value: &str| {
+        line.push_str(&format!(" {flag} {}", shell_word(value)));
+    };
+    if let Some(effort) = effort {
+        flag("--effort", effort);
+    }
+    if let Some(role) = &scope.role {
+        flag("--role", role);
+    }
+    if let Some(access) = &scope.access {
+        for path in access.edit.iter().chain(&access.shared) {
+            flag("--edit", path);
+        }
+        for path in &access.moved {
+            flag("--move", path);
+        }
+        for path in &access.read {
+            flag("--read", path);
+        }
+    }
+    if reason {
+        line.push_str(" --model-reason \"WHY\"");
+    }
+    line
 }
 
 /// Points as the menu prints them: one decimal under ten, none above.
@@ -548,6 +616,7 @@ pub fn build(scope: Scope, kind: Kind, inputs: &Inputs, now: DateTime<Utc>) -> M
         rows,
         tested,
         unlisted: unlisted(inputs),
+        others: inputs.others.clone(),
     }
 }
 
@@ -577,7 +646,39 @@ impl Menu {
             let rows = if hidden == 1 { "row" } else { "rows" };
             more.push(format!("{hidden} more {rows}: {flag} {other}"));
         }
-        more.extend(self.unlisted.iter().cloned());
+        // `agent_manual` is an MCP tool: the command line lists those models instead.
+        let listed = |line: &&String| mcp || !line.contains("agent_manual");
+        more.extend(self.unlisted.iter().filter(listed).cloned());
+
+        let mut commands = Vec::new();
+        if !mcp {
+            commands.extend(shown.iter().map(|row| {
+                let effort = row.effort.as_deref();
+                call_line(&self.scope, &row.agent, &row.model, effort, row.ask)
+            }));
+            if page == 1 {
+                for (agent, models) in &self.others {
+                    commands.extend(
+                        models
+                            .iter()
+                            .take(MAX_COMMANDS)
+                            .map(|model| call_line(&self.scope, agent, model, None, true)),
+                    );
+                    let left = models.len().saturating_sub(MAX_COMMANDS);
+                    if left > 0 {
+                        more.push(format!(
+                            "{left} more models of {agent} are not listed; --model takes any of \
+                             them"
+                        ));
+                    }
+                }
+            }
+            if !commands.is_empty() && self.scope.access.is_none() {
+                more.push(
+                    "a junior or senior call also needs --edit, --move or --read PATH".to_owned(),
+                );
+            }
+        }
 
         let ask = shown.iter().any(|row| row.ask);
         let mut next = match (mcp, shown.is_empty()) {
@@ -590,15 +691,10 @@ impl Menu {
                     ""
                 }
             ),
-            (false, true) => "name the agent, --model and --effort, with --model-reason".to_owned(),
-            (false, false) => format!(
-                "run it again with the agent, --model and --effort of a row{}",
-                if ask {
-                    ", and --model-reason where one is needed"
-                } else {
-                    ""
-                }
-            ),
+            (false, _) if commands.is_empty() => {
+                "name the agent, --model and --effort, with --model-reason".to_owned()
+            }
+            (false, _) => "run one of the commands above".to_owned(),
         };
         if self.kind.guessed && mcp {
             next.push_str("; pass category and level to change the guess");
@@ -616,6 +712,9 @@ impl Menu {
         });
         if !more.is_empty() {
             reply["more"] = more.join(". ").into();
+        }
+        if !commands.is_empty() {
+            reply["commands"] = commands.into();
         }
         if !self.tested {
             reply["note"] = format!("no test results yet for {category} level {level}").into();
@@ -678,6 +777,9 @@ pub fn table(reply: &Value) -> String {
     }
     if cells.len() > 1 {
         lines.extend(aligned(&cells));
+    }
+    for command in reply["commands"].as_array().into_iter().flatten() {
+        lines.push(format!("  {}", text(command)));
     }
     lines.extend(reply["more"].as_str().map(str::to_owned));
     lines.push(format!("To pick: {}", text(&reply["next"])));
@@ -1014,7 +1116,10 @@ mod tests {
         let known = ["claude-haiku-5-5", "listed", "tested", "other", "another"]
             .map(str::to_owned)
             .into();
-        assert_eq!(count_unmarked(&settings, "claude", &known, &found), 2);
+        assert_eq!(
+            unmarked_models(&settings, "claude", &known, &found).len(),
+            2
+        );
     }
 
     #[test]
