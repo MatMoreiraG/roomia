@@ -655,8 +655,9 @@ impl Catalog {
     }
 }
 
+/// The ids are kept and repeated, so one has a length no real id reaches.
 pub(crate) fn model_id(id: &str) -> bool {
-    !id.is_empty()
+    (1..=200).contains(&id.len())
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))

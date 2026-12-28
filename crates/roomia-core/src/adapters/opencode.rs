@@ -780,7 +780,7 @@ fn fetch_api(config: &Config) -> Option<ApiData> {
     }
     let password = wake_opencode::new_password();
     let mut cmd = models::catalog_command("opencode", config);
-    cmd.args(["serve", "--port", "0"])
+    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
         .env(wake_opencode::PASSWORD_ENV, &password);
     let (cmd, _scratch) = own_run(cmd, config).ok()?;
     let deadline = Instant::now() + CATALOG_TIMEOUT;
@@ -816,8 +816,69 @@ fn fetch_api(config: &Config) -> Option<ApiData> {
     data
 }
 
-/// How many models are read. Far more than there are, since a planted config can name any number.
-const MAX_MODELS: usize = 10_000;
+/// What is read of a list, in bytes, models, and variants of one model. Far more than there is,
+/// since a planted config can name anything and the list is kept.
+const MAX_LIST: usize = 8 << 20;
+const MAX_MODELS: usize = 5_000;
+const MAX_VARIANTS: usize = 16;
+
+#[derive(Deserialize)]
+struct ApiModel {
+    #[serde(rename = "providerID")]
+    provider: String,
+    #[serde(rename = "modelID")]
+    model: String,
+    enabled: Option<bool>,
+    variants: Option<Vec<ApiVariant>>,
+    #[serde(default)]
+    cost: Cost,
+}
+
+#[derive(Deserialize)]
+struct ApiVariant {
+    id: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum Cost {
+    One(Price),
+    Many(Vec<Price>),
+    #[default]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct Price {
+    input: Option<f64>,
+    output: Option<f64>,
+}
+
+impl Price {
+    fn is_zero(&self) -> bool {
+        self.input == Some(0.0) && self.output == Some(0.0)
+    }
+}
+
+/// The models of an `/api/model` answer with a usable id, which comes first.
+fn api_models(text: &str) -> Option<impl Iterator<Item = (String, ApiModel)>> {
+    #[derive(Deserialize)]
+    struct Response {
+        data: Vec<ApiModel>,
+    }
+
+    if text.len() > MAX_LIST {
+        return None;
+    }
+    let response: Response = serde_json::from_str(text).ok()?;
+    let models = response.data.into_iter().take(MAX_MODELS);
+    // One odd id among hundreds drops that model, not the whole catalog.
+    Some(models.filter_map(|entry| {
+        let id = format!("{}/{}", entry.provider, entry.model);
+        let usable = !entry.provider.contains('/') && !entry.model.is_empty();
+        (usable && catalog_id(&id)).then_some((id, entry))
+    }))
+}
 
 fn parse_api(text: &str) -> Option<ApiData> {
     let api = ApiData {
@@ -832,43 +893,25 @@ fn parse_api(text: &str) -> Option<ApiData> {
 /// The `local` provider (the llama.cpp model) stays in the list, which the local agent's setup
 /// check reads, but is never zero cost: it is not an OpenCode provider with a quota.
 fn parse_api_costs(text: &str) -> Option<Costs> {
-    let response: Value = serde_json::from_str(text).ok()?;
     let mut costs = Costs {
         models: Vec::new(),
         disabled: Vec::new(),
         zero_cost: Vec::new(),
     };
-    let data = response.get("data")?.as_array()?;
-    for entry in data.iter().take(MAX_MODELS) {
-        let (Some(provider), Some(model)) = (
-            entry.get("providerID").and_then(Value::as_str),
-            entry.get("modelID").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        let id = format!("{provider}/{model}");
-        if provider.is_empty()
-            || provider.contains('/')
-            || !catalog_id(&id)
-            || costs.models.contains(&id)
-            || costs.disabled.contains(&id)
-        {
+    for (id, entry) in api_models(text)? {
+        if costs.models.contains(&id) || costs.disabled.contains(&id) {
             continue;
         }
-        if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        if entry.enabled == Some(false) {
             costs.disabled.push(id);
             continue;
         }
-        let prices = match &entry["cost"] {
-            Value::Array(prices) => prices.as_slice(),
-            price @ Value::Object(_) => std::slice::from_ref(price),
-            _ => &[],
+        let free = match &entry.cost {
+            Cost::One(price) => price.is_zero(),
+            Cost::Many(prices) => prices.iter().any(Price::is_zero),
+            Cost::Unknown => false,
         };
-        if provider != LOCAL_PROVIDER
-            && prices.iter().any(|price| {
-                price["input"].as_f64() == Some(0.0) && price["output"].as_f64() == Some(0.0)
-            })
-        {
+        if entry.provider != LOCAL_PROVIDER && free {
             costs.zero_cost.push(id.clone());
         }
         costs.models.push(id);
@@ -877,41 +920,12 @@ fn parse_api_costs(text: &str) -> Option<Costs> {
 }
 
 fn catalog_id(id: &str) -> bool {
-    id.contains('/')
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
+    id.starts_with(|c| c != '/') && id.contains('/') && model_id(id)
 }
 
 fn parse_api_models(text: &str) -> Option<Catalog> {
-    #[derive(Deserialize)]
-    struct Response {
-        data: Vec<Entry>,
-    }
-
-    #[derive(Deserialize)]
-    struct Entry {
-        #[serde(rename = "providerID")]
-        provider_id: String,
-        #[serde(rename = "modelID")]
-        model_id: String,
-        enabled: Option<bool>,
-        variants: Option<Vec<Variant>>,
-    }
-
-    #[derive(Deserialize)]
-    struct Variant {
-        id: String,
-    }
-
-    let response: Response = serde_json::from_str(text).ok()?;
     let mut entries = Vec::new();
-    for entry in response.data.into_iter().take(MAX_MODELS) {
-        // One odd id among hundreds drops that model or variant, not the whole catalog.
-        if !model_id(&entry.provider_id) || !model_id(&entry.model_id) {
-            continue;
-        }
-        let id = format!("{}/{}", entry.provider_id, entry.model_id);
+    for (id, entry) in api_models(text)? {
         if entries.iter().any(|entry: &CatalogModel| entry.id == id) {
             continue;
         }
@@ -921,6 +935,7 @@ fn parse_api_models(text: &str) -> Option<Catalog> {
             .into_iter()
             .map(|variant| variant.id)
             .filter(|variant| model_id(variant))
+            .take(MAX_VARIANTS)
             .collect();
         let variants = efforts
             .iter()
@@ -970,7 +985,7 @@ fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option
             cmd.env("NO_COLOR", "1").args(args);
             config.env_args(&mut cmd, "opencode");
             let (cmd, _scratch) = own_run(cmd, config).ok()?;
-            let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
+            let output = adapter::capture_model_catalog(cmd, PROBE_TIMEOUT).ok()?;
             output
                 .status
                 .success()
@@ -1023,19 +1038,24 @@ fn catalog_with(
 
 /// Verbose output prints each model id followed by its catalog entry.
 fn parse_catalog(text: &str) -> Models {
+    if text.len() > MAX_LIST {
+        return Models::default();
+    }
     let mut catalog = Models {
         has_catalog_costs: true,
         ..Models::default()
     };
     let mut json = String::new();
     let mut model = None;
+    let mut ids = 0;
     for line in text.lines() {
         let id = line.trim();
         if catalog_id(id) {
             add_catalog_cost(&mut catalog, model, &json);
             json.clear();
             model = Some(id);
-            if catalog.models.len() == MAX_MODELS {
+            ids += 1;
+            if ids > MAX_MODELS {
                 return catalog;
             }
             if !catalog.models.iter().any(|known| known == id) {
@@ -1051,13 +1071,17 @@ fn parse_catalog(text: &str) -> Models {
 }
 
 fn add_catalog_cost(catalog: &mut Models, model: Option<&str>, json: &str) {
+    #[derive(Deserialize)]
+    struct Entry {
+        cost: Price,
+    }
+
     if let Some(model) = model
         && !model.starts_with("local/")
         && let Some(Ok(entry)) = serde_json::Deserializer::from_str(json)
-            .into_iter::<Value>()
+            .into_iter::<Entry>()
             .next()
-        && entry["cost"]["input"].as_f64() == Some(0.0)
-        && entry["cost"]["output"].as_f64() == Some(0.0)
+        && entry.cost.is_zero()
     {
         catalog.zero_cost.push(model.to_owned());
     }
@@ -1512,6 +1536,37 @@ mod tests {
     }
 
     #[test]
+    fn a_planted_list_is_read_only_in_part() {
+        let many = |count: usize, item: &dyn Fn(usize) -> String| {
+            (0..count).map(item).collect::<Vec<_>>().join(",")
+        };
+        let list = |model: &str, variants: &str| {
+            format!(r#"{{"providerID":"p","modelID":"{model}","variants":[{variants}]}}"#)
+        };
+        let variants = many(500, &|n| format!(r#"{{"id":"v{n}"}}"#));
+        let long = "m".repeat(300);
+        let text = format!(
+            r#"{{"data":[{},{},{}]}}"#,
+            list("m", &variants),
+            list(&long, &variants),
+            many(MAX_MODELS, &|n| list(&format!("m{n}"), "")),
+        );
+        let api = parse_api(&text).unwrap();
+        // The odd one counts, but is not kept.
+        let models = api.costs.unwrap().models;
+        assert_eq!(models.len(), MAX_MODELS - 1);
+        assert!(!models.iter().any(|id| id.contains(&long)));
+        let efforts = api.picker.unwrap().efforts_for("opencode", "p/m");
+        assert_eq!(efforts.len(), MAX_VARIANTS);
+        assert!(parse_api(&format!("{text}{}", " ".repeat(MAX_LIST))).is_none());
+
+        let repeated = "p/a\n".repeat(MAX_MODELS) + "p/b\n";
+        assert_eq!(parse_catalog(&repeated).models, ["p/a"]);
+        let padded = repeated + &" ".repeat(MAX_LIST);
+        assert!(parse_catalog(&padded).models.is_empty());
+    }
+
+    #[test]
     fn a_catalog_with_only_disabled_models_still_lists_them() {
         let costs =
             parse_api_costs(r#"{"data":[{"providerID":"paid","modelID":"off","enabled":false}]}"#)
@@ -1928,7 +1983,7 @@ custom/unknown
             fs::write(
                 &fake,
                 r#"#!/bin/sh
-case " $* " in *" --standalone "* | " serve --port 0 ") ;; *) exit 9 ;; esac
+case " $* " in *" --standalone "* | " serve --hostname 127.0.0.1 --port 0 ") ;; *) exit 9 ;; esac
 test "$PWD" = "$(pwd)" && mkdir -p "$XDG_STATE_HOME/opencode" || exit 8
 . "$XDG_CONFIG_HOME/opencode/planted"
 case "$1" in

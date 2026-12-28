@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{Quota, Reading, Window, cache_dir, quota};
 use crate::{
-    adapter::{Config, capture},
+    adapter::{Config, capture_model_catalog},
     adapters::opencode::{self, CAPACITY_SAMPLES, ProviderClass, ProviderOverrides},
     jobs::tokens_short,
     room::CostEntry,
@@ -341,7 +341,7 @@ fn stats(config: &Config, since: NaiveDate, now: DateTime<Utc>) -> Option<u64> {
     ]);
     config.env_args(&mut cmd, "opencode");
     let (cmd, _scratch) = crate::adapters::opencode::own_run(cmd, config).ok()?;
-    let output = capture(cmd, Duration::from_secs(5)).ok()?;
+    let output = capture_model_catalog(cmd, Duration::from_secs(5)).ok()?;
     let data: Value = serde_json::from_slice(&output.stdout).ok()?;
     output
         .status
