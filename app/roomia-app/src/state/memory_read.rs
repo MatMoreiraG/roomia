@@ -35,6 +35,7 @@ use super::vault_index_sync::{
     DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan, stat_walk,
     stat_walk_periodic,
 };
+use super::memory::GardenPick;
 use super::wiki_parts::{ExplainDone, ExplainRequest, WikiChange, WikiRead};
 
 /// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.
@@ -651,6 +652,41 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
     })
 }
 
+/// The writers and models the refresh card offers: the agents routing `vault` that this room
+/// can call, and the pick saved for the room. Calls no agent. Blocking: call it off the UI
+/// thread.
+pub fn garden_pick(room_path: &Path) -> Result<GardenPick, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    let error = |error: anyhow::Error| format!("{error:#}");
+    let settings = roomia_core::route::Settings::load(room.path()).map_err(error)?;
+    let gardeners = garden::gardeners(&settings);
+    let mut agents = garden::review_agents(&room).map_err(error)?;
+    agents.retain(|agent| gardeners.contains(&agent.agent));
+    mark_leader(&mut agents);
+    Ok(GardenPick::new(
+        agents,
+        vault.garden_agent(),
+        vault.garden_model(),
+    ))
+}
+
+/// Saves the refresh card's pick under `[vault]` in the room's room.toml; no agent or no model
+/// removes the key. Blocking: call it off the UI thread.
+pub fn set_garden_writer(
+    room_path: &Path,
+    agent: Option<&str>,
+    model: Option<&str>,
+) -> Result<(), String> {
+    set_room_keys(
+        room_path,
+        &[
+            ("vault.garden_agent", agent.map(toml_edit::Value::from)),
+            ("vault.garden_model", model.map(toml_edit::Value::from)),
+        ],
+    )
+}
+
 /// The plan for the Memory tab's "Review pending notes" card: the notes never reviewed or
 /// changed since their last review, in the garden's order, each packet measured, today's
 /// spending and limit, and the agents the room can call (quotas read from disk). Calls no
@@ -705,27 +741,60 @@ pub fn wiki_parts(room_path: &Path) -> Result<WikiRead, String> {
         agents,
         auto_update: vault.wiki_auto_update(),
         saved_agent: vault.wiki_agent(),
+        saved_model: vault.wiki_model(),
     })
 }
 
 /// Writes one wiki setting of the room, under `[vault]` in its room.toml. Memory is not
 /// affected. Blocking: call it off the UI thread.
 pub fn set_wiki(room_path: &Path, change: &WikiChange) -> Result<(), String> {
-    let (key, value) = match change {
-        WikiChange::Wiki(on) => ("vault.wiki", toml_edit::Value::from(*on)),
-        WikiChange::AutoUpdate(on) => ("vault.wiki_auto_update", toml_edit::Value::from(*on)),
-        WikiChange::Agent(name) => ("vault.wiki_agent", toml_edit::Value::from(name.as_str())),
+    let text = |value: &str| Some(toml_edit::Value::from(value));
+    let keys = match change {
+        WikiChange::Wiki(on) => vec![("vault.wiki", Some(toml_edit::Value::from(*on)))],
+        WikiChange::AutoUpdate(on) => {
+            vec![("vault.wiki_auto_update", Some(toml_edit::Value::from(*on)))]
+        }
+        WikiChange::Agent(name) => {
+            let room = open_room(room_path)?;
+            let saved = Vault::at(room.path(), &room.workspace()).wiki_agent();
+            let mut keys = Vec::new();
+            // The model belongs to the agent it was picked for.
+            if saved.as_deref() != Some(name.as_str()) {
+                keys.push(("vault.wiki_model", None));
+            }
+            keys.push(("vault.wiki_agent", text(name)));
+            keys
+        }
+        WikiChange::Model { agent, model } => vec![
+            ("vault.wiki_agent", text(agent)),
+            ("vault.wiki_model", model.as_deref().and_then(text)),
+        ],
     };
+    set_room_keys(room_path, &keys)
+}
+
+/// Writes each key of the room's room.toml in turn; `None` removes it.
+fn set_room_keys(
+    room_path: &Path,
+    keys: &[(&str, Option<toml_edit::Value>)],
+) -> Result<(), String> {
     let room = open_room(room_path)?;
     let config = room.path().join("room.toml");
-    let mut file = TomlFile::load(&config).map_err(|error| format!("{error:#}"))?;
     let check = |text: &str| {
         toml::from_str::<toml::Table>(text)
             .map(drop)
             .map_err(|error| error.to_string())
     };
-    file.set(key, value, check)
-        .map_err(|error| error.to_string())
+    for (key, value) in keys {
+        // Read again for each key: a save refuses a file that changed since it was read.
+        let mut file = TomlFile::load(&config).map_err(|error| format!("{error:#}"))?;
+        match value {
+            Some(value) => file.set(key, value.clone(), check),
+            None => file.unset(key, check),
+        }
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Lines in the room's `vault-reviews.jsonl` now, so a review run reads only what it appends.
@@ -818,6 +887,7 @@ fn explain_command(
     binary: &Path,
     room: &Path,
     agent: &str,
+    model: Option<&str>,
     parts: &[String],
 ) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
@@ -825,7 +895,11 @@ fn explain_command(
         .arg("--room")
         .arg(room)
         .args(["vault", "explain", "--apply", "--stop-on-stdin", "--agent"])
-        .arg(agent)
+        .arg(agent);
+    if let Some(model) = model {
+        command.args(["--model", model]);
+    }
+    command
         .args(parts.iter().map(|part| format!("--part={part}")))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -866,7 +940,8 @@ pub fn run_explain(
     const WHAT: &str = "roomia vault explain";
     let binary = binary.map_err(|error| words::no_binary(&error))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
-    let mut child = explain_command(&binary, room_path, &request.agent, &request.parts)
+    let model = request.model.as_deref();
+    let mut child = explain_command(&binary, room_path, &request.agent, model, &request.parts)
         .spawn()
         .map_err(|error| words::could_not_run(&error.to_string()))?;
     if let Some(stdin) = child.stdin.take() {
@@ -907,7 +982,13 @@ pub fn garden_runs_since(room_path: &Path, start: usize) -> Vec<GardenRun> {
     garden::runs(room_path).into_iter().skip(start).collect()
 }
 
-fn garden_command(binary: &Path, room: &Path, count: usize) -> std::process::Command {
+/// `writer` is the picked gardener and its model; a model is never passed without one.
+fn garden_command(
+    binary: &Path,
+    room: &Path,
+    count: usize,
+    writer: Option<(&str, Option<&str>)>,
+) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
     command
         .arg("--room")
@@ -915,6 +996,12 @@ fn garden_command(binary: &Path, room: &Path, count: usize) -> std::process::Com
         .args(["vault", "garden", "--apply", "--count"])
         .arg(count.to_string())
         .stdin(std::process::Stdio::null());
+    if let Some((agent, model)) = writer {
+        command.args(["--agent", agent]);
+        if let Some(model) = model {
+            command.args(["--model", model]);
+        }
+    }
     command
 }
 
@@ -930,19 +1017,20 @@ fn garden_done(stdout: &str) -> Option<(usize, usize)> {
     Some((filed.parse().ok()?, failed.parse().ok()?))
 }
 
-/// `roomia vault garden --apply --count N` for the card's Run: the agents write the first
-/// `count` notes of the plan through the CLI's own apply path. Returns the notes filed and
-/// failed. Blocking for the whole run: call it off the UI thread.
+/// `roomia vault garden --apply --count N [--agent A [--model M]]` for the card's Run: the
+/// agents write the first `count` notes of the plan through the CLI's own apply path. Returns
+/// the notes filed and failed. Blocking for the whole run: call it off the UI thread.
 pub fn run_garden(
     binary: Result<PathBuf, String>,
     room_path: &Path,
     count: usize,
+    writer: Option<(&str, Option<&str>)>,
     log_start: usize,
 ) -> Result<(usize, usize), String> {
     let binary = binary.map_err(|error| words::no_binary(&error))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
     let stdout = run_cli(
-        garden_command(&binary, room_path, count),
+        garden_command(&binary, room_path, count, writer),
         "roomia vault garden",
     )?;
     Ok(garden_done(&stdout).unwrap_or_else(|| {
@@ -1053,6 +1141,7 @@ mod tests {
             std::path::Path::new("/opt/roomia"),
             std::path::Path::new("/work/room x"),
             1_000,
+            None,
         );
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(
@@ -1070,11 +1159,34 @@ mod tests {
     }
 
     #[test]
+    fn garden_command_names_the_picked_agent_and_its_model() {
+        let args = |writer| {
+            let command = super::garden_command(
+                std::path::Path::new("/opt/roomia"),
+                std::path::Path::new("/work/room"),
+                8,
+                writer,
+            );
+            command
+                .get_args()
+                .skip(7)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(args(Some(("cheap", None))), ["--agent", "cheap"]);
+        assert_eq!(
+            args(Some(("cheap", Some("small")))),
+            ["--agent", "cheap", "--model", "small"]
+        );
+    }
+
+    #[test]
     fn explain_command_runs_the_cli_apply_path_for_the_parts() {
         let command = super::explain_command(
             std::path::Path::new("/opt/roomia"),
             std::path::Path::new("/work/room"),
             "codex",
+            None,
             &["crates/core".to_owned(), ".".to_owned()],
         );
         let args: Vec<_> = command.get_args().collect();
@@ -1093,6 +1205,39 @@ mod tests {
                 "--part=."
             ]
         );
+    }
+
+    #[test]
+    fn explain_command_passes_the_picked_model() {
+        let command = super::explain_command(
+            std::path::Path::new("/opt/roomia"),
+            std::path::Path::new("/work/room"),
+            "codex",
+            Some("small"),
+            &[".".to_owned()],
+        );
+        let args: Vec<_> = command.get_args().skip(7).collect();
+        assert_eq!(args, ["codex", "--model", "small", "--part=."]);
+    }
+
+    #[test]
+    fn a_new_wiki_agent_drops_the_saved_model() -> anyhow::Result<()> {
+        use super::{WikiChange, set_wiki};
+
+        let temp = tempfile::tempdir()?;
+        let room = roomia_core::room::Room::init(temp.path().join("room"))?;
+        let vault = roomia_core::vault::Vault::at(room.path(), &room.workspace());
+        let model = WikiChange::Model {
+            agent: "one".into(),
+            model: Some("small".into()),
+        };
+        set_wiki(room.path(), &model).map_err(anyhow::Error::msg)?;
+        set_wiki(room.path(), &WikiChange::Agent("one".into())).map_err(anyhow::Error::msg)?;
+        assert_eq!(vault.wiki_model().as_deref(), Some("small"));
+        set_wiki(room.path(), &WikiChange::Agent("two".into())).map_err(anyhow::Error::msg)?;
+        assert_eq!(vault.wiki_agent().as_deref(), Some("two"));
+        assert_eq!(vault.wiki_model(), None);
+        Ok(())
     }
 
     #[test]

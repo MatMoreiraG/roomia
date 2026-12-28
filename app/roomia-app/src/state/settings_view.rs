@@ -3545,8 +3545,8 @@ mod tests {
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
         // 63 with `merge.unanswered_review`, `merge.unanswered_after` and the three
         // `merge.auto_review` rows (#226), then 65 with the two wiki rows, 66 with
-        // `merge.format` (#377).
-        assert_eq!(room.rows.len(), 66);
+        // `merge.format` (#377), 69 with the wiki model and the note agent and model rows.
+        assert_eq!(room.rows.len(), 69);
         // 276 = 8 accounts * (2 above_default rows + routing rows).
         assert_eq!((before, after), (276, 159));
         for name in ["claude", "codex"] {

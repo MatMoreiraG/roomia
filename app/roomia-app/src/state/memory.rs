@@ -2901,6 +2901,76 @@ impl NoteRefresh {
     }
 }
 
+/// The models a writer's picker offers: none first (the CLI's own default), then those listed
+/// for `agent`, and `current` when it is not among them.
+pub fn model_choices(agent: &ReviewAgent, current: Option<&str>) -> Vec<Option<String>> {
+    let mut choices: Vec<Option<String>> = vec![None];
+    let listed = agent.model.iter().chain(&agent.models).map(String::as_str);
+    for model in listed.chain(current) {
+        if !choices.iter().flatten().any(|seen| seen == model) {
+            choices.push(Some(model.to_owned()));
+        }
+    }
+    choices
+}
+
+/// The writer of the "Refresh notes with AI" card. Without an agent routing picks one, and no
+/// model is named.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GardenPick {
+    /// The agents routing `vault` that the room can call.
+    pub agents: Vec<ReviewAgent>,
+    agent: Option<String>,
+    model: Option<String>,
+}
+
+impl GardenPick {
+    /// The pick saved for the room, dropped with its model when the agent is no longer offered.
+    pub fn new(
+        agents: Vec<ReviewAgent>,
+        saved_agent: Option<String>,
+        saved_model: Option<String>,
+    ) -> Self {
+        let agent = saved_agent.filter(|name| agents.iter().any(|a| a.agent == *name));
+        let model = saved_model.filter(|_| agent.is_some());
+        Self {
+            agents,
+            agent,
+            model,
+        }
+    }
+
+    pub fn agent(&self) -> Option<&ReviewAgent> {
+        self.agents
+            .iter()
+            .find(|agent| Some(&agent.agent) == self.agent.as_ref())
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// A change of agent clears the model.
+    pub fn pick_agent(&mut self, name: Option<&str>) {
+        if self.agent.as_deref() != name {
+            self.agent = name.map(str::to_owned);
+            self.model = None;
+        }
+    }
+
+    /// Ignored without an agent.
+    pub fn pick_model(&mut self, model: Option<String>) {
+        if self.agent.is_some() {
+            self.model = model;
+        }
+    }
+
+    /// What Run sends: the agent and its model.
+    pub fn writer(&self) -> Option<(&str, Option<&str>)> {
+        Some((self.agent.as_deref()?, self.model()))
+    }
+}
+
 /// `3000` as `3,000`.
 pub fn thousands(value: u64) -> String {
     let digits = value.to_string();
@@ -2935,8 +3005,10 @@ pub fn refresh_outcome(runs: &[GardenRun]) -> (usize, usize) {
 
 #[cfg(test)]
 mod note_refresh_tests {
-    use super::{NoteRefresh, refresh_outcome, refresh_progress, thousands};
-    use roomia_core::vault::garden::{BatchCost, GardenPlan, GardenRun, garden_summary};
+    use super::{
+        GardenPick, NoteRefresh, model_choices, refresh_outcome, refresh_progress, thousands,
+    };
+    use roomia_core::vault::garden::{BatchCost, GardenPlan, GardenRun, ReviewAgent, garden_summary};
 
     /// Batches of 8 notes, `batches` of them, with `left` tokens left today.
     fn plan(batches: usize, left: u64) -> GardenPlan {
@@ -2961,6 +3033,42 @@ mod note_refresh_tests {
         assert!(state.open());
         state.planned(Ok(plan(batches, left)));
         state
+    }
+
+    #[test]
+    fn the_garden_model_applies_only_with_its_agent() {
+        let agent = |name: &str| ReviewAgent {
+            agent: name.into(),
+            models: vec!["small".into(), "big".into()],
+            ..ReviewAgent::default()
+        };
+        let agents = vec![agent("one"), agent("two")];
+        let gone = GardenPick::new(agents.clone(), Some("old".into()), Some("small".into()));
+        assert_eq!(gone.writer(), None);
+
+        let mut pick = GardenPick::new(agents, Some("one".into()), Some("small".into()));
+        assert_eq!(pick.writer(), Some(("one", Some("small"))));
+        pick.pick_agent(Some("one"));
+        assert_eq!(pick.model(), Some("small"));
+        pick.pick_agent(Some("two"));
+        assert_eq!(pick.writer(), Some(("two", None)));
+        pick.pick_agent(None);
+        pick.pick_model(Some("big".into()));
+        assert_eq!(pick.writer(), None);
+    }
+
+    #[test]
+    fn model_choices_start_with_the_cli_default() {
+        let agent = ReviewAgent {
+            models: vec!["small".into(), "big".into()],
+            model: Some("big".into()),
+            ..ReviewAgent::default()
+        };
+        let named = |name: &str| Some(name.to_owned());
+        assert_eq!(
+            model_choices(&agent, Some("other")),
+            [None, named("big"), named("small"), named("other")]
+        );
     }
 
     #[test]
@@ -3689,6 +3797,8 @@ pub struct MemoryTab {
     pub page_rebuild: PageRebuild,
     /// The "Refresh notes with AI" button's card, run and last result. Not persisted.
     pub note_refresh: NoteRefresh,
+    /// That card's writer and model, read with its plan.
+    pub garden_pick: GardenPick,
     /// The "Review pending notes" button's card, run and last result. Not persisted.
     pub note_review: NoteReview,
     /// The review card was opened from the rebuild button and shows the stale section first.
@@ -3803,6 +3913,7 @@ impl Default for MemoryTab {
             obsidian_help: None,
             page_rebuild: PageRebuild::Idle,
             note_refresh: NoteRefresh::Idle,
+            garden_pick: GardenPick::default(),
             note_review: NoteReview::Idle,
             rebuild_choice: false,
             vault_result: None,

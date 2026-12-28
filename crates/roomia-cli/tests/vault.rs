@@ -1296,6 +1296,44 @@ fn vault_garden_runs_one_batch_at_a_time_when_one_chair_is_free() -> Result<()> 
 
 #[test]
 #[cfg(target_os = "linux")]
+fn vault_garden_takes_a_model_only_with_a_gardener() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    garden_fixture(
+        &project,
+        &format!(
+            "workspace = {:?}\n[vault]\ngarden_daily_tokens = 300000\n",
+            project.path().display().to_string()
+        ),
+        None,
+        GARDEN_FAKE_SLOW,
+    )?;
+    let home = project.dir.path().join("home");
+    let path = [("PATH", home.to_str().context("fixture path is not UTF-8")?)];
+    for (args, refusal) in [
+        (
+            &["vault", "garden", "--apply", "--model", "some-model"][..],
+            "--agent",
+        ),
+        (
+            &["vault", "garden", "--apply", "--agent", "nobody"][..],
+            "does not list routes",
+        ),
+    ] {
+        let output = project.roomia_env(".", &path, args)?;
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(errors.contains(refusal), "{errors}");
+    }
+    assert!(garden::runs(&room).is_empty());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn vault_garden_max_parallel_1_restores_the_sequential_order() -> Result<()> {
     let project = Project::without_git(roomia_core::test_fixture_dir(
         Path::new(env!("CARGO_MANIFEST_DIR")),

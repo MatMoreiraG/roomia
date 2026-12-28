@@ -11,6 +11,7 @@ use gpui::{
 };
 use roomia_core::vault::{
     affects::Look,
+    garden::ReviewAgent,
     note::Value,
     obsidian::{self, ObsidianVault},
     schema::Kind,
@@ -237,6 +238,21 @@ pub(super) mod words {
     }
     pub fn model_default() -> &'static str {
         t("memory.model_default", "Default")
+    }
+    pub fn model_cli_default() -> &'static str {
+        t("memory.model_cli_default", "CLI default")
+    }
+    pub fn writer() -> &'static str {
+        t("memory.writer", "Writer:")
+    }
+    pub fn writer_routed() -> &'static str {
+        t("memory.writer_routed", "Routed")
+    }
+    pub fn model_needs_writer() -> &'static str {
+        t(
+            "memory.model_needs_writer",
+            "Model: CLI default. Pick a writer to choose one.",
+        )
     }
     pub fn review_estimate(notes: &str, calls: &str, tokens: &str) -> String {
         t(
@@ -978,6 +994,54 @@ impl RoomiaApp {
                 } else {
                     run.text_color(hsla(c.faint))
                 };
+                let pick = &self.memory.garden_pick;
+                let writers = (!pick.agents.is_empty()).then(|| {
+                    let picked = pick.agent().map(|agent| agent.agent.as_str());
+                    let routed = button(
+                        &theme,
+                        "memory-refresh-writer-routed",
+                        words::writer_routed(),
+                        picked.is_none(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_garden_agent(None, cx)));
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(s.tiny))
+                        .child(routed)
+                        .children(pick.agents.iter().enumerate().map(|(index, agent)| {
+                            let mut label = if agent.quota_left {
+                                agent.agent.clone()
+                            } else {
+                                words::agent_no_quota(&agent.agent)
+                            };
+                            if agent.leader {
+                                label.push_str(words::agent_leader_suffix());
+                            }
+                            let name = agent.agent.clone();
+                            button(
+                                &theme,
+                                ElementId::NamedInteger(
+                                    "memory-refresh-writer".into(),
+                                    index as u64,
+                                ),
+                                label,
+                                picked == Some(agent.agent.as_str()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick_garden_agent(Some(&name), cx)
+                            }))
+                        }))
+                });
+                let models = pick.agent().map(|agent| {
+                    self.model_picks(
+                        "memory-refresh-model",
+                        agent,
+                        pick.model(),
+                        Self::pick_garden_model,
+                        cx,
+                    )
+                });
                 card = card
                     .child(line(words::notes_need_writing(&thousands(notes as u64))))
                     .child(faint(words::how_many_refresh().into()))
@@ -992,6 +1056,14 @@ impl RoomiaApp {
                         &thousands(summary.budget_left),
                     )))
                     .child(agents)
+                    .when_some(writers, |el, writers| {
+                        el.child(faint(words::writer().into()))
+                            .child(writers)
+                            .map(|el| match models {
+                                Some(models) => el.child(models),
+                                None => el.child(faint(words::model_needs_writer().into())),
+                            })
+                    })
                     .child(
                         div()
                             .flex()
@@ -1011,6 +1083,83 @@ impl RoomiaApp {
         card.into_any_element()
     }
 
+    /// The model row of a writer: the CLI's own default, then the models listed for `agent`.
+    pub(super) fn model_picks(
+        &self,
+        id: &'static str,
+        agent: &ReviewAgent,
+        current: Option<&str>,
+        pick: fn(&mut Self, Option<String>, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(s.tiny))
+            .child(
+                div()
+                    .pr(px(s.tiny))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(words::model()),
+            )
+            .children(
+                memory::model_choices(agent, current)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, choice)| {
+                        let label = choice
+                            .clone()
+                            .unwrap_or_else(|| words::model_cli_default().to_owned());
+                        let picked = choice.as_deref() == current;
+                        button(
+                            &theme,
+                            ElementId::NamedInteger(id.into(), index as u64),
+                            label,
+                            picked,
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| pick(this, choice.clone(), cx)),
+                        )
+                    }),
+            )
+    }
+
+    fn pick_garden_agent(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        self.memory.garden_pick.pick_agent(name);
+        self.save_garden_writer(cx);
+    }
+
+    fn pick_garden_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        self.memory.garden_pick.pick_model(model);
+        self.save_garden_writer(cx);
+    }
+
+    /// Saves the refresh card's writer and model for the room.
+    fn save_garden_writer(&mut self, cx: &mut Context<Self>) {
+        if let Some(room) = self.shell.selected().map(Path::to_owned) {
+            let pick = &self.memory.garden_pick;
+            let agent = pick.agent().map(|agent| agent.agent.clone());
+            let model = pick.model().map(str::to_owned);
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(error) = crate::state::memory_read::set_garden_writer(
+                        &room,
+                        agent.as_deref(),
+                        model.as_deref(),
+                    ) {
+                        eprintln!("Warning: could not save the note writer: {error}");
+                    }
+                })
+                .detach();
+        }
+        cx.notify();
+    }
+
     /// A click on "Refresh notes with AI": opens the card and computes the plan on a background
     /// thread. No agent is called.
     fn open_note_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1024,15 +1173,24 @@ impl RoomiaApp {
         self.note_refresh_focus.focus(window, cx);
         let plan_room = room.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, pick) = cx
                 .background_executor()
-                .spawn(async move { crate::state::memory_read::garden_plan(&plan_room) })
+                .spawn(async move {
+                    let plan = crate::state::memory_read::garden_plan(&plan_room);
+                    let pick = crate::state::memory_read::garden_pick(&plan_room)
+                        .inspect_err(|error| {
+                            eprintln!("Warning: could not list the note writers: {error}");
+                        })
+                        .unwrap_or_default();
+                    (plan, pick)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 // A plan for a room no longer shown is dropped.
                 if app.shell.selected() == Some(room.as_path())
                     && matches!(app.memory.note_refresh, NoteRefresh::Planning)
                 {
+                    app.memory.garden_pick = pick;
                     app.memory.note_refresh.planned(result);
                     app.memory.record_vault_result(VaultResultKind::Refresh);
                     cx.notify();
@@ -1053,6 +1211,11 @@ impl RoomiaApp {
             return;
         };
         let binary = self.roomia.clone();
+        let writer = self
+            .memory
+            .garden_pick
+            .writer()
+            .map(|(agent, model)| (agent.to_owned(), model.map(str::to_owned)));
         cx.spawn(async move |this, cx| {
             let log_room = room.clone();
             let log_start = cx
@@ -1064,8 +1227,12 @@ impl RoomiaApp {
             let run_outcome = outcome.clone();
             cx.background_executor()
                 .spawn(async move {
-                    let result =
-                        crate::state::memory_read::run_garden(binary, &run_room, count, log_start);
+                    let writer = writer
+                        .as_ref()
+                        .map(|(agent, model)| (agent.as_str(), model.as_deref()));
+                    let result = crate::state::memory_read::run_garden(
+                        binary, &run_room, count, writer, log_start,
+                    );
                     if let Ok(mut slot) = run_outcome.lock() {
                         *slot = Some(result);
                     }

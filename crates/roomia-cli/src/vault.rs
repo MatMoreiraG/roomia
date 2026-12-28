@@ -587,16 +587,44 @@ struct GardenCall {
     text: String,
 }
 
-/// Runs one read-only garden job on `agent` (`auto` routes it by `kind = "vault"`) and waits
-/// for its reply.
-fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Result<GardenCall> {
+/// The agent a garden call goes to and the model it names, if any.
+#[derive(Clone, Copy)]
+struct Writer<'a> {
+    /// `auto` routes the call by `kind = "vault"`.
+    agent: &'a str,
+    model: Option<&'a str>,
+}
+
+impl<'a> Writer<'a> {
+    /// `agent` with its own default model.
+    fn of(agent: &'a str) -> Self {
+        Self { agent, model: None }
+    }
+}
+
+/// The gardeners of a run.
+#[derive(Clone, Copy)]
+struct Gardeners<'a> {
+    /// Agents listing `routes = ["vault"]`, for the retry.
+    names: &'a [String],
+    /// Who each batch goes to first.
+    first: Writer<'a>,
+}
+
+/// Runs one read-only garden job by `writer` and waits for its reply.
+fn call_gardener(
+    room: &Room,
+    writer: Writer<'_>,
+    packet: &str,
+    batch: &Batch,
+) -> Result<GardenCall> {
     call_garden_job(
         room,
-        agent,
+        writer.agent,
         packet,
-        (agent == "auto").then_some(garden::ROUTE_KIND),
+        (writer.agent == "auto").then_some(garden::ROUTE_KIND),
         format!("{}{}", garden::BATCH_REASON_PREFIX, batch.id),
-        None,
+        writer.model,
         false,
         None,
     )
@@ -873,6 +901,8 @@ fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Resul
         }
     };
     let language = language.map_or_else(app_language, str::to_owned);
+    // `wiki_model` is read only with a `wiki_agent`, so it never reaches a default agent.
+    let model = vault.wiki_model();
     while vault.wiki() && vault.wiki_auto_update() {
         let Some((parts, files)) = vault.take_wiki_auto()? else {
             break;
@@ -885,7 +915,8 @@ fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Resul
                 let reason = AUTO_EXPLAIN_REASON.to_owned();
                 // A writer only reads, as in `explain`.
                 let role = Some(roomia_core::roles::Role::Viewer);
-                let call = call_garden_job(room, &agent, prompt, None, reason, None, true, role)?;
+                let model = model.as_deref();
+                let call = call_garden_job(room, &agent, prompt, None, reason, model, true, role)?;
                 Ok(Answer {
                     text: call.text,
                     writer: call.account,
@@ -1104,14 +1135,14 @@ fn garden_attempt(
     vault: &Vault,
     found: &inventory::Inventory,
     batch: &Batch,
-    agent: &str,
+    writer: Writer<'_>,
     attempt: u32,
     budget: &Mutex<Budget>,
 ) -> Result<Option<GardenRun>> {
     if batch.items.len() == 1 && batch.items[0].refresh {
         let chunks = vault.refresh_chunks(&batch.items[0])?;
         if chunks.len() > 1 {
-            return refresh_attempt(room, vault, found, batch, agent, attempt, budget);
+            return refresh_attempt(room, vault, found, batch, writer, attempt, budget);
         }
     }
     let packet = vault.garden_packet(batch, found)?;
@@ -1134,7 +1165,7 @@ fn garden_attempt(
         notes: notes.clone(),
         ..GardenRun::default()
     };
-    match call_gardener(room, agent, &packet, batch) {
+    match call_gardener(room, writer, &packet, batch) {
         Ok(call) => {
             run.agent = call.agent;
             run.account = call.account;
@@ -1165,7 +1196,7 @@ fn garden_attempt(
             }
         }
         Err(error) => {
-            run.agent = agent.to_owned();
+            run.agent = writer.agent.to_owned();
             run.error = Some(format!("{error:#}"));
             run.rejected = every_note(&notes, "the call failed");
         }
@@ -1224,7 +1255,7 @@ fn refresh_attempt(
     vault: &Vault,
     found: &inventory::Inventory,
     batch: &Batch,
-    agent: &str,
+    writer: Writer<'_>,
     attempt: u32,
     budget: &Mutex<Budget>,
 ) -> Result<Option<GardenRun>> {
@@ -1251,7 +1282,7 @@ fn refresh_attempt(
             }
             budget.spent = budget.spent.saturating_add(estimate);
         }
-        match call_gardener(room, agent, packet, batch) {
+        match call_gardener(room, writer, packet, batch) {
             Ok(call) => {
                 run.agent = call.agent.clone();
                 run.account = call.account.clone();
@@ -1274,7 +1305,7 @@ fn refresh_attempt(
             Err(error) => {
                 let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
                 budget.spent = budget.spent.saturating_sub(estimate);
-                run.agent = agent.to_owned();
+                run.agent = writer.agent.to_owned();
                 run.error = Some(format!("{error:#}"));
                 Err(error)
             }
@@ -1328,7 +1359,7 @@ fn garden_batch(
     vault: &Vault,
     found: &inventory::Inventory,
     batch: &Batch,
-    gardeners: &[String],
+    gardeners: Gardeners<'_>,
     budget: &Mutex<Budget>,
 ) -> Result<BatchReport> {
     let mut report = BatchReport {
@@ -1339,7 +1370,7 @@ fn garden_batch(
         stop_line: false,
     };
     eprintln!("Garden: {} ({} notes)...", batch.id, batch.items.len());
-    let Some(first) = garden_attempt(room, vault, found, batch, "auto", 1, budget)? else {
+    let Some(first) = garden_attempt(room, vault, found, batch, gardeners.first, 1, budget)? else {
         report.halt = Some(Halt::Budget);
         report.stop_line = true;
         return Ok(report);
@@ -1357,6 +1388,7 @@ fn garden_batch(
         return Ok(report);
     }
     let other = gardeners
+        .names
         .iter()
         .find(|agent| **agent != first.agent && **agent != first.account);
     let Some(other) = other else {
@@ -1368,7 +1400,7 @@ fn garden_batch(
         return Ok(report);
     };
     let again = batch.only(&retry);
-    match garden_attempt(room, vault, found, &again, other, 2, budget)? {
+    match garden_attempt(room, vault, found, &again, Writer::of(other), 2, budget)? {
         Some(second) => {
             run_line(&mut report.text, &second);
             review_run(room, vault, &second, &mut report.text);
@@ -1436,7 +1468,9 @@ fn run_line(out: &mut String, run: &GardenRun) {
 /// the stubs and queue make and the day's budget (or batch N's prompt); with it, one read-only `kind = "vault"` job per batch, in
 /// parallel up to the free chairs and `garden.max_parallel`, each reply validated and filed,
 /// failed notes retried once on another agent listing `routes = ["vault"]`,
-/// until the batches or `[vault] garden_daily_tokens` run out.
+/// until the batches or `[vault] garden_daily_tokens` run out. `agent` takes each batch first
+/// instead of the routed one, with `model` when named.
+#[allow(clippy::too_many_arguments)]
 pub fn garden(
     room: &Room,
     cwd: &Path,
@@ -1444,6 +1478,8 @@ pub fn garden(
     only: Option<&Path>,
     packet: Option<usize>,
     count: Option<usize>,
+    agent: Option<&str>,
+    model: Option<&str>,
 ) -> Result<String> {
     let workspace = room.workspace();
     let vault = Vault::at(room.path(), &workspace);
@@ -1529,7 +1565,20 @@ pub fn garden(
         budget.limit > 0,
         "[vault] garden_daily_tokens is 0 in room.toml: gardening is off"
     );
-    apply_batches(room, &vault, &found, batches, &gardeners, budget, &mut out)?;
+    if let Some(agent) = agent {
+        ensure!(
+            gardeners.iter().any(|name| name == agent),
+            "{agent} does not list routes = [\"vault\"] in routing.toml"
+        );
+    }
+    let gardeners = Gardeners {
+        names: &gardeners,
+        first: Writer {
+            agent: agent.unwrap_or("auto"),
+            model,
+        },
+    };
+    apply_batches(room, &vault, &found, batches, gardeners, budget, &mut out)?;
     Ok(out)
 }
 
@@ -1542,7 +1591,7 @@ fn apply_batches(
     vault: &Vault,
     found: &inventory::Inventory,
     batches: Vec<Batch>,
-    gardeners: &[String],
+    gardeners: Gardeners<'_>,
     budget: Budget,
     out: &mut String,
 ) -> Result<()> {
@@ -1717,7 +1766,10 @@ pub fn run_auto_batches(room: &Room) -> Result<String> {
         &vault,
         &found,
         picked,
-        &gardeners,
+        Gardeners {
+            names: &gardeners,
+            first: Writer::of("auto"),
+        },
         Budget { date, spent, limit },
         &mut out,
     )?;
