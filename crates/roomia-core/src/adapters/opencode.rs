@@ -22,7 +22,7 @@ use crate::{
     quota::{
         ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
         record_model_busy, record_opencode_limit, record_opencode_success, record_provider_limit,
-        record_provider_outcome,
+        record_provider_outcome, refusal_reason,
     },
     room::Room,
 };
@@ -75,6 +75,7 @@ pub(super) fn call(
     let mut provider_model = None;
     let mut provider_limit = None;
     let mut no_balance = false;
+    let mut reason = None;
     let mut model_busy_until: Option<DateTime<Utc>> = None;
     let mut handled = None;
     let result = adapter::call(
@@ -161,6 +162,9 @@ pub(super) fn call(
                                 || ProviderStatus::limit_error(&error)
                             {
                                 no_balance |= out_of_balance(&error);
+                                reason = reason.take().or_else(|| {
+                                    error_message(&event["error"]).and_then(refusal_reason)
+                                });
                                 provider_limit.get_or_insert_with(|| {
                                     let now = Utc::now();
                                     free_limit(&event)
@@ -200,7 +204,9 @@ pub(super) fn call(
                 return Err(FreeLimit::busy(provider_model.as_deref(), until, before_work).into());
             }
             if provider_limit.is_some() {
-                return Err(FreeLimit::new(provider, provider_mark, before_work).into());
+                return Err(FreeLimit::new(provider, provider_mark, before_work)
+                    .because(reason.take())
+                    .into());
             }
             let output = output?;
             let parsed = parse(&output.stdout);
@@ -221,7 +227,14 @@ pub(super) fn call(
                     let mark = provider_model
                         .as_deref()
                         .and_then(|model| mark_provider_limit(config, model, until));
-                    return Err(FreeLimit::new(provider, mark, before_work).into());
+                    let message = text
+                        .split_once(ERROR_PREFIX)
+                        .map_or(text.as_str(), |(_, rest)| {
+                            rest.trim_start_matches(':').trim_start()
+                        });
+                    return Err(FreeLimit::new(provider, mark, before_work)
+                        .because(refusal_reason(message))
+                        .into());
                 }
                 return Err(error);
             }
@@ -986,6 +999,8 @@ fn provider_note(config: &Config, room: &std::path::Path, now: DateTime<Utc>) ->
 pub struct FreeLimit {
     provider: Option<String>,
     until: Option<DateTime<Utc>>,
+    /// The provider's own reason, shortened by [`refusal_reason`].
+    reason: Option<String>,
     /// Warnings and notes the call added around the limit; shown after it, never before.
     notes: Vec<String>,
     pub(crate) before_work: bool,
@@ -994,6 +1009,11 @@ pub struct FreeLimit {
 }
 
 impl FreeLimit {
+    fn because(mut self, reason: Option<String>) -> Self {
+        self.reason = reason;
+        self
+    }
+
     fn busy(model: Option<&str>, until: DateTime<Utc>, before_work: bool) -> Self {
         Self {
             busy_model: Some(model.unwrap_or("model").to_owned()),
@@ -1005,6 +1025,7 @@ impl FreeLimit {
         Self {
             provider,
             until,
+            reason: None,
             notes: Vec::new(),
             before_work,
             busy_model: None,
@@ -1025,6 +1046,7 @@ pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
         return FreeLimit {
             provider: limit.provider.clone(),
             until: limit.until,
+            reason: limit.reason.clone(),
             notes,
             before_work: limit.before_work,
             busy_model: limit.busy_model.clone(),
@@ -1053,6 +1075,9 @@ impl std::fmt::Display for FreeLimit {
                 until.with_timezone(&chrono::Local).format("%H:%M")
             )?;
         }
+        if let Some(reason) = &self.reason {
+            write!(f, ": {reason}")?;
+        }
         for note in &self.notes {
             write!(f, "\n{note}")?;
         }
@@ -1070,6 +1095,12 @@ fn free_limit(event: &Value) -> Option<Option<TimeDelta>> {
             .filter(|delay| *delay >= 0)
             .and_then(TimeDelta::try_milliseconds)
     })
+}
+
+fn error_message(error: &Value) -> Option<&str> {
+    error["message"]
+        .as_str()
+        .or_else(|| error["data"]["message"].as_str())
 }
 
 pub(crate) fn event_text(event: &Value) -> Option<&str> {
@@ -1094,10 +1125,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         match event["type"].as_str() {
             Some("error") => {
                 let error = &event["error"];
-                let message = error["message"]
-                    .as_str()
-                    .or_else(|| error["data"]["message"].as_str())
-                    .unwrap_or("unknown error");
+                let message = error_message(error).unwrap_or("unknown error");
                 bail!("{ERROR_PREFIX}: {message}");
             }
             Some("text") => {
@@ -1692,6 +1720,19 @@ custom/unknown
         assert!(text.contains("\nopencode: no model list available\njunior role token warning"));
         let plain = anyhow::Error::msg("other failure").context("note");
         assert_eq!(format!("{:#}", limit_first(plain)), "note: other failure");
+    }
+
+    #[test]
+    fn a_provider_limit_shows_the_reason_on_its_first_line() {
+        let reason = refusal_reason("25/25 free calls used today.");
+        let error = anyhow::Error::from(
+            FreeLimit::new(Some("inferall".into()), None, true).because(reason),
+        )
+        .context("note");
+        assert_eq!(
+            limit_first(error).to_string(),
+            "OpenCode provider inferall usage limit reached: 25/25 free calls used today.\nnote"
+        );
     }
 
     #[test]

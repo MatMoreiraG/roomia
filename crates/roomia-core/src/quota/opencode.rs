@@ -568,6 +568,7 @@ impl ProviderStatus {
             return next_day(now.with_timezone(&Local));
         }
         return_time(text, now.with_timezone(&Local))
+            .or_else(|| daily_cap(text).then(|| next_day(now)).flatten())
     }
 
     pub(crate) fn for_model(
@@ -650,7 +651,77 @@ impl ProviderStatus {
 
 /// A provider account with no credit left. It counts as a limit until the next day.
 pub(crate) fn out_of_balance(text: &str) -> bool {
-    text.to_lowercase().contains("insufficient balance")
+    let lower = text.to_lowercase();
+    [
+        "insufficient balance",
+        "insufficient credits",
+        "requires more credits",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// A cap that counts per day.
+fn daily_cap(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "daily cap",
+        "daily limit",
+        "daily quota",
+        "daily free",
+        "used today",
+        "per day",
+        "per-day",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// The longest provider reason a refusal shows, in characters.
+const REASON_CHARS: usize = 120;
+
+/// A short, one line form of a provider's refusal message without its links. The message is
+/// untrusted: control characters are dropped and a long one is cut at a word.
+pub(crate) fn refusal_reason(message: &str) -> Option<String> {
+    let mut reason = String::new();
+    let mut length = 0;
+    let words = message
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty() && !is_link(word));
+    for word in words {
+        let separator = usize::from(length > 0);
+        let chars = word.chars().count();
+        if length + separator + chars > REASON_CHARS {
+            // Room for the ellipsis.
+            if length == 0 {
+                reason.extend(word.chars().take(REASON_CHARS - 1));
+            } else if length == REASON_CHARS {
+                reason.pop();
+            }
+            reason.push('…');
+            break;
+        }
+        if separator == 1 {
+            reason.push(' ');
+        }
+        reason.push_str(word);
+        length += separator + chars;
+    }
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// A URL, or a host name followed by a path.
+fn is_link(word: &str) -> bool {
+    let lower = word.to_lowercase();
+    lower.contains("://")
+        || lower.contains("www.")
+        || lower.split_once('/').is_some_and(|(host, _)| {
+            host.rsplit_once('.').is_some_and(|(name, domain)| {
+                !name.is_empty()
+                    && domain.len() > 1
+                    && domain.chars().all(|c| c.is_ascii_alphabetic())
+            })
+        })
 }
 
 /// The next midnight in `now`'s time zone.
@@ -853,8 +924,8 @@ fn record_provider_success(
 }
 
 /// When a limit error says the provider comes back: `try again in 2m30s`, `in 45 seconds`,
-/// `retry-after: N` (seconds), an ISO time, or `resets at HH:MM` (in `now`'s time zone, the next
-/// such time). `None` when the text names no time, or names one in the past.
+/// `retry-after: N` (seconds), an ISO time, `at HH:MM UTC`, or `resets at HH:MM` (in `now`'s time
+/// zone); a clock time means the next such time. `None` when the text names no time, or names one in the past.
 pub fn return_time<Tz: chrono::TimeZone>(text: &str, now: DateTime<Tz>) -> Option<DateTime<Utc>> {
     let lower = text.to_lowercase();
     let now_utc = now.to_utc();
@@ -878,6 +949,27 @@ pub fn return_time<Tz: chrono::TimeZone>(text: &str, now: DateTime<Tz>) -> Optio
         if let Ok(time) = DateTime::parse_from_rfc3339(word) {
             let time = time.to_utc();
             return (time > now_utc).then_some(time);
+        }
+    }
+    // at HH:MM UTC
+    for (at, _) in lower.match_indices("at ") {
+        if lower[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let rest = lower[at + 3..].trim_start();
+        let zone = rest
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == ':')
+            .trim_start();
+        if zone
+            .strip_prefix("utc")
+            .is_some_and(|after| !after.starts_with(char::is_alphanumeric))
+            && let Some(time) = clock_time(rest, &now_utc)
+        {
+            return Some(time);
         }
     }
     // resets at HH:MM
@@ -1505,6 +1597,55 @@ mod tests {
         // No balance says nothing about the daily capacity.
         assert!(cache.samples.is_empty());
         Ok(())
+    }
+
+    const NO_CREDITS: &str = "This request requires more credits, or fewer max_tokens. You requested up to 256000 tokens, but can only afford 35609. To increase, visit https://openrouter.ai/settings/credits and add more credits";
+    const DAILY_CALLS: &str = "25/25 free calls used today. Cap is per account, not per model (model=\"nvidia/nemotron-3-ultra-550b-a55b\"). 25 more at 00:00 UTC, or $5 raises it to 50/day.";
+
+    #[test]
+    fn a_refusal_limits_until_the_time_its_message_gives() {
+        let now = at("2026-12-28T10:00:00Z");
+        let midnight = at("2026-12-29T00:00:00Z");
+        let until = |text: &str| ProviderStatus::limit_return_time(text, now);
+        assert_eq!(until(DAILY_CALLS), Some(midnight));
+        assert_eq!(
+            until("25 more at 14:30 UTC"),
+            Some(at("2026-12-28T14:30:00Z"))
+        );
+        assert_eq!(
+            until("resets at 09:00 UTC."),
+            Some(at("2026-12-29T09:00:00Z"))
+        );
+        assert_eq!(until("Daily limit reached"), Some(midnight));
+        assert_eq!(until("Payment required"), None);
+        assert_eq!(until("at 99:99 UTC, at UTC, at é"), None);
+        assert!(out_of_balance(NO_CREDITS));
+        assert!(!out_of_balance(DAILY_CALLS));
+        assert_eq!(
+            until(NO_CREDITS),
+            next_day(now.with_timezone(&Local)),
+            "same as an insufficient balance"
+        );
+    }
+
+    #[test]
+    fn a_refusal_reason_is_short_and_has_no_links() {
+        assert_eq!(
+            refusal_reason(NO_CREDITS).unwrap(),
+            "This request requires more credits, or fewer max_tokens. You requested up to 256000 tokens, but can only afford 35609.…"
+        );
+        let daily = refusal_reason(DAILY_CALLS).unwrap();
+        assert!(daily.starts_with("25/25 free calls used today."), "{daily}");
+        assert!(daily.chars().count() <= REASON_CHARS, "{daily}");
+        assert_eq!(
+            refusal_reason("see\u{1b}\nopenrouter.ai/credits (https://x.test) now").unwrap(),
+            "see now"
+        );
+        let long = refusal_reason(&"é".repeat(500)).unwrap();
+        assert_eq!(long.chars().count(), REASON_CHARS);
+        let full = format!("{} more", "a".repeat(REASON_CHARS));
+        assert_eq!(refusal_reason(&full).unwrap().chars().count(), REASON_CHARS);
+        assert_eq!(refusal_reason(" https://x.test "), None);
     }
 
     #[test]
