@@ -1153,6 +1153,13 @@ mod roomwrap_tests {
     fn powershell(script: &str) -> Command {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        // roomia passes no PSModulePath into the sandbox, and PowerShell finds none of its own
+        // commands without it.
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        cmd.env(
+            "PSModulePath",
+            Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\Modules"),
+        );
         cmd
     }
 
