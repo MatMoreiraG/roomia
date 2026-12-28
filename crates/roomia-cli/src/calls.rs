@@ -3013,9 +3013,15 @@ pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
     Ok(json!({"id": id, "merge": outcome?}))
 }
 
-/// `roomia merge revert`: take back a landed job's own changes through the merge queue.
-pub fn revert_job(room: &Room, by: jobs::Reviewer, id: &str) -> Result<Value> {
-    let result = merge_queue::revert_job(room, by, id)?;
+/// `roomia merge revert`: take back a landed job's own changes, or those of `--only`, through the
+/// merge queue.
+pub fn revert_job(
+    room: &Room,
+    by: jobs::Reviewer,
+    id: &str,
+    only: Option<&[usize]>,
+) -> Result<Value> {
+    let result = merge_queue::revert_job(room, by, id, only)?;
     if let Some(id) = result["id"].as_str() {
         crate::plan::advance(room, id);
     }
