@@ -20,7 +20,7 @@ use gpui::{
 use roomia_core::{
     profile::{
         custom::{self, Seen},
-        fields::RoomFieldValue,
+        fields::{self, RoomFieldValue},
     },
     quota::Period,
     roles::Role,
@@ -1391,17 +1391,6 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// The open tab's sub-tabs as the strip lists them.
-    fn shown_subs(&self) -> impl Iterator<Item = SubTab> {
-        let debug = settings_view::debug_option_set(self.appearance_file.as_ref());
-        self.view
-            .tab
-            .subs()
-            .iter()
-            .copied()
-            .filter(move |sub| *sub != SubTab::Diagnostics || debug)
-    }
-
     /// The window's content: the tabs and a close button over the open sub-tab.
     fn page_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
@@ -1465,7 +1454,7 @@ impl SettingsWindow {
                 .bg(hsla(theme.backdrop(c.bar)))
                 .border_b_1()
                 .border_color(hsla(c.line_soft))
-                .children(self.shown_subs().map(|sub| {
+                .children(self.view.tab.subs().iter().copied().map(|sub| {
                     let active = sub == self.view.sub;
                     div()
                         .id(SharedString::from(format!("settings-sub-{:?}", sub)))
@@ -1485,20 +1474,13 @@ impl SettingsWindow {
                         .on_click(cx.listener(move |this, _, _, cx| this.open_sub(sub, cx)))
                 }))
         });
-        let body = match self.view.sub {
-            SubTab::AppAndRooms
-            | SubTab::NotificationsAndTerminal
-            | SubTab::AdvancedAppSettings => self.file_page(self.view.sub, cx),
-            SubTab::Models => self.models_page(cx),
-            SubTab::Theme => self.file_page(self.view.sub, cx),
-            SubTab::Hardware => self.performance_page(self.view.sub, cx),
-            SubTab::ThisRoom | SubTab::ProfileFile => self.room_page_view(self.view.sub, cx),
-            SubTab::AgentRouting
-            | SubTab::DisplayNames
-            | SubTab::Budgets
-            | SubTab::TrustedFolders
-            | SubTab::Diagnostics => self.misc_page(cx),
-            SubTab::About => self.about_page(cx),
+        let body = match self.view.sub.page() {
+            Page::General | Page::Appearance => self.file_page(self.view.sub, cx),
+            Page::Models => self.models_page(cx),
+            Page::Performance => self.performance_page(self.view.sub, cx),
+            Page::Room => self.room_page_view(self.view.sub, cx),
+            Page::Misc => self.misc_page(cx),
+            Page::About => self.about_page(cx),
         };
         div()
             .flex_1()
@@ -1678,8 +1660,9 @@ impl SettingsWindow {
                         index += group.rows.len();
                         continue;
                     }
+                    let advanced = self.view.sub.is_advanced();
                     list = list.child(self.settings_section_header(group.name.clone()));
-                    if routing && let Some(mark) = &group.pin_mark {
+                    if routing && !advanced && let Some(mark) = &group.pin_mark {
                         list = list.child(self.pin_mark_row(&group.name, mark));
                     }
                     if let Some(note) = &group.note {
@@ -1691,7 +1674,10 @@ impl SettingsWindow {
                         );
                     }
                     for row in &group.rows {
-                        list = list.child(self.misc_row(index, row, cx));
+                        // The index counts every row, so both sub-tabs keep each row's id.
+                        if row.field.advanced == advanced {
+                            list = list.child(self.misc_row(index, row, cx));
+                        }
                         index += 1;
                     }
                     for window in &group.windows {
@@ -1699,12 +1685,14 @@ impl SettingsWindow {
                         index += 1;
                     }
                     if routing
+                        && !advanced
                         && let Some((roles, reason)) =
                             roomia_core::agent_limits::locked_roles(&group.name)
                     {
                         list = list.child(self.locked_role_row(&group.name, &roles, reason));
                     }
                     if routing
+                        && !advanced
                         && let Some(limit) = roomia_core::agent_limits::sandbox_lock(&group.name)
                     {
                         list = list.child(self.sandbox_required_row(&group.name, limit.reason));
@@ -2193,7 +2181,7 @@ impl SettingsWindow {
                 .child(row.value.clone())
                 .into_any_element()
         };
-        let reset = (row.editable && row.default.is_some()).then(|| {
+        let reset = (row.editable && row.resettable).then(|| {
             let id = ElementId::NamedInteger("misc-reset".into(), index as u64);
             let action = MiscAction {
                 key: row.key.clone(),
@@ -2400,18 +2388,16 @@ impl SettingsWindow {
         let c = &theme.colors;
         // The index stays the row's place in the whole page, so a split keeps every row's id.
         let rows: Vec<(usize, Row)> = match page {
-            Page::General => settings_view::general_rows(self.settings_file.as_ref()),
-            _ => settings_view::appearance_rows(self.appearance_file.as_ref()),
+            Page::General => settings_view::general_rows(),
+            _ => settings_view::appearance_rows(),
         }
         .into_iter()
         .enumerate()
-        .filter(|(_, row)| match sub {
-            // The settings.json rows split by key prefix (`settings_key_sub_tab`), so a split
+        .filter(|(_, row)| match page {
+            // The settings.json rows split by key (`settings_key_sub_tab`), so a split
             // keeps every row's id.
-            SubTab::AppAndRooms
-            | SubTab::NotificationsAndTerminal
-            | SubTab::AdvancedAppSettings => settings_view::settings_key_sub_tab(row.key) == sub,
-            _ => true,
+            Page::General => settings_view::settings_key_sub_tab(row.key) == sub,
+            _ => row.advanced == sub.is_advanced(),
         })
         .collect();
         let mut list = div()
@@ -2467,9 +2453,10 @@ impl SettingsWindow {
             .px(px(FILE_PAGE_INSET))
             .pb(px(s.pad));
         let mut custom_header_shown = false;
-        for (index, row) in settings_view::performance_rows(self.hardware_file.as_ref())
+        for (index, row) in settings_view::performance_rows()
             .into_iter()
             .enumerate()
+            .filter(|(_, row)| row.advanced == sub.is_advanced())
         {
             if row.key.starts_with("custom.") && !custom_header_shown {
                 custom_header_shown = true;
@@ -2483,7 +2470,7 @@ impl SettingsWindow {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        if !status.is_empty() {
+        if !status.is_empty() && !sub.is_advanced() {
             list = list.child(
                 div()
                     .text_size(px(s.text_small))
@@ -2904,7 +2891,7 @@ impl SettingsWindow {
             Some(Ok(room)) if sub == SubTab::ProfileFile => page
                 .child(self.room_bar(room, cx))
                 .children(self.switch_dialog(room, cx)),
-            Some(Ok(room)) => page.child(self.room_rows(room, cx)),
+            Some(Ok(room)) => page.child(self.room_rows(room, sub, cx)),
             // The header says why.
             Some(Err(_)) => page,
             None => page.child(later(&theme, waiting)),
@@ -3101,10 +3088,11 @@ impl SettingsWindow {
 
     /// One row per setting of core's field list, then the room's other settings
     /// (`limits.ACCOUNT.*`, `roles.ROLE.*`...), which are shown here and edited in the file.
-    fn room_rows(&self, page: &RoomPage, cx: &mut Context<Self>) -> AnyElement {
+    fn room_rows(&self, page: &RoomPage, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.theme.sizes;
         let rows: Vec<AnyElement> = page
             .shown_rows()
+            .filter(|(_, row)| fields::is_advanced(&row.key) == sub.is_advanced())
             .map(|(index, row)| self.room_setting_row(page, index, row, cx))
             .collect();
         div()
@@ -3415,6 +3403,9 @@ impl SettingsWindow {
         } else {
             ""
         };
+        if page == Page::Room && key == "leader.view" {
+            return Some(settings_view::room_leader_view_choices());
+        }
         settings_view::chooser(&self.known, key, &agent, app_leader)
     }
 
@@ -3926,11 +3917,6 @@ impl SettingsWindow {
                             .map_err(|error| SaveError::Invalid(format!("{error:#}"))),
                     };
                     Saved::General(file.and_then(|mut file| {
-                        let change = match change {
-                            Change::Reset => settings_view::reset_change(Page::General, key, None)
-                                .map_err(SaveError::Invalid)?,
-                            set => set,
-                        };
                         match change {
                             Change::Set(value) => file.set(key, value.to_json()),
                             Change::Reset => file.unset(key),
@@ -3959,13 +3945,6 @@ impl SettingsWindow {
                     };
                     let check = |text: &str| Theme::parse(text).map(drop);
                     Saved::Appearance(file.and_then(|mut file| {
-                        let change = match change {
-                            Change::Reset => {
-                                settings_view::reset_change(Page::Appearance, key, None)
-                                    .map_err(SaveError::Invalid)?
-                            }
-                            set => set,
-                        };
                         match (key, change) {
                             // The Agent icons row is the same style on every agent's key.
                             (ICONS_KEY, Change::Set(Value::Text(style))) => {
@@ -4001,15 +3980,6 @@ impl SettingsWindow {
                     };
                     let check = roomia_core::settings::check_hardware_text;
                     Saved::Performance(file.and_then(|mut file| {
-                        let change = match change {
-                            Change::Reset => settings_view::reset_change(
-                                Page::Performance,
-                                key,
-                                Some(file.text()),
-                            )
-                            .map_err(SaveError::Invalid)?,
-                            set => set,
-                        };
                         match change {
                             Change::Set(value) => file.set(key, value.to_toml(), check),
                             Change::Reset => file.unset(key, check),
