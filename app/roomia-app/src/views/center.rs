@@ -2674,18 +2674,23 @@ impl RoomiaApp {
             };
             [
                 // Only the Claude Code status line records them; another CLI may be leading.
-                (
+                Some((
                     words::fact_leader_tokens(),
                     words::claude_code_only().to_owned(),
-                ),
-                (words::fact_leader_session(), value(usage.session)),
-                (
-                    roomia_i18n::t("center.fact_leader_quota", "Session quota use"),
-                    usage.session_share.summary(),
-                ),
-                (words::fact_leader_today(), value(usage.today)),
-                (words::fact_leader_week(), value(usage.week)),
+                )),
+                Some((words::fact_leader_session(), value(usage.session))),
+                usage.session_share.summary().map(|share| {
+                    (
+                        roomia_i18n::t("center.fact_leader_quota", "Session quota use"),
+                        share,
+                    )
+                }),
+                Some((words::fact_leader_today(), value(usage.today))),
+                Some((words::fact_leader_week(), value(usage.week))),
             ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
         });
         let label_width = s.sidebar_width * 0.36;
         let issues = details
