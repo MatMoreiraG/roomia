@@ -9159,6 +9159,144 @@ if test "$1" = models; then : > "$HOME/catalog-read"; fi
 
 #[cfg(unix)]
 #[test]
+fn opencode_cached_catalog_reaches_agent_manual_and_call_menu_without_cli() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
+    write_fixture_script(
+        &home.join("opencode"),
+        r#"#!/bin/sh
+: > "$HOME/opencode-invoked"
+exit 1
+"#,
+    )?;
+    let cache = home.join("cache/roomia");
+    fs::create_dir_all(&cache)?;
+    let expected: Vec<String> = (1..=8).map(|n| format!("cheapllm/model-{n}")).collect();
+    fs::write(
+        cache.join("opencode-models.json"),
+        serde_json::to_vec(&json!({
+            "read_at": "2026-12-28T12:00:00Z",
+            "models": expected,
+            "disabled": ["paid/off"],
+            "zero_cost": ["cheapllm/model-1"],
+            "has_catalog_costs": true,
+            "picker": {
+                "read_at": "2026-12-28T12:00:00Z",
+                "updated_at": "2026-12-28T12:00:00Z",
+                "models": {
+                    "entries": [
+                        {
+                            "id": "cheapllm/model-1",
+                            "label": null,
+                            "efforts": ["low", "high"],
+                            "variants": [["low", "cheapllm/model-1#low"], ["high", "cheapllm/model-1#high"]],
+                            "requires_variant": false,
+                            "hidden": false
+                        },
+                        {
+                            "id": "paid/off",
+                            "label": null,
+                            "efforts": ["high"],
+                            "variants": [["high", "paid/off#high"]],
+                            "requires_variant": false,
+                            "hidden": true
+                        }
+                    ]
+                },
+                "failed": false,
+                "error": null
+            }
+        }))?,
+    )?;
+
+    let replies = transcript(
+        &room,
+        home,
+        &[
+            tool(1, "agent_manual", json!({"agent": "opencode"})),
+            tool(
+                2,
+                "call_agent",
+                json!({
+                    "plan": "none",
+                    "reason": OUTSIDE_REASON,
+                    "agent": "opencode",
+                    "model": null,
+                    "task": "Format files",
+                }),
+            ),
+            tool(
+                3,
+                "call_agent",
+                json!({
+                    "plan": "none",
+                    "reason": OUTSIDE_REASON,
+                    "agent": "opencode",
+                    "model": "cheapllm/model-1#high",
+                    "model_reason": "Cached variant.",
+                    "dry_run": true,
+                    "task": "Format files",
+                }),
+            ),
+            tool(
+                4,
+                "call_agent",
+                json!({
+                    "plan": "none",
+                    "reason": OUTSIDE_REASON,
+                    "agent": "opencode",
+                    "model": "paid/off",
+                    "model_reason": "Disabled model.",
+                    "dry_run": true,
+                    "task": "Format files",
+                }),
+            ),
+        ],
+        false,
+    )?;
+
+    let manual = data(&replies[0]);
+    assert_eq!(manual["models"], json!(expected), "{manual}");
+    assert_eq!(manual["models_total"], json!(8), "{manual}");
+
+    let menu = data(&replies[1]);
+    let more = menu["more"].as_str().unwrap_or_default();
+    assert!(
+        more.contains("8 more models of opencode need a reason"),
+        "{menu}"
+    );
+
+    let variant_preview = data(&replies[2]);
+    assert_eq!(variant_preview["would_start"], true, "{variant_preview}");
+    assert_eq!(
+        variant_preview["contract"]["models_source"], "catalog",
+        "{variant_preview}"
+    );
+
+    let disabled_preview = data(&replies[3]);
+    assert_eq!(disabled_preview["would_start"], false, "{disabled_preview}");
+    assert!(
+        disabled_preview["refusals"]
+            .to_string()
+            .contains("unsupported model"),
+        "{disabled_preview}"
+    );
+
+    assert!(
+        !home.join("opencode-invoked").exists(),
+        "cached catalog lookup must not invoke opencode"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"

@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 use anyhow::{Context, Result, bail};
 use roomia_core::{
     adapter::{Config, Effort},
-    adapters::{codex, cursor, devin},
+    adapters::{codex, cursor, devin, opencode},
     models::{Catalog, has_real_list},
     route::Settings,
 };
@@ -21,8 +21,19 @@ pub struct Choices<'a> {
     reported: Catalog,
 }
 
+fn plain_models(ids: Vec<String>) -> Vec<codex::Model> {
+    ids.into_iter()
+        .map(|slug| codex::Model {
+            slug,
+            supported_reasoning_levels: Vec::new(),
+        })
+        .collect()
+}
+
 impl<'a> Choices<'a> {
     pub fn load(instance: &Instance, settings: &'a Settings) -> Self {
+        let mut config = Config::default();
+        instance.configure(&mut config);
         let catalog = match instance.adapter() {
             Agent::Codex => instance
                 .quota_key()
@@ -31,32 +42,19 @@ impl<'a> Choices<'a> {
                 .and_then(codex::model_catalog),
             // `agent --list-models`, cached for a day; no effort levels. Unit tests never run
             // the real CLI.
-            Agent::Cursor if !cfg!(test) => cursor::models(&Config::default().home).map(|ids| {
-                ids.into_iter()
-                    .map(|slug| codex::Model {
-                        slug,
-                        supported_reasoning_levels: Vec::new(),
-                    })
-                    .collect()
-            }),
+            Agent::Cursor if !cfg!(test) => cursor::models(&config.home).map(plain_models),
             // `devin models`, cached for a day; family slugs, aliases and UIDs, no effort.
-            Agent::Devin if !cfg!(test) => devin::models(&Config::default().home).map(|ids| {
-                ids.into_iter()
-                    .map(|slug| codex::Model {
-                        slug,
-                        supported_reasoning_levels: Vec::new(),
-                    })
-                    .collect()
-            }),
+            Agent::Devin if !cfg!(test) => devin::models(&config.home).map(plain_models),
+            // Cached `/api/model` or `opencode models` list; never runs the CLI.
+            Agent::Opencode if !cfg!(test) => opencode::cached_models(&config).map(plain_models),
             _ => None,
         };
-        let reported = if instance.adapter() == Agent::Codex && !cfg!(test) {
-            let mut config = Config::default();
-            instance.configure(&mut config);
-            Catalog::cached("codex", &config)
-        } else {
-            Catalog::default()
-        };
+        let reported =
+            if matches!(instance.adapter(), Agent::Codex | Agent::Opencode) && !cfg!(test) {
+                Catalog::cached(instance.adapter().name(), &config)
+            } else {
+                Catalog::default()
+            };
         Self {
             adapter: instance.adapter(),
             configured: settings.models(instance.name()),
@@ -106,7 +104,10 @@ impl<'a> Choices<'a> {
         allow_unknown: bool,
     ) -> Result<Option<String>> {
         let Some(model) = model else { return Ok(None) };
-        if self.configured.is_none() && self.reported.reported_efforts(model).is_some() {
+        if self.adapter != Agent::Opencode
+            && self.configured.is_none()
+            && self.reported.reported_efforts(model).is_some()
+        {
             return Ok(None);
         }
         let Some(mut models) = self.models() else {
@@ -115,6 +116,18 @@ impl<'a> Choices<'a> {
                 .then(|| format!("{agent}: no model list available to verify {model:?}.")));
         };
         if models.contains(&model) {
+            return Ok(None);
+        }
+        if self.adapter == Agent::Opencode
+            && self.configured.is_none()
+            && let Some((base, variant)) = model.split_once('#')
+            && !variant.is_empty()
+            && models.contains(&base)
+            && self
+                .reported
+                .reported_efforts(base)
+                .is_none_or(|efforts| efforts.iter().any(|effort| effort == variant))
+        {
             return Ok(None);
         }
         if self.configured.is_none() && allow_unknown {
@@ -343,6 +356,77 @@ mod tests {
                 .model_warning("codex2", Some("new"), true)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn opencode_cached_catalog_validates_models_and_variants() {
+        let reported: Catalog = serde_json::from_str(
+            r#"{"entries":[
+                {"id":"cheapllm/deepseek","label":null,"efforts":["low","high"],
+                 "variants":[["low","cheapllm/deepseek#low"],["high","cheapllm/deepseek#high"]],
+                 "requires_variant":false,"hidden":false},
+                {"id":"opencode/big-pickle","label":null,"efforts":[],
+                 "variants":[],"requires_variant":false,"hidden":false},
+                {"id":"paid/off","label":null,"efforts":["high"],
+                 "variants":[["high","paid/off#high"]],"requires_variant":false,"hidden":true}
+            ]}"#,
+        )
+        .unwrap();
+        let choices = Choices {
+            adapter: Agent::Opencode,
+            configured: None,
+            catalog: Some(plain_models(vec![
+                "cheapllm/deepseek".into(),
+                "opencode/big-pickle".into(),
+            ])),
+            reported,
+        };
+        assert_eq!(choices.model_source(), "catalog");
+        assert_eq!(
+            choices.listed_models(None),
+            Some(vec!["cheapllm/deepseek", "opencode/big-pickle"])
+        );
+        assert_eq!(
+            choices
+                .model_warning("opencode", Some("cheapllm/deepseek"), false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            choices
+                .model_warning("opencode", Some("cheapllm/deepseek#high"), false)
+                .unwrap(),
+            None
+        );
+        for bad in [
+            "cheapllm/deepseek#bogus",
+            "opencode/big-pickle#high",
+            "paid/off",
+            "paid/off#high",
+            "unknown/model",
+        ] {
+            assert!(
+                choices.model_warning("opencode", Some(bad), false).is_err(),
+                "{bad}"
+            );
+        }
+
+        // Plain `opencode models` cache without picker variants still accepts base#variant.
+        let plain = Choices {
+            reported: Catalog::default(),
+            ..choices
+        };
+        assert_eq!(
+            plain
+                .model_warning("opencode", Some("cheapllm/deepseek#high"), false)
+                .unwrap(),
+            None
+        );
+        assert!(
+            plain
+                .model_warning("opencode", Some("cheapllm/deepseek#"), false)
+                .is_err()
         );
     }
 }
