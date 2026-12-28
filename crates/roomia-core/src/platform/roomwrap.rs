@@ -66,6 +66,10 @@ mod os {
         ("LOCALAPPDATA", "AppData/Local"),
     ];
 
+    /// Whether Claude Code needs a temporary folder named for it: no, it uses the app
+    /// container's own TEMP.
+    pub const CLAUDE_TEMP: bool = false;
+
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
         let mut cmd = Command::new("cmd.exe");
@@ -111,6 +115,11 @@ mod os {
     pub const HOME_VARS: &[&str] = &["HOME"];
 
     pub const HOME_DIR_VARS: &[(&str, &str)] = &[];
+
+    /// Whether Claude Code needs a temporary folder named for it: yes, it makes its own under
+    /// `/tmp` whatever TMPDIR says, outside the sandbox, unless CLAUDE_CODE_TMPDIR names another.
+    /// roomwrap's own per-run TMPDIR is not known before the run.
+    pub const CLAUDE_TEMP: bool = true;
 
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
@@ -395,16 +404,29 @@ fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>) -> Result<(PathBuf, Op
 
 /// Where private homes live: under roomia's state.
 fn private_homes_root() -> Result<PathBuf> {
-    let root = crate::state::base()?.join("private-homes");
+    state_folder("private-homes")
+}
+
+/// Where each Claude Code run's temporary folder lives: under roomia's state.
+fn claude_temps_root() -> Result<PathBuf> {
+    state_folder("claude-temps")
+}
+
+fn state_folder(name: &str) -> Result<PathBuf> {
+    let root = crate::state::base()?.join(name);
     fs::create_dir_all(&root)?;
     Ok(roomia_platform::fs::canonicalize(&root)?)
 }
 
-/// A fresh empty directory under roomia's state for a private home. Homes older than a week are
-/// removed first: a run never lasts that long.
+/// A fresh empty directory under roomia's state for a private home.
 fn private_home() -> Result<PathBuf> {
-    let root = private_homes_root()?;
-    if let Ok(entries) = fs::read_dir(&root) {
+    fresh_dir(&private_homes_root()?)
+}
+
+/// A fresh empty directory in `root`, for one run. Those older than a week are removed first: a
+/// run never lasts that long.
+fn fresh_dir(root: &Path) -> Result<PathBuf> {
+    if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let old = entry
                 .metadata()
@@ -705,6 +727,13 @@ pub(crate) fn sandbox_args(
     if let Some(own) = &own_home {
         mounts.hide(&private_homes_root()?);
         mounts.bind("--bind", own);
+    }
+    // Claude Code's temporary folder, of the run's own; every other run's stays hidden.
+    if os::CLAUDE_TEMP && policy.cli == Some("claude") {
+        let temp = fresh_dir(&claude_temps_root()?)?;
+        mounts.hide(&claude_temps_root()?);
+        mounts.bind("--bind", &temp);
+        mounts.env.push(("CLAUDE_CODE_TMPDIR".into(), temp.into()));
     }
     for path in budgets {
         if !covered(&path) {
@@ -1085,7 +1114,8 @@ mod tests {
     }
 
     #[test]
-    fn a_private_home_stays_writable_and_others_stay_hidden() -> Result<()> {
+    fn a_private_home_and_claudes_temporary_folder_stay_writable_and_others_stay_hidden()
+    -> Result<()> {
         use crate::{room::Room, route::Settings};
 
         let fixture = crate::sandbox_fixture_dir()?;
@@ -1118,7 +1148,7 @@ mod tests {
                 hooks: Some(&hooks),
                 native: false,
                 keyring: false,
-                cli: None,
+                cli: Some("claude"),
             },
             HomeMounts {
                 home: &home,
@@ -1148,6 +1178,19 @@ mod tests {
             Some("hidden"),
             "another run's home readable"
         );
+
+        let temp = mounts
+            .env
+            .iter()
+            .find(|(key, _)| key.as_os_str() == OsStr::new("CLAUDE_CODE_TMPDIR"))
+            .map(|(_, value)| PathBuf::from(value));
+        assert_eq!(temp.is_some(), os::CLAUDE_TEMP);
+        if let Some(temp) = temp {
+            assert!(temp.starts_with(state.path().canonicalize()?));
+            assert_eq!(rule_at(&mounts.args, &temp.join("x")), Some("rw"));
+            let other = temp.parent().unwrap().join("another-run");
+            assert_eq!(rule_at(&mounts.args, &other), Some("hidden"));
+        }
         Ok(())
     }
 }
