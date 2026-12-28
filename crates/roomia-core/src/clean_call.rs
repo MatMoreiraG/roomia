@@ -91,12 +91,11 @@ mod linux {
         instances::Agent,
         platform::linux::{
             BWRAP, CLAUDE_TOKEN_HOSTS, CODEX_TOKEN_HOSTS, LoginProbe, bind_login,
-            block_login_refresh,
+            block_login_refresh, sandbox_init, set_nonblocking,
         },
         quota,
     };
     use anyhow::{Context, Result, ensure};
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use roomia_platform::process::{self, Check, Stop};
     use std::{
         env,
@@ -182,17 +181,20 @@ mod linux {
     // The test runner supplies a freshly materialized tree. At this public
     // boundary also refuse pre-existing links to other data and host sockets.
     fn check_workspace(folder: &Path) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
+        use roomia_platform::fs::{file_key, link_count};
         let root = fs::symlink_metadata(folder)?;
         ensure!(root.is_dir(), "expected a clean task directory");
+        let device = file_key(&root)
+            .context("cannot verify workspace device")?
+            .device();
         let mut pending = vec![folder.to_owned()];
         while let Some(dir) = pending.pop() {
             for entry in fs::read_dir(dir)? {
                 let path = entry?.path();
                 let meta = fs::symlink_metadata(&path)?;
                 ensure!(
-                    meta.dev() == root.dev()
-                        && (meta.is_dir() || (meta.is_file() && meta.nlink() == 1)),
+                    file_key(&meta).is_some_and(|key| key.device() == device)
+                        && (meta.is_dir() || (meta.is_file() && link_count(&meta) == 1)),
                     "task contains a link, mount or special file"
                 );
                 if meta.is_dir() {
@@ -406,14 +408,7 @@ mod linux {
                 return;
             }
             let pid = self.0.id();
-            let children = format!("/proc/{pid}/task/{pid}/children");
-            let init = || {
-                fs::read_to_string(&children)
-                    .ok()?
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-            };
+            let init = || sandbox_init(pid).ok();
             let killed = init().is_some_and(|child| {
                 process::signal_checked(
                     child,
@@ -467,8 +462,8 @@ mod linux {
         );
         let mut out = child.0.stdout.take().unwrap();
         let mut err = child.0.stderr.take().unwrap();
-        fcntl(&out, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
-        fcntl(&err, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+        set_nonblocking(&out)?;
+        set_nonblocking(&err)?;
         if let Some(input) = &mut child.0.stdin {
             input.write_all(codex::APP_SERVER_REQUESTS.as_bytes())?;
         }

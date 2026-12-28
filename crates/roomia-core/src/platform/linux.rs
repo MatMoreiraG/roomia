@@ -936,13 +936,24 @@ pub(crate) fn codex_review(
     Ok(wrapper)
 }
 
-/// --unshare-pid --as-pid-1 gives bwrap a single direct child. It is
-/// still our fixed launcher, blocked until we create .ready.
+/// Make a child output pipe readable without waiting past a session deadline.
+pub(crate) fn set_nonblocking(pipe: &impl std::os::fd::AsFd) -> Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    fcntl(pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+    Ok(())
+}
+
+/// With --unshare-pid --as-pid-1, bubblewrap's only child is the namespace init.
+pub(crate) fn sandbox_init(pid: u32) -> Result<u32> {
+    let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
+    Ok(children.trim().parse()?)
+}
+
+/// The namespace init is still our fixed launcher, blocked until we create .ready.
 pub(crate) fn review_home(pid: u32, line: &[u8]) -> Result<fs::File> {
     use std::os::unix::fs::MetadataExt;
     ensure!(line == REVIEW_READY, "unexpected Codex sandbox startup");
-    let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
-    let child: u32 = children.trim().parse().context("locating Codex sandbox")?;
+    let child = sandbox_init(pid).context("locating Codex sandbox")?;
     let root = PathBuf::from(format!("/proc/{child}/root"));
     let home =
         roomia_platform::fs::open_dir_nofollow(&root.join(REVIEW_HOME.trim_start_matches('/')))?;
