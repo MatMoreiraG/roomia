@@ -35,7 +35,7 @@ pub fn problems(edition: &str) -> Vec<Entry> {
         return Vec::new();
     }
     type Maker = fn(u8, u64) -> Result<Box<dyn Problem>>;
-    let makers: [Maker; 4] = [
+    let makers: [Maker; 13] = [
         |level, seed| {
             Ok(Box::new(crate::travel_notice::TravelNotice::new(
                 level, seed,
@@ -51,6 +51,51 @@ pub fn problems(edition: &str) -> Vec<Entry> {
             Ok(Box::new(
                 crate::quotation_workbook::QuotationWorkbook::new(level, seed)?,
             ))
+        },
+        |level, seed| {
+            Ok(Box::new(crate::shipment_import::ShipmentImport::new(
+                level, seed,
+            )?))
+        },
+        |level, seed| {
+            Ok(Box::new(crate::office_archive::OfficeArchive::new(
+                level, seed,
+            )?))
+        },
+        |level, seed| {
+            Ok(Box::new(crate::payable_mailbox::PayableMailbox::new(
+                level, seed,
+            )?))
+        },
+        |level, seed| {
+            Ok(Box::new(crate::dispatch_incident::DispatchIncident::new(
+                level, seed,
+            )?))
+        },
+        |level, seed| {
+            Ok(Box::new(
+                crate::event_announcement::EventAnnouncement::new(level, seed)?,
+            ))
+        },
+        |level, seed| {
+            Ok(Box::new(crate::loyalty_audit::LoyaltyAudit::new(
+                level, seed,
+            )?))
+        },
+        |level, seed| {
+            Ok(Box::new(crate::label_printer::LabelPrinter::new(
+                level, seed,
+            )?))
+        },
+        |level, seed| {
+            Ok(Box::new(crate::festival_roster::FestivalRoster::new(
+                level, seed,
+            )?))
+        },
+        |level, seed| {
+            Ok(Box::new(crate::equipment_move::EquipmentMove::new(
+                level, seed,
+            )?))
         },
     ];
     let mut entries = Vec::new();
