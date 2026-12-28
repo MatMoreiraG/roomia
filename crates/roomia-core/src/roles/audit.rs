@@ -1272,21 +1272,23 @@ mod tests {
         Ok(())
     }
 
-    /// What the audit says about a read-only call during which `changed` were written, in a
-    /// repository whose room is its `.roomia` folder (#374).
-    fn read_only_blame(sandboxed: bool, changed: &[&str]) -> Result<Option<String>> {
+    /// What the audit says about a call restricted to read-only during which `changed` were
+    /// written, in a repository whose room is its `.roomia` folder (#374). The room's files are
+    /// protected paths for an intern (rank 0); a junior (rank 1) may write them until the call
+    /// is restricted, so only the edit scope covers them.
+    fn read_only_blame(rank: u32, sandboxed: bool, changed: &[&str]) -> Result<Option<String>> {
         let (dir, _) = repository()?;
         let room = Room::init_with_workspace(dir.path().join(".roomia"), Some(dir.path()))?;
-        let mut junior = role(&room, 1)?;
-        junior.capabilities.restrict_to_read_only();
+        let mut called = role(&room, rank)?;
+        called.capabilities.restrict_to_read_only();
         if sandboxed {
-            junior.protection.mark_room_read_only();
+            called.protection.mark_room_read_only();
         }
-        let before = Audit::capture(&junior)?;
+        let before = Audit::capture(&called)?;
         for path in changed {
             fs::write(dir.path().join(path), "edited by hand")?;
         }
-        let after = Audit::capture(&junior)?;
+        let after = Audit::capture(&called)?;
         let mut report = crate::workspace::Report::read_only();
         report.overlapped = false;
         report.blame = Some(
@@ -1295,36 +1297,47 @@ mod tests {
                 .map(|path| path.as_bytes().to_vec())
                 .collect(),
         );
-        Ok(before.violation(&after, &junior, &report))
+        Ok(before.violation(&after, &called, &report))
     }
 
     #[test]
     fn a_sandboxed_read_only_call_is_not_blamed_for_a_room_file() -> Result<()> {
-        let blamed = read_only_blame(true, &[".roomia/board.md"])?;
-        assert!(blamed.is_none(), "{}", blamed.unwrap());
+        for rank in [0, 1] {
+            let blamed = read_only_blame(rank, true, &[".roomia/board.md"])?;
+            assert!(blamed.is_none(), "{}", blamed.unwrap());
+        }
         Ok(())
     }
 
     #[test]
     fn an_unsandboxed_read_only_call_is_blamed_for_a_room_file() -> Result<()> {
-        let blamed = read_only_blame(false, &[".roomia/board.md"])?
-            .context("expected a violation")?;
-        assert!(blamed.contains("protected path changed"), "{blamed}");
-        assert!(
-            blamed.contains("write outside the role's edit scope"),
-            "{blamed}"
-        );
-        assert!(blamed.contains("board.md"), "{blamed}");
+        for rank in [0, 1] {
+            let blamed = read_only_blame(rank, false, &[".roomia/board.md"])?
+                .context("expected a violation")?;
+            assert_eq!(
+                blamed.contains("protected path changed"),
+                rank == 0,
+                "{blamed}"
+            );
+            assert!(
+                blamed.contains("write outside the role's edit scope"),
+                "{blamed}"
+            );
+            assert!(blamed.contains("board.md"), "{blamed}");
+        }
         Ok(())
     }
 
     #[test]
     fn a_sandboxed_read_only_call_is_still_blamed_for_workspace_files() -> Result<()> {
-        let blamed = read_only_blame(true, &[".roomia/board.md", "lib.rs", "deploy/settings"])?
-            .context("expected a violation")?;
-        assert!(blamed.contains("protected path changed"), "{blamed}");
-        assert!(blamed.contains("lib.rs"), "{blamed}");
-        assert!(!blamed.contains("board.md"), "{blamed}");
+        for rank in [0, 1] {
+            let changed = [".roomia/board.md", "lib.rs", "deploy/settings"];
+            let blamed = read_only_blame(rank, true, &changed)?
+                .context("expected a violation")?;
+            assert!(blamed.contains("protected path changed"), "{blamed}");
+            assert!(blamed.contains("lib.rs"), "{blamed}");
+            assert!(!blamed.contains("board.md"), "{blamed}");
+        }
         Ok(())
     }
 
