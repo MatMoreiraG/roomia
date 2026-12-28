@@ -3598,7 +3598,7 @@ fn report_form(config: &Config, policy: &RoomPolicy, vault: &Vault) -> Option<Re
 fn record_prompt_append(
     parts: &mut Vec<PromptPart>,
     start: usize,
-    prompt: &Cow<'_, str>,
+    prompt: &str,
     name: &str,
     author: &str,
 ) {
@@ -5818,8 +5818,9 @@ mod tests {
             &[PathBuf::from("crates/app/src/main.rs")],
         )
         .context("block")?;
+        let folder = Path::new("crates").join("app");
         assert!(
-            block.contains("- `cargo test -p app` (in crates/app)"),
+            block.contains(&format!("- `cargo test -p app` (in {})", folder.display())),
             "{block}"
         );
         assert!(!block.contains("cargo test --workspace"), "{block}");

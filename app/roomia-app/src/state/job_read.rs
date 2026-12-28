@@ -107,17 +107,27 @@ pub fn diff(path: &Path, id: &str) -> Result<DiffDoc, String> {
 /// What the user does to a job from the Jobs tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewCommand {
-    Mark { receipt: String },
+    Mark {
+        receipt: String,
+    },
     /// `dropped` names the changes of the diff to leave out.
     Approve {
         receipt: String,
         reason: String,
         dropped: Vec<usize>,
     },
-    SendBack { note: String },
-    Reject { reason: String },
-    AskLeader { reason: String },
-    Next { step: NextStep },
+    SendBack {
+        note: String,
+    },
+    Reject {
+        reason: String,
+    },
+    AskLeader {
+        reason: String,
+    },
+    Next {
+        step: NextStep,
+    },
     Revert,
 }
 

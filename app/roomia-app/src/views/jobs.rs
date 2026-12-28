@@ -631,12 +631,7 @@ impl RoomiaApp {
             );
         Some(
             footer
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(hsla(c.muted))
-                        .child(place),
-                )
+                .child(div().flex_none().text_color(hsla(c.muted)).child(place))
                 .child(input),
         )
     }
@@ -1326,7 +1321,11 @@ impl RoomiaApp {
             let open = idle && matches!(chosen, None | Some(NextStep::Later));
             let mut steps = vec![
                 (NextStep::Redo, "job-next-redo", text::next_redo()),
-                (NextStep::Stronger, "job-next-stronger", text::next_stronger()),
+                (
+                    NextStep::Stronger,
+                    "job-next-stronger",
+                    text::next_stronger(),
+                ),
                 (NextStep::Effort, "job-next-effort", text::next_effort()),
                 (NextStep::Later, "job-next-later", text::next_later()),
             ];
@@ -1975,7 +1974,10 @@ mod text {
     }
 
     pub fn sent_to_leader() -> &'static str {
-        t("jobs.review.sent_to_leader", "Sent to the leader's mailbox.")
+        t(
+            "jobs.review.sent_to_leader",
+            "Sent to the leader's mailbox.",
+        )
     }
 
     pub fn next_question() -> &'static str {
@@ -2092,7 +2094,10 @@ mod text {
     }
 
     pub fn line_note_hint() -> &'static str {
-        t("jobs.diff.line_note_hint", "Click a line to write a note on it.")
+        t(
+            "jobs.diff.line_note_hint",
+            "Click a line to write a note on it.",
+        )
     }
 
     pub fn line_note_placeholder() -> &'static str {

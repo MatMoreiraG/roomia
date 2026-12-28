@@ -1183,8 +1183,7 @@ mod tests {
         )?;
 
         let mut output = Vec::new();
-        let error =
-            restore_interactive(&paths, &file, &mut &b"n\n"[..], &mut output).unwrap_err();
+        let error = restore_interactive(&paths, &file, &mut &b"n\n"[..], &mut output).unwrap_err();
         assert!(error.to_string().starts_with("2 plugin(s)"), "{error}");
         let shown = String::from_utf8(output)?;
         assert!(shown.contains("Could not install \"gone\""), "{shown}");

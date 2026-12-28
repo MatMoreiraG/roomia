@@ -43,7 +43,9 @@ pub enum State {
     NeverDone,
     UpToDate,
     /// The first change after the part was last written.
-    OutOfDate { since: DateTime<Utc> },
+    OutOfDate {
+        since: DateTime<Utc>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -451,10 +453,25 @@ mod tests {
         let names = ["crates/one", "crates/two"];
         set_written(&records, &names, time(WRITTEN), head.as_deref())?;
 
-        commit(temp.path(), "2021-02-01T00:00:00Z", "crates/one/src/lib.rs", "fn a() {}\n")?;
-        commit(temp.path(), "2021-03-01T00:00:00Z", "crates/one/src/lib.rs", "fn b() {}\n")?;
+        commit(
+            temp.path(),
+            "2021-02-01T00:00:00Z",
+            "crates/one/src/lib.rs",
+            "fn a() {}\n",
+        )?;
+        commit(
+            temp.path(),
+            "2021-03-01T00:00:00Z",
+            "crates/one/src/lib.rs",
+            "fn b() {}\n",
+        )?;
         // A file the writers never read changes nothing.
-        commit(temp.path(), "2021-04-01T00:00:00Z", "crates/two/Cargo.lock", "lock\n")?;
+        commit(
+            temp.path(),
+            "2021-04-01T00:00:00Z",
+            "crates/two/Cargo.lock",
+            "lock\n",
+        )?;
         let found = list(temp.path(), &records, &options)?;
 
         assert_eq!(
@@ -487,10 +504,19 @@ mod tests {
         set_written(&records, &names, time(WRITTEN), head.as_deref())?;
 
         git(temp.path(), WRITTEN, &["checkout", "-q", "-b", "side"])?;
-        commit(temp.path(), "2019-01-01T00:00:00Z", "crates/one/src/lib.rs", "fn a() {}\n")?;
+        commit(
+            temp.path(),
+            "2019-01-01T00:00:00Z",
+            "crates/one/src/lib.rs",
+            "fn a() {}\n",
+        )?;
         git(temp.path(), WRITTEN, &["checkout", "-q", "-"])?;
         let merged = "2021-05-01T00:00:00Z";
-        git(temp.path(), merged, &["merge", "-q", "--no-ff", "-m", "m", "side"])?;
+        git(
+            temp.path(),
+            merged,
+            &["merge", "-q", "--no-ff", "-m", "m", "side"],
+        )?;
         put(temp.path(), "docs/guide.md", "edited\n")?;
         let found = list(temp.path(), &records, &options)?;
 

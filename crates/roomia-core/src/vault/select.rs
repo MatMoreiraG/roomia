@@ -92,9 +92,7 @@ impl Vault {
                     .collect();
                 let by_path = places
                     .iter()
-                    .flat_map(|place| {
-                        wanted.iter().map(move |path| closeness(&place.file, path))
-                    })
+                    .flat_map(|place| wanted.iter().map(move |path| closeness(&place.file, path)))
                     .max()
                     .unwrap_or(0);
                 let named = claim

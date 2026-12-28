@@ -718,7 +718,9 @@ impl RoomiaApp {
             && pane.live()
             && pane.pid == pid
         {
-            let shown = pane.idle_mail.observe(reads, waiting, Instant::now(), delay);
+            let shown = pane
+                .idle_mail
+                .observe(reads, waiting, Instant::now(), delay);
             if shown != pane.idle_mail_shown {
                 pane.idle_mail_shown = shown;
                 cx.notify();

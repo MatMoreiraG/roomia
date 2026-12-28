@@ -64,7 +64,10 @@ pub enum SkipReason {
     /// The name is not UTF-8, so it is listed with the odd bytes replaced.
     BadName,
     /// A line seems to hold a secret, so no part of the file goes into a prompt.
-    Secret { kind: &'static str, line: usize },
+    Secret {
+        kind: &'static str,
+        line: usize,
+    },
     /// The file no longer holds the planned lines.
     Changed,
 }

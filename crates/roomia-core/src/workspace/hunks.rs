@@ -437,11 +437,7 @@ fn plan(raw: &[u8], listed: &[u8], patch: &[u8]) -> Result<Plan> {
         if let Some(why) = why {
             let mut spans = Vec::new();
             for &member in &members {
-                let count = if changes[member].status == b'T' {
-                    2
-                } else {
-                    1
-                };
+                let count = if changes[member].status == b'T' { 2 } else { 1 };
                 for section in &sections[first[member]..first[member] + count] {
                     spans.push(span(member, section.start, section.end));
                 }
@@ -857,7 +853,10 @@ mod tests {
         assert_eq!(job.sealed_head()?, kept);
         assert_eq!(git_text(&job.project, &["rev-parse", &branch])?, head);
         let patch = fs::read_to_string(patch)?;
-        assert!(patch.contains("+two") && !patch.contains("+fifteen"), "{patch}");
+        assert!(
+            patch.contains("+two") && !patch.contains("+fifteen"),
+            "{patch}"
+        );
         Ok(())
     }
 
@@ -902,7 +901,10 @@ mod tests {
         fs::remove_file(job.path.join("gone.txt"))?;
         fs::write(job.path.join("kept.txt"), "edited\n")?;
         fs::remove_file(job.path.join("old.txt"))?;
-        fs::write(job.path.join("new.txt"), numbered(&[(3, "three")], 12, "\n"))?;
+        fs::write(
+            job.path.join("new.txt"),
+            numbered(&[(3, "three")], 12, "\n"),
+        )?;
         fs::write(job.path.join("fresh with space.txt"), "fresh\n")?;
         let head = job.seal("hk003", &[".".into()])?;
 

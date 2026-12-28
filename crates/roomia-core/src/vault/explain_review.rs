@@ -103,7 +103,7 @@ impl Vault {
 
 /// Up to `sample` of `items`, evenly spaced in their order: the same items every time, and a
 /// rerun after one more claim keeps most of them.
-fn sample<'a, T>(items: &'a [T], sample: usize) -> Vec<&'a T> {
+fn sample<T>(items: &[T], sample: usize) -> Vec<&T> {
     if items.len() <= sample {
         return items.iter().collect();
     }

@@ -27,8 +27,7 @@ pub(crate) fn path(paths: &Paths) -> PathBuf {
 
 /// The listed plugins: ID to source.
 pub(crate) fn read(file: &Path) -> Result<BTreeMap<String, String>> {
-    let text = fs::read_to_string(file)
-        .with_context(|| format!("reading {}", file.display()))?;
+    let text = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     let document: DocumentMut = text
         .parse()
         .with_context(|| format!("invalid plugin list {}", file.display()))?;

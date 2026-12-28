@@ -96,7 +96,10 @@ fn job_cancel_all_cancels_queued_jobs_and_keeps_finished_ones() -> Result<()> {
             "id": id, "status": status, "agent": "codex", "task": "Work",
             "started": now, "pid": 0,
         });
-        fs::write(jobs.join(format!("{id}.json")), serde_json::to_vec(&record)?)?;
+        fs::write(
+            jobs.join(format!("{id}.json")),
+            serde_json::to_vec(&record)?,
+        )?;
         Ok(())
     };
     // Held locks stand for the runners of the queued jobs, so they do not read as stale.

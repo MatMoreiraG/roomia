@@ -215,7 +215,8 @@ fn rooms_delete_changes_nothing_without_yes_and_removes_only_the_named_parts() -
         .current(inside)
         .expect("the added room has a location")
         .room_key;
-    let checkout = root.join(format!("state/roomia/worktrees/{key}-done1"));
+    let worktrees = root.join("state").join("roomia").join("worktrees");
+    let checkout = worktrees.join(format!("{key}-done1"));
     put(&checkout.join("src/main.rs"), "checkout")?;
     let config = fs::read(inside.join("room.toml"))?;
     let kept = [

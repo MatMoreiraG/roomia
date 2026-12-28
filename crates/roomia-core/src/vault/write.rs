@@ -126,7 +126,9 @@ impl Vault {
                 && existing.status() == Some("proposed")
             {
                 ensure!(
-                    existing.writer().is_some_and(|writer| writer != CODE_WRITER),
+                    existing
+                        .writer()
+                        .is_some_and(|writer| writer != CODE_WRITER),
                     "this decision is not owned by an author"
                 );
                 if existing.scope() == Some("room") {
@@ -159,9 +161,7 @@ impl Vault {
             .frontmatter
             .get_or_insert_with(Default::default)
             .set("status", super::note::Value::Text(status.to_owned()));
-        if provenance == DecisionProvenance::OwnerConfirmed
-            && candidate.scope() == Some("room")
-        {
+        if provenance == DecisionProvenance::OwnerConfirmed && candidate.scope() == Some("room") {
             ensure!(
                 self.active_room_rules_count()? < super::retrieve::MAX_ROOM_RULES,
                 "cannot add another room rule: {} standing rules already exist",

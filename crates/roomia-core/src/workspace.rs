@@ -4585,9 +4585,8 @@ fn patch_text(patch: Vec<u8>) -> String {
 /// before some of that work. So the diff starts at `base`, unless the job took in newer room
 /// commits since (a conflict resolution or a rebase), which the fork then shows.
 fn own_start(project: &Path, from: &str, head: &str, base: Option<&str>) -> Result<String> {
-    let base = base.filter(|base| {
-        is_commit_id(base) && is_ancestor(project, base, head).unwrap_or(false)
-    });
+    let base =
+        base.filter(|base| is_commit_id(base) && is_ancestor(project, base, head).unwrap_or(false));
     let Some(base) = base else {
         return git_text(project, &["merge-base", from, head]);
     };

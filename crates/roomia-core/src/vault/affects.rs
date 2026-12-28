@@ -520,10 +520,7 @@ mod tests {
         let found = Fixture::new().affects();
         assert_eq!(found.file, "src/core_thing.rs");
         assert_eq!(found.look, Look::Fresh);
-        assert_eq!(
-            found.users,
-            [row("src/user.rs", Some("files/user.rs.md"))]
-        );
+        assert_eq!(found.users, [row("src/user.rs", Some("files/user.rs.md"))]);
         assert_eq!(found.further, 1);
         assert!(found.tested_inside);
         assert_eq!(found.tests, [row("tests/uses.rs", None)]);

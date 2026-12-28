@@ -184,7 +184,9 @@ mod tests {
         )?;
         assert!(!vault.wiki_auto_update());
         assert_eq!(vault.wiki_agent(), None);
-        assert!(Vault::validate_settings(&toml::from_str("[vault]\nunknown_key = true\n")?).is_err());
+        assert!(
+            Vault::validate_settings(&toml::from_str("[vault]\nunknown_key = true\n")?).is_err()
+        );
         Ok(())
     }
 

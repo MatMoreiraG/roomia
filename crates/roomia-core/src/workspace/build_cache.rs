@@ -796,7 +796,10 @@ mod tests {
 
         // Dropping the incremental state is enough.
         let lines = checkout.prune_build(1024 * 1024);
-        assert!(lines.iter().any(|line| line.contains("pruned")), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("pruned")),
+            "{lines:?}"
+        );
         assert!(incremental.iter().all(|folder| !folder.exists()));
         assert!(library.is_file());
 

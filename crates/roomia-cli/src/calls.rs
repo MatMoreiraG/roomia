@@ -3052,8 +3052,10 @@ pub fn send_back_note(room: &Room, id: &str, note: &str, lines: &[String]) -> Re
         return Ok(note.into());
     }
     let notes = lines
-        .chunks_exact(2)
-        .map(|pair| LineNote::parse(&pair[0], &pair[1]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[line, note]| LineNote::parse(line, note))
         .collect::<Result<Vec<_>>>()?;
     let shown = Jobs::new(room).show_diff(room, id)?;
     ensure!(
