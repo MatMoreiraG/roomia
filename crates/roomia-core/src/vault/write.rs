@@ -436,6 +436,25 @@ impl Vault {
         Ok(())
     }
 
+    /// The vault path of the existing user note `name`, given as `NAME`, `NAME.md` or
+    /// `user/NAME.md`. Any other note is refused.
+    pub fn user_note(&self, name: &str) -> Result<String> {
+        let path = if name.contains('/') {
+            self.resolve_note(name)?
+        } else {
+            self.resolve_note(&format!("user/{name}"))?
+        };
+        ensure!(
+            is_user_note(&path),
+            "only the notes under user/ can be edited or deleted"
+        );
+        ensure!(
+            self.read_vault_file(&path)?.is_some(),
+            "no user note matches {name}"
+        );
+        Ok(path)
+    }
+
     /// Copy a note into user/, optionally starting with the user's edited text.
     pub fn copy_note(
         &self,
@@ -576,6 +595,18 @@ impl Vault {
             result => result,
         }
     }
+}
+
+/// Whether `relative` is `user/NAME.md`: the only notes the app and the CLI edit.
+pub fn is_user_note(relative: &str) -> bool {
+    let path = Path::new(relative);
+    let mut parts = path.components();
+    path.components().count() == 2
+        && matches!(
+            parts.next(),
+            Some(std::path::Component::Normal(folder)) if folder == "user"
+        )
+        && path.extension().is_some_and(|extension| extension == "md")
 }
 
 fn agent_note_path(path: &str) -> Result<()> {

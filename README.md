@@ -161,6 +161,14 @@ A new job does not get the vault pasted into its prompt. It gets a pointer, and 
 - `roomia vault notes PATH` lists the active notes attached to a file or folder. Agents run it before they edit a file.
 - `roomia vault find TERM` finds the notes a term names or contains (a note, a path, an alias or a word) and answers in at most 600 bytes of pointers. The agent then opens only the notes it needs and follows their links.
 
+Your own notes live under `user/` in the vault. From your terminal you can do with them what the app does:
+
+- `roomia note edit NAME --file new.md` replaces a note's text; without `--file` it reads standard input.
+- `roomia note delete NAME` moves a note to the vault's `.trash/`.
+- `roomia vault path` prints the vault's folder, and `roomia vault open` opens it in Obsidian.
+
+`note edit` and `note delete` are refused inside an agent job or a leader session.
+
 The board and the minutes carry the current goal and the decisions across sessions, providers and leader changes.
 
 ### A wiki of your repo
@@ -392,6 +400,8 @@ Settings shows a small set of rows by default. To see every Settings key with it
 To read or change `settings.json` from a terminal, use `roomia settings get KEY`, `roomia settings set KEY VALUE` and `roomia settings unset KEY`. They take the keys listed for `settings.json` (with the agent's name for `AGENT`) and the model and effort marks `model_permissions.accounts.ACCOUNT.models.MODEL` and `model_permissions.accounts.ACCOUNT.efforts.EFFORT` (`blocked`, `ask` or `direct`), with the same checks as the app. `unset` removes the key, so the default applies. `set` and `unset` run only from your own terminal, not from an agent job or a leader session.
 
 For the theme and hardware settings, `roomia theme list` shows the default theme and the files in the `themes` folder, `roomia theme show` prints the one in use and `roomia theme set NAME` chooses one (`default` goes back to `theme.toml`). Keys inside a theme file are edited in the app or by hand. `roomia hardware show` prints the Performance keys of `hardware.toml` and `roomia hardware set KEY VALUE` changes one, for example `roomia hardware set level light`. Both `set` commands run only from your own terminal. `roomia job log ID` prints a job's log, the file the app's Open log button opens.
+
+For the room's settings, `roomia room get KEY` prints one, such as `room.chairs`, `vault.wiki` or `routing.claude.weight` (a routing key shows what `routing.toml` holds), and `roomia room set KEY VALUE` changes it with the same checks as the app. `roomia profile keep NAME` puts the room on a profile and keeps its values, `roomia profile apply NAME` takes all of the profile's values, and `roomia profile save-as NAME` saves the room's settings as a new profile. `set`, `keep`, `apply` and `save-as` run only from your own terminal, not from an agent job or a leader session.
 
 ## Safety
 

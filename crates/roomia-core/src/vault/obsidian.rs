@@ -67,6 +67,31 @@ fn normalize(path: &Path) -> PathBuf {
     roomia_platform::fs::canonicalize(path).unwrap_or_else(|_| path.components().collect())
 }
 
+/// Asks the real Obsidian config files (read only) whether `vault` is registered.
+pub fn status(vault: &Path) -> ObsidianVault {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return ObsidianVault::Unreadable;
+    };
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    vault_status(&config_paths(&home, config_home.as_deref()), vault)
+}
+
+/// The `obsidian://` link that opens `vault`.
+pub fn open_link(vault: &Path) -> String {
+    use std::fmt::Write as _;
+    let mut link = String::from("obsidian://open?path=");
+    for byte in vault.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            link.push(char::from(byte));
+        } else {
+            let _ = write!(link, "%{byte:02X}");
+        }
+    }
+    link
+}
+
 /// The short help shown instead of opening the link when the vault is not known.
 pub fn help_text(vault: &Path) -> String {
     format!(

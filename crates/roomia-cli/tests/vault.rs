@@ -10,6 +10,9 @@ use roomia_core::vault::garden;
 use roomia_core::{TestStateHome, jobs::Jobs, room::Room, vault::note::Note};
 use serde_json::Value;
 
+#[cfg(unix)]
+mod terminal;
+
 /// A fixture project with `src/lib.rs` and a room at `.roomia`.
 struct Project {
     dir: tempfile::TempDir,
@@ -568,6 +571,87 @@ fn a_room_without_a_vault_leaves_note_writes_and_jobs_alone() -> Result<()> {
     let job = project.start_agent("no-vault", &[])?;
     assert_eq!(job["status"], "done");
     assert!(!project.vault().exists());
+    Ok(())
+}
+
+#[test]
+fn agents_cannot_edit_or_delete_the_persons_notes() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let note = project.vault().join("user/mine.md");
+    fs::create_dir_all(project.vault().join("user"))?;
+    fs::write(&note, "My text.\n")?;
+    fs::write(project.path().join("new.md"), "Theirs.\n")?;
+    for vars in [
+        [("ROOMIA_JOB", "abcde")],
+        [("ROOMIA_ROLE", "junior")],
+        [("ROOMIA_LEADER", "chair")],
+    ] {
+        for args in [
+            &["note", "edit", "mine", "--file", "new.md"][..],
+            &["note", "delete", "mine"][..],
+        ] {
+            let out = project.roomia_env(".", &vars, args)?;
+            assert!(!out.status.success(), "{vars:?} {args:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("only the user"));
+        }
+    }
+    assert_eq!(fs::read_to_string(note)?, "My text.\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_user_edits_and_deletes_their_notes_from_a_terminal() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let note = project.vault().join("user/mine.md");
+    fs::create_dir_all(project.vault().join("user"))?;
+    fs::write(&note, "My text.\n")?;
+    fs::write(project.path().join("new.md"), "From a file.\n")?;
+    let run = |args: &[&str]| -> Result<Output> {
+        let mut command = project.command(".", &[])?;
+        terminal::terminal_output(command.args(args))
+    };
+
+    let out = run(&["note", "edit", "mine", "--file", "new.md"])?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(&note)?, "From a file.\n");
+
+    let mut piped = Command::new("/bin/sh");
+    let command = project.command(".", &[])?;
+    piped
+        .current_dir(project.path())
+        .args(["-c", r#"printf 'From a pipe.\n' | "$0" "$@""#])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .args(["note", "edit", "user/mine.md"])
+        .envs(command.get_envs().filter_map(|(key, value)| Some((key, value?))));
+    let out = terminal::terminal_output(&mut piped)?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(&note)?, "From a pipe.\n");
+
+    project.stdout(".", &["note", "new", "decision", "Use alpha"])?;
+    assert!(!run(&["note", "delete", "use-alpha"])?.status.success());
+    assert!(project.vault().join("decisions/use-alpha.md").exists());
+
+    let out = run(&["note", "delete", "mine"])?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(!note.exists());
+    assert!(project.vault().join(".trash/mine.md").exists());
+    Ok(())
+}
+
+#[test]
+fn vault_path_and_open() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let printed = project.stdout(".", &["vault", "path"])?;
+    assert!(Path::new(printed.trim()).ends_with(".roomia/vault"));
+    // The fixture home has no Obsidian config, so nothing is opened.
+    let out = project.roomia(".", &["vault", "open"])?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Open folder as vault"));
     Ok(())
 }
 

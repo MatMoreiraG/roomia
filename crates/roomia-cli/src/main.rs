@@ -161,7 +161,13 @@ enum Action {
         /// Profile for a new room; `roomia profile list` shows them.
         profile: Option<String>,
     },
-    /// List, show and compare room profiles; change a setting the profile lets the leader change.
+    /// Read and change this room's settings, as the app's Room and Settings pages do.
+    Room {
+        #[command(subcommand)]
+        action: RoomSettingAction,
+    },
+    /// List, show, compare and switch room profiles; change a setting the profile lets the
+    /// leader change.
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
@@ -770,6 +776,19 @@ enum HardwareAction {
 }
 
 #[derive(Subcommand)]
+enum RoomSettingAction {
+    /// Print one setting, such as room.chairs, vault.wiki or routing.claude.weight.
+    Get { key: String },
+    /// Change one setting. Only from your own terminal. Logged.
+    Set {
+        key: String,
+        /// The new value as TOML (3, true, "10m"); a bare word is a string.
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProfileAction {
     /// List roomia's standard profile and the user's profiles; * marks the default.
     List,
@@ -783,6 +802,14 @@ enum ProfileAction {
     Diff,
     /// Put the profile's values back in this room's room.toml and routing.toml.
     Reset,
+    /// Put this room on profile NAME and keep its values; what differs shows as custom. Only
+    /// from your own terminal.
+    Keep { name: String },
+    /// Put this room on profile NAME with every one of its values. Only from your own terminal.
+    Apply { name: String },
+    /// Save this room's settings as the new profile NAME and put the room on it. Only from your
+    /// own terminal.
+    SaveAs { name: String },
     /// Leader: change a setting the room's profile marks in leader_may_change. Logged.
     Set {
         /// The setting, such as room.chairs or routing.claude.weight.
@@ -923,6 +950,10 @@ enum VaultAction {
         #[command(subcommand)]
         action: ClaimAction,
     },
+    /// Print the vault's folder.
+    Path,
+    /// Open the vault in Obsidian, or say how to add it there first.
+    Open,
     /// Show vault pointer and draft metrics and whether any threshold is crossed.
     Stats,
     /// Check the vault's notes for broken links, orphans and duplicates. Read-only;
@@ -1151,6 +1182,19 @@ enum NoteAction {
         /// Why the note is marked.
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Replace the text of one of your notes under user/ (user only).
+    Edit {
+        /// Note name or vault path (`user/NAME.md`).
+        slug: String,
+        /// Read the new text from this file instead of standard input.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
+    /// Move one of your notes under user/ to the vault's .trash/ (user only).
+    Delete {
+        /// Note name or vault path (`user/NAME.md`).
+        slug: String,
     },
     /// List decision and problem notes, one line each: status, slug and summary.
     List {
@@ -1820,6 +1864,16 @@ fn user_command() -> Result<()> {
     Ok(())
 }
 
+/// [`user_command`] for a command that may read its text from a pipe or a redirected file.
+fn user_command_piped() -> Result<()> {
+    anyhow::ensure!(
+        call_approval::ensure_user(|key| env::var_os(key).is_some()).is_ok()
+            && roomia_core::platform::user_terminal_piped().is_ok(),
+        "only the user can run this, from their own terminal"
+    );
+    Ok(())
+}
+
 /// The party a review command runs as: the user only from their own terminal, outside called
 /// jobs and leader sessions, as for approval requests; else the leader.
 fn reviewer() -> Reviewer {
@@ -2403,6 +2457,7 @@ fn run(
             standalone,
             no_color,
         } => statusline_command(standalone, no_color, room_path, explicit_room)?,
+        Action::Room { action } => room_setting_command(action, room_path)?,
         Action::Profile { action } => profile_command(action, &cwd, room_path)?,
         Action::Settings { action } => settings_command(action)?,
         Action::Theme { action } => theme_command(action)?,
@@ -4065,6 +4120,8 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             ClaimAction::Check { ids } => print!("{}", vault::check_claims(&room, &ids)?),
             ClaimAction::At { place } => print!("{}", vault::claims_at(&room, cwd, &place)?),
         },
+        VaultAction::Path => println!("{}", vault::root(&room)?.display()),
+        VaultAction::Open => vault::open(&room)?,
         VaultAction::Stats => print!("{}", vault::stats(&room)?),
         VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
         VaultAction::Scaffold { apply } => print!("{}", vault::scaffold(&room, apply)?),
@@ -4195,6 +4252,19 @@ fn note_command(action: NoteAction, cwd: &Path, room_path: &Path) -> Result<()> 
         } => {
             vault::change_note(&room, &slug, NoteChange::Mark { status, reason })?;
         }
+        NoteAction::Edit { slug, file } => {
+            user_command_piped()?;
+            let text = match file {
+                Some(file) => std::fs::read_to_string(&file)
+                    .with_context(|| format!("could not read {}", file.display()))?,
+                None => io::read_to_string(io::stdin()).context("could not read the new text")?,
+            };
+            vault::edit_user_note(&room, &slug, &text)?;
+        }
+        NoteAction::Delete { slug } => {
+            user_command()?;
+            println!("{}", vault::delete_user_note(&room, &slug)?.display());
+        }
         NoteAction::List { status } => {
             print!("{}", vault::list_notes(&room, status.as_deref())?);
         }
@@ -4242,6 +4312,18 @@ fn profile_command(action: ProfileAction, cwd: &Path, room_path: &Path) -> Resul
             human_command()?;
             profiles::reset(&Room::open(room_path)?)?;
         }
+        ProfileAction::Keep { name } => {
+            user_command()?;
+            profiles::keep(&Room::open(room_path)?, &name)?;
+        }
+        ProfileAction::Apply { name } => {
+            user_command()?;
+            profiles::apply(&Room::open(room_path)?, &name)?;
+        }
+        ProfileAction::SaveAs { name } => {
+            user_command()?;
+            profiles::save_as(&Room::open(room_path)?, &name)?;
+        }
         ProfileAction::Set {
             setting,
             value,
@@ -4256,6 +4338,16 @@ fn profile_command(action: ProfileAction, cwd: &Path, room_path: &Path) -> Resul
         }
     }
     Ok(())
+}
+
+fn room_setting_command(action: RoomSettingAction, room_path: &Path) -> Result<()> {
+    match action {
+        RoomSettingAction::Get { key } => profiles::room_get(&Room::open(room_path)?, &key),
+        RoomSettingAction::Set { key, value } => {
+            user_command()?;
+            profiles::room_set(&Room::open(room_path)?, &key, &value)
+        }
+    }
 }
 
 fn settings_command(action: SettingsAction) -> Result<()> {

@@ -32,7 +32,13 @@ mod terminal;
 pub use console::user_terminal;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use terminal::user_terminal;
+pub use terminal::{user_terminal, user_terminal_piped};
+
+/// Elsewhere [`user_terminal`] does not look at standard input, so a pipe changes nothing.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn user_terminal_piped() -> Result<()> {
+    user_terminal().map(drop)
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn user_terminal() -> Result<UserTerminal> {
