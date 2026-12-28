@@ -55,6 +55,22 @@ impl MaxContextFresh {
     pub fn warning(self) -> String {
         fresh_session_warning(self.fresh, self.compaction_unavailable)
     }
+
+    /// Why a `continue` naming a job is refused until the caller says which way to go on (#375).
+    pub fn refusal(self) -> String {
+        let FreshSession {
+            last_context,
+            max_context,
+        } = self.fresh;
+        let compaction = if self.compaction_unavailable {
+            "Requested CLI compaction is unavailable at this limit. "
+        } else {
+            ""
+        };
+        format!(
+            "{compaction}The last context of this session ({last_context} tokens) exceeds max_context ({max_context}); no job was started. Pass `max_context: <number>` of at least {last_context} (CLI --max-context) to keep the session, or `fresh: true` (CLI --fresh) to start again with a summary."
+        )
+    }
 }
 
 /// Warning emitted when a `continue` call starts a fresh session because the previous session's
@@ -150,6 +166,12 @@ fn login_changed(jobs: &Jobs, adapter: &str, config: &Config, session: &str) -> 
         && jobs.session_login(session)?.as_deref() != config.worker_login())
 }
 
+/// Why a `continue` call starts a fresh session instead of resuming.
+enum FreshStart {
+    LoginChanged,
+    MaxContext(MaxContextFresh),
+}
+
 /// Check whether a `continue` call for `adapter` with `config` will start a fresh session because
 /// the target session was saved under another login folder, or because its last context passed
 /// `max_context`.
@@ -159,6 +181,27 @@ pub fn max_context_fresh_warning(
     adapter: &str,
     config: &Config,
 ) -> Option<String> {
+    Some(match fresh_start(room, jobs, adapter, config)? {
+        FreshStart::LoginChanged => worker_folders::LOGIN_CHANGED.into(),
+        FreshStart::MaxContext(fresh) => fresh.warning(),
+    })
+}
+
+/// The refusal for a session over `max_context` (#375). `None` when the call resumes it, or starts
+/// fresh for a reason that no limit changes.
+pub fn max_context_refusal(
+    room: &Room,
+    jobs: &Jobs,
+    adapter: &str,
+    config: &Config,
+) -> Option<String> {
+    match fresh_start(room, jobs, adapter, config)? {
+        FreshStart::LoginChanged => None,
+        FreshStart::MaxContext(fresh) => Some(fresh.refusal()),
+    }
+}
+
+fn fresh_start(room: &Room, jobs: &Jobs, adapter: &str, config: &Config) -> Option<FreshStart> {
     let options = &config.sessions;
     if options.continuation == Continue::Latest(false) {
         return None;
@@ -167,7 +210,7 @@ pub fn max_context_fresh_warning(
     let agent = config.agent(adapter);
     let resume = resolve_resume_session(jobs, agent, adapter, config, &costs).ok()??;
     if login_changed(jobs, adapter, config, &resume).ok()? {
-        return Some(worker_folders::LOGIN_CHANGED.into());
+        return Some(FreshStart::LoginChanged);
     }
     if options.max_context == 0 {
         return None;
@@ -184,7 +227,7 @@ pub fn max_context_fresh_warning(
         .find_map(|entry| entry.metrics.context_end);
     let compact_available = options.on_max_context == OnMaxContext::Compact
         && can_compact(room, adapter, options.max_context, config);
-    check_max_context(last_context, options, compact_available).map(MaxContextFresh::warning)
+    check_max_context(last_context, options, compact_available).map(FreshStart::MaxContext)
 }
 
 pub trait Adapter {
@@ -6921,6 +6964,41 @@ mod tests {
         // Back in the account's own folder, it is out of reach again.
         let back = config(false, Continue::Job(newest()?));
         assert_eq!(run(&back, "old-2")?.0, None);
+        Ok(())
+    }
+
+    /// #375: a fix round resumes its job's session however large it is, so nothing refuses it.
+    #[test]
+    fn a_fix_round_over_max_context_is_not_refused() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let first_config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        call(
+            "codex",
+            &room,
+            &first_config,
+            "First task",
+            |_, _, _, _, _| {
+                let mut reply = turn(Some("sess-1"), Some("First reply"), Usage::default())?;
+                reply.metrics.context_end = Some(500_000);
+                Ok(reply)
+            },
+        )?;
+        let first_id = room
+            .costs()?
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.job)
+            .context("first job id")?;
+        let (_, config) =
+            checkout_call_config(&room, "codex", first_config, Continue::Job(first_id))?;
+        assert_eq!(config.sessions.max_context, 0);
+        assert_eq!(max_context_refusal(&room, &jobs, "codex", &config), None);
         Ok(())
     }
 
