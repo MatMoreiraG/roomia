@@ -201,6 +201,34 @@ fn a_claim_is_one_readable_file_and_changes_no_note() {
 }
 
 #[test]
+fn job_fact_follows_sealed_lines_once_and_refuses_ambiguous_copies() {
+    let fixture = Fixture::new();
+    let vault = &fixture.vault;
+    let head = vault.project_head().unwrap();
+    let (facts, _) = super::super::explain_reply::job_facts(
+        "@@claim Open before waiting.\n@@quote src/lock.rs 4-5",
+        Some(&head),
+    );
+    let actor = NoteActor::Agent {
+        writer: "codex",
+        job: "a1",
+    };
+    fixture.write("src/lock.rs", &format!("// inserted\n{}", lock_file()));
+    fixture.commit("Move the lines");
+    for _ in 0..2 {
+        vault.file_job_fact(actor, &facts[0]).unwrap();
+    }
+    let claims = vault.claims().unwrap().claims;
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].evidence[0].line, 5);
+    assert_eq!(claims[0].evidence[0].revision, vault.project_head());
+    let lines = "    let first = open();\n    wait(first);\n";
+    fixture.write("src/lock.rs", &lock_file().replace(lines, &lines.repeat(2)));
+    fixture.commit("Duplicate the lines");
+    assert!(vault.landed_quote(&facts[0]).is_err());
+}
+
+#[test]
 fn moved_lines_stay_current_committed_or_not() {
     let fixture = Fixture::new();
     let evidence = fixture.quote();
@@ -529,7 +557,11 @@ fn a_line_leads_to_the_claims_that_quote_it_after_it_moved() {
         .expect("file claim");
     let ids = |file: &str, line: usize| -> Vec<String> {
         let found = fixture.vault.claims_at(file, line).expect("claims at");
-        found.claims.into_iter().map(|(claim, _)| claim.id).collect()
+        found
+            .claims
+            .into_iter()
+            .map(|(claim, _)| claim.id)
+            .collect()
     };
     let one = vec![filed.id.clone()];
     let none = Vec::<String>::new();
@@ -549,7 +581,10 @@ fn a_line_leads_to_the_claims_that_quote_it_after_it_moved() {
     // Moved into another file: found there, and said to need a look.
     fixture.write("src/held.rs", "// Gone.\n");
     fixture.write("src/other.rs", &format!("pub fn other() {{}}\n\n{LOCK_FN}"));
-    let found = fixture.vault.claims_at("src/other.rs", 4).expect("claims at");
+    let found = fixture
+        .vault
+        .claims_at("src/other.rs", 4)
+        .expect("claims at");
     assert_eq!(found.claims.len(), 1);
     assert_eq!(found.claims[0].1.label(), "needs a look");
 
