@@ -1149,26 +1149,15 @@ mod roomwrap_tests {
         false
     }
 
-    /// `cmd.exe` running `body` as a batch file written to `dir`, which the sandbox can read,
-    /// with `args` (no spaces) after it: roomwrap takes `cmd /c` with one argument. Written
-    /// before the sandbox is set up, so the sandbox's grants cover it. PowerShell finds none of
-    /// its own commands inside the sandbox.
+    /// `cmd.exe /c LINE`: roomwrap takes the line as one argument. Values go in through
+    /// variables, never into the line. PowerShell finds none of its own commands inside the
+    /// sandbox.
     #[cfg(windows)]
-    fn batch(dir: &Path, body: &str, args: &[&Path]) -> Result<Command> {
-        let file = dir.join("steps.cmd");
-        fs::write(
-            &file,
-            format!("@echo off\r\n{}\r\n", body.replace('\n', "\r\n")),
-        )?;
+    fn cmd_line(line: &str) -> Command {
         let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let mut cmd = Command::new(Path::new(&system).join(r"System32\cmd.exe"));
-        let mut line = file.into_os_string();
-        for arg in args {
-            line.push(" ");
-            line.push(arg);
-        }
-        cmd.args(["/d".as_ref(), "/c".as_ref(), line.as_os_str()]);
-        Ok(cmd)
+        cmd.args(["/d", "/c", line]);
+        cmd
     }
 
     #[cfg(windows)]
@@ -1185,18 +1174,12 @@ mod roomwrap_tests {
         fs::write(home.join(".ssh").join("id_ed25519"), "secret-key")?;
         fs::write(home.join("notes.txt"), "host notes")?;
 
-        let script = format!(
-            "for /f \"usebackq delims=\" %%l in (\"{notes}\") do echo notes=%%l
-(echo changed>\"{notes}\") 2>nul && echo home-write=yes || echo home-write=no
-type \"{key}\" >nul 2>&1 && echo secret=seen || echo secret=hidden
-echo built>built.txt
-echo done
-exit /b 0",
-            notes = home.join("notes.txt").display(),
-            key = home.join(".ssh").join("id_ed25519").display(),
+        let mut cmd = cmd_line(
+            r#"(for /f "usebackq delims=" %l in ("%NOTES%") do @echo notes=%l) & ((echo changed>"%NOTES%") 2>nul && echo home-write=yes || echo home-write=no) & ((type "%KEY%" >nul 2>&1) && echo secret=seen || echo secret=hidden) & (echo built>built.txt) & echo done"#,
         );
-        let mut cmd = batch(&home, &script, &[])?;
-        cmd.current_dir(&checkout);
+        cmd.env("NOTES", home.join("notes.txt"))
+            .env("KEY", home.join(".ssh").join("id_ed25519"))
+            .current_dir(&checkout);
         let wrap = prepare_test_sandbox(
             &checkout,
             HomeMounts {
@@ -1230,18 +1213,11 @@ exit /b 0",
     fn change_board(board: &Path) -> Command {
         #[cfg(windows)]
         {
-            let script = r#"echo written>>"%~1"
-ren "%~1" moved.md
-echo replaced>"%TEMP%\new.md"
-if exist "%TEMP%\new.md" echo temp-ok
-move /Y "%TEMP%\new.md" "%~1" >nul 2>&1
-mklink /H "%TEMP%\hard.md" "%~1" >nul 2>&1
-echo linked>>"%TEMP%\hard.md"
-echo done
-exit /b 0"#;
-            let dir = board.parent().expect("the board's folder").join("steps");
-            fs::create_dir_all(&dir).expect("a folder for the steps");
-            batch(&dir, script, &[board]).expect("the steps' file")
+            let mut cmd = cmd_line(
+                r#"(echo written>>"%BOARD%") & (ren "%BOARD%" moved.md) & (echo replaced>"%TEMP%\new.md") & (if exist "%TEMP%\new.md" echo temp-ok) & (move /Y "%TEMP%\new.md" "%BOARD%" >nul 2>&1) & (mklink /H "%TEMP%\hard.md" "%BOARD%" >nul 2>&1) & (echo linked>>"%TEMP%\hard.md") & echo done"#,
+            );
+            cmd.env("BOARD", board);
+            cmd
         }
         #[cfg(not(windows))]
         {
