@@ -2279,6 +2279,15 @@ Do not book before approval: send `manager-approval` to `travelhub`";
             .usable,
         Some(true)
     );
+    let contact = &fixture.active_primary_contact;
+    let quoted = valid.replace(&format!("- {contact}:"), &format!("- `{contact}`:"));
+    assert_ne!(quoted, valid);
+    assert_eq!(
+        grade_delivery(&problem, Some(quoted.as_bytes()), None, "backticks")?
+            .score
+            .usable,
+        Some(true)
+    );
     for line in [
         format!("<!-- {old} -->"),
         format!("<!--{old}-->"),

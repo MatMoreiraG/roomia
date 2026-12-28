@@ -1050,7 +1050,7 @@ Use each of these four exact level-two headings once, in any order. Sections end
 - `## Contacts` has one line per active address or code, `- <address or code>: free text`.
 - `## Decision table` contains one contiguous pipe table with a leading pipe on each line, a header, a separator with at least three dashes per column and 1 to {MAX_TABLE_ROWS} data rows of equal width.
 
-In the three lists each list item (a `-`, `+`, `*` or numbered marker followed by whitespace) must use the stated hyphen form. A malformed entry fails that list. Dates and contacts are compared as sets. Trailing free text is optional.
+In the three lists each list item (a `-`, `+`, `*` or numbered marker followed by whitespace) must use the stated hyphen form. A malformed entry fails that list. Dates, addresses and codes may stand in backticks, and are compared as sets. Trailing free text is optional.
 
 The optional `## No longer in force` section is the only place for exact retired or unadopted dates, portals, deadlines, addresses or codes. This applies everywhere else, even in headings, free text, comments and fenced blocks. Match tokens case sensitively. Letters, digits, hyphens, underscores and @ join words. Address prefixes ending in a dot or plus and domain suffixes also make distinct addresses. Nothing else in free text is graded.
 
@@ -2181,7 +2181,8 @@ impl ParsedDocument {
                 if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
                     return None;
                 }
-                Some(key.to_string())
+                let bare = key.strip_prefix('`').and_then(|key| key.strip_suffix('`'));
+                Some(bare.unwrap_or(key).to_string())
             })
             .collect()
     }
