@@ -13,11 +13,12 @@ use std::{
     collections::HashSet,
     env,
     ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use roomia_core::{
@@ -35,6 +36,9 @@ use crate::lead::McpServer;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const BATCH_WINDOW: Duration = Duration::from_millis(750);
+/// How often the unanswered-review scan runs when no job record or room setting changed: a
+/// review can also come due by the clock alone (`[merge] unanswered_after`).
+const REVIEW_RESCAN: Duration = Duration::from_secs(5);
 
 /// The hidden `roomia mcp` option that turns the channel on.
 pub(crate) const FLAG: &str = "--claude-channel";
@@ -751,6 +755,50 @@ pub(crate) fn compose_notice(
     }
     content
 }
+
+/// What can make an unanswered review due without a new event: the job records (the jobs
+/// directory's stamp) and the `[merge]` policy in room.toml.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReviewStamp(Option<SystemTime>, Option<SystemTime>);
+
+impl ReviewStamp {
+    fn read(jobs_dir: &Path, room_toml: &Path) -> Self {
+        let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        Self(modified(jobs_dir), modified(room_toml))
+    }
+}
+
+/// The unanswered-review scan of the channel loop. It reruns when a job record or the policy
+/// changed, when the last run failed, or every `interval` (a review can come due by the clock
+/// alone); an idle poll then costs two stats instead of a scan of every job record.
+struct ReviewScan {
+    stamp: Option<ReviewStamp>,
+    interval: Duration,
+    rescan: Instant,
+}
+
+impl ReviewScan {
+    fn new(interval: Duration) -> Self {
+        Self {
+            stamp: None,
+            interval,
+            rescan: Instant::now(),
+        }
+    }
+
+    /// Whether the scan should run now. A failed scan leaves `stamp` unset, so the next tick
+    /// tries again.
+    fn due(&self, stamp: ReviewStamp) -> bool {
+        self.stamp != Some(stamp) || self.rescan.elapsed() >= self.interval
+    }
+
+    /// Records a successful scan of `stamp`.
+    fn scanned(&mut self, stamp: ReviewStamp) {
+        self.stamp = Some(stamp);
+        self.rescan = Instant::now();
+    }
+}
+
 /// Sends the leader the job events of the room's event log it has not acknowledged: those after
 /// the leader cursor (moved only by MCP `inbox`) whose result it has not read, as `Jobs::inbox`
 /// lists them. A channel notice delivers but does not acknowledge, so the cursor stays and a new
@@ -770,6 +818,9 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
     let mut sent = 0;
     let mut notified_switches = HashSet::new();
     let mut deadline = None;
+    let mut reviews = ReviewScan::new(REVIEW_RESCAN);
+    let jobs_dir = room.path().join("jobs");
+    let room_toml = room.path().join("room.toml");
     while !closed.load(Ordering::Relaxed) {
         if let Some(request) = leader_switch::pending(room)
             && notified_switches.insert(request.id)
@@ -782,7 +833,14 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
             })));
         }
         // `[merge] unanswered_review`; a failure leaves the reviews waiting for the next poll.
-        let _ = jobs.answer_unanswered(room, chrono::Utc::now(), None);
+        let stamp = ReviewStamp::read(&jobs_dir, &room_toml);
+        if reviews.due(stamp)
+            && jobs
+                .answer_unanswered(room, chrono::Utc::now(), None)
+                .is_ok()
+        {
+            reviews.scanned(stamp);
+        }
         if let Ok(inbox) = jobs.poll_inbox(&mut poll) {
             if let Some(inbox) = inbox {
                 unread = inbox.unread;
@@ -850,6 +908,48 @@ mod tests {
         fs::write(log, b"\n\n")?;
         assert!(jobs.poll_inbox(&mut poll)?.is_some());
         assert!(jobs.poll_inbox(&mut poll)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn review_scan_runs_on_change_or_interval_but_not_every_poll() {
+        let stamp = |second: u64| {
+            ReviewStamp(
+                Some(SystemTime::UNIX_EPOCH + Duration::from_secs(second)),
+                None,
+            )
+        };
+        // A long interval isolates the stamp check from the clock check.
+        let mut scan = ReviewScan::new(Duration::from_secs(3600));
+        // The first poll scans; an unchanged stamp does not.
+        assert!(scan.due(stamp(1)));
+        scan.scanned(stamp(1));
+        assert!(!scan.due(stamp(1)));
+        // A changed job record or policy rescans.
+        assert!(scan.due(stamp(2)));
+        scan.scanned(stamp(2));
+        assert!(!scan.due(stamp(2)));
+        // A scan that did not succeed is not recorded, so the next poll retries.
+        assert!(scan.due(stamp(3)));
+        assert!(scan.due(stamp(3)));
+        // With a zero interval the clock alone makes every poll due.
+        let mut scan = ReviewScan::new(Duration::ZERO);
+        scan.scanned(stamp(1));
+        assert!(scan.due(stamp(1)));
+    }
+
+    #[test]
+    fn review_stamp_follows_the_jobs_directory_and_room_toml() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs_dir = temp.path().join("jobs");
+        fs::create_dir(&jobs_dir)?;
+        let room_toml = temp.path().join("room.toml");
+        let before = ReviewStamp::read(&jobs_dir, &room_toml);
+        fs::write(&room_toml, b"")?;
+        assert_ne!(ReviewStamp::read(&jobs_dir, &room_toml), before);
+        let before = ReviewStamp::read(&jobs_dir, &room_toml);
+        fs::write(jobs_dir.join("j1.json"), b"{}")?;
+        assert_ne!(ReviewStamp::read(&jobs_dir, &room_toml), before);
         Ok(())
     }
 
