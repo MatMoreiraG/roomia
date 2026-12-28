@@ -53,6 +53,7 @@ pub mod room_locator;
 pub mod route;
 pub mod sandbox_ack;
 pub mod scaffold;
+pub mod scores;
 pub mod settings;
 pub mod share_watch;
 pub mod spend;
