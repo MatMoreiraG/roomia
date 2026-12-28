@@ -327,7 +327,8 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
             "--plan=none",
             "--reason=standalone: fixture work.",
             "--read=.",
-            "--model=opencode/fixture",
+            // OpenCode's Free plan refuses a model it does not list.
+            "--model=opencode/iceman-free",
             "--allow-unknown-model",
             "--model-reason=Fixture.",
             "opencode",
