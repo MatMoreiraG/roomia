@@ -3537,7 +3537,7 @@ pub(crate) fn role_command_with(
     // With `Required`, success means wrapped. Only bubblewrap's mounts count: what roomwrap
     // enforces on macOS and Windows is outside this repository.
     let room_read_only = cfg!(target_os = "linux")
-        && role.capabilities.scope() == roles::EditScope::ReadOnly
+        && role.capabilities.scope() != roles::EditScope::Workspace
         && platform::effective_sandbox_mode(Some(role), sandbox) == SandboxMode::Required;
     let wrapper = platform::sandbox(
         cmd,
