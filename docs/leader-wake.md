@@ -130,8 +130,6 @@ Automated tests that pin the behavior above:
 
 - `app/roomia-app/src/state/leader_status.rs`: `idle_mail_shows_after_a_quiet_delay_and_output_or_reading_resets_it`.
 - `app/roomia-app/src/state/wake.rs`: `mail_waits_until_it_is_read`,
-  `mail_waiting_is_false_while_a_waiter_holds_the_listener_lock`,
-  `tick_runs_only_with_unread_mail_or_an_open_delivery`,
   `host_registers_skips_idle_ticks_revokes_and_reconciles_on_disk`,
   `codex_leader_stays_pending_until_its_rollout_binds_the_thread`,
   `opencode_binds_only_the_app_launch_target_and_never_persists_its_password`,
