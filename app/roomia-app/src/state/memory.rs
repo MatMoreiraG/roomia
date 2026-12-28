@@ -2160,10 +2160,18 @@ impl GraphState {
         let dt = self
             .last_tick
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+        // Fits the notes the filter shows: hidden ones must not push them off or shrink them.
+        // With nothing shown, the whole graph.
         let fit = self
             .camera
             .follow
-            .then(|| self.camera.fit_for(self.positions(), FIT_MARGIN))
+            .then(|| {
+                let shown = (self.positions().iter().enumerate())
+                    .filter(|&(node, _)| self.is_visible(node))
+                    .map(|(_, at)| at);
+                (self.camera.fit_for(shown, FIT_MARGIN))
+                    .or_else(|| self.camera.fit_for(self.positions(), FIT_MARGIN))
+            })
             .flatten();
         let moving = self.camera.tick(dt, fit);
         let wanted = awake || moving || resized;
@@ -5518,6 +5526,49 @@ pub(crate) mod tests {
         assert!(graph.node_at(screen).is_some());
         assert_eq!(graph.node_at(screen), Some(0));
         graph.hide();
+    }
+
+    #[test]
+    fn fit_all_at_rest_brings_the_shown_notes_back_on_screen() {
+        let notes = synthetic_notes(40, 2);
+        let mut graph = GraphState::default();
+        graph.set_notes(&notes, &[]);
+        // A new room's default filter: a few notes shown, most hidden.
+        graph.set_visible_mask((0..40).map(|node| node < 3).collect());
+        graph.viewport.set(Viewport {
+            origin: [0.0, 0.0],
+            size: [800.0, 600.0],
+        });
+        graph.show();
+        let settle = |graph: &mut GraphState| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(20);
+            while graph.advance(Instant::now()) {
+                assert!(Instant::now() < deadline, "never settled");
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        };
+        settle(&mut graph);
+        graph.camera.pan_by([50_000.0, 0.0]);
+        settle(&mut graph);
+        graph.camera.fit();
+        assert!(
+            graph.advance(Instant::now()),
+            "\"Fit all\" asked for no frame"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        settle(&mut graph);
+        for node in 0..3 {
+            let at = graph.camera.to_screen(graph.positions()[node]);
+            assert!(
+                (0.0..=800.0).contains(&at[0]) && (0.0..=600.0).contains(&at[1]),
+                "note {node} is off screen at {at:?}"
+            );
+        }
+        // The hidden notes take no part in the framing.
+        let shown = &graph.positions()[..3];
+        let (center, _) = graph.camera.fit_for(shown, FIT_MARGIN).unwrap();
+        let at = graph.camera.to_screen(center);
+        assert!((at[0] - 400.0).abs() < 1.0 && (at[1] - 300.0).abs() < 1.0);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::{
         CODE_WRITER, Vault,
         inventory::{self, Inventory},
         note::{Frontmatter, Note, Value},
-        output, project_git, schema, text,
+        output, project_git, schema, template, text,
     },
 };
 
@@ -1569,6 +1569,15 @@ fn write_maps(
             ("Queue", "queue", queue),
         ];
         let before = text.clone();
+        // A page made with the vault lists code folders only once they hold a note.
+        if region_exists(&text, "folders") {
+            let holds = |folder: &str| {
+                (notes.iter().map(|note| note.rel.as_str()))
+                    .chain(writes.keys().map(String::as_str))
+                    .any(|rel| rel.split_once('/').is_some_and(|(top, _)| top == folder))
+            };
+            text = set_region(&text, "folders", &template::start_folders(holds));
+        }
         for (heading, name, body) in sections {
             text = upsert_region(&text, Some(heading), name, &body);
         }
@@ -2228,6 +2237,7 @@ mod tests {
         let start = fs::read_to_string(fx.vault.root().join("Start.md")).unwrap();
         assert!(start.contains("roomia:gen modules"), "{start}");
         assert!(start.contains("roomia:gen counts"));
+        assert!(start.contains("`modules/` has"), "{start}");
         assert!(fx.vault.root().join("exceptions.md").is_file());
     }
 }

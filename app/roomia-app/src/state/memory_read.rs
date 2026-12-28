@@ -1050,7 +1050,8 @@ pub fn create_user_note(room_path: &Path) -> Result<String, String> {
     fs::create_dir_all(&user_dir).map_err(|error| {
         words::could_not_create(&user_dir.display().to_string(), &error.to_string())
     })?;
-    let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    // The person reads the name, so it carries their clock.
+    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     for _ in 0..100 {
         let sequence = NEW_NOTE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let name = format!("note-{timestamp}-{sequence}.md");

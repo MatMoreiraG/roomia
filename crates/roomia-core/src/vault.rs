@@ -52,7 +52,7 @@ pub mod schema;
 pub mod select;
 mod session;
 pub mod stale;
-mod template;
+pub(crate) mod template;
 mod write;
 
 pub use install::install_block;
