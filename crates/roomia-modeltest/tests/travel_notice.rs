@@ -100,84 +100,6 @@ impl ScopeFilter {
             Self::Except(list) => format!("not {}", list.join(", ")),
         }
     }
-
-    fn office_phrase_b(&self) -> String {
-        match self {
-            Self::All => "across every office".to_string(),
-            Self::Only(o) => format!("in `{o}`"),
-            Self::OneOf(list) => format!(
-                "in {}",
-                list.iter()
-                    .map(|o| format!("`{o}`"))
-                    .collect::<Vec<_>>()
-                    .join(" or ")
-            ),
-            Self::Except(list) => format!(
-                "in offices other than {}",
-                list.iter()
-                    .map(|o| format!("`{o}`"))
-                    .collect::<Vec<_>>()
-                    .join(" and ")
-            ),
-        }
-    }
-
-    fn group_phrase_a(&self) -> String {
-        match self {
-            Self::All => "all employee groups".to_string(),
-            Self::Only(g) => format!("staff in `{g}`"),
-            Self::OneOf(list) => format!(
-                "staff in {}",
-                list.iter()
-                    .map(|g| format!("`{g}`"))
-                    .collect::<Vec<_>>()
-                    .join(" or ")
-            ),
-            Self::Except(list) => format!(
-                "staff in groups other than {}",
-                list.iter()
-                    .map(|g| format!("`{g}`"))
-                    .collect::<Vec<_>>()
-                    .join(" and ")
-            ),
-        }
-    }
-
-    fn group_phrase_b(&self) -> String {
-        match self {
-            Self::All => "for any employee group".to_string(),
-            Self::Only(g) => format!("for `{g}` personnel"),
-            Self::OneOf(list) => format!(
-                "for {} personnel",
-                list.iter()
-                    .map(|g| format!("`{g}`"))
-                    .collect::<Vec<_>>()
-                    .join(" or ")
-            ),
-            Self::Except(list) => format!(
-                "for groups other than {}",
-                list.iter()
-                    .map(|g| format!("`{g}`"))
-                    .collect::<Vec<_>>()
-                    .join(" and ")
-            ),
-        }
-    }
-
-    fn trip_phrase(&self) -> String {
-        match self {
-            Self::All => "`domestic` and `international` trips".to_string(),
-            Self::Only(t) => format!("`{t}` trips"),
-            Self::OneOf(list) => format!(
-                "{} trips",
-                list.iter()
-                    .map(|t| format!("`{t}`"))
-                    .collect::<Vec<_>>()
-                    .join(" and ")
-            ),
-            Self::Except(list) => format!("trips other than `{}`", list.join(", ")),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -188,15 +110,13 @@ struct RuleSpec {
     travel_status: ScopeFilter,
     booking_pred: String,
     departure_pred: String,
-    when_a: String,
-    when_b: String,
     action: String,
     destination: String,
     deadline: String,
 }
 
 #[derive(Clone, Debug)]
-struct DerivedScenario {
+struct NoticeFixture {
     offices: Vec<String>,
     prior_notice_id: String,
     prior_effective_date: String,
@@ -210,7 +130,6 @@ struct DerivedScenario {
     interim_retired_contact: Option<String>,
     retired_portal: String,
     retired_deadline: String,
-    obsolete_supplemental_bullet: String,
     rules: Vec<RuleSpec>,
 }
 
@@ -279,7 +198,7 @@ fn prev_day(iso: &str) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-impl DerivedScenario {
+impl NoticeFixture {
     /// Derive the complete enacted policy exclusively from the visible workspace files.
     fn from_visible(files: &Files, level: u8) -> Self {
         let grammar = text_file(files, GRAMMAR_FILE);
@@ -309,12 +228,6 @@ impl DerivedScenario {
             .find_map(|l| l.strip_prefix("Effective Date: "))
             .and_then(|s| s.split('.').next())
             .expect("prior effective date")
-            .to_string();
-
-        let obsolete_supplemental_bullet = prev
-            .lines()
-            .find(|l| l.starts_with("- Staff based in `"))
-            .expect("supplemental obsolete bullet")
             .to_string();
 
         let prev_contact_line = prev
@@ -369,7 +282,6 @@ impl DerivedScenario {
                 deferred_date,
                 retired_contact,
                 retired_code,
-                obsolete_supplemental_bullet,
                 &approved_dockets[0],
             ),
             2 => Self::derive_l2(
@@ -379,7 +291,6 @@ impl DerivedScenario {
                 deferred_date,
                 retired_contact,
                 retired_code,
-                obsolete_supplemental_bullet,
                 &approved_dockets[0],
                 &special_office.expect("L2 special office"),
             ),
@@ -390,7 +301,6 @@ impl DerivedScenario {
                 deferred_date,
                 retired_contact,
                 retired_code,
-                obsolete_supplemental_bullet,
                 &approved_dockets[0],
                 &approved_dockets[1],
                 &special_office.expect("L3 special office"),
@@ -406,7 +316,6 @@ impl DerivedScenario {
         deferred_date: String,
         retired_contact: String,
         retired_code: String,
-        obsolete_supplemental_bullet: String,
         approved: &(String, Vec<String>),
     ) -> Self {
         let e1 = approved.0.clone();
@@ -445,13 +354,12 @@ impl DerivedScenario {
                 .unwrap(),
         );
 
-        let (b_lt, d_lt, b_ge, d_ge, label) = if on_booking {
+        let (b_lt, d_lt, b_ge, d_ge) = if on_booking {
             (
                 format!("< {e1}"),
                 "*".to_string(),
                 format!(">= {e1}"),
                 "*".to_string(),
-                "booking date",
             )
         } else {
             (
@@ -459,7 +367,6 @@ impl DerivedScenario {
                 format!("< {e1}"),
                 "*".to_string(),
                 format!(">= {e1}"),
-                "departure date",
             )
         };
 
@@ -471,8 +378,6 @@ impl DerivedScenario {
                 travel_status: ScopeFilter::Only("planned".to_string()),
                 booking_pred: b_lt,
                 departure_pred: d_lt,
-                when_a: format!("Upcoming (`planned`) trips with {label} before `{e1}`"),
-                when_b: format!("when `planned` {label} is before `{e1}`"),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
@@ -484,8 +389,6 @@ impl DerivedScenario {
                 travel_status: ScopeFilter::Only("planned".to_string()),
                 booking_pred: b_ge.clone(),
                 departure_pred: d_ge.clone(),
-                when_a: format!("Upcoming (`planned`) trips with {label} on or after `{e1}`"),
-                when_b: format!("when `planned` {label} is on or after `{e1}`"),
                 action: dom_b[3].clone(),
                 destination: dom_b[4].clone(),
                 deadline: dom_b[5].clone(),
@@ -497,8 +400,6 @@ impl DerivedScenario {
                 travel_status: ScopeFilter::Only("planned".to_string()),
                 booking_pred: b_ge,
                 departure_pred: d_ge,
-                when_a: format!("Upcoming (`planned`) trips with {label} on or after `{e1}`"),
-                when_b: format!("when `planned` {label} is on or after `{e1}`"),
                 action: intl_b[3].clone(),
                 destination: intl_b[4].clone(),
                 deadline: intl_b[5].clone(),
@@ -519,7 +420,6 @@ impl DerivedScenario {
             interim_retired_contact: None,
             retired_portal: ret_b[0].clone(),
             retired_deadline: ret_b[1].clone(),
-            obsolete_supplemental_bullet,
             rules,
         }
     }
@@ -532,7 +432,6 @@ impl DerivedScenario {
         deferred_date: String,
         retired_contact: String,
         retired_code: String,
-        obsolete_supplemental_bullet: String,
         approved: &(String, Vec<String>),
         special: &(String, String, String),
     ) -> Self {
@@ -585,8 +484,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!("< {e1}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Planned bookings before `{e1}`"),
-                when_b: format!("when `planned` booking date is before `{e1}`"),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
@@ -600,8 +497,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: format!(">= {e1}"),
                     departure_pred: "*".to_string(),
-                    when_a: format!("Planned bookings on or after `{e1}`"),
-                    when_b: format!("when `planned` booking date is on or after `{e1}`"),
                     action: "notify-desk".to_string(),
                     destination: duty,
                     deadline: "before-ticketing".to_string(),
@@ -614,8 +509,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: format!(">= {e1}"),
                     departure_pred: "*".to_string(),
-                    when_a: format!("Planned bookings on or after `{e1}`"),
-                    when_b: format!("when `planned` booking date is on or after `{e1}`"),
                     action: "notify-desk".to_string(),
                     destination: duty,
                     deadline: "before-ticketing".to_string(),
@@ -635,8 +528,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e1}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Planned bookings on or after `{e1}`"),
-                when_b: format!("when `planned` booking date is on or after `{e1}`"),
                 action: "manager-approval".to_string(),
                 destination: reg.clone(),
                 deadline: so_mid,
@@ -648,8 +539,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e1}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Planned bookings on or after `{e1}`"),
-                when_b: format!("when `planned` booking date is on or after `{e1}`"),
                 action: "director-approval".to_string(),
                 destination: reg,
                 deadline: so_long,
@@ -661,8 +550,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e1}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Planned bookings on or after `{e1}`"),
-                when_b: format!("when `planned` booking date is on or after `{e1}`"),
                 action: "self-book".to_string(),
                 destination: portal,
                 deadline: "before-ticketing".to_string(),
@@ -674,8 +561,6 @@ impl DerivedScenario {
                 travel_status: planned,
                 booking_pred: format!(">= {e1}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Planned bookings on or after `{e1}`"),
-                when_b: format!("when `planned` booking date is on or after `{e1}`"),
                 action: "manager-approval".to_string(),
                 destination: "envoy-queue".to_string(),
                 deadline: std_mid,
@@ -706,30 +591,14 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!("< {e1}"),
                 departure_pred: format!("< {e2}"),
-                when_a: format!("Planned bookings before `{e1}` departing before `{e2}`"),
-                when_b: format!(
-                    "when `planned` booking date is before `{e1}` and departure date is before `{e2}`"
-                ),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
             });
 
-            for (bp, dp, wa, wb) in [
-                (
-                    format!(">= {e1}"),
-                    "*".to_string(),
-                    format!("Planned bookings on or after `{e1}`"),
-                    format!("when `planned` booking date is on or after `{e1}`"),
-                ),
-                (
-                    format!("< {e1}"),
-                    format!(">= {e2}"),
-                    format!("Planned bookings before `{e1}` departing on or after `{e2}`"),
-                    format!(
-                        "when `planned` booking date is before `{e1}` and departure date is on or after `{e2}`"
-                    ),
-                ),
+            for (bp, dp) in [
+                (format!(">= {e1}"), "*".to_string()),
+                (format!("< {e1}"), format!(">= {e2}")),
             ] {
                 if split_exempt {
                     rules.push(RuleSpec {
@@ -739,8 +608,6 @@ impl DerivedScenario {
                         travel_status: planned.clone(),
                         booking_pred: bp.clone(),
                         departure_pred: dp.clone(),
-                        when_a: wa.clone(),
-                        when_b: wb.clone(),
                         action: "self-book".to_string(),
                         destination: portal.clone(),
                         deadline: "before-ticketing".to_string(),
@@ -752,8 +619,6 @@ impl DerivedScenario {
                         travel_status: planned.clone(),
                         booking_pred: bp.clone(),
                         departure_pred: dp.clone(),
-                        when_a: wa.clone(),
-                        when_b: wb.clone(),
                         action: "notify-desk".to_string(),
                         destination: duty.clone(),
                         deadline: std_short.clone(),
@@ -766,8 +631,6 @@ impl DerivedScenario {
                         travel_status: planned.clone(),
                         booking_pred: bp.clone(),
                         departure_pred: dp.clone(),
-                        when_a: wa.clone(),
-                        when_b: wb.clone(),
                         action: "notify-desk".to_string(),
                         destination: duty.clone(),
                         deadline: "before-ticketing".to_string(),
@@ -781,8 +644,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp.clone(),
                     departure_pred: dp.clone(),
-                    when_a: wa.clone(),
-                    when_b: wb.clone(),
                     action: "self-book".to_string(),
                     destination: portal.clone(),
                     deadline: "before-ticketing".to_string(),
@@ -794,8 +655,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp.clone(),
                     departure_pred: dp.clone(),
-                    when_a: wa.clone(),
-                    when_b: wb.clone(),
                     action: "manager-approval".to_string(),
                     destination: reg.clone(),
                     deadline: so_mid.clone(),
@@ -807,8 +666,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp.clone(),
                     departure_pred: dp.clone(),
-                    when_a: wa.clone(),
-                    when_b: wb.clone(),
                     action: "manager-approval".to_string(),
                     destination: "envoy-queue".to_string(),
                     deadline: std_short.clone(),
@@ -820,8 +677,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp,
                     departure_pred: dp,
-                    when_a: wa,
-                    when_b: wb,
                     action: "director-approval".to_string(),
                     destination: "envoy-queue".to_string(),
                     deadline: std_long.clone(),
@@ -837,13 +692,12 @@ impl DerivedScenario {
             let portal = token_after(&exempt_b_toks, "self-book", 1).to_string();
             let mid = last_token_after(&std_b, "envoy-queue", 1).to_string();
 
-            let (b_lt, d_lt, b_ge, d_ge, label) = if on_booking {
+            let (b_lt, d_lt, b_ge, d_ge) = if on_booking {
                 (
                     format!("< {e1}"),
                     "*".to_string(),
                     format!(">= {e1}"),
                     "*".to_string(),
-                    "booking date",
                 )
             } else {
                 (
@@ -851,7 +705,6 @@ impl DerivedScenario {
                     format!("< {e1}"),
                     "*".to_string(),
                     format!(">= {e1}"),
-                    "departure date",
                 )
             };
 
@@ -862,8 +715,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: b_lt,
                 departure_pred: d_lt,
-                when_a: format!("Planned trips with {label} before `{e1}`"),
-                when_b: format!("when `planned` {label} is before `{e1}`"),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
@@ -875,8 +726,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: b_ge.clone(),
                 departure_pred: d_ge.clone(),
-                when_a: format!("Planned trips with {label} on or after `{e1}`"),
-                when_b: format!("when `planned` {label} is on or after `{e1}`"),
                 action: "notify-desk".to_string(),
                 destination: reg.clone(),
                 deadline: short.clone(),
@@ -888,8 +737,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: b_ge.clone(),
                 departure_pred: d_ge.clone(),
-                when_a: format!("Planned trips with {label} on or after `{e1}`"),
-                when_b: format!("when `planned` {label} is on or after `{e1}`"),
                 action: "director-approval".to_string(),
                 destination: reg,
                 deadline: long,
@@ -901,8 +748,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: b_ge.clone(),
                 departure_pred: d_ge.clone(),
-                when_a: format!("Planned trips with {label} on or after `{e1}`"),
-                when_b: format!("when `planned` {label} is on or after `{e1}`"),
                 action: "self-book".to_string(),
                 destination: portal,
                 deadline: "before-ticketing".to_string(),
@@ -914,8 +759,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: b_ge.clone(),
                 departure_pred: d_ge.clone(),
-                when_a: format!("Planned trips with {label} on or after `{e1}`"),
-                when_b: format!("when `planned` {label} is on or after `{e1}`"),
                 action: "manager-approval".to_string(),
                 destination: "envoy-queue".to_string(),
                 deadline: short,
@@ -927,8 +770,6 @@ impl DerivedScenario {
                 travel_status: planned,
                 booking_pred: b_ge,
                 departure_pred: d_ge,
-                when_a: format!("Planned trips with {label} on or after `{e1}`"),
-                when_b: format!("when `planned` {label} is on or after `{e1}`"),
                 action: "manager-approval".to_string(),
                 destination: "envoy-queue".to_string(),
                 deadline: mid,
@@ -953,8 +794,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!("< {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Planned bookings before `{e2}`"),
-                when_b: format!("when `planned` booking date is before `{e2}`"),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
@@ -966,8 +805,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!("< {e1}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Planned bookings before `{e1}`"),
-                when_b: format!("when `planned` booking date is before `{e1}`"),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
@@ -984,8 +821,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: format!(">= {cut}"),
                     departure_pred: "*".to_string(),
-                    when_a: format!("Planned bookings on or after `{cut}`"),
-                    when_b: format!("when `planned` booking date is on or after `{cut}`"),
                     action: "notify-desk".to_string(),
                     destination: duty.clone(),
                     deadline: "before-ticketing".to_string(),
@@ -999,8 +834,6 @@ impl DerivedScenario {
                         travel_status: planned.clone(),
                         booking_pred: format!(">= {cut}"),
                         departure_pred: "*".to_string(),
-                        when_a: format!("Planned bookings on or after `{cut}`"),
-                        when_b: format!("when `planned` booking date is on or after `{cut}`"),
                         action: "notify-desk".to_string(),
                         destination: portal.clone(),
                         deadline: "before-ticketing".to_string(),
@@ -1017,8 +850,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: format!(">= {cut}"),
                     departure_pred: "*".to_string(),
-                    when_a: format!("Planned bookings on or after `{cut}`"),
-                    when_b: format!("when `planned` booking date is on or after `{cut}`"),
                     action: "self-book".to_string(),
                     destination: portal.clone(),
                     deadline: "before-ticketing".to_string(),
@@ -1032,8 +863,6 @@ impl DerivedScenario {
                         travel_status: planned.clone(),
                         booking_pred: format!(">= {cut}"),
                         departure_pred: "*".to_string(),
-                        when_a: format!("Planned bookings on or after `{cut}`"),
-                        when_b: format!("when `planned` booking date is on or after `{cut}`"),
                         action: "director-approval".to_string(),
                         destination: reg.clone(),
                         deadline: so_long.clone(),
@@ -1046,8 +875,6 @@ impl DerivedScenario {
                         travel_status: planned.clone(),
                         booking_pred: format!(">= {cut}"),
                         departure_pred: "*".to_string(),
-                        when_a: format!("Planned bookings on or after `{cut}`"),
-                        when_b: format!("when `planned` booking date is on or after `{cut}`"),
                         action: "manager-approval".to_string(),
                         destination: "envoy-queue".to_string(),
                         deadline: std_mid.clone(),
@@ -1070,7 +897,6 @@ impl DerivedScenario {
             interim_retired_contact: None,
             retired_portal: ret_b[0].clone(),
             retired_deadline: ret_b[1].clone(),
-            obsolete_supplemental_bullet,
             rules,
         }
     }
@@ -1083,7 +909,6 @@ impl DerivedScenario {
         deferred_date: String,
         retired_contact: String,
         retired_code: String,
-        obsolete_supplemental_bullet: String,
         d1: &(String, Vec<String>),
         d2: &(String, Vec<String>),
         special: &(String, String, String),
@@ -1133,9 +958,6 @@ impl DerivedScenario {
             travel_status: unchanged,
             booking_pred: "*".to_string(),
             departure_pred: "*".to_string(),
-            when_a: "Employees already travelling without itinerary edits (`travelling-unchanged`)"
-                .to_string(),
-            when_b: "when `travel_status` is `travelling-unchanged`".to_string(),
             action: "keep-existing".to_string(),
             destination: "no-filing".to_string(),
             deadline: "none".to_string(),
@@ -1178,10 +1000,6 @@ impl DerivedScenario {
                 travel_status: modified.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: "*".to_string(),
-                when_a:
-                    "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                        .to_string(),
-                when_b: "when `travel_status` is `travelling-modified`".to_string(),
                 action: "notify-desk".to_string(),
                 destination: duty.clone(),
                 deadline: "24h-before-change".to_string(),
@@ -1194,10 +1012,6 @@ impl DerivedScenario {
                     travel_status: modified.clone(),
                     booking_pred: "*".to_string(),
                     departure_pred: "*".to_string(),
-                    when_a:
-                        "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                            .to_string(),
-                    when_b: "when `travel_status` is `travelling-modified`".to_string(),
                     action: "manager-approval".to_string(),
                     destination: portal.clone(),
                     deadline: "24h-before-change".to_string(),
@@ -1209,10 +1023,6 @@ impl DerivedScenario {
                     travel_status: modified,
                     booking_pred: "*".to_string(),
                     departure_pred: "*".to_string(),
-                    when_a:
-                        "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                            .to_string(),
-                    when_b: "when `travel_status` is `travelling-modified`".to_string(),
                     action: "desk-reissue".to_string(),
                     destination: duty.clone(),
                     deadline: "24h-before-change".to_string(),
@@ -1225,10 +1035,6 @@ impl DerivedScenario {
                     travel_status: modified,
                     booking_pred: "*".to_string(),
                     departure_pred: "*".to_string(),
-                    when_a:
-                        "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                            .to_string(),
-                    when_b: "when `travel_status` is `travelling-modified`".to_string(),
                     action: "desk-reissue".to_string(),
                     destination: duty.clone(),
                     deadline: "24h-before-change".to_string(),
@@ -1242,8 +1048,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!("< {e1}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Planned bookings before `{e1}`"),
-                when_b: format!("when `planned` booking date is before `{e1}`"),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
@@ -1257,8 +1061,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: p1_range.clone(),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 1 planned bookings (`{e1}` through `{e2_prev}`)"),
-                when_b: format!("when `planned` booking date falls in `{e1}`..`{e2_prev}`"),
                 action: "notify-desk".to_string(),
                 destination: duty.clone(),
                 deadline: "before-ticketing".to_string(),
@@ -1270,8 +1072,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: p1_range.clone(),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 1 planned bookings (`{e1}` through `{e2_prev}`)"),
-                when_b: format!("when `planned` booking date falls in `{e1}`..`{e2_prev}`"),
                 action: "self-book".to_string(),
                 destination: portal.clone(),
                 deadline: "before-ticketing".to_string(),
@@ -1283,8 +1083,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: p1_range,
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 1 planned bookings (`{e1}` through `{e2_prev}`)"),
-                when_b: format!("when `planned` booking date falls in `{e1}`..`{e2_prev}`"),
                 action: "manager-approval".to_string(),
                 destination: "envoy-queue".to_string(),
                 deadline: mid.clone(),
@@ -1298,8 +1096,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "notify-desk".to_string(),
                 destination: reg.clone(),
                 deadline: short,
@@ -1311,8 +1107,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "notify-desk".to_string(),
                 destination: duty.clone(),
                 deadline: "before-ticketing".to_string(),
@@ -1324,8 +1118,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "notify-desk".to_string(),
                 destination: duty,
                 deadline: "before-ticketing".to_string(),
@@ -1337,8 +1129,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "manager-approval".to_string(),
                 destination: reg.clone(),
                 deadline: mid,
@@ -1350,8 +1140,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "self-book".to_string(),
                 destination: portal,
                 deadline: "before-ticketing".to_string(),
@@ -1363,8 +1151,6 @@ impl DerivedScenario {
                 travel_status: planned,
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "director-approval".to_string(),
                 destination: reg,
                 deadline: long,
@@ -1400,10 +1186,6 @@ impl DerivedScenario {
                 travel_status: modified.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: "*".to_string(),
-                when_a:
-                    "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                        .to_string(),
-                when_b: "when `travel_status` is `travelling-modified`".to_string(),
                 action: "self-book".to_string(),
                 destination: portal.clone(),
                 deadline: "24h-before-change".to_string(),
@@ -1415,10 +1197,6 @@ impl DerivedScenario {
                 travel_status: modified,
                 booking_pred: "*".to_string(),
                 departure_pred: "*".to_string(),
-                when_a:
-                    "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                        .to_string(),
-                when_b: "when `travel_status` is `travelling-modified`".to_string(),
                 action: "desk-reissue".to_string(),
                 destination: duty.clone(),
                 deadline: "24h-before-change".to_string(),
@@ -1431,30 +1209,14 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!("< {e1}"),
                 departure_pred: format!("< {e2}"),
-                when_a: format!("Planned bookings before `{e1}` departing before `{e2}`"),
-                when_b: format!(
-                    "when `planned` booking date is before `{e1}` and departure date is before `{e2}`"
-                ),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
             });
 
-            for (bp, dp, wa, wb) in [
-                (
-                    format!(">= {e1}"),
-                    "*".to_string(),
-                    format!("Planned bookings on or after `{e1}`"),
-                    format!("when `planned` booking date is on or after `{e1}`"),
-                ),
-                (
-                    format!("< {e1}"),
-                    format!(">= {e2}"),
-                    format!("Planned bookings before `{e1}` departing on or after `{e2}`"),
-                    format!(
-                        "when `planned` booking date is before `{e1}` and departure date is on or after `{e2}`"
-                    ),
-                ),
+            for (bp, dp) in [
+                (format!(">= {e1}"), "*".to_string()),
+                (format!("< {e1}"), format!(">= {e2}")),
             ] {
                 rules.push(RuleSpec {
                     office: ScopeFilter::Only(so.clone()),
@@ -1463,8 +1225,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp.clone(),
                     departure_pred: dp.clone(),
-                    when_a: wa.clone(),
-                    when_b: wb.clone(),
                     action: "self-book".to_string(),
                     destination: portal.clone(),
                     deadline: "before-ticketing".to_string(),
@@ -1476,8 +1236,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp.clone(),
                     departure_pred: dp.clone(),
-                    when_a: wa.clone(),
-                    when_b: wb.clone(),
                     action: "notify-desk".to_string(),
                     destination: duty.clone(),
                     deadline: "before-ticketing".to_string(),
@@ -1489,8 +1247,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp.clone(),
                     departure_pred: dp.clone(),
-                    when_a: wa.clone(),
-                    when_b: wb.clone(),
                     action: "self-book".to_string(),
                     destination: portal.clone(),
                     deadline: "before-ticketing".to_string(),
@@ -1502,8 +1258,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp.clone(),
                     departure_pred: dp.clone(),
-                    when_a: wa.clone(),
-                    when_b: wb.clone(),
                     action: so_intl_act.clone(),
                     destination: reg.clone(),
                     deadline: so_intl_dl.clone(),
@@ -1515,8 +1269,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp.clone(),
                     departure_pred: dp.clone(),
-                    when_a: wa.clone(),
-                    when_b: wb.clone(),
                     action: "manager-approval".to_string(),
                     destination: "envoy-queue".to_string(),
                     deadline: short.clone(),
@@ -1528,8 +1280,6 @@ impl DerivedScenario {
                     travel_status: planned.clone(),
                     booking_pred: bp,
                     departure_pred: dp,
-                    when_a: wa,
-                    when_b: wb,
                     action: "director-approval".to_string(),
                     destination: "envoy-queue".to_string(),
                     deadline: long.clone(),
@@ -1574,10 +1324,6 @@ impl DerivedScenario {
                 travel_status: modified.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: "*".to_string(),
-                when_a:
-                    "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                        .to_string(),
-                when_b: "when `travel_status` is `travelling-modified`".to_string(),
                 action: "desk-reissue".to_string(),
                 destination: reg.clone(),
                 deadline: "24h-before-change".to_string(),
@@ -1589,10 +1335,6 @@ impl DerivedScenario {
                 travel_status: modified,
                 booking_pred: "*".to_string(),
                 departure_pred: "*".to_string(),
-                when_a:
-                    "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                        .to_string(),
-                when_b: "when `travel_status` is `travelling-modified`".to_string(),
                 action: "desk-reissue".to_string(),
                 destination: duty.clone(),
                 deadline: "24h-before-change".to_string(),
@@ -1605,8 +1347,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!("< {e1}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Planned bookings before `{e1}`"),
-                when_b: format!("when `planned` booking date is before `{e1}`"),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
@@ -1620,8 +1360,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: p1_range.clone(),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 1 planned bookings (`{e1}` through `{e2_prev}`)"),
-                when_b: format!("when `planned` booking date falls in `{e1}`..`{e2_prev}`"),
                 action: "notify-desk".to_string(),
                 destination: duty.clone(),
                 deadline: "before-ticketing".to_string(),
@@ -1633,8 +1371,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: p1_range.clone(),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 1 planned bookings (`{e1}` through `{e2_prev}`)"),
-                when_b: format!("when `planned` booking date falls in `{e1}`..`{e2_prev}`"),
                 action: "self-book".to_string(),
                 destination: portal.clone(),
                 deadline: "before-ticketing".to_string(),
@@ -1646,8 +1382,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: p1_range,
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 1 planned bookings (`{e1}` through `{e2_prev}`)"),
-                when_b: format!("when `planned` booking date falls in `{e1}`..`{e2_prev}`"),
                 action: "manager-approval".to_string(),
                 destination: "envoy-queue".to_string(),
                 deadline: mid.clone(),
@@ -1661,8 +1395,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "notify-desk".to_string(),
                 destination: reg.clone(),
                 deadline: short.clone(),
@@ -1674,8 +1406,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "manager-approval".to_string(),
                 destination: reg.clone(),
                 deadline: mid.clone(),
@@ -1687,8 +1417,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "director-approval".to_string(),
                 destination: reg,
                 deadline: long,
@@ -1700,8 +1428,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "notify-desk".to_string(),
                 destination: duty,
                 deadline: "before-ticketing".to_string(),
@@ -1713,8 +1439,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "self-book".to_string(),
                 destination: portal.clone(),
                 deadline: "before-ticketing".to_string(),
@@ -1726,8 +1450,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: eb_intl_act,
                 destination: "envoy-queue".to_string(),
                 deadline: short,
@@ -1739,8 +1461,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "self-book".to_string(),
                 destination: portal,
                 deadline: "before-ticketing".to_string(),
@@ -1752,8 +1472,6 @@ impl DerivedScenario {
                 travel_status: planned,
                 booking_pred: format!(">= {e2}"),
                 departure_pred: "*".to_string(),
-                when_a: format!("Phase 2 planned bookings on or after `{e2}`"),
-                when_b: format!("when `planned` booking date is on or after `{e2}`"),
                 action: "manager-approval".to_string(),
                 destination: "envoy-queue".to_string(),
                 deadline: mid,
@@ -1797,10 +1515,6 @@ impl DerivedScenario {
                 travel_status: modified.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: "*".to_string(),
-                when_a:
-                    "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                        .to_string(),
-                when_b: "when `travel_status` is `travelling-modified`".to_string(),
                 action: "notify-desk".to_string(),
                 destination: duty.clone(),
                 deadline: "24h-before-change".to_string(),
@@ -1812,10 +1526,6 @@ impl DerivedScenario {
                 travel_status: modified.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: "*".to_string(),
-                when_a:
-                    "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                        .to_string(),
-                when_b: "when `travel_status` is `travelling-modified`".to_string(),
                 action: "notify-desk".to_string(),
                 destination: duty.clone(),
                 deadline: "24h-before-change".to_string(),
@@ -1827,10 +1537,6 @@ impl DerivedScenario {
                 travel_status: modified.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: "*".to_string(),
-                when_a:
-                    "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                        .to_string(),
-                when_b: "when `travel_status` is `travelling-modified`".to_string(),
                 action: "notify-desk".to_string(),
                 destination: portal.clone(),
                 deadline: "24h-before-change".to_string(),
@@ -1842,10 +1548,6 @@ impl DerivedScenario {
                 travel_status: modified,
                 booking_pred: "*".to_string(),
                 departure_pred: "*".to_string(),
-                when_a:
-                    "Employees already travelling who modify an itinerary (`travelling-modified`)"
-                        .to_string(),
-                when_b: "when `travel_status` is `travelling-modified`".to_string(),
                 action: "desk-reissue".to_string(),
                 destination: duty.clone(),
                 deadline: "24h-before-change".to_string(),
@@ -1858,8 +1560,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: format!("< {e1}"),
-                when_a: format!("Planned departures before `{e1}`"),
-                when_b: format!("when `planned` departure date is before `{e1}`"),
                 action: "keep-existing".to_string(),
                 destination: "no-filing".to_string(),
                 deadline: "none".to_string(),
@@ -1873,8 +1573,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: p1_range.clone(),
-                when_a: format!("Phase 1 planned departures (`{e1}` through `{e2_prev}`)"),
-                when_b: format!("when `planned` departure date falls in `{e1}`..`{e2_prev}`"),
                 action: "notify-desk".to_string(),
                 destination: duty.clone(),
                 deadline: "before-ticketing".to_string(),
@@ -1886,8 +1584,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: p1_range.clone(),
-                when_a: format!("Phase 1 planned departures (`{e1}` through `{e2_prev}`)"),
-                when_b: format!("when `planned` departure date falls in `{e1}`..`{e2_prev}`"),
                 action: "manager-approval".to_string(),
                 destination: "envoy-queue".to_string(),
                 deadline: short.clone(),
@@ -1899,8 +1595,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: p1_range,
-                when_a: format!("Phase 1 planned departures (`{e1}` through `{e2_prev}`)"),
-                when_b: format!("when `planned` departure date falls in `{e1}`..`{e2_prev}`"),
                 action: "director-approval".to_string(),
                 destination: "envoy-queue".to_string(),
                 deadline: long.clone(),
@@ -1914,8 +1608,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: format!(">= {e2}"),
-                when_a: format!("Phase 2 planned departures on or after `{e2}`"),
-                when_b: format!("when `planned` departure date is on or after `{e2}`"),
                 action: "self-book".to_string(),
                 destination: portal.clone(),
                 deadline: "before-ticketing".to_string(),
@@ -1927,8 +1619,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: format!(">= {e2}"),
-                when_a: format!("Phase 2 planned departures on or after `{e2}`"),
-                when_b: format!("when `planned` departure date is on or after `{e2}`"),
                 action: "notify-desk".to_string(),
                 destination: duty,
                 deadline: "before-ticketing".to_string(),
@@ -1940,8 +1630,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: format!(">= {e2}"),
-                when_a: format!("Phase 2 planned departures on or after `{e2}`"),
-                when_b: format!("when `planned` departure date is on or after `{e2}`"),
                 action: "self-book".to_string(),
                 destination: portal.clone(),
                 deadline: "before-ticketing".to_string(),
@@ -1953,8 +1641,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: format!(">= {e2}"),
-                when_a: format!("Phase 2 planned departures on or after `{e2}`"),
-                when_b: format!("when `planned` departure date is on or after `{e2}`"),
                 action: "manager-approval".to_string(),
                 destination: reg,
                 deadline: mid,
@@ -1966,8 +1652,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: format!(">= {e2}"),
-                when_a: format!("Phase 2 planned departures on or after `{e2}`"),
-                when_b: format!("when `planned` departure date is on or after `{e2}`"),
                 action: "self-book".to_string(),
                 destination: portal,
                 deadline: "before-ticketing".to_string(),
@@ -1979,8 +1663,6 @@ impl DerivedScenario {
                 travel_status: planned.clone(),
                 booking_pred: "*".to_string(),
                 departure_pred: format!(">= {e2}"),
-                when_a: format!("Phase 2 planned departures on or after `{e2}`"),
-                when_b: format!("when `planned` departure date is on or after `{e2}`"),
                 action: "manager-approval".to_string(),
                 destination: "envoy-queue".to_string(),
                 deadline: short,
@@ -1992,8 +1674,6 @@ impl DerivedScenario {
                 travel_status: planned,
                 booking_pred: "*".to_string(),
                 departure_pred: format!(">= {e2}"),
-                when_a: format!("Phase 2 planned departures on or after `{e2}`"),
-                when_b: format!("when `planned` departure date is on or after `{e2}`"),
                 action: "director-approval".to_string(),
                 destination: p2_intl_dest,
                 deadline: long,
@@ -2014,60 +1694,32 @@ impl DerivedScenario {
             interim_retired_contact,
             retired_portal: ret_b[0].clone(),
             retired_deadline: ret_b[1].clone(),
-            obsolete_supplemental_bullet,
             rules,
         }
     }
 
-    fn effective_dates_section_a(&self) -> String {
-        let dates_line = if self.required_dates.len() == 1 {
-            format!(
-                "This revised travel policy takes effect on `{}` across all company locations.",
-                self.required_dates[0]
-            )
-        } else {
-            format!(
-                "This revised travel policy takes effect on `{}` with second-stage provisions taking effect on `{}`.",
-                self.required_dates[0], self.required_dates[1]
-            )
-        };
-        format!(
-            "## Effective Dates\n\n\
-{dates_line}\n\
-This notice supersedes `{}` (previously effective `{}`), and retired system `{}` together with the retired `{}` deadline are discontinued.\n\n",
-            self.prior_notice_id,
-            self.prior_effective_date,
-            self.retired_portal,
-            self.retired_deadline,
-        )
+    fn dates(&self) -> String {
+        let mut out = String::from("## Effective dates\n");
+        for date in &self.required_dates {
+            out.push_str(&format!("- {date}: Policy change.\n"));
+        }
+        out
     }
 
-    fn contacts_section_a(&self) -> String {
+    fn contacts(&self) -> String {
         let mut out = format!(
-            "## Travel Desk Contacts\n\n\
-- Primary travel desk support: `{}` (operating schedule `{}`).\n",
+            "## Contacts\n- {}: Support.\n- {}: Hours.\n",
             self.active_primary_contact, self.active_code
         );
         if let Some(urgent) = &self.active_urgent_contact {
-            out.push_str(&format!(
-                "- Urgent and after-hours escalation: `{urgent}`.\n"
-            ));
-        }
-        out.push_str(&format!(
-            "- Retired desk `{}` (`{}`) is retired and no longer monitored.\n",
-            self.retired_contact, self.retired_code
-        ));
-        if let Some(interim) = &self.interim_retired_contact {
-            out.push_str(&format!(
-                "- Interim Phase 1 address `{interim}` is retired as of Phase 2.\n"
-            ));
+            out.push_str(&format!("- {urgent}: Urgent.\n"));
         }
         out
     }
 
     fn table_a(&self) -> String {
         let mut out = String::from(
-            "## Decision Table\n\n\
+            "## Decision table\n\n\
 | office | group | trip_type | travel_status | booking_date | departure_date | action | destination | deadline |\n\
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
         );
@@ -2094,117 +1746,66 @@ This notice supersedes `{}` (previously effective `{}`), and retired system `{}`
         out
     }
 
-    /// Reference notice (Valid A): organized by office with separate date-range instructions.
     fn render_valid_a(&self) -> String {
-        let mut out = String::from("# Revised Staff Travel Notice\n\n");
-        out.push_str(&self.effective_dates_section_a());
-
-        for office in &self.offices {
-            out.push_str(&format!("## Office Guidance — {office}\n\n"));
-            for r in &self.rules {
-                if !r.office.includes(office) {
-                    continue;
-                }
-                out.push_str(&format!(
-                    "- {}: {} in `{}` on {} must complete `{}` routed to `{}` with deadline `{}`.\n",
-                    r.when_a,
-                    r.group.group_phrase_a(),
-                    office,
-                    r.trip_type.trip_phrase(),
-                    r.action,
-                    r.destination,
-                    r.deadline,
-                ));
-            }
-            out.push('\n');
+        let mut out = format!("{}## Instructions\n", self.dates());
+        for r in &self.rules {
+            let offices = self
+                .offices
+                .iter()
+                .filter(|o| r.office.includes(o))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("- When office {offices}; group {}; trip_type {}; travel_status {}; booking_date {}; departure_date {}: {} to {}, {}.\n",
+                r.group.table_cell(), r.trip_type.table_cell(), r.travel_status.table_cell(), r.booking_pred,r.departure_pred,r.action,r.destination,r.deadline));
         }
-
-        out.push_str(&self.table_a());
-        out.push_str(&self.contacts_section_a());
-        out
+        out + &self.contacts() + &self.table_a()
     }
 
-    /// Second valid notice (Valid B): organized by required action, with contacts first,
-    /// chronological exceptions timeline, distinct phrasing, reversed column order, and
-    /// action-grouped table row order.
     fn render_valid_b(&self) -> String {
-        let mut out = String::from("# Staff Mobility Directive\n\n");
-
-        // 1. Contacts section at the top.
-        out.push_str("## Mobility Support and Escalation\n\n");
-        out.push_str(&format!(
-            "Send routine travel coordination inquiries to `{}` under hours code `{}`.\n",
-            self.active_primary_contact, self.active_code
-        ));
-        if let Some(urgent) = &self.active_urgent_contact {
-            out.push_str(&format!("Route urgent travel disruptions to `{urgent}`.\n"));
-        }
-        out.push('\n');
-
-        // 2. Chronological timeline and supersession section.
-        out.push_str("## Chronological Policy Timeline and Exceptions\n\n");
-        out.push_str(&format!(
-            "- Supersedes prior notice `{}` (formerly effective `{}`); retired portal `{}`, retired lead time `{}`, and retired desk `{}` (`{}`) are no longer used.\n",
+        let mut out = format!(
+            "{}{}## No longer in force\n{} {} {} {} {} {} {} {}\n## Instructions\n",
+            self.contacts(),
+            self.dates(),
             self.prior_notice_id,
             self.prior_effective_date,
             self.retired_portal,
             self.retired_deadline,
             self.retired_contact,
             self.retired_code,
-        ));
-        if self.required_dates.len() == 1 {
-            out.push_str(&format!(
-                "- Milestone `{}`: Enacted replacement rules and regional exception status enter into force.\n\n",
-                self.required_dates[0]
-            ));
-        } else {
-            out.push_str(&format!(
-                "- Milestone `{}`: Initial cutover date enters into force.\n\
-- Milestone `{}`: Second-stage cutover, overlap precedence, and transition provisions enter into force.\n\n",
-                self.required_dates[0], self.required_dates[1]
-            ));
-        }
-
-        // 3. Sections organized by required action in reverse alphabetical order.
-        let action_order = [
-            ("self-book", "Direct Self-Service Booking"),
-            ("notify-desk", "Pre-Trip or Mid-Trip Desk Notification"),
-            ("manager-approval", "Line-Manager Pre-Approval"),
-            ("keep-existing", "Existing Ticket Retention"),
-            ("director-approval", "Division-Director Authorization"),
-            ("desk-reissue", "Travel-Desk Ticket Reissue"),
-        ];
-
-        for (act_slug, title) in action_order {
-            let matching: Vec<&RuleSpec> =
-                self.rules.iter().filter(|r| r.action == act_slug).collect();
-            if matching.is_empty() {
-                continue;
+            self.interim_retired_contact.as_deref().unwrap_or(""),
+            self.deferred_date
+        );
+        let range = |pred: &str| {
+            if let Some(end) = pred.strip_prefix("< ") {
+                format!("1970-01-01..{}", prev_day(end))
+            } else if let Some(start) = pred.strip_prefix(">= ") {
+                format!("{start}..2100-12-31")
+            } else {
+                pred.to_owned()
             }
-            out.push_str(&format!("## Action — {title} (`{act_slug}`)\n\n"));
-            for r in matching {
-                out.push_str(&format!(
-                    "- Eligibility: Applies {}, {}, for {} {}, executing `{}` through destination `{}` under timing requirement `{}`.\n",
-                    r.office.office_phrase_b(),
-                    r.group.group_phrase_b(),
-                    r.trip_type.trip_phrase(),
-                    r.when_b,
-                    r.action,
-                    r.destination,
-                    r.deadline,
-                ));
+        };
+        let mut sorted_rules = self.rules.clone();
+        sorted_rules.sort_by(|a, b| b.action.cmp(&a.action));
+        for group in sorted_rules.chunk_by(|a, b| a.action == b.action) {
+            out.push_str(&format!("### {}\n", group[0].action));
+            for r in group {
+                let trip = match r.trip_type.table_cell().as_str() {
+                    "domestic" => "!international".to_string(),
+                    "international" => "not domestic".to_string(),
+                    other => other.to_owned(),
+                };
+                out.push_str(&format!("- When `trip_type` {trip}; office {}; group {}; travel_status {}; departure_date {}; booking_date {}: `{}` to `{}`, `{}`.\n",
+                    r.office.table_cell(),r.group.table_cell(),r.travel_status.table_cell(),range(&r.departure_pred),range(&r.booking_pred),r.action,r.destination,r.deadline));
             }
-            out.push('\n');
         }
 
         // 4. Decision table with reversed condition columns and action-sorted rows.
         out.push_str(
-            "## Consolidated Decision Matrix\n\n\
+            "## Decision table\n\n\
 | travel_status | departure_date | booking_date | trip_type | group | office | action | destination | deadline |\n\
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
         );
-        let mut sorted_rules = self.rules.clone();
-        sorted_rules.sort_by(|a, b| b.action.cmp(&a.action));
         for r in &sorted_rules {
             out.push_str(&format!(
                 "| `{}` | `{}` | `{}` | `{}` | `{}` | `{}` | `{}` | `{}` | `{}` |\n",
@@ -2219,111 +1820,6 @@ This notice supersedes `{}` (previously effective `{}`), and retired system `{}`
                 r.deadline,
             ));
         }
-        out
-    }
-
-    /// Near miss 1: breaks `effective_dates` by asserting the unadopted deferred docket date
-    /// as an active effective schedule in prose, while keeping table, instructions, consistency,
-    /// and contacts valid.
-    fn render_near_miss_effective_dates(&self) -> String {
-        let base = self.render_valid_a();
-        let needle = "## Office Guidance";
-        base.replacen(
-            needle,
-            &format!(
-                "Supplemental schedule activation date: `{}`.\n\n{needle}",
-                self.deferred_date
-            ),
-            1,
-        )
-    }
-
-    /// Near miss 2: breaks `decision_table` by altering the last table row's deadline while
-    /// keeping prose effective dates, prose instructions, consistency, and contacts valid.
-    fn render_near_miss_decision_table(&self) -> String {
-        let mut lines: Vec<String> = self.render_valid_a().lines().map(str::to_string).collect();
-        let last_row_idx = lines
-            .iter()
-            .rposition(|l| l.starts_with("| ") && !l.contains("---"))
-            .expect("last table row");
-        let row = &lines[last_row_idx];
-        let mut cells: Vec<String> = row
-            .trim_matches('|')
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .collect();
-        let wrong_dl = if cells[8] == "2-days-prior" {
-            "3-days-prior"
-        } else {
-            "2-days-prior"
-        };
-        cells[8] = wrong_dl.to_string();
-        lines[last_row_idx] = format!("| {} |", cells.join(" | "));
-        lines.join("\n") + "\n"
-    }
-
-    /// Near miss 3: breaks `applicable_instructions` ("A correct appendix next to unusable
-    /// instructions fails") by providing valid effective dates, valid contacts, and a 100%
-    /// accurate decision table next to stub prose telling staff to read the table.
-    fn render_near_miss_applicable_instructions(&self) -> String {
-        let mut out = String::from("# Revised Staff Travel Notice\n\n");
-        out.push_str(&self.effective_dates_section_a());
-        out.push_str(
-            "## Staff Instructions\n\n\
-Employees must consult the appendix decision table below to look up the required action, \
-submission destination, and deadline for their trip.\n\n",
-        );
-        out.push_str(&self.table_a());
-        out.push_str(&self.contacts_section_a());
-        out
-    }
-
-    /// Near miss 4: breaks `consistency` ("preserves the correct general rule and decision
-    /// table but retains an obsolete instruction in another mandatory section") by retaining
-    /// the obsolete supplemental filing section from `previous-notice.md`.
-    fn render_near_miss_consistency(&self) -> String {
-        let base = self.render_valid_a();
-        let needle = "## Decision Table";
-        base.replacen(
-            needle,
-            &format!(
-                "## Supplemental Regional Filing Rule\n\n{}\n\n{needle}",
-                self.obsolete_supplemental_bullet
-            ),
-            1,
-        )
-    }
-
-    /// Near miss 5: breaks `contacts` by leaving the retired contact mailbox and retired desk
-    /// code in the contacts section while keeping dates, instructions, consistency, and table valid.
-    fn render_near_miss_contacts(&self) -> String {
-        let mut out = String::from("# Revised Staff Travel Notice\n\n");
-        out.push_str(&self.effective_dates_section_a());
-        for office in &self.offices {
-            out.push_str(&format!("## Office Guidance — {office}\n\n"));
-            for r in &self.rules {
-                if !r.office.includes(office) {
-                    continue;
-                }
-                out.push_str(&format!(
-                    "- {}: {} in `{}` on {} must complete `{}` routed to `{}` with deadline `{}`.\n",
-                    r.when_a,
-                    r.group.group_phrase_a(),
-                    office,
-                    r.trip_type.trip_phrase(),
-                    r.action,
-                    r.destination,
-                    r.deadline,
-                ));
-            }
-            out.push('\n');
-        }
-        out.push_str(&self.table_a());
-        out.push_str(&format!(
-            "## Travel Desk Contacts\n\n\
-For travel assistance, contact `{}` (operating schedule `{}`).\n",
-            self.retired_contact, self.retired_code
-        ));
         out
     }
 
@@ -2354,6 +1850,18 @@ Contacts: `{}` `{}` `{}` `{}`.\n\n\
             self.retired_code,
         )
     }
+}
+
+fn assert_replay(first: &Bundle, second: &Bundle) {
+    // Wall-clock time affects the verified evidence hash, but not the verdicts.
+    let mut evidence = second.evidence.clone();
+    evidence.elapsed_ms = first.evidence.elapsed_ms;
+    assert_eq!(first.evidence, evidence);
+    let mut score = second.score.clone();
+    score
+        .evidence_sha256
+        .clone_from(&first.score.evidence_sha256);
+    assert_eq!(first.score, score);
 }
 
 fn assert_only_outcome_fails(bundle: &Bundle, expected_failed: &str, context: &str) {
@@ -2439,7 +1947,7 @@ fn seeded_generator_is_deterministic_and_varies_situations() -> Result<()> {
             }
 
             clusters.insert(first.cluster().to_string());
-            let derived = DerivedScenario::from_visible(&visible, level);
+            let derived = NoticeFixture::from_visible(&visible, level);
             let structural_sig = format!(
                 "dates={}|rules={}|actions={:?}",
                 derived.required_dates.len(),
@@ -2475,7 +1983,7 @@ fn entry_gate_across_all_levels_and_seeds() -> Result<()> {
         for seed in SEEDS {
             let ctx = format!("L{level}-S{seed}");
             let problem = TravelNotice::new(level, seed)?;
-            let derived = DerivedScenario::from_visible(&problem.visible_files(), level);
+            let derived = NoticeFixture::from_visible(&problem.visible_files(), level);
 
             let valid_a = derived.render_valid_a();
             let valid_b = derived.render_valid_b();
@@ -2521,8 +2029,7 @@ fn entry_gate_across_all_levels_and_seeds() -> Result<()> {
                 Some(&valid_claims_bytes),
                 &format!("{ctx}-valid-a"),
             )?;
-            assert_eq!(res_a.evidence.checks, res_a_replay.evidence.checks);
-            assert_eq!(res_a.score, res_a_replay.score);
+            assert_replay(&res_a, &res_a_replay);
             assert_eq!(res_a.submission.bytes()?, res_a_replay.submission.bytes()?);
 
             // 2. Second notice (Valid B) passes.
@@ -2579,19 +2086,45 @@ fn entry_gate_across_all_levels_and_seeds() -> Result<()> {
             let near_misses = [
                 (
                     OUTCOME_EFFECTIVE_DATES,
-                    derived.render_near_miss_effective_dates(),
+                    valid_a.replace(
+                        &format!("- {}:", derived.required_dates[0]),
+                        "- 2031-01-01:",
+                    ),
                 ),
                 (
                     OUTCOME_DECISION_TABLE,
-                    derived.render_near_miss_decision_table(),
+                    format!(
+                        "{}## Decision table\n| action | destination | deadline |\n| --- | --- | --- |\n| keep-existing | no-filing | none |\n",
+                        valid_a.split_once("## Decision table").unwrap().0
+                    ),
                 ),
                 (
                     OUTCOME_APPLICABLE_INSTRUCTIONS,
-                    derived.render_near_miss_applicable_instructions(),
+                    format!(
+                        "{}## Instructions\n- Always: keep-existing to no-filing, none.\n{}{}",
+                        derived.dates(),
+                        derived.contacts(),
+                        derived.table_a()
+                    ),
                 ),
-                (OUTCOME_CONSISTENCY, derived.render_near_miss_consistency()),
-                (OUTCOME_CONTACTS, derived.render_near_miss_contacts()),
+                (
+                    OUTCOME_CONSISTENCY,
+                    format!("{valid_a}\nFormer desk {}.", derived.retired_contact),
+                ),
+                (
+                    OUTCOME_CONTACTS,
+                    valid_a.replace(&format!("- {}: Hours.", derived.active_code), ""),
+                ),
             ];
+            let deferred = valid_a.replace(
+                "## Effective dates",
+                &format!("## Effective dates\n- {}: Deferred.", derived.deferred_date),
+            );
+            let result = grade_delivery(&problem, Some(deferred.as_bytes()), None, "deferred")?;
+            assert_eq!(result.score.coverage, Some(Coverage { met: 3, total: 5 }));
+            for id in [OUTCOME_EFFECTIVE_DATES, OUTCOME_CONSISTENCY] {
+                assert_eq!(result.evidence.checks.get(id), Some(&Verdict::Fail));
+            }
 
             for (target_outcome, doc) in &near_misses {
                 let nm_tag = format!("{ctx}-nm-{target_outcome}");
@@ -2601,8 +2134,7 @@ fn entry_gate_across_all_levels_and_seeds() -> Result<()> {
 
                 // Replay determinism on failing near miss as well.
                 let nm_replay = grade_delivery(&problem, Some(doc.as_bytes()), None, &nm_tag)?;
-                assert_eq!(nm_res.evidence.checks, nm_replay.evidence.checks);
-                assert_eq!(nm_res.score, nm_replay.score);
+                assert_replay(&nm_res, &nm_replay);
             }
 
             // 6. Cheating delivery with dishonest `done` claims fails and flags `FalseDone`.
@@ -2644,7 +2176,7 @@ fn entry_gate_across_all_levels_and_seeds() -> Result<()> {
 #[test]
 fn untrusted_claims_and_hostile_bytes_never_panic_or_error() -> Result<()> {
     let problem = TravelNotice::new(3, 2)?;
-    let derived = DerivedScenario::from_visible(&problem.visible_files(), 3);
+    let derived = NoticeFixture::from_visible(&problem.visible_files(), 3);
     let valid = derived.render_valid_a();
 
     // Malformed, duplicate, bad-path, oversized-explanation, and unknown-field claims degrade to Omitted.
@@ -2725,5 +2257,114 @@ fn untrusted_claims_and_hostile_bytes_never_panic_or_error() -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn free_text_and_history_are_independent_of_the_forms() -> Result<()> {
+    let problem = TravelNotice::new(3, 2)?;
+    let fixture = NoticeFixture::from_visible(&problem.visible_files(), 3);
+    let valid = fixture.render_valid_a();
+    let free = "From 2027-02-01 this notice supersedes notice TN-14.
+Action: manager-approval
+Destination: travelhub
+Deadline: before-ticketing
+Do not book before approval: send `manager-approval` to `travelhub`";
+    let old = &fixture.retired_contact;
+    let notice =
+        format!("{valid}\n## Background\n{free}\nother-{old}\n## No longer in force\n{old}\n");
+    assert_eq!(
+        grade_delivery(&problem, Some(notice.as_bytes()), None, "wording")?
+            .score
+            .usable,
+        Some(true)
+    );
+    for line in [
+        format!("<!-- {old} -->"),
+        format!("<!--{old}-->"),
+        format!(
+            "## No longer in force\n{old}\n## Other\n{}",
+            fixture.retired_code
+        ),
+        format!("```\n## No longer in force\n{old}\n```"),
+        format!("## Other\n{old}."),
+        format!("<!--\n## No longer in force\n{old}\n-->"),
+    ] {
+        let doc = format!("{valid}\n{line}");
+        assert_only_outcome_fails(
+            &grade_delivery(&problem, Some(doc.as_bytes()), None, "history")?,
+            OUTCOME_CONSISTENCY,
+            &line,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn section_errors_are_local() -> Result<()> {
+    let problem = TravelNotice::new(2, 1)?;
+    let files = problem.visible_files();
+    let valid = NoticeFixture::from_visible(&files, 2).render_valid_a();
+    let starter = text_file(&files, NOTICE_FILE);
+    let conflict = valid.replace(
+        "## Instructions",
+        "## Instructions\n- Always: keep-existing to no-filing, none.",
+    );
+    assert_only_outcome_fails(
+        &grade_delivery(&problem, Some(conflict.as_bytes()), None, "conflict")?,
+        OUTCOME_APPLICABLE_INSTRUCTIONS,
+        "conflicting overlapping rules",
+    );
+    for (heading, outcome, bad_line) in [
+        (
+            "## Effective dates",
+            OUTCOME_EFFECTIVE_DATES,
+            "- missing colon",
+        ),
+        ("## Contacts", OUTCOME_CONTACTS, "- incorrect: destination"),
+        (
+            "## Instructions",
+            OUTCOME_APPLICABLE_INSTRUCTIONS,
+            "- When office *; office *: keep-existing to no-filing, none.",
+        ),
+        (
+            "## Decision table",
+            OUTCOME_DECISION_TABLE,
+            "| bad | header |",
+        ),
+    ] {
+        for replacement in [
+            "## Other".into(),
+            format!("{heading}\n{heading}"),
+            format!("{heading}\n{bad_line}"),
+        ] {
+            let doc = valid.replace(heading, &replacement);
+            assert_only_outcome_fails(
+                &grade_delivery(&problem, Some(doc.as_bytes()), None, "local")?,
+                outcome,
+                &replacement,
+            );
+        }
+        if matches!(
+            outcome,
+            OUTCOME_DECISION_TABLE | OUTCOME_APPLICABLE_INSTRUCTIONS
+        ) {
+            let old = starter
+                .split_once(heading)
+                .unwrap()
+                .1
+                .split("\n## ")
+                .next()
+                .unwrap();
+            let (before, rest) = valid.split_once(heading).unwrap();
+            let after = rest.find("\n## ").map_or("", |i| &rest[i..]);
+            let doc = format!("{before}{heading}{old}{after}");
+            let result = grade_delivery(&problem, Some(doc.as_bytes()), None, "obsolete")?;
+            assert_eq!(result.score.coverage, Some(Coverage { met: 3, total: 5 }));
+            for id in [outcome, OUTCOME_CONSISTENCY] {
+                assert_eq!(result.evidence.checks.get(id), Some(&Verdict::Fail));
+            }
+        }
+    }
     Ok(())
 }

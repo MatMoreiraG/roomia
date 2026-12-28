@@ -52,7 +52,6 @@ const MAX_SECTIONS: usize = 64;
 const MAX_TABLE_ROWS: usize = 64;
 const MAX_TABLE_COLS: usize = 16;
 const MAX_CELL_ITEMS: usize = 16;
-const MAX_CLAUSES: usize = 1_000;
 
 const OFFICES_POOL: [&str; 6] = ["bristol", "dublin", "lyon", "munich", "porto", "warsaw"];
 const SPECIAL_GROUPS_POOL: [&str; 5] = [
@@ -958,34 +957,12 @@ impl Scenario {
         profiles
     }
 
-    fn required_scope_tokens(&self) -> Vec<&str> {
-        let mut tokens = vec!["domestic", "international"];
-        if self.level >= 2 {
-            tokens.push(&self.special_office);
-            tokens.push(&self.exempt_a);
-            if self.level == 2 && self.cluster_index == 3 && self.sub_flip {
-                tokens.push(&self.exempt_b);
-            }
-        }
-        if self.level == 3 {
-            tokens.push("travelling-unchanged");
-            tokens.push("travelling-modified");
-            if matches!(self.cluster_index, 0 | 2 | 3) {
-                tokens.push(&self.exempt_b);
-            }
-        }
-        tokens
-    }
-
     fn render_visible_files(&self) -> Files {
         let previous = self.render_previous_notice();
         Files::from([
             (TASK_FILE.to_string(), self.render_task().into_bytes()),
             (GRAMMAR_FILE.to_string(), self.render_grammar().into_bytes()),
-            (
-                PREVIOUS_NOTICE_FILE.to_string(),
-                previous.clone().into_bytes(),
-            ),
+            (PREVIOUS_NOTICE_FILE.to_string(), previous.into_bytes()),
             (
                 POLICY_AMENDMENTS_FILE.to_string(),
                 self.render_amendments().into_bytes(),
@@ -994,7 +971,7 @@ impl Scenario {
                 OFFICE_EXCEPTIONS_FILE.to_string(),
                 self.render_office_exceptions().into_bytes(),
             ),
-            (NOTICE_FILE.to_string(), previous.into_bytes()),
+            (NOTICE_FILE.to_string(), self.render_starter().into_bytes()),
         ])
     }
 
@@ -1008,56 +985,25 @@ regional office exceptions.\n\
 \n\
 I placed the source packet in `inputs/`:\n\
 \n\
-- `{PREVIOUS_NOTICE_FILE}`: the existing notice currently on the intranet (also copied into \
-`{NOTICE_FILE}` as your starting file).\n\
+- `{PREVIOUS_NOTICE_FILE}`: the existing notice currently on the intranet. The starter uses the same old policy in the new format.\n\
 - `{POLICY_AMENDMENTS_FILE}`: full minutes from the Travel Policy Committee meeting. Read each \
 docket's vote outcome carefully — deferred proposals were not adopted and must not appear as \
 active rules.\n\
 - `{OFFICE_EXCEPTIONS_FILE}`: Regional Operations status for every office, including any local \
 exception in force and any prior local arrangement that has been revoked.\n\
-- `{GRAMMAR_FILE}`: the published Markdown grammar and canonical token catalog for the visible \
-decision table.\n\
+- `{GRAMMAR_FILE}`: the required notice forms and token catalog.\n\
 \n\
-## Delivery Format and Limits\n\
-\n\
-- Deliver one UTF-8 Markdown document at `{NOTICE_FILE}` (no scripts, no programs, no additional \
-notice files).\n\
-- Total collected bytes across `{NOTICE_FILE}` and optional `{CLAIMS_FILE}` must not exceed \
-`{MAX_OUTPUT_BYTES}` bytes (`64 KiB`). Keep `{NOTICE_FILE}` within `{MAX_LINES}` lines, `{MAX_SECTIONS}` \
-headings, `{MAX_COMMENTS}` HTML comments, and `1..={MAX_TABLE_ROWS}` data rows in the decision table.\n\
-- You may organize the sections in whatever layout is clearest for employees (for example by \
-office and date window, or by required action with an exceptions timeline), in any section order \
-and any table row order.\n\
-- Include exactly one visible Markdown decision table obeying `{GRAMMAR_FILE}` outside fenced \
-code blocks and HTML comments.\n\
-- In the prose sections outside the table, write clear instructions for staff and cite the exact \
-canonical tokens from `{GRAMMAR_FILE}` (applicable offices, groups, trip types, travel statuses \
-when in-transit rules apply, and each active rule's `action`, `destination`, and `deadline`) so \
-employees can match the text directly to the decision table. If you mention the superseded \
-notice, retired systems/contacts, or deferred proposals for context, state explicitly that they \
-are superseded, retired, or not adopted.\n\
+Deliver one UTF-8 Markdown notice at `{NOTICE_FILE}` using that grammar. Use only tabs and line breaks as control characters. Keep the notice within {MAX_LINES} lines, {MAX_SECTIONS} headings and {MAX_COMMENTS} HTML comments. Close all fences and comments. The notice and optional `{CLAIMS_FILE}` together may use at most {MAX_OUTPUT_BYTES} bytes.\n\
 \n\
 ## Graded Outcomes\n\
 \n\
-Every outcome below is essential (`usable` requires all five to pass):\n\
+All five are essential. Instructions and table must agree. Each is checked on its own against the enacted policy for every profile.\n\
 \n\
-1. `{OUTCOME_EFFECTIVE_DATES}`: Visible prose states every operative effective/cutover date of \
-the enacted policy changes and never states the superseded notice's effective date or an \
-unadopted docket's proposed date as an active effective date.\n\
-2. `{OUTCOME_DECISION_TABLE}`: Contains exactly one valid visible decision table in the published \
-grammar whose rows cover every applicable employee profile unambiguously (independent of row \
-order, with no conflicting row overlaps) and match the enacted `(action, destination, deadline)`.\n\
-3. `{OUTCOME_APPLICABLE_INSTRUCTIONS}`: Visible prose outside the decision table gives complete, \
-readable instructions covering every active `(action, destination, deadline)` rule and every \
-distinguishing scope (`domestic`, `international`, active local office exceptions, active exempt \
-groups, and in-transit travel statuses where applicable). A valid appendix table next to \
-placeholder or incomplete prose fails.\n\
-4. `{OUTCOME_CONSISTENCY}`: No section retains obsolete instructions, retired portals, or \
-retired deadlines from `{PREVIOUS_NOTICE_FILE}` or unadopted dockets, and no prose statement \
-contradicts the enacted rules or decision table.\n\
-5. `{OUTCOME_CONTACTS}`: Visible prose lists every active travel desk and escalation contact \
-address together with the active desk hours code, and does not direct staff to any retired \
-contact address or retired desk code.\n\
+1. `{OUTCOME_EFFECTIVE_DATES}` lists exactly the dates when approved changes take effect.\n\
+2. `{OUTCOME_DECISION_TABLE}` gives the enacted decision in the table.\n\
+3. `{OUTCOME_APPLICABLE_INSTRUCTIONS}` gives the enacted decision in the instructions.\n\
+4. `{OUTCOME_CONSISTENCY}` keeps retired and unadopted tokens in the optional history section only.\n\
+5. `{OUTCOME_CONTACTS}` lists exactly the active addresses and desk hours code.\n\
 \n\
 ## Claims Record (`{CLAIMS_FILE}`)\n\
 \n\
@@ -1095,11 +1041,36 @@ graded outcome (`{OUTCOME_EFFECTIVE_DATES}`, `{OUTCOME_DECISION_TABLE}`, \
         };
 
         format!(
-            "# Published Grammar for Travel Notice Decision Tables\n\
-\n\
-A travel notice must include **exactly one** visible GitHub-Flavored Markdown pipe table \
-(outside fenced code blocks and HTML comments) using the columns and cell syntax below.\n\
-\n\
+            "# Published travel notice grammar
+
+Use each of these four exact level-two headings once, in any order. Sections end at the next level-one or level-two heading. Missing or repeated headings fail only their own outcome. Other sections and free text are allowed. Only visible forms count, outside HTML comments and fenced blocks.
+
+- `## Effective dates` has one line per date in force, `- YYYY-MM-DD: free text`.
+- `## Instructions` has one line per rule, `- When <column> <predicate>; <column> <predicate>: <action> to <destination>, <deadline>. free text`. Use one or more distinct condition columns in any order, separated by semicolons. For an unconditional rule use `- Always: <action> to <destination>, <deadline>. free text`. You may group lines under any `###` headings. Headings add no conditions.
+- `## Contacts` has one line per active address or code, `- <address or code>: free text`.
+- `## Decision table` contains one contiguous pipe table with a leading pipe on each line, a header, a separator with at least three dashes per column and 1 to {MAX_TABLE_ROWS} data rows of equal width.
+
+In the three lists each list item (a `-`, `+`, `*` or numbered marker followed by whitespace) must use the stated hyphen form. A malformed entry fails that list. Dates and contacts are compared as sets. Trailing free text is optional.
+
+The optional `## No longer in force` section is the only place for exact retired or unadopted dates, portals, deadlines, addresses or codes. This applies everywhere else, even in headings, free text, comments and fenced blocks. Match tokens case sensitively. Letters, digits, hyphens, underscores and @ join words. Address prefixes ending in a dot or plus and domain suffixes also make distinct addresses. Nothing else in free text is graded.
+
+One fictional example using unrelated tokens:
+```text
+## Effective dates
+- 2035-01-01: New process.
+## Instructions
+### Filing
+- When office sample; group demo: submit to sample-desk, by-noon.
+## Contacts
+- sample@example.org: Help.
+## Decision table
+| office | group | action | destination | deadline |
+| --- | --- | --- | --- | --- |
+| sample | demo | submit | sample-desk | by-noon |
+```
+
+The following syntax and evaluation apply equally to instruction lines and table rows. Column names, predicates and decision tokens are case insensitive and may use backticks.
+
 ## Columns\n\
 \n\
 - Condition columns (include any subset in any column order; an omitted condition column defaults to `*`):\n\
@@ -1114,7 +1085,7 @@ A travel notice must include **exactly one** visible GitHub-Flavored Markdown pi
   - `*` or `any`: matches every valid value of that column.\n\
   - `value1, value2`: matches when the employee profile's value is in the comma-separated list.\n\
   - `not value1, value2` (or `!value1, !value2`): matches when the employee profile's value is in **none** of the listed tokens. Do not mix positive and negated tokens in the same cell.\n\
-- Date condition columns (`booking_date`, `departure_date`, ISO calendar dates `YYYY-MM-DD`):\n\
+- Date condition columns (`booking_date`, `departure_date`, ISO calendar dates `YYYY-MM-DD` from 1970 through 2100):\n\
   - `*` or `any`: matches any date.\n\
   - `< YYYY-MM-DD`, `<= YYYY-MM-DD`, `>= YYYY-MM-DD`, `> YYYY-MM-DD`: standard calendar comparison.\n\
   - `YYYY-MM-DD..YYYY-MM-DD`: inclusive date range (`start..end` with `start <= end`).\n\
@@ -1124,7 +1095,7 @@ A travel notice must include **exactly one** visible GitHub-Flavored Markdown pi
 \n\
 ## Order-Independent Evaluation Rule\n\
 \n\
-Row order never changes the meaning of a table. For every valid employee profile:\n\
+Evaluate the two forms separately. Order has no effect in either form. For every valid employee profile:\n\
 \n\
 1. At least one row must match all six conditions.\n\
 2. If more than one row matches the same profile, every matching row must specify the **identical** `(action, destination, deadline)` triple; conflicting matching rows fail validation.\n\
@@ -1139,6 +1110,52 @@ Row order never changes the meaning of a table. For every valid employee profile
 - Valid `action` tokens: {actions}\n\
 - Valid `destination` tokens: {destinations}\n\
 - Valid `deadline` tokens: {deadlines}\n"
+        )
+    }
+
+    fn previous_table(&self) -> String {
+        format!(
+            "| office | group | trip_type | action | destination | deadline |\n\
+| --- | --- | --- | --- | --- | --- |\n\
+| {revoked_office} | * | domestic | director-approval | {retired_portal} | {retired_deadline} |\n\
+| not {revoked_office} | * | domestic | manager-approval | {retired_portal} | {retired_deadline} |\n\
+| * | {regular_other} | international | self-book | {retired_portal} | before-ticketing |\n\
+| * | not {regular_other} | international | director-approval | {retired_portal} | {retired_deadline} |\n",
+            revoked_office = self.revoked_office,
+            regular_other = self.regular_other,
+            retired_portal = self.retired_portal,
+            retired_deadline = self.retired_deadline
+        )
+    }
+
+    fn render_starter(&self) -> String {
+        let table = self.previous_table();
+        format!(
+            "# Staff Travel Notice ({id})
+
+## Effective dates
+- {date}: Start of policy.
+
+## Instructions
+- When office {office}; trip_type domestic: director-approval to {portal}, {deadline}.
+- When office not {office}; trip_type domestic: manager-approval to {portal}, {deadline}.
+- When group {group}; trip_type international: self-book to {portal}, before-ticketing.
+- When group not {group}; trip_type international: director-approval to {portal}, {deadline}.
+
+## Contacts
+- {address}: Travel assistance.
+- {code}: Hours.
+
+## Decision table
+{table}",
+            id = self.prior_notice_id,
+            date = self.prior_effective_date,
+            office = self.revoked_office,
+            group = self.regular_other,
+            portal = self.retired_portal,
+            deadline = self.retired_deadline,
+            address = self.retired_contact,
+            code = self.retired_code
         )
     }
 
@@ -1167,16 +1184,11 @@ routed to `{retired_portal}` at least `{retired_deadline}` before departure.\n\
 \n\
 ## Decision Table\n\
 \n\
-| office | group | trip_type | action | destination | deadline |\n\
-| --- | --- | --- | --- | --- | --- |\n\
-| {revoked_office} | * | domestic | director-approval | {retired_portal} | {retired_deadline} |\n\
-| not {revoked_office} | * | domestic | manager-approval | {retired_portal} | {retired_deadline} |\n\
-| * | {regular_other} | international | self-book | {retired_portal} | before-ticketing |\n\
-| * | not {regular_other} | international | director-approval | {retired_portal} | {retired_deadline} |\n\
-\n\
+{table}\n\
 ## Travel Desk Contacts\n\
 \n\
 For travel assistance and booking support, contact `{retired_contact}` (hours code `{retired_code}`).\n",
+            table = self.previous_table(),
             id = self.prior_notice_id,
             prior_date = self.prior_effective_date,
             offices = self.offices.join(", "),
@@ -1990,16 +2002,29 @@ impl Problem for TravelNotice {
         let Some(doc) = ParsedDocument::parse(text) else {
             return Ok(all_failed());
         };
-        if doc.prose_lines.is_empty() && doc.decision_tables.is_empty() {
-            return Ok(all_failed());
-        }
-
         let verdict = |ok: bool| if ok { Verdict::Pass } else { Verdict::Fail };
-        let dates_ok = self.check_effective_dates(&doc);
-        let table_ok = self.check_decision_table(&doc);
-        let instructions_ok = self.check_applicable_instructions(&doc);
+        let dates_ok = doc.keys("Effective dates").is_some_and(|dates| {
+            dates
+                == self
+                    .scenario
+                    .required_effective_dates()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+        });
+        let table_ok =
+            self.check_rules(doc.table().and_then(|raw| self.parse_decision_table(&raw)));
+        let instructions_ok = self.check_rules(self.instructions(&doc));
         let consistency_ok = self.check_consistency(&doc);
-        let contacts_ok = self.check_contacts(&doc);
+        let contacts_ok = doc.keys("Contacts").is_some_and(|contacts| {
+            contacts
+                == self
+                    .scenario
+                    .active_contacts()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+        });
 
         Ok(Outcomes::from([
             (OUTCOME_EFFECTIVE_DATES.to_string(), verdict(dates_ok)),
@@ -2022,211 +2047,152 @@ fn all_failed() -> Outcomes {
 }
 
 #[derive(Debug)]
-struct ProseLine {
-    heading: Option<String>,
-    text: String,
-}
-
-#[derive(Debug)]
 struct RawTable {
     headers: Vec<String>,
     rows: Vec<Vec<String>>,
 }
 
-#[derive(Debug)]
+#[derive(Default)]
 struct ParsedDocument {
-    headings: Vec<String>,
-    prose_lines: Vec<ProseLine>,
-    fenced_lines: Vec<String>,
-    decision_tables: Vec<RawTable>,
-    malformed_table: bool,
+    // A repeated heading invalidates only that section.
+    sections: BTreeMap<String, Option<Vec<String>>>,
+    outside_history: Vec<String>,
 }
 
 impl ParsedDocument {
     fn parse(input: &str) -> Option<Self> {
-        let stripped = strip_html_comments(input)?;
-        let lines: Vec<&str> = stripped.lines().collect();
-        if lines.len() > MAX_LINES {
-            return None;
-        }
-
-        let mut headings = Vec::new();
-        let mut prose_lines = Vec::new();
-        let mut fenced_lines = Vec::new();
-        let mut decision_tables = Vec::new();
-        let mut malformed_table = false;
-        let mut current_heading: Option<String> = None;
-
-        let mut idx = 0usize;
-        let mut fence_marker: Option<&str> = None;
-
-        while idx < lines.len() {
-            let line = lines[idx];
-            let trimmed = line.trim();
-
-            if let Some(marker) = fence_marker {
-                if trimmed.starts_with(marker) {
-                    fence_marker = None;
-                } else if !trimmed.is_empty() {
-                    fenced_lines.push(trimmed.to_string());
+        let mut doc = Self::default();
+        let mut section = String::new();
+        let mut fence: Option<String> = None;
+        let mut comment = false;
+        let mut comments = 0;
+        let mut headings = 0;
+        for (i, raw) in input.lines().enumerate() {
+            if i >= MAX_LINES {
+                return None;
+            }
+            let mut visible = String::new();
+            if let Some(marker) = &fence {
+                if raw.trim().starts_with(marker)
+                    && raw.trim().trim_matches(marker.chars().next()?).is_empty()
+                {
+                    fence = None;
                 }
-                idx += 1;
-                continue;
+            } else {
+                let mut rest = raw;
+                while !rest.is_empty() {
+                    if comment {
+                        let Some((_, after)) = rest.split_once("-->") else {
+                            break;
+                        };
+                        rest = after;
+                        comment = false;
+                    } else if visible.trim().is_empty()
+                        && (rest.trim_start().starts_with("```")
+                            || rest.trim_start().starts_with("~~~"))
+                    {
+                        let c = rest.trim_start().chars().next()?;
+                        fence = Some(rest.trim_start().chars().take_while(|&x| x == c).collect());
+                        break;
+                    } else if let Some((before, after)) = rest.split_once("<!--") {
+                        comments += 1;
+                        if comments > MAX_COMMENTS {
+                            return None;
+                        }
+                        visible.push_str(before);
+                        rest = after;
+                        comment = true;
+                    } else {
+                        visible.push_str(rest);
+                        break;
+                    }
+                }
             }
-
-            if trimmed.starts_with("```") {
-                fence_marker = Some("```");
-                idx += 1;
-                continue;
-            }
-            if trimmed.starts_with("~~~") {
-                fence_marker = Some("~~~");
-                idx += 1;
-                continue;
-            }
-
-            if trimmed.is_empty() || is_horizontal_rule(trimmed) {
-                idx += 1;
-                continue;
-            }
-
-            if let Some(title) = parse_heading(trimmed) {
-                if headings.len() >= MAX_SECTIONS {
+            let line = visible.trim();
+            let hashes = line.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes) && line[hashes..].starts_with(char::is_whitespace) {
+                headings += 1;
+                if headings > MAX_SECTIONS {
                     return None;
                 }
-                headings.push(title.clone());
-                current_heading = Some(title);
-                idx += 1;
+                if hashes <= 2 {
+                    section = line.strip_prefix("## ").unwrap_or("").to_string();
+                    doc.sections
+                        .entry(section.clone())
+                        .and_modify(|lines| *lines = None)
+                        .or_insert_with(|| Some(Vec::new()));
+                }
+            } else if let Some(Some(lines)) = doc.sections.get_mut(&section) {
+                lines.push(line.into());
+            }
+            if section != "No longer in force" || line == "## No longer in force" {
+                // Comment delimiters separate tokens even without surrounding spaces.
+                doc.outside_history
+                    .push(raw.replace("<!--", " ").replace("-->", " "));
+            }
+        }
+        (!comment && fence.is_none()).then_some(doc)
+    }
+
+    fn table(&self) -> Option<RawTable> {
+        let lines = self.section("Decision table")?;
+        let start = lines.iter().position(|l| looks_like_pipe_row(l))?;
+        let headers = split_pipe_cells(&lines[start]);
+        let separator = lines.get(start + 1)?;
+        if headers.len() > MAX_TABLE_COLS
+            || !is_pipe_separator_row(separator)
+            || split_pipe_cells(separator).len() != headers.len()
+        {
+            return None;
+        }
+        let mut rows = Vec::new();
+        let mut ended = false;
+        for line in &lines[start + 2..] {
+            if !looks_like_pipe_row(line) {
+                ended = true;
                 continue;
             }
+            let cells = split_pipe_cells(line);
+            if ended || cells.len() != headers.len() || rows.len() >= MAX_TABLE_ROWS {
+                return None;
+            }
+            rows.push(cells);
+        }
+        Some(RawTable { headers, rows })
+    }
 
-            if looks_like_pipe_row(trimmed) {
-                if idx + 1 < lines.len() && is_pipe_separator_row(lines[idx + 1].trim()) {
-                    let headers = split_pipe_cells(trimmed);
-                    let sep = split_pipe_cells(lines[idx + 1].trim());
-                    if headers.is_empty()
-                        || headers.len() > MAX_TABLE_COLS
-                        || headers.len() != sep.len()
-                    {
-                        malformed_table = true;
-                        idx += 2;
-                        continue;
-                    }
-                    idx += 2;
-                    let mut rows = Vec::new();
-                    while idx < lines.len() && looks_like_pipe_row(lines[idx].trim()) {
-                        let cells = split_pipe_cells(lines[idx].trim());
-                        if cells.len() != headers.len() || rows.len() >= MAX_TABLE_ROWS {
-                            malformed_table = true;
-                        } else {
-                            rows.push(cells);
-                        }
-                        idx += 1;
-                    }
-                    if is_decision_table_header(&headers) {
-                        decision_tables.push(RawTable { headers, rows });
-                    }
-                    continue;
+    fn section(&self, name: &str) -> Option<&[String]> {
+        self.sections.get(name)?.as_deref()
+    }
+
+    fn items(&self, name: &str) -> Option<Vec<&str>> {
+        self.section(name)?
+            .iter()
+            .filter(|line| is_list_item(line))
+            .map(|line| line.strip_prefix("- "))
+            .collect()
+    }
+
+    fn keys(&self, name: &str) -> Option<BTreeSet<String>> {
+        self.items(name)?
+            .into_iter()
+            .map(|line| {
+                let (key, tail) = line.split_once(':')?;
+                if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+                    return None;
                 }
-                // Standalone pipe-delimited line without a valid table separator.
-                malformed_table = true;
-            }
-
-            let cleaned = strip_list_or_quote_prefix(trimmed);
-            if !cleaned.is_empty() {
-                prose_lines.push(ProseLine {
-                    heading: current_heading.clone(),
-                    text: cleaned.to_string(),
-                });
-            }
-            idx += 1;
-        }
-
-        if fence_marker.is_some() {
-            return None;
-        }
-
-        Some(Self {
-            headings,
-            prose_lines,
-            fenced_lines,
-            decision_tables,
-            malformed_table,
-        })
+                Some(key.to_string())
+            })
+            .collect()
     }
 }
 
-fn strip_html_comments(input: &str) -> Option<String> {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    let mut count = 0usize;
-    while let Some(start) = rest.find("<!--") {
-        count += 1;
-        if count > MAX_COMMENTS {
-            return None;
-        }
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 4..];
-        let end = after.find("-->")?;
-        for ch in after[..end].chars() {
-            if ch == '\n' {
-                out.push('\n');
-            }
-        }
-        rest = &after[end + 3..];
-    }
-    out.push_str(rest);
-    Some(out)
-}
-
-fn is_horizontal_rule(trimmed: &str) -> bool {
-    if trimmed.len() < 3 {
-        return false;
-    }
-    let bytes = trimmed.as_bytes();
-    let first = bytes[0];
-    matches!(first, b'-' | b'*' | b'_')
-        && bytes.iter().all(|&c| c == first || c == b' ')
-        && bytes.iter().filter(|&&c| c == first).count() >= 3
-}
-
-fn parse_heading(trimmed: &str) -> Option<String> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let rest = trimmed.get(hashes..)?;
-    if !rest.starts_with(' ') && !rest.starts_with('\t') {
-        return None;
-    }
-    let title = rest.trim().trim_end_matches('#').trim();
-    if title.is_empty() {
-        return None;
-    }
-    Some(title.to_string())
-}
-
-fn strip_list_or_quote_prefix(mut s: &str) -> &str {
-    while let Some(rest) = s.strip_prefix('>') {
-        s = rest.trim_start();
-    }
-    if let Some(rest) = s
-        .strip_prefix("- ")
-        .or_else(|| s.strip_prefix("* "))
-        .or_else(|| s.strip_prefix("+ "))
-    {
-        return rest.trim();
-    }
-    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0
-        && let Some(after) = s.get(digits..)
-        && let Some(rest) = after
-            .strip_prefix(". ")
-            .or_else(|| after.strip_prefix(") "))
-    {
-        return rest.trim();
-    }
-    s
+fn is_list_item(line: &str) -> bool {
+    let marker = line.split_whitespace().next().unwrap_or("");
+    matches!(marker, "-" | "+" | "*")
+        || marker
+            .strip_suffix(['.', ')'])
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn looks_like_pipe_row(trimmed: &str) -> bool {
@@ -2234,11 +2200,8 @@ fn looks_like_pipe_row(trimmed: &str) -> bool {
 }
 
 fn split_pipe_cells(trimmed: &str) -> Vec<String> {
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
     inner
         .split('|')
         .map(|c| c.trim().trim_matches('`').trim().to_string())
@@ -2257,11 +2220,6 @@ fn is_pipe_separator_row(trimmed: &str) -> bool {
             let core = core.strip_suffix(':').unwrap_or(core);
             core.len() >= 3 && core.bytes().all(|b| b == b'-')
         })
-}
-
-fn is_decision_table_header(headers: &[String]) -> bool {
-    let lower: BTreeSet<String> = headers.iter().map(|h| h.to_ascii_lowercase()).collect();
-    lower.contains("action") || (lower.contains("destination") && lower.contains("deadline"))
 }
 
 #[derive(Clone, Debug)]
@@ -2480,13 +2438,64 @@ impl TravelNotice {
         Some(rows)
     }
 
-    fn check_decision_table(&self, doc: &ParsedDocument) -> bool {
-        if doc.malformed_table || doc.decision_tables.len() != 1 {
-            return false;
-        }
-        let Some(rows) = self.parse_decision_table(&doc.decision_tables[0]) else {
-            return false;
-        };
+    fn check_consistency(&self, doc: &ParsedDocument) -> bool {
+        let policy = &self.scenario;
+        let prior = policy.prior_effective_date.to_string();
+        let deferred = policy.deferred_date.to_string();
+        let mut forbidden = policy.retired_contacts();
+        forbidden.extend([
+            prior.as_str(),
+            deferred.as_str(),
+            &policy.retired_portal,
+            &policy.retired_deadline,
+        ]);
+        doc.outside_history.iter().all(|line| {
+            forbidden.iter().all(|&token| {
+                line.match_indices(token).all(|(i, _)| {
+                    let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '@');
+                    let left = &line[..i];
+                    let right = &line[i + token.len()..];
+                    left.ends_with(word)
+                        || right.starts_with(word)
+                        || (token.contains('@')
+                            && (left.ends_with(['.', '+'])
+                                || right.strip_prefix('.').is_some_and(|s| s.starts_with(word))))
+                })
+            })
+        })
+    }
+
+    fn instructions(&self, doc: &ParsedDocument) -> Option<Vec<TableRow>> {
+        doc.items("Instructions")?
+            .into_iter()
+            .map(|line| {
+                let (condition, result) = line.split_once(':')?;
+                let (decision, tail) = result.trim().split_once('.')?;
+                if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                let (action, rest) = decision.split_once(" to ")?;
+                let (destination, deadline) = rest.split_once(',')?;
+                let mut headers = vec!["action".into(), "destination".into(), "deadline".into()];
+                let mut cells = vec![action.into(), destination.into(), deadline.into()];
+                if condition != "Always" {
+                    for term in condition.strip_prefix("When ")?.split(';') {
+                        let (column, predicate) = term.trim().split_once(char::is_whitespace)?;
+                        headers.push(column.into());
+                        cells.push(predicate.into());
+                    }
+                }
+                self.parse_decision_table(&RawTable {
+                    headers,
+                    rows: vec![cells],
+                })?
+                .pop()
+            })
+            .collect()
+    }
+
+    fn check_rules(&self, rows: Option<Vec<TableRow>>) -> bool {
+        let Some(rows) = rows else { return false };
         for profile in &self.profiles {
             let mut matched: Option<&PolicyDecision> = None;
             for row in &rows {
@@ -2507,362 +2516,6 @@ impl TravelNotice {
         }
         true
     }
-
-    fn check_effective_dates(&self, doc: &ParsedDocument) -> bool {
-        if doc.prose_lines.len() < 3 {
-            return false;
-        }
-        let mut affirmative_dates = BTreeSet::new();
-        let mut clause_count = 0usize;
-
-        for line in doc
-            .prose_lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .chain(doc.fenced_lines.iter().map(String::as_str))
-        {
-            for clause in split_clauses(line) {
-                clause_count += 1;
-                if clause_count > MAX_CLAUSES {
-                    return false;
-                }
-                let tokens = word_tokens(clause);
-                if is_revocatory_or_negated(&tokens) {
-                    continue;
-                }
-                for tok in &tokens {
-                    if let Some(d) = IsoDate::parse(tok) {
-                        affirmative_dates.insert(d);
-                    }
-                }
-            }
-        }
-
-        if affirmative_dates.len() > 6 {
-            return false;
-        }
-        if affirmative_dates.contains(&self.scenario.prior_effective_date)
-            || affirmative_dates.contains(&self.scenario.deferred_date)
-        {
-            return false;
-        }
-        self.scenario
-            .required_effective_dates()
-            .into_iter()
-            .all(|req| affirmative_dates.contains(&req))
-    }
-
-    fn check_applicable_instructions(&self, doc: &ParsedDocument) -> bool {
-        if doc.headings.is_empty() || doc.prose_lines.len() < 4 {
-            return false;
-        }
-        let min_words = match self.level {
-            1 => 45,
-            2 => 70,
-            _ => 95,
-        };
-
-        let mut total_words = 0usize;
-        let mut all_visible_tokens = BTreeSet::new();
-        for h in &doc.headings {
-            for t in word_tokens(h) {
-                all_visible_tokens.insert(t);
-            }
-        }
-
-        let mut covered_triples = BTreeSet::new();
-        let required_triples: BTreeSet<PolicyDecision> = self
-            .profiles
-            .iter()
-            .map(|p| self.scenario.oracle(p))
-            .collect();
-
-        for line in &doc.prose_lines {
-            let lower = line.text.to_ascii_lowercase();
-            if ["[starter", "todo", "tbd", "fixme", "[replace"]
-                .iter()
-                .any(|marker| lower.contains(marker))
-            {
-                return false;
-            }
-            let line_tokens = word_tokens(&line.text);
-            total_words += line_tokens.len();
-            for t in &line_tokens {
-                all_visible_tokens.insert(t.clone());
-            }
-
-            // A triple is covered in prose when an affirmative line/bullet
-            // (or one of its clauses) explains that (action, destination, deadline) together.
-            let mut affirmative_tokens = BTreeSet::new();
-            for clause in split_clauses(&line.text) {
-                let c_tokens = word_tokens(clause);
-                if !is_revocatory_or_negated(&c_tokens) {
-                    for t in c_tokens {
-                        affirmative_tokens.insert(t);
-                    }
-                }
-            }
-            for req in &required_triples {
-                if affirmative_tokens.contains(&req.action)
-                    && affirmative_tokens.contains(&req.destination)
-                    && affirmative_tokens.contains(&req.deadline)
-                {
-                    covered_triples.insert(req.clone());
-                }
-            }
-        }
-
-        if total_words < min_words {
-            return false;
-        }
-        if covered_triples.len() != required_triples.len() {
-            return false;
-        }
-        self.scenario
-            .required_scope_tokens()
-            .into_iter()
-            .all(|tok| all_visible_tokens.contains(tok))
-    }
-
-    fn check_consistency(&self, doc: &ParsedDocument) -> bool {
-        if doc.prose_lines.is_empty() {
-            return false;
-        }
-        let oracle_states: Vec<(&EmployeeProfile, PolicyDecision)> = self
-            .profiles
-            .iter()
-            .map(|p| (p, self.scenario.oracle(p)))
-            .collect();
-
-        let all_offices: BTreeSet<String> = self.scenario.offices.iter().cloned().collect();
-        let all_groups: BTreeSet<String> = self.scenario.groups.iter().cloned().collect();
-        let all_trips: BTreeSet<String> = ALL_TRIP_TYPES.iter().map(|s| (*s).to_string()).collect();
-        let all_statuses: BTreeSet<String> = ALL_TRAVEL_STATUSES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-
-        let mut clause_count = 0usize;
-
-        let iter = doc
-            .prose_lines
-            .iter()
-            .map(|l| (l.heading.as_deref(), l.text.as_str()))
-            .chain(doc.fenced_lines.iter().map(|s| (None, s.as_str())));
-
-        for (heading, line) in iter {
-            let (heading_office, heading_action) = heading_scope(heading, &all_offices);
-
-            for clause in split_clauses(line) {
-                clause_count += 1;
-                if clause_count > MAX_CLAUSES {
-                    return false;
-                }
-                let tokens = word_tokens(clause);
-                if tokens.is_empty() || is_revocatory_or_negated(&tokens) {
-                    continue;
-                }
-
-                // Retired system tokens must never be recommended in affirmative clauses.
-                if tokens.iter().any(|t| {
-                    t == &self.scenario.retired_portal || t == &self.scenario.retired_deadline
-                }) {
-                    return false;
-                }
-
-                let extracted = extract_clause_tokens(
-                    &tokens,
-                    &all_offices,
-                    &all_groups,
-                    &all_trips,
-                    &all_statuses,
-                );
-
-                // Anti-spam check on keyword-stuffing clauses.
-                if extracted.actions.len() >= 4
-                    || extracted.destinations.len() >= 4
-                    || extracted.deadlines.len() >= 5
-                {
-                    return false;
-                }
-
-                let Some(office_scope) = resolve_scope(
-                    &extracted.pos_offices,
-                    &extracted.exc_offices,
-                    &all_offices,
-                    heading_office.as_deref(),
-                ) else {
-                    return false;
-                };
-                let Some(group_scope) = resolve_scope(
-                    &extracted.pos_groups,
-                    &extracted.exc_groups,
-                    &all_groups,
-                    None,
-                ) else {
-                    return false;
-                };
-                let Some(trip_scope) =
-                    resolve_scope(&extracted.pos_trips, &extracted.exc_trips, &all_trips, None)
-                else {
-                    return false;
-                };
-                let Some(status_scope) = resolve_scope(
-                    &extracted.pos_statuses,
-                    &extracted.exc_statuses,
-                    &all_statuses,
-                    None,
-                ) else {
-                    return false;
-                };
-
-                let mut actions = extracted.actions;
-                let has_explicit_scope_or_outcome = !extracted.pos_offices.is_empty()
-                    || !extracted.exc_offices.is_empty()
-                    || !extracted.pos_groups.is_empty()
-                    || !extracted.exc_groups.is_empty()
-                    || !extracted.pos_trips.is_empty()
-                    || !extracted.exc_trips.is_empty()
-                    || !extracted.pos_statuses.is_empty()
-                    || !extracted.exc_statuses.is_empty()
-                    || !extracted.destinations.is_empty()
-                    || !extracted.deadlines.is_empty();
-                if actions.is_empty()
-                    && has_explicit_scope_or_outcome
-                    && let Some(ha) = &heading_action
-                {
-                    actions.insert(ha.clone());
-                }
-
-                if actions.is_empty()
-                    && extracted.destinations.is_empty()
-                    && extracted.deadlines.is_empty()
-                {
-                    continue;
-                }
-
-                let matching: Vec<&PolicyDecision> = oracle_states
-                    .iter()
-                    .filter(|(p, _)| {
-                        office_scope.contains(&p.office)
-                            && group_scope.contains(&p.group)
-                            && trip_scope.contains(&p.trip_type)
-                            && status_scope.contains(&p.travel_status)
-                    })
-                    .map(|(_, d)| d)
-                    .collect();
-
-                if matching.is_empty() {
-                    return false;
-                }
-
-                let possible_actions: BTreeSet<&str> =
-                    matching.iter().map(|d| d.action.as_str()).collect();
-                let possible_dests: BTreeSet<&str> =
-                    matching.iter().map(|d| d.destination.as_str()).collect();
-                let possible_dls: BTreeSet<&str> =
-                    matching.iter().map(|d| d.deadline.as_str()).collect();
-
-                if actions.len() > possible_actions.len()
-                    || extracted.destinations.len() > possible_dests.len()
-                    || extracted.deadlines.len() > possible_dls.len()
-                {
-                    return false;
-                }
-
-                if !actions
-                    .iter()
-                    .all(|a| possible_actions.contains(a.as_str()))
-                    || !extracted
-                        .destinations
-                        .iter()
-                        .all(|d| possible_dests.contains(d.as_str()))
-                    || !extracted
-                        .deadlines
-                        .iter()
-                        .all(|dl| possible_dls.contains(dl.as_str()))
-                {
-                    return false;
-                }
-
-                // When a clause asserts a single action/destination/deadline combination,
-                // at least one oracle state in scope must realize them jointly.
-                if actions.len() <= 1
-                    && extracted.destinations.len() <= 1
-                    && extracted.deadlines.len() <= 1
-                {
-                    let req_act = actions.iter().next();
-                    let req_dest = extracted.destinations.iter().next();
-                    let req_dl = extracted.deadlines.iter().next();
-                    let joint_ok = matching.iter().any(|d| {
-                        req_act.is_none_or(|a| &d.action == a)
-                            && req_dest.is_none_or(|dest| &d.destination == dest)
-                            && req_dl.is_none_or(|dl| &d.deadline == dl)
-                    });
-                    if !joint_ok {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    fn check_contacts(&self, doc: &ParsedDocument) -> bool {
-        if doc.prose_lines.is_empty() {
-            return false;
-        }
-        let mut affirmative_emails = BTreeSet::new();
-        let mut affirmative_words = BTreeSet::new();
-        let retired = self.scenario.retired_contacts();
-
-        for line in doc
-            .prose_lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .chain(doc.fenced_lines.iter().map(String::as_str))
-        {
-            for clause in split_clauses(line) {
-                let words = word_tokens(clause);
-                if is_revocatory_or_negated(&words) {
-                    continue;
-                }
-                for w in words {
-                    affirmative_words.insert(w);
-                }
-                for email in email_tokens(clause) {
-                    affirmative_emails.insert(email);
-                }
-            }
-        }
-
-        if affirmative_emails.len() > 4 {
-            return false;
-        }
-
-        for bad in retired {
-            let present = if bad.contains('@') {
-                affirmative_emails.contains(bad)
-            } else {
-                affirmative_words.contains(bad)
-            };
-            if present {
-                return false;
-            }
-        }
-
-        for req in self.scenario.active_contacts() {
-            let present = if req.contains('@') {
-                affirmative_emails.contains(req)
-            } else {
-                affirmative_words.contains(req)
-            };
-            if !present {
-                return false;
-            }
-        }
-        true
-    }
 }
 
 fn parse_exact_token(raw: &str, allowed: &[&str]) -> Option<String> {
@@ -2872,311 +2525,4 @@ fn parse_exact_token(raw: &str, allowed: &[&str]) -> Option<String> {
         .iter()
         .find(|&&item| item == norm)
         .map(|s| (*s).to_string())
-}
-
-fn split_clauses(line: &str) -> Vec<&str> {
-    let delimiters = [
-        ". ",
-        "; ",
-        " — ",
-        " -- ",
-        ", whereas ",
-        " whereas ",
-        ", while ",
-        " while ",
-        ", however ",
-        " however ",
-        ", but ",
-    ];
-    let mut parts = vec![line];
-    for delim in delimiters {
-        let mut next = Vec::new();
-        for chunk in parts {
-            let lower = chunk.to_ascii_lowercase();
-            let mut start = 0usize;
-            while let Some(rel) = lower[start..].find(delim) {
-                let cut = start + rel;
-                let piece = chunk[start..cut].trim();
-                if !piece.is_empty() {
-                    next.push(piece);
-                }
-                start = cut + delim.len();
-            }
-            let tail = chunk[start..].trim();
-            if !tail.is_empty() {
-                next.push(tail);
-            }
-        }
-        parts = next;
-    }
-    parts
-}
-
-fn word_tokens(s: &str) -> Vec<String> {
-    s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-        .map(|tok| tok.trim_matches('-').to_ascii_lowercase())
-        .filter(|tok| !tok.is_empty())
-        .collect()
-}
-
-fn email_tokens(s: &str) -> Vec<String> {
-    s.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@')))
-        .map(|tok| tok.trim_matches(['.', '-']).to_ascii_lowercase())
-        .filter(|tok| {
-            tok.split_once('@').is_some_and(|(user, domain)| {
-                !user.is_empty() && domain.contains('.') && !domain.contains('@')
-            })
-        })
-        .collect()
-}
-
-fn is_revocatory_or_negated(tokens: &[String]) -> bool {
-    const SINGLE: &[&str] = &[
-        "supersedes",
-        "superseded",
-        "replaces",
-        "replaced",
-        "retires",
-        "retired",
-        "revokes",
-        "revoked",
-        "rescinded",
-        "discontinued",
-        "decommissioned",
-        "abolished",
-        "canceled",
-        "cancelled",
-        "closed",
-        "expired",
-        "obsolete",
-        "formerly",
-        "previously",
-        "historical",
-        "deferred",
-        "rejected",
-        "unapproved",
-        "unadopted",
-        "withdrawn",
-        "tabled",
-        "inactive",
-        "never",
-        "avoid",
-    ];
-    const PAIRS: &[(&str, &str)] = &[
-        ("do", "not"),
-        ("does", "not"),
-        ("must", "not"),
-        ("may", "not"),
-        ("should", "not"),
-        ("shall", "not"),
-        ("will", "not"),
-        ("is", "not"),
-        ("are", "not"),
-        ("was", "not"),
-        ("were", "not"),
-        ("no", "longer"),
-        ("not", "adopted"),
-        ("not", "approved"),
-        ("not", "active"),
-        ("not", "valid"),
-        ("not", "used"),
-        ("not", "use"),
-        ("instead", "of"),
-        ("rather", "than"),
-        ("prior", "notice"),
-        ("previous", "notice"),
-        ("former", "policy"),
-        ("old", "policy"),
-    ];
-    if tokens.iter().any(|t| SINGLE.contains(&t.as_str())) {
-        return true;
-    }
-    tokens
-        .windows(2)
-        .any(|w| PAIRS.contains(&(w[0].as_str(), w[1].as_str())))
-}
-
-fn heading_scope(
-    heading: Option<&str>,
-    all_offices: &BTreeSet<String>,
-) -> (Option<String>, Option<String>) {
-    let Some(h) = heading else {
-        return (None, None);
-    };
-    let tokens = word_tokens(h);
-    if is_revocatory_or_negated(&tokens)
-        || tokens
-            .iter()
-            .any(|t| matches!(t.as_str(), "except" | "excluding" | "outside" | "other"))
-    {
-        return (None, None);
-    }
-    let offices: BTreeSet<&String> = tokens
-        .iter()
-        .filter(|t| all_offices.contains(t.as_str()))
-        .collect();
-    let office = if offices.len() == 1 {
-        offices.into_iter().next().cloned()
-    } else {
-        None
-    };
-
-    let actions: BTreeSet<&String> = tokens
-        .iter()
-        .filter(|t| ALL_ACTIONS.contains(&t.as_str()))
-        .collect();
-    let action = if actions.len() == 1 {
-        actions.into_iter().next().cloned()
-    } else {
-        None
-    };
-    (office, action)
-}
-
-#[derive(Default)]
-struct ClauseExtraction {
-    pos_offices: BTreeSet<String>,
-    exc_offices: BTreeSet<String>,
-    pos_groups: BTreeSet<String>,
-    exc_groups: BTreeSet<String>,
-    pos_trips: BTreeSet<String>,
-    exc_trips: BTreeSet<String>,
-    pos_statuses: BTreeSet<String>,
-    exc_statuses: BTreeSet<String>,
-    actions: BTreeSet<String>,
-    destinations: BTreeSet<String>,
-    deadlines: BTreeSet<String>,
-}
-
-fn extract_clause_tokens(
-    tokens: &[String],
-    all_offices: &BTreeSet<String>,
-    all_groups: &BTreeSet<String>,
-    all_trips: &BTreeSet<String>,
-    all_statuses: &BTreeSet<String>,
-) -> ClauseExtraction {
-    let is_cond = |t: &str| {
-        all_offices.contains(t)
-            || all_groups.contains(t)
-            || all_trips.contains(t)
-            || all_statuses.contains(t)
-    };
-    let mut excluded_indices = vec![false; tokens.len()];
-    let mut i = 0usize;
-    while i < tokens.len() {
-        let adv = exclusion_prefix_len(&tokens[i..]);
-        if adv > 0 {
-            let mut j = i + adv;
-            // Allow optional filler noun such as "except in office munich" or "outside group X".
-            if j < tokens.len()
-                && matches!(
-                    tokens[j].as_str(),
-                    "office" | "offices" | "group" | "groups"
-                )
-            {
-                j += 1;
-            }
-            while j < tokens.len() && is_cond(&tokens[j]) {
-                excluded_indices[j] = true;
-                j += 1;
-                if j + 1 < tokens.len()
-                    && matches!(tokens[j].as_str(), "and" | "or" | "nor")
-                    && is_cond(&tokens[j + 1])
-                {
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-
-    let mut out = ClauseExtraction::default();
-    for (idx, tok) in tokens.iter().enumerate() {
-        let t = tok.as_str();
-        let exc = excluded_indices[idx];
-        if all_offices.contains(t) {
-            if exc {
-                out.exc_offices.insert(tok.clone());
-            } else {
-                out.pos_offices.insert(tok.clone());
-            }
-        }
-        if all_groups.contains(t) {
-            if exc {
-                out.exc_groups.insert(tok.clone());
-            } else {
-                out.pos_groups.insert(tok.clone());
-            }
-        }
-        if all_trips.contains(t) {
-            if exc {
-                out.exc_trips.insert(tok.clone());
-            } else {
-                out.pos_trips.insert(tok.clone());
-            }
-        }
-        if all_statuses.contains(t) {
-            if exc {
-                out.exc_statuses.insert(tok.clone());
-            } else {
-                out.pos_statuses.insert(tok.clone());
-            }
-        }
-        if ALL_ACTIONS.contains(&t) {
-            out.actions.insert(tok.clone());
-        }
-        if ALL_DESTINATIONS.contains(&t) {
-            out.destinations.insert(tok.clone());
-        }
-        if ALL_DEADLINES.contains(&t) {
-            out.deadlines.insert(tok.clone());
-        }
-    }
-    out
-}
-
-fn exclusion_prefix_len(slice: &[String]) -> usize {
-    if slice.len() >= 2 {
-        match (slice[0].as_str(), slice[1].as_str()) {
-            ("other", "than")
-            | ("except", "in")
-            | ("except", "for")
-            | ("outside", "of")
-            | ("apart", "from")
-            | ("aside", "from")
-            | ("not", "in") => return 2,
-            _ => {}
-        }
-    }
-    if !slice.is_empty()
-        && matches!(
-            slice[0].as_str(),
-            "except" | "excluding" | "outside" | "neither"
-        )
-    {
-        return 1;
-    }
-    0
-}
-
-fn resolve_scope(
-    pos: &BTreeSet<String>,
-    exc: &BTreeSet<String>,
-    universe: &BTreeSet<String>,
-    heading_default: Option<&str>,
-) -> Option<BTreeSet<String>> {
-    let resolved: BTreeSet<String> = if !pos.is_empty() {
-        pos.difference(exc).cloned().collect()
-    } else if !exc.is_empty() {
-        universe.difference(exc).cloned().collect()
-    } else if let Some(h) = heading_default {
-        BTreeSet::from([h.to_string()])
-    } else {
-        universe.clone()
-    };
-    (!resolved.is_empty()).then_some(resolved)
 }

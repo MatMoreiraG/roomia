@@ -49,21 +49,9 @@ the model and the origin of observations requires a trusted witness.
 
 ## Document family (`W1`)
 
-`travel_notice` (`Family::Document`, levels 1–3) grades a single Markdown
-travel notice without executing submitted bytes. A seeded generator varies the
-policy situation across four scenario clusters, parses the visible decision
-table under its published order-independent grammar to evaluate generated
-employee profiles against an independent oracle, checks prose sections for
-effective dates, rule coverage, contacts, and obsolete or conflicting
-guidance, and reads `claims.json` as untrusted input where a missing or
-malformed file is treated as an omission.
-
-A note for `Family::Document` establishes only whether deliveries on
-structured operational documents with a published grammar and checkable policy
-facts meet every declared rule without detected contradictions or retained
-obsolete directives. It does not establish open-ended prose quality, writing
-style, tone, layout or design taste, clarity for human readers when awkward or
-ambiguous wording still preserves canonical tokens, accuracy on unconstrained
-free-form documents outside the published grammar, or that one configuration
-is better than another without a sufficiently powered paired comparison on the
-same problem instances.
+`travel_notice` (`Family::Document`, levels 1–3) measures how exactly a model
+applies policy documents in a fixed form. It does not measure writing quality.
+The checker evaluates instructions and the decision table independently against
+the same employee profiles, compares effective dates and contacts as sets, and
+checks for retired or unadopted tokens outside the history section. It never
+executes submitted bytes. Missing or malformed `claims.json` counts as an omission.
