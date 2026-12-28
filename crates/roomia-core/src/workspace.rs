@@ -1448,7 +1448,7 @@ impl Worktree {
         loop {
             let current = git_text(&self.project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
             let candidate = self.candidate(&current)?;
-            match self.land(room, &candidate) {
+            match self.land_on(room, &candidate, Some(&current)) {
                 Ok(landed) if landed.from == landed.to => {
                     let deliverables = self.deliverable_paths(&paths)?;
                     self.keep_deliverables(room, &deliverables)?;
@@ -2272,14 +2272,26 @@ impl Worktree {
     /// Refuses when the branch is no longer where the candidate was built, so an untested tree
     /// never lands. Uncommitted edits in the room checkout block only when they touch a path
     /// the landing changes; Git keeps the others as they are.
+    #[cfg(test)]
     pub(crate) fn land(&self, room: &Room, candidate: &Candidate) -> Result<Landed, LandError> {
+        self.land_on(room, candidate, None)
+    }
+
+    /// As `land`, with the room head `candidate` was built on, so a branch reset below it
+    /// counts as moved.
+    pub(crate) fn land_on(
+        &self,
+        room: &Room,
+        candidate: &Candidate,
+        parent: Option<&str>,
+    ) -> Result<Landed, LandError> {
         let deliverables = if *candidate == Candidate::UpToDate {
             let paths = jobs::Jobs::new(room).declared_paths(&self.id);
             self.deliverable_paths(&paths)?
         } else {
             Vec::new()
         };
-        self.land_with_deliverables(room, candidate, None, &deliverables, None)
+        self.land_with_deliverables(room, candidate, parent, &deliverables, None)
     }
 
     /// `parent` is the room head `candidate` was tested on. `turn` is the lock file of the merge
@@ -2415,6 +2427,16 @@ impl Worktree {
         jobs::Jobs::new(room).locked(|| {
             if cancelled() {
                 return Ok(Err(LandError::Cancelled));
+            }
+            // `current` was read before the landability checks and the wait for this lock; a
+            // branch reset or switch since then still counts as moved. Git has no conditional
+            // fast-forward, so the ref update itself cannot be atomic with this read.
+            let head = match self.target_head() {
+                Ok(head) => head,
+                Err(error) => return Ok(Err(error)),
+            };
+            if head != current {
+                return Ok(Err(LandError::HeadMoved(head)));
             }
             let args = [
                 "merge",
@@ -6577,7 +6599,7 @@ mod tests {
         assert_eq!(candidate, Candidate::FastForward(head.clone()));
 
         worktree_git(&project, ["reset", "-q", "--hard", &older])?;
-        match job.land_with_deliverables(&room, &candidate, Some(&tested), &[], None) {
+        match job.land_on(&room, &candidate, Some(&tested)) {
             Err(LandError::HeadMoved(at)) => assert_eq!(at, older),
             other => panic!("{other:?}"),
         }
