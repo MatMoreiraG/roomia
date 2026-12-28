@@ -698,19 +698,12 @@ fn account_options(
     let mut args = Vec::new();
     if adapter == "claude" {
         if !sets_claude_sources(&config.args) {
-            // The user's own CLAUDE.md belongs to the `user` source. So do the account's settings,
-            // which may hold its sign-in and permissions, so they are passed again as a path.
-            // roomia does not read them.
-            args.extend(["--setting-sources".to_owned(), "project,local".to_owned()]);
-            let settings = config
+            let settings_dir = config
                 .config_dir
                 .clone()
                 .or_else(|| quota::primary_override(adapter))
-                .unwrap_or_else(|| config.home.join(".claude"))
-                .join("settings.json");
-            if settings.is_file() {
-                args.extend(["--settings".into(), path_text(&settings)?]);
-            }
+                .unwrap_or_else(|| config.home.join(".claude"));
+            args.extend(claude_source_options(&config.home, &settings_dir)?);
         }
         if let Some(path) = instructions {
             args.extend(["--append-system-prompt-file".into(), path_text(path)?]);
@@ -720,6 +713,39 @@ fn account_options(
         && let Some(setting) = codex_instructions(path)?
     {
         args.extend(["-c".into(), setting]);
+    }
+    Ok(args)
+}
+
+/// The options that leave the user's own CLAUDE.md out of a call in the account's own folder.
+///
+/// It belongs to the `user` source, and so do the account's settings, which may hold its sign-in
+/// and permissions, so they are passed again as a path. roomia does not read them.
+///
+/// Claude Code also finds `~/.claude/CLAUDE.md` while it walks up from a checkout below the home
+/// folder, when `~/.claude` is the config folder, and then dropping the `user` source does not
+/// leave it out. Only `claudeMdExcludes` does. The CLI keeps the last `--settings` it gets, so in
+/// that case the account's settings stay in the `user` source and `--settings` holds the
+/// exclusion.
+fn claude_source_options(home: &Path, settings_dir: &Path) -> Result<Vec<String>> {
+    let user = home.join(".claude");
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if real(settings_dir) == real(&user) {
+        let mut excludes = Vec::new();
+        for file in ["CLAUDE.md", "rules/**"] {
+            excludes.push(path_text(&user.join(file))?.replace('\\', "/"));
+        }
+        return Ok(vec![
+            "--setting-sources".into(),
+            "user,project,local".into(),
+            "--settings".into(),
+            serde_json::json!({ "claudeMdExcludes": excludes }).to_string(),
+        ]);
+    }
+    let mut args = vec!["--setting-sources".to_owned(), "project,local".to_owned()];
+    let settings = settings_dir.join("settings.json");
+    if settings.is_file() {
+        args.extend(["--settings".into(), path_text(&settings)?]);
     }
     Ok(args)
 }

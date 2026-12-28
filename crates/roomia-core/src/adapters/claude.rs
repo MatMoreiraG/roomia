@@ -97,6 +97,9 @@ impl Claude {
         sandboxed: bool,
     ) -> Command {
         let mut cmd = claude_command(room);
+        // A called agent neither reads nor writes the person's auto-memory. The leader is not
+        // started here.
+        cmd.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
         let mut prompt = prompt.to_owned();
         if let Some(id) = &session.resume {
             cmd.args(["--resume", id]);
@@ -1241,6 +1244,40 @@ mod tests {
             "prompt",
         ];
         assert_eq!(&args[args.len() - expected.len()..], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn called_agents_leave_out_the_users_claude_md_and_auto_memory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let home = dir.path().join("home");
+        let user = home.join(".claude");
+        fs::create_dir_all(&user)?;
+        let mut config = Config {
+            home,
+            config_dir: Some(user.clone()),
+            worker: Some(crate::worker_folders::WorkerCall::default()),
+            ..Config::default()
+        };
+        crate::worker_folders::prepare(&mut config, "claude", &room.workspace(), true)?;
+        let cmd = Claude(config).headless_cmd(&room, &SessionRun::default(), "prompt", None, true);
+        assert!(cmd.get_envs().any(|(key, value)| {
+            key == "CLAUDE_CODE_DISABLE_AUTO_MEMORY" && value == Some("1".as_ref())
+        }));
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--setting-sources", "user,project,local"])
+        );
+        assert_eq!(args.iter().filter(|arg| **arg == "--settings").count(), 1);
+        let at = args.iter().position(|arg| *arg == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(args[at + 1])?;
+        let memory = user.join("CLAUDE.md").display().to_string();
+        assert_eq!(
+            settings["claudeMdExcludes"][0],
+            memory.replace('\\', "/").as_str()
+        );
         Ok(())
     }
 

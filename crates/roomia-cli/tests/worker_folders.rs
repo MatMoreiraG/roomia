@@ -255,17 +255,17 @@ fn a_call_keeps_the_account_folder_until_the_worker_login_is_signed_in() -> Resu
         assert!(listed.contains(&line), "{listed}");
     }
 
-    // The account's settings, which the call keeps while the personal CLAUDE.md is left out.
-    let settings = fixture.dir.path().join(".claude/settings.json");
-    fs::create_dir_all(settings.parent().unwrap())?;
-    fs::write(&settings, "{}\n")?;
+    // The account folder is `~/.claude`, so its CLAUDE.md and rules are left out by path.
+    let user = fixture.dir.path().join(".claude");
+    let excludes = serde_json::json!({
+        "claudeMdExcludes": [user.join("CLAUDE.md"), user.join("rules/**")]
+    });
     let instructions = fixture.config("workers/junior/instructions.md");
     for (agent, used, unused) in [
         (
             "claude",
             format!(
-                "--setting-sources\nproject,local\n--settings\n{}\n--append-system-prompt-file\n{}\n",
-                settings.display(),
+                "--setting-sources\nuser,project,local\n--settings\n{excludes}\n--append-system-prompt-file\n{}\n",
                 instructions.display()
             ),
             "--strict-mcp-config",

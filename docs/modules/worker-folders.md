@@ -74,14 +74,19 @@ Your own instructions are left out before the sign-in only where the CLI has an 
 
 | Agent | Your own instructions without a worker login |
 |---|---|
-| Claude | `CLAUDE.md` left out with `--setting-sources project,local`. The account's `settings.json` is passed again with `--settings`, so its sign-in, hooks and permissions stay. |
+| Claude, account folder other than `~/.claude` | `CLAUDE.md` left out with `--setting-sources project,local`. The account's `settings.json` is passed again with `--settings`, so its sign-in, hooks and permissions stay. |
+| Claude, account folder `~/.claude` | `~/.claude/CLAUDE.md` and `~/.claude/rules/` left out with a `claudeMdExcludes` setting, because dropping the `user` source does not leave them out of a checkout below your home folder. The `user` source stays for the settings, so your personal skills and agents load too. |
 | Claude with `--settings` or `--setting-sources` in its routing `args` | may load, and the note says so |
 | Codex | `AGENTS.md` may load, and the note says so |
 | agy, OpenCode, Cursor, Copilot, Devin, local | may load, and the note says so |
 
-With `--settings`, the account's settings go before those of the project. Other parts of your own
-Claude setup that are not in `settings.json`, such as your personal skills, commands and agents, are
-left out with the `user` source too.
+With the first of these, the account's settings go before those of the project, and other parts of
+your own Claude setup that are not in `settings.json`, such as your personal skills, commands and
+agents, are left out with the `user` source too.
+
+Every called Claude agent, with or without a worker login, runs with
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. The leader does not. A `CLAUDE.md` in a folder above the
+checkout, such as `~/CLAUDE.md`, counts as the project's and still loads.
 
 Signed in means the status command exits with 0, and not signed in means it exits with 1. When the
 worker login folder exists and the answer is neither (the command could not run, took more than
