@@ -14,6 +14,7 @@ use chrono::{DateTime, Local, Utc};
 use roomia_core::{
     jobs::{Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
     models::display_name,
+    vault::garden::{BATCH_REASON_PREFIX, PENDING_REVIEW_REASON_PREFIX, REVIEW_REASON_PREFIX},
     view::{JobView, QuotaAttemptView, UsageChange},
     workspace::hunks::{LineNote, Unit, line_anchor},
 };
@@ -196,6 +197,9 @@ mod words {
     pub fn tag_auto_cleared() -> &'static str {
         t("jobs_state.tag_auto_cleared", "model checked, no person")
     }
+    pub fn tag_gardener() -> &'static str {
+        t("jobs_state.tag_gardener", "gardener")
+    }
     pub fn no_diff_running() -> &'static str {
         t(
             "jobs_state.no_diff_running",
@@ -257,6 +261,30 @@ impl TagKind {
         .into_iter()
         .filter_map(|(on, tag)| on.then_some(tag))
     }
+}
+
+/// The tag of a job the gardener started (#255).
+pub fn gardener_label() -> &'static str {
+    words::tag_gardener()
+}
+
+/// Whether the job record (`jobs/ID.json`) gives a gardener's reason for the job; the job view
+/// does not carry it.
+pub fn is_gardener(record: &[u8]) -> bool {
+    let Ok(record) = serde_json::from_slice::<serde_json::Value>(record) else {
+        return false;
+    };
+    record["outside_plan_reason"]
+        .as_str()
+        .is_some_and(|reason| {
+            [
+                BATCH_REASON_PREFIX,
+                REVIEW_REASON_PREFIX,
+                PENDING_REVIEW_REASON_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| reason.starts_with(prefix))
+        })
 }
 
 /// Why "Open diff" is disabled.
@@ -581,6 +609,8 @@ pub struct JobRow {
     pub stage: Option<Stage>,
     /// Set like `stage`: the review tags and whether there is a diff to open.
     pub review: Option<ReviewState>,
+    /// Set like `stage`: see [`is_gardener`].
+    pub gardener: bool,
 }
 
 impl JobRow {
@@ -598,6 +628,7 @@ impl JobRow {
             phase: job.phase.clone(),
             stage: None,
             review: None,
+            gardener: false,
         }
     }
 
@@ -1612,6 +1643,23 @@ mod tests {
         ));
         assert_eq!(duration(done.seconds(now)), "42s");
         assert_eq!(title("  \n\n"), "Untitled job");
+    }
+
+    #[test]
+    fn gardener_jobs_are_told_by_their_reason_prefix() {
+        let record = |reason: String| {
+            serde_json::to_vec(&serde_json::json!({ "outside_plan_reason": reason })).unwrap()
+        };
+        for prefix in [
+            BATCH_REASON_PREFIX,
+            REVIEW_REASON_PREFIX,
+            PENDING_REVIEW_REASON_PREFIX,
+        ] {
+            assert!(is_gardener(&record(format!("{prefix}x"))), "{prefix}");
+        }
+        assert!(!is_gardener(&record("standalone: fix a typo".into())));
+        assert!(!is_gardener(b"{}"));
+        assert!(!is_gardener(b"not json"));
     }
 
     #[test]

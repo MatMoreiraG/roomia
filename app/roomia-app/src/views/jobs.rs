@@ -28,16 +28,16 @@ use crate::state::{
     job_read::{self, JobCommand, ReviewCommand},
     jobs::{
         DiffLoad, Dot, Facet, Fold, JobDetail, LineKind, Loaded, Marks, Stage, TagKind,
-        against_estimate, cancellable, deviation_summary, done_and_left, duration, local_time,
-        no_diff_reason, outcome_line, prompt_part_line, quota_line, result_label, short_time,
-        verdict_line,
+        against_estimate, cancellable, deviation_summary, done_and_left, duration, gardener_label,
+        local_time, no_diff_reason, outcome_line, prompt_part_line, quota_line, result_label,
+        short_time, verdict_line,
     },
     line_input::{self, LineInput, Outcome},
     merge::{Diff, MergeEntry, QueueState, kind_color},
     open_external::{self, ProcessSpawner},
     settings::secs,
 };
-use crate::theme::{Side, Theme};
+use crate::theme::{Color, Side, Theme};
 
 /// Most lines shown for a job's task or reply in the detail panel before linking to the chat.
 const PREVIEW_LINES: usize = 3;
@@ -78,7 +78,10 @@ fn preview_text(
 
 /// A review tag, in the list and in the panel.
 fn tag_chip(theme: &Theme, tag: TagKind) -> Div {
-    let color = tag.color(theme);
+    chip(theme, tag.label(), tag.color(theme))
+}
+
+fn chip(theme: &Theme, label: &'static str, color: Color) -> Div {
     div()
         .flex_none()
         .px(px(theme.sizes.tiny))
@@ -86,7 +89,7 @@ fn tag_chip(theme: &Theme, tag: TagKind) -> Div {
         .bg(hsla(color.alpha(theme.opacity.pill_soft)))
         .text_size(px(theme.sizes.text_small))
         .text_color(hsla(color))
-        .child(tag.label())
+        .child(label)
 }
 
 /// A button of the review actions, faint when it cannot be used.
@@ -729,6 +732,10 @@ impl RoomiaApp {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .child(row.title.clone()),
+                    )
+                    .children(
+                        row.gardener
+                            .then(|| chip(&theme, gardener_label(), c.faint)),
                     )
                     .children(TagKind::list(row.tags()).map(|tag| tag_chip(&theme, tag)))
                     .when(

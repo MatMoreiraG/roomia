@@ -23,7 +23,7 @@ use roomia_core::{
 };
 
 use super::{
-    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage},
+    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener},
     merge::Diff,
 };
 
@@ -51,6 +51,7 @@ pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
             JobRow {
                 stage: record.and_then(|record| Stage::of(job.status, record)),
                 review: record.and_then(|record| jobs::review_state(record, job.status)),
+                gardener: record.is_some_and(is_gardener),
                 ..JobRow::from_view(job)
             }
         })
