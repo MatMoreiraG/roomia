@@ -642,27 +642,6 @@ fn write_call_defaults(fixture: &Path, value: Value) -> Result<()> {
     Ok(())
 }
 
-fn answer_role_request(
-    room: &Path,
-    answer: call_approval::Answer,
-) -> std::thread::JoinHandle<Result<call_approval::Request>> {
-    let room = room.to_owned();
-    std::thread::spawn(move || {
-        for _ in 0..3000 {
-            let pending = call_approval::pending(&room, Utc::now());
-            if let Some(request) = pending
-                .into_iter()
-                .find(|request| request.kind == call_approval::Kind::Role)
-            {
-                call_approval::answer(&room, &request.id, answer, "test")?;
-                return Ok(request);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        anyhow::bail!("no role request was filed")
-    })
-}
-
 fn answer_caps_request(
     room: &Path,
     answer: call_approval::Answer,
