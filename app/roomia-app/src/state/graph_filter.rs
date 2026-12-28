@@ -11,8 +11,10 @@ use std::{
 };
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
+use roomia_core::vault::pages::WIKI_FOLDER;
 
-use super::memory::MemoryNote;
+use super::lands::{Lands, is_wiki};
+use super::memory::{MemoryNote, note_folder};
 
 /// How far back `sessions/` notes reach in the graph.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,7 +75,8 @@ pub struct GraphFilter {
     pub sessions: SessionAge,
     /// Show `bulletin/` notes (hidden by default).
     pub bulletin: bool,
-    /// Top-level folders toggled off in the legend.
+    /// Keys of the lands toggled off in the legend (see `lands`). `wiki`, from before the wiki had
+    /// several lands, hides them all; a key with no land hides nothing.
     pub hidden_folders: BTreeSet<String>,
     /// Keep only notes whose `writer` field is listed (empty = all).
     pub writers: BTreeSet<String>,
@@ -104,8 +107,32 @@ impl Default for GraphFilter {
 }
 
 impl GraphFilter {
-    /// Whether `note` passes every filter at `now`.
+    /// Whether the land `key` is toggled off.
+    pub fn hides_land(&self, key: &str) -> bool {
+        self.hidden_folders.contains(key)
+            || (is_wiki(key) && self.hidden_folders.contains(WIKI_FOLDER))
+    }
+
+    /// Hides the land `key`, or shows it again. Showing one land of a wiki hidden as a whole
+    /// keeps its other `lands` hidden.
+    pub fn toggle_land(&mut self, key: &str, lands: &Lands) {
+        if is_wiki(key) && self.hidden_folders.remove(WIKI_FOLDER) {
+            let wiki = lands.keys().filter(|key| is_wiki(key)).map(str::to_owned);
+            self.hidden_folders.extend(wiki);
+        }
+        if !self.hidden_folders.remove(key) {
+            self.hidden_folders.insert(key.to_owned());
+        }
+    }
+
+    /// [`Self::is_visible_in`] the note's top folder.
+    #[cfg(test)]
     pub fn is_visible(&self, note: &MemoryNote, now: DateTime<Utc>) -> bool {
+        self.is_visible_in(note, note_folder(&note.path), now)
+    }
+
+    /// Whether `note`, of the land `land`, passes every filter at `now`.
+    pub fn is_visible_in(&self, note: &MemoryNote, land: &str, now: DateTime<Utc>) -> bool {
         if self.temp_revealed.as_deref() == Some(note.path.as_str()) {
             return true;
         }
@@ -120,8 +147,7 @@ impl GraphFilter {
         } else if path.starts_with("sessions/") && !self.session_passes(note, now) {
             return false;
         }
-        let folder = path.split_once('/').map(|(head, _)| head).unwrap_or("");
-        if self.hidden_folders.contains(folder) {
+        if self.hides_land(land) {
             return false;
         }
         if !self.writers.is_empty()
@@ -170,11 +196,20 @@ impl GraphFilter {
         true
     }
 
-    /// The visibility of each note, in order.
-    pub fn visible_mask(&self, notes: &[MemoryNote], now: DateTime<Utc>) -> Vec<bool> {
+    /// The visibility of each note, in order; `lands` are those of the same notes.
+    pub fn visible_mask(
+        &self,
+        notes: &[MemoryNote],
+        lands: &Lands,
+        now: DateTime<Utc>,
+    ) -> Vec<bool> {
         notes
             .iter()
-            .map(|note| self.is_visible(note, now))
+            .enumerate()
+            .map(|(index, note)| {
+                let land = lands.key_of(index);
+                self.is_visible_in(note, land.unwrap_or_else(|| note_folder(&note.path)), now)
+            })
             .collect()
     }
 

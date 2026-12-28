@@ -1609,6 +1609,7 @@ mod tests {
                 let notes = (0..n).filter(|&i| group_of(i, groups) == group).count() as u32;
                 CatInput {
                     name: MAP_FOLDERS[group].to_owned(),
+                    label: None,
                     weight: notes as f32,
                     notes,
                 }

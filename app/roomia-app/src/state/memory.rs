@@ -101,6 +101,7 @@ use super::graph_prepare::{
 };
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
 use super::hardware::Knobs;
+use super::lands::Lands;
 use super::map_level::{
     Level, MAP_ZOOM, MapLevel, MapNote, assigned_slots, ghost_spot, region_members,
 };
@@ -579,7 +580,7 @@ pub struct GraphState {
     pub entry: Vec<bool>,
     /// Linked notes, both directions, per note.
     pub neighbours: Vec<Vec<usize>>,
-    /// Index into [`FOLDERS`], or `FOLDERS.len()` for anything else.
+    /// The halo group of each note's land (see [`Lands::group`]).
     pub groups: Vec<usize>,
     /// Notes written or checked in the last day.
     pub recent: Vec<bool>,
@@ -613,8 +614,10 @@ pub struct GraphState {
     pub click: u64,
     /// What each node draws, worked out once per note list instead of every frame.
     pub info: Vec<NodeInfo>,
-    /// Every folder in the graph (first path segment), in vault order, for the legend.
+    /// The key of every land in the graph, in vault order, for the legend.
     pub folders: Vec<String>,
+    /// The lands of the whole vault, also while a region is open.
+    pub lands: Arc<Lands>,
     /// Indices into `edges` touching each node.
     pub incident: Vec<Vec<u32>>,
     by_path: HashMap<String, usize>,
@@ -651,7 +654,10 @@ pub struct GraphState {
 #[derive(Debug)]
 pub struct RegionView {
     pub id: u8,
+    /// The key of its land, which finds it again after a refresh.
     pub name: String,
+    /// The text shown for it.
+    pub label: String,
     /// Active sub-region id when drilled into a sub-region (`None` at the parent region level).
     pub sub: Option<u8>,
     /// Nested biome map built when the region has strictly more than [`SUBREGION_MIN`] notes.
@@ -754,8 +760,10 @@ pub struct NodeInfo {
     pub stem: SharedString,
     /// The summary or first line: the hovered label.
     pub title: SharedString,
-    /// The note's folder (first path segment), which picks its colour.
+    /// The key of the note's land.
     pub folder: SharedString,
+    /// The same land as an index into `Lands::list`, which picks its colour.
+    pub land: usize,
     pub faded: bool,
     pub thick: bool,
     /// Tagged `rebuild`: drawn with a thin ring.
@@ -1526,10 +1534,10 @@ impl GraphState {
         let Some(map) = self.input.map.clone() else {
             return false;
         };
-        let Some(name) = map
+        let Some((name, label)) = map
             .regions
             .get(id as usize)
-            .map(|region| region.name.clone())
+            .map(|region| (region.name.clone(), region.label.clone()))
         else {
             return false;
         };
@@ -1628,6 +1636,7 @@ impl GraphState {
         self.region = Some(RegionView {
             id,
             name,
+            label,
             sub: None,
             sub_map,
             sub_level,
@@ -1730,6 +1739,7 @@ impl GraphState {
             recent: pick(&self.recent),
             info,
             folders,
+            lands: self.lands.clone(),
             incident,
             by_path: keys
                 .into_iter()
@@ -1871,6 +1881,7 @@ impl GraphState {
         swap(&mut self.input, &mut prepared.input);
         // `folders` is a few names; the rest of `PreparedGraph` stays with the tab.
         swap(&mut self.folders, &mut prepared.folders);
+        swap(&mut self.lands, &mut prepared.lands);
         self.max_world_radius = WORLD_RADIUS.1;
         self.space_stamp = None;
         self.space_at = None;
@@ -2189,7 +2200,7 @@ impl GraphState {
                 self.space = Space::build(
                     self.positions(),
                     &self.groups,
-                    FOLDERS.len() + 1,
+                    self.lands.group_count(),
                     &self.visible_mask,
                 );
             }
@@ -2249,7 +2260,7 @@ impl GraphState {
         self.space = Space::build(
             self.positions(),
             &self.groups,
-            FOLDERS.len() + 1,
+            self.lands.group_count(),
             &self.visible_mask,
         );
     }
@@ -4123,7 +4134,8 @@ impl MemoryTab {
 
     /// Recomputes `graph.visible_mask` from `graph_filter` without rebuilding physics.
     pub fn recompute_visible_mask(&mut self) {
-        let mask = self.graph_filter.visible_mask(self.notes(), Utc::now());
+        let lands = &self.graph.lands;
+        let mask = (self.graph_filter).visible_mask(self.notes(), lands, Utc::now());
         self.graph.set_visible_mask(mask);
     }
 
@@ -4150,9 +4162,7 @@ impl MemoryTab {
     }
 
     pub fn toggle_graph_folder(&mut self, folder: &str) {
-        if !self.graph_filter.hidden_folders.remove(folder) {
-            self.graph_filter.hidden_folders.insert(folder.to_owned());
-        }
+        self.graph_filter.toggle_land(folder, &self.graph.lands);
         self.apply_filter_change();
     }
 
@@ -4206,8 +4216,12 @@ impl MemoryTab {
         let hidden = self
             .notes()
             .iter()
-            .find(|note| note.path == path)
-            .is_some_and(|note| !self.graph_filter.is_visible(note, now));
+            .position(|note| note.path == path)
+            .is_some_and(|index| {
+                let land = self.graph.lands.key_of(index);
+                let land = land.unwrap_or_else(|| note_folder(path));
+                !(self.graph_filter).is_visible_in(&self.notes()[index], land, now)
+            });
         self.graph_filter.temp_revealed = prev;
         self.set_temp_revealed(hidden.then(|| path.to_owned()));
     }
