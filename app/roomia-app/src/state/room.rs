@@ -1177,6 +1177,7 @@ mod tests {
             file_wait: None,
             parents: Vec::new(),
             conversation: None,
+            prompt_parts: None,
         }
     }
 
