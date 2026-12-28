@@ -388,6 +388,42 @@ mod tests {
     }
 
     #[test]
+    fn line_numbers_and_bytes_hold_at_the_boundaries() {
+        let cut = |text: &str| {
+            cut("a.txt", text).map(|ranges| {
+                ranges
+                    .iter()
+                    .map(|range| (range.first, range.last, range.bytes))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // A final newline ends the last line; it does not start another.
+        for (text, last) in [("a", 1), ("a\n", 1), ("a\r\n", 1), ("a\r\n\r\nb", 3)] {
+            assert_eq!(cut(text), Ok(vec![(1, last, text.len())]), "{text:?}");
+        }
+
+        // The limit counts bytes, with the CRLF and without a final newline.
+        let full = format!("{}\r\n", "é".repeat(RANGE_BYTES / 2 - 1));
+        assert_eq!(
+            cut(&format!("{full}x")),
+            Ok(vec![(1, 1, RANGE_BYTES), (2, 2, 1)])
+        );
+        let filled = format!("a\r\n{}", "x".repeat(RANGE_BYTES - 3));
+        assert_eq!(cut(&filled), Ok(vec![(1, 2, RANGE_BYTES)]));
+        let wide = "é".repeat(RANGE_BYTES / 2);
+        assert_eq!(cut(&format!("{wide}\n")), Err(SkipReason::LongLine(1)));
+        assert_eq!(cut(&format!("a\r\n{wide}x")), Err(SkipReason::LongLine(2)));
+
+        // A CRLF blank line is a place to cut.
+        let (head, tail) = ("a".repeat(RANGE_BYTES / 4 * 3), "b".repeat(RANGE_BYTES / 2));
+        assert_eq!(
+            cut(&format!("{head}\r\n\r\n{tail}")),
+            Ok(vec![(1, 2, head.len() + 4), (3, 3, tail.len())])
+        );
+    }
+
+    #[test]
     fn a_long_file_is_cut_after_a_blank_line() -> Result<()> {
         let block = format!("{}\n\n", "word ".repeat(199));
         let text = block.repeat(80);
