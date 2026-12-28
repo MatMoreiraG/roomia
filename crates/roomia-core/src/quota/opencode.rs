@@ -564,8 +564,9 @@ impl ProviderStatus {
     }
 
     pub(crate) fn limit_return_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        // No credit has no reset: the provider stays out until a call succeeds.
         if out_of_balance(text) {
-            return next_day(now.with_timezone(&Local));
+            return None;
         }
         return_time(text, now.with_timezone(&Local))
             .or_else(|| daily_cap(text).then(|| next_day(now)).flatten())
@@ -649,7 +650,7 @@ impl ProviderStatus {
     }
 }
 
-/// A provider account with no credit left. It counts as a limit until the next day.
+/// A provider account with no credit left. It has no reset time; see [`record_provider_out`].
 pub(crate) fn out_of_balance(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
@@ -772,6 +773,33 @@ pub(crate) fn record_provider_limit(
     let folder = cache_folder(config);
     std::fs::create_dir_all(&folder)?;
     record_mark(&provider_path(&folder, provider), now, stated)
+}
+
+/// Marks `model`'s provider out with no return time: it stays out until a call succeeds or the
+/// user clears its `opencode-provider-NAME.json` cache file. `None` for Zen.
+pub(crate) fn record_provider_out(
+    config: &Config,
+    model: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    let Some(provider) = model_provider(model) else {
+        return Ok(None);
+    };
+    let folder = cache_folder(config);
+    std::fs::create_dir_all(&folder)?;
+    edit_json(
+        &provider_path(&folder, provider),
+        |cache: &mut ProviderCache| {
+            if cache.cleared_at.is_none_or(|at| at <= now)
+                && cache.limited_at.is_none_or(|at| at <= now)
+            {
+                cache.limited_at = Some(now);
+                cache.until = None;
+                cache.wait_ms = None;
+            }
+            Ok(None)
+        },
+    )
 }
 
 /// Records how a call on `model` ended for its provider: a limit-like failure (already marked by
@@ -1579,21 +1607,25 @@ mod tests {
     }
 
     #[test]
-    fn a_balance_error_makes_the_provider_unavailable_until_the_next_day() -> Result<()> {
+    fn a_balance_error_keeps_the_provider_out_until_a_call_succeeds() -> Result<()> {
         let now = at("2026-12-13T10:00:00Z");
         let error = r#"{"message":"Insufficient balance"}"#;
         assert!(ProviderStatus::limit_error(error));
-        let until = ProviderStatus::limit_return_time(error, now).unwrap();
-        let local = until.with_timezone(&Local);
-        assert_eq!(local.time(), chrono::NaiveTime::MIN);
-        assert_eq!(local.date_naive(), day(now) + chrono::Days::new(1));
+        assert_eq!(ProviderStatus::limit_return_time(error, now), None);
 
         let dir = tempfile::tempdir()?;
-        let path = provider_path(dir.path(), "kenari");
-        record_limit_sample(&path, now, Some(until), None)?;
+        let config = Config {
+            home: dir.path().to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(record_provider_out(&config, "kenari/m", now)?, None);
+        let cache = read_provider(&provider_path(&cache_folder(&config), "kenari"));
+        let later = now + TimeDelta::days(30);
+        assert_eq!(provider_state(&cache, later), ProviderState::Unavailable);
+        let path = provider_path(&cache_folder(&config), "kenari");
+        record_provider_success(&path, later, "kenari/m", 5)?;
         let cache = read_provider(&path);
-        assert_eq!(provider_state(&cache, now), ProviderState::Until(until));
-        assert_eq!(provider_state(&cache, until), ProviderState::Available);
+        assert_eq!(provider_state(&cache, later), ProviderState::Available);
         // No balance says nothing about the daily capacity.
         assert!(cache.samples.is_empty());
         Ok(())
@@ -1621,11 +1653,7 @@ mod tests {
         assert_eq!(until("at 99:99 UTC, at UTC, at é"), None);
         assert!(out_of_balance(NO_CREDITS));
         assert!(!out_of_balance(DAILY_CALLS));
-        assert_eq!(
-            until(NO_CREDITS),
-            next_day(now.with_timezone(&Local)),
-            "same as an insufficient balance"
-        );
+        assert_eq!(until(NO_CREDITS), None, "no credits: no reset at all");
     }
 
     #[test]

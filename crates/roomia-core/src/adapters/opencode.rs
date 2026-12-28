@@ -22,7 +22,7 @@ use crate::{
     quota::{
         ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
         record_model_busy, record_opencode_limit, record_opencode_success, record_provider_limit,
-        record_provider_outcome, refusal_reason,
+        record_provider_out, record_provider_outcome, refusal_reason,
     },
     room::Room,
     wake_opencode,
@@ -194,7 +194,7 @@ pub(super) fn call(
             // Mark the provider before any error is built, so it names the mark that was set.
             let provider_mark = provider_limit
                 .zip(provider_model.as_deref())
-                .and_then(|(stated, model)| mark_provider_limit(config, model, stated));
+                .and_then(|(stated, model)| mark_provider_limit(config, model, stated, no_balance));
             if let Some((until, sample)) = limit {
                 if let Some(sample) = sample {
                     let _ = sample.collect(config);
@@ -227,7 +227,7 @@ pub(super) fn call(
                     provider_limit = Some(until);
                     let mark = provider_model
                         .as_deref()
-                        .and_then(|model| mark_provider_limit(config, model, until));
+                        .and_then(|model| mark_provider_limit(config, model, until, no_balance));
                     let message = text
                         .split_once(ERROR_PREFIX)
                         .map_or(text.as_str(), |(_, rest)| {
@@ -276,11 +276,15 @@ fn mark_provider_limit(
     config: &Config,
     model: &str,
     stated: Option<DateTime<Utc>>,
+    no_balance: bool,
 ) -> Option<DateTime<Utc>> {
-    record_provider_limit(config, model, stated, Utc::now())
-        .ok()
-        .flatten()
-        .or(stated)
+    let now = Utc::now();
+    let marked = if no_balance {
+        record_provider_out(config, model, now)
+    } else {
+        record_provider_limit(config, model, stated, now)
+    };
+    marked.ok().flatten().or(stated)
 }
 
 fn role_config(content: &str, role: &crate::roles::Resolved) -> String {

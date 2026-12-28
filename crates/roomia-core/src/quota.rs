@@ -33,7 +33,8 @@ pub use opencode::{
 };
 pub(crate) use opencode::{
     opencode_limited, out_of_balance, record_model_busy, record_opencode_limit,
-    record_opencode_success, record_provider_limit, record_provider_outcome, refusal_reason,
+    record_opencode_success, record_provider_limit, record_provider_out, record_provider_outcome,
+    refusal_reason,
 };
 
 pub(crate) use cursor::record_cursor_limit;
