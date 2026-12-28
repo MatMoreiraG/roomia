@@ -6,7 +6,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     sync::{Mutex, PoisonError},
 };
 
@@ -38,8 +37,6 @@ use crate::{calls::refuse_model_above_plan, choices::Choices};
 /// How long a menu can be picked from.
 const LIFETIME: TimeDelta = TimeDelta::minutes(10);
 const PAGE: usize = 5;
-/// A note from fewer runs than this gets a `?`.
-const FEW: u32 = 30;
 /// More agents than this with unmarked models are counted together.
 const NAMED_AGENTS: usize = 3;
 
@@ -172,15 +169,6 @@ pub fn guess(task: &str) -> (Category, Level) {
     (category, level)
 }
 
-fn category_name(category: Category) -> &'static str {
-    match category {
-        Category::Build => "build",
-        Category::Analyze => "analyze",
-        Category::Document => "document",
-        Category::Plan => "plan",
-    }
-}
-
 /// One model and effort of an account that the call could use.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offer {
@@ -281,44 +269,10 @@ fn count_unmarked(
         .count()
 }
 
-/// The CLI version of the latest test of this model and effort. Results are kept per version, and
-/// roomia does not know the installed one without running the CLI.
-fn tested_cli(
-    observations: &[Observation],
-    service: &str,
-    model: &str,
-    effort: Option<&str>,
-) -> String {
-    observations
-        .iter()
-        .filter(|run| {
-            run.config.service == service
-                && run.config.model == model
-                && run.config.effort.as_deref() == effort
-        })
-        .max_by_key(|run| run.at)
-        .map(|run| run.config.cli.clone())
-        .unwrap_or_default()
-}
-
-/// The newest edition: numbers in the name compare as numbers, so `2026.10` is after `2026.9`.
-fn newest_edition(editions: impl Iterator<Item = String>) -> Option<String> {
-    editions.max_by_key(|edition| {
-        edition
-            .split(|c: char| !c.is_alphanumeric())
-            .map(|part| (part.parse::<u64>().unwrap_or(0), part.to_owned()))
-            .collect::<Vec<_>>()
-    })
-}
-
 /// The results of the newest edition in the store. Without a store there are none.
 fn test_results() -> Option<(String, Vec<Observation>)> {
     let store = scores::Store::open().ok()?;
-    let files = fs::read_dir(store.dir()).ok()?.flatten();
-    let edition = newest_edition(files.filter_map(|file| {
-        let name = file.file_name().into_string().ok()?;
-        name.strip_suffix(".jsonl").map(str::to_owned)
-    }))?;
+    let edition = store.newest_edition().ok()??;
     let loaded = store.load(&edition, &[]).ok()?;
     Some((edition, loaded.observations))
 }
@@ -406,7 +360,7 @@ pub fn gather(source: &Source, accounts: &[(Instance, Effort)], no_model: Vec<St
                 agent: agent.to_owned(),
                 config: Configuration {
                     service: service.to_owned(),
-                    cli: tested_cli(&observations, service, &model, effort),
+                    cli: scores::latest_cli(&observations, service, &model, effort),
                     effort: effort.map(str::to_owned),
                     model,
                 },
@@ -494,21 +448,15 @@ fn left_text(outlook: &Outlook, now: DateTime<Utc>) -> Option<String> {
 }
 
 fn note_text(inputs: &Inputs, config: &Configuration, kind: Kind) -> String {
-    let note = scores::note(
+    scores::note(
         &inputs.observations,
         &inputs.edition,
         config,
         kind.category,
         Some(kind.level),
         None,
-    );
-    match note.percent {
-        Some(percent) => {
-            let few = if note.n < FEW { " ?" } else { "" };
-            format!("{percent:.0}% of {}{few}", note.n)
-        }
-        None => "not tested".to_owned(),
-    }
+    )
+    .words()
 }
 
 /// What the menu says about the models and agents that have no row.
@@ -657,7 +605,7 @@ impl Menu {
         }
 
         let level = u8::from(self.kind.level);
-        let category = category_name(self.kind.category);
+        let category = self.kind.category.name();
         let mut reply = json!({
             "menu": id,
             "category": category,
@@ -729,27 +677,36 @@ pub fn table(reply: &Value) -> String {
         cells.push(line);
     }
     if cells.len() > 1 {
-        let width = |column: usize| {
-            cells
-                .iter()
-                .filter_map(|line| line.get(column))
-                .map(|cell| cell.chars().count())
-                .max()
-                .unwrap_or_default()
-        };
-        let widths: Vec<usize> = (0..=header.len()).map(width).collect();
-        for line in &cells {
+        lines.extend(aligned(&cells));
+    }
+    lines.extend(reply["more"].as_str().map(str::to_owned));
+    lines.push(format!("To pick: {}", text(&reply["next"])));
+    lines.join("\n")
+}
+
+/// The rows as lines, their columns lined up.
+pub fn aligned(cells: &[Vec<String>]) -> Vec<String> {
+    let columns = cells.iter().map(Vec::len).max().unwrap_or_default();
+    let width = |column: usize| {
+        cells
+            .iter()
+            .filter_map(|line| line.get(column))
+            .map(|cell| cell.chars().count())
+            .max()
+            .unwrap_or_default()
+    };
+    let widths: Vec<usize> = (0..columns).map(width).collect();
+    cells
+        .iter()
+        .map(|line| {
             let padded: Vec<String> = line
                 .iter()
                 .zip(&widths)
                 .map(|(cell, &width)| format!("{cell:<width$}"))
                 .collect();
-            lines.push(padded.join("  ").trim_end().to_owned());
-        }
-    }
-    lines.extend(reply["more"].as_str().map(str::to_owned));
-    lines.push(format!("To pick: {}", text(&reply["next"])));
-    lines.join("\n")
+            padded.join("  ").trim_end().to_owned()
+        })
+        .collect()
 }
 
 struct Kept {
@@ -1271,14 +1228,5 @@ mod tests {
         assert!(!built(0.0).still_offers(&picked));
         let empty = build(scope("t"), BUILD_TWO, &Inputs::default(), now());
         assert!(!empty.still_offers(&picked));
-    }
-
-    #[test]
-    fn the_newest_edition_compares_numbers() {
-        let editions = ["2026.9", "2026.10", "2025.12"].map(str::to_owned);
-        assert_eq!(
-            newest_edition(editions.into_iter()).as_deref(),
-            Some("2026.10")
-        );
     }
 }
