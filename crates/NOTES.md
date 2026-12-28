@@ -1892,15 +1892,17 @@ A job is parked instead of queued for landing only when `vault::session::declare
 
 The window has seven top tabs, each with sub-tabs (`Tab` and `SubTab` in `app/roomia-app/src/state/settings_view.rs`). A tab with one sub-tab shows no sub-tab strip, and the window remembers the last sub-tab open in each tab while it stays open. What each sub-tab edits:
 
-- General: App and rooms edits `settings.json` and lists the hidden rooms.
-- Room: This room edits `room.toml`. Agent routing edits `routing.toml`. Profile file holds the room's profile bar (the profile, Reset all and Save as profile).
-- Agents: Models is the Models and efforts page (below) and edits `settings.json`. Accounts lists the registered accounts.
-- Appearance: Theme selection holds the theme file row. Selected theme holds the other rows of the theme file.
-- Performance: Graphics card holds the Graphics card row. Hardware edits `hardware.toml`.
-- Misc: Budgets edits `budgets.toml`. Trusted folders and Diagnostics follow.
+- General: App and rooms edits `settings.json` and lists the hidden rooms. Notifications and terminal holds the `statusline.*` and `on_finish.*` rows.
+- Room: This room edits `room.toml`. Agent routing edits `routing.toml`. Profile file holds the room's profile bar (the profile, Reset all and Save as profile). This room leaves out the status line and finish notice keys that General shows (`RoomPage::shown_rows`); `room.toml` still overrides them.
+- Agents: Models is the Models and efforts page (below) and edits `settings.json`. Display names edits `names.json`. Signed-in accounts are not listed here: the Accounts button opens Sign in.
+- Appearance: the theme file row, then the other rows of the theme file.
+- Performance: Hardware holds the Graphics card row (`settings.json`) and edits `hardware.toml`.
+- Misc: Budgets edits `budgets.toml`. Trusted folders follows, and Diagnostics shows only while the theme file has a debug key.
 - About.
 
-Not there yet: the notification and terminal rows are not a sub-tab of their own and stay under App and rooms, there is no Display names page, and there is no Usage tab (Budgets sits under Misc, though the code comments call it Usage).
+Not there yet: there is no Usage tab (Budgets sits under Misc, though the code comments call it Usage).
+
+Choosers. A text setting roomia can fill (room at start, default profile, leader account, the resolver, reviewer, wiki and note agents and their models) is a dropdown with "Other..." (`chooser` in `state/settings_view.rs`, filled by `Known::read`). An unset value shows an entry naming its default, and picking it removes the key. Agent routing has no default effort row (#373), and of the role keys only `role`: saving it removes `default_role`, `max_role`, `lock_role` and `roles` from that agent.
 
 Models and efforts (`state/settings_models.rs`, `views/settings_models.rs`). Each registered account gets an expandable block, in alphabetical order, listing every known model and every supported effort. Each model and each effort carries a mark: Blocked, Ask or Direct, saved under `model_permissions` in `settings.json`. A row with no saved mark shows the built-in starting mark (`builtin_model_mark`, see Routing above) with a tip saying it is not set in `settings.json`. A model or effort that is saved in the marks but missing from the current catalog stays listed as Unavailable and can still be edited. The catalog is read in the background when the app starts, at most once an hour (`CATALOG_REFRESH_INTERVAL`), with one refresh running at a time. A failed or empty refresh keeps the last good list for that account, and the page shows how old the list is or the last error.
 
