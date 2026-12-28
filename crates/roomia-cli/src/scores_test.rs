@@ -19,6 +19,7 @@ use roomia_core::{
     action_cost::{Outlook, QuotaForecast, QuotaHistory},
     adapter::{Config, Effort},
     call_policy::{CallVerdict, model_verdict},
+    clean_call::{self, AgentFailure, End, Ran, Session},
     instances::Instance,
     jobs::Jobs,
     posture,
@@ -45,8 +46,6 @@ use crate::{calls::refuse_model_above_plan, menu, scores_cmd};
 const QUICK: usize = 12;
 /// Problems a full run does a second time.
 const REPEATS: usize = 7;
-/// What this build says instead of running a session.
-const NOT_YET: &str = "this build cannot run a session in a clean folder yet";
 const PROMPT: &str = "The current folder holds one task. Read its files, do what they ask, and \
      write what they ask for inside this folder.";
 const CLAIMS_FILE: &str = "claims.json";
@@ -79,54 +78,6 @@ pub struct Args {
     yes: bool,
 }
 
-/// One session of the test: what to run, and where.
-// Read by the core entry, when `Shipped` gets it.
-#[allow(dead_code)]
-pub struct Session<'a> {
-    /// Holds the problem's visible files and nothing else: it is the agent's workspace.
-    pub folder: &'a Path,
-    pub service: &'a str,
-    pub account: &'a str,
-    pub model: &'a str,
-    /// `None` is the effort the CLI uses by itself.
-    pub effort: Option<&'a str>,
-    pub prompt: &'a str,
-    pub limit: Duration,
-}
-
-/// How the agent itself failed. It counts against it.
-// Built by the core entry, when `Shipped` gets it.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug)]
-pub enum AgentFailure {
-    Timeout,
-    BudgetExhausted,
-    InvalidSubmission,
-    ScopeViolation,
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-pub enum End {
-    Finished,
-    Agent(AgentFailure),
-    /// Quota, login, network, sandbox or provider, with the reason. It is not a result.
-    Infrastructure(String),
-}
-
-/// What a session came to.
-#[derive(Debug)]
-pub struct Ran {
-    pub end: End,
-    /// The model that answered, when the provider says, written as `model` was asked for: an
-    /// alias and the full id it stands for are one model.
-    pub answered_by: Option<String>,
-    /// The version text of the service's CLI.
-    pub cli: String,
-    pub seconds: f64,
-    pub tokens: u64,
-}
-
 /// Runs one session. An implementation runs the agent with `folder` as its workspace, in the
 /// required sandbox, as a new session that sees no room files, no vault notes, nothing of other
 /// runs, and not roomia's config folder, where the records of earlier runs are. It returns once
@@ -136,19 +87,11 @@ pub trait Sessions {
 }
 
 /// The sessions of this build.
-struct Shipped;
+struct Shipped<'a>(&'a Instance);
 
-impl Sessions for Shipped {
-    fn run(&mut self, _session: &Session) -> Ran {
-        // THE CORE ENTRY GOES HERE, and only here: the call of roomia-core that runs `_session`
-        // as `Sessions` says, returned as a `Ran`. Until then nothing is started or spent.
-        Ran {
-            end: End::Infrastructure(NOT_YET.to_owned()),
-            answered_by: None,
-            cli: String::new(),
-            seconds: 0.0,
-            tokens: 0,
-        }
+impl Sessions for Shipped<'_> {
+    fn run(&mut self, session: &Session) -> Ran {
+        clean_call::run(self.0, session)
     }
 }
 
@@ -167,16 +110,16 @@ pub trait Account {
     fn held(&mut self) -> Option<Held>;
 }
 
-struct LocalAccount {
+struct LocalAccount<'a> {
     path: PathBuf,
     settings: route::Settings,
-    instance: Instance,
+    instance: &'a Instance,
     history: QuotaHistory,
     model: String,
     effort: Option<Effort>,
 }
 
-impl LocalAccount {
+impl LocalAccount<'_> {
     /// The cached reading: reading it costs nothing.
     fn quota(&self) -> Quota {
         self.instance
@@ -202,7 +145,7 @@ impl LocalAccount {
     }
 }
 
-impl Account for LocalAccount {
+impl Account for LocalAccount<'_> {
     fn outlook(&mut self) -> Outlook {
         let quota = self.quota();
         let service = self.instance.adapter().name();
@@ -459,7 +402,7 @@ pub fn run(args: &Args, room_path: &Path) -> Result<()> {
     let mut account = LocalAccount {
         path,
         settings,
-        instance,
+        instance: &instance,
         history,
         model: args.model.clone(),
         effort,
@@ -468,7 +411,7 @@ pub fn run(args: &Args, room_path: &Path) -> Result<()> {
         &request,
         &Store::open()?,
         &catalog::problems(EDITION),
-        &mut Shipped,
+        &mut Shipped(&instance),
         &mut account,
         // A reader that went away must not end a run with paid sessions in it.
         &mut |line| {
@@ -1437,20 +1380,25 @@ mod tests {
     }
 
     #[test]
-    fn this_build_runs_no_session_and_records_no_result() {
+    fn shipped_refuses_an_unisolated_service_and_records_no_result() {
         let mut bench = Bench::new(catalog_of(1));
         let store = bench.store();
+        let instance =
+            Instance::resolve_at(bench.dir.path(), &route::Settings::default(), "local").unwrap();
+        let mut request = go();
+        request.who.service = instance.adapter().name().to_owned();
+        request.who.account = instance.account_name().to_owned();
         let result = execute(
-            &go(),
+            &request,
             &store,
             &bench.entries,
-            &mut Shipped,
+            &mut Shipped(&instance),
             &mut bench.account,
             &mut |_| {},
         );
         let error = format!("{:#}", result.unwrap_err());
-        let expected = if cfg!(unix) {
-            NOT_YET
+        let expected = if cfg!(target_os = "linux") {
+            "cannot isolate local"
         } else {
             "isolation unavailable"
         };

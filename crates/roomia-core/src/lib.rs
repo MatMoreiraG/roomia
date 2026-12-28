@@ -15,6 +15,7 @@ pub mod call_policy;
 pub mod card_reads;
 pub mod chat;
 pub mod check;
+pub mod clean_call;
 pub mod contract;
 pub mod cost_summary;
 mod culprit;

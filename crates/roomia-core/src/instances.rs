@@ -303,6 +303,12 @@ impl Instance {
         self.dir.as_deref()
     }
 
+    /// A saved key or token cannot be supplied by a read-only CLI login mount.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_saved_login(&self) -> bool {
+        self.saved_login.is_some()
+    }
+
     /// The registered account name this instance signs in as, when it is linked.
     pub fn login(&self) -> Option<&str> {
         self.login.as_deref()
