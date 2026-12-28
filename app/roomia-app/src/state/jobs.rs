@@ -18,7 +18,11 @@ use roomia_core::{
     workspace::hunks::{LineNote, Unit, line_anchor},
 };
 
-use super::{line_input::LineInput, merge::Diff, room::JobState};
+use super::{
+    line_input::{LineInput, Outcome},
+    merge::Diff,
+    room::JobState,
+};
 use crate::theme::{Color, Theme};
 
 mod words {
@@ -26,6 +30,9 @@ mod words {
 
     pub fn untitled_job() -> &'static str {
         t("room_state.untitled_job", "Untitled job")
+    }
+    pub fn choice_all() -> &'static str {
+        t("jobs_state.choice_all", "all")
     }
     pub fn against_estimate(real: &str, estimate: &str, percent: f64) -> String {
         t(
@@ -803,6 +810,98 @@ pub struct Report {
     pub cost: Option<Cost>,
 }
 
+/// A filter of the history list that picks from a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Facet {
+    State,
+    Agent,
+    Reviewer,
+}
+
+/// One line of a filter's list; `None` is "all".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    State(Option<Status>),
+    Agent(Option<String>),
+    Reviewer(Option<TagKind>),
+}
+
+impl Choice {
+    pub fn label(&self) -> String {
+        match self {
+            Self::State(status) => status.map(result_label),
+            Self::Agent(agent) => agent.as_deref(),
+            Self::Reviewer(tag) => tag.map(TagKind::label),
+        }
+        .unwrap_or(words::choice_all())
+        .to_owned()
+    }
+}
+
+/// The order of the State filter's list: live jobs first, then results.
+const STATE_ORDER: [Status; 12] = [
+    Status::Queued,
+    Status::Running,
+    Status::Waiting,
+    Status::Handoff,
+    Status::Merging,
+    Status::Review,
+    Status::Done,
+    Status::Blocked,
+    Status::Failed,
+    Status::Timeout,
+    Status::LimitHit,
+    Status::StoppedAtLimit,
+];
+
+/// The order of the Reviewer filter's list.
+const REVIEW_ORDER: [TagKind; 4] = [
+    TagKind::Leader,
+    TagKind::User,
+    TagKind::NotReviewed,
+    TagKind::AutoCleared,
+];
+
+/// Whether `tags` pass the Reviewer filter. A job the automatic reviewer cleared counts as not
+/// reviewed too: no person looked at it.
+fn reviewed_as(tags: ReviewTags, tag: TagKind) -> bool {
+    match tag {
+        TagKind::Leader => tags.leader,
+        TagKind::User => tags.user,
+        TagKind::NotReviewed => tags.not_reviewed,
+        TagKind::AutoCleared => tags.auto_cleared,
+    }
+}
+
+/// What the history list is narrowed to. A row has to pass every filter that is set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobFilters {
+    pub state: Option<Status>,
+    pub agent: Option<String>,
+    pub reviewer: Option<TagKind>,
+    /// Part of the title or the job id, in any case.
+    pub text: String,
+}
+
+impl JobFilters {
+    /// The positions of the rows that pass, in the list's order.
+    pub fn apply(&self, rows: &[JobRow]) -> Vec<usize> {
+        let text = self.text.trim().to_lowercase();
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                self.state.is_none_or(|status| row.status == status)
+                    && self.agent.as_ref().is_none_or(|agent| row.agent == *agent)
+                    && self.reviewer.is_none_or(|tag| reviewed_as(row.tags(), tag))
+                    && (text.is_empty()
+                        || row.title.to_lowercase().contains(&text)
+                        || row.id.to_lowercase().contains(&text))
+            })
+            .map(|(at, _)| at)
+            .collect()
+    }
+}
+
 /// A part of the report that starts collapsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fold {
@@ -1020,6 +1119,11 @@ pub struct JobsTab {
     marks: HashMap<String, Marks>,
     /// The collapsed parts of the open report that were expanded.
     expanded: Vec<Fold>,
+    filters: JobFilters,
+    /// The box the text filter is typed in.
+    filter_input: LineInput,
+    /// The positions in the rows that pass the filters.
+    visible: Vec<usize>,
 }
 
 impl JobsTab {
@@ -1056,11 +1160,110 @@ impl JobsTab {
             return false;
         }
         self.rows = Some(rows);
+        self.refilter();
         // A job that moved on (sent back, landed) needs its diff shown again.
         let mut shown = std::mem::take(&mut self.shown);
         shown.retain(|id, shown| shown.status == self.status_of(id));
         self.shown = shown;
         true
+    }
+
+    fn refilter(&mut self) {
+        self.visible = self.filters.apply(self.row_list());
+    }
+
+    /// How many rows pass the filters.
+    pub fn visible_len(&self) -> usize {
+        self.visible.len()
+    }
+
+    /// The row drawn at position `ix` of the filtered list.
+    pub fn visible_row(&self, ix: usize) -> Option<&JobRow> {
+        self.row_list().get(*self.visible.get(ix)?)
+    }
+
+    /// What a filter is set to.
+    pub fn chosen(&self, facet: Facet) -> Choice {
+        match facet {
+            Facet::State => Choice::State(self.filters.state),
+            Facet::Agent => Choice::Agent(self.filters.agent.clone()),
+            Facet::Reviewer => Choice::Reviewer(self.filters.reviewer),
+        }
+    }
+
+    /// A filter's list: "all", then what the room's jobs have, and the picked value even when
+    /// no job has it any more.
+    pub fn choices(&self, facet: Facet) -> Vec<Choice> {
+        let rows = self.row_list();
+        match facet {
+            Facet::State => std::iter::once(None)
+                .chain(
+                    STATE_ORDER
+                        .into_iter()
+                        .filter(|status| {
+                            self.filters.state == Some(*status)
+                                || rows.iter().any(|row| row.status == *status)
+                        })
+                        .map(Some),
+                )
+                .map(Choice::State)
+                .collect(),
+            Facet::Agent => {
+                let agents: BTreeSet<&str> = rows
+                    .iter()
+                    .map(|row| row.agent.as_str())
+                    .chain(self.filters.agent.as_deref())
+                    .filter(|agent| !agent.is_empty())
+                    .collect();
+                std::iter::once(None)
+                    .chain(agents.into_iter().map(|agent| Some(agent.to_owned())))
+                    .map(Choice::Agent)
+                    .collect()
+            }
+            Facet::Reviewer => std::iter::once(None)
+                .chain(
+                    REVIEW_ORDER
+                        .into_iter()
+                        .filter(|tag| {
+                            self.filters.reviewer == Some(*tag)
+                                || rows.iter().any(|row| reviewed_as(row.tags(), *tag))
+                        })
+                        .map(Some),
+                )
+                .map(Choice::Reviewer)
+                .collect(),
+        }
+    }
+
+    /// Sets the filter a line of its list stands for. The open panel stays open, also when its
+    /// row no longer passes.
+    pub fn choose(&mut self, choice: Choice) {
+        match choice {
+            Choice::State(status) => self.filters.state = status,
+            Choice::Agent(agent) => self.filters.agent = agent,
+            Choice::Reviewer(tag) => self.filters.reviewer = tag,
+        }
+        self.refilter();
+    }
+
+    pub fn filter_input(&self) -> &LineInput {
+        &self.filter_input
+    }
+
+    /// A key in the text filter's box: Enter keeps the text, Escape clears it, and both leave
+    /// the box. Returns what was done and whether the text filter changed.
+    pub fn type_filter(&mut self, key: &str, typed: Option<&str>) -> (Outcome, bool) {
+        let outcome = self.filter_input.key(key, typed);
+        if outcome == Outcome::Cancel {
+            self.filter_input = LineInput::default();
+        }
+        let text = self.filter_input.text();
+        let changed = self.filters.text != text;
+        if changed {
+            self.filters.text = text;
+            self.refilter();
+        }
+        (outcome, changed)
     }
 
     fn status_of(&self, id: &str) -> Option<Status> {
@@ -1614,6 +1817,186 @@ mod tests {
         assert!(!tab.set_rows(room, rows(list)));
         assert!(tab.set_rows(room, Err("unreadable".into())));
         assert!(tab.row_list().is_empty());
+    }
+
+    fn filter_row(id: &str, status: Status, agent: &str, task: &str, tags: ReviewTags) -> JobRow {
+        let mut job = view(id, status, None);
+        job.agent = agent.into();
+        job.full_task = task.into();
+        let mut row = JobRow::from_view(&job);
+        row.review = Some(ReviewState {
+            tags,
+            auto: None,
+            no_diff: None,
+            asked_leader: false,
+            rejected_by: None,
+            next_step: None,
+            revertible: false,
+        });
+        row
+    }
+
+    fn filter_rows() -> Vec<JobRow> {
+        let leader = ReviewTags {
+            leader: true,
+            ..ReviewTags::default()
+        };
+        let both = ReviewTags {
+            user: true,
+            ..leader
+        };
+        let nobody = ReviewTags {
+            not_reviewed: true,
+            ..ReviewTags::default()
+        };
+        let model = ReviewTags {
+            auto_cleared: true,
+            ..nobody
+        };
+        vec![
+            filter_row("ab1", Status::Done, "codex", "Fix the panel", leader),
+            filter_row("cd2", Status::Done, "claude", "Draw the PANEL", both),
+            filter_row("ef3", Status::Failed, "codex", "Read the log", nobody),
+            filter_row("gh4", Status::Done, "codex", "Sort rows", model),
+            filter_row(
+                "ij5",
+                Status::Running,
+                "claude",
+                "Tidy up",
+                ReviewTags::default(),
+            ),
+        ]
+    }
+
+    fn shown(tab: &JobsTab) -> Vec<&str> {
+        (0..tab.visible_len())
+            .filter_map(|ix| tab.visible_row(ix))
+            .map(|row| row.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn each_filter_narrows_the_list_and_together_they_all_apply() {
+        let list = filter_rows();
+        let pass = |filters: JobFilters| -> Vec<&str> {
+            filters
+                .apply(&list)
+                .into_iter()
+                .map(|at| list[at].id.as_str())
+                .collect()
+        };
+        let none = JobFilters::default();
+        assert_eq!(pass(none.clone()), ["ab1", "cd2", "ef3", "gh4", "ij5"]);
+        let state = |status| JobFilters {
+            state: Some(status),
+            ..none.clone()
+        };
+        assert_eq!(pass(state(Status::Done)), ["ab1", "cd2", "gh4"]);
+        assert_eq!(pass(state(Status::Queued)), Vec::<&str>::new());
+        let agent = JobFilters {
+            agent: Some("claude".into()),
+            ..none.clone()
+        };
+        assert_eq!(pass(agent), ["cd2", "ij5"]);
+        let reviewer = |tag| JobFilters {
+            reviewer: Some(tag),
+            ..none.clone()
+        };
+        assert_eq!(pass(reviewer(TagKind::Leader)), ["ab1", "cd2"]);
+        assert_eq!(pass(reviewer(TagKind::User)), ["cd2"]);
+        assert_eq!(pass(reviewer(TagKind::NotReviewed)), ["ef3", "gh4"]);
+        assert_eq!(pass(reviewer(TagKind::AutoCleared)), ["gh4"]);
+        let text = |text: &str| JobFilters {
+            text: text.into(),
+            ..none.clone()
+        };
+        assert_eq!(pass(text("  panel ")), ["ab1", "cd2"]);
+        assert_eq!(pass(text("EF3")), ["ef3"]);
+        assert_eq!(pass(text("   ")).len(), 5);
+        let all = JobFilters {
+            state: Some(Status::Done),
+            agent: Some("codex".into()),
+            reviewer: Some(TagKind::Leader),
+            text: "fix".into(),
+        };
+        assert_eq!(pass(all.clone()), ["ab1"]);
+        let miss = JobFilters {
+            text: "draw".into(),
+            ..all
+        };
+        assert_eq!(pass(miss), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn filter_lists_offer_what_the_jobs_have_and_keep_the_picked_value() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(room, rows(filter_rows()));
+        let labels = |tab: &JobsTab, facet| -> Vec<String> {
+            tab.choices(facet).iter().map(Choice::label).collect()
+        };
+        assert_eq!(
+            labels(&tab, Facet::State),
+            ["all", "running", "done", "failed"]
+        );
+        assert_eq!(labels(&tab, Facet::Agent), ["all", "claude", "codex"]);
+        assert_eq!(
+            labels(&tab, Facet::Reviewer),
+            [
+                "all",
+                "leader reviewed",
+                "user reviewed",
+                "not reviewed",
+                "model checked, no person"
+            ]
+        );
+        assert_eq!(tab.chosen(Facet::State).label(), "all");
+
+        tab.choose(Choice::State(Some(Status::Running)));
+        assert_eq!(tab.chosen(Facet::State).label(), "running");
+        assert_eq!(shown(&tab), ["ij5"]);
+
+        // The job finished: the list is filtered again, and the picked state stays on offer.
+        let mut finished = filter_rows();
+        finished[4].status = Status::Done;
+        assert!(tab.set_rows(room, rows(finished)));
+        assert!(shown(&tab).is_empty());
+        assert_eq!(
+            labels(&tab, Facet::State),
+            ["all", "running", "done", "failed"]
+        );
+        tab.choose(Choice::State(None));
+        assert_eq!(tab.visible_len(), 5);
+        assert_eq!(labels(&tab, Facet::State), ["all", "done", "failed"]);
+    }
+
+    #[test]
+    fn typing_filters_the_list_and_escape_clears_the_text() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(room, rows(filter_rows()));
+        tab.toggle("ab1");
+        assert_eq!(tab.type_filter("l", Some("l")), (Outcome::Edited, true));
+        tab.type_filter("o", Some("o"));
+        tab.type_filter("g", Some("g"));
+        assert_eq!(shown(&tab), ["ef3"]);
+        // The open panel stays when its row is filtered out.
+        assert_eq!(tab.open(), Some("ab1"));
+        assert_eq!(tab.row_list().len(), 5);
+        assert_eq!(tab.type_filter("left", None), (Outcome::Edited, false));
+        assert_eq!(tab.type_filter("enter", None), (Outcome::Submit, false));
+        assert_eq!(shown(&tab), ["ef3"]);
+        assert_eq!(tab.type_filter("escape", None), (Outcome::Cancel, true));
+        assert_eq!(tab.filter_input().text(), "");
+        assert_eq!(tab.visible_len(), 5);
+
+        // Another room starts with no filters.
+        tab.choose(Choice::Agent(Some("claude".into())));
+        tab.show_room(Path::new("/b"));
+        assert_eq!(tab.chosen(Facet::Agent), Choice::Agent(None));
+        assert_eq!(tab.visible_len(), 0);
     }
 
     #[test]
