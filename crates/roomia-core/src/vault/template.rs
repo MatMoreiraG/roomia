@@ -206,8 +206,6 @@ mod tests {
         }
         assert!(new.contains("`decisions/`") && new.contains("`problems/`"));
         let with_files = start_folders(|folder| folder == "files");
-        assert!(
-            with_files.contains("`files/`") && !with_files.contains("`modules/`")
-        );
+        assert!(with_files.contains("`files/`") && !with_files.contains("`modules/`"));
     }
 }

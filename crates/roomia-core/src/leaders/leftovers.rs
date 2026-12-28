@@ -44,9 +44,8 @@ pub enum Resume {
 
 /// End the other leader. Ask before resuming if any remaining processes need attention.
 pub fn end_for_resume(record: &Record, grace: Grace) -> Result<Resume, String> {
-    end_and_check(record, grace).map_err(|error| {
-        format!("could not end the other leader: {error:#}. Nothing was resumed.")
-    })
+    end_and_check(record, grace)
+        .map_err(|error| format!("could not end the other leader: {error:#}. Nothing was resumed."))
 }
 
 /// End `record`'s leader (`end`) and say which of its processes still need attention.

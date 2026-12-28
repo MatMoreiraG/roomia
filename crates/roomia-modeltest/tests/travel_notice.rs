@@ -1978,7 +1978,7 @@ fn seeded_generator_is_deterministic_and_varies_situations() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn entry_gate_across_all_levels_and_seeds()-> Result<()> {
+fn entry_gate_across_all_levels_and_seeds() -> Result<()> {
     let valid_claims_bytes = serde_json::to_vec(&done_claims())?;
 
     for level in 1..=3 {
@@ -2179,7 +2179,7 @@ fn entry_gate_across_all_levels_and_seeds()-> Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn untrusted_claims_and_hostile_bytes_never_panic_or_error()-> Result<()> {
+fn untrusted_claims_and_hostile_bytes_never_panic_or_error() -> Result<()> {
     let problem = TravelNotice::new(3, 2)?;
     let derived = NoticeFixture::from_visible(&problem.visible_files(), 3);
     let valid = derived.render_valid_a();
@@ -2267,7 +2267,7 @@ fn untrusted_claims_and_hostile_bytes_never_panic_or_error()-> Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn free_text_and_history_are_independent_of_the_forms()-> Result<()> {
+fn free_text_and_history_are_independent_of_the_forms() -> Result<()> {
     let problem = TravelNotice::new(3, 2)?;
     let fixture = NoticeFixture::from_visible(&problem.visible_files(), 3);
     let valid = fixture.render_valid_a();
@@ -2317,7 +2317,7 @@ Do not book before approval: send `manager-approval` to `travelhub`";
 
 #[cfg(unix)]
 #[test]
-fn section_errors_are_local()-> Result<()> {
+fn section_errors_are_local() -> Result<()> {
     let problem = TravelNotice::new(2, 1)?;
     let files = problem.visible_files();
     let valid = NoticeFixture::from_visible(&files, 2).render_valid_a();

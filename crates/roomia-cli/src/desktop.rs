@@ -125,7 +125,10 @@ pub fn leader_stop(room: &Room, pid: Option<u32>) -> Result<()> {
     let mut found = running(room)?;
     if let Some(pid) = pid {
         found.retain(|found| found.record.pid == pid);
-        ensure!(!found.is_empty(), "no leader of this room runs as PID {pid}");
+        ensure!(
+            !found.is_empty(),
+            "no leader of this room runs as PID {pid}"
+        );
     }
     match found.as_slice() {
         [] => println!("No leader of this room is running."),

@@ -249,6 +249,9 @@ enum Action {
         /// Workspace to remove; defaults to the room workspace or the current folder.
         path: Option<PathBuf>,
     },
+    /// Check what would refuse a call before it starts: each agent's program, login and linked
+    /// CLI configuration.
+    Doctor,
     /// Check or confirm agents whose senior role can run without a required sandbox.
     Sandbox {
         #[command(subcommand)]
@@ -2586,6 +2589,7 @@ fn run(
         Action::Trust { list: true, .. } => trust_list()?,
         Action::Untrust { path } => untrust_command(path, explicit_room)?,
         Action::Sandbox { action } => sandbox_cmd::run(action, room_path)?,
+        Action::Doctor => preflight::doctor(room_path)?,
         Action::Approvals { action } => approvals_command(action, room_path, explicit_room)?,
         Action::Limits {
             action:
@@ -3951,8 +3955,8 @@ fn job_command(
         "log" => {
             let selector = target.as_deref().context("missing job id to print")?;
             let path = jobs.log_file(selector)?;
-            let mut log = fs::File::open(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
+            let mut log =
+                fs::File::open(&path).with_context(|| format!("reading {}", path.display()))?;
             io::copy(&mut log, &mut io::stdout().lock())?;
         }
         "dismiss" => {
@@ -4533,9 +4537,7 @@ fn theme_command(action: ThemeAction) -> Result<()> {
                 let file = files
                     .iter()
                     .find(|file| **file == name || file_label(file) == name)
-                    .with_context(|| {
-                        format!("no theme {name}; `roomia theme list` shows them")
-                    })?;
+                    .with_context(|| format!("no theme {name}; `roomia theme list` shows them"))?;
                 settings.set_text(THEME_FILE_KEY, file)?;
             }
         }

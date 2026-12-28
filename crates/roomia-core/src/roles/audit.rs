@@ -1333,8 +1333,7 @@ mod tests {
     fn a_sandboxed_read_only_call_is_still_blamed_for_workspace_files() -> Result<()> {
         for rank in [0, 1] {
             let changed = [".roomia/board.md", "lib.rs", "deploy/settings"];
-            let blamed = read_only_blame(rank, true, &changed)?
-                .context("expected a violation")?;
+            let blamed = read_only_blame(rank, true, &changed)?.context("expected a violation")?;
             assert!(blamed.contains("protected path changed"), "{blamed}");
             assert!(blamed.contains("lib.rs"), "{blamed}");
             assert!(!blamed.contains("board.md"), "{blamed}");

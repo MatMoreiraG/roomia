@@ -402,13 +402,13 @@ fn permission_object(config: &mut Map<String, Value>) -> &mut Value {
 pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     let home =
         roomia_platform::fs::canonicalize(home).context("could not resolve OpenCode home")?;
-    state_dirs_with(&home, |var| crate::platform::user_folder(&home, var))
+    state_dirs_with(&home, |var| crate::platform::user_folder(&home, var), true)
 }
 
 /// The state folders of an account kept in `dir`, whose XDG folders are its `config`, `data`,
 /// `state` and `cache` subfolders.
 pub(crate) fn account_state(dir: &Path) -> Result<Vec<PathBuf>> {
-    state_dirs_with(dir, |var| {
+    let xdg = |var: &str| {
         let sub = match var {
             "XDG_CONFIG_HOME" => "config",
             "XDG_DATA_HOME" => "data",
@@ -416,12 +416,14 @@ pub(crate) fn account_state(dir: &Path) -> Result<Vec<PathBuf>> {
             _ => "cache",
         };
         Some(dir.join(sub))
-    })
+    };
+    state_dirs_with(dir, xdg, false)
 }
 
 fn state_dirs_with(
     home: &Path,
     mut xdg_var: impl FnMut(&str) -> Option<PathBuf>,
+    linked_config: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for (var, relative, optional) in [
@@ -444,6 +446,24 @@ fn state_dirs_with(
             (home.to_path_buf(), Path::new(relative))
         };
         let path = base.join(tail);
+        // Folders OpenCode loads code from when present (installed packages, and plugin and
+        // tool scripts of its config), made empty so the sandbox binds them read-only before an
+        // agent could make one (see `STATE_CODE`).
+        let loaders: &[&str] = match var {
+            "XDG_CACHE_HOME" => &["bin", "node_modules", "packages"],
+            "XDG_DATA_HOME" => &["bin"],
+            "XDG_CONFIG_HOME" => &["plugin", "plugins", "tool", "tools"],
+            _ => &[],
+        };
+        // A config folder reached through a link (dotfiles) is read-only in the sandbox.
+        if optional
+            && linked_config
+            && let Some(real) = crate::platform::linked_config_folder(&path)?
+        {
+            crate::platform::make_missing(&real, loaders)?;
+            dirs.push(real);
+            continue;
+        }
         // Check each component before creating directories so an alias cannot widen the bind.
         let mut component_path = base;
         for component in tail.components() {
@@ -464,15 +484,6 @@ fn state_dirs_with(
             }
         }
         if path.try_exists()? {
-            // Folders OpenCode loads code from when present (installed packages, and plugin
-            // and tool scripts of its config), made empty so the sandbox binds them read-only
-            // before an agent could make one (see `STATE_CODE`).
-            let loaders: &[&str] = match var {
-                "XDG_CACHE_HOME" => &["bin", "node_modules", "packages"],
-                "XDG_DATA_HOME" => &["bin"],
-                "XDG_CONFIG_HOME" => &["plugin", "plugins", "tool", "tools"],
-                _ => &[],
-            };
             crate::platform::make_missing(&path, loaders)?;
             dirs.push(roomia_platform::fs::canonicalize(&path)?);
             ensure!(dirs.last() == Some(&path), "OpenCode sandbox path changed");
@@ -1814,13 +1825,14 @@ custom/unknown
         let config = xdg.path().join("config");
         fs::create_dir_all(config.join("opencode"))?;
         let home_canon = roomia_platform::fs::canonicalize(home.path())?;
-        let dirs = state_dirs_with(&home_canon, |var| match var {
+        let xdg_var = |var: &str| match var {
             "XDG_DATA_HOME" => Some(data.clone()),
             "XDG_CACHE_HOME" => Some(cache.clone()),
             "XDG_STATE_HOME" => Some(state.clone()),
             "XDG_CONFIG_HOME" => Some(config.clone()),
             _ => None,
-        })?;
+        };
+        let dirs = state_dirs_with(&home_canon, xdg_var, true)?;
         let xdg_canon = roomia_platform::fs::canonicalize(xdg.path())?;
         assert_eq!(
             dirs,
