@@ -6,6 +6,7 @@ pub mod catalog;
 mod collect;
 pub mod dispatch_incident;
 pub mod event_announcement;
+pub mod festival_roster;
 pub mod loyalty_audit;
 pub mod office_archive;
 pub mod payable_mailbox;
