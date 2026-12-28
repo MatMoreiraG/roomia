@@ -1748,7 +1748,9 @@ impl Worktree {
         }
         // Save the index separately so a partially staged file keeps both versions.
         self.commit_index(&chair_subject(id, true))?;
-        worktree_git(&self.path, ["add", "-u", "--", "."])?;
+        // No pathspec: Git refuses `.` when it matches no file, as in a tree without files,
+        // and this runs from the checkout's root, so it covers the same files.
+        worktree_git(&self.path, ["add", "-u"])?;
         let take: Vec<PathBuf> = self
             .untracked_files()?
             .into_iter()
@@ -6712,6 +6714,26 @@ mod tests {
         let head = job.seal("outbox", &[".".into()])?;
         let tree = git_text(&job.path, &["ls-tree", "-r", "--name-only", &head])?;
         assert!(!tree.contains(OUTBOX), "{tree}");
+        Ok(())
+    }
+
+    #[test]
+    fn sealing_a_tree_without_files_and_only_a_report_is_no_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = roomia_platform::fs::canonicalize(dir.path())?.join("project");
+        fs::create_dir(&project)?;
+        worktree_git(&project, ["init", "-q", "-b", "main"])?;
+        worktree_git(&project, ["commit", "-q", "--allow-empty", "-m", "base"])?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "empty-tree")?;
+        fs::create_dir_all(job.path.join("deliverables"))?;
+        fs::write(job.path.join("deliverables/report.md"), "report")?;
+
+        assert_eq!(job.seal("empty-tree", &[])?, job.base);
+        assert_eq!(
+            fs::read_to_string(job.path.join("deliverables/report.md"))?,
+            "report"
+        );
         Ok(())
     }
 
