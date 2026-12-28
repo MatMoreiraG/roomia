@@ -149,6 +149,14 @@ pub mod text {
     pub fn reserved_prefix() -> &'static str {
         t("settings.models.reserved", "reserved:")
     }
+
+    pub fn expand_all() -> &'static str {
+        t("settings.models.expand_all", "Expand all")
+    }
+
+    pub fn collapse_all() -> &'static str {
+        t("settings.models.collapse_all", "Collapse all")
+    }
 }
 
 /// Canonical display order of known effort levels.
@@ -306,6 +314,33 @@ impl ModelsUiState {
 
     pub fn is_expanded(&self, account: &str) -> bool {
         self.expanded.contains(account)
+    }
+
+    pub fn expand_all<'a>(&mut self, accounts: impl IntoIterator<Item = &'a str>) {
+        for account in accounts {
+            self.expanded.insert(account.to_owned());
+        }
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+    }
+
+    pub fn all_expanded<'a>(&self, accounts: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut any = false;
+        for account in accounts {
+            any = true;
+            if !self.expanded.contains(account) {
+                return false;
+            }
+        }
+        any
+    }
+
+    pub fn any_expanded<'a>(&self, accounts: impl IntoIterator<Item = &'a str>) -> bool {
+        accounts
+            .into_iter()
+            .any(|account| self.expanded.contains(account))
     }
 }
 
@@ -1454,5 +1489,25 @@ mod tests {
         warm_gate.finish(t0, warm);
         assert!(!warm_gate.try_begin(t0 + TimeDelta::minutes(9)));
         assert!(warm_gate.try_begin(t0 + TimeDelta::minutes(10)));
+    }
+
+    #[test]
+    fn expand_all_and_collapse_all_update_models_ui_state() {
+        let accounts = ["agy", "claude", "codex"];
+        let mut ui = ModelsUiState::default();
+        assert!(!ui.any_expanded(accounts));
+        assert!(!ui.all_expanded(accounts));
+
+        ui.toggle("claude");
+        assert!(ui.any_expanded(accounts));
+        assert!(!ui.all_expanded(accounts));
+
+        ui.expand_all(accounts);
+        assert!(ui.any_expanded(accounts));
+        assert!(ui.all_expanded(accounts));
+
+        ui.collapse_all();
+        assert!(!ui.any_expanded(accounts));
+        assert!(!ui.all_expanded(accounts));
     }
 }
