@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -832,8 +832,7 @@ struct ApiModel {
     model: String,
     enabled: Option<bool>,
     variants: Option<Vec<ApiVariant>>,
-    #[serde(default)]
-    cost: Cost,
+    cost: Option<Cost>,
 }
 
 #[derive(Deserialize)]
@@ -841,13 +840,12 @@ struct ApiVariant {
     id: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Cost {
     One(Price),
     Many(Vec<Price>),
-    #[default]
-    Unknown,
+    Other(IgnoredAny),
 }
 
 #[derive(Deserialize)]
@@ -909,9 +907,9 @@ fn parse_api_costs(text: &str) -> Option<Costs> {
             continue;
         }
         let free = match &entry.cost {
-            Cost::One(price) => price.is_zero(),
-            Cost::Many(prices) => prices.iter().any(Price::is_zero),
-            Cost::Unknown => false,
+            Some(Cost::One(price)) => price.is_zero(),
+            Some(Cost::Many(prices)) => prices.iter().any(Price::is_zero),
+            Some(Cost::Other(_)) | None => false,
         };
         if entry.provider != LOCAL_PROVIDER && free {
             costs.zero_cost.push(id.clone());
@@ -1581,6 +1579,17 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].model, "off");
         assert!(!listed[0].enabled);
+    }
+
+    #[test]
+    fn an_unknown_price_is_not_free_and_keeps_the_list() {
+        let costs = [r#""x""#, "null", "[[0]]", r#"{"input": "0", "output": 0}"#]
+            .map(|cost| format!(r#"{{"providerID": "p", "modelID": "m", "cost": {cost}}}"#));
+        for cost in costs {
+            let costs = parse_api_costs(&format!(r#"{{"data": [{cost}]}}"#)).unwrap();
+            assert_eq!(costs.models, ["p/m"]);
+            assert!(costs.zero_cost.is_empty());
+        }
     }
 
     #[test]
