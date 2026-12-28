@@ -47,6 +47,7 @@ pub mod quota;
 pub mod registry;
 pub mod roles;
 pub mod room;
+pub mod room_data;
 mod room_identity;
 pub mod room_locator;
 pub mod route;
