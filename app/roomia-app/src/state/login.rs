@@ -214,63 +214,63 @@ pub struct LoginLaunch {
     pub display: String,
 }
 
-/// The launch for `flow`. An additional account is created with `roomia account add SERVICE
-/// --name NAME --method login --yes --no-login`, then `roomia login NAME` runs its login. The
-/// shell stays session leader, so `roomia` sees a user terminal; every value goes in as an
-/// argument, never into the script.
+/// The launch for `flow`. An additional account is created and signed in with `roomia account
+/// add SERVICE --name NAME --method login --yes`, which runs the CLI's own login once the account
+/// exists.
 pub fn launch(agent: Agent, flow: Flow, roomia: &Path, taken: &[String]) -> LoginLaunch {
-    match flow {
+    let (target, program, args): (_, OsString, Vec<OsString>) = match flow {
         Flow::Primary => {
             let (program, args) = primary_login(agent);
-            let mut display = program.to_owned();
-            for arg in args {
-                display.push(' ');
-                display.push_str(arg);
-            }
-            LoginLaunch {
-                agent,
-                target: Target::Primary,
-                program: Program::Exec {
-                    program: "/bin/sh".into(),
-                    args: [
-                        OsString::from("-c"),
-                        Program::shell_script(r#""$0" "$@""#).into(),
-                        program.into(),
-                    ]
-                    .into_iter()
-                    .chain(args.iter().map(OsString::from))
-                    .collect(),
-                },
-                display,
-            }
+            (
+                Target::Primary,
+                program.into(),
+                args.iter().map(OsString::from).collect(),
+            )
         }
         Flow::Additional => {
             let service = agent.name();
             let name = next_account_name(service, taken);
-            let script = Program::shell_script(
-                r#"roomia=$0 service=$1 name=$2
-"$roomia" account add "$service" --name "$name" --method login --yes --no-login &&
-"$roomia" login "$name""#,
-            );
-            LoginLaunch {
-                agent,
-                target: Target::Account(name.clone()),
-                program: Program::Exec {
-                    program: "/bin/sh".into(),
-                    args: vec![
-                        "-c".into(),
-                        script.into(),
-                        roomia.as_os_str().to_owned(),
-                        service.into(),
-                        OsString::from(&name),
-                    ],
-                },
-                display: format!(
-                    "roomia account add {service} --name {name} --method login --yes --no-login \
-                     && roomia login {name}"
-                ),
-            }
+            let args = ["account", "add", service, "--name", &name]
+                .into_iter()
+                .chain(["--method", "login", "--yes"])
+                .map(OsString::from)
+                .collect();
+            (Target::Account(name), roomia.into(), args)
         }
+    };
+    let mut display = match flow {
+        Flow::Primary => program.to_string_lossy().into_owned(),
+        Flow::Additional => "roomia".to_owned(),
+    };
+    for arg in &args {
+        display.push(' ');
+        display.push_str(&arg.to_string_lossy());
+    }
+    LoginLaunch {
+        agent,
+        target,
+        program: exec(program, args),
+        display,
+    }
+}
+
+/// `program ARGS` in the terminal. On Unix a shell that ignores Ctrl-C stays session leader, so
+/// the program sees a user terminal and the pane shows how it ended; every value goes in as an
+/// argument, never into the script. Windows has no such shell, and the program starts directly.
+fn exec(program: OsString, args: Vec<OsString>) -> Program {
+    if cfg!(windows) {
+        return Program::Exec { program, args };
+    }
+    Program::Exec {
+        program: "/bin/sh".into(),
+        args: [
+            OsString::from("-c"),
+            Program::shell_script(r#""$0" "$@""#).into(),
+            program,
+        ]
+        .into_iter()
+        .chain(args)
+        .collect(),
     }
 }
 
@@ -291,9 +291,7 @@ impl Scope {
                 settings: Settings::load(room.path()).unwrap_or_default(),
             };
         }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let home = roomia_platform::dirs::home().unwrap_or_else(|| PathBuf::from("/"));
         Self {
             path: home.clone(),
             workspace: home,
@@ -507,24 +505,49 @@ mod tests {
     }
 
     #[test]
-    fn launches_run_the_provider_login_or_create_an_account_first() {
+    fn launches_run_the_provider_login_or_create_and_sign_in_an_account() {
         let roomia = Path::new("/opt/roomia");
+        // The program and its arguments, past the shell that wraps them on Unix.
+        let command = |program: &Program| {
+            let Program::Exec { program, args } = program else {
+                panic!("an exec launch");
+            };
+            if cfg!(windows) {
+                return [program.clone()]
+                    .into_iter()
+                    .chain(args.clone())
+                    .collect::<Vec<_>>();
+            }
+            assert_eq!(program, "/bin/sh");
+            assert_eq!(args[0], "-c");
+            assert!(args[1].to_str().unwrap().starts_with("trap : INT\n"));
+            args[2..].to_vec()
+        };
+
         let first = launch(Agent::Claude, Flow::Primary, roomia, &[]);
         assert_eq!(first.target, Target::Primary);
         assert_eq!(first.display, "claude auth login");
-        let Program::Exec { program, args } = &first.program else {
-            panic!("an exec launch");
-        };
-        assert_eq!(program, "/bin/sh");
-        assert_eq!(&args[2..], ["claude", "auth", "login"]);
+        assert_eq!(command(&first.program), ["claude", "auth", "login"]);
 
         let extra = launch(Agent::Codex, Flow::Additional, roomia, &["codex2".into()]);
         assert_eq!(extra.target, Target::Account("codex3".into()));
-        let Program::Exec { args, .. } = &extra.program else {
-            panic!("an exec launch");
-        };
-        assert_eq!(&args[2..], ["/opt/roomia", "codex", "codex3"]);
-        assert!(args[1].to_str().unwrap().contains("--no-login"));
-        assert!(extra.display.ends_with("roomia login codex3"));
+        assert_eq!(
+            command(&extra.program),
+            [
+                "/opt/roomia",
+                "account",
+                "add",
+                "codex",
+                "--name",
+                "codex3",
+                "--method",
+                "login",
+                "--yes"
+            ]
+        );
+        assert_eq!(
+            extra.display,
+            "roomia account add codex --name codex3 --method login --yes"
+        );
     }
 }

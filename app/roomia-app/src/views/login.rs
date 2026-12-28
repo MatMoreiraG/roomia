@@ -270,7 +270,7 @@ impl RoomiaApp {
                         Flow::Additional => scope.taken_names(),
                         Flow::Primary => Vec::new(),
                     };
-                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let home = roomia_platform::dirs::home();
                     (login::launch(agent, flow, &roomia, &taken), home)
                 })
                 .await;
