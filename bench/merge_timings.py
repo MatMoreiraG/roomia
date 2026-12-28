@@ -17,7 +17,9 @@ accepted_unverified, with a landed commit):
     single       landed alone, never marked merge_alone
     left batch   landed alone after a batch that did not land (merge_alone);
                  shown apart because its times can include the shared run
-A job from a split batch that landed in a smaller batch counts as batched.
+A job from a split batch that landed in a smaller batch counts as batched. If it
+was to be tested again with others but landed by itself (they left the queue, say),
+it counts as single, although its times include the shared run.
 
 Durations, from the job's recorded StageTimes:
     queue        entered_merge_queue to the start of the first gate command
@@ -138,6 +140,10 @@ def collect(room, ids):
         if not isinstance(record, dict):
             excluded["record unreadable"] += 1
             continue
+        # A case-insensitive filesystem opens one record under two selections.
+        if record.get("id", job_id) != job_id:
+            excluded["record of another job"] += 1
+            continue
         group, why = classify(record)
         if group is None:
             excluded[why] += 1
@@ -217,13 +223,50 @@ def selftest():
         "none1": {"task": secret},
     }
     ids = [*records, "one1", "gone1", "../escape", "broken1"]
+
+    # Missing and malformed fields, and a split batch, in a selection of their own.
+    bare = record()
+    del bare["stages"]
+    garbled = record()
+    garbled["stages"] = {
+        "called": secret,
+        "entered_merge_queue": 5,
+        "test_commands": [None, {"started": "2026-13-01T00:00:00Z"}],
+        "ended": "2026-01-01T00:01:00",  # no zone
+    }
+    listed = record()
+    listed["stages"] = [secret]
+    odd_batch = record()
+    odd_batch["merge"]["batch"] = secret
+    odd = {
+        "bare1": bare,
+        "mal1": garbled,
+        "mal2": listed,
+        "mal3": odd_batch,
+        "copy1": record(id="one1"),
+        # The failed shared run stays recorded before the run of the smaller batch.
+        "split1": record(runs=((20, 30), (40, 55)), batch=["split2"], id="split1"),
+    }
+    odd_ids = [*odd, "mal1"]
     with tempfile.TemporaryDirectory() as temp:
         jobs = Path(temp) / ".roomia" / "jobs"
         jobs.mkdir(parents=True)
-        for job_id, value in records.items():
+        for job_id, value in {**records, **odd}.items():
             (jobs / f"{job_id}.json").write_text(json.dumps(value))
         (jobs / "broken1.json").write_text(f"{{{secret}")
         groups, excluded = collect(temp, ids)
+        odd_groups, odd_excluded = collect(temp, odd_ids)
+
+    for metric, value in zip(METRICS, (10.0, 25.0, 60.0)):
+        got = summarize(odd_groups["single"], metric)
+        check(got == (0, 3, None, None), f"malformed {metric}: {got}")
+        got = summarize(odd_groups["batched"], metric)
+        check(got == (1, 0, value, value), f"split batch {metric}: {got}")
+    want = {"selected twice": 1, "unknown batch membership": 1, "record of another job": 1}
+    check(dict(odd_excluded) == want, f"malformed excluded: {dict(odd_excluded)}")
+    report = render(len(odd_ids), odd_groups, odd_excluded)
+    check(secret not in report, "the report shows recorded text")
+    check("Selected: 7. Measured: 4. Excluded: 3." in report, "malformed totals")
 
     expected = {
         ("single", "queue"): (3, 0, 10.0, 30.0),
