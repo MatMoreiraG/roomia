@@ -11,12 +11,11 @@
 //! deadline reads as expired even when nobody wrote that, so a request left by a call that crashed
 //! is harmless: no one waits on it, the app no longer shows it and a late answer does not land.
 //!
-//! `kind` says what is asked: a call past the quota ask level, or a call that asks for a role
-//! above the agent's highest one (#98), a call that asks for an effort above the account's
-//! default effort, a call that asks for a timeout above the role's default time limit (#218), or
-//! a call that overrides `call_defaults`, or a follow-up turn past a conversation's round-trip
-//! limit (#249). All use the same files, dialog and wait. A kind written
-//! by a newer roomia reads as [`Kind::Other`], so an older app still shows and answers it.
+//! `kind` says what is asked: a call past the quota ask level, a call that asks for a role above
+//! the agent's highest one (#98), a call that asks for a timeout above the role's default time
+//! limit (#218), or a follow-up turn past a conversation's round-trip limit (#249). All use the
+//! same files, dialog and wait. A kind this build does not know reads as [`Kind::Other`], so it is
+//! still shown and answered.
 
 use roomia_platform::fs::FileLock as _;
 use std::{
@@ -56,15 +55,11 @@ pub enum Kind {
     QuotaAsk,
     /// The call asks for a role above the agent's highest role.
     Role,
-    /// An effort above the account's default.
-    Effort,
     /// A timeout above the role's default.
     Caps,
-    /// A model or effort override.
-    CallDefault,
     /// A follow-up past a conversation's round-trip limit.
     ConversationLimit,
-    /// A kind this build does not know, written by a newer roomia.
+    /// A kind this build does not know, written by another version of roomia.
     #[serde(other)]
     Other,
 }
@@ -74,9 +69,7 @@ impl Kind {
         match self {
             Self::QuotaAsk => "quota-ask",
             Self::Role => "role",
-            Self::Effort => "effort",
             Self::Caps => "caps",
-            Self::CallDefault => "call-default",
             Self::ConversationLimit => "conversation-limit",
             Self::Other => "other",
         }
@@ -112,8 +105,8 @@ pub struct New<'a> {
     pub percent: Option<f32>,
     /// The role the call asks for, for [`Kind::Role`].
     pub role: Option<&'a str>,
-    /// Why the leader needs this override, for [`Kind::CallDefault`], [`Kind::Effort`],
-    /// [`Kind::Caps`], [`Kind::Role`] and [`Kind::ConversationLimit`].
+    /// Why the leader needs this override, for [`Kind::Caps`], [`Kind::Role`] and
+    /// [`Kind::ConversationLimit`].
     pub reason: Option<&'a str>,
     pub task: &'a str,
 }
@@ -234,14 +227,8 @@ impl Request {
             (Kind::Role, _) => {
                 format!("It asks for the {role} role, above this agent's highest role.")
             }
-            (Kind::Effort, _) => {
-                format!("This asks for an effort above account {account}'s default effort.")
-            }
             (Kind::Caps, _) => {
                 format!("This asks for a time limit above the {role} role's default.")
-            }
-            (Kind::CallDefault, _) => {
-                format!("This overrides account {account}'s default model or effort.")
             }
             (Kind::ConversationLimit, _) => {
                 "This sends another turn past the round-trip limit of an open conversation."
@@ -318,26 +305,12 @@ pub fn refusal(request: &Request, state: State, timeout: ApprovalTimeout) -> Opt
             ),
             "Choose a role within the agent's highest role, or another agent.",
         ),
-        Kind::Effort => (
-            format!(
-                "it asked for an effort above account {}'s default ({})",
-                request.account, request.detail
-            ),
-            "Call again with the account's default effort, or choose another account.",
-        ),
         Kind::Caps => (
             format!(
                 "it asked for a time limit above the role's default ({})",
                 request.detail
             ),
             "Call again within the role's time limit, or choose a role with a higher limit.",
-        ),
-        Kind::CallDefault => (
-            format!(
-                "it overrode account {}'s call_defaults ({})",
-                request.account, request.detail
-            ),
-            "Call again with the account's default model and effort, or choose another account.",
         ),
         Kind::ConversationLimit => (
             format!(
@@ -569,19 +542,6 @@ mod tests {
         }
     }
 
-    fn call_default_request() -> New<'static> {
-        New {
-            kind: Kind::CallDefault,
-            agent: "claude2",
-            account: "claude2",
-            detail: "model opus (default sonnet)".into(),
-            percent: None,
-            role: None,
-            reason: Some("Needs deeper architectural reasoning."),
-            task: "Review the concurrency design",
-        }
-    }
-
     fn caps_request() -> New<'static> {
         New {
             kind: Kind::Caps,
@@ -635,7 +595,6 @@ mod tests {
         for (request, part) in [
             (role_request(), "the senior role"),
             (caps_request(), "above the intern role's default"),
-            (call_default_request(), "account work's default model"),
             (conversation_request(), "round-trip limit"),
         ] {
             let text = question(request);
@@ -666,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn a_caps_request_says_the_role_limit_and_follows_call_default_timeout() -> Result<()> {
+    fn a_caps_request_says_the_role_limit_and_follows_the_timeout_setting() -> Result<()> {
         let request = Request::new(caps_request(), Utc::now(), WAIT);
         let value = serde_json::to_value(&request)?;
         assert_eq!(value["kind"], "caps");
@@ -691,35 +650,6 @@ mod tests {
             "{denied}"
         );
         assert!(denied.contains("Do not repeat the same call"), "{denied}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_call_default_request_auto_approves_on_timeout_and_refuses_on_deny() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let room = dir.path();
-        let request = file_with_wait(room, call_default_request(), TimeDelta::milliseconds(80))?;
-        let value = serde_json::to_value(&request)?;
-        assert_eq!(value["kind"], "call-default");
-        assert_eq!(value["reason"], "Needs deeper architectural reasoning.");
-        let state = wait(room, &request)?;
-        assert_eq!(state, State::Expired);
-        assert!(refusal(&request, state, ApprovalTimeout::Allow).is_none());
-        assert!(refusal(&request, State::Approved, ApprovalTimeout::Allow).is_none());
-        // The same expiry refuses when the card's setting is `deny`.
-        let denied_timeout = refusal(&request, state, ApprovalTimeout::Deny)
-            .unwrap()
-            .to_string();
-        assert!(
-            denied_timeout.contains("NOBODY ANSWERED"),
-            "{denied_timeout}"
-        );
-        let denied = refusal(&request, State::Denied, ApprovalTimeout::Allow)
-            .unwrap()
-            .to_string();
-        assert!(denied.contains("DENIED"), "{denied}");
-        assert!(denied.contains("model opus (default sonnet)"), "{denied}");
-        assert!(denied.contains("claude2"), "{denied}");
         Ok(())
     }
 
@@ -927,9 +857,12 @@ mod tests {
         let mut value = serde_json::to_value(Request::new(new(), Utc::now(), WAIT))?;
         assert_eq!(value["kind"], "quota-ask");
         assert_eq!(value["state"], "pending");
-        value["kind"] = "role-elevation".into();
-        let request: Request = serde_json::from_value(value)?;
-        assert_eq!(request.kind, Kind::Other);
+        // Older files may hold `effort` or `call-default`.
+        for kind in ["role-elevation", "effort", "call-default"] {
+            value["kind"] = kind.into();
+            let request: Request = serde_json::from_value(value.clone())?;
+            assert_eq!(request.kind, Kind::Other);
+        }
         Ok(())
     }
 

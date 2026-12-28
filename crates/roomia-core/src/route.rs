@@ -31,7 +31,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # role is the highest role a call gets without asking: intern, junior or senior.
 # A call that asks for more waits for the user's approval in the Roomia app.
 # Agents inherit calls settings from room.toml unless overridden here.
-# An omitted model or effort uses the account's call_defaults in settings.json, else the provider default.
+# An omitted model uses the provider default; an omitted effort uses `effort` here, else the provider default.
 # Set models = ["model-a", "model-b"] in an agent table to restrict its model choices.
 # An omitted icon uses the provider's built-in status line icon.
 # An omitted chairs setting adds no cap for the agent.
@@ -444,45 +444,13 @@ impl Settings {
         &self.0["copilot"].copilot
     }
 
-    /// The account's default model from `call_defaults` (in `settings.json`), falling back to
-    /// the local adapter's built-in default model.
+    /// The model of a call that names none: only the `local` agent has one, else the CLI picks.
     pub fn default_model<'a>(
         &self,
         agent: &str,
-        call_defaults: &'a BTreeMap<String, crate::settings::CallDefault>,
+        general: &'a crate::settings::Settings,
     ) -> Option<&'a str> {
-        call_defaults
-            .get(agent)
-            .and_then(|entry| entry.first_model())
-            .or_else(|| {
-                (self.adapter(agent) == Some("local"))
-                    .then_some(crate::adapters::local::DEFAULT_MODEL)
-            })
-    }
-
-    /// The call default for an agent's account, falling back to the agent name for old and
-    /// unlinked configurations. This is the lookup both calls and route replies use.
-    pub fn call_default<'a>(
-        &self,
-        agent: &str,
-        account: &str,
-        call_defaults: &'a BTreeMap<String, crate::settings::CallDefault>,
-    ) -> Option<&'a crate::settings::CallDefault> {
-        call_defaults
-            .get(account)
-            .or_else(|| call_defaults.get(agent))
-    }
-
-    /// The effort a call gets when it names none: its account default, then routing.toml.
-    pub fn default_effort(
-        &self,
-        agent: &str,
-        account: &str,
-        call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
-    ) -> Option<Effort> {
-        self.call_default(agent, account, call_defaults)
-            .and_then(|entry| entry.effort.as_deref()?.parse().ok())
-            .or_else(|| self.effort(agent))
+        (self.adapter(agent) == Some("local")).then(|| general.local_model())
     }
 
     pub fn models(&self, agent: &str) -> Option<&[String]> {
@@ -859,8 +827,7 @@ impl Settings {
                         "icon must be nonempty and contain no control characters"
                     );
                 }
-                // Legacy `routing.<agent>.model` was replaced by per-account `call_defaults` in
-                // settings.json; ignore it so old routing.toml files still load without error.
+                // Older routing.toml files hold `model`; ignore it so they still load.
                 let _ = table.remove("model");
                 if table.get("models").and_then(toml::Value::as_str) != Some("any") {
                     strength.models = field::<Vec<String>>(&mut table, "models")?;
@@ -1165,7 +1132,7 @@ pub struct Candidate {
     #[serde(skip)]
     pub preference: (String, usize),
     /// The defaults a call to this agent would get (#218 step 2): effort, role and role budget.
-    /// The default model is already in `model`. Filled by [`Decision::with_defaults`] for the
+    /// The local agent's model is already in `model`. Filled by [`Decision::with_defaults`] for the
     /// route answer; `None` on a bare ranking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defaults: Option<CandidateDefaults>,
@@ -1178,7 +1145,7 @@ pub struct Candidate {
 /// The defaults a call to a ranked agent would get (#218 step 2).
 #[derive(Clone, Debug, Serialize)]
 pub struct CandidateDefaults {
-    /// The account's `call_defaults` effort, else `effort` in routing.toml, else null.
+    /// `effort` in routing.toml, else null.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// The role a call that names none gets.
@@ -1326,26 +1293,26 @@ impl Decision {
         mut self,
         settings: &Settings,
         policy: Option<&roles::Policy>,
-        call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
+        general: &crate::settings::Settings,
     ) -> Self {
         for candidate in &mut self.ranked {
-            candidate.defaults = Some(candidate_defaults(
-                &candidate.agent,
-                settings,
-                policy,
-                call_defaults,
-            ));
+            if let Some(model) = settings.default_model(&candidate.agent, general) {
+                candidate.model = Some(model.to_owned());
+                if candidate.agent == self.agent {
+                    self.model = candidate.model.clone();
+                }
+            }
+            candidate.defaults = Some(candidate_defaults(&candidate.agent, settings, policy));
         }
         self
     }
 }
 
-/// The defaults one agent's calls would get, from `call_defaults` and the role policy.
+/// The defaults one agent's calls would get, from routing.toml and the role policy.
 fn candidate_defaults(
     agent: &str,
     settings: &Settings,
     policy: Option<&roles::Policy>,
-    call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
 ) -> CandidateDefaults {
     let mut role = None;
     let mut max_role = None;
@@ -1364,10 +1331,9 @@ fn candidate_defaults(
             (agent_roles.max_role != agent_roles.default_role).then_some(agent_roles.max_role);
         role = Some(agent_roles.default_role);
     }
-    // The same effort fallback as a call: routing.toml after the account default.
     CandidateDefaults {
         effort: settings
-            .default_effort(agent, agent, call_defaults)
+            .effort(agent)
             .map(|effort| effort.name().to_owned()),
         role,
         max_role,
@@ -1387,30 +1353,8 @@ pub fn route(
     now: DateTime<Utc>,
     local_available: impl Fn() -> bool,
 ) -> Result<Decision> {
-    route_with_defaults(
-        task,
-        tier,
-        kind,
-        quotas,
-        settings,
-        &BTreeMap::new(),
-        now,
-        local_available,
-    )
-}
-
-/// Rank the eligible agents, reading per-account default models from `call_defaults`.
-#[allow(clippy::too_many_arguments)]
-pub fn route_with_defaults(
-    task: &str,
-    tier: Option<Tier>,
-    kind: Option<&str>,
-    quotas: &[Quota],
-    settings: &Settings,
-    call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
-    now: DateTime<Utc>,
-    local_available: impl Fn() -> bool,
-) -> Result<Decision> {
+    // The local agent's built-in model; `with_defaults` puts in the user's.
+    let general = crate::settings::Settings::default();
     if let Some(kind) = kind {
         ensure!(valid_kind(kind), "invalid kind {kind:?}");
     }
@@ -1434,7 +1378,7 @@ pub fn route_with_defaults(
             if strength.adapter == "local" && !local_available() {
                 return None;
             }
-            let configured_model = settings.default_model(&quota.agent, call_defaults);
+            let configured_model = settings.default_model(&quota.agent, &general);
             let quota = quota.for_model(configured_model);
             if let Err(error) = quota.check_caps(Default::default(), now) {
                 skipped.push((quota.agent.clone(), "past its cap".into()));
@@ -1991,27 +1935,8 @@ effort = "max"
         let opencode = paid.ranked.iter().find(|c| c.agent == "opencode").unwrap();
         assert!(!opencode.free);
         assert!(!paid.reason.contains("unlimited"), "{}", paid.reason);
-        let free_defaults = BTreeMap::from([(
-            "opencode".to_owned(),
-            crate::settings::CallDefault {
-                model: Some("opencode/deepseek-v4.1-flash-free".into()),
-                effort: None,
-                models: Vec::new(),
-                approved_models: Vec::new(),
-            },
-        )]);
-        let decision = route_with_defaults(
-            "Format files",
-            None,
-            None,
-            &quotas,
-            &settings,
-            &free_defaults,
-            now,
-            || true,
-        )?;
-        assert_eq!(decision.agent, "opencode");
-        assert!(decision.reason.contains("free"));
+        assert_eq!(paid.agent, "opencode");
+        let decision = paid;
         let ranking: Vec<_> = decision
             .ranked
             .iter()
@@ -2402,16 +2327,16 @@ effort = "max"
     #[test]
     fn loads_defaults_preserves_room_overrides_and_ignores_legacy_model() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let empty = BTreeMap::new();
+        let general = crate::settings::Settings::default();
         assert_eq!(
-            Settings::load(dir.path())?.default_model("opencode", &empty),
+            Settings::load(dir.path())?.default_model("opencode", &general),
             None
         );
         Room::init(dir.path())?;
         let settings = Settings::load(dir.path())?;
-        assert_eq!(settings.default_model("codex", &empty), None);
+        assert_eq!(settings.default_model("codex", &general), None);
         assert_eq!(
-            settings.default_model("local", &empty),
+            settings.default_model("local", &general),
             Some(crate::adapters::local::DEFAULT_MODEL)
         );
         // Old routing.toml files that still contain `model` load cleanly and ignore the key.
@@ -2433,7 +2358,7 @@ model = 'example/claude' # Legacy key, ignored
         Room::init(dir.path())?;
         let settings = Settings::load(dir.path())?;
         assert!(!settings.0["opencode"].enabled);
-        assert_eq!(settings.default_model("claude", &empty), None);
+        assert_eq!(settings.default_model("claude", &general), None);
         assert_eq!(settings.0["claude"].weight, 5);
         assert_eq!(settings.0["claude"].tiers, [Tier::Light, Tier::Heavy]);
         // A file with tables lists only those; an unnamed agent otherwise keeps its defaults.
@@ -2449,7 +2374,7 @@ model = 'example/claude' # Legacy key, ignored
     }
 
     #[test]
-    fn agy_routing_uses_the_call_defaults_model_family_or_lowest() -> Result<()> {
+    fn agy_routing_with_no_model_uses_its_lowest_family() -> Result<()> {
         let now: DateTime<Utc> = "2026-12-06T03:10:00Z".parse()?;
         let quotas = [
             Quota {
@@ -2491,56 +2416,7 @@ model = 'example/claude' # Legacy key, ignored
 
         let settings = Settings::parse("[agy]\nweight = 5\n[codex]\nweight = 1")?;
 
-        // Gemini model uses 5 h Gemini (3% used): agy is eligible and wins by weight.
-        let gemini_defaults = BTreeMap::from([(
-            "agy".to_owned(),
-            crate::settings::CallDefault {
-                model: Some("gemini-4-carbon-high".into()),
-                effort: None,
-                models: Vec::new(),
-                approved_models: Vec::new(),
-            },
-        )]);
-        let decision = route_with_defaults(
-            "Design a cache",
-            None,
-            None,
-            &quotas,
-            &settings,
-            &gemini_defaults,
-            now,
-            || true,
-        )?;
-        assert_eq!(decision.agent, "agy");
-        assert!(
-            decision.reason.contains("5h 97.0 points left"),
-            "{}",
-            decision.reason
-        );
-
-        // Claude model uses 5 h Claude (92% >= 90%): agy is skipped.
-        let claude_defaults = BTreeMap::from([(
-            "agy".to_owned(),
-            crate::settings::CallDefault {
-                model: Some("claude-opus-5-5-high".into()),
-                effort: None,
-                models: Vec::new(),
-                approved_models: Vec::new(),
-            },
-        )]);
-        let decision = route_with_defaults(
-            "Design a cache",
-            None,
-            None,
-            &quotas,
-            &settings,
-            &claude_defaults,
-            now,
-            || true,
-        )?;
-        assert_eq!(decision.agent, "codex");
-
-        // Unknown/omitted model falls back to the lowest family (5 h Claude at 92%): agy is skipped.
+        // An omitted model falls back to the lowest family (5 h Claude at 92%): agy is skipped.
         let decision = route(
             "Design a cache",
             None,
@@ -2596,26 +2472,11 @@ model = 'example/claude' # Legacy key, ignored
     }
 
     #[test]
-    fn listed_defaults_fall_back_like_a_call_does() -> Result<()> {
+    fn listed_defaults_take_the_effort_of_routing_toml() -> Result<()> {
         let settings = Settings::parse("[codex]\neffort = 'high'")?;
-        let mut call_defaults = BTreeMap::new();
-        let of = |agent, call_defaults: &BTreeMap<_, _>| {
-            candidate_defaults(agent, &settings, None, call_defaults)
-        };
-        assert_eq!(of("codex", &call_defaults).effort.as_deref(), Some("high"));
-        let absent = serde_json::to_value(of("claude", &call_defaults))?;
-        assert_eq!(absent, serde_json::json!({}));
-        // The account's own default wins over routing.toml.
-        call_defaults.insert(
-            "codex".to_owned(),
-            crate::settings::CallDefault {
-                model: None,
-                effort: Some("low".into()),
-                models: Vec::new(),
-                approved_models: Vec::new(),
-            },
-        );
-        assert_eq!(of("codex", &call_defaults).effort.as_deref(), Some("low"));
+        let of = |agent| candidate_defaults(agent, &settings, None);
+        assert_eq!(of("codex").effort.as_deref(), Some("high"));
+        assert_eq!(serde_json::to_value(of("claude"))?, serde_json::json!({}));
         Ok(())
     }
 

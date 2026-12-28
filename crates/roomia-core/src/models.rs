@@ -1,4 +1,4 @@
-//! The models the Settings "Default model" dropdown knows for an account, and what is known about
+//! The models the Settings "Models and efforts" page knows for an account, and what is known about
 //! the account's access to each ([`ModelState`]).
 //!
 //! Roomia refreshes the CLI catalogs at most once an hour. Picker lookups use the resulting
@@ -57,10 +57,10 @@ impl ModelTier {
     }
 }
 
-/// One entry of the dropdown.
+/// One entry of a catalog list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelChoice {
-    /// What `call_defaults.<account>.model` stores.
+    /// The id a call names.
     pub id: String,
     pub label: String,
     /// `Some(true)` free or included in the plan, `Some(false)` paid, `None` not in the research

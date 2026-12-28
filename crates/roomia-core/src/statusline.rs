@@ -112,7 +112,6 @@ impl Default for Config {
 impl Config {
     pub fn load(home: Option<&Path>, room: &Path) -> Self {
         let mut config = Self::default();
-        let mut call_defaults = None;
         if let Some(home) = home {
             let dir = settings::config_dir_for(home);
             if let Ok(file) = SettingsFile::load(&dir.join(settings::FILE_NAME)) {
@@ -122,22 +121,10 @@ impl Config {
                 if let Some(table) = file.section_toml("statusline") {
                     let _ = config.apply_fields(table);
                 }
-                call_defaults = Some(file.settings().call_defaults.clone());
             }
         }
         if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
             let _ = config.apply(&text);
-        }
-        // An account's `call_defaults.<account>.model` is its default; `[statusline.default_models]` wins.
-        if let Some(call_defaults) = call_defaults {
-            for (account, entry) in call_defaults {
-                if let Some(model) = entry.first_model() {
-                    config
-                        .default_models
-                        .entry(account)
-                        .or_insert_with(|| model.to_owned());
-                }
-            }
         }
         config
     }
@@ -628,48 +615,6 @@ mod tests {
         assert!(!config.show_account);
         config.apply("[statusline]\nrole = true\nchair = true\ntime = true\naccount = true")?;
         assert!(config.show_role && config.show_chair && config.show_time && config.show_account);
-        Ok(())
-    }
-
-    #[test]
-    fn call_defaults_models_are_the_defaults_unless_the_statusline_table_overrides()
-    -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
-        let room = tempfile::tempdir()?;
-        let config_dir = home.path().join(".config/roomia");
-        fs::create_dir_all(&config_dir)?;
-        fs::write(
-            config_dir.join(settings::FILE_NAME),
-            r#"{"call_defaults": {"opencode": {"model": "opencode/deepseek-v4.1-flash-free"}, "claude3": {"model": "claude-sonnet-5-5"}}}"#,
-        )?;
-        fs::write(
-            room.path().join("room.toml"),
-            "[statusline.default_models]\nclaude3 = 'claude-opus-5-5'\n",
-        )?;
-        let config = Config::load(Some(home.path()), room.path());
-        // call_defaults gives the default, so the same model is hidden.
-        assert_eq!(
-            config.shown_model("opencode", Some("opencode/deepseek-v4.1-flash-free")),
-            None
-        );
-        // Another model is shown.
-        assert_eq!(
-            config.shown_model("opencode", Some("other")).as_deref(),
-            Some("Other")
-        );
-        // The statusline table wins over call_defaults.
-        assert_eq!(config.shown_model("claude3", Some("claude-opus-5-5")), None);
-        assert_eq!(
-            config
-                .shown_model("claude3", Some("claude-sonnet-5-5"))
-                .as_deref(),
-            Some("Sonnet 5.5")
-        );
-        // No model in call_defaults means no default: any explicit model shows.
-        assert_eq!(
-            config.shown_model("codex", Some("gpt-6.2-sol")).as_deref(),
-            Some("GPT 6.2 Sol")
-        );
         Ok(())
     }
 

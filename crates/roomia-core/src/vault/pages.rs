@@ -53,6 +53,8 @@ pub struct PagesWritten {
 struct Labels {
     all_files: &'static str,
     claims: &'static str,
+    /// The heading of one part of a file explained in several, before `first-last`.
+    lines: &'static str,
     partly: &'static str,
     /// A page notice when a claim it cites needs a look.
     claims_stale: &'static str,
@@ -65,6 +67,7 @@ struct Labels {
 const ENGLISH: Labels = Labels {
     all_files: "All files",
     claims: "Claims",
+    lines: "Lines",
     partly: "Only part of this file is explained so far.",
     claims_stale: "Some claims need a look.",
     claim_stale: "needs a look",
@@ -75,6 +78,7 @@ const ENGLISH: Labels = Labels {
 const PORTUGUESE: Labels = Labels {
     all_files: "Todos os arquivos",
     claims: "Afirmações",
+    lines: "Linhas",
     partly: "Só parte deste arquivo foi explicada até agora.",
     claims_stale: "Algumas afirmações precisam de revisão.",
     claim_stale: "precisa de revisão",
@@ -109,11 +113,8 @@ impl Vault {
     ) -> Result<PagesWritten> {
         ensure!(self.exists(), "this room has no vault");
         let labels = Labels::of(language);
-        let ranges: Vec<&SourceRange> = project
-            .calls
-            .iter()
-            .flat_map(|call| &call.ranges)
-            .collect();
+        let ranges: Vec<&SourceRange> =
+            project.calls.iter().flat_map(|call| &call.ranges).collect();
         let mut files: BTreeMap<&str, Vec<&SourceRange>> = BTreeMap::new();
         for range in &ranges {
             files.entry(&range.file).or_default().push(range);
@@ -157,10 +158,18 @@ impl Vault {
                     None => partly = true,
                 }
             }
-            let notes: Vec<&ReplyNote> = calls
+            let notes: Vec<Part> = calls
                 .iter()
-                .flat_map(|&call| log.entries()[call].reply.iter().flatten())
-                .filter(|note| note.file == *file)
+                .map(|&call| &log.entries()[call])
+                .flat_map(|entry| {
+                    let of_file = || entry.ranges.iter().filter(|range| range.file == *file);
+                    let first = of_file().map(|range| range.first).min().unwrap_or(1);
+                    let last = of_file().map(|range| range.last).max().unwrap_or(first);
+                    let notes = entry.reply.iter().flatten();
+                    notes
+                        .filter(|note| note.file == *file)
+                        .map(move |note| Part { first, last, note })
+                })
                 .collect();
             if notes.is_empty() {
                 continue;
@@ -363,18 +372,25 @@ fn page_links(text: &str, links: &BTreeMap<&str, &str>) -> String {
     })
 }
 
-/// The body of a file's page. A file cut into ranges may have a note from each of several calls.
+/// The note one call wrote about lines `first` to `last` of a file.
+struct Part<'a> {
+    first: usize,
+    last: usize,
+    note: &'a ReplyNote,
+}
+
+/// The body of a file's page. A file explained in several calls gets a heading for each part.
 /// `stale` holds the check of each stored claim that needs a look, by [`claims::claim_key`].
 fn file_page(
     file: &str,
-    notes: &[&ReplyNote],
+    parts: &[Part],
     partly: bool,
     links: &BTreeMap<&str, &str>,
     stale: &BTreeMap<ClaimKey, ClaimCheck>,
     labels: &Labels,
 ) -> String {
     let mut body = format!("# {file}\n");
-    let claims: Vec<&ReplyClaim> = notes.iter().flat_map(|note| &note.claims).collect();
+    let claims: Vec<&ReplyClaim> = parts.iter().flat_map(|part| &part.note.claims).collect();
     let cited = |claim: &ReplyClaim| stale.get(&claims::claim_key(&claim.text, &claim.evidence));
     if partly {
         let _ = write!(body, "\n*{}*\n", labels.partly);
@@ -382,8 +398,11 @@ fn file_page(
     if claims.iter().any(|claim| cited(claim).is_some()) {
         let _ = write!(body, "\n*{}*\n", labels.claims_stale);
     }
-    for note in notes {
-        let _ = write!(body, "\n{}\n", page_links(&note.text, links));
+    for part in parts {
+        if parts.len() > 1 {
+            let _ = write!(body, "\n## {} {}-{}\n", labels.lines, part.first, part.last);
+        }
+        let _ = write!(body, "\n{}\n", page_links(&part.note.text, links));
     }
     if !claims.is_empty() {
         let _ = write!(body, "\n## {}\n\n", labels.claims);
@@ -665,6 +684,36 @@ mod tests {
         assert!(b.contains("- b adds two (`b.rs:2`)\n"));
         assert!(!b.contains("need a look"));
         Ok(())
+    }
+
+    #[test]
+    fn a_file_explained_in_parts_gets_a_heading_for_each() {
+        let note = |text: &str| ReplyNote {
+            file: "a.rs".into(),
+            text: text.into(),
+            links: Vec::new(),
+            claims: Vec::new(),
+        };
+        let (one, two) = (note("Opens the file."), note("Closes it."));
+        let page = |parts: &[Part]| {
+            let (links, stale) = (BTreeMap::new(), BTreeMap::new());
+            file_page("a.rs", parts, false, &links, &stale, &ENGLISH)
+        };
+        let first = |last| Part {
+            first: 1,
+            last,
+            note: &one,
+        };
+        let second = Part {
+            first: 91,
+            last: 120,
+            note: &two,
+        };
+        assert_eq!(
+            page(&[first(90), second]),
+            "# a.rs\n\n## Lines 1-90\n\nOpens the file.\n\n## Lines 91-120\n\nCloses it.\n"
+        );
+        assert_eq!(page(&[first(90)]), "# a.rs\n\nOpens the file.\n");
     }
 
     #[test]

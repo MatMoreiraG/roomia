@@ -23,8 +23,6 @@ pub enum TopCard {
 pub enum SettingCard {
     Fixed(&'static str),
     Row(usize),
-    /// A dropdown of one row of a model list: the row and its column.
-    ModelRow(usize, u8),
 }
 
 /// Which list is open; `T` names the lists of one view.

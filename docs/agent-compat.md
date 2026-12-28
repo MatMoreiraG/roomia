@@ -19,7 +19,7 @@ I, J and S mean intern, junior and senior. Parentheses give the default ceiling 
 ## 2. What works now
 
 - `read_only: true` removes writes. Even private Linux [Codex reviews](https://developers.openai.com/codex/cli/reference/) keep the shell off below senior. [Claude](https://code.claude.com/docs/en/cli-reference), [OpenCode](https://opencode.ai/docs/permissions/) and [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) restrict tools. Cursor trust and force, Copilot blanket approval, Claude's Cargo allowlist and Devin dangerous mode require enforced isolation. Devin uses smart mode for other writes.
-- CLI and MCP warn when they drop explicit effort. OpenCode keeps the chosen variant and checks the base model against the Free list. Unsupported defaults and presets disappear quietly. Typos, disallowed catalog levels and role violations still fail. Overriding an account default model, or an effort below its default, needs `model_reason`; a role above the agent's highest role needs `role_reason` and an effort above the account's default effort needs `effort_reason`, in the same way. Room lists outrank caches. The plan check passes unclassified models. It treats unlisted Zen models as paid and only accepts `auto` for Copilot Free (`plans.rs`).
+- CLI and MCP warn when they drop explicit effort. OpenCode keeps the chosen variant and checks the base model against the Free list. Unsupported defaults and presets disappear quietly. Typos, disallowed catalog levels and role violations still fail. A model or effort marked ask needs `model_reason`; a role above the agent's highest role needs `role_reason`, in the same way. Room lists outrank caches. The plan check passes unclassified models. It treats unlisted Zen models as paid and only accepts `auto` for Copilot Free (`plans.rs`).
 - Dry runs check the sandbox settings for agy senior and for Cursor and Copilot workspace writes before asking for approval. Launch rechecks the actual flags. Read-only and deliverables scopes force isolation. agy senior also requires the configured mode to be required, even for reviews.
 - Either output pipe or watched file activity resets idle time (default 600 s). Wall time stays capped at 900 s for intern and 3600 s otherwise. Only Claude can finish before exit. [agy streaming](https://antigravity.google/docs/cli/headless/) reports progress and the session ID early.
 - Intern starts fresh. Junior and senior can continue by job or latest session. On measured context overflow, Codex and supported Claude versions can compact. Otherwise Roomia starts fresh with a summary when available. Cursor and Devin resume headlessly only.
@@ -35,7 +35,7 @@ A read-only Codex call also turns off `features.apps` and `features.browser_use_
 
 ### Could improve later
 
-- Validate effort inside model IDs and suggest a model from the account's catalog. Check actual plan data where available. If every enabled OpenCode row is unavailable, a named call still tries the first eligible row and warns even in a dry run.
+- Validate effort inside model IDs and suggest a model from the account's catalog. Check actual plan data where available.
 - Capture structured errors and resets when a CLI returns only a status, especially Codex. Show missing token fields as unknown instead of zero. Verify whether Devin prompt totals include cache reads.
 - Quiet thinking can outlast the idle timer. Show the last documented progress event. Silence alone cannot identify a hang.
 - Local's intern ceiling is Roomia policy (`agent_limits.rs`). Verify editing and resume per backend before widening it. OpenCode and Copilot already support approved senior calls where enabled.
@@ -67,8 +67,8 @@ Line numbers refer to `crates/roomia-core/agents/` before edits.
 - `local.md` replace 3 with “- Use OpenCode with a local llama.cpp or LM Studio server. The control helper is optional.”
 - `local.md` replace 5 with “- Check the server’s context window and speed.”
 - `local.md` replace 7 with “- Intern only. Omit effort and continuation. Pick another agent for workspace edits.”
-- `leader.md` replace 14 with “- Pass estimate in minutes and reason. Use account defaults unless the task needs a different model or supported effort.”
-- `leader.md` replace 21 with “- Explain a change from account defaults in `model_reason`. Keep the task reason separate.”
+- `leader.md` replace 14 with “- Pass estimate in minutes and reason, and a model and effort the account allows.”
+- `leader.md` replace 21 with “- Explain a model or effort marked ask in `model_reason`. Keep the task reason separate.”
 - `leader.md` add after 23 “- Check `agent_manual` for allowed roles. Read-only keeps the role's shell permissions. Never raise the role just to bypass a refusal.”
 
 ## 4. Reading a dry run
@@ -108,14 +108,14 @@ Rows use their original order within each section. Tests are in `crates/roomia-c
 | --- | --- | --- |
 | 1 | Codex intern effort above medium and exhausted quota | `a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal` |
 | 2 | Codex junior leaves model and effort unset | `compatibility::preview_defaults` |
-| 3 | Overriding a Codex account default requires model_reason | `leader_model_override_needs_model_reason_and_approval_from_call_defaults` |
+| 3 | A Codex model marked ask requires model_reason | `the_marks_of_model_and_effort_decide_a_call` |
 | 4 | Codex Free refuses ultrafast | `compatibility::preview_plan_limits` |
 | 5 | Claude Free refuses Fable | `compatibility::preview_plan_limits` |
 | 6 | Review kind forces read-only | `compatibility::preview_defaults` |
 | 7 | agy Free refuses neon | `compatibility::preview_plan_limits` |
 | 8 | agy senior refuses a real home before approval | `compatibility::preview_isolation` |
-| 9 | OpenCode skips a limited provider and silently drops preset effort | `opencode_model_rows_skip_a_provider_without_balance` |
-| 10 | All rows unavailable selects the first and warns | `opencode_model_rows_skip_a_provider_without_balance` |
+| 9 | A limited OpenCode provider does not block a model of another provider | `opencode_free_window_does_not_block_another_providers_model` |
+| 10 | A known OpenCode limit refuses the next call | `opencode_limit_error_leads_the_failure_and_a_known_limit_refuses_the_next_call` |
 | 11 | Free variant preserved with an effort warning | `compatibility::preview_plan_limits` |
 | 12 | Paid base refused even with a variant | `compatibility::preview_plan_limits` |
 | 13 | Invalid effort refused on OpenCode | `compatibility::preview_plan_limits` |
@@ -133,8 +133,8 @@ Rows use their original order within each section. Tests are in `crates/roomia-c
 | 25 | Junior idle override of 2 s keeps the 3600 s elapsed cap | `compatibility::preview_defaults` |
 | 26 | agy junior stays locked under a senior ceiling | `compatibility::preview_isolation` |
 | 27 | Paid agy orchestrator drops low and warns | `compatibility::preview_defaults` |
-| 28 | agy without an account model accepts low | `compatibility::preview_defaults` |
-| 29 | OpenCode drops default effort silently | `compatibility::preview_defaults` |
+| 28 | agy with no named model accepts low | `compatibility::preview_defaults` |
+| 29 | OpenCode silently drops the effort of routing.toml | `compatibility::preview_defaults` |
 | 30 | Copilot auto drops explicit effort without asking for a model override | `compatibility::preview_defaults` |
 | 31 | Codex quota cap, cached window and reset | `compatibility::preview_role_with_quota`, `delegates_and_refuses_exhausted_quota` |
 | 32 | Codex routing cannot enable the shell in a junior review | `compatibility::preview_isolation` |

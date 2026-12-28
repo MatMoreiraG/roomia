@@ -62,7 +62,7 @@ relative or `~` path may still resolve differently.
 
 - `settings.json` — the general settings: `profile.default`, `theme_file`, `language`,
   `startup`, `sidebar`, `poll`, `quota`, `jobs`, `close`, `leader`, `switch`, `terminal`,
-  `render`, `editor`, `project_editor`, `profile`, `posture`, `chairs`, `call_defaults`,
+  `render`, `editor`, `project_editor`, `profile`, `posture`, `chairs`,
   `above_default`, `model_permissions`, `statusline`, `on_finish`, `approvals`, `garden`.
   Most of it is portable, but `roomia_binary` (the roomia binary for leader starts, quota
   refresh and job cancel), `editor.command`, `project_editor` and command strings in the

@@ -25,6 +25,7 @@ use super::{
 use crate::state::line_input::{edit_chars, typed};
 use crate::{
     state::dropdown::TopCard,
+    state::lands::is_wiki,
     state::memory::{
         self, AffectsRequest, AffectsView, BodyRequest, BodyView, MemoryNote, MemoryView,
         NoteRefresh, NoteReview, OutcomeTone, VaultResultKind, is_proposed, is_unverified,
@@ -32,7 +33,7 @@ use crate::{
     },
     state::memory_index::Backlinks,
     state::memory_read,
-    state::note_blocks::{Block, Span},
+    state::note_blocks::{Block, Span, code_place},
     state::note_body::{self, SearchJob},
     theme::Color,
 };
@@ -412,11 +413,8 @@ pub(super) mod words {
     pub fn affects_further(count: usize) -> String {
         match count {
             1 => t("memory.affects_further_one", "and 1 more file uses those").to_owned(),
-            _ => t(
-                "memory.affects_further",
-                "and {count} more files use those",
-            )
-            .replace("{count}", &count.to_string()),
+            _ => t("memory.affects_further", "and {count} more files use those")
+                .replace("{count}", &count.to_string()),
         }
     }
     pub fn affects_tests() -> &'static str {
@@ -1957,7 +1955,12 @@ impl RoomiaApp {
                     return div().into_any_element();
                 };
                 let selected = self.memory.selected_path() == Some(path.as_str());
-                let title = note_title(note);
+                // A page's title is its file's whole path, which its folders already say.
+                let title = if is_wiki(&path) {
+                    note_stem(note).to_owned()
+                } else {
+                    note_title(note)
+                };
                 div()
                     .id(ElementId::NamedInteger(
                         "memory-note".into(),
@@ -2325,16 +2328,18 @@ impl RoomiaApp {
         let can_back = self.memory.can_go_back();
         let backlinks = links.to(&selected.path);
         let status = selected.note.status();
-        let mark = staleness_mark(selected.state, !loaded.note.paths().is_empty());
+        // A wiki page is not a note: nothing checks it, and there is nothing to mark on it.
+        let page = is_wiki(&selected.path);
+        let mark = (!page)
+            .then(|| staleness_mark(selected.state, !loaded.note.paths().is_empty()))
+            .flatten();
         let show_unverified = is_unverified(selected);
-        let mut actions = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(s.small))
-            .child(self.mark_wrong_button(&theme))
-            .child(self.mark_outdated_button(&theme))
-            .child(self.comment_button(&theme))
-            .child(self.copy_to_user_button(&theme));
+        let mut actions = div().flex().flex_wrap().gap(px(s.small)).when(!page, |el| {
+            el.child(self.mark_wrong_button(&theme))
+                .child(self.mark_outdated_button(&theme))
+                .child(self.comment_button(&theme))
+                .child(self.copy_to_user_button(&theme))
+        });
         if selected.path.starts_with("user/") {
             let editable = Arc::clone(&loaded);
             let path = selected.path.clone();
@@ -2353,10 +2358,13 @@ impl RoomiaApp {
         }
         let body = linked_body(
             &loaded.blocks,
-            links,
-            self.memory.notes(),
-            &theme,
-            &self.fonts.mono,
+            &Reader {
+                links,
+                notes: self.memory.notes(),
+                theme: &theme,
+                mono: &self.fonts.mono,
+                code_links: page && self.tabs().contains(&super::Tab::Project),
+            },
             cx,
         );
         let linked_from = if backlinks.is_empty() {
@@ -2428,40 +2436,43 @@ impl RoomiaApp {
                             .child(note_title(selected)),
                     ),
             )
-            .when(status.is_some() || mark.is_some() || show_unverified, |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(s.small))
-                        .when_some(status, |row, status| {
-                            let (text, background) = if is_proposed(selected) {
-                                (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
-                            } else {
-                                (c.muted, c.raised)
-                            };
-                            row.child(pill(&theme, status.to_owned(), text, background))
-                        })
-                        .when_some(mark, |row, mark| {
-                            let color = mark.color(&theme);
-                            row.child(pill(
-                                &theme,
-                                mark.text(),
-                                color,
-                                color.alpha(theme.opacity.pill_soft),
-                            ))
-                        })
-                        .when(show_unverified, |el| {
-                            el.child(pill(
-                                &theme,
-                                words::unverified(),
-                                c.warn,
-                                c.warn.alpha(theme.opacity.pill_soft),
-                            ))
-                        }),
-                )
-            })
+            .when(
+                status.is_some() || mark.is_some() || show_unverified,
+                |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(s.small))
+                            .when_some(status, |row, status| {
+                                let (text, background) = if is_proposed(selected) {
+                                    (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
+                                } else {
+                                    (c.muted, c.raised)
+                                };
+                                row.child(pill(&theme, status.to_owned(), text, background))
+                            })
+                            .when_some(mark, |row, mark| {
+                                let color = mark.color(&theme);
+                                row.child(pill(
+                                    &theme,
+                                    mark.text(),
+                                    color,
+                                    color.alpha(theme.opacity.pill_soft),
+                                ))
+                            })
+                            .when(show_unverified, |el| {
+                                el.child(pill(
+                                    &theme,
+                                    words::unverified(),
+                                    c.warn,
+                                    c.warn.alpha(theme.opacity.pill_soft),
+                                ))
+                            }),
+                    )
+                },
+            )
             .child(actions)
             .child(
                 div()
@@ -2582,10 +2593,9 @@ impl RoomiaApp {
                 words::affects_needs_look(&words::affects_changed(path, *lines)),
                 c.warn,
             )),
-            Look::Gone { path } => Some((
-                words::affects_needs_look(&words::affects_gone(path)),
-                c.bad,
-            )),
+            Look::Gone { path } => {
+                Some((words::affects_needs_look(&words::affects_gone(path)), c.bad))
+            }
             Look::Unknown { path } => Some((
                 words::affects_needs_look(&words::affects_unknown(path)),
                 c.warn,
@@ -3076,10 +3086,7 @@ fn affects_row(
     let c = &theme.colors;
     let row = div().flex_none().min_w_0().pl(px(s.pad_small));
     let Some(path) = note else {
-        return row
-            .text_color(hsla(c.text))
-            .child(label)
-            .into_any_element();
+        return row.text_color(hsla(c.text)).child(label).into_any_element();
     };
     let hover = c.text;
     row.id(SharedString::from(format!("{kind}-{path}")))
@@ -3197,21 +3204,31 @@ fn linked_inline(
     div().flex().flex_wrap().children(parts).into_any_element()
 }
 
-fn linked_body(
-    blocks: &[Block],
-    links: &Backlinks,
-    notes: &[MemoryNote],
-    theme: &crate::theme::Theme,
-    mono: &Font,
-    cx: &mut Context<RoomiaApp>,
-) -> AnyElement {
+/// What a note's text is drawn with.
+struct Reader<'a> {
+    links: &'a Backlinks,
+    notes: &'a [MemoryNote],
+    theme: &'a crate::theme::Theme,
+    mono: &'a Font,
+    /// Whether a code span naming a file and line opens it in the Project tab.
+    code_links: bool,
+}
+
+/// Where a link in a note's text goes.
+enum LinkTo {
+    Note(String),
+    Code { path: String, line: u32 },
+}
+
+fn linked_body(blocks: &[Block], reader: &Reader, cx: &mut Context<RoomiaApp>) -> AnyElement {
+    let Reader { theme, mono, .. } = *reader;
     let s = &theme.sizes;
     let c = &theme.colors;
     let body_size = s.text + 2.0;
     let heading_color = hsla(c.accent_3);
     let blocks = blocks.iter().enumerate().map(|(index, block)| {
         let text = |spans: &[Span], item, cx: &mut Context<RoomiaApp>| {
-            note_spans(spans, (index, item), links, notes, theme, mono, cx)
+            note_spans(spans, (index, item), reader, cx)
         };
         let element = match block {
             Block::Heading { level, spans } => {
@@ -3306,18 +3323,18 @@ fn linked_body(
 fn note_spans(
     spans: &[Span],
     (block, item): (usize, usize),
-    links: &Backlinks,
-    notes: &[MemoryNote],
-    theme: &crate::theme::Theme,
-    mono: &Font,
+    reader: &Reader,
     cx: &mut Context<RoomiaApp>,
 ) -> AnyElement {
-    let c = &theme.colors;
+    let Reader {
+        links, notes, mono, ..
+    } = *reader;
+    let c = &reader.theme.colors;
     let mut text = String::new();
     let mut highlights = Vec::new();
     let mut fonts = Vec::new();
     let mut ranges = Vec::new();
-    let mut paths = Vec::new();
+    let mut targets = Vec::new();
     for span in spans {
         let start = text.len();
         match span {
@@ -3326,9 +3343,18 @@ fn note_spans(
                 text.push_str(code);
                 let range = start..text.len();
                 fonts.push((range.clone(), mono.family.clone()));
+                let place = code_place(code).filter(|_| reader.code_links);
+                if let Some((path, line)) = place {
+                    ranges.push(range.clone());
+                    targets.push(LinkTo::Code {
+                        path: path.to_owned(),
+                        line,
+                    });
+                }
                 highlights.push((
                     range,
                     HighlightStyle {
+                        color: place.map(|_| hsla(c.accent_2)),
                         background_color: Some(hsla(c.hover)),
                         ..Default::default()
                     },
@@ -3340,7 +3366,7 @@ fn note_spans(
                 let resolved = links.resolve(target).and_then(|index| notes.get(index));
                 if let Some(note) = resolved {
                     ranges.push(range.clone());
-                    paths.push(note.path.clone());
+                    targets.push(LinkTo::Note(note.path.clone()));
                 }
                 highlights.push((
                     range,
@@ -3364,8 +3390,13 @@ fn note_spans(
     } else {
         let id = SharedString::from(format!("memory-wikilink-{block}-{item}"));
         let open = cx.listener(move |this, link: &usize, _, cx| {
-            this.memory.open_link(&paths[*link]);
             this.memory_input = super::MemoryInput::None;
+            match &targets[*link] {
+                LinkTo::Note(path) => {
+                    this.memory.open_link(path);
+                }
+                LinkTo::Code { path, line } => this.open_code(path.clone(), *line, cx),
+            }
             cx.notify();
         });
         InteractiveText::new(id, text)

@@ -413,9 +413,6 @@ impl Turn {
             "seconds": self.seconds,
         });
         result["account"] = config.account_name(agent).into();
-        if let Some(row) = config.model_row {
-            result["model_row"] = json!(row);
-        }
         if let Some(worker) = config.worker.as_ref().and_then(WorkerCall::record) {
             result["worker"] = worker;
         }
@@ -544,21 +541,9 @@ pub struct Config {
     pub hidden_account_dirs: Vec<PathBuf>,
     /// The job whose saved work this call's checkout starts from (`from_saved`, C13).
     pub from_saved: Option<String>,
-    /// The row of the OpenCode model list this call took because it named no model.
-    pub model_row: Option<ModelRow>,
     /// The worker login and worker folder of a Claude or Codex call (#330). `config_dir` stays
     /// the account the call counts for.
     pub worker: Option<WorkerCall>,
-}
-
-/// Which row of an account's default models a call that named no model uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ModelRow {
-    /// 1-based, in the order of the list.
-    pub row: usize,
-    pub rows: usize,
-    /// Every row's provider was unavailable, so the first one is called anyway.
-    pub all_unavailable: bool,
 }
 
 impl Default for Config {
@@ -590,7 +575,6 @@ impl Default for Config {
             config_dir: None,
             hidden_account_dirs: Vec::new(),
             from_saved: None,
-            model_row: None,
             worker: None,
         }
     }
@@ -1017,7 +1001,7 @@ impl Config {
             .map(|entry| entry.session.clone())
     }
 
-    /// Whether `adapter` has an effort setting for `model`; without one, no default effort is injected.
+    /// Whether `adapter` has an effort setting for `model`; without one, the effort of routing.toml is not added.
     pub fn takes_effort(adapter: &str, model: Option<&str>) -> bool {
         let base = model.map(|model| model.split_once('#').map_or(model, |(base, _)| base));
         match adapter {
@@ -1757,21 +1741,15 @@ fn checkout_call_config(
     let room_policy = RoomPolicy::load(room.path())?;
     (config.timeout, config.hard_timeout, _) = settings.call_limits(instance.name(), &room_policy);
     config.args = settings.args(instance.name()).to_vec();
-    let defaults = crate::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
+    let general = crate::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
         .unwrap_or_default();
     config.model = config.model.or_else(|| {
         settings
-            .default_model(instance.name(), &defaults)
+            .default_model(instance.name(), &general)
             .map(str::to_owned)
     });
-    config.effort = config.effort.or_else(|| {
-        defaults
-            .get(instance.account_name())
-            .and_then(|default| default.effort.as_deref())
-            .and_then(|effort| effort.parse().ok())
-            .or_else(|| settings.effort(instance.name()))
-    });
+    config.effort = config.effort.or_else(|| settings.effort(instance.name()));
     config.sessions.continuation = continuation;
     // This round must use the exact requested session even when it is over the context limit
     // that would normally make an adapter start fresh with a summary.
@@ -2279,13 +2257,7 @@ fn run_call(
                 crate::workspace::OUTBOX
             ));
         }
-        record_prompt_append(
-            &mut prompt_parts,
-            start,
-            &prompt,
-            "worktree",
-            "roomia",
-        );
+        record_prompt_append(&mut prompt_parts, start, &prompt, "worktree", "roomia");
     }
     if let Some(line) = &saved_line {
         let start = prompt.len();
@@ -2334,12 +2306,7 @@ fn run_call(
         {
             let summary = jobs.previous_task(id, previous_session)?;
             let prefix = format!("{summary}\n\nCurrent task\n");
-            prepend_prompt_part(
-                &mut prompt_parts,
-                prefix.len(),
-                "previous_session",
-                "job",
-            );
+            prepend_prompt_part(&mut prompt_parts, prefix.len(), "previous_session", "job");
             prompt = format!("{prefix}{prompt}").into();
         }
     }
@@ -2350,8 +2317,7 @@ fn run_call(
         .as_ref()
         .is_some_and(|id| interrupted.contains(id));
     let prompt = if had_interruption {
-        let prefix =
-            "Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n";
+        let prefix = "Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n";
         prepend_prompt_part(&mut prompt_parts, prefix.len(), "interruption", "roomia");
         format!("{prefix}{prompt}").into()
     } else {
@@ -2473,7 +2439,13 @@ fn run_call(
             let start = prompt.len();
             prompt.to_mut().push_str("\n\n");
             prompt.to_mut().push_str(&block);
-            record_prompt_append(&mut prompt_parts, start, &prompt, "automatic_gate", "roomia");
+            record_prompt_append(
+                &mut prompt_parts,
+                start,
+                &prompt,
+                "automatic_gate",
+                "roomia",
+            );
         }
     }
     if let Some(form) = report {
@@ -3620,12 +3592,7 @@ fn record_prompt_append(
     }
 }
 
-fn prepend_prompt_part(
-    parts: &mut Vec<PromptPart>,
-    prefix_len: usize,
-    name: &str,
-    author: &str,
-) {
+fn prepend_prompt_part(parts: &mut Vec<PromptPart>, prefix_len: usize, name: &str, author: &str) {
     for part in parts.iter_mut() {
         part.start += prefix_len as u64;
         part.end += prefix_len as u64;
@@ -5982,7 +5949,9 @@ mod tests {
         }
 
         fn record(&self) -> Result<Value> {
-            Ok(serde_json::from_slice(&fs::read(self.jobs.path(&self.job, "json")?)?)?)
+            Ok(serde_json::from_slice(&fs::read(
+                self.jobs.path(&self.job, "json")?,
+            )?)?)
         }
     }
 

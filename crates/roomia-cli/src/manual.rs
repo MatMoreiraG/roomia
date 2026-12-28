@@ -235,12 +235,12 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         .and_then(|rules| policy.capabilities(&rules.default_role).ok())
         .map_or(Effort::Max, |capabilities| capabilities.max_effort);
     let general = roomia_core::settings::SettingsFile::load_default().ok();
-    let call_defaults = general
+    let local = general
         .as_ref()
-        .map(|file| file.settings().call_defaults.clone())
+        .map(|file| file.settings().clone())
         .unwrap_or_default();
     let quota_policy = "At an ask level a standing policy for this account decides, or the user has 60 s to answer in the leader terminal, the Roomia app or another terminal with `roomia approvals answer`. A denial or silence refuses the call. At the cap Roomia refuses or stops calls. Run roomia limits for effective levels.";
-    let model = settings.default_model(agent.account_name(), &call_defaults);
+    let model = settings.default_model(agent.name(), &local);
     let providers = (agent.adapter() == Agent::Opencode).then(|| {
         let mut config = Config::default();
         agent.configure(&mut config);

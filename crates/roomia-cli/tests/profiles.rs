@@ -166,13 +166,7 @@ fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
         .strip_prefix("poll.room_ms  [advanced]  default: 1000  ")
         .expect("poll.room_ms is marked with its default");
     assert!(!help.is_empty());
-    for key in [
-        "startup.tab",
-        "layout.tabs",
-        "level",
-        "enabled",
-        "call_defaults.ACCOUNT.model",
-    ] {
+    for key in ["startup.tab", "layout.tabs", "level", "enabled"] {
         assert!(!line(key).expect(key).contains("[advanced]"), "{key}");
     }
     for key in [
@@ -217,7 +211,6 @@ fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
         "reply_lines",
         "adapter",
         "config_dir",
-        "call_defaults.ACCOUNT.effort",
         "limits.five_hour",
         "limits.weekly",
     ] {

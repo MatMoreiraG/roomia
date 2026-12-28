@@ -17,6 +17,7 @@ use roomia_core::settings::is_theme_file_name;
 use serde::{Deserialize, Serialize};
 
 use crate::state::graph_density::Density;
+use crate::state::lands::is_wiki;
 use crate::watch::FileWatch;
 
 /// An sRGB colour with straight alpha (0.0 to 1.0).
@@ -326,13 +327,74 @@ impl Colors {
         if let Some(&color) = self.folders.get(folder) {
             return color;
         }
-        let hash = folder.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        });
-        // Mix the bits so near names (`a1`, `a2`) land far apart on the hue wheel.
-        let hash = (hash ^ (hash >> 29)).wrapping_mul(0xbf58476d1ce4e5b9);
-        hsl_color(((hash >> 20) % 360) as f32, 0.6, 0.62)
+        hsl_color((name_hash(folder) % 360) as f32, 0.6, 0.62)
     }
+
+    /// The colours of a vault's lands, given the keys of all of them. A top folder keeps
+    /// [`Colors::folder_color`]. A land of the wiki takes one of the theme's folder colours by a
+    /// hash of its key: one no other land has while there is any, else one of the least used.
+    pub fn land_colors<'a>(&'a self, keys: impl IntoIterator<Item = &'a str>) -> LandColors<'a> {
+        let mut palette: Vec<(Color, u32)> = Vec::new();
+        for &color in self.folders.values() {
+            if !palette.iter().any(|(known, _)| *known == color) {
+                palette.push((color, 0));
+            }
+        }
+        let mut wiki = Vec::new();
+        for key in keys {
+            if is_wiki(key) {
+                wiki.push(key);
+            } else if let Some(color) = self.folders.get(key)
+                && let Some((_, used)) = palette.iter_mut().find(|(known, _)| known == color)
+            {
+                *used += 1;
+            }
+        }
+        wiki.sort_unstable();
+        let count = palette.len();
+        let wiki = wiki
+            .into_iter()
+            .map(|key| {
+                let start = name_hash(key) as usize;
+                let at = (0..count)
+                    .map(|step| (start + step) % count)
+                    .min_by_key(|&at| palette[at].1);
+                let color = at.map_or_else(
+                    || self.folder_color(key),
+                    |at| {
+                        palette[at].1 += 1;
+                        palette[at].0
+                    },
+                );
+                (key, color)
+            })
+            .collect();
+        LandColors { colors: self, wiki }
+    }
+}
+
+/// See [`Colors::land_colors`].
+pub struct LandColors<'a> {
+    colors: &'a Colors,
+    /// The wiki's lands, a handful.
+    wiki: Vec<(&'a str, Color)>,
+}
+
+impl LandColors<'_> {
+    pub fn get(&self, key: &str) -> Color {
+        self.wiki
+            .iter()
+            .find(|(land, _)| *land == key)
+            .map_or_else(|| self.colors.folder_color(key), |(_, color)| *color)
+    }
+}
+
+/// A stable hash of a name, its bits mixed so near names (`a1`, `a2`) land far apart.
+fn name_hash(name: &str) -> u64 {
+    let hash = name.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    (hash ^ (hash >> 29)).wrapping_mul(0xbf58476d1ce4e5b9) >> 20
 }
 
 fn hsl_color(hue: f32, s: f32, l: f32) -> Color {
@@ -2406,6 +2468,35 @@ mod tests {
             ("user", 0xe8eaf6),
         ] {
             assert_eq!(colors.folder_color(folder), Color::rgb(hex), "{folder}");
+        }
+    }
+
+    #[test]
+    fn wiki_lands_take_free_folder_colours_of_the_theme() {
+        let colors = Colors::default();
+        let wiki: Vec<String> = (0..14).map(|i| format!("wiki/part{i}")).collect();
+        let keys = |history: &[&'static str], count: usize| -> Vec<String> {
+            let history = history.iter().map(|folder| folder.to_string());
+            history.chain(wiki[..count].iter().cloned()).collect()
+        };
+        let all = keys(&["files", "decisions"], 14);
+        let lands = colors.land_colors(all.iter().map(String::as_str));
+        let mut seen = std::collections::HashSet::new();
+        for key in &all {
+            let color = lands.get(key);
+            assert!(colors.folders.values().any(|known| *known == color));
+            assert!(seen.insert(color.rgb_u32()), "{key} repeats a colour");
+        }
+        assert_eq!(lands.get("files"), colors.folder_color("files"));
+        assert_eq!(lands.get("inbox"), colors.folder_color("inbox"));
+        // The order of the keys changes nothing.
+        let back = colors.land_colors(all.iter().rev().map(String::as_str));
+        assert!(all.iter().all(|key| back.get(key) == lands.get(key)));
+        // More lands than colours: every one still gets one of the theme's.
+        let crowded = keys(&crate::state::memory::FOLDERS, 14);
+        let lands = colors.land_colors(crowded.iter().map(String::as_str));
+        for key in &wiki {
+            assert!((colors.folders.values()).any(|known| *known == lands.get(key)));
         }
     }
 

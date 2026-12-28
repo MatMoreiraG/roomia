@@ -16,9 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     accounts::{self, Account},
     adapter::{Adapter, Config, login_check_command, quiet_exit_code},
-    adapters::{
-        Agy, Claude, Codex, Copilot, Cursor, Devin, Local, OpenCode, cursor, devin, opencode,
-    },
+    adapters::{Agy, Claude, Codex, Copilot, Cursor, Devin, Local, OpenCode, cursor, devin},
     names::Names,
     quota::{self, Budgets, Quota},
     room::Room,
@@ -33,7 +31,7 @@ pub enum Agent {
     Codex,
     Claude,
     Agy,
-    /// Models through OpenCode (configure the default model or pass --model).
+    /// Models through OpenCode (pass --model).
     Opencode,
     /// GitHub Copilot CLI.
     Copilot,
@@ -584,7 +582,7 @@ impl Instance {
     }
 
     /// [`Self::quota_in`] for a call on `model`. OpenCode's quota is its provider's, so a call
-    /// naming a model is not held by the default model's limit.
+    /// naming a model is held only by that provider's limit.
     pub fn quota_for_call(
         &self,
         path: &Path,
@@ -623,9 +621,7 @@ impl Instance {
             Agent::Devin => quota::read_devin(&config.home, now),
             Agent::Local => crate::adapters::local::quota(),
             Agent::Opencode => model
-                .map(str::to_owned)
-                .or_else(|| opencode::account_default_model(&config, self.name()))
-                .and_then(|model| quota::ProviderStatus::quota_for_model(&config, &model, now))
+                .and_then(|model| quota::ProviderStatus::quota_for_model(&config, model, now))
                 .unwrap_or_else(|| match mode {
                     Mode::ReadOnly => quota::read_opencode_cached(&config, now),
                     Mode::Refresh => quota::read_opencode(&config, now),

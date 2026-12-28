@@ -53,20 +53,6 @@ mod text {
         )
         .replace("{role}", role)
     }
-    pub fn why_call_default(account: &str) -> String {
-        t(
-            "approvals.why_call_default",
-            "This overrides account {account}'s default model or effort.",
-        )
-        .replace("{account}", account)
-    }
-    pub fn why_effort(account: &str) -> String {
-        t(
-            "approvals.why_effort",
-            "This asks for an effort above account {account}'s default effort.",
-        )
-        .replace("{account}", account)
-    }
     pub fn why_caps(role: &str) -> String {
         t(
             "approvals.why_caps",
@@ -187,14 +173,12 @@ impl RoomiaApp {
                     .as_deref()
                     .unwrap_or_else(|| text::unknown_role()),
             ),
-            (Kind::Effort, _) => text::why_effort(&pending.account),
             (Kind::Caps, _) => text::why_caps(
                 request
                     .role
                     .as_deref()
                     .unwrap_or_else(|| text::unknown_role()),
             ),
-            (Kind::CallDefault, _) => text::why_call_default(&pending.account),
             (Kind::ConversationLimit, _) => text::why_conversation_limit().to_owned(),
             (Kind::Other, _) => text::why_other(&pending.account),
         };
@@ -234,7 +218,7 @@ impl RoomiaApp {
             )
             .child(who)
             .child(why)
-            .child(mono(pending.detail()))
+            .child(mono(pending.request.detail.clone()))
             .when_some(request.reason.clone(), |el, reason| {
                 el.child(
                     div()

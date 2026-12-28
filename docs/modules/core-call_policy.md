@@ -21,7 +21,7 @@ Result of `model_verdict`:
 - `Refuse { reason }` — the call is blocked; `reason` says what is blocked.
 
 ### `model_verdict(settings, account, model, effort)`
-Judges the model and effort a call names by the account's `model_permissions` marks. The stricter mark wins: any `Blocked` refuses; all `Direct` runs; anything else asks. A value the call leaves out is not judged, so a call that names neither is `Direct`. `call_defaults` plays no part.
+Judges the model and effort a call names by the account's `model_permissions` marks. The stricter mark wins: any `Blocked` refuses; all `Direct` runs; anything else asks. A value the call leaves out is not judged, so a call that names neither is `Direct`.
 
 ### `direct_models(settings, account)`
 The models of the account marked `Direct`, built-in marks included, for the refusal of a call that needs a reason.

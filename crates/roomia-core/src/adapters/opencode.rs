@@ -15,17 +15,16 @@ use serde_json::{Map, Value};
 
 use crate::{
     adapter::{
-        self, Adapter, CallMetrics, Config, MeasuredUsage, ModelRow, ProcessLimits, SessionRun,
-        Turn, Usage, command, json_lines, spawn_checked, tokens, turn,
+        self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, SessionRun, Turn, Usage,
+        command, json_lines, spawn_checked, tokens, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
     quota::{
         ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
         record_model_busy, record_opencode_limit, record_opencode_success, record_provider_limit,
-        record_provider_outcome,
+        record_provider_outcome, refusal_reason,
     },
     room::Room,
-    settings::CallDefault,
 };
 
 #[path = "../quota/opencode_class.rs"]
@@ -76,6 +75,7 @@ pub(super) fn call(
     let mut provider_model = None;
     let mut provider_limit = None;
     let mut no_balance = false;
+    let mut reason = None;
     let mut model_busy_until: Option<DateTime<Utc>> = None;
     let mut handled = None;
     let result = adapter::call(
@@ -106,10 +106,7 @@ pub(super) fn call(
                     }
                     None => opencode_limited(config, now)?.map(Some),
                 };
-                // The preferred row is called anyway when no row is available.
-                if let Some(until) = blocked
-                    && !config.model_row.is_some_and(|row| row.all_unavailable)
-                {
+                if let Some(until) = blocked {
                     let mut limit = FreeLimit::new(provider, until, true);
                     if limit.provider.is_none() {
                         limit.notes.extend(provider_note(config, room.path(), now));
@@ -165,6 +162,9 @@ pub(super) fn call(
                                 || ProviderStatus::limit_error(&error)
                             {
                                 no_balance |= out_of_balance(&error);
+                                reason = reason.take().or_else(|| {
+                                    error_message(&event["error"]).and_then(refusal_reason)
+                                });
                                 provider_limit.get_or_insert_with(|| {
                                     let now = Utc::now();
                                     free_limit(&event)
@@ -204,7 +204,9 @@ pub(super) fn call(
                 return Err(FreeLimit::busy(provider_model.as_deref(), until, before_work).into());
             }
             if provider_limit.is_some() {
-                return Err(FreeLimit::new(provider, provider_mark, before_work).into());
+                return Err(FreeLimit::new(provider, provider_mark, before_work)
+                    .because(reason.take())
+                    .into());
             }
             let output = output?;
             let parsed = parse(&output.stdout);
@@ -225,7 +227,14 @@ pub(super) fn call(
                     let mark = provider_model
                         .as_deref()
                         .and_then(|model| mark_provider_limit(config, model, until));
-                    return Err(FreeLimit::new(provider, mark, before_work).into());
+                    let message = text
+                        .split_once(ERROR_PREFIX)
+                        .map_or(text.as_str(), |(_, rest)| {
+                            rest.trim_start_matches(':').trim_start()
+                        });
+                    return Err(FreeLimit::new(provider, mark, before_work)
+                        .because(refusal_reason(message))
+                        .into());
                 }
                 return Err(error);
             }
@@ -531,54 +540,6 @@ impl ModelClasses {
     pub fn classify(&self, model: &str) -> ProviderClass {
         self.models.class(&self.overrides, model)
     }
-}
-
-pub(crate) fn account_default_model(config: &Config, name: &str) -> Option<String> {
-    let settings = fs::read(opencode_class::config_dir(&config.home).join("settings.json")).ok()?;
-    let settings: Value = serde_json::from_slice(&settings).ok()?;
-    let defaults = settings.get("call_defaults")?;
-    let rows = [config.account.as_deref().unwrap_or(name), name]
-        .into_iter()
-        .find_map(|id| {
-            let entry = CallDefault::deserialize(defaults.get(id)?).ok()?;
-            (!entry.rows().is_empty()).then(|| entry.rows().to_vec())
-        })?;
-    let row = preferred_row(config, &rows, Utc::now())?;
-    Some(rows[row.row - 1].clone())
-}
-
-/// The first enabled row with an available provider, or the first enabled row marked
-/// `all_unavailable`. Zen models are unavailable during the free usage limit.
-pub fn preferred_row(config: &Config, models: &[String], now: DateTime<Utc>) -> Option<ModelRow> {
-    let catalog = cached_catalog(config);
-    first_available(
-        models,
-        &catalog.disabled,
-        |model| match ProviderStatus::for_model(config, model, now) {
-            Some(state) => state == ProviderState::Available,
-            None => matches!(opencode_limited(config, now), Ok(None)),
-        },
-    )
-}
-
-fn first_available(
-    models: &[String],
-    disabled: &[String],
-    available: impl Fn(&str) -> bool,
-) -> Option<ModelRow> {
-    let mut eligible = models.iter().enumerate().filter(|(_, model)| {
-        let id = model.split_once('#').map_or(model.as_str(), |(id, _)| id);
-        !disabled.iter().any(|disabled| disabled == id)
-    });
-    let (first, model) = eligible.next()?;
-    let found = std::iter::once((first, model))
-        .chain(eligible)
-        .find(|(_, model)| available(model));
-    Some(ModelRow {
-        row: found.map_or(first, |(index, _)| index) + 1,
-        rows: models.len(),
-        all_unavailable: found.is_none(),
-    })
 }
 
 /// One model of `/api/model`, for the Settings rows.
@@ -1038,6 +999,8 @@ fn provider_note(config: &Config, room: &std::path::Path, now: DateTime<Utc>) ->
 pub struct FreeLimit {
     provider: Option<String>,
     until: Option<DateTime<Utc>>,
+    /// The provider's own reason, shortened by [`refusal_reason`].
+    reason: Option<String>,
     /// Warnings and notes the call added around the limit; shown after it, never before.
     notes: Vec<String>,
     pub(crate) before_work: bool,
@@ -1046,6 +1009,11 @@ pub struct FreeLimit {
 }
 
 impl FreeLimit {
+    fn because(mut self, reason: Option<String>) -> Self {
+        self.reason = reason;
+        self
+    }
+
     fn busy(model: Option<&str>, until: DateTime<Utc>, before_work: bool) -> Self {
         Self {
             busy_model: Some(model.unwrap_or("model").to_owned()),
@@ -1057,6 +1025,7 @@ impl FreeLimit {
         Self {
             provider,
             until,
+            reason: None,
             notes: Vec::new(),
             before_work,
             busy_model: None,
@@ -1077,6 +1046,7 @@ pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
         return FreeLimit {
             provider: limit.provider.clone(),
             until: limit.until,
+            reason: limit.reason.clone(),
             notes,
             before_work: limit.before_work,
             busy_model: limit.busy_model.clone(),
@@ -1105,6 +1075,9 @@ impl std::fmt::Display for FreeLimit {
                 until.with_timezone(&chrono::Local).format("%H:%M")
             )?;
         }
+        if let Some(reason) = &self.reason {
+            write!(f, ": {reason}")?;
+        }
         for note in &self.notes {
             write!(f, "\n{note}")?;
         }
@@ -1122,6 +1095,12 @@ fn free_limit(event: &Value) -> Option<Option<TimeDelta>> {
             .filter(|delay| *delay >= 0)
             .and_then(TimeDelta::try_milliseconds)
     })
+}
+
+fn error_message(error: &Value) -> Option<&str> {
+    error["message"]
+        .as_str()
+        .or_else(|| error["data"]["message"].as_str())
 }
 
 pub(crate) fn event_text(event: &Value) -> Option<&str> {
@@ -1146,10 +1125,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         match event["type"].as_str() {
             Some("error") => {
                 let error = &event["error"];
-                let message = error["message"]
-                    .as_str()
-                    .or_else(|| error["data"]["message"].as_str())
-                    .unwrap_or("unknown error");
+                let message = error_message(error).unwrap_or("unknown error");
                 bail!("{ERROR_PREFIX}: {message}");
             }
             Some("text") => {
@@ -1219,39 +1195,6 @@ mod tests {
         );
         assert!(choices[1].variants.is_empty());
         assert!(parse_api_models(r#"{"data": []}"#).is_none());
-    }
-
-    #[test]
-    fn the_first_row_with_an_available_provider_is_taken() {
-        let models = ["kenari/glm", "cheapllm/big#high", "opencode/big-pickle"].map(str::to_owned);
-        let pick = |down: &[&str]| {
-            first_available(&models, &[], |model| {
-                !down.iter().any(|name| model.starts_with(name))
-            })
-            .map(|row| (row.row, row.rows, row.all_unavailable))
-        };
-        assert_eq!(pick(&[]), Some((1, 3, false)));
-        assert_eq!(pick(&["kenari"]), Some((2, 3, false)));
-        assert_eq!(pick(&["kenari", "cheapllm"]), Some((3, 3, false)));
-        assert_eq!(
-            pick(&["kenari", "cheapllm", "opencode"]),
-            Some((1, 3, true))
-        );
-        assert_eq!(first_available(&[], &[], |_| true), None);
-    }
-
-    #[test]
-    fn default_rows_skip_disabled_models_even_when_all_providers_are_unavailable() {
-        let models = ["paid/off#high", "paid/on"].map(str::to_owned);
-        let disabled = ["paid/off".to_owned()];
-        let row = first_available(&models, &disabled, |_| true).unwrap();
-        assert_eq!((row.row, row.rows, row.all_unavailable), (2, 2, false));
-        let fallback = first_available(&models, &disabled, |_| false).unwrap();
-        assert_eq!(
-            (fallback.row, fallback.rows, fallback.all_unavailable),
-            (2, 2, true)
-        );
-        assert_eq!(first_available(&models[..1], &disabled, |_| true), None);
     }
 
     #[test]
@@ -1777,6 +1720,19 @@ custom/unknown
         assert!(text.contains("\nopencode: no model list available\njunior role token warning"));
         let plain = anyhow::Error::msg("other failure").context("note");
         assert_eq!(format!("{:#}", limit_first(plain)), "note: other failure");
+    }
+
+    #[test]
+    fn a_provider_limit_shows_the_reason_on_its_first_line() {
+        let reason = refusal_reason("25/25 free calls used today.");
+        let error = anyhow::Error::from(
+            FreeLimit::new(Some("inferall".into()), None, true).because(reason),
+        )
+        .context("note");
+        assert_eq!(
+            limit_first(error).to_string(),
+            "OpenCode provider inferall usage limit reached: 25/25 free calls used today.\nnote"
+        );
     }
 
     #[test]

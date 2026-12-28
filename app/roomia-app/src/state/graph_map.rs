@@ -16,6 +16,7 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use super::graph_sim::Vec2;
+use super::lands::is_wiki;
 
 /// Spacing scale between neighbouring anchors, in world units.
 pub const D: f32 = 640.0;
@@ -115,10 +116,13 @@ pub struct MapInput {
     pub links: Vec<(String, String, u32)>,
 }
 
-/// One category: a top folder, or the vault root's notes under any name not in [`ANCHORS`].
+/// One category: a top folder, a land of the wiki, or the vault root's notes under any name not
+/// in [`ANCHORS`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CatInput {
     pub name: String,
+    /// What the map shows, when not `name`.
+    pub label: Option<String>,
     /// Sum of the importance of its notes.
     pub weight: f32,
     pub notes: u32,
@@ -126,7 +130,10 @@ pub struct CatInput {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Region {
+    /// The category's name, unique in the map.
     pub name: String,
+    /// The text shown for it.
+    pub label: String,
     /// Fixed anchor, world units.
     pub anchor: Vec2,
     /// Radius used for the mask, world units.
@@ -204,6 +211,7 @@ impl MapCache {
 #[derive(Debug)]
 struct Site {
     name: String,
+    label: Option<String>,
     /// World units.
     anchor: Vec2,
     /// `None` without notes: the anchor is reserved, with no land.
@@ -235,8 +243,8 @@ fn unbucket(bucket: i32) -> f32 {
     (bucket as f64 * WEIGHT_STEP.ln()).exp() as f32
 }
 
-/// The fixed anchors first, then unknown names in alphabetical order on the free slots.
-/// Duplicate names are merged.
+/// The fixed anchors first, then unknown names in alphabetical order on the free slots, then the
+/// wiki's lands (see [`place_lands`]). Duplicate names are merged.
 fn resolve(input: &MapInput) -> Vec<Site> {
     let mut merged: BTreeMap<&str, (f32, u32)> = BTreeMap::new();
     for cat in &input.cats {
@@ -258,19 +266,41 @@ fn resolve(input: &MapInput) -> Vec<Site> {
             let b = bucket_of(name);
             Site {
                 name: (*name).to_owned(),
+                label: None,
                 anchor: scale(*at, D),
                 bucket: b.map(|(w, _)| w),
                 notes_bucket: b.map(|(_, n)| n),
             }
         })
         .collect();
-    let unknown = merged
+    let (wiki, unknown): (Vec<&str>, Vec<&str>) = merged
         .keys()
-        .filter(|name| !ANCHORS.iter().any(|(known, _)| known == *name));
-    for (slot, name) in unknown.enumerate() {
+        .filter(|name| !ANCHORS.iter().any(|(known, _)| known == *name))
+        .partition(|name| is_wiki(name));
+    let vacant: Vec<Vec2> = ANCHORS
+        .iter()
+        .filter(|(name, _)| bucket_of(name).is_none())
+        .map(|(_, at)| *at)
+        .collect();
+    let lands: Vec<(&str, u32)> = wiki.iter().map(|name| (*name, merged[name].1)).collect();
+    let places = place_lands(&lands, &vacant, unknown.len());
+    for (name, at) in wiki.iter().zip(places) {
         let b = bucket_of(name);
         sites.push(Site {
             name: (*name).to_owned(),
+            label: (input.cats.iter())
+                .find(|cat| cat.name == *name)
+                .and_then(|cat| cat.label.clone()),
+            anchor: scale(at, D),
+            bucket: b.map(|(w, _)| w),
+            notes_bucket: b.map(|(_, n)| n),
+        });
+    }
+    for (slot, name) in unknown.iter().enumerate() {
+        let b = bucket_of(name);
+        sites.push(Site {
+            name: (*name).to_owned(),
+            label: None,
             anchor: scale(free_slot(slot), D),
             bucket: b.map(|(w, _)| w),
             notes_bucket: b.map(|(_, n)| n),
@@ -279,12 +309,65 @@ fn resolve(input: &MapInput) -> Vec<Site> {
     sites
 }
 
+/// Free slots the wiki's lands fill before they go further out.
+const FREE_TIER: usize = 7;
+/// Where the map's left side ends, in units of [`D`]: about the middle of [`ANCHORS`].
+const MIDDLE: f32 = 0.4;
+
+/// A spot for each of the wiki's `lands` (key, notes), in units of [`D`]: the `vacant` anchors,
+/// then the free slots from `first_free` on, nearest tier first. Each land tries the spots in an
+/// order hashed from its key, so another land moves only those it takes a spot from. The large
+/// lands choose first and share themselves out between the two sides.
+fn place_lands(lands: &[(&str, u32)], vacant: &[Vec2], first_free: usize) -> Vec<Vec2> {
+    let total: u64 = lands.iter().map(|(_, notes)| u64::from(*notes)).sum();
+    let end = ((first_free + lands.len()) / FREE_TIER + 1) * FREE_TIER;
+    let mut spots: Vec<(usize, Vec2)> = vacant.iter().map(|at| (0, *at)).collect();
+    spots.extend((first_free..end).map(|slot| (1 + slot / FREE_TIER, free_slot(slot))));
+    let mut order: Vec<(bool, u64, usize)> = lands
+        .iter()
+        .enumerate()
+        .map(|(index, (key, notes))| {
+            let mut hash = Fnv::default();
+            hash.write(key.as_bytes());
+            let small = u64::from(*notes) * (lands.len() as u64) < total;
+            (small, mix64(hash.0), index)
+        })
+        .collect();
+    order.sort_unstable();
+    let mut places = vec![[0.0; 2]; lands.len()];
+    // Large lands on the left less those on the right.
+    let mut lean = 0_i32;
+    for (small, hash, index) in order {
+        let left = lean < 0 || (lean == 0 && hash & 1 == 0);
+        let best = (0..spots.len()).min_by_key(|&spot| {
+            let (tier, at) = spots[spot];
+            let far_side = !small && (at[0] < MIDDLE) != left;
+            // Hashed by where the spot is, so filling another anchor does not reorder the rest.
+            let place = (u64::from(at[0].to_bits()) << 32) | u64::from(at[1].to_bits());
+            (tier, far_side, mix64(hash ^ mix64(place)))
+        });
+        let Some(best) = best else {
+            break;
+        };
+        let (_, at) = spots.swap_remove(best);
+        if !small {
+            lean += if at[0] < MIDDLE { 1 } else { -1 };
+        }
+        places[index] = at;
+    }
+    places
+}
+
 fn key_of(seed: u64, sites: &[Site], links: &[(String, String, u32)]) -> u64 {
     let mut hash = Fnv::default();
     hash.write(&seed.to_le_bytes());
     for site in sites {
         hash.write(site.name.as_bytes());
         hash.write(&[0]);
+        if let Some(label) = &site.label {
+            hash.write(label.as_bytes());
+            hash.write(&[0]);
+        }
         hash.write(&site.anchor[0].to_bits().to_le_bytes());
         hash.write(&site.anchor[1].to_bits().to_le_bytes());
         match (site.bucket, site.notes_bucket) {
@@ -495,7 +578,7 @@ fn build_sites(seed: u64, sites: &[Site], links: &[(String, String, u32)], key: 
 
     let names: Vec<String> = live.iter().map(|site| site.name.clone()).collect();
     let live_weights: Vec<f32> = live.iter().map(|site| site.weight()).collect();
-    finalize_map(
+    let mut map = finalize_map(
         &grid,
         owner,
         &names,
@@ -504,7 +587,13 @@ fn build_sites(seed: u64, sites: &[Site], links: &[(String, String, u32)], key: 
         &live_weights,
         reference,
         key,
-    )
+    );
+    for (region, site) in map.regions.iter_mut().zip(&live) {
+        if let Some(label) = &site.label {
+            region.label = label.clone();
+        }
+    }
+    map
 }
 
 /// Derives per-region stats, chamfer cores, spawn ordering and simplified contours from an owner
@@ -595,6 +684,7 @@ fn finalize_map(
         let weight = weights.get(id).copied().unwrap_or(0.0);
         regions.push(Region {
             name: names[id].clone(),
+            label: names[id].clone(),
             anchor: anchors[id],
             radius: radii[id],
             core,
@@ -1684,6 +1774,7 @@ mod tests {
     fn cat(name: &str, weight: f32, notes: u32) -> CatInput {
         CatInput {
             name: name.into(),
+            label: None,
             weight,
             notes,
         }
@@ -1909,6 +2000,51 @@ mod tests {
         input.cats.push(cat("mystery", 4.0, 1));
         let map = build(&input);
         assert_eq!(at_of(&map, "mystery"), scale(FREE_SLOTS[0], D));
+    }
+
+    #[test]
+    fn wiki_lands_take_vacant_anchors_and_large_ones_both_sides() {
+        let vacant: Vec<Vec2> = ANCHORS.iter().map(|(_, at)| *at).collect();
+        let large = ["wiki/a", "wiki/b", "wiki/c", "wiki/d"].map(|key| (key, 100));
+        let small = ["wiki/e", "wiki/f", "wiki/g"].map(|key| (key, 10));
+        let lands = [&large[..], &small[..]].concat();
+        let places = place_lands(&lands, &vacant, 0);
+        assert!(places.iter().all(|at| vacant.contains(at)));
+        for (i, at) in places.iter().enumerate() {
+            assert!(!places[..i].contains(at), "two lands on one spot");
+        }
+        let left = places[..4].iter().filter(|at| at[0] < MIDDLE).count();
+        assert_eq!(left, 2);
+        // One more small land leaves the large ones where they are.
+        let more = [&lands[..], &[("wiki/h", 10)]].concat();
+        assert_eq!(place_lands(&more, &vacant, 0)[..4], places[..4]);
+        // With no vacant anchor they go to the free slots the other folders leave.
+        let places = place_lands(&lands, &[], 2);
+        assert!(places.iter().all(|at| FREE_SLOTS[2..].contains(at)));
+    }
+
+    #[test]
+    fn wiki_lands_leave_the_history_folders_in_place() {
+        let mut input = vault(3);
+        input
+            .cats
+            .retain(|cat| cat.name != "modules" && cat.name != "user");
+        for key in ["wiki/a", "wiki/b", "wiki/c"] {
+            input.cats.push(CatInput {
+                label: Some(key[5..].to_owned()),
+                ..cat(key, 30.0, 20)
+            });
+        }
+        let map = build(&input);
+        assert_eq!(map.regions.len(), 18);
+        assert_eq!(at_of(&map, "files"), at_of(&build(&vault(3)), "files"));
+        assert_eq!(at_of(&map, "other"), scale(FREE_SLOTS[0], D));
+        let region = &map.regions[map.region("wiki/b").unwrap() as usize];
+        assert_eq!(region.label, "b");
+        // A new label is a new map.
+        let old = key(&input);
+        input.cats.last_mut().unwrap().label = Some("other name".into());
+        assert_ne!(key(&input), old);
     }
 
     fn at_of(map: &BiomeMap, name: &str) -> Vec2 {

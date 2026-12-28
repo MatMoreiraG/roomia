@@ -104,6 +104,30 @@ fn links_resolve_by_path_then_title_then_alias_then_summary() {
 }
 
 #[test]
+fn wiki_pages_are_reached_by_path_and_never_by_title() {
+    let notes = vec![
+        note("decisions/lib.rs.md", "", ""),
+        note("wiki/Home.md", "", ""),
+        note("wiki/files/notes.md.md", "", ""),
+        note("wiki/files/src/lib.rs.md", "", ""),
+        note("zeta/last.md", "", ""),
+    ];
+    let index = ResolveIndex::new(&notes);
+    for (link, wanted) in [
+        ("lib.rs", Some(0)),
+        ("Home", None),
+        ("wiki/home", Some(1)),
+        ("wiki/files/notes.md", Some(2)),
+        ("wiki/files/src/lib.rs|the library", Some(3)),
+        ("wiki/files/src/lib.rs.md", Some(3)),
+        ("wiki/files/gone.rs", None),
+        ("last", Some(4)),
+    ] {
+        assert_eq!(index.resolve(link), wanted, "{link:?}");
+    }
+}
+
+#[test]
 fn backlinks_index_equals_the_old_function_on_fixtures() {
     for notes in [
         tricky(),

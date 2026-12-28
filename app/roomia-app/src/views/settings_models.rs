@@ -1,4 +1,4 @@
-//! GPUI view for the Settings "Models and defaults" page.
+//! GPUI view for the Settings "Models and efforts" page.
 //!
 //! Thin rendering and async save/load glue on top of `state::settings_models`.
 
@@ -106,7 +106,7 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// Saves one model/effort mark or default star change to `settings.json` off the UI thread.
+    /// Saves one model or effort mark change to `settings.json` off the UI thread.
     pub(super) fn run_model_action(
         &mut self,
         action: ModelAction,
@@ -212,7 +212,7 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// The "Models and defaults" page: title, file header, and one expandable block per account.
+    /// The "Models and efforts" page: title, file header, and one expandable block per account.
     pub(super) fn models_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -292,7 +292,7 @@ impl SettingsWindow {
         let header = settings_controls::group_header(
             &theme,
             ElementId::NamedInteger("models-account-header".into(), index as u64),
-            &block.header_title(),
+            &block.account,
             None,
             expanded,
             move |GroupEvent::Toggled, _, cx| {
@@ -454,7 +454,7 @@ impl SettingsWindow {
             .child(label)
     }
 
-    /// One model or effort row: star button, name (+ Unavailable pill + id), and 3-way control.
+    /// One model or effort row: name (+ Unavailable pill + id) and 3-way control.
     fn permission_row(
         &self,
         account: &str,
@@ -467,7 +467,6 @@ impl SettingsWindow {
         let c = &theme.colors;
         let kind = if is_effort { "effort" } else { "model" };
 
-        let star = self.star_button(account, is_effort, row, cx);
         let three_way = self.three_way_control(account, is_effort, row, cx);
 
         let show_id = !is_effort && row.label != row.id;
@@ -524,82 +523,8 @@ impl SettingsWindow {
             .py(px(4.0))
             .border_t_1()
             .border_color(hsla(c.line_soft))
-            .child(star)
             .child(name_col)
             .child(three_way)
-            .into_any_element()
-    }
-
-    fn star_button(
-        &self,
-        account: &str,
-        is_effort: bool,
-        row: &PermissionRow,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let kind = if is_effort { "effort" } else { "model" };
-        let can_star = row.can_star();
-        let tip_text = if !can_star {
-            if is_effort {
-                text::star_blocked_effort_tip()
-            } else {
-                text::star_blocked_model_tip()
-            }
-        } else if row.starred {
-            text::star_default_tip()
-        } else {
-            text::star_set_tip()
-        };
-        let color = if row.starred {
-            c.warn
-        } else if can_star {
-            c.faint
-        } else {
-            c.faint.fade(0.4)
-        };
-        let glyph = if row.starred { "★" } else { "☆" };
-        let action = if is_effort {
-            ModelAction::StarEffort {
-                account: account.to_owned(),
-                effort: row.id.clone(),
-            }
-        } else {
-            ModelAction::StarModel {
-                account: account.to_owned(),
-                model: row.id.clone(),
-            }
-        };
-
-        div()
-            .id(SharedString::from(format!(
-                "models-star-{account}-{kind}-{}",
-                row.id
-            )))
-            .flex_none()
-            .size(px(s.button))
-            .rounded(px(theme.radii.button))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(s.text_label))
-            .text_color(hsla(color))
-            .tooltip(wrapped_tip(
-                tip_text.into(),
-                theme.clone(),
-                self.fonts.ui.clone(),
-                260.,
-            ))
-            .when(can_star, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.warn)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.run_model_action(action.clone(), false, cx);
-                    }))
-            })
-            .child(glyph)
             .into_any_element()
     }
 

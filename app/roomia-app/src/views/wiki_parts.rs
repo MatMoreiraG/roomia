@@ -161,6 +161,7 @@ impl RoomiaApp {
             return;
         };
         let request = self.memory.wiki.start();
+        let turned = matches!(turn, Some(WikiChange::Wiki(_)));
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -171,6 +172,10 @@ impl RoomiaApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.memory.wiki.finish(request, result);
+                if turned {
+                    // The pages join or leave the tree, the search and the graph now.
+                    app.read_memory(cx);
+                }
                 cx.notify();
             });
         })

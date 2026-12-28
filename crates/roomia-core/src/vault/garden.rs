@@ -3000,7 +3000,7 @@ pub struct ReviewAgent {
     pub agent: String,
     /// `models` in routing.toml; empty when not listed.
     pub models: Vec<String>,
-    /// The account's default model (`call_defaults`), when set.
+    /// The model to pass, set only for the local agent.
     pub model: Option<String>,
     /// Lists the `heavy` tier.
     pub heavy: bool,
@@ -3069,8 +3069,8 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
             instance.adapter().name().to_owned()
         }
     };
-    let call_defaults = crate::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
+    let general = crate::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
         .unwrap_or_default();
     let mut left: BTreeSet<String> = BTreeSet::new();
     // Routed one at a time: accounts ranked by the same entry keep their own quota.
@@ -3078,13 +3078,12 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
         let mut quota = instance.quota_in(room.path(), &settings, &budgets, Mode::ReadOnly);
         quota.agent = entry(instance);
         let routed = route::Tier::ALL.into_iter().any(|tier| {
-            route::route_with_defaults(
+            route::route(
                 "review one vault note",
                 Some(tier),
                 None,
                 std::slice::from_ref(&quota),
                 &settings,
-                &call_defaults,
                 chrono::Utc::now(),
                 || false,
             )
@@ -3105,19 +3104,7 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
                     .models(name)
                     .map(<[String]>::to_vec)
                     .unwrap_or_default(),
-                // OpenCode's default is the first row of its list with an available provider.
-                model: (instance.adapter() == crate::instances::Agent::Opencode)
-                    .then(|| {
-                        let mut config = crate::adapter::Config::default();
-                        instance.configure(&mut config);
-                        crate::adapters::opencode::account_default_model(&config, name)
-                    })
-                    .flatten()
-                    .or_else(|| {
-                        settings
-                            .default_model(name, &call_defaults)
-                            .map(str::to_owned)
-                    }),
+                model: settings.default_model(name, &general).map(str::to_owned),
                 heavy: tiers.contains(&route::Tier::Heavy),
                 weight,
                 quota_left: left.contains(name),

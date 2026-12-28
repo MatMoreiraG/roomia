@@ -580,9 +580,8 @@ fn call_garden_job(
         packet,
         crate::calls::Options {
             model: model.map(str::to_owned),
-            model_reason: model.map(|_| {
-                "The person picked this reviewer model in the Memory tab's review card.".to_owned()
-            }),
+            model_reason: model
+                .map(|_| "The person picked this model for the vault work.".to_owned()),
             kind: kind.map(str::to_owned),
             read_only: true,
             role: role.map(|role| role.name().to_owned()),
@@ -902,6 +901,7 @@ pub fn explain(
     room: &Room,
     parts: &[String],
     agent: Option<&str>,
+    model: Option<&str>,
     language: Option<&str>,
     apply: bool,
     stop_on_stdin: bool,
@@ -932,7 +932,7 @@ pub fn explain(
         |prompt| {
             let reason = EXPLAIN_REASON.to_owned();
             let role = Some(Role::Viewer);
-            let call = call_garden_job(room, agent, prompt, None, reason, None, true, role)?;
+            let call = call_garden_job(room, agent, prompt, None, reason, model, true, role)?;
             Ok(Answer {
                 text: call.text,
                 writer: call.account,

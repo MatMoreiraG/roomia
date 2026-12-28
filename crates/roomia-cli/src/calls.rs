@@ -5,7 +5,6 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     action_cost::QuotaForecast,
     adapter::{Config, Effort},
-    adapters::opencode,
     call_approval,
     call_policy::{
         CallPreset, CallVerdict, CapsAbove, Continue, Mode, Notes, PresetOverrides, RoomPolicy,
@@ -228,8 +227,8 @@ pub struct Options<'a> {
     pub model: Option<String>,
     /// Set only by a leader's `call_agent` and by `roomia call` outside a job: such a call gets
     /// the menu of models when it names none. Roomia's own callers (backlog worker, garden,
-    /// automatic review, plan dispatch) and called agents leave it unset and run on the
-    /// account's defaults.
+    /// automatic review, plan dispatch) and called agents leave it unset: a call that
+    /// names no model runs on the CLI's own.
     pub leader: Option<menu::Ask>,
     /// The model and effort come from a row of the menu: no default fills a missing effort.
     pub exact: bool,
@@ -239,8 +238,6 @@ pub struct Options<'a> {
     pub model_reason: Option<String>,
     /// Why a role above the agent's highest role is needed; required for that approval.
     pub role_reason: Option<String>,
-    /// Another way to give `model_reason`, for callers that used it for the effort alone.
-    pub effort_reason: Option<String>,
     /// Why a timeout above the role's default time limit is needed; required for that approval.
     pub caps_reason: Option<String>,
     /// Why a follow-up turn past a conversation's round-trip limit is needed (#249); required for
@@ -248,7 +245,7 @@ pub struct Options<'a> {
     pub conversation_reason: Option<String>,
     pub allow_unknown_model: bool,
     /// Roomia's own callers (backlog worker, gardener, plan dispatch) leave this and `preset`
-    /// unset, so they take the account's `call_defaults` effort and never need a
+    /// unset, so they take routing.toml's effort and never need a
     /// `model_reason` for it. A caller that sets either must also be able to give a reason.
     pub effort: Option<String>,
     /// Sets max_context, reply lines, effort and timeout together; a value passed wins.
@@ -471,12 +468,9 @@ pub fn clean_model_reason(text: &str) -> Option<String> {
     (!cleaned.trim().is_empty()).then_some(cleaned)
 }
 
-/// The one reason a call gives for its model and effort: `model_reason`, else `effort_reason`.
+/// The reason a call gives for its model and effort.
 fn written_reason(options: &Options<'_>) -> Option<String> {
-    [&options.model_reason, &options.effort_reason]
-        .into_iter()
-        .flatten()
-        .find_map(|reason| clean_model_reason(reason))
+    options.model_reason.as_deref().and_then(clean_model_reason)
 }
 
 pub enum PlanMembership {
@@ -562,7 +556,6 @@ impl Attempt {
             "account_dir": self.account_dir,
             "limit_only": self.limit_only,
             "model_warning": self.model_warning,
-            "model_row": self.config.model_row,
             "worker": self.config.worker,
         })
     }
@@ -622,7 +615,6 @@ impl Attempt {
                     .transpose()?
                     .unwrap_or_default(),
                 from_saved: value["from_saved"].as_str().map(str::to_owned),
-                model_row: serde_json::from_value(value["model_row"].clone())?,
                 worker: serde_json::from_value(value["worker"].clone())?,
                 ..Config::default()
             },
@@ -720,69 +712,17 @@ fn apply_preset(
     Some(effort)
 }
 
-/// A call that names no model and goes to OpenCode takes the first row of the account's default
-/// models whose provider is available, and `config` records the row. Any other call, and an
-/// account with no rows, is left as it is.
-pub fn choose_model_row(
-    config: &mut Config,
-    instance: &Instance,
-    settings: &Settings,
-    requested: Option<&str>,
-    auto: bool,
-    call_defaults: &std::collections::BTreeMap<String, roomia_core::settings::CallDefault>,
-) {
-    if instance.adapter() != Agent::Opencode || requested.is_some() {
-        return;
-    }
-    let Some(default) = settings
-        .call_default(instance.name(), instance.account_name(), call_defaults)
-        .filter(|entry| !entry.rows().is_empty())
-    else {
-        return;
-    };
-    let Some(row) = opencode::preferred_row(config, default.rows(), Utc::now()) else {
-        config.model = None;
-        return;
-    };
-    config.model = Some(default.rows()[row.row - 1].clone());
-    // Auto routing has other agents to go to: it does not push a call past every row's
-    // limit, so no row is recorded as taken anyway.
-    config.model_row = (!(auto && row.all_unavailable)).then_some(row);
-}
-
-/// Whether the call goes ahead although its provider is limited: the preferred row, taken because
-/// no row is available.
-fn ignores_limit(config: &Config) -> bool {
-    config.model_row.is_some_and(|row| row.all_unavailable)
-}
-
-/// What the reply says about such a call.
-fn unavailable_rows_note(config: &Config) -> Option<String> {
-    let model = ignores_limit(config).then_some(config.model.as_deref()?)?;
-    Some(format!(
-        "OpenCode: no default model has an available provider; used the first one, {model}, anyway."
-    ))
-}
-
 pub fn config(
     agent: &str,
-    account: &str,
     options: &Options<'_>,
     settings: &Settings,
     policy: &RoomPolicy,
-    call_defaults: &std::collections::BTreeMap<String, roomia_core::settings::CallDefault>,
+    general: &GeneralSettings,
 ) -> (Config, Mode) {
-    let model = options.model.clone().or_else(|| {
-        settings
-            .call_default(agent, account, call_defaults)
-            .and_then(|entry| entry.model.clone())
-            .or_else(|| {
-                settings
-                    .default_model(agent, call_defaults)
-                    .map(str::to_owned)
-            })
-    });
-    let default_effort = settings.default_effort(agent, account, call_defaults);
+    let model = options
+        .model
+        .clone()
+        .or_else(|| settings.default_model(agent, general).map(str::to_owned));
     let (timeout, hard_timeout, mode) = settings.call_limits(agent, policy);
     let mut sessions = settings.call_sessions(agent, policy);
     if let Some(continuation) = &options.continuation {
@@ -797,7 +737,7 @@ pub fn config(
     let config = Config {
         model,
         args: settings.args(agent).to_vec(),
-        effort: default_effort,
+        effort: settings.effort(agent),
         estimate: options.estimate,
         override_quota_prediction: options.override_quota_prediction,
         worktree: options.worktree,
@@ -1467,7 +1407,7 @@ fn check_model_permissions(
     )
 }
 
-/// Whether a call above a default still needs the approval card: not when the default is fixed
+/// Whether a call above a limit still needs the approval card: not when the limit is fixed
 /// (refused before this is asked) or when its mode takes the written reason.
 fn needs_card(mode: AboveDefault, reason: Option<&str>) -> bool {
     match mode {
@@ -1477,11 +1417,11 @@ fn needs_card(mode: AboveDefault, reason: Option<&str>) -> bool {
     }
 }
 
-/// The refusal of a call above a default whose mode is `deny`.
+/// The refusal of a call above a limit whose mode is `deny`.
 fn fixed_refusal(agent: &str, kind: &str, what: String) -> String {
     format!(
-        "{agent}: {what}, and above_default {kind} is deny for it in settings.json: the default is \
-         fixed, so no reason or approval changes it. Call it within the default."
+        "{agent}: {what}, and above_default {kind} is deny for it in settings.json: the limit is \
+         fixed, so no reason or approval changes it. Call it within the limit."
     )
 }
 
@@ -1542,8 +1482,8 @@ fn plan_attempts(
     };
     let measured = |instance: &Instance| matches!(instance.adapter(), Agent::Claude | Agent::Codex);
     let read_ahead = |instance: &Instance| reads_quota_ahead(instance.adapter());
-    // Read after `choose_model_row` resolves the attempt's model: a call naming another
-    // provider's model must not be held by OpenCode's own free window.
+    // Read after the attempt's model is known: a call naming another provider's model must not be
+    // held by OpenCode's own free window.
     let mut primary_quota: Option<Quota> = None;
     let quota_history = agents
         .iter()
@@ -1566,16 +1506,8 @@ fn plan_attempts(
             &fallback
         }
     };
-    let call_defaults = &general.call_defaults;
     for (index, instance) in agents.iter().enumerate() {
-        let (mut config, mode) = config(
-            instance.name(),
-            instance.account_name(),
-            options,
-            settings,
-            policy,
-            call_defaults,
-        );
+        let (mut config, mode) = config(instance.name(), options, settings, policy, general);
         instance.configure(&mut config);
         let kept = kept_model(cx, options, instance);
         if let Some(kept) = kept {
@@ -1597,17 +1529,6 @@ fn plan_attempts(
                 None => return Err(error),
             },
         }
-        choose_model_row(
-            &mut config,
-            instance,
-            settings,
-            options
-                .model
-                .as_deref()
-                .or(kept.map(|kept| kept.model.as_str())),
-            auto,
-            call_defaults,
-        );
         let adapter = instance.adapter().name();
         if !Config::takes_effort(adapter, config.model.as_deref()) {
             config.effort = None;
@@ -1730,10 +1651,7 @@ fn plan_attempts(
             fallback_quota.as_ref()
         };
         if let Some(quota) = quota {
-            let mut quota = quota.for_model(config.model.as_deref());
-            if ignores_limit(&config) {
-                quota.lift_limit();
-            }
+            let quota = quota.for_model(config.model.as_deref());
             let now = Utc::now();
             let forecast = quota_history
                 .as_ref()
@@ -1780,17 +1698,10 @@ fn plan_attempts(
         {
             approve_caps(room, instance, above, task, options, dry.as_mut())?;
         }
-        // The reasons that took the call above a limit are kept with the job. `effort_reason` is
-        // the job's `model_reason` when it stands alone, so it is added only beside another one.
+        // The reasons that took the call above a limit are kept with the job.
         if index == 0 {
-            let both = options
-                .effort_reason
-                .as_deref()
-                .and_then(clean_model_reason)
-                .is_some_and(|effort| reason.as_ref() != Some(&effort));
             for (kind, above, reason) in [
                 ("role", grant.above.is_some(), &options.role_reason),
-                ("effort", both, &options.effort_reason),
                 ("caps", caps_above.is_some(), &options.caps_reason),
             ] {
                 if above && let Some(reason) = reason.as_deref().and_then(clean_model_reason) {
@@ -2123,18 +2034,11 @@ fn run_preflight(
         .is_some_and(|attempt| uses_worktree(roles, policy, &attempt.config));
     // The reading of the model the call will use, like the check above.
     let preflight_quota = primary_quota.as_ref().map(|quota| {
-        let mut quota = quota.for_model(
+        quota.for_model(
             attempts
                 .first()
                 .and_then(|attempt| attempt.config.model.as_deref()),
-        );
-        if attempts
-            .first()
-            .is_some_and(|attempt| ignores_limit(&attempt.config))
-        {
-            quota.lift_limit();
-        }
-        quota
+        )
     });
     let mut preflight = crate::preflight::checks(
         room,
@@ -2255,11 +2159,6 @@ fn collect_notices(
                 .filter_map(|attempt| attempt.estimate_warning(roles)),
         )
         .chain(
-            attempts
-                .first()
-                .and_then(|attempt| unavailable_rows_note(&attempt.config)),
-        )
-        .chain(
             (background || dry_run)
                 .then(|| {
                     attempts.iter().enumerate().flat_map(|(index, attempt)| {
@@ -2361,51 +2260,6 @@ fn kept_note(options: &Options<'_>, first: &Attempt) -> Option<String> {
     Some(format!("{values} taken from job {}", kept.id))
 }
 
-/// What the receipt says about the values the call took from the account's `call_defaults`
-/// because it passed no `model` or `effort`: "model and effort inherited from call_defaults".
-fn inherited_defaults(cx: &CallContext, options: &Options<'_>, first: &Attempt) -> Option<String> {
-    let fallback;
-    let general = match &cx.settings_file {
-        Some(file) => file.settings(),
-        None => {
-            fallback = GeneralSettings::default();
-            &fallback
-        }
-    };
-    let call_defaults = &general.call_defaults;
-    let account = first.config.account_name(first.agent.name());
-    let name = first.instance_name();
-    let mut inherited = Vec::new();
-    if options.model.is_none() && first.config.model.is_some() {
-        let listed = [account, name].into_iter().any(|key| {
-            call_defaults
-                .get(key)
-                .and_then(|entry| entry.first_model())
-                .is_some_and(|model| Some(model) == first.config.model.as_deref())
-        });
-        if first.config.model_row.is_some() || listed {
-            inherited.push("model");
-        }
-    }
-    if options.effort.is_none() && first.config.effort.is_some() {
-        let default = call_defaults
-            .get(account)
-            .and_then(|entry| entry.effort.as_deref())
-            .and_then(|value| value.parse::<Effort>().ok());
-        if default.is_some() && default == first.config.effort {
-            inherited.push("effort");
-        }
-    }
-    match inherited.len() {
-        0 => None,
-        1 => Some(format!("{} inherited from call_defaults", inherited[0])),
-        _ => Some(format!(
-            "{} inherited from call_defaults",
-            inherited.join(" and ")
-        )),
-    }
-}
-
 /// Start the job, in the background or waiting for it, and attach the warnings to the reply.
 #[allow(clippy::too_many_arguments)]
 fn start_job(
@@ -2430,7 +2284,7 @@ fn start_job(
         ..
     } = *cx;
     let first = attempts.first().context("no agent to call")?;
-    let inherited = kept_note(&options, first).or_else(|| inherited_defaults(cx, &options, first));
+    let inherited = kept_note(&options, first);
     let model_reason = written_reason(&options);
     let warning = warnings
         .iter()
@@ -3358,7 +3212,7 @@ fn dispatch_quota(
         // A queued explicit job can wait while quota fills: recheck before it starts.
         let budgets = Budgets::load(Some(room.path()));
         let read = || {
-            let mut quota = instance
+            instance
                 .quota_for_call(
                     room.path(),
                     settings,
@@ -3366,14 +3220,10 @@ fn dispatch_quota(
                     roomia_core::view::Mode::Refresh,
                     config.model.as_deref(),
                 )
-                .for_model(config.model.as_deref());
-            if ignores_limit(config) {
-                quota.lift_limit();
-            }
-            quota
+                .for_model(config.model.as_deref())
         };
         let mut quota = read();
-        if !ignores_limit(config) && refresh_unverified_quota(room, settings, instance, &quota) {
+        if refresh_unverified_quota(room, settings, instance, &quota) {
             quota = read();
         }
         quota.check_limits().and_then(|()| {
@@ -3870,16 +3720,20 @@ mod tests {
         let settings = Settings::load(dir.path())?;
         let policy = RoomPolicy::default();
         let options = Options::default();
-        let empty_defaults = std::collections::BTreeMap::new();
-        let (defaults, _) = config("agy", "agy", &options, &settings, &policy, &empty_defaults);
+        let (defaults, _) = config(
+            "agy",
+            &options,
+            &settings,
+            &policy,
+            &GeneralSettings::default(),
+        );
         assert_eq!(defaults.effort, None);
         let (agent, _) = config(
-            "codex",
             "codex",
             &options,
             &settings,
             &policy,
-            &empty_defaults,
+            &GeneralSettings::default(),
         );
         assert_eq!(agent.effort, Some(Effort::Medium));
         let choices = Choices::load(&Instance::resolve(&room, &settings, "codex")?, &settings);
@@ -3910,11 +3764,10 @@ mod tests {
         };
         let (config, _) = super::config(
             "codex",
-            "codex",
             &no_report,
             &settings,
             &policy,
-            &empty_defaults,
+            &GeneralSettings::default(),
         );
         assert!(!config.prompt.report);
         let attempt = Attempt {
@@ -3944,11 +3797,16 @@ mod tests {
         let settings = Settings::load(dir.path())?;
         let room = RoomPolicy::load(dir.path())?;
         let options = Options::default();
-        let empty_defaults = std::collections::BTreeMap::new();
         let session = |agent| {
-            config(agent, agent, &options, &settings, &room, &empty_defaults)
-                .0
-                .sessions
+            config(
+                agent,
+                &options,
+                &settings,
+                &room,
+                &GeneralSettings::default(),
+            )
+            .0
+            .sessions
         };
         assert_eq!(session("agy"), room.sessions);
         assert_eq!(
@@ -3969,7 +3827,6 @@ mod tests {
         );
         let (config, _) = config(
             "codex",
-            "codex",
             &Options {
                 continuation: Some(Continue::Latest(true)),
                 from_saved: Some("saved1".into()),
@@ -3977,7 +3834,7 @@ mod tests {
             },
             &settings,
             &room,
-            &empty_defaults,
+            &GeneralSettings::default(),
         );
         let attempt = Attempt {
             account_dir: None,
@@ -4000,11 +3857,9 @@ mod tests {
     #[test]
     fn resolves_limits_in_call_agent_room_default_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let empty_defaults = std::collections::BTreeMap::new();
         let config_for =
             |agent, model: Option<&str>, timeout, background| -> Result<(Config, Mode)> {
                 Ok(config(
-                    agent,
                     agent,
                     &Options {
                         model: model.map(str::to_owned),
@@ -4014,7 +3869,7 @@ mod tests {
                     },
                     &Settings::load(dir.path())?,
                     &RoomPolicy::load(dir.path())?,
-                    &empty_defaults,
+                    &GeneralSettings::default(),
                 ))
             };
         let (defaults, mode) = config_for("codex", None, None, None)?;
@@ -4086,15 +3941,13 @@ reply_lines = 6
     #[test]
     fn mcp_calls_run_in_the_background_unless_a_mode_is_set() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let empty_defaults = std::collections::BTreeMap::new();
         let mode_for = |options: &Options<'_>| -> Result<Mode> {
             let (_, mode) = config(
-                "codex",
                 "codex",
                 options,
                 &Settings::load(dir.path())?,
                 &RoomPolicy::load(dir.path())?,
-                &empty_defaults,
+                &GeneralSettings::default(),
             );
             Ok(mode)
         };
@@ -4412,8 +4265,8 @@ reply_lines = 6
         );
     }
 
-    /// #353: dispatch_quota refreshes only on paths that check the reading, so CLI auto calls and
-    /// limit-ignoring calls do not trigger a paid Claude quota refresh.
+    /// #353: dispatch_quota refreshes only on paths that check the reading, so a CLI auto call
+    /// does not trigger a paid Claude quota refresh.
     #[cfg(unix)]
     #[test]
     fn dispatch_quota_skips_refresh_when_no_cap_is_checked() {
@@ -4445,20 +4298,6 @@ reply_lines = 6
 
                 dispatch_quota(&room, &settings, &instance, &config, false, true).unwrap();
                 assert!(!marker.exists(), "CLI auto call triggered a quota refresh");
-
-                let mut ignored = config.clone();
-                ignored.model_row = Some(roomia_core::adapter::ModelRow {
-                    row: 1,
-                    rows: 1,
-                    all_unavailable: true,
-                });
-                assert!(
-                    dispatch_quota(&room, &settings, &instance, &ignored, false, false).is_err()
-                );
-                assert!(
-                    !marker.exists(),
-                    "ignores_limit call triggered a quota refresh"
-                );
 
                 let error = dispatch_quota(&room, &settings, &instance, &config, true, true)
                     .unwrap_err()
@@ -4502,14 +4341,11 @@ reply_lines = 6
     }
 
     #[test]
-    fn model_permissions_take_direct_marks_or_a_reason_whatever_the_default() -> Result<()> {
+    fn model_permissions_take_direct_marks_or_a_reason() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = load_general_settings(
             &dir,
             r#"{
-                "call_defaults": {
-                    "copilot": { "model": "plain", "effort": "medium" }
-                },
                 "model_permissions": {
                     "accounts": {
                         "copilot": {
@@ -4528,7 +4364,7 @@ reply_lines = 6
         // A call that names neither needs no reason.
         check(None, None, None)?;
 
-        // The default itself needs a reason while it is not marked direct.
+        // A value with no mark needs a reason.
         for (model, effort, needs) in [
             (Some("plain"), None, "The model plain needs"),
             (Some("fast"), Some("medium"), "The effort medium needs"),
@@ -4559,40 +4395,19 @@ reply_lines = 6
     }
 
     #[test]
-    fn either_reason_field_is_the_reason_for_model_and_effort() {
-        let reason = |model: Option<&str>, effort: Option<&str>| {
-            written_reason(&Options {
-                model_reason: model.map(str::to_owned),
-                effort_reason: effort.map(str::to_owned),
-                ..Options::default()
-            })
-        };
-        assert_eq!(reason(Some("model"), None).as_deref(), Some("model"));
-        assert_eq!(reason(None, Some("effort")).as_deref(), Some("effort"));
-        assert_eq!(
-            reason(Some("  "), Some("effort")).as_deref(),
-            Some("effort")
-        );
-        assert_eq!(
-            reason(Some("model"), Some("effort")).as_deref(),
-            Some("model")
-        );
-        assert_eq!(reason(Some(" "), Some("")), None);
-    }
-
-    #[test]
     fn plan_attempts_clears_blocked_default_effort_for_adapter_ignoring_effort() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room"))?;
+        std::fs::write(
+            room.path().join("routing.toml"),
+            "[local]\neffort = \"high\"\n",
+        )?;
         let settings = Settings::load(room.path())?;
         let instance = Instance::resolve(&room, &settings, "local")?;
         let settings_file = load_general_settings(
             &dir,
             r#"{
-                "call_defaults": {
-                    "local": { "model": "llama", "effort": "high" }
-                },
                 "model_permissions": {
                     "accounts": {
                         "local": {
@@ -4725,37 +4540,31 @@ reply_lines = 6
             ))
         };
 
-        // Direct marks need nothing; a value marked ask needs a reason, in either field.
+        // Direct marks need nothing; a value marked ask needs a reason.
         for (model, effort, asks) in [
             ("gpt-6-mini", None, false),
             ("gpt-6-mini", Some("medium"), false),
             ("gpt-6-mini", Some("low"), true),
             ("gpt-6-pro", None, true),
         ] {
-            let options = |model_reason: Option<&str>, effort_reason: Option<&str>| Options {
+            let options = |model_reason: Option<&str>| Options {
                 model: Some(model.into()),
                 effort: effort.map(str::to_owned),
                 model_reason: model_reason.map(str::to_owned),
-                effort_reason: effort_reason.map(str::to_owned),
                 role: Some("viewer".into()),
                 allow_unknown_model: true,
                 interactive: true,
                 ..Options::default()
             };
-            let bare = run_dry(&options(None, None))?;
+            let bare = run_dry(&options(None))?;
             assert_eq!(
                 bare["refusals"].to_string().contains("Add `model_reason`"),
                 asks,
                 "{bare}"
             );
-            for options in [
-                options(Some("Needs it."), None),
-                options(None, Some("Needs it.")),
-            ] {
-                let reasoned = run_dry(&options)?;
-                assert_eq!(reasoned["refusals"], json!([]), "{reasoned}");
-                assert_eq!(reasoned["asks"], json!([]), "{reasoned}");
-            }
+            let reasoned = run_dry(&options(Some("Needs it.")))?;
+            assert_eq!(reasoned["refusals"], json!([]), "{reasoned}");
+            assert_eq!(reasoned["asks"], json!([]), "{reasoned}");
         }
         Ok(())
     }

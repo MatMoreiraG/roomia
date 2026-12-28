@@ -80,13 +80,13 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
         leader::lead_choices(&details.leader, &view.installed_agents, &registered);
     let routing = roomia_core::route::Settings::load(&view.room)
         .map_err(|error| format!("could not read leader model settings: {error:#}"))?;
-    let call_defaults = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
+    let general = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
         .unwrap_or_default();
     for choice in &mut details.lead_choices {
         choice.model = routing
-            .default_model(&choice.account, &call_defaults)
-            .or_else(|| routing.default_model(&choice.program, &call_defaults))
+            .default_model(&choice.account, &general)
+            .or_else(|| routing.default_model(&choice.program, &general))
             .map(str::to_owned);
     }
     if let Ok(dir) = leaders::directory() {

@@ -26,6 +26,7 @@ use roomia_core::{
 };
 
 use super::hardware::HardwareLevel;
+use super::lands::is_wiki;
 use super::memory::{GraphFacts, IndexedNotes, MemoryNote, Snapshot, is_log_path, stub_note};
 use super::vault_index::{
     self, BuildMeta, Expect, IndexEntry, Invalid, NoteRef, Opened, UpdateStats, VaultIndex,
@@ -139,12 +140,22 @@ pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
                 });
             }
         }
+        // Core lists no wiki page; the app shows them while the room has the wiki.
+        if vault.wiki() {
+            let rows = stat_walk(vault.root(), true);
+            for row in rows.into_iter().filter(|row| is_wiki(&row.path)) {
+                if let Ok(text) = fs::read_to_string(vault.root().join(&row.path)) {
+                    notes.push(MemoryNote {
+                        path: row.path,
+                        note: Note::parse(&text),
+                        state: Staleness::Fresh,
+                    });
+                }
+            }
+        }
         notes.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    let folders: Vec<String> = notes
-        .iter()
-        .filter_map(|note| note.path.split_once('/').map(|(top, _)| top.to_owned()))
-        .collect();
+    let folders = seed_folders(notes.iter().map(|note| note.path.as_str()));
     let first_commit = first_commit(vault.root());
     let map_seed = map_seed(first_commit.as_deref(), &folders);
     Ok(Snapshot::new(
@@ -169,6 +180,15 @@ fn first_commit(dir: &Path) -> Option<String> {
     let text = String::from_utf8(out.stdout).ok()?;
     let line = text.lines().next()?.trim();
     (!line.is_empty()).then(|| line.to_owned())
+}
+
+/// The top folders that seed the map. The wiki's is left out, so turning the wiki on or off moves
+/// no coast of the other lands.
+fn seed_folders<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
+    paths
+        .filter(|path| !is_wiki(path))
+        .filter_map(|path| path.split_once('/').map(|(top, _)| top.to_owned()))
+        .collect()
 }
 
 /// FNV-1a 64 over `first_commit` (or "") + `\0` + folder names joined by `\0`.
@@ -217,6 +237,8 @@ struct IndexKey {
     first_commit: Option<String>,
     expect: Expect,
     path: PathBuf,
+    /// The room's `[vault] wiki`: whether the wiki's pages are indexed and shown.
+    wiki: bool,
 }
 
 impl IndexKey {
@@ -230,7 +252,14 @@ impl IndexKey {
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
             },
             path: vault_index::index_path(cache_root, vault_id),
+            wiki: vault.wiki(),
         }
+    }
+
+    /// Whether a refresh at `level` leaves the index as it is: on Light the vault is not walked
+    /// once there is an index, unless the wiki was turned on or off since it was built.
+    fn skips_walk(&self, level: HardwareLevel) -> bool {
+        !stat_walk_periodic(level) && vault_index::built_with_wiki(&self.path) == Some(self.wiki)
     }
 }
 
@@ -269,7 +298,7 @@ fn read_from_index_in(
     let mut snapshot = snapshot_from_index(
         &index,
         vault.root(),
-        key.first_commit.as_deref(),
+        &key,
         include_logs,
         vault.critical_paths(),
     );
@@ -284,7 +313,7 @@ fn read_from_index_in(
 fn index_stamp(
     index: &VaultIndex,
     root: &Path,
-    first_commit: Option<&str>,
+    key: &IndexKey,
     include_logs: bool,
     obsidian: bool,
     critical: &[String],
@@ -292,7 +321,8 @@ fn index_stamp(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     index.checksum().hash(&mut hasher);
     root.hash(&mut hasher);
-    first_commit.hash(&mut hasher);
+    key.first_commit.hash(&mut hasher);
+    key.wiki.hash(&mut hasher);
     include_logs.hash(&mut hasher);
     obsidian.hash(&mut hasher);
     critical.hash(&mut hasher);
@@ -303,12 +333,12 @@ fn index_stamp(
 fn snapshot_from_index(
     index: &VaultIndex,
     root: &Path,
-    first_commit: Option<&str>,
+    key: &IndexKey,
     include_logs: bool,
     critical: Vec<String>,
 ) -> Snapshot {
     let obsidian = find_obsidian().is_some();
-    let stamp = index_stamp(index, root, first_commit, include_logs, obsidian, &critical);
+    let stamp = index_stamp(index, root, key, include_logs, obsidian, &critical);
     let mut indexed = IndexedNotes {
         notes: Vec::with_capacity(index.len()),
         facts: Vec::with_capacity(index.len()),
@@ -318,22 +348,20 @@ fn snapshot_from_index(
         .notes()
         .filter(|note| include_logs || !is_log_path(note.path()))
         .filter(|note| !note.unfilled())
+        // An index saved before the wiki was turned off still holds its pages.
+        .filter(|note| key.wiki || !is_wiki(note.path()))
     {
         indexed.notes.push(stub_of(&note));
         indexed.facts.push(note.graph_note());
         indexed.hashes.push(note.content_hash());
     }
-    let folders: Vec<String> = indexed
-        .notes
-        .iter()
-        .filter_map(|note| note.path.split_once('/').map(|(top, _)| top.to_owned()))
-        .collect();
+    let folders = seed_folders(indexed.notes.iter().map(|note| note.path.as_str()));
     Snapshot::from_index(
         root.to_owned(),
         indexed,
         obsidian,
         critical,
-        map_seed(first_commit, &folders),
+        map_seed(key.first_commit.as_deref(), &folders),
         stamp,
     )
 }
@@ -365,7 +393,7 @@ fn stub_of(note: &NoteRef<'_>) -> MemoryNote {
 ///
 /// On Light the periodic refresh does not stat the vault: when the index already exists, the
 /// whole sync step is skipped and nothing is read, so the refresh returns `None`. The first
-/// build (no index yet) always walks.
+/// build (no index yet) and the first refresh after the wiki was turned on or off always walk.
 pub fn refresh(
     room_path: &Path,
     include_logs: bool,
@@ -393,10 +421,7 @@ fn refresh_in(
         return refresh_by_full_read(room_path, include_logs, previous);
     }
     let key = IndexKey::of(&vault, cache_root);
-    // On Light the periodic refresh does not stat the vault: when the index already exists,
-    // the whole sync step is skipped and nothing is read, so the refresh returns `None`.
-    // The first build (no index yet) always walks.
-    if !stat_walk_periodic(level) && key.path.exists() {
+    if key.skips_walk(level) {
         return Ok(None);
     }
     let empty = HashMap::new();
@@ -428,7 +453,7 @@ fn refresh_in(
     let stamp = index_stamp(
         &index,
         vault.root(),
-        key.first_commit.as_deref(),
+        &key,
         include_logs,
         find_obsidian().is_some(),
         &critical,
@@ -439,7 +464,7 @@ fn refresh_in(
     Ok(Some(snapshot_from_index(
         &index,
         vault.root(),
-        key.first_commit.as_deref(),
+        &key,
         include_logs,
         critical,
     )))
@@ -514,18 +539,13 @@ fn sync_locked(
     else {
         return Ok((IndexSync::Busy, None));
     };
-    // On Light the periodic refresh does not stat the vault: when the index already exists,
-    // the whole sync step is skipped. An empty stat walk would read as "all notes
-    // deleted", so the index is left alone.
-    if !stat_walk_periodic(level) && key.path.exists() {
+    // An empty stat walk would read as "all notes deleted", so the index is left alone.
+    if key.skips_walk(level) {
         return Ok((IndexSync::Kept, None));
     }
     let root = vault.root();
-    let rows = stat_walk(root);
-    let folders: Vec<String> = rows
-        .iter()
-        .filter_map(|row| row.path.split_once('/').map(|(top, _)| top.to_owned()))
-        .collect();
+    let rows = stat_walk(root, key.wiki);
+    let folders = seed_folders(rows.iter().map(|row| row.path.as_str()));
     let meta = BuildMeta {
         app_version: key.expect.app_version.clone(),
         vault_id: key.expect.vault_id,
@@ -533,12 +553,14 @@ fn sync_locked(
         built_at_ns: Utc::now().timestamp_nanos_opt().unwrap_or(0),
         map_seed: map_seed(key.first_commit.as_deref(), &folders),
         critical_hash: vault_index::critical_hash(&vault.critical_paths()),
+        wiki: key.wiki,
     };
     let (index, opened) = vault_index::open_or_rebuild(&key.path, &key.expect, || {
         let mut source = DiskSource {
             root,
             states,
             old: None,
+            wiki: key.wiki,
             reads: 0,
         };
         let entries = rows
@@ -561,7 +583,7 @@ fn sync_locked(
         return Ok((sync, Some(index)));
     }
     let diff = needs_git_diff(index.header().meta.head.as_deref(), meta.head.as_deref())
-        .and_then(|old| git_changed(root, old, meta.head.as_deref()?));
+        .and_then(|old| git_changed(root, old, meta.head.as_deref()?, key.wiki));
     match refresh_plan(&index, &meta, diff.as_deref(), &rows, states) {
         Refresh::Keep => Ok((IndexSync::Kept, Some(index))),
         Refresh::Update(changed) => {
@@ -569,6 +591,7 @@ fn sync_locked(
                 root,
                 states,
                 old: Some(&index),
+                wiki: key.wiki,
                 reads: 0,
             };
             let (new, stats) = index
@@ -1336,7 +1359,7 @@ mod tests {
     /// Moves every note's mtime an hour back, out of the untrusted window around a build.
     fn age_notes(root: &Path) {
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        for row in crate::state::vault_index_sync::stat_walk(root) {
+        for row in crate::state::vault_index_sync::stat_walk(root, true) {
             fs::File::options()
                 .write(true)
                 .open(root.join(&row.path))
@@ -1397,7 +1420,7 @@ mod tests {
         .unwrap();
 
         // No `.md` is left: the snapshot can only come from the index file.
-        for row in crate::state::vault_index_sync::stat_walk(&root) {
+        for row in crate::state::vault_index_sync::stat_walk(&root, true) {
             fs::remove_file(root.join(row.path)).unwrap();
         }
         for (include_logs, full) in [(true, &full_with_logs), (false, &full_without)] {
@@ -1629,6 +1652,129 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(no_logs.notes.iter().all(|note| !is_log_path(&note.path)));
+    }
+
+    /// History notes and 60 wiki pages in several folders, with the two index pages.
+    fn wiki_vault(base: &Path) -> (PathBuf, PathBuf, Vec<String>) {
+        let (room_path, root) = indexed_vault(base);
+        let mut pages = Vec::new();
+        let mut write = |path: String, body: String| {
+            let full = root.join(&path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            let text = format!("---\nwriter: roomia\ndigest: 0\n---\n{body}");
+            fs::write(full, text).unwrap();
+            pages.push(path);
+        };
+        let mut list = String::from("# All files\n\n");
+        for (folder, count) in [
+            ("app/src", 20),
+            ("app/views", 15),
+            ("core", 15),
+            ("docs", 10),
+        ] {
+            for i in 0..count {
+                let file = format!("{folder}/f{i:02}.rs");
+                list += &format!("- [[wiki/files/{file}|{file}]]\n");
+                write(
+                    format!("wiki/files/{file}.md"),
+                    format!(
+                        "# {file}\n\nSee [[wiki/files/{folder}/f00.rs|f00.rs]].\n\n\
+                         ## Claims\n\n- It works (`{file}:3`)\n"
+                    ),
+                );
+            }
+        }
+        write("wiki/All files.md".into(), list);
+        write(
+            "wiki/Home.md".into(),
+            "# Wiki\n\n- [[wiki/All files|All files]]: 60 / 60\n".into(),
+        );
+        commit(&root, "wiki");
+        age_notes(&root);
+        (room_path, root, pages)
+    }
+
+    #[test]
+    fn wiki_pages_on_disk_become_lands_while_the_wiki_is_on() {
+        use crate::state::{
+            graph_prepare::PreparedGraph,
+            memory::{MemoryTab, is_proposed, is_unverified, stale_section},
+            memory_index::ResolveIndex,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let (room_path, _root, pages) = wiki_vault(temp.path());
+        let refreshed =
+            |previous, level| refresh_in(&room_path, true, None, previous, &cache, level).unwrap();
+        let graph_of = |snapshot: &Snapshot| {
+            let facts = snapshot.facts.as_deref().unwrap();
+            let indices = (0..facts.len()).collect();
+            PreparedGraph::build(facts, &snapshot.critical, indices, snapshot.map_seed)
+        };
+        let rows_of = |snapshot: &Snapshot| {
+            let mut tab = MemoryTab::default();
+            tab.show_room(&room_path);
+            tab.set_snapshot(&room_path, Ok(snapshot.clone()));
+            tab.settle_graph();
+            tab.toggle_folder("wiki");
+            let rows = tab.tree_rows();
+            rows.iter().map(|row| row.path.clone()).collect::<Vec<_>>()
+        };
+
+        let on = refreshed(None, HardwareLevel::Auto).expect("a first snapshot");
+        let graph = graph_of(&on);
+        let wiki_lands = graph.lands.keys().filter(|key| is_wiki(key)).count();
+        assert_eq!(wiki_lands, 4, "{:?}", graph.lands.list);
+        for path in &pages {
+            let note = on.notes.iter().position(|note| &note.path == path);
+            let note = note.unwrap_or_else(|| panic!("{path} is not in the snapshot"));
+            assert!(graph.lands.key_of(note).is_some_and(is_wiki), "{path}");
+            let shown = &on.notes[note];
+            assert_eq!(shown.state, Staleness::Fresh);
+            assert!(!is_proposed(shown) && !is_unverified(shown));
+        }
+        assert_eq!(stale_section(&on.notes), None);
+        let rows = rows_of(&on);
+        for index_page in ["wiki/Home.md", "wiki/All files.md"] {
+            assert!(rows.iter().any(|row| row == index_page), "{index_page}");
+        }
+        let links = ResolveIndex::new(on.facts.as_deref().unwrap());
+        let target = links.resolve("wiki/files/core/f03.rs|f03.rs").unwrap();
+        assert_eq!(on.notes[target].path, "wiki/files/core/f03.rs.md");
+        // The full read agrees, and core lists none of the pages.
+        let paths = |s: &Snapshot| s.notes.iter().map(|n| n.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&read(&room_path, true).unwrap()), paths(&on));
+        assert!(
+            !staleness(&room_path)
+                .unwrap()
+                .keys()
+                .any(|path| is_wiki(path))
+        );
+        assert_eq!(refreshed(Some(on.stamp), HardwareLevel::Auto), None);
+
+        // Turned off and on again, also on Light, where the vault is not walked otherwise.
+        let mut stamp = on.stamp;
+        for level in [HardwareLevel::Auto, HardwareLevel::Light] {
+            set_wiki(&room_path, &WikiChange::Wiki(false)).unwrap();
+            let early = read_from_index_in(&room_path, true, &cache)
+                .unwrap()
+                .unwrap();
+            assert!(!early.notes.iter().any(|note| is_wiki(&note.path)));
+            let off = refreshed(Some(stamp), level).expect("the pages leave");
+            assert!(!off.notes.iter().any(|note| is_wiki(&note.path)));
+            assert!(!graph_of(&off).lands.keys().any(is_wiki));
+            assert!(!rows_of(&off).iter().any(|row| row.starts_with("wiki")));
+            assert_eq!(
+                off.map_seed, on.map_seed,
+                "the other lands keep their coasts"
+            );
+
+            set_wiki(&room_path, &WikiChange::Wiki(true)).unwrap();
+            let back = refreshed(Some(off.stamp), level).expect("the pages come back");
+            assert_eq!(paths(&back), paths(&on));
+            stamp = back.stamp;
+        }
+        assert_eq!(refreshed(Some(stamp), HardwareLevel::Light), None);
     }
 
     #[test]

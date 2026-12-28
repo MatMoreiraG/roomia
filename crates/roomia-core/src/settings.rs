@@ -91,13 +91,10 @@ pub struct Settings {
     pub posture: PostureSettings,
     /// Maximum running jobs per agent across all rooms.
     pub chairs: BTreeMap<String, usize>,
-    /// Per account: the model and effort its calls are expected to use. See
-    /// [`CALL_DEFAULTS_HELP`].
-    pub call_defaults: BTreeMap<String, CallDefault>,
-    /// Per agent and kind: what a call above a default does, `above_default.<agent>.<kind>`.
+    /// Per agent and kind: what a call above a limit does, `above_default.<agent>.<kind>`.
     pub above_default: BTreeMap<String, BTreeMap<String, AboveDefault>>,
     /// Per account id: the permission marks of models and efforts. Stored as
-    /// `{"model_permissions": {"accounts": {...}}}`; nothing reads it for decisions yet.
+    /// `{"model_permissions": {"accounts": {...}}}`. They decide whether a call may start.
     #[serde(with = "accounts_wrapper")]
     pub model_permissions: BTreeMap<String, AccountPermissions>,
     pub statusline: StatuslineSettings,
@@ -127,7 +124,6 @@ impl Default for Settings {
             profile: ProfileSettings::default(),
             posture: PostureSettings::default(),
             chairs: BTreeMap::new(),
-            call_defaults: BTreeMap::new(),
             above_default: BTreeMap::new(),
             model_permissions: BTreeMap::new(),
             statusline: StatuslineSettings::default(),
@@ -138,11 +134,11 @@ impl Default for Settings {
     }
 }
 
-/// What a call that goes above a default does. A missing entry is `Ask`.
+/// What a call that goes above a limit does. A missing entry is `Ask`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AboveDefault {
-    /// The default is fixed: the call is refused and no card opens.
+    /// The limit is fixed: the call is refused and no card opens.
     Deny,
     /// Ask the user unless a standing account policy decides.
     #[default]
@@ -151,16 +147,14 @@ pub enum AboveDefault {
     Reason,
 }
 
-/// The [`AboveDefault`] mode of one agent for each kind of default.
+/// The [`AboveDefault`] mode of one agent for each kind of limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AboveModes {
-    pub model: AboveDefault,
-    pub effort: AboveDefault,
     pub role: AboveDefault,
     pub caps: AboveDefault,
 }
 
-const ABOVE_KINDS: [&str; 4] = ["model", "effort", "role", "caps"];
+const ABOVE_KINDS: [&str; 2] = ["role", "caps"];
 const ABOVE_WORDS: &[&str] = &["ask", "deny", "reason"];
 
 fn parse_above_key(key: &str) -> Option<(&str, &str)> {
@@ -231,63 +225,6 @@ mod accounts_wrapper {
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Accounts, D::Error> {
         Ok(In::deserialize(deserializer)?.accounts)
     }
-}
-
-/// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
-/// rows.
-pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or a lower effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval unless an account policy decides. Silence refuses the call; without `model_reason` it is refused. A call that names an effort above the account's default effort must add `--effort-reason` (MCP `effort_reason`) instead: it opens the same approval card, with the same 60 s wait; without `effort_reason` it is refused. An account with no default effort accepts any effort. Models listed in `approved_models` skip `model_reason` and the approval card when called at the account's default effort (or no effort). Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default. For OpenCode, `models` is an ordered list of `provider/model` or `provider/model#variant`, such as `{\"opencode\": {\"models\": [\"provider/model\", \"provider/model#variant\"]}}`: a call that names no model takes the first one whose provider is available.";
-
-/// The ordered model list of OpenCode, the only `call_defaults` value that is not text.
-pub const OPENCODE_MODELS_KEY: &str = "call_defaults.opencode.models";
-
-/// The default model and effort of one account. A field left out is not compared.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CallDefault {
-    pub model: Option<String>,
-    #[serde(deserialize_with = "optional_effort")]
-    pub effort: Option<String>,
-    /// `call_defaults.opencode.models`: `provider/model[#variant]` rows, preferred first. Empty
-    /// for every other account.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub models: Vec<String>,
-    /// `call_defaults.<account>.approved_models`: exact model ids that skip `model_reason` and
-    /// the approval card when called at the account's default effort (or no effort).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub approved_models: Vec<String>,
-}
-
-impl CallDefault {
-    /// The default models, preferred first: `models`, or else `model` as a one-row list.
-    pub fn rows(&self) -> &[String] {
-        if self.models.is_empty() {
-            self.model.as_slice()
-        } else {
-            &self.models
-        }
-    }
-
-    pub fn first_model(&self) -> Option<&str> {
-        self.rows().first().map(String::as_str)
-    }
-}
-
-/// Whether `text` is a row of `call_defaults.opencode.models`: `provider/model`, where the model
-/// may hold more `/`, with an optional `#variant`.
-pub fn valid_model_row(text: &str) -> bool {
-    let (id, variant) = match text.split_once('#') {
-        Some((id, variant)) => (id, Some(variant)),
-        None => (text, None),
-    };
-    id.split_once('/').is_some_and(|(provider, model)| {
-        !provider.is_empty() && !model.is_empty() && crate::models::model_id(id)
-    }) && variant.is_none_or(crate::models::model_id)
-}
-
-fn optional_effort<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error> {
-    Ok(Option::<String>::deserialize(deserializer)?.filter(|text| !text.is_empty()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1203,46 +1140,6 @@ fn float_field(key: &str) -> Option<&'static FloatField> {
     FLOAT_FIELDS.iter().find(|field| field.key == key)
 }
 
-fn parse_call_default_key(key: &str) -> Option<(&str, &str)> {
-    let rest = key.strip_prefix("call_defaults.")?;
-    let (account, field) = rest.split_once('.')?;
-    (!account.trim().is_empty() && !account.contains('.') && is_call_default_field(account, field))
-        .then_some((account, field))
-}
-
-fn is_call_default_field(account: &str, field: &str) -> bool {
-    matches!(field, "model" | "effort" | "approved_models")
-        || (field == "models" && account == "opencode")
-}
-
-fn valid_call_default(field: &str, value: &Value) -> bool {
-    if field == "models" {
-        return value.as_array().is_some_and(|rows| {
-            rows.iter()
-                .all(|row| row.as_str().is_some_and(valid_model_row))
-        });
-    }
-    if field == "approved_models" {
-        return value.as_array().is_some_and(|rows| {
-            rows.iter()
-                .all(|row| row.as_str().is_some_and(|text| !text.trim().is_empty()))
-        });
-    }
-    value
-        .as_str()
-        .is_some_and(|text| !text.trim().is_empty() || (field == "effort" && text.is_empty()))
-}
-
-fn call_default_problem(key: &str, field: &str) -> String {
-    if field == "models" {
-        format!("{key} must be a list of \"provider/model\" or \"provider/model#variant\" text")
-    } else if field == "approved_models" {
-        format!("{key} must be a list of non-empty model names")
-    } else {
-        format!("{key} must be text")
-    }
-}
-
 /// Keys that older files may still hold. They are read without an error and are not reported as
 /// unknown, but they have no default, no help and no row in the settings listing.
 /// `quota.near_cap_points` is ignored since the quota bar colours use fixed 50, 80 and 95%
@@ -1662,46 +1559,12 @@ pub const BUDGET_FIELDS: &[Row] = &[
     ),
 ];
 
-pub const CALL_DEFAULT_FIELDS: &[Row] = &[
-    row(
-        "call_defaults.model",
-        "Default model",
-        RowKind::Text,
-        "Default model for this account in settings.json (empty: no default). Calling another model needs model_reason and approval.",
-        "unset",
-    ),
-    row(
-        "call_defaults.effort",
-        "Default effort",
-        RowKind::Text,
-        "Default effort for this account in settings.json (empty: no default). Calling another effort needs model_reason and approval.",
-        "\"\" (no default effort)",
-    ).advanced(),
-    row(
-        "call_defaults.approved_models",
-        "Approved models",
-        RowKind::List,
-        "Model ids for this account in settings.json that skip model_reason and approval when called at the account's default effort (or no effort).",
-        "[]",
-    ).advanced(),
-];
-
 const fn above_row(key: &'static str, label: &'static str, help: &'static str) -> Row {
     row(key, label, RowKind::Choice(ABOVE_WORDS), help, "ask")
 }
 
-/// The per-agent `above_default` rows, shown with the call default rows.
+/// The per-agent `above_default` rows.
 pub const ABOVE_DEFAULT_FIELDS: &[Row] = &[
-    above_row(
-        "above_default.model",
-        "Model off the default",
-        "A model other than the default: `ask` opens an approval card (the default mode), `deny` refuses it, `reason` lets it run when model_reason is written.",
-    ),
-    above_row(
-        "above_default.effort",
-        "Effort above the default",
-        "An effort above the default effort: `ask` opens an approval card (the default mode), `deny` refuses it, `reason` lets it run when effort_reason is written.",
-    ),
     above_row(
         "above_default.role",
         "Role above the highest",
@@ -2074,7 +1937,6 @@ pub fn listing(all: bool) -> Vec<Listed> {
         .collect();
     rows.extend(
         [
-            (FILE_NAME, CALL_DEFAULT_FIELDS),
             (FILE_NAME, ABOVE_DEFAULT_FIELDS),
             (THEME_FILE, APPEARANCE),
             (THEME_FILE, DEBUG_FIELDS),
@@ -2090,10 +1952,7 @@ pub fn listing(all: bool) -> Vec<Listed> {
                 .map(move |field| Listed {
                     file,
                     key: match file {
-                        FILE_NAME => field
-                            .key
-                            .replace("call_defaults.", "call_defaults.ACCOUNT.")
-                            .replace("above_default.", "above_default.AGENT."),
+                        FILE_NAME => field.key.replace("above_default.", "above_default.AGENT."),
                         THEME_FILE if field.key == ICONS_KEY => "icons.AGENT".to_owned(),
                         "budgets.toml" => format!("ACCOUNT.{}", field.key),
                         _ => field.key.to_owned(),
@@ -2174,11 +2033,23 @@ impl Settings {
                 .unwrap_or_default()
         };
         AboveModes {
-            model: mode("model"),
-            effort: mode("effort"),
             role: mode("role"),
             caps: mode("caps"),
         }
+    }
+
+    /// The model of the `local` agent: the first one marked direct for the account `local`, else
+    /// the built-in one.
+    pub fn local_model(&self) -> &str {
+        self.model_permissions
+            .get("local")
+            .and_then(|entry| {
+                entry
+                    .models
+                    .iter()
+                    .find(|(_, mark)| **mark == ModelPermission::Direct)
+            })
+            .map_or(crate::adapters::local::DEFAULT_MODEL, |(model, _)| model)
     }
 
     /// The mark of `model` (exact id) for `account`. A mark in the file wins, an explicit `Ask`
@@ -2275,10 +2146,11 @@ impl SettingsFile {
                 return Err(error).with_context(|| format!("reading {}", path.display()));
             }
         };
-        let root = match &read {
+        let mut root = match &read {
             None => Map::new(),
             Some(bytes) => parse_text(bytes).with_context(|| path.display().to_string())?,
         };
+        convert_old_defaults(&mut root);
         let (settings, unknown) =
             check(&root).map_err(|reason| anyhow::anyhow!("{}: {reason}", path.display()))?;
         Ok(Self {
@@ -2422,10 +2294,6 @@ impl SettingsFile {
             check_value(field, &value).map_err(SaveError::Invalid)?;
         } else if let Some(field) = float_field(key) {
             check_float_value(field, &value).map_err(SaveError::Invalid)?;
-        } else if let Some((_, field)) = parse_call_default_key(key) {
-            if !valid_call_default(field, &value) {
-                return Err(SaveError::Invalid(call_default_problem(key, field)));
-            }
         } else if parse_above_key(key).is_some() {
             check_above_value(key, &value).map_err(SaveError::Invalid)?;
         } else if key == HIDDEN_ROOMS_KEY {
@@ -2442,7 +2310,6 @@ impl SettingsFile {
     pub fn unset(&mut self, key: &str) -> Result<(), SaveError> {
         if field(key).is_none()
             && float_field(key).is_none()
-            && parse_call_default_key(key).is_none()
             && parse_above_key(key).is_none()
             && key != HIDDEN_ROOMS_KEY
         {
@@ -2648,6 +2515,67 @@ fn parse_text(bytes: &[u8]) -> Result<Map<String, Value>> {
     }
 }
 
+/// Older files hold `call_defaults`, a default model and effort per account, and
+/// `above_default.<agent>.model|effort`. Each default becomes a `direct` mark where the account
+/// has none for it, and the old keys are dropped.
+fn convert_old_defaults(root: &mut Map<String, Value>) {
+    if let Some(Value::Object(accounts)) = root.remove("call_defaults") {
+        for (account, entry) in &accounts {
+            let list = |key: &str| {
+                let rows = entry.get(key).and_then(Value::as_array);
+                rows.into_iter().flatten().filter_map(Value::as_str)
+            };
+            let models = entry
+                .get("model")
+                .and_then(Value::as_str)
+                .into_iter()
+                .chain(list("models"))
+                .chain(list("approved_models"));
+            for model in models {
+                // `provider/model#variant` marks the model.
+                let id = model.split_once('#').map_or(model, |(id, _)| id);
+                add_direct_mark(root, account, "models", id);
+            }
+            if let Some(effort) = entry.get("effort").and_then(Value::as_str) {
+                add_direct_mark(root, account, "efforts", effort);
+            }
+        }
+    }
+    if let Some(Value::Object(above)) = root.get_mut("above_default") {
+        above.retain(|_, entry| {
+            let Value::Object(kinds) = entry else {
+                return true;
+            };
+            let old = kinds.remove("model").is_some() | kinds.remove("effort").is_some();
+            !(old && kinds.is_empty())
+        });
+        if above.is_empty() {
+            root.remove("above_default");
+        }
+    }
+}
+
+/// Marks `id` direct for `account` unless it has a mark. A `model_permissions` of another shape
+/// is left for [`check`] to report.
+fn add_direct_mark(root: &mut Map<String, Value>, account: &str, kind: &str, id: &str) {
+    if account.trim().is_empty() || id.trim().is_empty() {
+        return;
+    }
+    let mut table = root;
+    for key in ["model_permissions", "accounts", account, kind] {
+        let entry = table
+            .entry(key.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(next) = entry else {
+            return;
+        };
+        table = next;
+    }
+    table
+        .entry(id.to_owned())
+        .or_insert_with(|| ModelPermission::Direct.as_str().into());
+}
+
 /// Checks every known key in `root` and reads it into [`Settings`]. Returns the settings and the
 /// unknown keys.
 fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
@@ -2695,25 +2623,6 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
             }
         }
     }
-    if let Some(defaults) = root.get("call_defaults") {
-        let Some(table) = defaults.as_object() else {
-            return Err("call_defaults must be an object ({ ... })".into());
-        };
-        for (agent, value) in table {
-            let Some(entry) = value.as_object() else {
-                return Err(format!("call_defaults.{agent} must be an object"));
-            };
-            for (key, value) in entry {
-                if !is_call_default_field(agent, key) {
-                    return Err(format!("call_defaults.{agent}.{key} is not a setting"));
-                }
-                if !valid_call_default(key, value) {
-                    let full = format!("call_defaults.{agent}.{key}");
-                    return Err(call_default_problem(&full, key));
-                }
-            }
-        }
-    }
     if let Some(above) = root.get("above_default") {
         let Some(table) = above.as_object() else {
             return Err("above_default must be an object ({ ... })".into());
@@ -2751,7 +2660,6 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
     let mut unknown = Vec::new();
     for (key, value) in root {
         if key == "chairs"
-            || key == "call_defaults"
             || key == "above_default"
             || key == "model_permissions"
             || FIELDS.iter().any(|field| field.key == key)
@@ -3198,8 +3106,6 @@ mod tests {
             "custom.graph.label_limit",
             "tiers",
             "limits.weekly",
-            "call_defaults.ACCOUNT.effort",
-            "call_defaults.ACCOUNT.approved_models",
         ] {
             assert!(
                 all.iter().any(|row| row.key == key && row.advanced),
@@ -3218,12 +3124,12 @@ mod tests {
 
     #[test]
     fn above_default_modes_default_to_ask_and_are_checked() {
-        let (_dir, path) = file(r#"{"above_default": {"claude": {"effort": "deny"}}}"#);
+        let (_dir, path) = file(r#"{"above_default": {"claude": {"role": "deny"}}}"#);
         let mut loaded = SettingsFile::load(&path).unwrap();
         assert!(loaded.unknown().is_empty());
         let modes = loaded.settings().above_modes("claude", "claude");
-        assert_eq!(modes.effort, AboveDefault::Deny);
-        assert_eq!(modes.model, AboveDefault::Ask);
+        assert_eq!(modes.role, AboveDefault::Deny);
+        assert_eq!(modes.caps, AboveDefault::Ask);
         // An agent without an entry takes its account's; with neither, every kind asks.
         assert_eq!(loaded.settings().above_modes("review", "claude"), modes);
         assert_eq!(
@@ -3255,7 +3161,7 @@ mod tests {
             .unwrap();
         let review = loaded.settings().above_modes("review", "claude");
         assert_eq!(review.caps, AboveDefault::Reason);
-        assert_eq!(review.effort, AboveDefault::Deny);
+        assert_eq!(review.role, AboveDefault::Deny);
         let (_dir, path) = file(r#"{"above_default": {"claude": {"role": "never"}}}"#);
         let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
         assert!(
@@ -3290,142 +3196,83 @@ mod tests {
     }
 
     #[test]
-    fn opencode_takes_an_ordered_model_list_and_the_old_model_is_one_row() {
-        let (_dir, path) = file(
-            r#"{"call_defaults": {"opencode": {"models": ["kenari/glm-5", "openrouter/meta/llama:free#high"]}}}"#,
-        );
-        let mut loaded = SettingsFile::load(&path).unwrap();
-        let entry = &loaded.settings().call_defaults["opencode"];
-        assert_eq!(
-            entry.rows(),
-            ["kenari/glm-5", "openrouter/meta/llama:free#high"]
-        );
-        assert_eq!(entry.first_model(), Some("kenari/glm-5"));
-
-        loaded
-            .set(OPENCODE_MODELS_KEY, json!(["b/y", "a/x#low"]))
-            .unwrap();
-        assert_eq!(
-            loaded.settings().call_defaults["opencode"].models,
-            ["b/y", "a/x#low"]
-        );
-        for bad in [
-            json!("a/x"),
-            json!([1]),
-            json!(["no-provider"]),
-            json!(["a/"]),
-            json!(["a/x#"]),
-            json!(["a/x y"]),
-        ] {
-            assert!(
-                loaded.set(OPENCODE_MODELS_KEY, bad.clone()).is_err(),
-                "{bad}"
-            );
-        }
-        assert!(
-            loaded
-                .set("call_defaults.codex.models", json!(["a/x"]))
-                .is_err()
-        );
-        assert!(
-            loaded
-                .set("call_defaults.opencode.model", json!(["a/x"]))
-                .is_err()
-        );
-        loaded.unset(OPENCODE_MODELS_KEY).unwrap();
-        assert!(loaded.settings().call_defaults.is_empty());
-
-        let (_dir, path) = file(r#"{"call_defaults": {"opencode": {"model": "a/x"}}}"#);
+    fn old_default_models_and_efforts_become_direct_marks() {
+        let old = r#"{"above_default": {"claude": {"model": "deny", "effort": "reason"},
+                                        "codex": {"effort": "deny", "caps": "reason"}},
+                      "call_defaults": {
+                        "claude": {"model": "sonnet", "effort": "high", "approved_models": ["haiku"]},
+                        "codex": {"model": "", "effort": ""},
+                        "opencode": {"models": ["a/x", "b/y:free#high"]}}}"#;
+        let (_dir, path) = file(old);
         let loaded = SettingsFile::load(&path).unwrap();
-        assert_eq!(loaded.settings().call_defaults["opencode"].rows(), ["a/x"]);
-
-        for (text, message) in [
-            (
-                r#"{"call_defaults": {"opencode": {"models": "a/x"}}}"#,
-                "call_defaults.opencode.models must be a list",
-            ),
-            (
-                r#"{"call_defaults": {"codex": {"models": ["a/x"]}}}"#,
-                "call_defaults.codex.models is not a setting",
-            ),
-            (
-                r#"{"call_defaults": {"opencode": {"model": ["a/x"]}}}"#,
-                "call_defaults.opencode.model must be text",
-            ),
-        ] {
-            let (_dir, path) = file(text);
-            let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
-            assert!(error.contains(message), "{error}");
-        }
+        assert!(loaded.unknown().is_empty());
+        let marks = &loaded.settings().model_permissions;
+        let direct = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| ((*id).to_owned(), ModelPermission::Direct))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(marks["claude"].models, direct(&["haiku", "sonnet"]));
+        assert_eq!(marks["claude"].efforts, direct(&["high"]));
+        assert_eq!(marks["opencode"].models, direct(&["a/x", "b/y:free"]));
+        // Empty text converts to nothing.
+        assert!(!marks.contains_key("codex"));
+        assert!(loaded.explicit("call_defaults").is_none());
+        assert!(!loaded.settings().above_default.contains_key("claude"));
+        assert_eq!(
+            loaded.settings().above_modes("codex", "codex").caps,
+            AboveDefault::Reason
+        );
     }
 
     #[test]
-    fn call_defaults_load_per_account_with_one_or_both_fields() {
+    fn a_mark_wins_over_an_old_default_and_a_saved_conversion_stays() {
+        let old = r#"{"call_defaults": {"claude": {"model": "sonnet", "effort": "high",
+                                                  "approved_models": ["haiku", "opus"]}},
+                      "model_permissions": {"accounts": {"claude": {
+                        "models": {"sonnet": "blocked", "haiku": "ask"},
+                        "efforts": {"high": "ask"}}}}}"#;
+        let (_dir, path) = file(old);
+        let mut loaded = SettingsFile::load(&path).unwrap();
+        let settings = loaded.settings().clone();
+        assert_eq!(
+            settings.model_mark("claude", "sonnet"),
+            ModelPermission::Blocked
+        );
+        assert_eq!(settings.model_mark("claude", "haiku"), ModelPermission::Ask);
+        assert_eq!(settings.effort_mark("claude", "high"), ModelPermission::Ask);
+        assert_eq!(
+            settings.model_mark("claude", "opus"),
+            ModelPermission::Direct
+        );
+        assert!(
+            loaded
+                .set("call_defaults.claude.model", json!("x"))
+                .is_err()
+        );
+        loaded.set("poll.wake_ms", json!(500)).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("call_defaults"), "{saved}");
+        let again = SettingsFile::load(&path).unwrap();
+        assert_eq!(
+            again.settings().model_permissions,
+            settings.model_permissions
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    }
+
+    #[test]
+    fn the_local_model_is_the_first_one_marked_direct() {
         let (_dir, path) = file(
-            r#"{"call_defaults": {"claude2": {"model": "sonnet"}, "codex": {"model": "gpt", "effort": "high"}}}"#,
+            r#"{"model_permissions": {"accounts": {"local": {"models":
+                {"local/a": "blocked", "local/b": "direct", "local/c": "direct"}}}}}"#,
         );
         let loaded = SettingsFile::load(&path).unwrap();
-        let defaults = &loaded.settings().call_defaults;
-        assert_eq!(defaults["claude2"].model.as_deref(), Some("sonnet"));
-        assert_eq!(defaults["claude2"].effort, None);
-        assert_eq!(defaults["codex"].effort.as_deref(), Some("high"));
-        assert!(loaded.unknown().is_empty());
-        let (_dir, path) = file(r#"{"call_defaults": {"codex": {"effort": 3}}}"#);
-        let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
-        assert!(
-            error.contains("call_defaults.codex.effort must be text"),
-            "{error}"
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        let mut file = SettingsFile::load(&path).unwrap();
-        file.set("call_defaults.claude2.model", json!("sonnet"))
-            .unwrap();
-        file.set("call_defaults.claude2.effort", json!("high"))
-            .unwrap();
+        assert_eq!(loaded.settings().local_model(), "local/b");
         assert_eq!(
-            file.settings().call_defaults["claude2"],
-            CallDefault {
-                model: Some("sonnet".into()),
-                effort: Some("high".into()),
-                models: Vec::new(),
-                approved_models: Vec::new(),
-            }
+            Settings::default().local_model(),
+            crate::adapters::local::DEFAULT_MODEL
         );
-        file.set(
-            "call_defaults.claude2.approved_models",
-            json!(["haiku", "sonnet-4"]),
-        )
-        .unwrap();
-        assert_eq!(
-            file.settings().call_defaults["claude2"].approved_models,
-            ["haiku", "sonnet-4"]
-        );
-        assert!(
-            file.set("call_defaults.claude2.approved_models", json!("haiku"))
-                .is_err()
-        );
-        assert!(
-            file.set("call_defaults.claude2.approved_models", json!([""]))
-                .is_err()
-        );
-        file.unset("call_defaults.claude2.approved_models").unwrap();
-        assert!(
-            file.settings().call_defaults["claude2"]
-                .approved_models
-                .is_empty()
-        );
-        assert!(file.set("call_defaults.claude2.model", json!("")).is_err());
-        assert!(file.set("call_defaults.claude2.other", json!("x")).is_err());
-        file.unset("call_defaults.claude2.model").unwrap();
-        assert_eq!(file.settings().call_defaults["claude2"].model, None);
-        assert_eq!(
-            file.settings().call_defaults["claude2"].effort.as_deref(),
-            Some("high")
-        );
-        file.unset("call_defaults.claude2.effort").unwrap();
-        assert!(file.settings().call_defaults.is_empty());
     }
 
     #[test]
@@ -3726,14 +3573,7 @@ report = false
         assert_eq!(parsed, Settings::default());
         assert!(unknown.is_empty(), "{unknown:?}");
         for (key, value) in root {
-            if [
-                "chairs",
-                "call_defaults",
-                "above_default",
-                "model_permissions",
-            ]
-            .contains(&key.as_str())
-            {
+            if ["chairs", "above_default", "model_permissions"].contains(&key.as_str()) {
                 continue;
             }
             match value {
