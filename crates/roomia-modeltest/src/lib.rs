@@ -4,6 +4,7 @@ pub mod booking;
 pub mod card_settlement;
 pub mod catalog;
 mod collect;
+pub mod quotation_workbook;
 mod records;
 mod sandbox;
 mod score;
