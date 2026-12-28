@@ -50,6 +50,14 @@ pub fn create_session(endpoint: &str, password: &str, session_id: &str) -> Resul
     OpenCodeTransport::with_password(password).create_session(endpoint, session_id)
 }
 
+/// The body of `path` on the server at `endpoint`, when it answers 200.
+pub(crate) fn get(endpoint: &str, password: &str, path: &str) -> Option<String> {
+    let (status, body) = OpenCodeTransport::with_password(password)
+        .request(endpoint, path, None)
+        .ok()?;
+    (status == 200).then_some(body)
+}
+
 /// [`Transport`] that wakes an OpenCode session by posting a synthetic message to its exact
 /// session endpoint over loopback HTTP.
 pub struct OpenCodeTransport {
@@ -107,6 +115,16 @@ impl OpenCodeTransport {
 
     /// POSTs `body` to `path` on the loopback server at `endpoint`; returns the HTTP status.
     fn post(&self, endpoint: &str, path: &str, body: &serde_json::Value) -> Result<u16, Error> {
+        Ok(self.request(endpoint, path, Some(body))?.0)
+    }
+
+    /// POSTs `body`, or GETs without one; returns the HTTP status and the answer.
+    fn request(
+        &self,
+        endpoint: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<(u16, String), Error> {
         if !is_loopback_http(endpoint) {
             return Err(Error::Permanent(format!(
                 "opencode endpoint {endpoint:?} is not a loopback http URL"
@@ -120,7 +138,6 @@ impl OpenCodeTransport {
             .ok_or_else(|| Error::Permanent(format!("{PASSWORD_ENV} is not set or is empty")))?;
 
         let url = format!("{}{path}", endpoint.trim_end_matches('/'));
-        let body = body.to_string();
         let config = format!("user = \"opencode:{}\"\n", escape_config_value(&password));
 
         let mut cmd = Command::new(&self.program);
@@ -139,12 +156,12 @@ impl OpenCodeTransport {
             "\\n%{http_code}",
             "--config",
             "-",
-            "-H",
-            "Content-Type: application/json",
-            "--data",
-            &body,
-            &url,
         ]);
+        if let Some(body) = body {
+            cmd.args(["-H", "Content-Type: application/json", "--data"])
+                .arg(body.to_string());
+        }
+        cmd.arg(&url);
         let output = run_bounded(&mut cmd, Some(config.as_bytes()), self.timeout)
             .map_err(|e| Error::Transient(format!("failed to spawn {:?}: {e}", self.program)))?;
         let (stdout, stderr) = (output.stdout, output.stderr);
@@ -182,16 +199,17 @@ impl OpenCodeTransport {
         }
 
         let output = String::from_utf8_lossy(&stdout);
-        let Some(code_line) = output.lines().next_back() else {
+        let Some((answer, code_line)) = output.trim_end().rsplit_once('\n') else {
             return Err(Error::Ambiguous(
                 "curl returned no HTTP status line".to_string(),
             ));
         };
-        code_line.trim().parse::<u16>().map_err(|_| {
+        let status = code_line.trim().parse::<u16>().map_err(|_| {
             Error::Ambiguous(format!(
                 "could not parse opencode response status {code_line:?}"
             ))
-        })
+        })?;
+        Ok((status, answer.to_owned()))
     }
 }
 

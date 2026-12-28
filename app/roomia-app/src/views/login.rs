@@ -499,6 +499,7 @@ impl RoomiaApp {
             .w(px(s.sidebar_width * 2.6))
             .max_w_full()
             .max_h_full()
+            .overflow_hidden()
             .p(px(s.pad + s.small))
             .flex()
             .flex_col()
@@ -620,22 +621,24 @@ impl RoomiaApp {
                 })
         });
         let can_continue = login::can_continue(&providers);
-        div()
+        // Everything above the buttons scrolls as one list, so a small window still reaches
+        // every provider and worker login.
+        let content = div()
+            .id("login-list-content")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
             .child(self.login_title(login::TITLE))
             .child(text::intro())
-            .min_h_0()
             .child(
                 div()
                     .id("login-providers")
                     .flex()
                     .flex_col()
                     .gap(px(s.small))
-                    .min_h_0()
-                    .max_h(px(s.sidebar_width))
-                    .overflow_y_scroll()
                     .children(rows),
             )
             .child(
@@ -663,7 +666,13 @@ impl RoomiaApp {
                     .text_size(px(s.text_small))
                     .child(text::worker_intro()),
             )
-            .child(self.worker_logins(screen, cx))
+            .child(self.worker_logins(screen, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .min_h_0()
+            .child(content)
             .child(
                 div()
                     .pt(px(s.small))
