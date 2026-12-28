@@ -130,12 +130,13 @@ pub fn refresh_quotas(
     Ok(())
 }
 
-/// A reading this old, or none at all, is refreshed. It is the age at which a cap can no longer be
-/// verified, so a refused call can always be fixed by refreshing.
+/// A reading this old, or none at all, is refreshed. So is one on which a cap would refuse a call,
+/// such as a recent reading taken before its window reset.
 const STALE_AFTER: chrono::TimeDelta = roomia_core::quota::STALE_READING;
 
 fn is_stale(quota: &Quota, now: chrono::DateTime<Utc>) -> bool {
     quota.windows.is_empty()
+        || quota.unverified_cap(now).is_some()
         || quota
             .windows
             .iter()
@@ -328,6 +329,37 @@ mod tests {
                 );
                 let names: Vec<_> = forced.iter().map(|i| i.name()).collect();
                 assert_eq!(names, ["claude1", "claude2", "claude3"]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_recent_reading_from_before_the_reset_is_stale_when_capped() {
+        crate::with_test_home(
+            "instances::tests::a_recent_reading_from_before_the_reset_is_stale_when_capped",
+            |_| {
+                quota::set_budget("claude", quota::Period::FiveHour, None, 90).unwrap();
+                let now = Utc::now();
+                let mut reading = Quota {
+                    agent: "claude".into(),
+                    windows: vec![Window {
+                        name: "5 h".into(),
+                        used: Reading::Exact(10.0),
+                        resets_at: Some(now),
+                        read_at: Some(now - TimeDelta::minutes(5)),
+                        credits: None,
+                    }],
+                    limits: Budgets::load(None).effective("claude", "claude"),
+                    plan: None,
+                    error: None,
+                };
+                let refusal = reading.check_caps(Default::default(), now).unwrap_err();
+                assert!(refusal.to_string().contains("predates the window reset"));
+                assert!(is_stale(&reading, now));
+
+                reading.windows[0].resets_at = Some(now + TimeDelta::hours(1));
+                reading.check_caps(Default::default(), now).unwrap();
+                assert!(!is_stale(&reading, now));
             },
         );
     }

@@ -217,10 +217,20 @@ impl Quota {
         now: DateTime<Utc>,
     ) -> Result<()> {
         self.check_reported_caps(forecast, now)?;
-        for window in &self.windows {
-            let Some(limit) = self.limit_for(window) else {
-                continue;
-            };
+        if let Some((window, limit, reason)) = self.unverified_cap(now) {
+            return Err(LimitReached(format!(
+                "{}: cannot verify cap {} because the {} quota reading {reason}. Refresh quota before calling.",
+                self.agent, limit.cap, window.name,
+            )).into());
+        }
+        Ok(())
+    }
+
+    /// The first capped window whose reading cannot verify its cap, and why. `check_caps` refuses
+    /// on it and a refresh counts it as stale, so a refresh is never skipped for a refused reading.
+    pub fn unverified_cap(&self, now: DateTime<Utc>) -> Option<(&Window, &Limit, &'static str)> {
+        self.windows.iter().find_map(|window| {
+            let limit = self.limit_for(window)?;
             let max_age = if self.agent == "agy" {
                 agy::read_interval(&window.name)
             } else {
@@ -236,14 +246,10 @@ impl Quota {
             {
                 "is stale or has an invalid timestamp"
             } else {
-                continue;
+                return None;
             };
-            return Err(LimitReached(format!(
-                "{}: cannot verify cap {} because the {} quota reading {reason}. Refresh quota before calling.",
-                self.agent, limit.cap, window.name,
-            )).into());
-        }
-        Ok(())
+            Some((window, limit, reason))
+        })
     }
 
     /// Quota refresh is allowed when readings are missing, but respects a reported cap.
