@@ -308,6 +308,12 @@ enum Action {
         /// --effort and --timeout still win; an effort the agent does not support is left out.
         #[arg(long, value_name = "NAME")]
         preset: Option<roomia_core::call_policy::CallPreset>,
+        /// Context token limit for this call only; 0 means no limit.
+        #[arg(long, value_name = "TOKENS")]
+        max_context: Option<u64>,
+        /// With --continue naming a job over max_context, start again with a summary.
+        #[arg(long)]
+        fresh: bool,
         /// Expected duration in minutes, used for quota sizing.
         #[arg(long, value_name = "MINUTES")]
         estimate: Option<f64>,
@@ -2433,6 +2439,8 @@ fn run(
             role,
             effort,
             preset,
+            max_context,
+            fresh,
             estimate,
             override_quota_prediction,
             read_only,
@@ -2473,6 +2481,7 @@ fn run(
             role,
             effort,
             preset,
+            (max_context, fresh),
             estimate,
             override_quota_prediction,
             read_only,
@@ -4207,6 +4216,7 @@ fn call_command(
     role: Option<String>,
     effort: Option<String>,
     preset: Option<roomia_core::call_policy::CallPreset>,
+    (max_context, fresh): (Option<u64>, bool),
     estimate: Option<f64>,
     override_quota_prediction: bool,
     read_only: bool,
@@ -4272,6 +4282,8 @@ fn call_command(
             role,
             effort,
             preset,
+            max_context,
+            fresh,
             estimate: estimate.map(calls::validate_estimate).transpose()?,
             override_quota_prediction,
             read_only,

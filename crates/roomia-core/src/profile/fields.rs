@@ -412,6 +412,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Run project tests inside the sandbox.",
     },
     RoomField {
+        key: "merge.format",
+        section: "merge",
+        label: "Format commands",
+        kind: FieldKind::StringList,
+        applies: Applies::Live,
+        default: DefaultValue::None,
+        help: "Commands that format a job's own files in its checkout before they are committed; unset runs nothing.",
+    },
+    RoomField {
         key: "merge.skip_docs_tests",
         section: "merge",
         label: "Skip tests for documentation",

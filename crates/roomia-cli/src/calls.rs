@@ -253,6 +253,10 @@ pub struct Options<'a> {
     pub effort: Option<String>,
     /// Sets max_context, reply lines, effort and timeout together; a value passed wins.
     pub preset: Option<CallPreset>,
+    /// `max_context` for this call only; wins over the preset and the room. 0 means no limit.
+    pub max_context: Option<u64>,
+    /// Accept a new session with a summary when a named job's session is over `max_context`.
+    pub fresh: bool,
     pub estimate: Option<f64>,
     pub override_quota_prediction: bool,
     pub worktree: Option<bool>,
@@ -1614,6 +1618,17 @@ fn plan_attempts(
             config.effort = None;
             preset_effort = None;
         }
+        if let Some(limit) = options.max_context {
+            config.sessions.max_context = limit;
+        }
+        // Refused before any card or spend. A named job has one agent, so no fallback gets here.
+        if let Some(refusal) = max_context_refusal(cx, options, adapter, &config) {
+            let error = anyhow::anyhow!(refusal);
+            match dry.as_mut() {
+                Some(dry) => dry.refuse(&error),
+                None => return Err(error),
+            }
+        }
         // A preset's effort counts as a requested level.
         let requested_effort = options
             .effort
@@ -1813,6 +1828,20 @@ fn plan_attempts(
         shell: primary_shell,
         above_reasons,
     })
+}
+
+/// The refusal of a `continue` naming a job whose session is over `max_context`, unless the call
+/// passed `fresh` (#375).
+fn max_context_refusal(
+    cx: &CallContext,
+    options: &Options<'_>,
+    adapter: &str,
+    config: &Config,
+) -> Option<String> {
+    if options.fresh || !matches!(options.continuation, Some(Continue::Job(_))) {
+        return None;
+    }
+    roomia_core::adapter::max_context_refusal(cx.room, &cx.jobs, adapter, config)
 }
 
 /// A call to an agent another room reserved for itself is refused with the reason (#178). The
@@ -2291,14 +2320,23 @@ fn collect_notices(
                 .into_iter()
                 .flatten(),
         )
-        .chain(attempts.first().and_then(|attempt| {
-            roomia_core::adapter::max_context_fresh_warning(
-                room,
-                jobs,
-                attempt.agent.name(),
-                &attempt.config,
-            )
-        }))
+        .chain(
+            attempts
+                .first()
+                // A dry run that refuses the call does not also say it starts fresh.
+                .filter(|attempt| {
+                    max_context_refusal(cx, options, attempt.agent.name(), &attempt.config)
+                        .is_none()
+                })
+                .and_then(|attempt| {
+                    roomia_core::adapter::max_context_fresh_warning(
+                        room,
+                        jobs,
+                        attempt.agent.name(),
+                        &attempt.config,
+                    )
+                }),
+        )
         .chain(options.extra_warnings.iter().cloned())
         .collect::<Vec<_>>();
     Notices {
@@ -2392,8 +2430,7 @@ fn start_job(
         ..
     } = *cx;
     let first = attempts.first().context("no agent to call")?;
-    let inherited =
-        kept_note(&options, first).or_else(|| inherited_defaults(cx, &options, first));
+    let inherited = kept_note(&options, first).or_else(|| inherited_defaults(cx, &options, first));
     let model_reason = written_reason(&options);
     let warning = warnings
         .iter()

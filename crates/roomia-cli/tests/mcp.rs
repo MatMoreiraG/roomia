@@ -1191,7 +1191,9 @@ fn a_pick_starts_its_row_and_a_row_that_no_longer_holds_returns_a_new_menu() -> 
     wait_until_settled(&room, id)?;
 
     // A call that continues the job keeps its model and effort, and the receipt says so.
-    let next = data(&call(json!({"agent": "codex", "continue": id, "background": true}))?);
+    let next = data(&call(
+        json!({"agent": "codex", "continue": id, "background": true}),
+    )?);
     assert_eq!(
         next["inherited"],
         format!("model and effort taken from job {id}")
@@ -2683,8 +2685,28 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
         config_path,
         format!("{original}\n[calls]\nmax_context = 120\n"),
     )?;
-    let fourth = data(&call(
+    // #375: over the limit, naming a job is refused with both numbers and creates no job.
+    let records = || -> Result<usize> { Ok(fs::read_dir(room.path().join("jobs"))?.count()) };
+    let before = records()?;
+    let refused = call(
         json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Use the old job","continue":id}),
+    )?;
+    assert_eq!(refused["result"]["isError"], true);
+    let refusal = content(&refused);
+    assert!(refusal.contains("(150 tokens)"), "{refusal}");
+    assert!(refusal.contains("max_context (120)"), "{refusal}");
+    let preview = data(&call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Use the old job","continue":id,"dry_run":true}),
+    )?);
+    assert_eq!(preview["would_start"], false);
+    assert!(
+        preview["refusals"]
+            .to_string()
+            .contains("max_context (120)")
+    );
+    assert_eq!(records()?, before);
+    let fourth = data(&call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Use the old job","continue":id,"fresh":true}),
     )?);
     assert_eq!(fourth["session_id"], "thread-3");
     let prompt = fs::read_to_string(workspace.join(".fixture-prompt"))?;
@@ -2747,6 +2769,33 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
         content(&mcp("cost", json!({"since":"1d","by":"agent"}))?),
         cost
     );
+    // Without compaction, `max_context` for the one call keeps the session.
+    fs::remove_file(room.path().join("routing.toml"))?;
+    let kept = data(&call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Keep","continue":id,"max_context":150}),
+    )?);
+    assert_eq!(kept["session_id"], "thread-1");
+    assert_eq!(
+        cli(&[
+            "call",
+            "--plan=none",
+            "--reason=standalone: fixture work.",
+            "--shell-free=fixture work",
+            "--read=.",
+            "codex",
+            "No limit",
+            "--continue",
+            id,
+            "--max-context",
+            "0"
+        ])?,
+        "Reply from thread-1\n"
+    );
+    // `continue: true` still starts fresh over the limit without a refusal.
+    let latest = data(&call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Latest again","continue":true}),
+    )?);
+    assert_eq!(latest["session_id"], "thread-4");
     Ok(())
 }
 
@@ -2797,7 +2846,7 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
     )?;
     let id = first["id"].as_str().unwrap();
     let second = call(
-        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","task":"Fallback","continue":id}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","task":"Fallback","continue":id,"fresh":true}),
     )?;
     assert_eq!(second["session_id"], "claude-fresh");
     let args = fs::read_to_string(room.path().join("args"))?;
@@ -2817,7 +2866,9 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
     assert_eq!(third["session_id"], "claude-original");
     assert_eq!(third["input_tokens"], 120001);
     let args = fs::read_to_string(room.path().join("args"))?;
-    assert!(args.starts_with("--resume\nclaude-original\n--autocompact\n110000\n"));
+    assert!(args.starts_with(
+        "--resume\nclaude-original\n--model\nfixture\n--autocompact\n110000\n"
+    ));
     assert!(room.cost_history()?[2].note.is_none());
     Ok(())
 }

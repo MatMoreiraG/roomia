@@ -1325,6 +1325,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomia-modeltest"
+version = "0.13.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "roomia-platform",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "roomia-platform"
 version = "0.13.0"
 dependencies = [

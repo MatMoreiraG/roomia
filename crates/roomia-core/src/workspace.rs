@@ -73,6 +73,16 @@ fn prepare_outbox(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The job's own files as [`Worktree::before_format`] found them.
+pub(crate) struct Unformatted(BTreeMap<PathBuf, Before>);
+
+enum Before {
+    File(Vec<u8>, fs::Permissions),
+    Absent,
+    /// A symbolic link or a folder: left as it is.
+    Other,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Worktree {
     pub path: PathBuf,
@@ -1598,6 +1608,110 @@ impl Worktree {
             self.commit_uncommitted(id, paths)?;
         }
         self.sealed_head()
+    }
+
+    /// Remembers the job's own files before a formatter runs in the checkout: those that differ
+    /// from the commit it started from or from HEAD, and the untracked ones. `None` when the job
+    /// changed nothing. Call [`Worktree::verify_git`] first.
+    pub(crate) fn before_format(&self) -> Result<Option<Unformatted>> {
+        // After a conflict resolution, `base..HEAD` also holds the room's work.
+        let head = git_text(&self.path, &["rev-parse", "HEAD"])?;
+        let start = self.resolved_on(&head)?.unwrap_or(&self.base);
+        let mut paths = changed_in_checkout(&self.path, Some(start))?;
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        paths.extend(changed_in_checkout(&self.path, None)?);
+        let mut files = BTreeMap::new();
+        for path in paths {
+            let file = self.path.join(&path);
+            let before = match fs::symlink_metadata(&file) {
+                Ok(meta) if meta.is_file() => Before::File(fs::read(&file)?, meta.permissions()),
+                Ok(_) => Before::Other,
+                Err(_) => Before::Absent,
+            };
+            files.insert(path, before);
+        }
+        Ok(Some(Unformatted(files)))
+    }
+
+    /// Puts back every file the formatter touched that is not the job's: tracked ones as HEAD
+    /// holds them, and new ones are removed. Ignored files stay. With `discard`, the job's own
+    /// files also get back the content they had before.
+    pub(crate) fn after_format(&self, before: &Unformatted, discard: bool) -> Result<()> {
+        self.verify_git()?;
+        let root = roomia_platform::fs::canonicalize(&self.path)?;
+        // A folder the formatter turned into a link must not lead a write out of the checkout.
+        let inside = |file: &Path| {
+            file.parent()
+                .and_then(|parent| roomia_platform::fs::canonicalize(parent).ok())
+                .is_some_and(|parent| parent.starts_with(&root))
+        };
+        for (path, state) in &before.0 {
+            let file = self.path.join(path);
+            match state {
+                Before::File(content, permissions) if discard => {
+                    let meta = fs::symlink_metadata(&file);
+                    if meta.as_ref().is_ok_and(|meta| meta.is_file())
+                        && fs::read(&file)? == *content
+                    {
+                        continue;
+                    }
+                    if let Some(parent) = file.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    ensure!(inside(&file), "{} left the checkout", path.display());
+                    if meta.is_ok() {
+                        fs::remove_file(&file)?;
+                    }
+                    fs::write(&file, content)?;
+                    fs::set_permissions(&file, permissions.clone())?;
+                }
+                // The job deleted it: the formatter does not bring it back.
+                Before::Absent if inside(&file) && fs::symlink_metadata(&file).is_ok() => {
+                    fs::remove_file(&file)?;
+                }
+                _ => {}
+            }
+        }
+        let tracked = worktree_git(
+            &self.path,
+            [
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=dirty",
+                "HEAD",
+                "--",
+            ],
+        )?;
+        let mut touched = nul_paths(&tracked.stdout);
+        touched.retain(|path| !before.0.contains_key(path));
+        if !touched.is_empty() {
+            let mut args: Vec<&OsStr> = [
+                "--literal-pathspecs",
+                "restore",
+                "--source=HEAD",
+                "--worktree",
+                "--",
+            ]
+            .map(OsStr::new)
+            .to_vec();
+            args.extend(touched.iter().map(|path| path.as_os_str()));
+            worktree_git(&self.path, args)?;
+        }
+        // Listed only now: a `.gitignore` the formatter changed is back as it was.
+        for path in self.untracked_files()? {
+            let file = self.path.join(&path);
+            if !before.0.contains_key(&path)
+                && !path.as_os_str().as_encoded_bytes().ends_with(b"/")
+                && inside(&file)
+            {
+                fs::remove_file(&file)?;
+            }
+        }
+        Ok(())
     }
 
     /// What the call declared it writes: `paths`, and the job's `access.edit` and
