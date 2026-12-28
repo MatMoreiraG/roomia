@@ -163,8 +163,9 @@ fn waiting_phase(room: &Room, job: Option<String>) -> impl Fn(&str) {
 }
 
 /// The options the check runs its commands with. The admission gate is the room's ledger,
-/// the same one the merge gate uses, so the check's commands reserve memory and count
-/// toward `max_parallel_gates` like any other gate's. It yields to a waiting merge gate.
+/// the same one the merge gate uses, so the check's commands reserve memory and its run holds
+/// a gate slot toward `max_parallel_gates` like any other gate's. It yields to a waiting
+/// merge gate.
 fn run_opts(room: &Room, policy: &RoomPolicy) -> RunOpts {
     RunOpts {
         timeout: policy.merge.test_timeout,
