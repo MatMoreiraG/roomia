@@ -25,7 +25,11 @@ const RULES: &str = "
 In each note:
 - Start with one paragraph that someone who does not program can follow: what the file is for.
 - Then say how it works and why, in a few short paragraphs. Say only what the source shown \
-supports. When only part of a file is shown, write about that part.
+supports.
+- A heading like \"lines 900 to 1800 of 4000\" means the file is explained in parts, one after \
+the other on the same page. For a part that does not start at line 1, do not introduce the file \
+again: start with what these lines are for. In no part mention line numbers, other parts or what \
+was not shown.
 - Link other files as [[full/path]], about 4 links.
 - Add claims: one statement each about what the code does and what breaks if it changes, each \
 with the lines that decide it.
