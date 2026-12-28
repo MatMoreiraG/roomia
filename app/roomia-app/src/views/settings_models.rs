@@ -168,7 +168,9 @@ impl SettingsWindow {
         if self.view.busy {
             return;
         }
-        let room = self.room.as_deref().map(room_folder);
+        let Some(room) = self.room.as_deref().map(room_folder) else {
+            return;
+        };
         self.view.busy = true;
         self.view.status = None;
         cx.notify();
@@ -177,16 +179,11 @@ impl SettingsWindow {
             let reload_room = room.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    settings_models::run_pin_action(
-                        room.as_deref().unwrap_or(&std::path::PathBuf::from(".")),
-                        &job,
-                    )
-                })
+                .spawn(async move { settings_models::run_pin_action(&room, &job) })
                 .await;
             let pin_state = cx
                 .background_executor()
-                .spawn(async move { settings_models::load_pin_state(reload_room.as_deref()) })
+                .spawn(async move { settings_models::load_pin_state(Some(&reload_room)) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.view.busy = false;
@@ -234,6 +231,37 @@ impl SettingsWindow {
                     .text_color(hsla(c.muted))
                     .pb(px(s.tiny))
                     .child(text::page_help()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .pb(px(s.tiny))
+                    .children(ModelPermission::ALL.into_iter().map(|mark| {
+                        let tint = match mark {
+                            ModelPermission::Blocked => c.bad,
+                            ModelPermission::Ask => c.warn,
+                            ModelPermission::Direct => c.good,
+                        };
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap(px(s.small))
+                            .text_size(px(s.text_small))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(tint))
+                                    .child(text::permission_label(mark)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(hsla(c.muted))
+                                    .child(text::permission_help(mark)),
+                            )
+                    })),
             );
 
         match &self.models_ui.catalogs {
@@ -327,8 +355,12 @@ impl SettingsWindow {
             ));
         }
 
-        // Pin mark or reservation mark, and the pin/unpin button.
-        let pin_mark = if block.pinned {
+        // Pin mark or reservation mark, and the pin/unpin button. Pins belong to a room, so with
+        // none selected there is nothing to pin to.
+        let room_open = self.room.is_some();
+        let pin_mark = if !room_open {
+            None
+        } else if block.pinned {
             Some(
                 div()
                     .pl(px(s.pad))
@@ -348,45 +380,51 @@ impl SettingsWindow {
             })
         };
 
-        let pin_button = if block.pinned {
+        let pin_button = if !room_open {
+            None
+        } else if block.pinned {
             let agent = block.account.clone();
             let action = PinAction::Unpin {
                 agent: agent.clone(),
             };
-            div()
-                .id(SharedString::from(format!("models-pin-{}", agent)))
-                .pl(px(s.pad))
-                .pb(px(2.0))
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.accent))
-                .cursor_pointer()
-                .hover(|style| style.text_color(hsla(c.accent_2)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.run_pin_action(action.clone(), cx);
-                }))
-                .child(text::unpin_button())
-                .into_any_element()
+            Some(
+                div()
+                    .id(SharedString::from(format!("models-pin-{}", agent)))
+                    .pl(px(s.pad))
+                    .pb(px(2.0))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.accent))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(hsla(c.accent_2)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_pin_action(action.clone(), cx);
+                    }))
+                    .child(text::unpin_button())
+                    .into_any_element(),
+            )
         } else if block.reservation.is_none() {
             let agent = block.account.clone();
             let action = PinAction::Pin {
                 agent: agent.clone(),
             };
-            div()
-                .id(SharedString::from(format!("models-pin-{}", agent)))
-                .pl(px(s.pad))
-                .pb(px(2.0))
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.accent))
-                .cursor_pointer()
-                .hover(|style| style.text_color(hsla(c.accent_2)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.run_pin_action(action.clone(), cx);
-                }))
-                .child(text::pin_button())
-                .into_any_element()
+            Some(
+                div()
+                    .id(SharedString::from(format!("models-pin-{}", agent)))
+                    .pl(px(s.pad))
+                    .pb(px(2.0))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.accent))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(hsla(c.accent_2)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_pin_action(action.clone(), cx);
+                    }))
+                    .child(text::pin_button())
+                    .into_any_element(),
+            )
         } else {
             // A reserved agent: show no pin button here (the owner must unpin it).
-            div().into_any_element()
+            None
         };
 
         let mut container = div()
@@ -401,7 +439,7 @@ impl SettingsWindow {
             .child(header)
             .child(status_el)
             .children(pin_mark)
-            .child(pin_button);
+            .children(pin_button);
 
         if expanded {
             let mut body = div()

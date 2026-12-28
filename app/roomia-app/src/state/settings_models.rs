@@ -56,6 +56,23 @@ pub mod text {
         }
     }
 
+    pub fn permission_help(mark: ModelPermission) -> &'static str {
+        match mark {
+            ModelPermission::Blocked => t(
+                "settings.models.mark_help.blocked",
+                "Refuses any call that uses this model or effort.",
+            ),
+            ModelPermission::Ask => t(
+                "settings.models.mark_help.ask",
+                "Requires a written reason from the leader before starting; no approval prompt.",
+            ),
+            ModelPermission::Direct => t(
+                "settings.models.mark_help.direct",
+                "Runs right away without a written reason.",
+            ),
+        }
+    }
+
     pub fn unavailable() -> &'static str {
         t("settings.models.unavailable", "Unavailable")
     }
