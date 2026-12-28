@@ -34,6 +34,11 @@ const REPLACED_FILES: &[&str] = &[
     "sessions.json",
     "sessions.json.bak",
 ];
+/// Room configuration roomia itself rewrites for the person (Settings, `profile set`, quota
+/// limits). A rewrite through [`crate::room::atomic_write`] leaves a verified receipt the
+/// audit accepts; any other change to these files stays blamed.
+pub(crate) const CONFIG_FILES: &[&str] =
+    &["room.toml", "routing.toml", "approvals", "approvals.json"];
 
 fn standard_room(room: &Path) -> bool {
     room.file_name().is_some_and(|name| name == ".roomia")
@@ -127,22 +132,66 @@ fn save(path: &Path, journal: &Journal) -> Result<()> {
 
 pub(crate) struct Snapshot(BTreeMap<&'static str, (Option<Stamp>, u64)>);
 
+fn state_inside_workspace(workspace: &Path) -> Result<bool> {
+    let base = state::base_path()?;
+    if base.starts_with(workspace) {
+        return Ok(true);
+    }
+    let mut ancestor = base.as_path();
+    while !ancestor.exists() {
+        let Some(parent) = ancestor.parent() else {
+            return Ok(false);
+        };
+        ancestor = parent;
+    }
+    Ok(
+        roomia_platform::fs::canonicalize(ancestor).is_ok_and(|canonical| {
+            let suffix = base.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            canonical.join(suffix).starts_with(workspace)
+        }),
+    )
+}
+
 impl Snapshot {
     pub(crate) fn capture(room: &Path, workspace: &Path) -> Result<Self> {
+        Self::capture_names(room, workspace, files(room), true)?
+            .ok_or_else(|| anyhow::anyhow!("room write audit state is inside the workspace"))
+    }
+
+    /// Captures the room's configuration files so a rewrite roomia makes itself is exempt from
+    /// blame. Returns `None` when the audit state sits inside the workspace (where an agent could
+    /// write it), so it never exempts a change that could be forged and never fails a call that
+    /// did not audit room writes before.
+    pub(crate) fn capture_config(room: &Path, workspace: &Path) -> Result<Option<Self>> {
+        if state_inside_workspace(workspace)? {
+            return Ok(None);
+        }
+        Self::capture_names(room, workspace, CONFIG_FILES.iter().copied(), false)
+    }
+
+    fn capture_names(
+        room: &Path,
+        workspace: &Path,
+        names: impl IntoIterator<Item = &'static str>,
+        require_external: bool,
+    ) -> Result<Option<Self>> {
         let (journal_path, _lock) = lock(room)?;
-        anyhow::ensure!(
-            !journal_path.starts_with(workspace),
-            "room write audit state is inside the workspace"
-        );
+        if journal_path.starts_with(workspace) {
+            anyhow::ensure!(
+                !require_external,
+                "room write audit state is inside the workspace"
+            );
+            return Ok(None);
+        }
         let mut journal: Journal = state::read_json(&journal_path)?;
         let mut snapshot = BTreeMap::new();
-        for name in files(room) {
+        for name in names {
             let entry = journal.entry(name.into()).or_default();
             entry.observe(Stamp::read(&room.join(name), &[])?.0)?;
             snapshot.insert(name, (entry.stamp.clone(), entry.unexplained));
         }
         save(&journal_path, &journal)?;
-        Ok(Self(snapshot))
+        Ok(Some(Self(snapshot)))
     }
 
     pub(crate) fn changed(&self, after: &Self, name: &str) -> bool {
@@ -170,10 +219,26 @@ pub(super) fn replace<T>(
     file: &File,
     write: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    if !path.parent().is_some_and(standard_room) || !eligible(path) {
+    if !journals(path) {
         return write();
     }
     record(path, bytes, Some(file.metadata()?), write)
+}
+
+/// Whether an atomic replace of `path` leaves a receipt: the bookkeeping files of a
+/// standard room, and the room's configuration files in any room. A file with the same
+/// name outside a room (no `room.toml` or `routing.toml` beside it) leaves no audit state.
+fn journals(path: &Path) -> bool {
+    let Some((room, name)) = path
+        .parent()
+        .zip(path.file_name().and_then(|name| name.to_str()))
+    else {
+        return false;
+    };
+    if CONFIG_FILES.contains(&name) {
+        return room.join("routing.toml").is_file() || room.join("room.toml").is_file();
+    }
+    standard_room(room) && eligible(path)
 }
 
 fn eligible(path: &Path) -> bool {
