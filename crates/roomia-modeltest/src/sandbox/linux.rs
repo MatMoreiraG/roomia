@@ -6,7 +6,10 @@ use anyhow::{Context, Result, bail, ensure};
 #[cfg(unix)]
 use std::os::{
     fd::AsRawFd,
-    unix::{fs::FileExt, process::CommandExt},
+    unix::{
+        fs::{FileExt, MetadataExt},
+        process::CommandExt,
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -14,6 +17,7 @@ use std::{
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -37,6 +41,26 @@ fn system_output(path: &str, args: &[&str]) -> Result<String> {
         .output()?;
     ensure!(output.status.success(), "cannot inspect {path}");
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// Node and its libraries are over 100 MB, so hash each installed file once
+/// per process. Any write to a file changes its ctime and so its key.
+#[cfg(unix)]
+fn system_digest(path: &Path) -> Result<String> {
+    type Key = (u64, u64, u64, i64, i64);
+    static SEEN: Mutex<BTreeMap<Key, String>> = Mutex::new(BTreeMap::new());
+    let mut file = File::open(path)?;
+    let m = file.metadata()?;
+    let key = (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(hash) = seen.get(&key) {
+        return Ok(hash.clone());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let hash = digest(&bytes);
+    seen.insert(key, hash.clone());
+    Ok(hash)
 }
 
 fn version(s: &str) -> Result<[u32; 3]> {
@@ -84,6 +108,17 @@ impl Sandbox {
                 );
                 (binary, actual, Some(stdlib))
             }
+            "node" => {
+                let binary = "/usr/bin/node";
+                let actual = system_output(binary, &["--version"])?;
+                let actual = actual.trim_start_matches('v').to_owned();
+                ensure!(
+                    version(&actual)? >= version(&rt.min)?,
+                    "Node below {}",
+                    rt.min
+                );
+                (binary, actual, None)
+            }
             "sh" if rt.min == "0" => ("/usr/bin/sh", digest(&fs::read("/usr/bin/sh")?), None),
             _ => bail!("unsupported runtime {}", rt.name),
         };
@@ -114,11 +149,11 @@ impl Sandbox {
                 "kernel".into(),
                 fs::read_to_string("/proc/sys/kernel/osrelease")?,
             ),
-            ("bwrap".into(), digest(&fs::read(BWRAP)?)),
-            (binary.into(), digest(&fs::read(binary)?)),
+            ("bwrap".into(), system_digest(Path::new(BWRAP))?),
+            (binary.into(), system_digest(Path::new(binary))?),
         ]);
         for (dest, source) in &libs {
-            environment.insert(dest.clone(), digest(&fs::read(source)?));
+            environment.insert(dest.clone(), system_digest(source)?);
         }
         Ok(Self {
             binary,
@@ -179,7 +214,8 @@ impl Sandbox {
             .arg(scratch)
             .arg("/scratch")
             .args(["--chdir", "/scratch", "--remount-ro", "/"]);
-        let filter = filter()?;
+        let node = self.binary == "/usr/bin/node";
+        let filter = filter(node)?;
         let info = tempfile::tempfile()?;
         let fds = [filter.as_raw_fd(), info.as_raw_fd()];
         cmd.arg("--seccomp")
@@ -194,6 +230,9 @@ impl Sandbox {
         match entry {
             Some(path) => {
                 cmd.arg(format!("/submission/{path}"));
+            }
+            None if node => {
+                cmd.args(["-e", ""]);
             }
             None => {
                 cmd.args(["-c", if self.stdlib.is_some() { "pass" } else { ":" }]);
@@ -238,9 +277,10 @@ impl Sandbox {
 
 // Classic BPF, installed by bubblewrap immediately before exec. Permit one
 // process even if the manifest allows more. RLIMIT_NPROC counts the host UID
-// and would make the outcome depend on unrelated desktop processes.
+// and would make the outcome depend on unrelated desktop processes. Node
+// cannot start without threads, so `threads` admits clone for those alone.
 #[cfg(unix)]
-fn filter() -> Result<File> {
+fn filter(threads: bool) -> Result<File> {
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000003e;
     #[cfg(target_arch = "aarch64")]
@@ -263,6 +303,20 @@ fn filter() -> Result<File> {
     for nr in [libc::SYS_socket, libc::SYS_socketpair] {
         push(0x15, 0, 1, nr as u32)?;
         push(0x06, 0, 0, 0x00050000 | libc::EPERM as u32)?;
+    }
+    if threads {
+        // Refuse these with ENOSYS. The flags of clone3 are behind a pointer
+        // the filter cannot read, and libc falls back to clone. Node probes
+        // io_uring at startup and falls back to epoll.
+        for nr in [libc::SYS_clone3, libc::SYS_io_uring_setup] {
+            push(0x15, 0, 1, nr as u32)?;
+            push(0x06, 0, 0, 0x00050000 | libc::ENOSYS as u32)?;
+        }
+        push(0x15, 0, 4, libc::SYS_clone as u32)?;
+        push(0x20, 0, 0, 16)?; // low half of the clone flags
+        push(0x45, 0, 1, libc::CLONE_THREAD as u32)?;
+        push(0x06, 0, 0, 0x7fff0000)?;
+        push(0x06, 0, 0, KILL)?;
     }
     for nr in [
         #[cfg(target_arch = "x86_64")]

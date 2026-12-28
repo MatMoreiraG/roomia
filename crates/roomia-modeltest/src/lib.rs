@@ -8,6 +8,7 @@ pub mod quotation_workbook;
 mod records;
 mod sandbox;
 mod score;
+pub mod shipment_import;
 pub mod travel_notice;
 pub mod travel_policy;
 
