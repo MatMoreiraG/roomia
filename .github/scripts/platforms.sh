@@ -39,7 +39,9 @@ skips_macos() {
     # cfg(windows) only. roomia-core's platform/windows.rs is also built for tests everywhere,
     # so it is not listed.
     crates/roomia-platform/src/windows.rs) return 0 ;;
-    # The installer is checked only in the Windows job.
+    # The macOS job builds the roomwrap the installer pins, so a new pin runs it too.
+    packaging/windows/install.ps1) return 1 ;;
+    # The rest of the installer is checked only in the Windows job.
     packaging/windows/*) return 0 ;;
   esac
   return 1

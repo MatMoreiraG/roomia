@@ -1220,9 +1220,11 @@ mod roomwrap_tests {
                  Add-Content -LiteralPath $board -Value written
                  Rename-Item -LiteralPath $board -NewName moved.md
                  Set-Content -LiteralPath (Join-Path $env:TEMP new.md) -Value replaced
+                 if (Test-Path -LiteralPath (Join-Path $env:TEMP new.md)) {{ Write-Output temp-ok }}
                  Move-Item -LiteralPath (Join-Path $env:TEMP new.md) -Destination $board -Force
                  New-Item -ItemType HardLink -Path (Join-Path $env:TEMP hard.md) -Target $board | Out-Null
                  Add-Content -LiteralPath (Join-Path $env:TEMP hard.md) -Value linked
+                 Write-Output done
                  exit 0",
                 board = board.display()
             );
@@ -1238,8 +1240,10 @@ mod roomwrap_tests {
                 temp=${TMPDIR:-/tmp}
                 printf written >> "$board"
                 mv "$board" "$(dirname "$board")/moved.md"
-                printf replaced > "$temp/new.md" && mv -f "$temp/new.md" "$board"
+                printf replaced > "$temp/new.md" && echo temp-ok
+                mv -f "$temp/new.md" "$board"
                 ln "$board" "$temp/hard.md" && printf linked >> "$temp/hard.md"
+                echo done
                 exit 0
                 "#,
                 "sh",
@@ -1249,16 +1253,24 @@ mod roomwrap_tests {
         }
     }
 
-    /// The file's content and identity: a rename over it gives it another identity.
+    /// The file's content, identity and number of names: a rename over it gives it another
+    /// identity, a hard link another name.
     fn board_state(board: &Path) -> Result<(String, String)> {
         let meta = fs::metadata(board)?;
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
-            format!("{}:{}", meta.dev(), meta.ino())
+            format!("{}:{} links={}", meta.dev(), meta.ino(), meta.nlink())
         };
         #[cfg(windows)]
-        let identity = format!("{:?}", meta.created()?);
+        let identity = {
+            let links = Command::new("fsutil.exe")
+                .args(["hardlink", "list"])
+                .arg(board)
+                .output()?;
+            let links = String::from_utf8_lossy(&links.stdout).lines().count();
+            format!("{:?} links={links}", meta.created()?)
+        };
         Ok((fs::read_to_string(board)?, identity))
     }
 
@@ -1285,12 +1297,17 @@ mod roomwrap_tests {
         let copy_before = board_state(&copy.join("board.md"))?;
         let mut control = change_board(&copy.join("board.md"));
         control.env("TMPDIR", &copy).env("TEMP", &copy);
-        assert!(control.status()?.success());
-        assert_ne!(
-            board_state(&copy.join("board.md")).ok(),
-            Some(copy_before),
-            "the steps changed nothing even unsandboxed"
+        let out = control.output()?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("temp-ok") && said.contains("done"), "{said}");
+        let after = board_state(&copy.join("board.md"))?;
+        assert_ne!(after, copy_before);
+        assert!(
+            after.0.contains("replaced") && after.0.contains("linked"),
+            "{after:?}"
         );
+        assert!(after.1.ends_with("links=2"), "{after:?}");
+        assert!(fs::read_to_string(copy.join("moved.md"))?.contains("written"));
 
         let settings = Settings::load(room.path())?;
         let policy = roles::Policy::load(&room)?;
@@ -1299,8 +1316,8 @@ mod roomwrap_tests {
             &policy,
             "opencode",
             "opencode",
-            Some("senior"),
-            false,
+            Some("junior"),
+            true,
         )?;
         role.capabilities.restrict_to_read_only();
         let config = Config {
@@ -1322,6 +1339,11 @@ mod roomwrap_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.status.success(), "{detail}");
+        // Every step ran: the temporary folder was writable and the script reached its end.
+        assert!(
+            detail.contains("temp-ok") && detail.contains("done"),
+            "{detail}"
+        );
         assert_eq!(board_state(&board)?, before, "{detail}");
         assert!(!room.path().join("moved.md").exists(), "{detail}");
         Ok(())

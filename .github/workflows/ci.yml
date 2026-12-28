@@ -206,7 +206,7 @@ jobs:
         shell: bash
         run: |
           rev=$(sed -n "s/^ *\[string\]\$RoomwrapRev = '\([0-9a-f]\{40\}\)'.*/\1/p" packaging/windows/install.ps1)
-          [ "${#rev}" = 40 ]
+          [ "${#rev}" = 40 ] || { echo "no roomwrap pin found in install.ps1"; exit 1; }
           cargo install --locked --root "$RUNNER_TEMP/roomwrap" --git https://github.com/MatMoreiraG/roomwrap.git --rev "$rev" roomwrap
           exe=roomwrap
           [ "$RUNNER_OS" = Windows ] && exe=roomwrap.exe
@@ -244,7 +244,7 @@ jobs:
         shell: bash
         run: |
           rev=$(sed -n "s/^ *\[string\]\$RoomwrapRev = '\([0-9a-f]\{40\}\)'.*/\1/p" packaging/windows/install.ps1)
-          [ "${#rev}" = 40 ]
+          [ "${#rev}" = 40 ] || { echo "no roomwrap pin found in install.ps1"; exit 1; }
           cargo install --locked --root "$RUNNER_TEMP/roomwrap" --git https://github.com/MatMoreiraG/roomwrap.git --rev "$rev" roomwrap
           exe=roomwrap
           [ "$RUNNER_OS" = Windows ] && exe=roomwrap.exe
