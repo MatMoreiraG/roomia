@@ -27,6 +27,7 @@ use roomia_core::{
         lint::LintReport,
         metrics,
         note::NoteType,
+        obsidian,
         retrieve,
     },
 };
@@ -237,6 +238,46 @@ pub fn change_note(room: &Room, slug: &str, change: NoteChange) -> Result<()> {
         return Ok(());
     }
     with_actor(room, |actor| vault.change_note(actor, slug, change))
+}
+
+fn existing(room: &Room) -> Result<Vault> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
+    Ok(vault)
+}
+
+/// `roomia vault path`.
+pub fn root(room: &Room) -> Result<PathBuf> {
+    Ok(existing(room)?.root().to_owned())
+}
+
+/// `roomia vault open`: the app's "Open this vault in Obsidian".
+pub fn open(room: &Room) -> Result<()> {
+    let root = root(room)?;
+    ensure!(
+        obsidian::status(&root) == obsidian::ObsidianVault::Known,
+        "{}",
+        obsidian::help_text(&root)
+    );
+    roomia_platform::desktop::open(obsidian::open_link(&root).as_ref())
+        .context("could not open Obsidian")
+}
+
+/// `roomia note edit`. The caller has checked that the user runs it.
+pub fn edit_user_note(room: &Room, slug: &str, text: &str) -> Result<()> {
+    let vault = existing(room)?;
+    let path = vault.user_note(slug)?;
+    vault.save_user_note(NoteActor::User, &path, text)
+}
+
+/// `roomia note delete`: returns where the note went. The caller has checked that the user
+/// runs it.
+pub fn delete_user_note(room: &Room, slug: &str) -> Result<PathBuf> {
+    let vault = existing(room)?;
+    let path = vault.user_note(slug)?;
+    vault
+        .delete_note(NoteActor::User, &path)?
+        .context("no vault yet: run `roomia vault init`")
 }
 
 fn with_actor<T>(room: &Room, run: impl FnOnce(NoteActor<'_>) -> Result<T>) -> Result<T> {

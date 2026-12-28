@@ -161,6 +161,14 @@ A new job does not get the vault pasted into its prompt. It gets a pointer, and 
 - `roomia vault notes PATH` lists the active notes attached to a file or folder. Agents run it before they edit a file.
 - `roomia vault find TERM` finds the notes a term names or contains (a note, a path, an alias or a word) and answers in at most 600 bytes of pointers. The agent then opens only the notes it needs and follows their links.
 
+Your own notes live under `user/` in the vault. From your terminal you can do with them what the app does:
+
+- `roomia note edit NAME --file new.md` replaces a note's text; without `--file` it reads standard input.
+- `roomia note delete NAME` moves a note to the vault's `.trash/`.
+- `roomia vault path` prints the vault's folder, and `roomia vault open` opens it in Obsidian.
+
+`note edit` and `note delete` are refused inside an agent job or a leader session.
+
 The board and the minutes carry the current goal and the decisions across sessions, providers and leader changes.
 
 ### A wiki of your repo

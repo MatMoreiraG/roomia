@@ -61,7 +61,7 @@ pub use link::{LinkRun, Names};
 pub use scaffold::{MigrateReport, RebuildReport};
 pub(crate) use session::declared_unfinished;
 pub use session::{LeaderJob, LeaderNote, LeaderSections, NO_SUMMARY};
-pub use write::{NoteActor, NoteChange};
+pub use write::{NoteActor, NoteChange, is_user_note};
 
 use roomia_platform::fs::FileLock as _;
 use std::{

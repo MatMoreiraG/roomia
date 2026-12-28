@@ -821,9 +821,9 @@ impl RoomiaApp {
             return;
         };
         // Open the link only if Obsidian already knows the vault, to avoid "Vault not found".
-        if obsidian_status(&vault) == ObsidianVault::Known {
+        if obsidian::status(&vault) == ObsidianVault::Known {
             self.memory.obsidian_help = None;
-            cx.open_url(&format!("obsidian://open?path={}", encode_uri_path(&vault)));
+            cx.open_url(&obsidian::open_link(&vault));
         } else {
             self.memory.obsidian_help = Some(vault);
         }
@@ -3479,31 +3479,6 @@ fn outcome_color(tone: OutcomeTone, theme: &crate::theme::Theme) -> Color {
         OutcomeTone::Bad => theme.colors.bad,
         OutcomeTone::Neutral => theme.colors.faint,
     }
-}
-
-/// Asks the real Obsidian config files (read only) whether `vault` is registered.
-fn obsidian_status(vault: &Path) -> ObsidianVault {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-        return ObsidianVault::Unreadable;
-    };
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from);
-    let configs = obsidian::config_paths(&home, config_home.as_deref());
-    obsidian::vault_status(&configs, vault)
-}
-
-fn encode_uri_path(path: &Path) -> String {
-    let mut encoded = String::new();
-    for byte in path.to_string_lossy().bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
 }
 
 #[cfg(test)]

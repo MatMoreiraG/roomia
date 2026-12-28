@@ -923,6 +923,10 @@ enum VaultAction {
         #[command(subcommand)]
         action: ClaimAction,
     },
+    /// Print the vault's folder.
+    Path,
+    /// Open the vault in Obsidian, or say how to add it there first.
+    Open,
     /// Show vault pointer and draft metrics and whether any threshold is crossed.
     Stats,
     /// Check the vault's notes for broken links, orphans and duplicates. Read-only;
@@ -1151,6 +1155,19 @@ enum NoteAction {
         /// Why the note is marked.
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Replace the text of one of your notes under user/ (user only).
+    Edit {
+        /// Note name or vault path (`user/NAME.md`).
+        slug: String,
+        /// Read the new text from this file instead of standard input.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
+    /// Move one of your notes under user/ to the vault's .trash/ (user only).
+    Delete {
+        /// Note name or vault path (`user/NAME.md`).
+        slug: String,
     },
     /// List decision and problem notes, one line each: status, slug and summary.
     List {
@@ -1815,6 +1832,16 @@ fn human_command() -> Result<()> {
 fn user_command() -> Result<()> {
     anyhow::ensure!(
         reviewer() == Reviewer::User,
+        "only the user can run this, from their own terminal"
+    );
+    Ok(())
+}
+
+/// [`user_command`] for a command that may read its text from a pipe or a redirected file.
+fn user_command_piped() -> Result<()> {
+    anyhow::ensure!(
+        call_approval::ensure_user(|key| env::var_os(key).is_some()).is_ok()
+            && roomia_core::platform::user_terminal_piped().is_ok(),
         "only the user can run this, from their own terminal"
     );
     Ok(())
@@ -4065,6 +4092,8 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             ClaimAction::Check { ids } => print!("{}", vault::check_claims(&room, &ids)?),
             ClaimAction::At { place } => print!("{}", vault::claims_at(&room, cwd, &place)?),
         },
+        VaultAction::Path => println!("{}", vault::root(&room)?.display()),
+        VaultAction::Open => vault::open(&room)?,
         VaultAction::Stats => print!("{}", vault::stats(&room)?),
         VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
         VaultAction::Scaffold { apply } => print!("{}", vault::scaffold(&room, apply)?),
@@ -4194,6 +4223,19 @@ fn note_command(action: NoteAction, cwd: &Path, room_path: &Path) -> Result<()> 
             reason,
         } => {
             vault::change_note(&room, &slug, NoteChange::Mark { status, reason })?;
+        }
+        NoteAction::Edit { slug, file } => {
+            user_command_piped()?;
+            let text = match file {
+                Some(file) => std::fs::read_to_string(&file)
+                    .with_context(|| format!("could not read {}", file.display()))?,
+                None => io::read_to_string(io::stdin()).context("could not read the new text")?,
+            };
+            vault::edit_user_note(&room, &slug, &text)?;
+        }
+        NoteAction::Delete { slug } => {
+            user_command()?;
+            println!("{}", vault::delete_user_note(&room, &slug)?.display());
         }
         NoteAction::List { status } => {
             print!("{}", vault::list_notes(&room, status.as_deref())?);
