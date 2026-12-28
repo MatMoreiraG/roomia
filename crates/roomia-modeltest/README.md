@@ -21,11 +21,11 @@ submission by `verify`. A different provider-reported `answered_by` leaves
 
 Call `probe` before scheduling executable work. The Linux x86-64 and arm64
 backend needs bubblewrap, user namespaces, seccomp, ldd and system Python
-3.11+ or sh. Other platforms return an isolation error for execution.
+3.11+, Node (`/usr/bin/node`) or sh. Other platforms return an isolation error for execution.
 Only the interpreter, its libraries, the read-only snapshot and writable
 scratch are mounted. Each invocation has wall, CPU, address-space, file-size
 and combined stdout/stderr limits. This profile permits just one process
-even when the manifest allows more. Use a quota-limited temporary filesystem
+even when the manifest allows more. Only Node may start threads. Use a quota-limited temporary filesystem
 for hostile workloads. The file-size limit applies per scratch file.
 
 ## Add a problem

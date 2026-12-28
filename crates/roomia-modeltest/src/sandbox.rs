@@ -78,7 +78,8 @@ pub fn probe(runtime: &Runtime) -> Result<String> {
     let limits = Limits {
         wall_ms: 5000,
         cpu_ms: 3000,
-        memory_mib: 256,
+        // V8 reserves far more address space than it uses.
+        memory_mib: if runtime.name == "node" { 4096 } else { 256 },
         pids: 1,
         output_bytes: 8192,
     };
@@ -89,8 +90,9 @@ pub fn probe(runtime: &Runtime) -> Result<String> {
         .context("isolation unavailable")?;
     ensure!(
         result.code == Some(0),
-        "isolation unavailable: {:?} {}",
+        "isolation unavailable: {:?} {:?} {}",
         result.stop,
+        result.code,
         String::from_utf8_lossy(&result.stderr)
     );
     Ok(sandbox.version)
