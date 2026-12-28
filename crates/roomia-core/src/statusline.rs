@@ -95,7 +95,7 @@ impl Default for Config {
             leader_dismiss: false,
             leader_grace_minutes: 120.0,
             on_finish_report: true,
-            on_finish_channel: false,
+            on_finish_channel: true,
             on_finish_verbosity: NoticeVerbosity::Normal,
             leave_after_read_minutes: 2.0,
             show_quota: true,

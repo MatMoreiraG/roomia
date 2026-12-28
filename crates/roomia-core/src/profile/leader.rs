@@ -151,8 +151,9 @@ pub(crate) fn target(setting: &str) -> Result<(RoomFile, Vec<String>)> {
         );
         return Ok((RoomFile::Routing, parts[1..].to_vec()));
     }
+    // `[admission]` is in no profile, but the user sets it in the room's own room.toml.
     ensure!(
-        ROOM_TABLES.contains(&parts[0].as_str()),
+        ROOM_TABLES.contains(&parts[0].as_str()) || parts[0] == "admission",
         "{setting:?} is not a setting: it starts with routing or a room table ({})",
         ROOM_TABLES.join(", ")
     );

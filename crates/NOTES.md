@@ -405,7 +405,7 @@ event log (`events.jsonl`) after the leader cursor (`leader-inbox.json`), as MCP
 sends only job events whose result the leader has not read. A notice is not an acknowledgement:
 only `inbox` moves the cursor, so each new connection (a reconnect or a restarted server) sends
 every unacknowledged unread finish again, once per connection. Use `job_result` to read the results.
-Notices are off by default: set `channel = true` under `[on_finish]` in `room.toml` to turn them on,
+Notices are on by default: set `channel = false` under `[on_finish]` in `room.toml` to turn them off,
 or pass `roomia lead ACCOUNT --no-job-notifications` to switch them off for one launch. This setting applies at startup.
 `[on_finish] verbosity` (`short`, `normal` default, or `full`) sets notice detail (`short` is one line with job ID and state; `full` adds diff stat and check counts).
 [Claude Code channels](https://code.claude.com/docs/en/channels-reference#test-during-the-research-preview)
@@ -1890,15 +1890,15 @@ A job is parked instead of queued for landing only when `vault::session::declare
 
 ## Settings window
 
-The window has seven top tabs, each with sub-tabs (`Tab` and `SubTab` in `app/roomia-app/src/state/settings_view.rs`). A tab with one sub-tab shows no sub-tab strip, and the window remembers the last sub-tab open in each tab while it stays open. What each sub-tab edits:
+The window has seven top tabs, each with sub-tabs (`Tab` and `SubTab` in `app/roomia-app/src/state/settings_view.rs`). Every tab ends in an Advanced sub-tab with the options only a few people change (`Row::advanced`, and `profile::fields::is_advanced` for `room.toml`). Each is listed whether or not its file has the key; Reset removes the key. The window remembers the last sub-tab open in each tab while it stays open. What each sub-tab edits:
 
-- General: App and rooms edits `settings.json` and lists the hidden rooms. Notifications and terminal holds the `statusline.*` and `on_finish.*` rows.
-- Room: This room edits `room.toml`. Agent routing edits `routing.toml`. Profile file holds the room's profile bar (the profile, Reset all and Save as profile). This room leaves out the status line and finish notice keys that General shows (`RoomPage::shown_rows`); `room.toml` still overrides them.
-- Agents: Models is the Models and efforts page (below) and edits `settings.json`. Display names edits `names.json`. Signed-in accounts are not listed here: the Accounts button opens Sign in.
-- Appearance: the theme file row, then the other rows of the theme file.
-- Performance: Hardware holds the Graphics card row (`settings.json`) and edits `hardware.toml`.
-- Misc: Budgets edits `budgets.toml`. Trusted folders follows, and Diagnostics shows only while the theme file has a debug key.
-- About.
+- General: App and rooms edits `settings.json` and lists the hidden rooms. Notifications and terminal holds the common `statusline.*` and `on_finish.*` rows. Advanced holds the other `settings.json` rows.
+- Room: This room edits `room.toml`. Agent routing edits `routing.toml`. Profile file holds the room's profile bar (the profile, Reset all and Save as profile). Advanced holds the other `room.toml` rows. Neither shows the status line and finish notice keys that General shows (`RoomPage::shown_rows`); `room.toml` still overrides them.
+- Agents: Models is the Models and efforts page (below) and edits `settings.json`. Display names edits `names.json`. Advanced holds each agent's other `routing.toml` rows, its `chairs`, `statusline.default_models` and `approvals.accounts` rows of `settings.json`. Signed-in accounts are not listed here: the Accounts button opens Sign in.
+- Appearance: Theme has the theme file row and the other common rows of the theme file; Advanced has the rest.
+- Performance: Hardware holds the Graphics card row (`settings.json`) and edits `hardware.toml`; Advanced holds the other `hardware.toml` rows.
+- Misc: Budgets edits `budgets.toml`. Trusted folders follows. Advanced holds the debug switches of the theme file.
+- About: About, and Advanced with `roomia_binary`.
 
 Not there yet: there is no Usage tab (Budgets sits under Misc, though the code comments call it Usage).
 
@@ -1910,7 +1910,7 @@ Roles. In Room > Agent routing each agent has a dropdown named "Highest role wit
 
 Budgets (`state/settings_budgets.rs`). The sub-tab has one row per account and period, 5 h and weekly; an adapter without a window, such as agy without the 5 h one, has no row for it. Each row says where its effective value comes from: `budgets.toml`, this room's `[limits]` with or without an expiry, `routing.toml`, the built-in default (no budget), or "ignored: untrusted room" when `room.toml` has an override the reader skips. The cap and the ask level are saved together as one pair through `BudgetsFile::set_window`, after the pair is checked, so a refused pair leaves the file as it was. A value must be a whole number. A heading lists the keys in the file that the budget reader ignores.
 
-New defaults in `settings.json`: `close.cancel_wait_s` 35, `garden.max_parallel` 1, `posture.remind_minutes` 0 (the reminder repeats only when the stance changes), `statusline.icons` `"text"`, `on_finish.channel` false, `poll.files_ms` 2000 and `poll.memory_ms` 5000. `quota.near_cap_points` has no effect: the quota bars use fixed 50, 80 and 95 percent.
+New defaults in `settings.json`: `close.cancel_wait_s` 35, `garden.max_parallel` 1, `posture.remind_minutes` 0 (the reminder repeats only when the stance changes), `statusline.icons` `"text"`, `on_finish.channel` true, `poll.files_ms` 2000 and `poll.memory_ms` 5000. `quota.near_cap_points` has no effect: the quota bars use fixed 50, 80 and 95 percent.
 
 ## Chair chat
 

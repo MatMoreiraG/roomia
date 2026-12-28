@@ -20,13 +20,12 @@ mod words {
     pub fn download_page() -> &'static str {
         t("updates.download_page", "Open the download page")
     }
-    pub fn build_line(version: &str, tag: &str, commit: &str, date: &str) -> String {
+    pub fn build_line(version: &str, commit: &str, date: &str) -> String {
         t(
             "updates.build_line",
-            "Version {version}, tag {tag}, commit {commit}, {date}",
+            "Version {version}, commit {commit}, {date}",
         )
         .replace("{version}", version)
-        .replace("{tag}", tag)
         .replace("{commit}", commit)
         .replace("{date}", date)
     }
@@ -107,7 +106,7 @@ pub fn update_button_tooltip(package_manager: Option<&str>) -> String {
 impl Build {
     /// The About page's build line.
     pub fn line(&self) -> String {
-        words::build_line(self.version, self.tag, self.commit, self.date)
+        words::build_line(self.version, self.commit, self.date)
     }
 }
 
@@ -336,7 +335,7 @@ mod tests {
     fn the_build_line_names_every_fact() {
         assert_eq!(
             BUILT.line(),
-            "Version 0.13.0, tag v0.13.0, commit abc1234, 2026-12-10T12:00:00+01:00"
+            "Version 0.13.0, commit abc1234, 2026-12-10T12:00:00+01:00"
         );
     }
 
