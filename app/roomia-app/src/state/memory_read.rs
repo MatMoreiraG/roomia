@@ -20,7 +20,7 @@ use roomia_core::{
         inventory, is_user_note,
         metrics::{self, ReviewRecord},
         note::Note,
-        parts,
+        parts, slug,
         stale::Staleness,
     },
 };
@@ -1038,7 +1038,7 @@ pub fn run_garden(
     }))
 }
 
-pub fn create_user_note(room_path: &Path) -> Result<String, String> {
+pub fn create_user_note(room_path: &Path, title: Option<&str>) -> Result<String, String> {
     let room = open_room(room_path)?;
     let workspace = room.workspace();
     let vault = if Vault::at(room.path(), &workspace).exists() {
@@ -1050,6 +1050,9 @@ pub fn create_user_note(room_path: &Path) -> Result<String, String> {
     fs::create_dir_all(&user_dir).map_err(|error| {
         words::could_not_create(&user_dir.display().to_string(), &error.to_string())
     })?;
+    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+        return titled_note_name(&user_dir, title);
+    }
     // The person reads the name, so it carries their clock.
     let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     for _ in 0..100 {
@@ -1061,6 +1064,33 @@ pub fn create_user_note(room_path: &Path) -> Result<String, String> {
                 let relative = format!("user/{name}");
                 return Ok(relative);
             }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(words::could_not_create(
+                    &path.display().to_string(),
+                    &error.to_string(),
+                ));
+            }
+        }
+    }
+    Err(words::no_unused_filename().into())
+}
+
+/// The file name for a note titled `title`: its slug, or `slug-2`, `slug-3`... when taken.
+fn titled_note_name(user_dir: &Path, title: &str) -> Result<String, String> {
+    // A cut can land on a joining dash.
+    let stem = slug(title);
+    let stem = stem.chars().take(100).collect::<String>();
+    let stem = stem.trim_end_matches('-');
+    for number in 1..=100 {
+        let name = if number == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}-{number}.md")
+        };
+        let path = user_dir.join(&name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(format!("user/{name}")),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(words::could_not_create(
@@ -1346,7 +1376,7 @@ mod tests {
     fn creates_and_saves_plain_user_notes_in_vault_git() {
         let temp = tempfile::tempdir().unwrap();
         let (_project, room_path) = test_room(temp.path());
-        let relative = create_user_note(&room_path).unwrap();
+        let relative = create_user_note(&room_path, None).unwrap();
         assert!(relative.starts_with("user/note-"));
         assert!(relative.ends_with(".md"));
         let room = Room::open(&room_path).unwrap();
@@ -1391,6 +1421,30 @@ mod tests {
     }
 
     #[test]
+    fn a_titled_note_gets_a_slug_name_and_a_number_when_taken() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_project, room_path) = test_room(temp.path());
+        let room = Room::open(&room_path).unwrap();
+        let root = Vault::at(&room_path, &room.workspace()).root().to_owned();
+
+        let first = create_user_note(&room_path, Some("My Note!")).unwrap();
+        assert_eq!(first, "user/my-note.md");
+        assert!(root.join(&first).is_file());
+        // The same title again takes the next number.
+        let second = create_user_note(&room_path, Some("my note")).unwrap();
+        assert_eq!(second, "user/my-note-2.md");
+        // Accents fold and unsafe characters split words.
+        let accented = create_user_note(&room_path, Some("  Café: au lait?  ")).unwrap();
+        assert_eq!(accented, "user/cafe-au-lait.md");
+        // An empty or missing title keeps the clock name.
+        for title in [Some("   "), None] {
+            let relative = create_user_note(&room_path, title).unwrap();
+            assert!(relative.starts_with("user/note-"));
+            assert!(relative.ends_with(".md"));
+        }
+    }
+
+    #[test]
     fn refuses_paths_outside_the_user_folder() {
         let temp = tempfile::tempdir().unwrap();
         let (_project, room_path) = test_room(temp.path());
@@ -1405,14 +1459,14 @@ mod tests {
         let room = Room::open(&room_path).unwrap();
         let root = Vault::at(&room_path, &room.workspace()).root().to_owned();
 
-        let empty = create_user_note(&room_path).unwrap();
+        let empty = create_user_note(&room_path, None).unwrap();
         assert_eq!(discard_empty_note(&room_path, &empty), Ok(true));
         assert!(!root.join(&empty).exists());
         // Already gone: nothing to do.
         assert_eq!(discard_empty_note(&room_path, &empty), Ok(false));
 
         // Text written to the file by another program stays.
-        let written = create_user_note(&room_path).unwrap();
+        let written = create_user_note(&room_path, None).unwrap();
         fs::write(root.join(&written), "kept").unwrap();
         assert_eq!(discard_empty_note(&room_path, &written), Ok(false));
         assert!(root.join(&written).exists());
