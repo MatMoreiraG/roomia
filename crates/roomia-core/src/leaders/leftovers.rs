@@ -166,34 +166,19 @@ pub struct ProcessDetails {
     pub cwd: Option<PathBuf>,
 }
 
-#[cfg(target_os = "linux")]
+/// Empty on Windows, as in the app before: only the job runners are told apart there.
 fn process_details(parents: &[(u32, u32)]) -> Vec<ProcessDetails> {
+    if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
+        return Vec::new();
+    }
     parents
         .iter()
         .map(|&(pid, _)| ProcessDetails {
             pid,
             command_line: roomia_platform::process::command_line(pid).unwrap_or_default(),
-            cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
+            cwd: roomia_platform::process::working_dir(pid),
         })
         .collect()
-}
-
-/// macOS gives command lines but no working folders.
-#[cfg(target_os = "macos")]
-fn process_details(parents: &[(u32, u32)]) -> Vec<ProcessDetails> {
-    parents
-        .iter()
-        .map(|&(pid, _)| ProcessDetails {
-            pid,
-            command_line: roomia_platform::process::command_line(pid).unwrap_or_default(),
-            cwd: None,
-        })
-        .collect()
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_details(_parents: &[(u32, u32)]) -> Vec<ProcessDetails> {
-    Vec::new()
 }
 
 fn job_worktree_dirs(room: &Path) -> Vec<PathBuf> {

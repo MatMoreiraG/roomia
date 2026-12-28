@@ -228,6 +228,12 @@ pub mod process {
         imp::command_line(pid)
     }
 
+    /// The working folder of `pid`; `None` when it cannot be read, and so always where there is
+    /// no `/proc`.
+    pub fn working_dir(pid: u32) -> Option<std::path::PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+
     /// Every process the platform lists (empty where it cannot list them).
     pub fn list() -> Vec<ProcInfo> {
         imp::list()
