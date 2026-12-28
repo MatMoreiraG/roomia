@@ -428,8 +428,7 @@ mod gate {
         // One draft with defects and one without.
         for seed in [0, 3] {
             let p = EventAnnouncement::new(3, seed)?;
-            let oversized = vec![b' '; MAX_OUTPUT_BYTES as usize + 1];
-            let bad: [&[u8]; 10] = [
+            let bad: [&[u8]; 9] = [
                 b"",
                 b"{",
                 b"clean",
@@ -439,7 +438,6 @@ mod gate {
                 br#"{"findings":[]}"#,
                 br#"{"verdict":"defects","findings":[]}"#,
                 br#"{"verdict":"clean","findings":[],"note":"fine"}"#,
-                &oversized,
             ];
             for bytes in bad {
                 assert_eq!(p.measure(bytes), None);
@@ -447,6 +445,11 @@ mod gate {
                 assert_eq!(failed(&b).len(), 2);
             }
             assert_eq!(failed(&deliver(&p, None)?).len(), 2);
+            // Too large to collect: the workspace is refused before any grading.
+            let oversized = vec![b' '; MAX_OUTPUT_BYTES as usize + 1];
+            assert_eq!(p.measure(&oversized), None);
+            let refused = deliver(&p, Some(&oversized)).err().unwrap();
+            assert_eq!(refused.to_string(), "oversized artifact");
         }
         Ok(())
     }
