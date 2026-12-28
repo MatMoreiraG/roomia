@@ -64,6 +64,7 @@ use crate::{
         jobs::JobsTab,
         last_crash::LastCrash,
         leader::{self, SwitchEvent, SwitchPhase, Switching},
+        line_input::LineInput,
         memory::{GraphStep, MemoryTab, MemoryView, VaultPreview},
         merge::MergeDiffs,
         quota_refresh::Refresh,
@@ -377,6 +378,10 @@ pub struct RoomiaApp {
     graph_scene: graph_scene::SceneCache,
     memory_input: MemoryInput,
     memory_cursor: usize,
+    /// The "New note" title being typed.
+    memory_title: LineInput,
+    /// Takes the keys of the new-note title field.
+    memory_title_focus: gpui::FocusHandle,
     /// The Merge queue or Switch leader dropdown that is open, if any.
     dropdown: Dropdown,
     /// The changed files of the jobs the open Merge queue list shows, per sealed head.
@@ -440,6 +445,8 @@ enum MemoryInput {
     Search,
     Finder,
     Editor,
+    /// The one-line title field "New note" asks for first.
+    Title,
 }
 
 impl RoomiaApp {
@@ -615,6 +622,8 @@ impl RoomiaApp {
             graph_scene: graph_scene::SceneCache::default(),
             memory_input: MemoryInput::None,
             memory_cursor: 0,
+            memory_title: LineInput::default(),
+            memory_title_focus: cx.focus_handle(),
             dropdown: Dropdown::default(),
             merge_diffs: MergeDiffs::default(),
             open_error: None,

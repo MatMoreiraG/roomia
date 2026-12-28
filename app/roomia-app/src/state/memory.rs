@@ -4792,11 +4792,11 @@ impl MemoryTab {
         self.set_view(MemoryView::Notes);
     }
 
-    pub fn open_new_note(&mut self, path: String) {
+    pub fn open_new_note(&mut self, path: String, text: String) {
         self.selected = Some(path.clone());
         self.editor = Some(Editor {
             path,
-            text: String::new(),
+            text,
             is_new: true,
         });
         self.error = None;
@@ -6007,11 +6007,11 @@ pub(crate) mod tests {
     #[test]
     fn closing_a_new_note_before_saving_hands_back_its_path() {
         let mut tab = MemoryTab::default();
-        tab.open_new_note("user/note-1.md".into());
+        tab.open_new_note("user/note-1.md".into(), String::new());
         assert_eq!(tab.close_editor().as_deref(), Some("user/note-1.md"));
         assert!(tab.editor.is_none());
 
-        tab.open_new_note("user/note-2.md".into());
+        tab.open_new_note("user/note-2.md".into(), String::new());
         tab.finish_save(Ok(()));
         assert_eq!(tab.close_editor(), None);
 
