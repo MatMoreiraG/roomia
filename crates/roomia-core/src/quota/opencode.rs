@@ -498,6 +498,9 @@ struct ProviderCache {
     wait_ms: Option<i64>,
     /// When a successful call last cleared a limit.
     cleared_at: Option<DateTime<Utc>>,
+    /// The provider's own words for a mark with no return time, shown in the refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     samples: Vec<CapacitySample>,
     handled: Option<Handled>,
     /// Models that are busy (a shared upstream pool or an overloaded model), with when each one is
@@ -564,8 +567,9 @@ impl ProviderStatus {
     }
 
     pub(crate) fn limit_return_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        // No credit has no reset: the provider stays out until a call succeeds.
         if out_of_balance(text) {
-            return next_day(now.with_timezone(&Local));
+            return None;
         }
         return_time(text, now.with_timezone(&Local))
             .or_else(|| daily_cap(text).then(|| next_day(now)).flatten())
@@ -649,7 +653,7 @@ impl ProviderStatus {
     }
 }
 
-/// A provider account with no credit left. It counts as a limit until the next day.
+/// A provider account with no credit left. It has no reset time; see [`record_provider_out`].
 pub(crate) fn out_of_balance(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
@@ -772,6 +776,81 @@ pub(crate) fn record_provider_limit(
     let folder = cache_folder(config);
     std::fs::create_dir_all(&folder)?;
     record_mark(&provider_path(&folder, provider), now, stated)
+}
+
+/// Marks `model`'s provider out with no return time: it stays out until a call succeeds or the
+/// user clears its `opencode-provider-NAME.json` cache file. `None` for Zen.
+pub(crate) fn record_provider_out(
+    config: &Config,
+    model: &str,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    let Some(provider) = model_provider(model) else {
+        return Ok(None);
+    };
+    let folder = cache_folder(config);
+    std::fs::create_dir_all(&folder)?;
+    record_out(&provider_path(&folder, provider), reason, now)
+}
+
+fn record_out(
+    path: &Path,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    edit_json(path, |cache: &mut ProviderCache| {
+        if cache.cleared_at.is_none_or(|at| at <= now)
+            && cache.limited_at.is_none_or(|at| at <= now)
+        {
+            cache.limited_at = Some(now);
+            cache.until = None;
+            cache.wait_ms = None;
+            cache.reason = reason.map(str::to_owned);
+        }
+        Ok(None)
+    })
+}
+
+/// The reason the provider of `model` gave when it was marked out, if it is still out.
+pub(crate) fn provider_out_reason(config: &Config, model: &str) -> Option<String> {
+    let provider = model_provider(model)?;
+    out_reason(&provider_path(&cache_folder(config), provider))
+}
+
+fn out_reason(path: &Path) -> Option<String> {
+    let cache = read_provider(path);
+    cache.until.is_none().then_some(cache.reason).flatten()
+}
+
+/// The command that clears a provider that was marked out.
+pub(crate) fn clear_command(provider: &str) -> String {
+    format!("roomia quota --clear-provider {provider}")
+}
+
+/// Clears `provider`'s limit mark, as a call that succeeded would. Returns whether it was
+/// limited. A name that is not a plain provider id changes nothing.
+pub fn clear_provider(config: &Config, provider: &str, now: DateTime<Utc>) -> Result<bool> {
+    let probe = format!("{provider}/x");
+    let Some(provider) = model_provider(&probe) else {
+        return Ok(false);
+    };
+    clear_at(&provider_path(&cache_folder(config), provider), now)
+}
+
+fn clear_at(path: &Path, now: DateTime<Utc>) -> Result<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    edit_json(path, |cache: &mut ProviderCache| {
+        let was = cache.limited_at.is_some();
+        cache.limited_at = None;
+        cache.until = None;
+        cache.wait_ms = None;
+        cache.reason = None;
+        cache.cleared_at = Some(now);
+        Ok(was)
+    })
 }
 
 /// Records how a call on `model` ended for its provider: a limit-like failure (already marked by
@@ -906,6 +985,7 @@ fn record_provider_success(
             cache.limited_at = None;
             cache.until = None;
             cache.wait_ms = None;
+            cache.reason = None;
             cache.cleared_at = Some(now);
         }
         cache.busy.remove(model);
@@ -1579,21 +1659,33 @@ mod tests {
     }
 
     #[test]
-    fn a_balance_error_makes_the_provider_unavailable_until_the_next_day() -> Result<()> {
+    fn a_balance_error_keeps_the_provider_out_until_a_call_succeeds() -> Result<()> {
         let now = at("2026-12-13T10:00:00Z");
         let error = r#"{"message":"Insufficient balance"}"#;
         assert!(ProviderStatus::limit_error(error));
-        let until = ProviderStatus::limit_return_time(error, now).unwrap();
-        let local = until.with_timezone(&Local);
-        assert_eq!(local.time(), chrono::NaiveTime::MIN);
-        assert_eq!(local.date_naive(), day(now) + chrono::Days::new(1));
+        assert_eq!(ProviderStatus::limit_return_time(error, now), None);
 
         let dir = tempfile::tempdir()?;
         let path = provider_path(dir.path(), "kenari");
-        record_limit_sample(&path, now, Some(until), None)?;
+        assert_eq!(record_out(&path, Some("no credit"), now)?, None);
+        let later = now + TimeDelta::days(30);
+        assert_eq!(
+            provider_state(&read_provider(&path), later),
+            ProviderState::Unavailable
+        );
+        assert_eq!(out_reason(&path).as_deref(), Some("no credit"));
+        // The user clears it after buying credits.
+        assert!(clear_at(&path, now + TimeDelta::hours(1))?);
+        assert_eq!(out_reason(&path), None);
+        assert_eq!(
+            provider_state(&read_provider(&path), later),
+            ProviderState::Available
+        );
+        assert!(!clear_at(&path, later)?);
+        record_out(&path, None, now + TimeDelta::days(2))?;
+        record_provider_success(&path, later, "kenari/m", 5)?;
         let cache = read_provider(&path);
-        assert_eq!(provider_state(&cache, now), ProviderState::Until(until));
-        assert_eq!(provider_state(&cache, until), ProviderState::Available);
+        assert_eq!(provider_state(&cache, later), ProviderState::Available);
         // No balance says nothing about the daily capacity.
         assert!(cache.samples.is_empty());
         Ok(())
@@ -1621,11 +1713,7 @@ mod tests {
         assert_eq!(until("at 99:99 UTC, at UTC, at é"), None);
         assert!(out_of_balance(NO_CREDITS));
         assert!(!out_of_balance(DAILY_CALLS));
-        assert_eq!(
-            until(NO_CREDITS),
-            next_day(now.with_timezone(&Local)),
-            "same as an insufficient balance"
-        );
+        assert_eq!(until(NO_CREDITS), None, "no credits: no reset at all");
     }
 
     #[test]
