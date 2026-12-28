@@ -893,6 +893,51 @@ Text.
     }
 
     #[test]
+    fn a_claim_reply_is_held_to_what_its_prompt_showed() -> Result<()> {
+        let fixture = project()?;
+        let claim = Claim {
+            id: "claim".to_owned(),
+            text: "The lock waits.".to_owned(),
+            writer: "claude2".to_owned(),
+            job: None,
+            created: "2026-12-27".to_owned(),
+            evidence: vec![fixture.vault.quote("src/lock.rs", 2, 3)?],
+        };
+        let checks = fixture.vault.check_claims(std::slice::from_ref(&claim));
+        let prompt = claim_prompt(&fixture.vault, &claim, &checks[0], "en")?;
+
+        // `src/other.rs` holds the quoted line, but the prompt of this claim did not show it.
+        let reply = "@@claim Not shown.
+@@quote src/other.rs 1-1
+|pub fn other() {}
+@@claim Mismatched.
+@@quote src/lock.rs 2-2
+|    let first = open();
+@@quote src/lock.rs 3-3
+|    wait(second);
+";
+        let found = read_claim_reply(&fixture.vault, &prompt, reply);
+
+        assert_eq!(found.claim, None);
+        let refused: Vec<(Option<usize>, &str)> = found
+            .rejected
+            .iter()
+            .map(|rejected| (rejected.line, rejected.reason.as_str()))
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                (Some(1), "lines 1 to 1 of src/other.rs were not given"),
+                (
+                    Some(4),
+                    "the quoted text is not what lines 3 to 3 of src/lock.rs hold",
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_file_with_a_secret_stays_out_of_the_prompt() -> Result<()> {
         // Made up, and joined here so that no scan of this file takes it for a real one.
         let secret = ["sk-ant", "FAKE0000FAKE"].join("-");
