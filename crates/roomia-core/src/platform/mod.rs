@@ -1486,6 +1486,17 @@ mod tests {
         hide: &[PathBuf],
         writable: Option<&[PathBuf]>,
     ) -> Result<Vec<Vec<program_folders::Rule>>> {
+        plans_in(SandboxHome::HideSecrets, cli, home, hide, writable)
+    }
+
+    /// [`plans_for`] with the sandbox home policy `mode`.
+    fn plans_in(
+        mode: SandboxHome,
+        cli: Option<&str>,
+        home: &Path,
+        hide: &[PathBuf],
+        writable: Option<&[PathBuf]>,
+    ) -> Result<Vec<Vec<program_folders::Rule>>> {
         let (room, workspace) = (home.join("room"), home.join("project"));
         let routing = room.join("routing.toml");
         let policy = SandboxPolicy {
@@ -1496,11 +1507,7 @@ mod tests {
             keyring: false,
             cli,
         };
-        let mounts = || HomeMounts {
-            home,
-            mode: SandboxHome::HideSecrets,
-            hide,
-        };
+        let mounts = || HomeMounts { home, mode, hide };
         let wrapped = match writable {
             Some(dirs) => roomwrap::sandbox_args(&room, &workspace, policy, mounts(), dirs)?,
             None => roomwrap::test_sandbox_args(&workspace, mounts())?,
@@ -1650,7 +1657,15 @@ mod tests {
             alias.clone(),
             root.join("session"),
         ];
-        let base = below(&["home/room", "home/project", "config/roomia"]);
+        // `.ssh` is in the home, and the last is a hidden path inside the workspace.
+        let base = below(&[
+            "home/room",
+            "home/project",
+            "config/roomia",
+            "home/.ssh",
+            "home/project/secret",
+        ]);
+        let (in_home, in_workspace) = (home.join(".ssh"), home.join("project/secret"));
         for dir in own
             .iter()
             .flat_map(|(_, dirs)| dirs)
@@ -1673,41 +1688,55 @@ mod tests {
                 second.display()
             ),
         )?;
-        let hide = account_dirs(&crate::route::Settings::load(&home.join("room"))?);
+        let mut hide = account_dirs(&crate::route::Settings::load(&home.join("room"))?);
+        hide.push(in_workspace.clone());
 
-        for (agent, _) in &own {
-            let state = match *agent {
-                "claude" => claude::state_dirs(&home)?,
-                "copilot" => copilot::state_dirs(&home)?,
-                "cursor" => cursor::state_dirs(&home)?,
-                "devin" => devin::state_dirs(&home)?,
-                _ => opencode::state_dirs(&home)?,
+        // A private home replaces only HOME, so it needs the same masks outside it (#292).
+        for mode in [SandboxHome::HideSecrets, SandboxHome::Private] {
+            let plans = |writable: Option<&[PathBuf]>| -> Result<_> {
+                let plans = plans_in(mode, None, &home, &hide, writable)?;
+                assert_rule(&plans, &in_workspace, "hidden", "the workspace's");
+                // The empty private HOME hides what is in it: a mount there would recreate it.
+                if mode == SandboxHome::Private {
+                    let mut targets = plans.iter().flatten().map(|(_, target)| target);
+                    assert!(targets.all(|target| !target.starts_with(&in_home)));
+                }
+                Ok(plans)
             };
-            let plans = plans(&home, &hide, Some(&state))?;
-            for (name, dirs) in &own {
-                let expected = if name == agent { "rw" } else { "hidden" };
-                for dir in dirs {
-                    assert_rule(&plans, dir, expected, agent);
+            for (agent, _) in &own {
+                let state = match *agent {
+                    "claude" => claude::state_dirs(&home)?,
+                    "copilot" => copilot::state_dirs(&home)?,
+                    "cursor" => cursor::state_dirs(&home)?,
+                    "devin" => devin::state_dirs(&home)?,
+                    _ => opencode::state_dirs(&home)?,
+                };
+                let plans = plans(Some(&state))?;
+                for (name, dirs) in &own {
+                    let expected = if name == agent { "rw" } else { "hidden" };
+                    for dir in dirs {
+                        assert_rule(&plans, dir, expected, agent);
+                    }
+                }
+                for dir in &accounts {
+                    assert_rule(&plans, dir, "hidden", agent);
                 }
             }
-            for dir in &accounts {
-                assert_rule(&plans, dir, "hidden", agent);
-            }
-        }
 
-        // An OpenCode account sees its own XDG folders, not the main login's or another account's.
-        let state = opencode::account_state(&second)?;
-        let account = plans(&home, &hide, Some(&state))?;
-        for dir in &state {
-            assert_rule(&account, dir, "rw", "opencode2");
-        }
-        let tests = plans(&home, &hide, None)?;
-        for dir in &state {
-            assert_rule(&tests, dir, "hidden", "a test command");
-        }
-        for dir in own.iter().flat_map(|(_, dirs)| dirs).chain(&accounts) {
-            assert_rule(&account, dir, "hidden", "opencode2");
-            assert_rule(&tests, dir, "hidden", "a test command");
+            // An OpenCode account sees its own XDG folders, not the main login's or another's.
+            let state = opencode::account_state(&second)?;
+            let account = plans(Some(&state))?;
+            for dir in &state {
+                assert_rule(&account, dir, "rw", "opencode2");
+            }
+            let tests = plans(None)?;
+            for dir in &state {
+                assert_rule(&tests, dir, "hidden", "a test command");
+            }
+            for dir in own.iter().flat_map(|(_, dirs)| dirs).chain(&accounts) {
+                assert_rule(&account, dir, "hidden", "opencode2");
+                assert_rule(&tests, dir, "hidden", "a test command");
+            }
         }
         Ok(())
     }
