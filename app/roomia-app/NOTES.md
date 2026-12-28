@@ -212,7 +212,10 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   The panel is a report: the outcome line (with the first line of the error), actions, review,
   changed files with their diff stat (`jobs::findings`, read-only, no receipt), tokens from
   `costs.log`, the reply's own Done and Left (`<id>.md`, first 256 KB; a reply without them
-  shows its first lines), the review verdict, then agent, model, effort, role and times. The
+  shows its first lines), the review verdict, then agent, model, effort, role and times. When
+  the job record keeps `prompt_parts` (Memory 3.6), a Prompt section lists each part's label,
+  author and byte size — metadata only, never prompt text; jobs recorded before it show none.
+  The
   full task and the quota readings start collapsed. Actions: Copy id, Open log (`<id>.log` with
   the system opener) and Cancel for running, waiting and queued jobs.
 - Details are read off the UI thread through core's `view::job_view` and kept per job id. A
