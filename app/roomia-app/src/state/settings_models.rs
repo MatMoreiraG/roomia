@@ -614,6 +614,19 @@ fn load_catalogs_with_refresh(
         .collect()
 }
 
+/// The cached catalog of one account as the Start control names it, without spawning any CLI.
+pub fn cached_catalog(account: &str) -> AccountCatalog {
+    let account = roomia_core::names::Names::load().id(account).to_owned();
+    let in_memory = coordinator()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot();
+    in_memory
+        .and_then(|mut map| map.remove(&account))
+        .unwrap_or_else(|| catalog_for_account_mode(&account, &accounts::all(), false))
+}
+
 /// Reads cached catalogs for all discovered accounts without spawning any CLI.
 pub fn cached_catalogs(
     room: Option<&Path>,

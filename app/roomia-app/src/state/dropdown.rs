@@ -14,6 +14,9 @@ pub enum TopCard {
     SwitchLeader,
     Rooms,
     VaultActions,
+    /// The model list of a Start button (by its place), and its effort list.
+    LeadModel(usize),
+    LeadEffort(usize),
     /// A filter's list on the Jobs tab.
     JobsFilter(Facet),
     Setting(SettingCard),
