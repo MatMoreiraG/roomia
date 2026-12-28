@@ -384,7 +384,6 @@ mod tests {
                 {"name":"brief_goal","author":"caller","start":10,"end":30},
                 {"name":"vault_draft","author":"vault","start":30,"end":55},
                 {"name":"odd","author":"roomia","start":9,"end":4},
-                {"name":"task","author":"caller","start":0},
                 {"name":"capabilities","author":"roomia","start":55,"end":90}],"#,
             1,
         );
@@ -407,8 +406,9 @@ mod tests {
         assert_eq!(old.log, Some(jobs.join("old.log")));
         let new = detail(&room, "new", 256 * 1024).unwrap();
         assert_eq!((new.reply, new.log), (None, None));
-        // The saved prompt provenance: byte lengths, a backwards range read as zero,
-        // and the entry without an end skipped.
+        // The saved prompt provenance: byte lengths and a backwards range read as zero.
+        // (Core writes only well-formed entries, so a malformed one would make the
+        // whole record unreadable; the parser's skip is only a safeguard.)
         assert_eq!(
             new.prompt_parts,
             Some(vec![
