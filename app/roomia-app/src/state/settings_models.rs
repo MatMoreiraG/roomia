@@ -40,6 +40,13 @@ pub mod text {
         )
     }
 
+    pub fn marks_help() -> &'static str {
+        t(
+            "settings.models.marks_help",
+            "Blocked refuses the call, Ask needs a written reason, Direct runs without one.",
+        )
+    }
+
     pub fn models_heading() -> &'static str {
         t("settings.models.models_heading", "Models")
     }

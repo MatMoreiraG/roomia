@@ -229,10 +229,19 @@ mod words {
     pub fn reset() -> &'static str {
         t("settings_window.reset", "Reset")
     }
-    pub fn room_none_selected() -> &'static str {
+    pub fn room_pick_title() -> &'static str {
+        t("settings_window.room_pick_title", "Choose a room")
+    }
+    pub fn room_pick_hint() -> &'static str {
         t(
-            "settings_window.room_none_selected",
-            "No room is selected in the main window. Select one, then click the gear again.",
+            "settings_window.room_pick_hint",
+            "Picking a room selects it in the main window too.",
+        )
+    }
+    pub fn room_pick_empty() -> &'static str {
+        t(
+            "settings_window.room_pick_empty",
+            "No rooms to pick from yet. Create one in the main window or with roomia init, then choose it here.",
         )
     }
     pub fn reading_room() -> &'static str {
@@ -401,11 +410,12 @@ impl RoomiaApp {
             settings_source: SettingsSource::new(self.settings_path.clone()),
             main: cx.entity().downgrade(),
         };
-        let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
+        let bounds = Bounds::centered(None, size(px(1024.), px(700.)), cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(520.), px(440.))),
+                is_resizable: true,
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from(words::window_title())),
                     ..Default::default()
@@ -545,7 +555,9 @@ impl SettingsWindow {
             cx.observe(&main, |settings, main, cx| {
                 settings.hidden_rooms = main.read(cx).hidden_room_labels();
                 settings.known.rooms = main.read(cx).known_room_folders();
-                if settings.view.sub == SubTab::AppAndRooms {
+                if settings.view.sub == SubTab::AppAndRooms
+                    || (settings.view.page == Page::Room && settings.room.is_none())
+                {
                     cx.notify();
                 }
             })
@@ -2112,7 +2124,6 @@ impl SettingsWindow {
         let mut text = self.row_text(
             row.field.label.into(),
             marker,
-            row.key.clone().into(),
             row.field.restart,
             row.field.help,
         );
@@ -2192,6 +2203,18 @@ impl SettingsWindow {
                     this.run_misc_action(action.clone(), false, cx);
                 }))
         });
+        let tip = wrapped_tip(
+            row.key.clone().into(),
+            self.theme.clone(),
+            self.fonts.ui.clone(),
+            360.,
+        );
+        let text = div()
+            .id(ElementId::Name(format!("settings-key-{}", row.key).into()))
+            .flex_1()
+            .min_w_0()
+            .tooltip(tip)
+            .child(text);
         let frame = self.row_frame(index, text, reset, control);
         if let Some(menu) = &row.role {
             return div()
@@ -2767,7 +2790,14 @@ impl SettingsWindow {
         } else {
             row.help
         };
-        let text = self.row_text(row.label.into(), None, key.into(), row.restart, help);
+        let text = self.row_text(row.label.into(), None, row.restart, help);
+        let tip = wrapped_tip(key.into(), self.theme.clone(), self.fonts.ui.clone(), 360.);
+        let text = div()
+            .id(ElementId::Name(format!("settings-key-{key}").into()))
+            .flex_1()
+            .min_w_0()
+            .tooltip(tip)
+            .child(text);
         let control = self.row_control(page, row, &value, cx);
         let reset = explicit.then(|| {
             let id = ElementId::NamedInteger("settings-reset".into(), index as u64);
@@ -2779,12 +2809,12 @@ impl SettingsWindow {
         self.row_frame(index, text, reset, control)
     }
 
-    /// A row's left side: the label with a marker after it, if any, then the key and the help.
+    /// A row's left side: the label with a marker after it, if any, then the help. The setting's
+    /// key stays out of the row; callers put it in the row's hover tooltip.
     fn row_text(
         &self,
         label: SharedString,
         marker: Option<gpui::Div>,
-        key: SharedString,
         restart: bool,
         help: &'static str,
     ) -> gpui::Div {
@@ -2817,13 +2847,6 @@ impl SettingsWindow {
                                 .child(words::applies_after_restart()),
                         )
                     }),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(hsla(c.faint))
-                    .font(self.fonts.mono.clone())
-                    .child(key),
             )
             .when(!help.is_empty(), |el| {
                 el.child(
@@ -2875,11 +2898,6 @@ impl SettingsWindow {
     /// The Room page: the room's file header, its profile bar and a row per setting.
     fn room_page_view(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
-        let waiting = if self.room.is_none() {
-            words::room_none_selected()
-        } else {
-            words::reading_room()
-        };
         let page = div()
             .flex_1()
             .min_h_0()
@@ -2894,9 +2912,102 @@ impl SettingsWindow {
             Some(Ok(room)) => page.child(self.room_rows(room, sub, cx)),
             // The header says why.
             Some(Err(_)) => page,
-            None => page.child(later(&theme, waiting)),
+            None if self.room.is_none() => page.child(self.room_picker(cx)),
+            None => page.child(later(&theme, words::reading_room())),
         };
         page.into_any_element()
+    }
+
+    /// The Room page with no room selected: a chooser over the main window's rooms. Picking one
+    /// selects it in the main window and reads its page here.
+    fn room_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let mut rows = div().flex().flex_col();
+        if self.known.rooms.is_empty() {
+            rows = rows.child(
+                div()
+                    .px(px(s.pad))
+                    .py(px(s.tiny))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(words::room_pick_empty()),
+            );
+        } else {
+            for (index, (folder, name)) in self.known.rooms.iter().enumerate() {
+                let folder = folder.clone();
+                let id = ElementId::NamedInteger("room-pick".into(), index as u64);
+                rows = rows.child(
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .px(px(s.pad))
+                        .py(px(s.tiny))
+                        .text_size(px(s.text_label))
+                        .cursor_pointer()
+                        .text_color(hsla(c.text))
+                        .hover(|style| style.bg(hsla(c.hover)))
+                        .child(div().child(name.clone()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick_room(&folder, cx);
+                        })),
+                );
+            }
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px(px(s.pad + s.small))
+            .py(px(s.pad))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(420.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s.small))
+                    .p(px(s.pad))
+                    .rounded(px(theme.radii.card))
+                    .border_1()
+                    .border_color(hsla(c.line_soft))
+                    .bg(hsla(c.raised))
+                    .child(
+                        div()
+                            .text_size(px(s.text_label))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.text))
+                            .child(words::room_pick_title()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.muted))
+                            .child(words::room_pick_hint()),
+                    )
+                    .child(
+                        div()
+                            .id("room-pick-rows")
+                            .max_h(px(280.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .child(rows),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Selects a room picked on the Room page: in the main window, then here.
+    fn pick_room(&mut self, folder: &str, cx: &mut Context<Self>) {
+        let room = PathBuf::from(folder);
+        if let Some(main) = self.main.upgrade() {
+            main.update(cx, |app, cx| app.select(room.clone(), cx));
+        }
+        self.show_room(Some(room), cx);
     }
 
     /// The Room page's bar: the profile and whether the room differs from it, the profile
@@ -3132,21 +3243,25 @@ impl SettingsWindow {
             Some(row) => (SharedString::from(row.label), row.help, row.restart),
             None => (SharedString::from(setting.key.clone()), "", false),
         };
-        let mut hover = match (&page.profile, &setting.profile_default) {
-            (None, _) => words::no_profile_to_compare().to_owned(),
-            (Some(name), None) => words::profile_does_not_set(name),
-            (Some(name), Some(value)) => match room_value(Some(value)) {
-                text if text.is_empty() => words::profile_empty(name),
-                text => words::profile_value(name, &text),
-            },
-        };
+        let mut hover = format!(
+            "{}\n{}",
+            setting.key,
+            match (&page.profile, &setting.profile_default) {
+                (None, _) => words::no_profile_to_compare().to_owned(),
+                (Some(name), None) => words::profile_does_not_set(name),
+                (Some(name), Some(value)) => match room_value(Some(value)) {
+                    text if text.is_empty() => words::profile_empty(name),
+                    text => words::profile_value(name, &text),
+                },
+            }
+        );
         if let Some(change) = page.last_change.get(&setting.key) {
             hover = format!("{hover}\n{}", words::last_change(change));
         }
         let key = setting.key.clone();
         let id = ElementId::NamedInteger("room-setting".into(), index as u64);
         let tip = wrapped_tip(hover.into(), theme.clone(), self.fonts.ui.clone(), 360.);
-        let text = self.row_text(label, tag, key.clone().into(), restart, help);
+        let text = self.row_text(label, tag, restart, help);
         let text = div().id(id).flex_1().min_w_0().tooltip(tip).child(text);
         let reset = (differs && page.profile.is_some()).then(|| {
             let id = ElementId::NamedInteger("room-reset".into(), index as u64);

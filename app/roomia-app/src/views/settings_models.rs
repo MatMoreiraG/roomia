@@ -234,6 +234,13 @@ impl SettingsWindow {
                     .text_color(hsla(c.muted))
                     .pb(px(s.tiny))
                     .child(text::page_help()),
+            )
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .pb(px(s.tiny))
+                    .child(text::marks_help()),
             );
 
         match &self.models_ui.catalogs {
@@ -327,8 +334,12 @@ impl SettingsWindow {
             ));
         }
 
-        // Pin mark or reservation mark, and the pin/unpin button.
-        let pin_mark = if block.pinned {
+        // Pin mark or reservation mark, and the pin/unpin button. Pins belong to a room, so with
+        // none selected there is nothing to pin to.
+        let room_open = self.room.is_some();
+        let pin_mark = if !room_open {
+            None
+        } else if block.pinned {
             Some(
                 div()
                     .pl(px(s.pad))
@@ -348,7 +359,9 @@ impl SettingsWindow {
             })
         };
 
-        let pin_button = if block.pinned {
+        let pin_button = if !room_open {
+            div().into_any_element()
+        } else if block.pinned {
             let agent = block.account.clone();
             let action = PinAction::Unpin {
                 agent: agent.clone(),
