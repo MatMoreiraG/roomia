@@ -676,6 +676,10 @@ pub struct MergePolicy {
     pub excerpt_lines: usize,
     pub land_when_dirty: LandWhenDirty,
     pub sandbox_tests: bool,
+    /// `[merge] format`: commands run in order in a job's checkout before its work is sealed
+    /// (#377); room.toml takes one command or a list. Empty runs nothing.
+    #[serde(default)]
+    pub format: Vec<String>,
     /// `[merge] skip_docs_tests`: a change of documentation only lands without tests (#359).
     /// Off, it is tested like any other change.
     #[serde(default)]
@@ -698,6 +702,14 @@ fn default_max_parallel_gates() -> usize {
     2
 }
 
+/// One command, or a list of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Commands {
+    One(String),
+    Many(Vec<String>),
+}
+
 impl Default for MergePolicy {
     fn default() -> Self {
         Self {
@@ -716,6 +728,7 @@ impl Default for MergePolicy {
             excerpt_lines: 40,
             land_when_dirty: LandWhenDirty::IfDisjoint,
             sandbox_tests: true,
+            format: Vec::new(),
             skip_docs_tests: false,
             batch: false,
             max_parallel_gates: default_max_parallel_gates(),
@@ -748,6 +761,12 @@ impl MergePolicy {
         policy.land_when_dirty =
             parsed(table, "land_when_dirty")?.unwrap_or(policy.land_when_dirty);
         policy.sandbox_tests = field(table, "sandbox_tests")?.unwrap_or(policy.sandbox_tests);
+        policy.format = match field(table, "format")? {
+            Some(Commands::One(command)) => vec![command],
+            Some(Commands::Many(commands)) => commands,
+            None => policy.format,
+        };
+        policy.format.retain(|command| !command.trim().is_empty());
         policy.skip_docs_tests = field(table, "skip_docs_tests")?.unwrap_or(policy.skip_docs_tests);
         policy.batch = field(table, "batch")?.unwrap_or(policy.batch);
         policy.max_parallel_gates =
@@ -1861,6 +1880,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
         assert_eq!(
             policy.merge,
             MergePolicy {
+                format: vec!["cargo fmt --all".to_owned()],
                 gate_test_threads: Some(2),
                 unanswered_after: Duration::from_secs(30 * 60),
                 ..MergePolicy::default()
