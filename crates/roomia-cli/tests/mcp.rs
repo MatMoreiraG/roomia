@@ -2839,7 +2839,9 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
     assert_eq!(third["input_tokens"], 120001);
     let args = fs::read_to_string(room.path().join("args"))?;
     assert!(
-        args.starts_with("--resume\nclaude-original\n--model\nfixture\n--autocompact\n110000\n")
+        args.starts_with("--resume\nclaude-original\n")
+            && args.contains("--model\nfixture\n--autocompact\n110000\n"),
+        "{args}"
     );
     assert!(room.cost_history()?[2].note.is_none());
     Ok(())
@@ -5067,7 +5069,9 @@ hold() {
     done
     return 1
 }
-case "$*" in
+# The prompt alone: the role's instructions are among the other arguments.
+for prompt do :; done
+case "$prompt" in
     *'Please revise the saved file'*)
         case "$*" in *resume*session-chair-a*) ;; *) exit 8 ;; esac
         test "$(/bin/cat saved)" = 'job change'

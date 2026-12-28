@@ -44,8 +44,8 @@ Copy the file; a missing file means defaults.
   matching accounts; stale entries simply never show.
 - `graph-filters.toml` — the app's memory-graph filter choices (`state/graph_filter.rs`).
   Booleans and name lists only.
-- `workers/` — the global worker folders (`worker_folders::global_dir`): instructions,
-  permissions, MCP servers and skills every room can use. Content may still reference paths;
+- `workers/` — the global worker folders (`worker_folders::global_dir`), one per role and any you
+  add: instructions, permissions, MCP servers and skills every room can use. Content may still reference paths;
   skim before copying. Room-local `workers/` folders live in the room folder and move only
   when the room folder is copied.
 - `plugins/<state_key>.toml` — one settings file per installed plugin origin

@@ -541,8 +541,8 @@ pub struct Config {
     pub hidden_account_dirs: Vec<PathBuf>,
     /// The job whose saved work this call's checkout starts from (`from_saved`, C13).
     pub from_saved: Option<String>,
-    /// The worker login and worker folder of a Claude or Codex call (#330). `config_dir` stays
-    /// the account the call counts for.
+    /// The worker login, the worker folder and the instructions of the call (#330, #384).
+    /// `config_dir` stays the account the call counts for.
     pub worker: Option<WorkerCall>,
 }
 
@@ -1990,7 +1990,7 @@ fn run_call(
         role.capabilities.restrict_to_read_only();
     }
     config.apply_role(adapter, &role.name, &role.capabilities)?;
-    worker_folders::bind(&mut config, adapter, room, role_policy.trusted)?;
+    worker_folders::bind(&mut config, adapter, role.role, room, role_policy.trusted)?;
     // A `from_saved` job without saved work is refused before the call waits for a chair:
     // waiting cannot give it saved work, and every chair may be held by finished jobs.
     if let Some(parent) = config.from_saved.as_deref() {
@@ -2447,6 +2447,21 @@ fn run_call(
                 "roomia",
             );
         }
+    }
+    // A round that resumes the job's own session has them in that session already.
+    if !((resolving || revising) && session.resume.is_some())
+        && let Some(text) = worker_folders::prompt_text(adapter, &config)?
+    {
+        let start = prompt.len();
+        prompt.to_mut().push_str("\n\n");
+        prompt.to_mut().push_str(&text);
+        record_prompt_append(
+            &mut prompt_parts,
+            start,
+            &prompt,
+            "role_instructions",
+            "roomia",
+        );
     }
     let report_requested = report.is_some();
     if let Some(form) = report {
@@ -3059,7 +3074,7 @@ fn fix_call(
         config.args.clear();
     }
     config.apply_role(adapter, &role.name, &role.capabilities)?;
-    worker_folders::bind(&mut config, adapter, room, role.trusted)?;
+    worker_folders::bind(&mut config, adapter, role.role, room, role.trusted)?;
     worker_folders::prepare(&mut config, adapter, &worktree.path, role.trusted)?;
     let agent = config.agent(adapter);
     // Shared: the fix rounds of other jobs resume other sessions and run side by side, while a

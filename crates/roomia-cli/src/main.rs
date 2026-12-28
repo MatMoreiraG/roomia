@@ -377,7 +377,7 @@ enum Action {
         from_saved: Option<String>,
         /// Worker folder a Claude or Codex agent runs with (instructions, permissions, MCP
         /// servers, skills): .roomia/workers/NAME, else workers/NAME in roomia's config folder.
-        /// Without it the call uses `default`.
+        /// Without it the call uses the folder of its role, else `default`.
         #[arg(long, value_name = "NAME")]
         worker: Option<String>,
         /// Hours the leader expects its session to go on; kept with the job.
@@ -1467,6 +1467,12 @@ enum WorkerAction {
     },
     /// List the Claude and Codex accounts and whether this login is signed in.
     Logins,
+    /// Go back to the built-in instructions of a role. The global worker folder keeps its other
+    /// files, and the text this replaces stays beside it as instructions.old.md.
+    Reset {
+        /// intern, junior, senior or default.
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2724,6 +2730,13 @@ fn run(
             action: Some(WorkerAction::Logins),
             ..
         } => account::worker_logins()?,
+        Action::Worker {
+            action: Some(WorkerAction::Reset { name }),
+            ..
+        } => {
+            human_command()?;
+            account::worker_reset(&name)?;
+        }
         Action::Worker {
             action: None,
             once,
@@ -4314,6 +4327,9 @@ fn call_command(
             if let Some(note) = result[key].as_str() {
                 eprintln!("{note}");
             }
+        }
+        if let Some(instructions) = result["worker"]["instructions"].as_str() {
+            eprintln!("Instructions: {instructions}");
         }
         if let Some(note) = result["worker"]["note"].as_str() {
             eprintln!("{note}");
