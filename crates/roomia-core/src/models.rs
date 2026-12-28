@@ -215,8 +215,8 @@ pub fn fit_effort<'a, T: AsRef<str>>(current: Option<&str>, valid: &'a [T]) -> O
 }
 
 const CLAUDE: [&str; 4] = [
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-haiku-5-5",
     "claude-fable-5-2",
 ];
@@ -1322,13 +1322,13 @@ mod tests {
         assert_eq!(
             ids(&models),
             [
-                "claude-opus-5-5",
-                "claude-sonnet-5-5",
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
                 "claude-haiku-5-5",
                 "claude-fable-5-2"
             ]
         );
-        assert_eq!(models[0].label, "Opus 5.5");
+        assert_eq!(models[0].label, "Opus 5.6");
         assert_eq!(models[0].tier, Some(ModelTier::Opus));
         assert_eq!(models[3].free, Some(false));
         assert_eq!(models[3].tier, None);
@@ -1473,6 +1473,8 @@ mod tests {
             // claude
             ("claude-opus-5-5", "Opus 5.5"),
             ("claude-sonnet-5-5", "Sonnet 5.5"),
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-sonnet-5-6", "Sonnet 5.6"),
             ("claude-haiku-5-5", "Haiku 5.5"),
             ("claude-fable-5-2", "Fable 5.2"),
             ("claude-opus-5-5[1m]", "Opus 5.5 [1m]"),
