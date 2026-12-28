@@ -38,6 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::graph_lens::Lens;
 use super::graph_map::{BiomeMap, OCEAN};
 
 pub type Vec2 = [f32; 2];
@@ -1468,11 +1469,13 @@ impl Camera {
             + ((center[1] - self.center[1]) * self.zoom).abs()
     }
 
-    /// The centre and zoom that show every point with a margin of `margin` screen pixels.
+    /// The centre and zoom that show every point, seen through `lens`, with a margin of
+    /// `margin` screen pixels.
     pub fn fit_for<'a>(
         &self,
         points: impl IntoIterator<Item = &'a Vec2>,
         margin: f32,
+        lens: Lens,
     ) -> Option<(Vec2, f32)> {
         let mut min = [f32::MAX; 2];
         let mut max = [f32::MIN; 2];
@@ -1488,9 +1491,15 @@ impl Camera {
         }
         let width = (max[0] - min[0]).max(1.0);
         let height = (max[1] - min[1]).max(1.0);
+        // The lens pushes points outwards, so the room is measured before it: the points it
+        // sends to the margin on each axis through the middle, where it stretches the most.
+        let half = [self.viewport[0] * 0.5, self.viewport[1] * 0.5];
+        let edge = [(half[0] - margin).max(0.0), (half[1] - margin).max(0.0)];
+        let right = lens.inverse(self.viewport, [half[0] + edge[0], half[1]]);
+        let bottom = lens.inverse(self.viewport, [half[0], half[1] + edge[1]]);
         let room = [
-            (self.viewport[0] - 2.0 * margin).max(1.0),
-            (self.viewport[1] - 2.0 * margin).max(1.0),
+            (2.0 * (right[0] - half[0])).max(1.0),
+            (2.0 * (bottom[1] - half[1])).max(1.0),
         ];
         let zoom = (room[0] / width).min(room[1] / height).clamp(MIN_ZOOM, 2.0);
         Some(([(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5], zoom))
@@ -2197,7 +2206,7 @@ mod tests {
             ..Camera::default()
         };
         let points = [[-500.0, 0.0], [500.0, 100.0], [0.0, -200.0]];
-        let fit = camera.fit_for(&points, 20.0);
+        let fit = camera.fit_for(&points, 20.0, Lens::OFF);
         for _ in 0..240 {
             camera.tick(1.0 / 60.0, fit);
         }
