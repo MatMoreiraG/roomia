@@ -993,8 +993,6 @@ pub fn quotas(
     Ok(groups)
 }
 
-/// Refreshes the OpenCode catalog for each selected account. With `settings`, agents the room
-/// does not list are skipped; `None` is for an account the user named.
 /// Clears `provider`'s limit mark on each OpenCode account among `instances` (once per quota
 /// key). Returns the number of accounts where the provider was limited.
 pub fn clear_opencode_provider(instances: &[Instance], provider: &str) -> usize {
@@ -1013,6 +1011,8 @@ pub fn clear_opencode_provider(instances: &[Instance], provider: &str) -> usize 
     cleared
 }
 
+/// Refreshes the OpenCode catalog for each selected account. With `settings`, agents the room
+/// does not list are skipped; `None` is for an account the user named.
 pub fn learn_opencode_providers(settings: Option<&Settings>, instances: &[Instance]) {
     let mut seen = Vec::new();
     for instance in instances {
