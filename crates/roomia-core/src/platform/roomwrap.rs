@@ -1149,10 +1149,12 @@ mod roomwrap_tests {
         false
     }
 
-    /// `cmd.exe` running `body` as a batch file written to `dir`, which the sandbox can read.
-    /// PowerShell finds none of its own commands inside the sandbox.
+    /// `cmd.exe` running `body` as a batch file written to `dir`, which the sandbox can read,
+    /// with `args` (no spaces) after it: roomwrap takes `cmd /c` with one argument. Written
+    /// before the sandbox is set up, so the sandbox's grants cover it. PowerShell finds none of
+    /// its own commands inside the sandbox.
     #[cfg(windows)]
-    fn batch(dir: &Path, body: &str) -> Result<Command> {
+    fn batch(dir: &Path, body: &str, args: &[&Path]) -> Result<Command> {
         let file = dir.join("steps.cmd");
         fs::write(
             &file,
@@ -1160,7 +1162,12 @@ mod roomwrap_tests {
         )?;
         let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let mut cmd = Command::new(Path::new(&system).join(r"System32\cmd.exe"));
-        cmd.args(["/d", "/c"]).arg(file);
+        let mut line = file.into_os_string();
+        for arg in args {
+            line.push(" ");
+            line.push(arg);
+        }
+        cmd.args(["/d".as_ref(), "/c".as_ref(), line.as_os_str()]);
         Ok(cmd)
     }
 
@@ -1178,14 +1185,6 @@ mod roomwrap_tests {
         fs::write(home.join(".ssh").join("id_ed25519"), "secret-key")?;
         fs::write(home.join("notes.txt"), "host notes")?;
 
-        let wrap = prepare_test_sandbox(
-            &checkout,
-            HomeMounts {
-                home: &home,
-                mode: SandboxHome::HideSecrets,
-                hide: &[],
-            },
-        )?;
         let script = format!(
             "for /f \"usebackq delims=\" %%l in (\"{notes}\") do echo notes=%%l
 (echo changed>\"{notes}\") 2>nul && echo home-write=yes || echo home-write=no
@@ -1196,8 +1195,17 @@ exit /b 0",
             notes = home.join("notes.txt").display(),
             key = home.join(".ssh").join("id_ed25519").display(),
         );
-        let mut cmd = batch(&home, &script)?;
+        let mut cmd = batch(&home, &script, &[])?;
         cmd.current_dir(&checkout);
+        let wrap = prepare_test_sandbox(
+            &checkout,
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: &[],
+            },
+        )?;
+
         let output = wrap(cmd).output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1233,9 +1241,7 @@ echo done
 exit /b 0"#;
             let dir = board.parent().expect("the board's folder").join("steps");
             fs::create_dir_all(&dir).expect("a folder for the steps");
-            let mut cmd = batch(&dir, script).expect("the steps' file");
-            cmd.arg(board);
-            cmd
+            batch(&dir, script, &[board]).expect("the steps' file")
         }
         #[cfg(not(windows))]
         {
