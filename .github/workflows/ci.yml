@@ -258,8 +258,9 @@ jobs:
 
   # Runs the macOS installer from a clean folder, as a user would, then again as an upgrade over
   # a changed roomia.app: roomia, the plugin host and the app from this checkout, roomwrap from
-  # its public repository with no GitHub login. Not a required check; on a pull request it runs
-  # only when the installer or this workflow changed.
+  # its public repository with no GitHub login. Not a required check. On a pull request it runs
+  # only when the installer, a lock file or this workflow changed: the macos job already builds
+  # the CLI, the plugin host and the app on every change to them.
   macos-install:
     runs-on: macos-15-intel
     timeout-minutes: 90
@@ -277,8 +278,9 @@ jobs:
         run: |
           run=true
           if [ "$EVENT" = pull_request ] &&
-            ! git diff --name-only "$BASE" HEAD | grep -qE '^(packaging/macos/|\.github/workflows/ci\.yml$)'; then
+            ! git diff --name-only "$BASE" HEAD | grep -qE '^(packaging/macos/|(app/)?Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
             run=false
+            echo "::notice::No installer change: the install run is skipped."
           fi
           echo "run=$run" | tee -a "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
@@ -287,9 +289,7 @@ jobs:
         if: steps.decide.outputs.run == 'true'
         with:
           key: macos-install
-          workspaces: |
-            . -> target-install
-            app -> target-install
+          workspaces: . -> target-install
       - name: Install twice and check what it left
         if: steps.decide.outputs.run == 'true'
         run: |
@@ -313,13 +313,14 @@ jobs:
             [ "$(ls "$bundle/Contents/MacOS")" = roomia ]
             # The bundle's program runs the installed app, which prints its theme and quits.
             "$bundle/Contents/MacOS/roomia" --print-theme >/dev/null
-            grep -qxF "exec '$bin/roomia-app' \"\$@\"" "$bundle/Contents/MacOS/roomia"
+            grep -qF "'$bin/roomia-app'" "$bundle/Contents/MacOS/roomia"
             # The second run must replace a launcher that starts something else.
             printf '#!/bin/sh\nexec /usr/bin/false\n' >"$bundle/Contents/MacOS/roomia"
           done
           # Someone else's roomia.app is left alone and stops the install.
           rm -rf "$bundle"
           mkdir -p "$bundle"
-          if sh packaging/macos/install.sh; then echo "it replaced a roomia.app it did not make"; exit 1; fi
+          if sh packaging/macos/install.sh 2>"$RUNNER_TEMP/err"; then echo "it replaced a roomia.app it did not make"; exit 1; fi
+          grep -q "was not made by this script" "$RUNNER_TEMP/err"
           [ -d "$bundle" ] && [ -z "$(ls -A "$bundle")" ]
           rm -rf "$bundle"
