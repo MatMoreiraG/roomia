@@ -990,7 +990,10 @@ enum VaultAction {
         /// Language of the pages instead of the app's language setting.
         #[arg(long)]
         language: Option<String>,
-        /// Stop after the running call once a line or the end arrives on standard input.
+        /// Maximum simultaneous writer calls (1 to 8).
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=8), conflicts_with = "auto")]
+        parallel: u8,
+        /// Stop after the running calls once a line or the end arrives on standard input.
         #[arg(long = "stop-on-stdin", hide = true)]
         stop_on_stdin: bool,
         /// Refresh the parts queued by landed jobs, using `[vault] wiki_agent` (or the default
@@ -4005,6 +4008,7 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             model,
             language,
             stop_on_stdin,
+            parallel,
             auto,
         } => {
             if auto {
@@ -4018,6 +4022,7 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
                     language.as_deref(),
                     apply,
                     stop_on_stdin,
+                    parallel,
                 )?;
             }
         }

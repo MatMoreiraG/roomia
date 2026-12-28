@@ -1,4 +1,4 @@
-//! An explain run: the planned calls of the chosen parts, made one after another. Each reply is
+//! An explain run: the planned calls of the chosen parts, filed in plan order. Each reply is
 //! read and logged, its claims filed, and at the end the pages are written. The run log lets a
 //! stopped or failed run go on later without asking again about what was answered. The caller
 //! makes the model calls.
@@ -8,6 +8,8 @@ use std::{
     fs::{self, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -79,14 +81,22 @@ pub enum Progress<'a> {
     /// How many calls there are to make, before the first.
     Calls(usize),
     /// A file that goes into no prompt.
-    LeftOut { file: &'a str, reason: String },
+    LeftOut {
+        number: Option<usize>,
+        file: &'a str,
+        reason: String,
+    },
     /// Call `number` of `total`, 1-based, is about to be sent.
     Calling {
         number: usize,
         total: usize,
         files: usize,
     },
+    Failed {
+        number: usize,
+    },
     Answered {
+        number: usize,
         notes: usize,
         claims: usize,
         rejected: &'a [Rejected],
@@ -112,6 +122,53 @@ pub struct Explained {
     /// The review input prepared for a strong reviewer: every claim that needs a look and a
     /// bounded sample of the current ones, citations already checked by code.
     pub review: Option<ReviewPacket>,
+}
+
+enum Writers<'a> {
+    Serial(&'a mut dyn FnMut(&str) -> Result<Answer>),
+    Parallel(usize, &'a (dyn Fn(&str) -> Result<Answer> + Sync)),
+}
+
+enum PendingAnswer<'scope> {
+    Ready(Result<Answer>),
+    Running(thread::ScopedJoinHandle<'scope, Result<Answer>>),
+}
+
+impl Writers<'_> {
+    fn start<'scope, 'env: 'scope>(
+        &mut self,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        source: String,
+        failed: &'scope AtomicBool,
+    ) -> PendingAnswer<'scope>
+    where
+        Self: 'scope,
+    {
+        match self {
+            Self::Serial(ask) => PendingAnswer::Ready(ask(&source)),
+            Self::Parallel(_, ask) => {
+                let ask = *ask;
+                PendingAnswer::Running(scope.spawn(move || {
+                    let result = ask(&source);
+                    if result.is_err() {
+                        failed.store(true, Ordering::Release);
+                    }
+                    result
+                }))
+            }
+        }
+    }
+}
+
+impl PendingAnswer<'_> {
+    fn finish(self) -> Result<Answer> {
+        match self {
+            Self::Ready(answer) => answer,
+            Self::Running(handle) => handle
+                .join()
+                .unwrap_or_else(|_| bail!("writer thread panicked")),
+        }
+    }
 }
 
 impl Vault {
@@ -150,7 +207,7 @@ impl Vault {
         &self,
         planned: &ExplainPlan,
         language: &str,
-        ask: impl FnMut(&str) -> Result<Answer>,
+        mut ask: impl FnMut(&str) -> Result<Answer>,
         stop: impl Fn() -> bool,
         progress: impl FnMut(Progress<'_>),
     ) -> Result<Explained> {
@@ -160,7 +217,34 @@ impl Vault {
             planned,
             &BTreeSet::new(),
             language,
-            ask,
+            Writers::Serial(&mut ask),
+            stop,
+            progress,
+            lock,
+        )
+    }
+
+    /// As [`Self::run_explain`], with up to eight independent writer calls at once.
+    pub fn run_explain_parallel(
+        &self,
+        planned: &ExplainPlan,
+        language: &str,
+        parallel: usize,
+        ask: impl Fn(&str) -> Result<Answer> + Sync,
+        stop: impl Fn() -> bool,
+        progress: impl FnMut(Progress<'_>),
+    ) -> Result<Explained> {
+        ensure!((1..=8).contains(&parallel), "parallel must be 1 to 8");
+        if parallel == 1 {
+            return self.run_explain(planned, language, ask, stop, progress);
+        }
+        self.ensure_explainable()?;
+        let lock = lock_run(&planned.room)?;
+        self.run_explain_locked(
+            planned,
+            &BTreeSet::new(),
+            language,
+            Writers::Parallel(parallel, &ask),
             stop,
             progress,
             lock,
@@ -173,7 +257,7 @@ impl Vault {
         planned: &ExplainPlan,
         changed_files: &BTreeSet<String>,
         language: &str,
-        mut ask: impl FnMut(&str) -> Result<Answer>,
+        mut writers: Writers<'_>,
         stop: impl Fn() -> bool,
         mut progress: impl FnMut(Progress<'_>),
         _lock: UnlockOnDrop,
@@ -190,59 +274,97 @@ impl Vault {
         let total = calls.len();
         out.left = total;
         progress(Progress::Calls(total));
-        for (number, call) in (1..).zip(&calls) {
-            if stop() || !self.wiki() {
-                out.stopped = true;
-                break;
-            }
-            let prompt = explain_reply::writer_prompt(self, &planned.project, call, language)?;
-            for skipped in &prompt.skipped {
-                progress(Progress::LeftOut {
-                    file: &skipped.file,
-                    reason: skipped.reason.to_string(),
-                });
-            }
-            let entry = log.start(&prompt, Utc::now(), self.project_head().as_deref())?;
-            let Some(source) = prompt.text.as_deref() else {
-                log.finish(entry, Vec::new())?;
-                out.left -= 1;
-                continue;
-            };
-            let files: BTreeSet<&str> = prompt
-                .ranges
-                .iter()
-                .map(|range| range.file.as_str())
-                .collect();
-            progress(Progress::Calling {
-                number,
-                total,
-                files: files.len(),
-            });
-            out.made += 1;
-            let answer = match ask(source) {
-                Ok(answer) => answer,
-                Err(error) => {
-                    out.failed = Some(format!("{error:#}"));
-                    break;
+        let width = match writers {
+            Writers::Serial(_) => 1,
+            Writers::Parallel(width, _) => width,
+        };
+        let failed = AtomicBool::new(false);
+        for (batch, chunk) in calls.chunks(width).enumerate() {
+            // Join in plan order. Never refill a slot before checking every reply in
+            // this batch, including replies that parsed to no notes.
+            thread::scope(|scope| -> Result<()> {
+                let mut pending = Vec::new();
+                for (offset, call) in chunk.iter().enumerate() {
+                    let number = batch * width + offset + 1;
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if stop() || !self.wiki() {
+                        out.stopped = true;
+                        break;
+                    }
+                    let mut prompt =
+                        explain_reply::writer_prompt(self, &planned.project, call, language)?;
+                    for skipped in &prompt.skipped {
+                        progress(Progress::LeftOut {
+                            number: Some(number),
+                            file: &skipped.file,
+                            reason: skipped.reason.to_string(),
+                        });
+                    }
+                    let entry = log.start(&prompt, Utc::now(), self.project_head().as_deref())?;
+                    let Some(source) = prompt.text.take() else {
+                        log.finish(entry, Vec::new())?;
+                        out.left -= 1;
+                        continue;
+                    };
+                    let files: BTreeSet<&str> = prompt
+                        .ranges
+                        .iter()
+                        .map(|range| range.file.as_str())
+                        .collect();
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if width > 1 && (stop() || !self.wiki()) {
+                        out.stopped = true;
+                        break;
+                    }
+                    progress(Progress::Calling {
+                        number,
+                        total,
+                        files: files.len(),
+                    });
+                    out.made += 1;
+                    let work = writers.start(scope, source, &failed);
+                    pending.push((number, entry, prompt, work));
                 }
-            };
-            let reply = explain_reply::read_reply(self, &prompt, &answer.text);
-            progress(Progress::Answered {
-                notes: reply.notes.len(),
-                claims: reply.notes.iter().map(|note| note.claims.len()).sum(),
-                rejected: &reply.rejected,
-            });
-            let unreadable = reply.notes.is_empty();
-            log.sign(entry, &answer.writer, &answer.job)?;
-            log.finish(entry, reply.notes)?;
-            out.claims += self.file_logged_claims(&log)?;
-            if unreadable {
-                // The next replies would likely be paid for and lost the same way.
-                let writer = answer.writer;
-                out.failed = Some(format!("the reply of {writer} had no readable note"));
+                for (number, entry, prompt, work) in pending {
+                    let answer = match work.finish() {
+                        Ok(answer) => answer,
+                        Err(error) => {
+                            progress(Progress::Failed { number });
+                            out.failed.get_or_insert_with(|| format!("{error:#}"));
+                            continue;
+                        }
+                    };
+                    let reply = explain_reply::read_reply(self, &prompt, &answer.text);
+                    progress(Progress::Answered {
+                        number,
+                        notes: reply.notes.len(),
+                        claims: reply.notes.iter().map(|note| note.claims.len()).sum(),
+                        rejected: &reply.rejected,
+                    });
+                    let unreadable = reply.notes.is_empty();
+                    log.sign(entry, &answer.writer, &answer.job)?;
+                    log.finish(entry, reply.notes)?;
+                    out.claims += self.file_logged_claims(&log)?;
+                    if unreadable {
+                        // The next replies would likely be paid for and lost the same way.
+                        let writer = answer.writer;
+                        progress(Progress::Failed { number });
+                        out.failed.get_or_insert_with(|| {
+                            format!("the reply of {writer} had no readable note")
+                        });
+                        continue;
+                    }
+                    out.left -= 1;
+                }
+                Ok(())
+            })?;
+            if out.stopped || out.failed.is_some() {
                 break;
             }
-            out.left -= 1;
         }
         let noted = log
             .entries()
@@ -251,7 +373,11 @@ impl Vault {
         if noted && self.wiki() {
             let records = planned.room.join(parts::RECORDS_FILE);
             let written = self.write_pages(&planned.project, &log, &records, language)?;
-            log.forget(&written.settled)?;
+            // An interrupted multi-part run may already have finished whole parts.
+            // Keep those answers too until the run can finish.
+            if !out.stopped && out.failed.is_none() {
+                log.forget(&written.settled)?;
+            }
             out.pages = written.pages.len();
             out.kept = written.kept;
         }
@@ -424,8 +550,15 @@ impl Vault {
             chosen: explain::plan(chosen),
         };
         let pending: BTreeSet<String> = changed_files.difference(&handled).cloned().collect();
-        let done =
-            self.run_explain_locked(&planned, &pending, language, ask, stop, progress, lock)?;
+        let done = self.run_explain_locked(
+            &planned,
+            &pending,
+            language,
+            Writers::Serial(&mut ask),
+            stop,
+            progress,
+            lock,
+        )?;
         out.made += done.made;
         out.left += done.left;
         out.claims += done.claims;
@@ -495,6 +628,7 @@ impl Vault {
             let Some(text) = prompt.text.clone() else {
                 for skipped in &prompt.skipped {
                     progress(Progress::LeftOut {
+                        number: None,
                         file: &skipped.file,
                         reason: skipped.reason.to_string(),
                     });
@@ -541,6 +675,7 @@ impl Vault {
             let reply = explain_reply::read_claim_reply(self, prompt, &answer.text);
             let taken = reply.claim.is_some();
             progress(Progress::Answered {
+                number,
                 notes: 0,
                 claims: usize::from(taken),
                 rejected: &reply.rejected,
@@ -713,7 +848,12 @@ fn load_pending_wiki(path: &Path) -> PendingWiki {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, fs};
+    use std::{
+        cell::Cell,
+        fs,
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
 
     use tempfile::TempDir;
 
@@ -809,6 +949,147 @@ mod tests {
             writer: "fake".to_owned(),
             job: "j0001".to_owned(),
         })
+    }
+
+    // Force one file per call without relying on the planner's packing limits.
+    fn separate_files(fixture: &Fixture) -> Result<ExplainPlan> {
+        let mut plan = fixture.plan(&["one", "two"])?;
+        plan.chosen.calls = plan
+            .chosen
+            .calls
+            .into_iter()
+            .flat_map(|call| call.ranges)
+            .map(|range| Call {
+                bytes: range.bytes,
+                ranges: vec![range],
+            })
+            .collect();
+        assert_eq!(plan.chosen.calls.len(), 4);
+        Ok(plan)
+    }
+
+    fn both_crates(prompt: &str) -> Result<Answer> {
+        let mut answer = fake(prompt)?;
+        for file in ["two/Cargo.toml", "two/src/lib.rs"] {
+            if prompt.contains(&format!("### {file},")) {
+                answer.text = format!("@@note {file}\nSecond.\n@@end\n");
+            }
+        }
+        Ok(answer)
+    }
+
+    #[test]
+    fn overlapping_writers_file_the_same_answers_as_serial() -> Result<()> {
+        let serial = Fixture::new()?;
+        let expected = serial.vault.run_explain(
+            &separate_files(&serial)?,
+            "en",
+            both_crates,
+            || false,
+            |_| {},
+        )?;
+        let fixture = Fixture::new()?;
+        let planned = separate_files(&fixture)?;
+        let (send, receive) = mpsc::channel();
+        let receive = Mutex::new(receive);
+        let mut answered = Vec::new();
+        let done = fixture.vault.run_explain_parallel(
+            &planned,
+            "en",
+            2,
+            |prompt| {
+                if prompt.contains("### one/Cargo.toml,") {
+                    receive
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))?;
+                } else if prompt.contains("### one/src/lib.rs,") {
+                    send.send(())?;
+                }
+                both_crates(prompt)
+            },
+            || false,
+            |step| {
+                if let Progress::Answered { number, .. } = step {
+                    answered.push(number);
+                }
+            },
+        )?;
+        assert_eq!(answered, [1, 2, 3, 4]);
+        assert_eq!(done, expected);
+        for call in &planned.chosen.calls {
+            let page = format!("wiki/files/{}.md", call.ranges[0].file);
+            assert_eq!(
+                fs::read(fixture.vault.root.join(&page))?,
+                fs::read(serial.vault.root.join(page))?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failure_drains_the_other_writer_then_resumes() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let planned = separate_files(&fixture)?;
+        let (send, receive) = mpsc::channel();
+        let receive = Mutex::new(receive);
+        let done = fixture.vault.run_explain_parallel(
+            &planned,
+            "en",
+            2,
+            |prompt| {
+                if prompt.contains("### one/Cargo.toml,") {
+                    receive
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))?;
+                    bail!("no quota");
+                }
+                send.send(())?;
+                both_crates(prompt)
+            },
+            || false,
+            |_| {},
+        )?;
+        assert_eq!(done.failed.as_deref(), Some("no quota"));
+        assert_eq!((done.made, done.left, done.claims), (2, 3, 1));
+        assert_eq!(planned.remaining()?.len(), 3);
+        let resumed =
+            fixture
+                .vault
+                .run_explain_parallel(&planned, "en", 2, both_crates, || false, |_| {})?;
+        assert_eq!((resumed.made, resumed.left, resumed.claims), (3, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn stop_drains_the_batch_and_resume_skips_a_finished_part() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let planned = separate_files(&fixture)?;
+        let stop = AtomicBool::new(false);
+        let done = fixture.vault.run_explain_parallel(
+            &planned,
+            "en",
+            2,
+            |prompt| {
+                if prompt.contains("### one/src/lib.rs,") {
+                    stop.store(true, Ordering::Release);
+                }
+                both_crates(prompt)
+            },
+            || stop.load(Ordering::Acquire),
+            |_| {},
+        )?;
+        assert!(done.stopped);
+        assert_eq!((done.made, done.left, done.claims), (2, 2, 1));
+        assert_eq!(fixture.states()?, [State::UpToDate, State::NeverDone]);
+        let resumed =
+            fixture
+                .vault
+                .run_explain_parallel(&planned, "en", 2, both_crates, || false, |_| {})?;
+        assert_eq!((resumed.made, resumed.left), (2, 0));
+        assert_eq!(fixture.states()?, [State::UpToDate, State::UpToDate]);
+        Ok(())
     }
 
     #[test]
