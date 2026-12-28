@@ -23,7 +23,7 @@ use roomia_core::{
 };
 
 use super::{
-    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener},
+    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener, nothing_to_save},
     merge::Diff,
 };
 
@@ -200,6 +200,7 @@ pub fn detail(path: &Path, id: &str, reply_bytes: u64) -> Result<JobDetail, Stri
         reply_cut,
         log,
         prompt_parts,
+        nothing_to_save: std::fs::read(file("json")?).is_ok_and(|record| nothing_to_save(&record)),
     })
 }
 

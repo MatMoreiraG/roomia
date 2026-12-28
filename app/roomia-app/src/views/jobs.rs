@@ -29,8 +29,8 @@ use crate::state::{
     jobs::{
         DiffLoad, Dot, Facet, Fold, JobDetail, LineKind, Loaded, Marks, Stage, TagKind,
         against_estimate, cancellable, deviation_summary, done_and_left, duration, gardener_label,
-        local_time, no_diff_reason, outcome_line, prompt_part_line, quota_line, result_label,
-        short_time, verdict_line,
+        kept_checkout, local_time, no_diff_reason, outcome_line, prompt_part_line, quota_line,
+        result_label, short_time, technical, verdict_line,
     },
     line_input::{self, LineInput, Outcome},
     merge::{Diff, MergeEntry, QueueState, kind_color},
@@ -767,7 +767,17 @@ impl RoomiaApp {
                             .map(display_name)
                             .unwrap_or_default(),
                         s.jobs_model_width,
-                    ));
+                    ))
+                    .children(row.cause.clone().map(|cause| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(hsla(c.bad))
+                            .child(cause)
+                    }));
                 // The outer padding is the space between rows: all rows have one height.
                 div()
                     .h(px(s.row_height * 2.0 + s.pad))
@@ -1072,8 +1082,22 @@ impl RoomiaApp {
         } else {
             Dot::of(status).color(&theme)
         };
-        // The outcome line has the first line of the error; a longer one is also shown whole.
-        let long_error = error.filter(|error| error.trim().lines().count() > 1);
+        // The outcome line has the cause in one line; the whole error is folded under it.
+        let saved_note = error
+            .as_deref()
+            .filter(|error| kept_checkout(error))
+            .map(|_| {
+                if detail.nothing_to_save {
+                    text::nothing_to_save()
+                } else {
+                    text::work_kept()
+                }
+            });
+        let details = error
+            .as_deref()
+            .map(|error| technical(error, detail.nothing_to_save))
+            .filter(|whole| !outcome.ends_with(whole.as_str()));
+        let details_open = self.jobs.expanded(Fold::Error);
 
         let (done, left) = detail
             .reply
@@ -1124,6 +1148,23 @@ impl RoomiaApp {
                     .text_color(hsla(outcome_color))
                     .child(outcome),
             )
+            .when_some(saved_note, |el, saved| el.child(note(&theme, saved)))
+            .when_some(details, |el, details| {
+                el.child(fold_head(
+                    "job-fold-error",
+                    text::section_details(),
+                    Fold::Error,
+                    details_open,
+                    cx,
+                ))
+                .when(details_open, |el| {
+                    el.child(
+                        text(details)
+                            .text_color(hsla(c.muted))
+                            .font(self.fonts.mono.clone()),
+                    )
+                })
+            })
             .child(actions)
             .when_some(review, |el, review| {
                 el.child(section(text::section_review()))
@@ -1168,10 +1209,6 @@ impl RoomiaApp {
             .when_some(detail.report.verdict.as_ref(), |el, verdict| {
                 el.child(section(text::section_verdict()))
                     .child(text(verdict_line(verdict)))
-            })
-            .when_some(long_error, |el, error| {
-                el.child(section(text::section_error()))
-                    .child(text(error).text_color(hsla(c.bad)))
             })
             .when_some(deviation_summary(job), |el, (heading, lines)| {
                 el.child(
@@ -1921,8 +1958,22 @@ mod text {
         t("jobs.section.changes", "Changes")
     }
 
-    pub fn section_error() -> &'static str {
-        t("jobs.section.error", "Error")
+    pub fn section_details() -> &'static str {
+        t("jobs.section.details", "Details")
+    }
+
+    pub fn nothing_to_save() -> &'static str {
+        t(
+            "jobs.nothing_to_save",
+            "The job changed no files, so there is nothing to save.",
+        )
+    }
+
+    pub fn work_kept() -> &'static str {
+        t(
+            "jobs.work_kept",
+            "The job's changes are still in its checkout. Details has the steps to recover them.",
+        )
     }
 
     pub fn section_quota() -> &'static str {
