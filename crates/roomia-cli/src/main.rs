@@ -266,17 +266,16 @@ enum Action {
         /// Model to use instead of the account's default model.
         #[arg(long)]
         model: Option<String>,
-        /// One or two lines explaining why a model different from, or an effort below, the
-        /// account's call_defaults is needed. Kept with the job.
+        /// One or two lines explaining why this model and effort are needed. Required when the
+        /// call names a model or an effort (a preset's effort included) not marked direct for the
+        /// account; refused without it. Kept with the job.
         #[arg(long)]
         model_reason: Option<String>,
         /// One or two lines explaining why a role above the agent's highest role is needed.
         /// Opens a 60 s approval card in the Roomia app; refused without it.
         #[arg(long)]
         role_reason: Option<String>,
-        /// One or two lines explaining why an effort above the account's default effort in
-        /// call_defaults is needed. Opens a 60 s approval card in the Roomia app; refused
-        /// without it.
+        /// Another way to give --model-reason; either one covers the model and the effort.
         #[arg(long)]
         effort_reason: Option<String>,
         /// One or two lines explaining why a timeout longer than the role's default time limit

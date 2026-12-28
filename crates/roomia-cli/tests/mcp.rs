@@ -642,48 +642,6 @@ fn write_call_defaults(fixture: &Path, value: Value) -> Result<()> {
     Ok(())
 }
 
-fn answer_call_default_request(
-    room: &Path,
-    answer: call_approval::Answer,
-) -> std::thread::JoinHandle<Result<call_approval::Request>> {
-    let room = room.to_owned();
-    std::thread::spawn(move || {
-        for _ in 0..400 {
-            let pending = call_approval::pending(&room, Utc::now());
-            if let Some(request) = pending
-                .into_iter()
-                .find(|request| request.kind == call_approval::Kind::CallDefault)
-            {
-                call_approval::answer(&room, &request.id, answer, "test")?;
-                return Ok(request);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        anyhow::bail!("timed out waiting for call_default approval request")
-    })
-}
-
-fn answer_effort_request(
-    room: &Path,
-    answer: call_approval::Answer,
-) -> std::thread::JoinHandle<Result<call_approval::Request>> {
-    let room = room.to_owned();
-    std::thread::spawn(move || {
-        for _ in 0..3000 {
-            let pending = call_approval::pending(&room, Utc::now());
-            if let Some(request) = pending
-                .into_iter()
-                .find(|request| request.kind == call_approval::Kind::Effort)
-            {
-                call_approval::answer(&room, &request.id, answer, "test")?;
-                return Ok(request);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        anyhow::bail!("no effort request was filed")
-    })
-}
-
 fn answer_caps_request(
     room: &Path,
     answer: call_approval::Answer,
@@ -853,17 +811,29 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 }
 
 #[test]
-fn leader_model_override_needs_model_reason_and_approval_from_call_defaults() -> Result<()> {
+fn the_marks_of_model_and_effort_decide_a_call() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
-    let routing = room.path().join("routing.toml");
-    // Legacy `model` in routing.toml is ignored; `call_defaults` in settings.json is the only default.
+    fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 10\n")?;
     fs::write(
-        &routing,
-        "[codex]\nsandbox = 'off'\nmodels = ['default-model', 'other-model']\nmodel = 'ignored-legacy'\n",
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\nmodels = ['direct-model', 'ask-model', 'blocked-model']\n",
     )?;
-    write_call_defaults(dir.path(), json!({"codex": {"model": "default-model"}}))?;
+    let config = dir.path().join(".config/roomia");
+    fs::create_dir_all(&config)?;
+    // The default is not marked direct: being the default does not decide anything.
+    fs::write(
+        config.join("settings.json"),
+        json!({
+            "call_defaults": {"codex": {"model": "ask-model"}},
+            "model_permissions": {"accounts": {"codex": {
+                "models": {"direct-model": "direct", "blocked-model": "blocked"},
+                "efforts": {"high": "direct", "max": "blocked"},
+            }}},
+        })
+        .to_string(),
+    )?;
     let fake = dir.path().join("codex");
     fs::write(
         &fake,
@@ -877,185 +847,85 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
-    let plan = data(&mcp(
-        "plan",
-        json!({"goal":"Review the patch","paths":["a","b","c","d"],"max_tasks":4}),
-    )?);
-    // `reason` alone (used for plan/delegation) does NOT satisfy call_defaults: must refuse.
-    let mut args = json!({
-        "agent":"codex", "task":"Review the patch", "model":"other-model",
-        "reason": "standalone: plan reason should not satisfy call_defaults",
-        "plan":{"id":plan["id"],"task":1},
-    });
+    let call = |agent: &str, extra: Value| -> Result<Value> {
+        let mut args = json!({
+            "plan": "none", "reason": OUTSIDE_REASON, "agent": agent, "task": "Review the patch",
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        mcp("call_agent", args)
+    };
+    let refused = |agent: &str, extra: Value| -> Result<String> {
+        let refusal = call(agent, extra)?;
+        assert_eq!(refusal["result"]["isError"], true, "{refusal}");
+        Ok(content(&refusal).to_owned())
+    };
+
+    // A value marked ask needs the written reason. `reason`, about the delegation, is not it.
     for agent in ["codex", "auto"] {
-        args["agent"] = agent.into();
-        let refusal = mcp("call_agent", args.clone())?;
-        assert_eq!(refusal["result"]["isError"], true);
-        let text = content(&refusal);
+        let text = refused(agent, json!({"model": "ask-model"}))?;
         assert!(
-            text.contains("codex defaults to default-model in call_defaults. To call other-model, add a model_reason with one or two lines explaining why this model is needed."),
+            text.contains(
+                "The model ask-model needs a written reason for codex. Add `model_reason`"
+            ),
+            "{text}"
+        );
+        let direct = text
+            .lines()
+            .find(|line| line.starts_with("Models of codex marked direct:"));
+        assert!(
+            direct.is_some_and(|line| line.contains("direct-model")),
             "{text}"
         );
     }
-    assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
-
-    // With `model_reason`, explicit Deny cancels the call without creating a job.
-    args["agent"] = "codex".into();
-    let model_reason = "The patch crosses two crates.\nUse the model with more context.";
-    args["model_reason"] = model_reason.into();
-    let denier = answer_call_default_request(room.path(), call_approval::Answer::Deny);
-    let denied = mcp("call_agent", args.clone())?;
-    let req = denier.join().unwrap()?;
-    assert_eq!(req.account, "codex");
-    assert_eq!(req.detail, "model other-model (default default-model)");
-    assert_eq!(req.reason.as_deref(), Some(model_reason));
-    assert_eq!(denied["result"]["isError"], true);
-    assert!(content(&denied).contains("DENIED"), "{}", content(&denied));
-    assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
-
-    // With `model_reason` and Approve, the call runs and records `model_reason` on the job.
-    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
-    let started = data(&mcp("call_agent", args.clone())?);
-    approver.join().unwrap()?;
-    let status = data(&mcp("job_status", json!({"id": started["id"]}))?);
-    assert_eq!(status["model_reason"], model_reason);
-
-    // Matching the default passes without `model_reason` and without an approval request.
-    args.as_object_mut().unwrap().remove("model_reason");
-    args["model"] = "default-model".into();
-    args["plan"]["task"] = 2.into();
-    data(&mcp("call_agent", args.clone())?);
-
-    // Only-effort default: model is unchecked, effort mismatch needs model_reason.
-    write_call_defaults(dir.path(), json!({"codex": {"effort": "high"}}))?;
-    args["model"] = "other-model".into();
-    args["effort"] = "high".into();
-    args["plan"]["task"] = 3.into();
-    data(&mcp("call_agent", args.clone())?);
-
-    args["effort"] = "low".into();
-    args["plan"]["task"] = 4.into();
-    let effort_refusal = mcp("call_agent", args.clone())?;
-    assert_eq!(effort_refusal["result"]["isError"], true);
+    let text = refused("codex", json!({"model": "direct-model", "effort": "low"}))?;
     assert!(
-        content(&effort_refusal).contains("codex defaults to effort high in call_defaults"),
-        "{}",
-        content(&effort_refusal)
-    );
-    Ok(())
-}
-
-#[test]
-fn leader_effort_above_the_default_needs_effort_reason_and_approval() -> Result<()> {
-    let dir = fixture_dir()?;
-    let room = Room::init(dir.path().join("room"))?;
-    trust_fixture(&room, dir.path())?;
-    fs::write(
-        room.path().join("routing.toml"),
-        "[codex]\nsandbox = 'off'\nmodels = ['default-model']\n",
-    )?;
-    write_call_defaults(
-        dir.path(),
-        json!({"codex": {"model": "default-model", "effort": "medium"}}),
-    )?;
-    let fake = dir.path().join("codex");
-    fs::write(
-        &fake,
-        r#"#!/bin/sh
-echo '{"type":"thread.started","thread_id":"fixture"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."}}'
-echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
-"#,
-    )?;
-    roomia_core::make_test_program(&fake)?;
-    let mcp = |name, args| -> Result<Value> {
-        Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
-    };
-    let no_jobs =
-        || -> Result<bool> { Ok(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty()) };
-    let missing = "codex asks for effort high, above its default effort medium. Add an effort_reason with one or two lines explaining why this effort is needed.";
-    let mut args = json!({
-        "plan": "none", "reason": OUTSIDE_REASON, "agent": "codex",
-        "task": "Review the patch", "effort": "high",
-    });
-
-    // Without an effort_reason the call is refused before any spend and no card opens. A
-    // model_reason does not stand in for it.
-    for extra in [json!({}), json!({"model_reason": "Needs more depth."})] {
-        let mut refused = args.clone();
-        refused
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let refusal = mcp("call_agent", refused)?;
-        assert_eq!(refusal["result"]["isError"], true);
-        assert!(content(&refusal).contains(missing), "{}", content(&refusal));
-    }
-    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
-    assert!(no_jobs()?);
-
-    // A dry run lists the same refusal, and with the reason the approval it would wait for,
-    // without filing a card or starting a job.
-    let mut dry = args.clone();
-    dry["dry_run"] = true.into();
-    let preview = data(&mcp("call_agent", dry.clone())?);
-    assert!(
-        preview["refusals"].to_string().contains(missing),
-        "{preview}"
-    );
-    dry["effort_reason"] = "The patch crosses two crates.".into();
-    let preview = data(&mcp("call_agent", dry)?);
-    assert_eq!(preview["refusals"], json!([]), "{preview}");
-    assert!(
-        preview["asks"]
-            .to_string()
-            .contains("effort high is above its default effort medium"),
-        "{preview}"
-    );
-    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
-    assert!(no_jobs()?);
-
-    // With the reason, an explicit Deny cancels the call without creating a job.
-    let effort_reason = "The patch crosses two crates.\nThe chain of checks is long.";
-    args["effort_reason"] = effort_reason.into();
-    let user = answer_effort_request(room.path(), call_approval::Answer::Deny);
-    let denied = mcp("call_agent", args.clone())?;
-    let asked = user.join().unwrap()?;
-    assert_eq!(asked.account, "codex");
-    assert_eq!(asked.detail, "effort high (default medium)");
-    assert_eq!(asked.reason.as_deref(), Some(effort_reason));
-    assert_eq!(denied["result"]["isError"], true);
-    let text = content(&denied);
-    assert!(
-        text.contains("DENIED") && text.contains("Do not repeat"),
+        text.contains("The effort low needs a written reason for codex."),
         "{text}"
     );
-    assert!(no_jobs()?);
 
-    // With the reason and Approve, the call runs at the requested effort.
-    let user = answer_effort_request(room.path(), call_approval::Answer::Approve);
-    let started = data(&mcp("call_agent", args.clone())?);
-    user.join().unwrap()?;
-    assert_eq!(started["effort"], "high");
+    // A blocked value is refused even with a reason and a direct value beside it.
+    for (extra, expected) in [
+        (
+            json!({"model": "blocked-model", "effort": "high", "model_reason": "Needs it."}),
+            "The model blocked-model is blocked for codex.",
+        ),
+        (
+            json!({"model": "direct-model", "effort": "max", "model_reason": "Needs it."}),
+            "The effort max is blocked for codex.",
+        ),
+    ] {
+        let text = refused("codex", extra)?;
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
 
-    // The default effort needs no reason and no card; a lower one still needs a model_reason.
-    args.as_object_mut().unwrap().remove("effort_reason");
-    args["effort"] = "medium".into();
-    data(&mcp("call_agent", args.clone())?);
-    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
-    args["effort"] = "low".into();
-    let lower = mcp("call_agent", args.clone())?;
-    assert_eq!(lower["result"]["isError"], true);
-    assert!(
-        content(&lower).contains("add a model_reason"),
-        "{}",
-        content(&lower)
-    );
+    // Direct values, and a call that names neither, start with no reason.
+    for extra in [
+        json!({"model": "direct-model", "effort": "high"}),
+        json!({"effort": "high"}),
+        json!({}),
+    ] {
+        data(&call("codex", extra)?);
+    }
 
-    // An account with no default effort accepts any effort.
-    write_call_defaults(dir.path(), json!({"codex": {"model": "default-model"}}))?;
-    args["effort"] = "high".into();
-    data(&mcp("call_agent", args)?);
+    // With a reason, in either field, the call starts at once and the job keeps the reason. A
+    // filed card would hold the call for 60 s and then refuse it.
+    let reason = "The patch crosses two crates.\nUse the model with more context.";
+    for (field, mut extra) in [
+        ("model_reason", json!({"model": "ask-model"})),
+        (
+            "effort_reason",
+            json!({"model": "direct-model", "effort": "low"}),
+        ),
+        ("effort_reason", json!({"model": "ask-model"})),
+    ] {
+        extra[field] = reason.into();
+        let started = data(&call("codex", extra)?);
+        let status = data(&mcp("job_status", json!({"id": started["id"]}))?);
+        assert_eq!(status["model_reason"], reason, "{status}");
+    }
     assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
     Ok(())
 }
@@ -1194,8 +1064,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     Ok(())
 }
 
-/// `above_default` in settings.json: `deny` refuses and `reason` runs on the written reason,
-/// both without a card. `ask`, the default, is covered by the tests of each card above.
+/// `above_default` in settings.json, for the role and the time limit: `deny` refuses and `reason`
+/// runs on the written reason, both without a card; `ask`, the default, opens the card. It does
+/// not decide the model or the effort.
 #[cfg(unix)]
 #[test]
 #[cfg_attr(
@@ -1249,15 +1120,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             .extend(extra.as_object().unwrap().clone());
         args
     };
+    let model = json!({
+        "model": "other-model", "effort": "medium",
+        "model_reason": "Needs it.", "effort_reason": "Needs depth.",
+    });
     let above = [
-        (
-            "model",
-            json!({"model": "other-model", "model_reason": "Needs it."}),
-        ),
-        (
-            "effort",
-            json!({"effort": "medium", "effort_reason": "Needs depth."}),
-        ),
         (
             "role",
             json!({"role": "junior", "role_reason": "Needs to edit."}),
@@ -1290,19 +1157,25 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     }
     assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
     assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
-    // The defaults themselves are never refused.
-    data(&mcp("call_agent", base.clone())?);
+    // Within the limits nothing is refused, whatever the model and effort modes say.
+    data(&mcp("call_agent", with(&model))?);
 
-    settings(json!({"model": "reason", "effort": "reason", "role": "reason", "caps": "reason"}))?;
-    let mut missing = base.clone();
-    missing["effort"] = "medium".into();
-    let refusal = mcp("call_agent", missing)?;
-    assert!(
-        content(&refusal).contains("Add an effort_reason"),
-        "{}",
-        content(&refusal)
-    );
-    let mut all = base.clone();
+    // A role above the limit still opens its card, also beside a reasoned model and effort.
+    settings(json!({"role": "ask"}))?;
+    let mut raised = with(&model);
+    raised
+        .as_object_mut()
+        .unwrap()
+        .extend(above[0].1.as_object().unwrap().clone());
+    let user = answer_role_request(room.path(), call_approval::Answer::Approve);
+    let started = data(&mcp("call_agent", raised)?);
+    let asked = user.join().unwrap()?;
+    assert_eq!(asked.role.as_deref(), Some("junior"));
+    assert_eq!(asked.reason.as_deref(), Some("Needs to edit."));
+    assert!(started["id"].is_string(), "{started}");
+
+    settings(json!({"role": "reason", "caps": "reason"}))?;
+    let mut all = with(&model);
     for (_, extra) in &above {
         all.as_object_mut()
             .unwrap()
@@ -2036,7 +1909,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     let call = tool(
         1,
         "call_agent",
-        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"First line\nDetails","model":"fixture","effort":"xhigh"}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"First line\nDetails","model":"fixture","effort":"xhigh","model_reason":"Fixture."}),
     );
     let calls = transcript(
         &room,
@@ -2326,7 +2199,7 @@ fn a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists() -> Result<(
             &[tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":agent,"task":"Fix the parser","model":model,"allow_unknown_model":true,"dry_run":dry_run}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":agent,"task":"Fix the parser","model":model,"model_reason":"Fixture.","allow_unknown_model":true,"dry_run":dry_run}),
             )],
             false,
         )?
@@ -2840,7 +2713,6 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         dir.path().join(".config/roomia/settings.json"),
         json!({"call_defaults": {"opencode": {"model": "opencode/iceman-free"}}, "plan_labels": {"opencode": "Zen"}}).to_string(),
     )?;
-    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let overridden_reply = transcript(
         &room,
         dir.path(),
@@ -2855,7 +2727,6 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         false,
     )?;
     let replies = [configured_reply[0].clone(), overridden_reply[0].clone()];
-    approver.join().unwrap()?;
     let configured = data(&replies[0]);
     let overridden = data(&replies[1]);
     let configured = configured["cost_estimate"].as_str().unwrap();
@@ -3076,7 +2947,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     assert_eq!(data(&response[1])["agent"], "codex");
     assert_eq!(data(&response[2])["agent"], "codex");
     assert!(room.recent_minutes(20)?.is_empty());
-    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let response = transcript(
         &room,
         dir.path(),
@@ -3097,7 +2967,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         ],
         false,
     )?;
-    approver.join().unwrap()?;
     for reply in &response {
         assert_eq!(data(reply)["session_id"], "fallback-thread");
         assert_eq!(data(reply)["agent"], "codex");
@@ -3155,7 +3024,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         String::from_utf8_lossy(&turn.stderr)
     );
     assert_eq!(String::from_utf8(turn.stdout)?.trim(), "Done");
-    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     assert!(
         cli(&[
             "call",
@@ -3172,7 +3040,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         .status
         .success()
     );
-    approver.join().unwrap()?;
     assert!(fs::read_to_string(room.path().join("codex-args"))?.contains("-m\nexample/cli\n"));
 
     fs::write(
@@ -3379,7 +3246,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "call_agent",
         json!({
             "plan":"none","reason":OUTSIDE_REASON,
-            "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m", "effort":"high", "estimate":90.0,
+            "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m", "effort":"high", "model_reason":"Fixture.", "estimate":90.0,
         }),
     )?);
     assert_eq!(queued["status"], "running");
@@ -9230,7 +9097,7 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
         &[tool(
             2,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","model":"nvidia/moonshotai/kimi-k3.1-pro","task":"Format files"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","model":"nvidia/moonshotai/kimi-k3.1-pro","model_reason":"Fixture.","task":"Format files"}),
         )],
         false,
     )?;
@@ -9339,7 +9206,6 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     );
     fs::write(home.join("kenari-paid"), "")?;
     // A model the call names wins over the list.
-    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
         .args(["opencode", "Format files", "--model", "cheapllm/big"])
@@ -9350,7 +9216,6 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    approver.join().unwrap()?;
     let forced = data(&call(4)?[0]);
     assert_eq!(forced["model"], "kenari/glm", "{forced}");
     assert_eq!(forced["model_row"]["all_unavailable"], true, "{forced}");
@@ -11190,17 +11055,17 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
         tool(
             1,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","model":"typo"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","model":"typo","model_reason":"Fixture."}),
         ),
         tool(
             2,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","model":"fixture-a","effort":"low"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","model":"fixture-a","effort":"low","model_reason":"Fixture."}),
         ),
         tool(
             3,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","model":"fixture-b","effort":"not-a-level"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","model":"fixture-b","effort":"not-a-level","model_reason":"Fixture."}),
         ),
         tool(
             4,
@@ -11210,7 +11075,7 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
         tool(
             5,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","task":"review","model":"typo","allow_unknown_model":true}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","task":"review","model":"typo","model_reason":"Fixture.","allow_unknown_model":true}),
         ),
         tool(6, "agent_manual", json!({"agent":"codex"})),
     ];
@@ -11240,6 +11105,8 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
             "fixture-b",
             "--effort",
             "nonsense",
+            "--model-reason",
+            "Fixture.",
         ])
         .output()?;
     assert!(!output.status.success());
@@ -11280,6 +11147,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             json!({
                 "plan":"none","reason":OUTSIDE_REASON,
                 "agent":"codex","task":"review","model":"new-model","background":true,
+                "model_reason":"Fixture.",
                 "allow_unknown_model":override_cache
             }),
         )
@@ -11621,7 +11489,7 @@ fn a_plain_reason_is_kept_and_inherited_defaults_are_named_on_the_receipt() -> R
     };
     write_call_defaults(
         fixture.root.path(),
-        json!({"chair-a": {"model": "default-model", "effort": "high", "approved_models": ["explicit-model"]}}),
+        json!({"chair-a": {"model": "default-model", "effort": "high"}}),
     )?;
     let call = |args| invoke("call_agent", args);
 
@@ -11657,7 +11525,8 @@ fn a_plain_reason_is_kept_and_inherited_defaults_are_named_on_the_receipt() -> R
 
     // An explicit model is kept; only the effort is inherited.
     let explicit = data(&call(json!({
-        "agent": "chair-a", "task": "triage", "model": "explicit-model", "background": true
+        "agent": "chair-a", "task": "triage", "model": "explicit-model",
+        "model_reason": "Fixture.", "background": true
     }))?);
     assert_eq!(explicit["model"], "explicit-model");
     assert_eq!(explicit["inherited"], "effort inherited from call_defaults");
@@ -12071,7 +11940,6 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         "{}",
         stderr(&unknown)
     );
-    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let allowed = call(&[
         "cursor",
         "Write",
@@ -12081,7 +11949,6 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         "test",
         "--allow-unknown-model",
     ])?;
-    approver.join().unwrap()?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(cursor_calls(root.path())?[2].contains("--model\nnope\n"));
     // A separate effort has no effect on the chosen model.
@@ -12337,7 +12204,6 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         "{}",
         stderr(&unknown)
     );
-    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let allowed = call(&[
         "devin",
         "Write",
@@ -12347,7 +12213,6 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
         "test",
         "--allow-unknown-model",
     ])?;
-    approver.join().unwrap()?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(devin_calls(root.path())?[2].contains("--model\nnope\n"));
     // A separate effort has no effect on the chosen model.
@@ -12567,7 +12432,8 @@ mod compatibility {
 
         fn call(&self, agent: &str, role: &str, extra: Value) -> Result<Value> {
             let mut args = json!({"agent":agent, "role":role, "read_only":true,
-                "task":"reply ok", "plan":"none", "reason":OUTSIDE_REASON, "report":false});
+                "task":"reply ok", "plan":"none", "reason":OUTSIDE_REASON, "report":false,
+                "model_reason":"Fixture."});
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
@@ -12881,10 +12747,6 @@ mod compatibility {
         let auto = f.preview("copilot", "junior", json!({"model":"auto","effort":"low"}))?;
         assert!(
             auto["warnings"].to_string().contains("ignored effort low"),
-            "{auto}"
-        );
-        assert!(
-            !auto["refusals"].to_string().contains("model_reason"),
             "{auto}"
         );
         assert_eq!(auto["asks"], json!([]));

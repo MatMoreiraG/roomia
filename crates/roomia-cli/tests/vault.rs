@@ -265,6 +265,8 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
             draft,
             "--effort",
             "high",
+            "--model-reason",
+            "vault fixture work",
             "--shell-free",
             "vault fixture work",
             "--read",
