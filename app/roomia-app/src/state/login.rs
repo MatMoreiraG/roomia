@@ -14,8 +14,10 @@ use std::{
 use roomia_core::{
     adapters::{cursor, devin},
     instances::{self, Agent, Instance, LoginCheck, LoginState},
+    names::Names,
     room::Room,
     route::Settings,
+    worker_folders,
 };
 use roomia_term::Program;
 
@@ -71,6 +73,34 @@ pub enum Target {
     Primary,
     /// A registered account, by name.
     Account(String),
+    /// The worker login of an account, by id: its worker folder, not the normal login.
+    Worker(String),
+}
+
+/// The worker login of one Claude or Codex account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerLogin {
+    /// The account's id, as `roomia worker login` takes it.
+    pub account: String,
+    /// The name the user gave the account.
+    pub shown: String,
+    pub agent: Agent,
+    pub state: LoginState,
+}
+
+impl WorkerLogin {
+    /// Whether the row has a sign-in button. A signed-in one has none: the waiting view could not
+    /// tell a second login from the first, and would report success at once.
+    pub fn offers_login(&self) -> bool {
+        self.state != LoginState::LoggedIn
+    }
+}
+
+/// The state of `account`'s worker login, from the CLI's status command run in its worker folder.
+fn worker_state(account: &str, agent: Agent, workspace: &Path, check: LoginCheck) -> LoginState {
+    worker_folders::login_dir(account).map_or(LoginState::Unknown, |dir| {
+        agent.login_state_in(&dir, workspace, check)
+    })
 }
 
 /// The waiting view's phase.
@@ -254,6 +284,17 @@ pub fn launch(agent: Agent, flow: Flow, roomia: &Path, taken: &[String]) -> Logi
     }
 }
 
+/// `roomia worker login ACCOUNT`, watched in the account's worker folder.
+pub fn worker_launch(agent: Agent, account: &str, roomia: &Path) -> LoginLaunch {
+    let args = ["worker", "login", account].map(OsString::from);
+    LoginLaunch {
+        agent,
+        target: Target::Worker(account.to_owned()),
+        program: exec(roomia.into(), args.into()),
+        display: format!("roomia worker login {account}"),
+    }
+}
+
 /// `program ARGS` in the terminal. On Unix a shell that ignores Ctrl-C stays session leader, so
 /// the program sees a user terminal and the pane shows how it ended; every value goes in as an
 /// argument, never into the script. Windows has no such shell, and the program starts directly.
@@ -338,14 +379,33 @@ impl Scope {
             .collect()
     }
 
+    /// The worker login of every Claude and Codex account, or why the accounts cannot be read.
+    pub fn workers(&self, check: LoginCheck) -> Result<Vec<WorkerLogin>, String> {
+        let names = Names::load();
+        let accounts = worker_folders::worker_accounts().map_err(|error| format!("{error:#}"))?;
+        Ok(accounts
+            .into_iter()
+            .map(|(account, agent)| WorkerLogin {
+                shown: names.show(&account).to_owned(),
+                state: worker_state(&account, agent, &self.workspace, check),
+                account,
+                agent,
+            })
+            .collect())
+    }
+
     /// One poll of the waiting view: the watched account's state, checked now. An account not
     /// created yet reads [`LoginState::Unknown`].
     pub fn target_state(&self, agent: Agent, target: &Target) -> LoginState {
+        if let Target::Worker(account) = target {
+            return worker_state(account, agent, &self.workspace, LoginCheck::ForceRefresh);
+        }
         self.instances()
             .into_iter()
             .find(|instance| match target {
                 Target::Primary => instance.adapter() == agent && instance.dir().is_none(),
                 Target::Account(name) => instance.name() == name,
+                Target::Worker(_) => false,
             })
             .map_or(LoginState::Unknown, |instance| {
                 instance.login_state(&self.workspace, LoginCheck::ForceRefresh)
@@ -502,6 +562,30 @@ mod tests {
         ];
         assert_eq!(next_account_name("claude", &taken), "claude4");
         assert_eq!(next_account_name("codex", &taken), "codex3");
+    }
+
+    #[test]
+    fn a_worker_login_offers_sign_in_unless_signed_in() {
+        let login = |state| WorkerLogin {
+            account: "claude2".to_owned(),
+            shown: "work".to_owned(),
+            agent: Agent::Claude,
+            state,
+        };
+        assert!(!login(LoggedIn).offers_login());
+        assert!(login(LoggedOut).offers_login());
+        assert!(login(Unknown).offers_login());
+    }
+
+    #[test]
+    fn a_worker_launch_runs_roomia_worker_login_and_watches_the_worker_folder() {
+        let launch = worker_launch(Agent::Codex, "codex2", Path::new("/opt/roomia"));
+        assert_eq!(launch.target, Target::Worker("codex2".into()));
+        assert_eq!(launch.display, "roomia worker login codex2");
+        let Program::Exec { args, .. } = launch.program else {
+            panic!("an exec launch");
+        };
+        assert!(args.ends_with(&["worker".into(), "login".into(), "codex2".into()]));
     }
 
     #[test]

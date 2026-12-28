@@ -616,6 +616,15 @@
 "login.back" = "Voltar"
 "login.add_another" = "Adicionar outra conta"
 "login.done" = "Concluir"
+"login.worker_title" = "Logins de worker"
+"login.worker_intro" = "O login de worker é para os agentes que suas salas chamam. Conectados, eles rodam com as permissões e configurações da pasta de worker, não com as suas."
+"login.worker_signed_in" = "Conectado"
+"login.worker_signed_out" = "Não conectado"
+"login.worker_unknown" = "Não é possível saber"
+"login.worker_sign_in" = "Entrar"
+"login.worker_unreadable" = "Não foi possível ler os logins de worker: {error}"
+"login.worker_signed_in_note" = "O login de worker de {account} está conectado."
+"login.worker_waiting_note" = "Conclua o login de worker de {account} no terminal abaixo. Os agentes chamados vão usá-lo, com as permissões e configurações da pasta de worker, não com as suas. Se nenhum navegador abrir, copie a URL exibida para um."
 
 # New room dialog
 "new_room.source_builtin" = "integrado"

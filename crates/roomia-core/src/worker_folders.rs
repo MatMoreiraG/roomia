@@ -21,6 +21,7 @@ use crate::{
     adapter::Config,
     call_policy::Continue,
     instances::{Agent, LoginCheck, LoginState},
+    names::Names,
     quota,
     roles::Role,
     room::Room,
@@ -169,6 +170,44 @@ pub fn login_account(adapter: &str, dir: Option<&Path>) -> Option<String> {
         return Some(account.name);
     }
     (quota::primary_dir(adapter).as_deref() == Some(dir.as_path())).then(|| adapter.to_owned())
+}
+
+/// The Claude or Codex account `name`, which may be a built-in agent, by the id its worker login
+/// folder has.
+pub fn worker_account(name: &str) -> Result<(String, Agent)> {
+    if let Some(account) = accounts::find(name)? {
+        ensure!(
+            supports(&account.service),
+            "worker logins are for Claude and Codex accounts, and {name} is a {} account",
+            account.service
+        );
+        return Ok((account.name, Agent::parse(&account.service)?));
+    }
+    let id = Names::load().id(name).to_owned();
+    ensure!(supports(&id), "no Claude or Codex account named {name}");
+    let agent = Agent::parse(&id)?;
+    Ok((login_account(&id, None).unwrap_or(id), agent))
+}
+
+/// Every account that can have a worker login, as [`worker_account`] gives it: the primary ones,
+/// then the registered ones, each once.
+pub fn worker_accounts() -> Result<Vec<(String, Agent)>> {
+    let registered = accounts::all()
+        .into_iter()
+        .filter(|account| supports(&account.service))
+        .map(|account| account.name);
+    let mut found: Vec<(String, Agent)> = Vec::new();
+    for name in ["claude", "codex"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(registered)
+    {
+        let (account, agent) = worker_account(&name)?;
+        if !found.iter().any(|(each, _)| *each == account) {
+            found.push((account, agent));
+        }
+    }
+    Ok(found)
 }
 
 /// The worker login folder of the account behind `dir`, when it exists.
