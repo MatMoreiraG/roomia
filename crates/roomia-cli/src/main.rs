@@ -1200,6 +1200,10 @@ enum MergeAction {
     Revert {
         /// Landed job id to revert.
         id: String,
+        /// Revert only these changes, by the numbers merge review lists (`--only 2,3`). The rest
+        /// of the job stays.
+        #[arg(long, value_delimiter = ',', value_name = "N")]
+        only: Option<Vec<usize>>,
     },
     /// Re-queue a parked or blocked merge.
     Retry {
@@ -2513,23 +2517,30 @@ fn run(
                 review["commit"].as_str().unwrap_or_default()
             )?;
             writeln!(out, "{}", review["diff"].as_str().unwrap_or_default())?;
-            if review["waiting"] == true {
-                let units = Jobs::new(&room).review_units(
-                    &room,
-                    &format!("id {}", review["id"].as_str().unwrap_or_default()),
-                    review["commit"].as_str().unwrap_or_default(),
-                );
-                match units {
-                    Ok(units) if !units.is_empty() => {
-                        writeln!(out, "Changes `merge approve --drop N,N` can leave out:")?;
-                        for unit in units {
-                            writeln!(out, "  {}  {}", unit.id, unit.label())?;
-                        }
-                        writeln!(out)?;
+            let jobs = Jobs::new(&room);
+            let selector = format!("id {}", review["id"].as_str().unwrap_or_default());
+            let (units, choice) = if review["waiting"] == true {
+                let commit = review["commit"].as_str().unwrap_or_default();
+                (
+                    jobs.review_units(&room, &selector, commit),
+                    "`merge approve --drop N,N` can leave out",
+                )
+            } else {
+                (
+                    jobs.landed_units(&room, &selector),
+                    "`merge revert --only N,N` can take back",
+                )
+            };
+            match units {
+                Ok(units) if !units.is_empty() => {
+                    writeln!(out, "Changes {choice}:")?;
+                    for unit in units {
+                        writeln!(out, "  {}  {}", unit.id, unit.label())?;
                     }
-                    Ok(_) => {}
-                    Err(error) => writeln!(out, "Changes cannot be listed: {error:#}\n")?,
+                    writeln!(out)?;
                 }
+                Ok(_) => {}
+                Err(error) => writeln!(out, "Changes cannot be listed: {error:#}\n")?,
             }
             let auto = &review["auto_review"];
             if let Some(cleared) = auto["cleared"].as_bool() {
@@ -2620,12 +2631,12 @@ fn run(
             println!("{}", Jobs::new(&room).choose_next_step(&room, &id, step)?);
         }
         Action::Merge {
-            action: MergeAction::Revert { id },
+            action: MergeAction::Revert { id, only },
         } => {
             human_command()?;
             println!(
                 "{}",
-                calls::revert_job(&Room::open(room_path)?, reviewer(), &id)?
+                calls::revert_job(&Room::open(room_path)?, reviewer(), &id, only.as_deref())?
             );
         }
         Action::Merge {

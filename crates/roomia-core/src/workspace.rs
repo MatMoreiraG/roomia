@@ -1892,21 +1892,19 @@ impl Worktree {
         Ok(nul_paths(&output.stdout))
     }
 
-    /// Commits in this fresh checkout the reverse of what the landed commit `head` of the
-    /// project adds itself (see [`own_start`]), as a new commit on the checkout's start, and
-    /// returns the files it changes: none when that work is no longer there. The inner error
-    /// names the paths where the reverse does not apply, and then nothing was committed.
+    /// Commits in this fresh checkout the change from the landed commit `head` of the project
+    /// back to `target` (a commit or tree, see [`Worktree::revert_target`]), as a new commit on
+    /// the checkout's start, and returns the files it changes: none when that work is no longer
+    /// there. The inner error names the paths where the change does not apply, and then nothing
+    /// was committed.
     pub(crate) fn commit_revert(
         &self,
-        from: &str,
         head: &str,
-        base: Option<&str>,
+        target: &str,
         subject: &str,
     ) -> Result<Result<Vec<PathBuf>, Vec<String>>> {
-        let start = own_start(&self.project, from, head, base)?;
         let current = git_text(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-        // The reverse is the change from `head` back to `start`, applied to the room branch.
-        let tree = match replayed_tree(&self.path, head, &start, &current)? {
+        let tree = match replayed_tree(&self.path, head, target, &current)? {
             Ok(tree) => tree,
             Err(paths) => return Ok(Err(paths)),
         };

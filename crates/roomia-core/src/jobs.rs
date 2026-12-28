@@ -654,7 +654,12 @@ pub(crate) struct Job {
     /// The landed job this one takes back (#170): roomia wrote its commit, no agent ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reverts: Option<String>,
-    /// The newest job made to revert this one.
+    /// The only changes of `reverts` this job takes back, by their [`Jobs::landed_units`] ids.
+    /// Empty when it takes back the whole job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reverts_only: Vec<usize>,
+    /// The newest job made to revert this one, whole or in part. It holds back another revert
+    /// while that one is on its way; [`standing_revert`] says whether the whole job is reverted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reverted_by: Option<String>,
 }
@@ -1130,6 +1135,7 @@ impl Job {
             worker: used_worker(config),
             leader_call: None,
             reverts: None,
+            reverts_only: Vec::new(),
             reverted_by: None,
         }
     }
@@ -4119,6 +4125,7 @@ impl Jobs {
             worker: None,
             leader_call: None,
             reverts: None,
+            reverts_only: Vec::new(),
             reverted_by: None,
         })?;
         Ok(instruction)

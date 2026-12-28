@@ -572,6 +572,12 @@ with one new commit that reverses only that job's own changes (from `own_start`,
 `Worktree::commit_revert`), and it goes through the merge queue and its review rules like any job.
 Later changes that overlap it refuse it before any job is made; a conflict that appears in the queue
 parks it, and no agent resolves it. History is never rewritten.
+`roomia merge revert ID --only 2,3` takes back only those changes, split and numbered as for an
+approval in part (below) but on the landed job's own changes, so later work never renumbers them;
+`roomia merge review ID` lists them for a landed job too. It replays the change from the landed
+commit to its tree without them (`Worktree::revert_target`). The revert job keeps the numbers in
+`reverts_only`, and `standing_revert` then names no job, so the rest can still be reverted, one
+revert at a time. Naming every change is a full revert. The app only reverts whole jobs.
 
 Nobody answers (#226). `[merge] unanswered_review` is `wait` (default), `land` or `park`, and
 `unanswered_after` (unset: at once) how long a review waits first. No daemon applies it

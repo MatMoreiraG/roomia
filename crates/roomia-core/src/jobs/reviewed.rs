@@ -226,8 +226,9 @@ pub struct ReviewState {
     pub revertible: bool,
 }
 
-/// The job that the revert job in this record takes back, unless that revert came to nothing:
-/// rejected, failed or dismissed without landing. Read like [`review_state`].
+/// The job that the revert job in this record takes back whole, unless that revert came to
+/// nothing: rejected, failed or dismissed without landing. A partial revert names none, because
+/// the rest of that job can still be reverted. Read like [`review_state`].
 pub fn standing_revert(record: &[u8], status: Status) -> Option<String> {
     let mut job: Job = serde_json::from_slice(record).ok()?;
     job.status = status;
@@ -235,7 +236,11 @@ pub fn standing_revert(record: &[u8], status: Status) -> Option<String> {
         && (job.review_rejected()
             || job.status == Status::Failed
             || (job.dismissed.is_some() && !job.status.pending()));
-    if nothing { None } else { job.reverts }
+    if nothing || !job.reverts_only.is_empty() {
+        None
+    } else {
+        job.reverts
+    }
 }
 
 /// The review state in the bytes of a job record (`jobs/ID.json`), for read-only readers.
@@ -648,15 +653,19 @@ impl Jobs {
 
     /// Makes the job that takes back what the landed job `selector` changed (#170): a checkout
     /// of its own with one new commit on the room branch that reverses that job's own changes
-    /// (see [`crate::workspace::Worktree::commit_revert`]). The caller sends the returned commit
-    /// through the merge queue like any other. A conflict or nothing left to revert refuses,
-    /// with no job made. History is not rewritten, and the project's checkout is not touched.
+    /// (see [`crate::workspace::Worktree::commit_revert`]), or those named in `only` by their
+    /// [`Jobs::landed_units`] ids. The caller sends the returned commit through the merge queue
+    /// like any other. A conflict, an unknown id or nothing left to revert refuses, with no job
+    /// made. History is not rewritten, and the project's checkout is not touched.
     pub(crate) fn prepare_revert(
         &self,
         room: &Room,
         selector: &str,
         by: Reviewer,
+        only: Option<&[usize]>,
     ) -> Result<(String, PendingMerge, String)> {
+        let only: Option<std::collections::BTreeSet<usize>> =
+            only.map(|ids| ids.iter().copied().collect());
         let _lock = self.lock()?;
         let mut job = self.selected_job(selector)?;
         ensure!(
@@ -695,14 +704,18 @@ impl Jobs {
         let seed = RandomState::new().hash_one(Utc::now()) as u32 % ID_SPACE;
         let (id, log) = self.reserve_id(seed)?;
         drop(log);
-        let subject = format!(
-            "Revert \"{}\"",
-            crate::workspace::chair_subject(&job.id, false)
-        );
-        let prepared = (|| -> Result<(Worktree, String, Vec<PathBuf>)> {
+        // `names` holds the chosen changes, and nothing when the whole job goes back.
+        let prepared = (|| -> Result<(Worktree, String, Vec<PathBuf>, Vec<String>)> {
             let worktree = Worktree::create_with(room, &id, None, &[])?;
-            let committed = (|| -> Result<(String, Vec<PathBuf>)> {
-                let files = match worktree.commit_revert(&from, &head, base.as_deref(), &subject)? {
+            let committed = (|| -> Result<(String, Vec<PathBuf>, Vec<String>)> {
+                let (target, names) =
+                    worktree.revert_target(&from, &head, base.as_deref(), only.as_ref())?;
+                let subject = format!(
+                    "Revert {}\"{}\"",
+                    if names.is_empty() { "" } else { "part of " },
+                    crate::workspace::chair_subject(&job.id, false)
+                );
+                let files = match worktree.commit_revert(&head, &target, &subject)? {
                     Ok(files) => files,
                     Err(conflicts) => bail!(
                         "cannot revert job {}: later changes overlap it (CONFLICT in {}). Nothing \
@@ -716,17 +729,17 @@ impl Jobs {
                     "nothing to revert: the room branch no longer holds the changes of job {}",
                     job.id
                 );
-                Ok((worktree.seal(&id, &[])?, files))
+                Ok((worktree.seal(&id, &[])?, files, names))
             })();
             match committed {
-                Ok((sealed, files)) => Ok((worktree, sealed, files)),
+                Ok((sealed, files, names)) => Ok((worktree, sealed, files, names)),
                 Err(error) => {
                     let _ = worktree.cleanup();
                     Err(error)
                 }
             }
         })();
-        let (worktree, sealed, files) = match prepared {
+        let (worktree, sealed, files, names) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = fs::remove_file(self.path(&id, "log")?);
@@ -738,11 +751,27 @@ impl Jobs {
             Reviewer::Leader => "leader",
             Reviewer::User => "user",
         };
-        let task = format!(
-            "Revert job {} (asked by the {who}): {}",
-            job.id,
-            events::first_line(&job.task, 80)
-        );
+        let title = events::first_line(&job.task, 80);
+        let chosen: Vec<usize> = if names.is_empty() {
+            Vec::new()
+        } else {
+            only.into_iter().flatten().collect()
+        };
+        let (what, task) = if chosen.is_empty() {
+            (
+                format!("the changes of job {}", job.id),
+                format!("Revert job {} (asked by the {who}): {title}", job.id),
+            )
+        } else {
+            let ids: Vec<String> = chosen.iter().map(usize::to_string).collect();
+            let what = format!("only change(s) {} of job {}", ids.join(", "), job.id);
+            let count = names.len();
+            let task = format!(
+                "Revert {what} (asked by the {who}): {}. That job: {title}",
+                first_few(names.into_iter(), count)
+            );
+            (what, task)
+        };
         let mut revert = Job::running(
             id.clone(),
             REVERT_AGENT,
@@ -759,6 +788,7 @@ impl Jobs {
             .map(|file| file.to_string_lossy().into_owned())
             .collect();
         revert.reverts = Some(job.id.clone());
+        revert.reverts_only = chosen;
         revert.result = Some(json!({"id": id, "agent": REVERT_AGENT}));
         let now = Utc::now();
         revert.status = Status::Merging;
@@ -768,8 +798,7 @@ impl Jobs {
         atomic_write(
             &self.path(&id, "md")?,
             format!(
-                "Done: reverted the changes of job {} in a new commit: {}\n",
-                job.id,
+                "Done: reverted {what} in a new commit: {}\n",
                 revert.paths.join(", ")
             )
             .as_bytes(),
@@ -804,7 +833,20 @@ impl Jobs {
         by: Reviewer,
         program: Option<&Path>,
     ) -> Result<Value> {
-        let (id, _, reverted) = self.prepare_revert(room, selector, by)?;
+        self.hand_off_revert_of(room, selector, by, None, program)
+    }
+
+    /// As [`Jobs::hand_off_revert`]; with `only`, takes back just those changes of the job, by
+    /// their [`Jobs::landed_units`] ids.
+    pub fn hand_off_revert_of(
+        &self,
+        room: &Room,
+        selector: &str,
+        by: Reviewer,
+        only: Option<&[usize]>,
+        program: Option<&Path>,
+    ) -> Result<Value> {
+        let (id, _, reverted) = self.prepare_revert(room, selector, by, only)?;
         if let Err(error) = self.hand_off_merge(room, &id, program) {
             self.finish_merge(&id, false, Some(format!("{error:#}")))?;
             return Err(error.context(format!(
@@ -812,6 +854,28 @@ impl Jobs {
             )));
         }
         Ok(json!({"id": id, "reverts": reverted, "status": "merging"}))
+    }
+
+    /// The changes of a landed job that can be reverted one by one (#170), placed in the lines of
+    /// [`Jobs::show_diff`]. They are numbered on the job's own changes, so later work on the
+    /// branch never renumbers them. Empty for a job with no landed commits of its own.
+    pub fn landed_units(
+        &self,
+        room: &Room,
+        selector: &str,
+    ) -> Result<Vec<crate::workspace::hunks::Unit>> {
+        let job = {
+            let _lock = self.lock()?;
+            self.selected_job(selector)?
+        };
+        if !job.merge_landed() {
+            return Ok(Vec::new());
+        }
+        let Ok(Source::Project { from, commit, base }) = job.diff_source() else {
+            return Ok(Vec::new());
+        };
+        let project = crate::room_locator::checkout_project(room)?;
+        crate::workspace::hunks::landed_units(&project, &from, &commit, base.as_deref())
     }
 
     /// Whether job `id` is a revert: roomia wrote its commit, and no agent can resolve or fix it.

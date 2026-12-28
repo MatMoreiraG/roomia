@@ -769,12 +769,17 @@ pub fn land(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> Result
 }
 
 /// Reverts the landed job `selector` for `by` (#170) and waits for the merge: a new commit that
-/// takes back that job's own changes, through the merge queue like any other job. Later changes
-/// that overlap them refuse it at once. See [`Jobs::hand_off_revert`] for a caller that must not
-/// wait.
-pub fn revert_job(room: &Room, by: jobs::Reviewer, selector: &str) -> Result<Value> {
+/// takes back that job's own changes, or those named in `only` by their [`Jobs::landed_units`]
+/// ids, through the merge queue like any other job. Later changes that overlap them refuse it at
+/// once. See [`Jobs::hand_off_revert_of`] for a caller that must not wait.
+pub fn revert_job(
+    room: &Room,
+    by: jobs::Reviewer,
+    selector: &str,
+    only: Option<&[usize]>,
+) -> Result<Value> {
     let jobs = Jobs::new(room);
-    let (id, pending, reverted) = jobs.prepare_revert(room, selector, by)?;
+    let (id, pending, reverted) = jobs.prepare_revert(room, selector, by, only)?;
     let outcome = land(room, &jobs, &id, pending)?;
     Ok(serde_json::json!({"id": id, "reverts": reverted, "merge": outcome}))
 }
@@ -8283,7 +8288,7 @@ mod tests {
         fs::write(fx.project.join("seed"), "uncommitted\n")?;
         let before = fx.head()?;
 
-        let reverted = revert_job(&fx.room, jobs::Reviewer::User, &id)?;
+        let reverted = revert_job(&fx.room, jobs::Reviewer::User, &id, None)?;
 
         assert_eq!(reverted["reverts"], id.as_str(), "{reverted}");
         assert!(!fx.project.join("feature").exists(), "{reverted}");
@@ -8302,7 +8307,7 @@ mod tests {
             &["merge-base", "--is-ancestor", &before, "HEAD"],
         )?;
 
-        let again = revert_job(&fx.room, jobs::Reviewer::Leader, &id).unwrap_err();
+        let again = revert_job(&fx.room, jobs::Reviewer::Leader, &id, None).unwrap_err();
         assert!(
             format!("{again:#}").contains("nothing to revert"),
             "{again:#}"
@@ -8318,7 +8323,7 @@ mod tests {
         commit(&fx.project, "feature", "later edit\n")?;
         let before = fx.head()?;
 
-        let error = revert_job(&fx.room, jobs::Reviewer::User, &id).unwrap_err();
+        let error = revert_job(&fx.room, jobs::Reviewer::User, &id, None).unwrap_err();
 
         let error = format!("{error:#}");
         assert!(error.contains("cannot revert job"), "{error}");
@@ -8331,12 +8336,164 @@ mod tests {
         Ok(())
     }
 
+    /// Thirty numbered lines, with those of `changed` replaced.
+    fn thirty_lines(changed: &[(usize, &str)]) -> String {
+        (1..=30)
+            .map(|number| {
+                let text = changed.iter().find(|(at, _)| *at == number);
+                text.map_or_else(|| format!("line {number}\n"), |(_, text)| format!("{text}\n"))
+            })
+            .collect()
+    }
+
+    /// A finished job that landed three changes: the new file `extra` (1), and line 2 (2) and
+    /// line 25 (3) of `lines`.
+    fn landed_in_parts(fx: &Fixture, jobs: &Jobs) -> Result<String> {
+        commit(&fx.project, "lines", &thirty_lines(&[]))?;
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit in parts",
+            |id| {
+                let worktree = Worktree::create(&fx.room, id)?;
+                commit(&worktree.path, "extra", "extra\n")?;
+                let edited = thirty_lines(&[(2, "two"), (25, "twenty five")]);
+                commit(&worktree.path, "lines", &edited)?;
+                let head = worktree.seal(id, &[])?;
+                jobs.save_reply(id, "Done: x")?;
+                jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+                jobs.enter_merge(id)?;
+                let outcome = fx.process(id, PendingMerge::new(worktree, head));
+                assert!(outcome.state.landed(), "{outcome:?}");
+                jobs.finish_merge(id, true, None)?;
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "reply"}),
+        )?;
+        let units = jobs.landed_units(&fx.room, &id)?;
+        assert_eq!(units.len(), 3, "{units:?}");
+        assert_eq!(units[0].label(), "extra (whole: new file)");
+        Ok(id)
+    }
+
+    /// The record of the job `reverted` names, as [`revert_job`] returned it.
+    fn revert_record(fx: &Fixture, reverted: &Value) -> Result<Vec<u8>> {
+        let id = reverted["id"].as_str().context("no revert job")?;
+        Ok(fs::read(
+            fx.room.path().join("jobs").join(format!("{id}.json")),
+        )?)
+    }
+
+    #[test]
+    fn parts_of_a_landed_job_are_reverted_one_after_another() -> Result<()> {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let id = landed_in_parts(&fx, &jobs)?;
+        let units = jobs.landed_units(&fx.room, &id)?;
+        let user = jobs::Reviewer::User;
+
+        // One hunk goes back; the other one and the new file stay.
+        let first = revert_job(&fx.room, user, &id, Some(&[2]))?;
+        assert_eq!(
+            fs::read_to_string(fx.project.join("lines"))?,
+            thirty_lines(&[(25, "twenty five")]),
+            "{first}"
+        );
+        assert!(fx.project.join("extra").exists());
+        let record = revert_record(&fx, &first)?;
+        let task = serde_json::from_slice::<Value>(&record)?["task"].to_string();
+        assert!(
+            task.contains(&format!("only change(s) 2 of job {id}")) && task.contains("lines @@"),
+            "{task}"
+        );
+        // The job does not read as reverted, and its changes keep their numbers.
+        assert_eq!(jobs::standing_revert(&record, jobs::Status::Done), None);
+        assert_eq!(jobs.landed_units(&fx.room, &id)?, units);
+
+        // The new file goes back whole.
+        let second = revert_job(&fx.room, user, &id, Some(&[1]))?;
+        assert!(!fx.project.join("extra").exists(), "{second}");
+        assert_eq!(
+            fs::read_to_string(fx.project.join("lines"))?,
+            thirty_lines(&[(25, "twenty five")])
+        );
+
+        // Without a choice, what is left goes back.
+        let rest = revert_job(&fx.room, user, &id, None)?;
+        assert_eq!(
+            fs::read_to_string(fx.project.join("lines"))?,
+            thirty_lines(&[]),
+            "{rest}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_partial_revert_keeps_later_work_and_refuses_what_overlaps() -> Result<()> {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let id = landed_in_parts(&fx, &jobs)?;
+        let later = [(2, "later two"), (14, "later"), (25, "twenty five")];
+        commit(&fx.project, "lines", &thirty_lines(&later))?;
+        let before = fx.head()?;
+        let records = || -> Result<usize> {
+            let mut count = 0;
+            for entry in fs::read_dir(fx.room.path().join("jobs"))? {
+                count += usize::from(entry?.path().extension().is_some_and(|ext| ext == "json"));
+            }
+            Ok(count)
+        };
+        let made = records()?;
+
+        let error = revert_job(&fx.room, jobs::Reviewer::User, &id, Some(&[2])).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("CONFLICT in lines"), "{error}");
+        assert_eq!(fx.head()?, before);
+        assert_eq!(records()?, made);
+
+        let reverted = revert_job(&fx.room, jobs::Reviewer::User, &id, Some(&[3]))?;
+        assert_eq!(
+            fs::read_to_string(fx.project.join("lines"))?,
+            thirty_lines(&later[..2]),
+            "{reverted}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_partial_revert_needs_known_changes_and_all_of_them_are_a_full_one() -> Result<()> {
+        let fx = Fixture::new()?;
+        let jobs = Jobs::new(&fx.room);
+        let id = landed_in_parts(&fx, &jobs)?;
+        let before = fx.head()?;
+        let refused: [(&[usize], &str); 3] = [
+            (&[4], "there is no change 4"),
+            (&[0, 1], "there is no change 0"),
+            (&[], "name at least one"),
+        ];
+        for (only, why) in refused {
+            let error = revert_job(&fx.room, jobs::Reviewer::User, &id, Some(only)).unwrap_err();
+            assert!(format!("{error:#}").contains(why), "{error:#}");
+        }
+        assert_eq!(fx.head()?, before);
+
+        let all = revert_job(&fx.room, jobs::Reviewer::User, &id, Some(&[1, 2, 3]))?;
+        assert!(!fx.project.join("extra").exists(), "{all}");
+        assert_eq!(
+            fs::read_to_string(fx.project.join("lines"))?,
+            thirty_lines(&[])
+        );
+        let record = revert_record(&fx, &all)?;
+        assert_eq!(jobs::standing_revert(&record, jobs::Status::Done), Some(id));
+        Ok(())
+    }
+
     #[test]
     fn a_job_that_never_landed_cannot_be_reverted() -> Result<()> {
         let fx = Fixture::new()?;
         let jobs = Jobs::new(&fx.room);
         let id = parked_job(&fx, &jobs, true)?;
-        let error = revert_job(&fx.room, jobs::Reviewer::User, &id).unwrap_err();
+        let error = revert_job(&fx.room, jobs::Reviewer::User, &id, None).unwrap_err();
         assert!(
             format!("{error:#}").contains("only a landed job"),
             "{error:#}"
