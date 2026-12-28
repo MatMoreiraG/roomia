@@ -2207,7 +2207,9 @@ fn approvals_command(
         }
         ApprovalsAction::Answer { id, decision, .. } => (
             id.context("missing request id")?,
-            decision.context("missing decision: approve or deny")?.into(),
+            decision
+                .context("missing decision: approve or deny")?
+                .into(),
         ),
         ApprovalsAction::Policy {
             account,
@@ -2865,15 +2867,7 @@ fn run(
             recover,
             json,
             ..
-        } => job_command(
-            id,
-            target,
-            more,
-            timeout,
-            until,
-            (recover, json),
-            room_path,
-        )?,
+        } => job_command(id, target, more, timeout, until, (recover, json), room_path)?,
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
         Action::Tests {
             action: TestsAction::Detect { write },

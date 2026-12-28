@@ -17,7 +17,7 @@ use roomia_core::{
 
 pub fn run(file: &Path, room_path: &Path) -> Result<()> {
     let room = Room::open(room_path)?;
-    let workspace = roomia_platform::fs::canonicalize(&room.workspace())?;
+    let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
     let absolute = std::path::absolute(file)?;
     let (parent, name) = absolute
         .parent()

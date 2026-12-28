@@ -45,7 +45,7 @@ pub(crate) use audit::{Audit, Protection, git_hooks};
 pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 
 # [room]
-# chairs = 4
+# chairs = 1
 # [workspace]
 # path = "."  # relative to the folder holding .roomia, or an absolute path
 # default_junior = "exclusive"  # lock for intern and junior jobs when worktrees are off

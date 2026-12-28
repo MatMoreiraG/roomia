@@ -11,8 +11,7 @@ use std::{
 use anyhow::{Context, Result};
 use chrono::Utc;
 use roomia_core::{
-    call_approval,
-    leader_switch,
+    call_approval, leader_switch,
     names::Names,
     profile::custom::{self, Seen},
     quota::{BudgetsFile, Period},

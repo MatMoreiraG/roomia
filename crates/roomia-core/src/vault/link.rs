@@ -929,7 +929,10 @@ impl Repair {
             return None;
         }
         let path = link_name(inner);
-        if self.wiki.contains(path.strip_suffix(".md").unwrap_or(&path)) {
+        if self
+            .wiki
+            .contains(path.strip_suffix(".md").unwrap_or(&path))
+        {
             return None;
         }
         let label = label.unwrap_or(target).trim();

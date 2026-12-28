@@ -314,8 +314,7 @@ pub fn new_user_note(room: &Room, title: Option<&str>, file: Option<&Path>) -> R
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("could not create {}", path.display()));
+                return Err(error).with_context(|| format!("could not create {}", path.display()));
             }
         }
         if let Err(error) = vault.save_user_note(NoteActor::User, &format!("user/{name}"), &text) {
@@ -377,12 +376,7 @@ pub fn affects(room: &Room, cwd: &Path, path: &Path) -> Result<String> {
     match vault.affects(&target.path)? {
         Some(found) => write_affects(&mut out, &found),
         None => {
-            let anchors: Vec<String> = target
-                .note
-                .paths()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let anchors: Vec<String> = target.note.paths().into_iter().map(str::to_owned).collect();
             section_all(&mut out, "Anchored at", &anchors);
         }
     }
@@ -408,9 +402,8 @@ pub fn affects(room: &Room, cwd: &Path, path: &Path) -> Result<String> {
 }
 
 fn write_affects(out: &mut String, found: &Affects) {
-    let count = |lines: &Option<usize>| {
-        lines.map_or_else(String::new, |lines| format!(" ({lines} lines)"))
-    };
+    let count =
+        |lines: &Option<usize>| lines.map_or_else(String::new, |lines| format!(" ({lines} lines)"));
     let look = match &found.look {
         Look::Fresh => "fresh".to_owned(),
         Look::Untied => "names no code".to_owned(),
