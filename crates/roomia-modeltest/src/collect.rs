@@ -90,19 +90,19 @@ pub fn collect(root: &Path, manifest: &Manifest) -> Result<Files> {
         }
         let meta = fs::symlink_metadata(&file)?;
         ensure!(meta.is_file(), "non-regular artifact");
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             ensure!(meta.nlink() == 1, "linked artifact");
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
         }
         ensure!(meta.len() <= left, "oversized artifact");
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
         let handle = options.open(&file)?;
         #[cfg(unix)]
         {

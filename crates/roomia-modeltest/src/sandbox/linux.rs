@@ -1,14 +1,17 @@
 use super::{Execution, Stop};
 use crate::{Limits, Runtime, digest};
 use anyhow::{Context, Result, bail, ensure};
+// The parent selects the Linux backend. The workspace checks Unix APIs
+// in each source file independently, so guard those items locally too.
+#[cfg(unix)]
+use std::os::{
+    fd::AsRawFd,
+    unix::{fs::FileExt, process::CommandExt},
+};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Seek, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{fs::FileExt, process::CommandExt},
-    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -45,6 +48,7 @@ fn version(s: &str) -> Result<[u32; 3]> {
     Ok(parts)
 }
 
+#[cfg(unix)]
 impl Sandbox {
     pub fn new(rt: &Runtime) -> Result<Self> {
         let (binary, actual, stdlib) = match rt.name.as_str() {
@@ -235,6 +239,7 @@ impl Sandbox {
 // Classic BPF, installed by bubblewrap immediately before exec. Permit one
 // process even if the manifest allows more. RLIMIT_NPROC counts the host UID
 // and would make the outcome depend on unrelated desktop processes.
+#[cfg(unix)]
 fn filter() -> Result<File> {
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000003e;
@@ -288,6 +293,7 @@ fn filter() -> Result<File> {
 }
 
 struct Guard(Child);
+#[cfg(unix)]
 impl Drop for Guard {
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
@@ -301,6 +307,7 @@ impl Drop for Guard {
     }
 }
 
+#[cfg(unix)]
 fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
     // SAFETY: the pipe is live and owned by this invocation.
     if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
@@ -320,6 +327,7 @@ fn drain(pipe: &mut impl Read, out: &mut Vec<u8>, remaining: &mut u64) -> io::Re
 }
 
 // Only the supervisor can write this file. The sandbox cannot supply a PID.
+#[cfg(unix)]
 fn status(file: &File) -> Result<(Option<i32>, Option<i32>)> {
     let mut data = [0; 4096];
     let n = file.read_at(&mut data, 0)?;
@@ -336,6 +344,7 @@ fn status(file: &File) -> Result<(Option<i32>, Option<i32>)> {
     Ok((pid, code))
 }
 
+#[cfg(unix)]
 fn exhausted(pid: i32, ms: u64) -> bool {
     let mut id = 0;
     let mut time = libc::timespec {
@@ -403,6 +412,7 @@ fn supervise(child: Child, info: File, limits: &Limits) -> Result<Execution> {
     Ok(out)
 }
 
+#[cfg(unix)]
 fn kill_payload(pid: i32, parent: u32) {
     use std::os::fd::{FromRawFd, OwnedFd};
     // SAFETY: pidfd_open returns either a new owned fd or -1.
