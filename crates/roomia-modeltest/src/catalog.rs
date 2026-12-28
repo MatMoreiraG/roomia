@@ -28,7 +28,42 @@ impl Entry {
     }
 }
 
-/// The problems of `edition`. None yet: each one comes in when it passes its entry gate.
-pub fn problems(_edition: &str) -> Vec<Entry> {
-    Vec::new()
+/// The problems of `edition`. Read the scenario from the generator so that
+/// the catalog and the grader always agree on which observations belong together.
+pub fn problems(edition: &str) -> Vec<Entry> {
+    if edition != EDITION {
+        return Vec::new();
+    }
+    type Maker = fn(u8, u64) -> Result<Box<dyn Problem>>;
+    let makers: [Maker; 3] = [
+        |level, seed| {
+            Ok(Box::new(crate::travel_notice::TravelNotice::new(
+                level, seed,
+            )?))
+        },
+        |level, seed| Ok(Box::new(crate::booking::Booking::new(level, seed)?)),
+        |level, seed| {
+            Ok(Box::new(crate::card_settlement::CardSettlement::new(
+                level, seed,
+            )?))
+        },
+    ];
+    let mut entries = Vec::new();
+    for make in makers {
+        for level in 1..=3 {
+            for seed in 1..=4 {
+                let problem = make(level, seed).expect("invalid fixed edition fixture");
+                let m = problem.manifest();
+                entries.push(Entry {
+                    id: format!("{}-{level}-{seed}", m.problem),
+                    family: m.family,
+                    level,
+                    seed,
+                    cluster: m.cluster.clone(),
+                    make,
+                });
+            }
+        }
+    }
+    entries
 }
