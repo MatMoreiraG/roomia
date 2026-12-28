@@ -718,6 +718,20 @@ enum SettingsAction {
         #[arg(long)]
         all: bool,
     },
+    /// Print the value in use for a settings.json key.
+    ///
+    /// Also takes model_permissions.accounts.ACCOUNT.models.MODEL and .efforts.EFFORT.
+    Get { key: String },
+    /// Set a settings.json key, with the checks of the app's Settings window. Only the user, from
+    /// their own terminal.
+    Set {
+        key: String,
+        /// true or false, a number, a word, or a comma-separated list, as the key takes.
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+    /// Remove a settings.json key so its default applies. Only the user, from their own terminal.
+    Unset { key: String },
 }
 
 #[derive(Subcommand)]
@@ -4204,6 +4218,17 @@ fn settings_command(action: SettingsAction) -> Result<()> {
     match action {
         SettingsAction::List { all } => {
             print_settings(&mut io::stdout().lock(), all)?;
+        }
+        SettingsAction::Get { key } => {
+            println!("{}", SettingsFile::load_default()?.get_text(&key)?);
+        }
+        SettingsAction::Set { key, value } => {
+            user_command()?;
+            SettingsFile::load_default()?.set_text(&key, &value)?;
+        }
+        SettingsAction::Unset { key } => {
+            user_command()?;
+            SettingsFile::load_default()?.unset_key(&key)?;
         }
     }
     Ok(())

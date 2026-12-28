@@ -389,6 +389,8 @@ Guides for the files you are most likely to edit: [themes](docs/themes.md), [tra
 
 Settings shows a small set of rows by default. To see every Settings key with its default and a short description, run `roomia settings list --all`. The listing marks advanced keys and shows which file to edit. Add a key to `settings.json`, `hardware.toml`, the selected theme file, or the room’s `routing.toml` as listed, and its row appears in Settings. Turning a switch off saves `false`. Reset on an advanced row saves its default explicitly, keeping the row visible.
 
+To read or change `settings.json` from a terminal, use `roomia settings get KEY`, `roomia settings set KEY VALUE` and `roomia settings unset KEY`. They take the keys listed for `settings.json` (with the agent's name for `AGENT`) and the model and effort marks `model_permissions.accounts.ACCOUNT.models.MODEL` and `model_permissions.accounts.ACCOUNT.efforts.EFFORT` (`blocked`, `ask` or `direct`), with the same checks as the app. `unset` removes the key, so the default applies. `set` and `unset` run only from your own terminal, not from an agent job or a leader session.
+
 ## Safety
 
 The leader and the user are not restricted. Everything below applies to agents roomia calls.
