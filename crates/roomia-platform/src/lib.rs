@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`desktop`], [`memory`], [`load`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`host`], [`desktop`], [`memory`], [`load`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -1799,6 +1799,14 @@ pub mod pty {
     /// Windows (which would need ConPTY) report `ErrorKind::Unsupported`.
     pub fn open(rows: u16, cols: u16) -> io::Result<Pty> {
         imp::open_pty(rows, cols)
+    }
+}
+
+/// The computer itself.
+pub mod host {
+    /// Its network name; `None` when the system does not say.
+    pub fn name() -> Option<String> {
+        crate::imp::host_name().filter(|name| !name.is_empty())
     }
 }
 

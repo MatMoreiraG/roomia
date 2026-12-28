@@ -195,11 +195,11 @@ fn details_keep_the_sources_apart() -> Result<()> {
 
     let out = fixture.scores(&["--details"])?;
     for expected in [
-        "A note adds together the runs of all its sources (this computer, community)",
+        "A note adds together the runs of all its sources (this computer, from the community)",
         "CLI 2.1.0, edition 2026.1",
         "  this computer: 2 runs, from 2026-12-20 to 2026-12-20",
         "    level 2 code: 1/2 usable, interval ",
-        "  community: 1 run, from 2026-11-02 to 2026-11-02",
+        "  from the community: 1 run, from 2026-11-02 to 2026-11-02",
         "    level 1 code: 1/1 usable, interval ",
         "  not in the notes: 1 run of CLI 1.0.0",
     ] {

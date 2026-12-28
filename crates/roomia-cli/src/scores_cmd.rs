@@ -1,6 +1,7 @@
 //! `roomia scores`: the notes of the tested models. It reads the result files in roomia's config
 //! folder and nothing else: no agent runs, no quota is spent and nothing goes on the network.
-//! `roomia scores test`, which does run agents, is in [`crate::scores_test`].
+//! `roomia scores test`, which does run agents, is in [`crate::scores_test`], and
+//! `roomia scores send`, which does use the network, in [`crate::scores_send`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,12 +19,14 @@ use roomia_core::{
 };
 use serde::Serialize;
 
-use crate::{menu, scores_test};
+use crate::{menu, scores_send, scores_test};
 
 #[derive(clap::Subcommand)]
 enum Command {
     /// Run the model test for one configuration; without --yes it only prints the plan.
     Test(scores_test::Args),
+    /// Show the file that would send one result to roomia; it goes only after you confirm.
+    Send(scores_send::Args),
 }
 
 #[derive(clap::Args)]
@@ -134,8 +137,10 @@ pub fn notes(store: &Store, edition: &str, model: &str) -> Result<String> {
 }
 
 pub fn run(args: &Args, room: &Path) -> Result<()> {
-    if let Some(Command::Test(test)) = &args.command {
-        return scores_test::run(test, room);
+    match &args.command {
+        Some(Command::Test(test)) => return scores_test::run(test, room),
+        Some(Command::Send(send)) => return scores_send::run(send),
+        None => {}
     }
     let report = report(&Store::open()?, args)?;
     if args.json {
@@ -344,7 +349,7 @@ fn source_name(source: Source) -> &'static str {
     match source {
         Source::Shipped => "shipped",
         Source::Local => "this computer",
-        Source::Imported => "community",
+        Source::Imported => "from the community",
     }
 }
 

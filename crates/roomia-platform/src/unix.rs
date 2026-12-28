@@ -629,6 +629,19 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
     Ok(Command::new("/bin/sh"))
 }
 
+// ---- host ----
+
+pub(crate) fn host_name() -> Option<String> {
+    let mut name = [0u8; 256];
+    // SAFETY: gethostname writes at most `name.len()` bytes into this live, writable buffer.
+    let result = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) };
+    if result != 0 {
+        return None;
+    }
+    let end = name.iter().position(|byte| *byte == 0)?;
+    Some(String::from_utf8_lossy(&name[..end]).into_owned())
+}
+
 // ---- desktop ----
 
 pub(crate) fn copy_text(text: &str) -> bool {

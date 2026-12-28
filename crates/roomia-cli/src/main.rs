@@ -53,6 +53,7 @@ mod prompt_check;
 mod providers;
 mod sandbox_cmd;
 mod scores_cmd;
+mod scores_send;
 mod scores_test;
 mod statusline;
 mod vault;

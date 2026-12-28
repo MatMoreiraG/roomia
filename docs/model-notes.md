@@ -3,7 +3,8 @@
 Roomia ships no results. Until you have some, the menu says "not tested" on every row.
 
 Run `roomia scores test --agent NAME --model MODEL` to see the plan. Add `--yes` to spend
-quota and run it, or `--resume --yes` to continue. Results stay on this computer. `--json` prints
+quota and run it, or `--resume --yes` to continue. Results stay on this computer unless you send
+them. `--json` prints
 the plan and each session as JSON, one object per line.
 
 In the desktop app, press **Test** on the Quota card. You pick the agent, model, effort and size,
@@ -15,6 +16,33 @@ Clean sessions require Linux, bubblewrap with user namespaces, and a Claude or C
 with its own file-based login. Only the task folder is writable on the host. The CLI gets
 a fresh home and a read-only login file. If sign-in needs updating, refresh it outside
 the test before resuming. Other services and saved keys or tokens are refused.
+
+## Keep a result, or send it
+
+When a run ends you choose: keep the result on this computer (the default), or send it to roomia
+as well. A result you kept can be sent later, with `roomia scores send` or from the list of
+results in the app.
+
+```
+roomia scores send [--service NAME] [--model M] [--effort E]
+roomia scores send --confirm SHA256
+```
+
+The first command builds the file, saves it in the `outbox` folder next to the results and shows
+all of it. Nothing is sent. At a terminal it then asks; elsewhere, the second command sends the
+file that was shown, and refuses one that changed since. Sending opens a pull request on
+`MatMoreiraG/roomia` with your own GitHub login, through `gh`, from a fork in your account. If
+`gh` is missing or fails, roomia gives you the saved file and opens the page where you can add
+it. There is no server, no upload in the background and no setting to always send.
+
+- **What goes:** for each session, the four records (problem, submission, evidence, score) and the
+  files the model delivered. They are public, and labelled "from the community".
+- **What never goes:** your user name, the computer's name, paths, account names or plans, quota
+  figures, and anything of your own projects. A session whose delivery holds your home folder,
+  user name or computer name, or is not text, is left out, and roomia says which file and why.
+
+Your GitHub login is public in the pull request. The commit uses GitHub's no-reply address, not
+your e-mail.
 
 ## The menu
 

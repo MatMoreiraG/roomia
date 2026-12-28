@@ -1,6 +1,7 @@
 //! `roomia scores test`: the model test for one configuration, run by the person from the
 //! terminal. Nothing here starts by itself: without `--yes` it only prints the plan. Results stay
-//! in roomia's config folder, and nothing is sent anywhere.
+//! in roomia's config folder. At the end of a run the person may send them with
+//! [`crate::scores_send`]; nothing here sends anything.
 //!
 //! The agent call is behind [`Sessions`] and the account's quota behind [`Account`], so that
 //! everything else runs in tests without spending anything.
@@ -41,7 +42,7 @@ use roomia_modeltest::{
 use roomia_platform::fs::FileLock as _;
 use serde::{Deserialize, Serialize};
 
-use crate::{calls::refuse_model_above_plan, menu, scores_cmd};
+use crate::{calls::refuse_model_above_plan, menu, scores_cmd, scores_send};
 
 /// Problems of a quick run, all of one category.
 const QUICK: usize = 12;
@@ -53,8 +54,24 @@ const CLAIMS_FILE: &str = "claims.json";
 const MAX_CLAIMS_BYTES: u64 = 64 * 1024;
 /// In a saved bundle: the observation that is still to be added to the results.
 const PENDING: &str = "pending.json";
+/// The tools a session has, as its evidence says.
+pub const TOOLS: &str = "cli defaults";
 /// Held while a result is saved, so that `--stop-with-stdin` never cuts a save short.
 static SAVING: Mutex<()> = Mutex::new(());
+
+/// The longest a session of this level may take.
+fn minutes(level: u8) -> u64 {
+    match level {
+        1 => 15,
+        2 => 30,
+        _ => 60,
+    }
+}
+
+/// The same, as the evidence says it.
+pub fn budget(level: u8) -> String {
+    format!("{} min", minutes(level))
+}
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -285,7 +302,10 @@ impl Event<'_> {
                 format!("{sessions} sessions run, {tokens} tokens.")
             }
             Self::Results { notes } => {
-                format!("\n{notes}\nThese results are on this computer only; nothing was sent.")
+                format!(
+                    "\n{notes}\nThese results are on this computer only; nothing was sent. \
+                     `roomia scores send` can send them."
+                )
             }
             Self::Paused { reason } => (*reason).to_owned(),
         })
@@ -637,6 +657,7 @@ pub fn run(args: &Args, room_path: &Path) -> Result<()> {
         model: args.model.clone(),
         effort,
     };
+    let mut complete = false;
     execute(
         &request,
         &Store::open()?,
@@ -645,6 +666,7 @@ pub fn run(args: &Args, room_path: &Path) -> Result<()> {
         &mut account,
         // A reader that went away must not end a run with paid sessions in it.
         &mut |event| {
+            complete |= matches!(event, Event::AllRun { .. });
             let line = if args.json {
                 serde_json::to_string(event).ok()
             } else {
@@ -654,7 +676,12 @@ pub fn run(args: &Args, room_path: &Path) -> Result<()> {
                 let _ = writeln!(io::stdout(), "{line}");
             }
         },
-    )
+    )?;
+    if complete && !args.json && !args.stop_with_stdin {
+        let who = &request.who;
+        scores_send::offer(&who.service, &who.model, who.effort.as_deref())?;
+    }
+    Ok(())
 }
 
 /// Why a run ended before its last session.
@@ -1079,11 +1106,6 @@ impl Running<'_> {
             }
             let problem = self.problems[&planned.entry.id].as_ref();
             let folder = modeltest::prepare(problem)?;
-            let minutes = match planned.entry.level {
-                1 => 15,
-                2 => 30,
-                _ => 60,
-            };
             say(&Event::SessionStarted {
                 at: at + 1,
                 of: todo.len(),
@@ -1096,7 +1118,7 @@ impl Running<'_> {
                 model: &who.model,
                 effort: who.effort.as_deref(),
                 prompt: PROMPT,
-                limit: Duration::from_secs(minutes * 60),
+                limit: Duration::from_secs(minutes(planned.entry.level) * 60),
             });
             tokens = tokens.saturating_add(ran.tokens);
             let number = attempt(self.runs, who, planned);
@@ -1163,8 +1185,8 @@ impl Running<'_> {
                     model: who.model.clone(),
                     effort: who.effort.clone(),
                     cli: version.clone(),
-                    tools: "cli defaults".to_owned(),
-                    budget: format!("{minutes} min"),
+                    tools: TOOLS.to_owned(),
+                    budget: budget(planned.entry.level),
                 },
                 answered_by: answered_by.clone(),
                 source: modeltest::Source::Attested,

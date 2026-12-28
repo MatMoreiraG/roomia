@@ -943,6 +943,10 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
 // ---- desktop ----
 
 /// `clip.exe` reads UTF-16 with a byte order mark.
+pub(crate) fn host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
 pub(crate) fn copy_text(text: &str) -> bool {
     crate::desktop::pipe_to("clip", &[], &crate::desktop::utf16_with_bom(text))
 }

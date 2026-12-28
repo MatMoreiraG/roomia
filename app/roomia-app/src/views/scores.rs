@@ -1,12 +1,14 @@
 //! The Model test window: pick a model, see the plan and its cost, run it, and read the notes.
-//! What may happen when is decided in `state::scores`; the test is `roomia scores test`.
+//! What may happen when is decided in `state::scores`; the test is `roomia scores test`, and a
+//! result is sent, when the person wants it, with `roomia scores send`.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, ops::Range, path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Stateful,
-    Subscription, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, div, prelude::*, px, size,
+    AnyElement, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent,
+    ListHorizontalSizingBehavior, Stateful, Subscription, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*,
+    px, size, uniform_list,
 };
 use roomia_core::{
     scores::{Category, Family, Source},
@@ -21,8 +23,9 @@ use crate::{
     state::{
         line_input::{self, LineInput, Outcome},
         scores::{
-            self, EffortPick, End, Event, Filter, Message, Phase, Pick, Planned, Price, PriceKind,
-            Report, Row, Run, Runner, Session, Size, Test,
+            self, EffortPick, End, Event, Filter, LeftOut, LeftOutReason, Message, Offer,
+            OfferPhase, Phase, Pick, Planned, Prepared, Price, PriceKind, Report, Row, Run, Runner,
+            Sent, Session, Size, Test, Tested,
         },
         settings_models::{self, AccountCatalog},
         settings_view::room_folder,
@@ -43,7 +46,7 @@ mod words {
     pub fn private() -> &'static str {
         t(
             "model_test.private",
-            "Nothing is sent anywhere: the results stay on this computer. The sessions run on the agent's own service and use its quota, like any other call.",
+            "The results stay on this computer unless you choose to send them. The sessions run on the agent's own service and use its quota, like any other call.",
         )
     }
     pub fn needs() -> &'static str {
@@ -345,7 +348,132 @@ mod words {
         t("model_test.source_local", "This computer")
     }
     pub fn source_imported() -> &'static str {
-        t("model_test.source_imported", "Community")
+        t("model_test.source_imported", "From the community")
+    }
+    pub fn send_choice() -> &'static str {
+        t("model_test.send_choice", "What to do with this result?")
+    }
+    pub fn keep() -> &'static str {
+        t("model_test.keep", "Keep on this computer")
+    }
+    pub fn kept() -> &'static str {
+        t(
+            "model_test.kept",
+            "Kept on this computer. You can send it later from the results below.",
+        )
+    }
+    pub fn send() -> &'static str {
+        t(
+            "model_test.send",
+            "Send to roomia as well (shows the file first)",
+        )
+    }
+    pub fn send_building() -> &'static str {
+        t(
+            "model_test.send_building",
+            "Building the file. Nothing is sent…",
+        )
+    }
+    pub fn send_title() -> &'static str {
+        t("model_test.send_title", "This is exactly what will be sent")
+    }
+    pub fn send_summary(sessions: usize, bytes: usize) -> String {
+        t(
+            "model_test.send_summary",
+            "The whole file: {sessions} sessions, {bytes} bytes",
+        )
+        .replace("{sessions}", &sessions.to_string())
+        .replace("{bytes}", &bytes.to_string())
+    }
+    pub fn send_path(path: &str) -> String {
+        t("model_test.send_path", "The file is saved in {path}").replace("{path}", path)
+    }
+    pub fn send_public() -> &'static str {
+        t(
+            "model_test.send_public",
+            "Sending opens a pull request on github.com/MatMoreiraG/roomia with your own GitHub login (gh). Everybody can read it, and it is labelled \"from the community\".",
+        )
+    }
+    pub fn send_left_out(session: &str, reason: &str) -> String {
+        t(
+            "model_test.send_left_out",
+            "Not in the file: {session} {reason}",
+        )
+        .replace("{session}", session)
+        .replace("{reason}", reason)
+    }
+    pub fn send_left_out_file(session: &str, file: &str, reason: &str) -> String {
+        t(
+            "model_test.send_left_out_file",
+            "Not in the file: {session}, because {file} {reason}",
+        )
+        .replace("{session}", session)
+        .replace("{file}", file)
+        .replace("{reason}", reason)
+    }
+    pub fn send_why_home_folder() -> &'static str {
+        t(
+            "model_test.send_why_home_folder",
+            "holds the path of a folder of yours",
+        )
+    }
+    pub fn send_why_user_name() -> &'static str {
+        t("model_test.send_why_user_name", "holds your user name")
+    }
+    pub fn send_why_host_name() -> &'static str {
+        t(
+            "model_test.send_why_host_name",
+            "holds this computer's name",
+        )
+    }
+    pub fn send_why_account_name() -> &'static str {
+        t(
+            "model_test.send_why_account_name",
+            "holds the name of an account of yours",
+        )
+    }
+    pub fn send_why_not_text() -> &'static str {
+        t(
+            "model_test.send_why_not_text",
+            "is not text, so it cannot be checked",
+        )
+    }
+    pub fn send_why_not_public() -> &'static str {
+        t(
+            "model_test.send_why_not_public",
+            "is not of a public problem of this edition",
+        )
+    }
+    pub fn send_why_unreadable() -> &'static str {
+        t(
+            "model_test.send_why_unreadable",
+            "has saved records that are missing or changed",
+        )
+    }
+    pub fn send_confirm() -> &'static str {
+        t("model_test.send_confirm", "Send this file")
+    }
+    pub fn send_sending() -> &'static str {
+        t("model_test.send_sending", "Opening the pull request…")
+    }
+    pub fn send_opened(url: &str) -> String {
+        t("model_test.send_opened", "Sent. The pull request is {url}").replace("{url}", url)
+    }
+    pub fn send_open_request() -> &'static str {
+        t("model_test.send_open_request", "Open the pull request")
+    }
+    pub fn send_saved(problem: &str) -> String {
+        t(
+            "model_test.send_saved",
+            "No pull request was opened: {problem}. You can add the saved file yourself on the page that opened.",
+        )
+        .replace("{problem}", problem)
+    }
+    pub fn send_open_page() -> &'static str {
+        t("model_test.send_open_page", "Open the page again")
+    }
+    pub fn send_close() -> &'static str {
+        t("model_test.send_close", "Close")
     }
     pub fn source_line(source: &str, runs: u32, left_out: u32, first: &str, last: &str) -> String {
         t(
@@ -439,6 +567,22 @@ fn source_name(source: Source) -> &'static str {
         Source::Shipped => words::source_shipped(),
         Source::Local => words::source_local(),
         Source::Imported => words::source_imported(),
+    }
+}
+
+fn left_out_text(left: &LeftOut) -> String {
+    let reason = match left.reason {
+        LeftOutReason::HomeFolder => words::send_why_home_folder(),
+        LeftOutReason::UserName => words::send_why_user_name(),
+        LeftOutReason::HostName => words::send_why_host_name(),
+        LeftOutReason::AccountName => words::send_why_account_name(),
+        LeftOutReason::NotText => words::send_why_not_text(),
+        LeftOutReason::NotPublic => words::send_why_not_public(),
+        LeftOutReason::Unreadable => words::send_why_unreadable(),
+    };
+    match &left.file {
+        Some(file) => words::send_left_out_file(&left.session, file, reason),
+        None => words::send_left_out(&left.session, reason),
     }
 }
 
@@ -633,6 +777,9 @@ pub(super) struct ScoresWindow {
     test: Test,
     /// The running test. Dropping it, with the window or the app, stops the test.
     runner: Option<Runner>,
+    /// Whether a result is kept or sent too.
+    offer: Offer,
+    offer_scroll: UniformListScrollHandle,
     ask_close: Option<AskClose>,
     filter: Filter,
     model_input: LineInput,
@@ -668,6 +815,8 @@ impl ScoresWindow {
             catalogs: None,
             test: Test::default(),
             runner: None,
+            offer: Offer::default(),
+            offer_scroll: UniformListScrollHandle::new(),
             ask_close: None,
             filter: Filter::default(),
             model_input: LineInput::default(),
@@ -773,6 +922,7 @@ impl ScoresWindow {
         let Some(request) = self.test.confirm() else {
             return;
         };
+        self.offer.reset();
         cx.notify();
         match Runner::start(self.roomia.clone(), self.room.as_deref(), &request) {
             Ok(runner) => self.runner = Some(runner),
@@ -835,6 +985,55 @@ impl ScoresWindow {
     fn resume(&mut self, cx: &mut Context<Self>) {
         self.test.pick(Pick::Size(Size::Resume));
         self.make_plan(cx);
+    }
+
+    fn keep_result(&mut self, cx: &mut Context<Self>) {
+        self.offer.keep();
+        cx.notify();
+    }
+
+    /// Builds the file that would send a result and shows it. Nothing is sent.
+    fn show_file(&mut self, tested: Tested, cx: &mut Context<Self>) {
+        let Some(asked) = self.offer.build() else {
+            return;
+        };
+        self.offer_scroll = UniformListScrollHandle::new();
+        let (roomia, room) = (self.roomia.clone(), self.room.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let file = cx
+                .background_executor()
+                .spawn(async move { scores::build_file(roomia, room.as_deref(), &tested) })
+                .await;
+            let _ = this.update(cx, |scores, cx| {
+                scores.offer.built(asked, file);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The person confirmed the file on screen: this is the only place where one is sent.
+    fn send_file(&mut self, cx: &mut Context<Self>) {
+        let Some(sha256) = self.offer.confirm() else {
+            return;
+        };
+        let (roomia, room) = (self.roomia.clone(), self.room.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let sent = cx
+                .background_executor()
+                .spawn(async move { scores::send_file(roomia, room.as_deref(), &sha256) })
+                .await;
+            let _ = this.update(cx, |scores, cx| {
+                if let Ok(Sent::Saved { page, .. }) = &sent {
+                    cx.open_url(page);
+                }
+                scores.offer.sent(sent);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// False, with the question on screen, while a test runs that nobody asked to stop.
@@ -1211,7 +1410,193 @@ impl ScoresWindow {
                     ),
                 )
             })
+            .children(self.choice(run, cx))
             .child(self.sessions(run))
+    }
+
+    /// Keep the result of a run, or send it too. Doing nothing keeps it.
+    fn choice(&self, run: &Run, cx: &mut Context<Self>) -> Option<Div> {
+        let theme = &self.theme;
+        let tested = run.tested.clone()?;
+        if run.sessions.is_empty() {
+            return None;
+        }
+        match self.offer.phase() {
+            OfferPhase::Idle => {}
+            OfferPhase::Kept => return Some(note(theme, words::kept())),
+            _ => return None,
+        }
+        Some(
+            self.panel().child(words::send_choice()).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(theme.sizes.pad_small))
+                    .child(
+                        button(theme, "test-keep-result", words::keep(), true)
+                            .on_click(cx.listener(|this, _, _, cx| this.keep_result(cx))),
+                    )
+                    .child(
+                        button(theme, "test-send-result", words::send(), false).on_click(
+                            cx.listener(move |this, _, _, cx| this.show_file(tested.clone(), cx)),
+                        ),
+                    ),
+            ),
+        )
+    }
+
+    /// The file to send, and what came of it, in place of the rest of the window.
+    fn offer(&self, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let page = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .p(px(s.pad))
+            .gap(px(s.pad_small));
+        let buttons = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap(px(s.pad_small));
+        let close = button(theme, "offer-close", words::send_close(), false).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.offer.close();
+                cx.notify();
+            },
+        ));
+        let keep = button(theme, "offer-keep", words::keep(), true)
+            .on_click(cx.listener(|this, _, _, cx| this.keep_result(cx)));
+        match self.offer.phase() {
+            OfferPhase::Idle | OfferPhase::Kept | OfferPhase::Closed => page,
+            OfferPhase::Building => page
+                .child(note(theme, words::send_building()))
+                .child(buttons.child(keep)),
+            OfferPhase::Shown(file) => self.shown_file(page, file, cx).child(
+                buttons.child(keep).child(
+                    button(theme, "offer-send", words::send_confirm(), false)
+                        .on_click(cx.listener(|this, _, _, cx| this.send_file(cx))),
+                ),
+            ),
+            OfferPhase::Sending => page.child(note(theme, words::send_sending())),
+            OfferPhase::Done(Sent::Opened { url }) => {
+                let link = url.clone();
+                page.child(
+                    div()
+                        .text_color(hsla(c.good))
+                        .child(words::send_opened(url)),
+                )
+                .child(
+                    buttons.child(close).child(
+                        button(theme, "offer-request", words::send_open_request(), true)
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&link))),
+                    ),
+                )
+            }
+            OfferPhase::Done(Sent::Saved {
+                path,
+                page: address,
+                problem,
+            }) => {
+                let link = address.clone();
+                page.child(
+                    div()
+                        .text_color(hsla(c.warn))
+                        .child(words::send_saved(problem)),
+                )
+                .child(words::send_path(path))
+                .child(
+                    buttons.child(close).child(
+                        button(theme, "offer-page", words::send_open_page(), true)
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&link))),
+                    ),
+                )
+            }
+            OfferPhase::Failed(error) => page
+                .child(div().text_color(hsla(c.bad)).child(error.clone()))
+                .child(buttons.child(close)),
+        }
+    }
+
+    /// Every byte of the file, what is not in it and why, and what sending does.
+    fn shown_file(&self, page: Div, file: &Prepared, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        page.child(self.title(words::send_title()))
+            .child(words::send_summary(file.sessions, file.bytes()))
+            .child(
+                div()
+                    .text_color(hsla(c.muted))
+                    .child(words::send_path(&file.path)),
+            )
+            .when(!file.left_out.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("offer-left-out")
+                        .flex_none()
+                        .max_h(px(s.top_menu_max_height * 0.25))
+                        .overflow_y_scroll()
+                        .text_color(hsla(c.warn))
+                        .children(
+                            file.left_out
+                                .iter()
+                                .map(|left| div().child(left_out_text(left))),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .p(px(s.pad_small))
+                    .rounded(px(theme.radii.row))
+                    .border(px(s.card_border_width))
+                    .border_color(hsla(c.line))
+                    .bg(hsla(c.card_base))
+                    .font(self.fonts.mono.clone())
+                    .text_size(px(s.text_small))
+                    .child(
+                        uniform_list(
+                            "offer-file",
+                            file.rows.len(),
+                            cx.processor(|this, range: Range<usize>, _window: &mut Window, _| {
+                                this.file_rows(range)
+                            }),
+                        )
+                        .with_horizontal_sizing_behavior(
+                            ListHorizontalSizingBehavior::Unconstrained,
+                        )
+                        .with_width_from_item(file.longest_row())
+                        .track_scroll(&self.offer_scroll)
+                        .flex_1()
+                        .min_h_0(),
+                    ),
+            )
+            .child(div().text_color(hsla(c.warn)).child(words::send_public()))
+    }
+
+    fn file_rows(&self, range: Range<usize>) -> Vec<AnyElement> {
+        let OfferPhase::Shown(file) = self.offer.phase() else {
+            return Vec::new();
+        };
+        let height = self.theme.sizes.text_small * 1.5;
+        range
+            .filter_map(|index| file.rows.get(index))
+            .map(|row| {
+                div()
+                    .h(px(height))
+                    .whitespace_nowrap()
+                    .child(row.clone())
+                    .into_any_element()
+            })
+            .collect()
     }
 
     fn field(
@@ -1342,7 +1727,13 @@ impl ScoresWindow {
             .when(report.configurations.is_empty(), |el| {
                 el.child(note(theme, words::no_results()))
             })
-            .children(report.configurations.iter().map(|row| self.row(row)))
+            .children(
+                report
+                    .configurations
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| self.row(index, row, cx)),
+            )
             .when(report.mixes_sources(), |el| {
                 el.child(note(theme, words::mixed_sources()))
             })
@@ -1356,11 +1747,18 @@ impl ScoresWindow {
             .child(div().text_color(hsla(c.muted)).child(kept))
     }
 
-    fn row(&self, row: &Row) -> Div {
+    fn row(&self, index: usize, row: &Row, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
         let effort = row.effort.as_deref().unwrap_or(words::default_effort());
+        // A running test keeps the window, with its Stop button.
+        let can_send = row.sources.contains(&Source::Local) && !self.test.is_running();
+        let tested = Tested {
+            service: row.service.clone(),
+            model: row.model.clone(),
+            effort: row.effort.clone(),
+        };
         self.panel()
             .child(
                 div()
@@ -1386,6 +1784,15 @@ impl ScoresWindow {
                         .text_color(hsla(c.muted))
                         .child(line)
                 }))
+            })
+            .when(can_send, |el| {
+                el.child(
+                    div().flex().child(
+                        button(theme, ("results-send", index), words::send(), false).on_click(
+                            cx.listener(move |this, _, _, cx| this.show_file(tested.clone(), cx)),
+                        ),
+                    ),
+                )
             })
     }
 
@@ -1450,17 +1857,28 @@ impl Render for ScoresWindow {
         }
         let s = &theme.sizes;
         let question = self.ask_close.map(|ask| self.close_question(ask, cx));
-        let content = div()
-            .flex()
-            .flex_col()
-            .p(px(s.pad))
-            .gap(px(s.pad))
-            .child(self.title(words::window_title()))
-            .child(words::private())
-            .child(note(&theme, words::needs()))
-            .child(self.picker(cx))
-            .child(self.state(cx))
-            .child(self.results(window, cx));
+        let body = if self.offer.is_open() {
+            self.offer(cx).into_any_element()
+        } else {
+            let content = div()
+                .flex()
+                .flex_col()
+                .p(px(s.pad))
+                .gap(px(s.pad))
+                .child(self.title(words::window_title()))
+                .child(words::private())
+                .child(note(&theme, words::needs()))
+                .child(self.picker(cx))
+                .child(self.state(cx))
+                .child(self.results(window, cx));
+            div()
+                .id("model-test")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(content)
+                .into_any_element()
+        };
         div()
             .size_full()
             .flex()
@@ -1470,13 +1888,6 @@ impl Render for ScoresWindow {
             .text_size(px(s.text))
             .text_color(hsla(theme.colors.text))
             .children(question)
-            .child(
-                div()
-                    .id("model-test")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(content),
-            )
+            .child(body)
     }
 }

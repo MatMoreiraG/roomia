@@ -4,6 +4,9 @@
 //!
 //! A test spends quota, so nothing runs before its plan was shown and confirmed, and none
 //! outlives the app: the CLI stops when the standard input held by [`Runner`] closes.
+//!
+//! A result stays here unless the person sends it: [`Offer`] shows the file that
+//! `roomia scores send` built, and only a confirmation of that very file sends it.
 
 use std::{
     collections::BTreeMap,
@@ -31,6 +34,12 @@ use super::settings_models::AccountCatalog;
 
 /// Longest a plan may take: every problem left to run is built for it.
 const PLAN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest building the file to send may take: every problem is built again for it.
+const FILE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest sending a file may take: several calls of `gh`, each with its own shorter limit.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Characters of the file to send in one row of the screen; a longer line goes on in the next.
+const FILE_COLUMNS: usize = 100;
 /// Longest reading the notes may take.
 const NOTES_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a stopped test may take to end by itself, for a result that is being saved.
@@ -263,6 +272,8 @@ pub struct Run {
     /// The session that is going.
     pub current: Option<String>,
     pub stopping: bool,
+    /// What it tests, to offer its result.
+    pub tested: Option<Tested>,
     all_run: bool,
     paused: Option<String>,
 }
@@ -402,8 +413,14 @@ impl Test {
             return None;
         }
         let request = planned.request.clone();
+        let plan = &planned.plan;
         self.phase = Phase::Running(Run {
-            total: planned.plan.to_run,
+            total: plan.to_run,
+            tested: Some(Tested {
+                service: plan.service.clone(),
+                model: plan.model.clone(),
+                effort: plan.effort.clone(),
+            }),
             ..Run::default()
         });
         Some(request)
@@ -735,9 +752,324 @@ pub fn notes(
     serde_json::from_str(&output).map_err(|error| text::unreadable(&error.to_string()))
 }
 
+/// The configuration a result is of, as `roomia scores` names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tested {
+    pub service: String,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+impl Tested {
+    fn args(&self) -> Vec<&str> {
+        let effort = self.effort.as_deref().unwrap_or("default");
+        vec![
+            "scores",
+            "send",
+            "--json",
+            "--service",
+            &self.service,
+            "--model",
+            &self.model,
+            "--effort",
+            effort,
+        ]
+    }
+}
+
+/// The arguments that send the shown file with this SHA-256, and no other.
+fn confirm_args(sha256: &str) -> [&str; 5] {
+    ["scores", "send", "--json", "--confirm", sha256]
+}
+
+/// Why a session is not in the file.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutReason {
+    HomeFolder,
+    UserName,
+    HostName,
+    AccountName,
+    NotText,
+    NotPublic,
+    Unreadable,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct LeftOut {
+    pub session: String,
+    /// The delivered file that is the cause.
+    pub file: Option<String>,
+    pub reason: LeftOutReason,
+}
+
+/// The file that would go. It is saved on this computer, and nothing was sent.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Prepared {
+    pub path: String,
+    sha256: String,
+    pub sessions: usize,
+    pub left_out: Vec<LeftOut>,
+    text: String,
+    /// The whole text, as the screen shows it.
+    #[serde(skip)]
+    pub rows: Vec<String>,
+}
+
+impl Prepared {
+    pub fn bytes(&self) -> usize {
+        self.text.len()
+    }
+
+    /// The row that needs the most room.
+    pub fn longest_row(&self) -> Option<usize> {
+        (0..self.rows.len()).max_by_key(|&row| self.rows[row].chars().count())
+    }
+}
+
+/// All of `text` in rows of at most [`FILE_COLUMNS`] characters.
+fn file_rows(text: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut row = String::new();
+        let mut columns = 0;
+        for c in line.chars() {
+            if columns == FILE_COLUMNS {
+                rows.push(std::mem::take(&mut row));
+                columns = 0;
+            }
+            row.push(c);
+            columns += 1;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// What came of a confirmed file.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Sent {
+    /// The pull request is open.
+    Opened {
+        url: String,
+    },
+    /// `gh` is missing or failed: the saved file can be added on the page.
+    Saved {
+        path: String,
+        page: String,
+        problem: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum OfferPhase {
+    /// Nothing was chosen, so the result stays on this computer.
+    #[default]
+    Idle,
+    /// The person chose to keep the result.
+    Kept,
+    /// The person closed what came of it.
+    Closed,
+    /// The file is being built; nothing is sent.
+    Building,
+    /// The file is on screen.
+    Shown(Prepared),
+    /// The person confirmed the file.
+    Sending,
+    Done(Sent),
+    Failed(String),
+}
+
+/// The choice between keeping a result and sending it too.
+#[derive(Debug, Default)]
+pub struct Offer {
+    phase: OfferPhase,
+    /// Counts what was asked for, so that a late answer is not shown.
+    asked: u64,
+}
+
+impl Offer {
+    pub fn phase(&self) -> &OfferPhase {
+        &self.phase
+    }
+
+    /// Whether it takes the whole window.
+    pub fn is_open(&self) -> bool {
+        !matches!(
+            self.phase,
+            OfferPhase::Idle | OfferPhase::Kept | OfferPhase::Closed
+        )
+    }
+
+    fn set(&mut self, phase: OfferPhase) {
+        // What was confirmed cannot be taken back.
+        if self.phase != OfferPhase::Sending {
+            self.asked += 1;
+            self.phase = phase;
+        }
+    }
+
+    /// A new run has a choice of its own.
+    pub fn reset(&mut self) {
+        self.set(OfferPhase::Idle);
+    }
+
+    pub fn keep(&mut self) {
+        self.set(OfferPhase::Kept);
+    }
+
+    pub fn close(&mut self) {
+        self.set(OfferPhase::Closed);
+    }
+
+    /// Asks for the file: the number to answer with.
+    pub fn build(&mut self) -> Option<u64> {
+        if matches!(self.phase, OfferPhase::Building | OfferPhase::Sending) {
+            return None;
+        }
+        self.set(OfferPhase::Building);
+        Some(self.asked)
+    }
+
+    pub fn built(&mut self, asked: u64, file: Result<Prepared, String>) {
+        if asked == self.asked && self.phase == OfferPhase::Building {
+            self.phase = match file {
+                Ok(file) => OfferPhase::Shown(file),
+                Err(error) => OfferPhase::Failed(error),
+            };
+        }
+    }
+
+    /// The person confirmed the file on screen: its SHA-256. `None` without such a file.
+    pub fn confirm(&mut self) -> Option<String> {
+        let OfferPhase::Shown(file) = &self.phase else {
+            return None;
+        };
+        let sha256 = file.sha256.clone();
+        self.phase = OfferPhase::Sending;
+        Some(sha256)
+    }
+
+    pub fn sent(&mut self, sent: Result<Sent, String>) {
+        if self.phase == OfferPhase::Sending {
+            self.phase = match sent {
+                Ok(sent) => OfferPhase::Done(sent),
+                Err(error) => OfferPhase::Failed(error),
+            };
+        }
+    }
+}
+
+/// Builds and saves the file that would send the result of `tested`. Nothing is sent. Blocks.
+pub fn build_file(
+    binary: Result<PathBuf, String>,
+    room: Option<&Path>,
+    tested: &Tested,
+) -> Result<Prepared, String> {
+    parse_file(&read(binary, room, &tested.args(), FILE_TIMEOUT)?)
+}
+
+fn parse_file(output: &str) -> Result<Prepared, String> {
+    let mut file: Prepared =
+        serde_json::from_str(output).map_err(|error| text::unreadable(&error.to_string()))?;
+    file.rows = file_rows(&file.text);
+    Ok(file)
+}
+
+/// Sends the shown file with this SHA-256. Blocks.
+pub fn send_file(
+    binary: Result<PathBuf, String>,
+    room: Option<&Path>,
+    sha256: &str,
+) -> Result<Sent, String> {
+    let output = read(binary, room, &confirm_args(sha256), SEND_TIMEOUT)?;
+    serde_json::from_str(&output).map_err(|error| text::unreadable(&error.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FILE: &str = r#"{"event":"prepared","path":"/config/scores/outbox/a.json","sha256":"abc","sessions":2,"left_out":[{"session":"p3","file":"answer.md","reason":"user_name"}],"text":"{\n  \"v\": 1\n}\n"}"#;
+
+    #[test]
+    fn a_result_is_kept_unless_the_shown_file_is_confirmed() {
+        let mut offer = Offer::default();
+        assert_eq!(offer.phase(), &OfferPhase::Idle);
+        assert!(offer.confirm().is_none());
+
+        let asked = offer.build().unwrap();
+        assert!(offer.is_open());
+        // Not before the file is on screen.
+        assert!(offer.confirm().is_none());
+        offer.built(asked, parse_file(FILE));
+        offer.keep();
+        assert!(offer.confirm().is_none());
+        assert!(!offer.is_open());
+
+        let asked = offer.build().unwrap();
+        offer.built(asked, parse_file(FILE));
+        assert_eq!(offer.confirm().as_deref(), Some("abc"));
+        // A second click sends nothing more, and a sent file cannot be kept back.
+        assert!(offer.confirm().is_none());
+        assert!(offer.build().is_none());
+        offer.keep();
+        assert_eq!(offer.phase(), &OfferPhase::Sending);
+        let sent: Sent = serde_json::from_str(
+            r#"{"event":"saved","path":"/a.json","page":"https://github.com/x","problem":"no gh"}"#,
+        )
+        .unwrap();
+        offer.sent(Ok(sent.clone()));
+        assert_eq!(offer.phase(), &OfferPhase::Done(sent));
+        offer.close();
+        assert!(!offer.is_open());
+    }
+
+    #[test]
+    fn a_file_that_comes_after_the_person_kept_the_result_is_not_shown() {
+        let mut offer = Offer::default();
+        let asked = offer.build().unwrap();
+        offer.keep();
+        offer.built(asked, parse_file(FILE));
+        assert_eq!(offer.phase(), &OfferPhase::Kept);
+    }
+
+    #[test]
+    fn the_whole_file_is_in_the_rows() {
+        let file = parse_file(FILE).unwrap();
+        assert_eq!(file.rows, ["{", "  \"v\": 1", "}"]);
+        assert_eq!(file.longest_row(), Some(1));
+        assert_eq!((file.sessions, file.bytes()), (2, 13));
+        assert_eq!(file.left_out[0].reason, LeftOutReason::UserName);
+
+        let long = "é".repeat(2 * FILE_COLUMNS + 1);
+        let rows = file_rows(&format!("{long}\n\nend\n"));
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[..3].concat(), long);
+        assert_eq!(rows[3..], ["", "end"]);
+    }
+
+    #[test]
+    fn only_the_hash_of_a_shown_file_sends() {
+        let run = match running().phase() {
+            Phase::Running(run) => run.clone(),
+            other => panic!("not running: {other:?}"),
+        };
+        let args = [
+            "scores",
+            "send",
+            "--json",
+            "--service",
+            "claude",
+            "--model",
+            "opus",
+            "--effort",
+            "default",
+        ];
+        assert_eq!(run.tested.unwrap().args(), args);
+        assert_eq!(confirm_args("abc")[3..], ["--confirm", "abc"]);
+    }
 
     const PLAN: &str = r#"{"event":"plan","edition":"2026.1","service":"claude","model":"opus","effort":null,"quick":true,"category":"document","sessions":12,"done":["p1","p2"],"to_run":10,"cost":{"kind":"points","total":"5%","session":"0.5%","window":"5h","left":"80%","left_window":"5h","resets":"14:00"},"folder":"/config/scores"}"#;
 
