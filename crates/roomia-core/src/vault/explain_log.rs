@@ -229,7 +229,7 @@ impl RunLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault::{explain, ranges::Split};
+    use crate::vault::{claims::Evidence, explain, explain_reply::ReplyClaim, ranges::Split};
 
     fn plan() -> Plan {
         let ranges = (0..25)
@@ -303,6 +303,82 @@ mod tests {
 
         log.forget(&plan.calls[0].ranges)?;
         assert_eq!(RunLog::open(&path)?.remaining(&plan)[0], plan.calls[0]);
+        Ok(())
+    }
+
+    fn claim(text: &str, file: &str, excerpt: &str) -> ReplyClaim {
+        ReplyClaim {
+            text: text.to_owned(),
+            evidence: vec![Evidence {
+                file: file.to_owned(),
+                revision: None,
+                uncommitted: false,
+                symbol: None,
+                line: 1,
+                fingerprint: String::new(),
+                excerpt: excerpt.to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_reopened_log_keeps_every_claim_but_the_superseded_one() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(EXPLAIN_LOG_FILE);
+        let plan = plan();
+        let old = claim("Old.", "00.rs", "old");
+        let kept = [
+            claim("Other words.", "00.rs", "old"),
+            claim("Old.", "00.rs", "other lines"),
+            claim("Old.", "01.rs", "old"),
+        ];
+
+        // Both calls logged the superseded claim.
+        let mut log = RunLog::open(&path)?;
+        for call in &plan.calls {
+            let number = log.start(&prompt(call), Utc::now(), Some("abc"))?;
+            let mut replied = notes(call);
+            replied[0].claims = vec![old.clone()];
+            replied[0].claims.extend(kept.clone());
+            log.sign(number, "fake", "j0001")?;
+            log.finish(number, replied)?;
+        }
+        let mut expected = log.entries().to_vec();
+        for entry in &mut expected {
+            entry.reply.as_mut().context("no reply")?[0].claims = kept.to_vec();
+        }
+
+        let superseded = claim_key(&old.text, &old.evidence);
+        RunLog::open(&path)?.forget_claim(&superseded)?;
+        let mut reopened = RunLog::open(&path)?;
+        assert_eq!(reopened.entries(), expected);
+        assert!(reopened.remaining(&plan).is_empty());
+
+        // Nothing left to drop, so nothing is written.
+        fs::remove_file(&path)?;
+        reopened.forget_claim(&superseded)?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_log_without_writer_and_job_is_still_read() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(EXPLAIN_LOG_FILE);
+        fs::write(
+            &path,
+            r#"[{"ranges":[{"file":"00.rs","first":1,"last":1,"bytes":10}],"left_out":[],
+                "at":"2026-01-01T00:00:00Z","commit":null,
+                "reply":[{"file":"00.rs","text":"Text.","links":[],"claims":[
+                    {"text":"Old.","evidence":[
+                        {"file":"00.rs","line":1,"fingerprint":"","excerpt":"old"}]}]}]}]"#,
+        )?;
+
+        let log = RunLog::open(&path)?;
+        let entry = &log.entries()[0];
+        assert_eq!((entry.writer.as_str(), entry.job.as_str()), ("", ""));
+        let reply = entry.reply.as_ref().context("no reply")?;
+        assert_eq!(reply[0].claims, [claim("Old.", "00.rs", "old")]);
         Ok(())
     }
 
