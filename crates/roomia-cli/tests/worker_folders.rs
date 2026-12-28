@@ -1,6 +1,6 @@
-//! Worker logins and worker folders (#330), with fake `claude` and `codex` programs: what a call
-//! runs with before and after `roomia worker login`, which names are refused, and what the agent
-//! can write.
+//! Worker logins and worker folders (#330) and the instructions of each role (#384), with fake
+//! programs: what a call runs with before and after `roomia worker login`, which names are refused,
+//! and what the agent can write.
 #![cfg(target_os = "linux")]
 
 use std::{
@@ -82,7 +82,7 @@ impl Fixture {
         let strict = fixture.strict();
         fs::create_dir_all(&strict)?;
         fs::write(strict.join("instructions.md"), "Be strict.\n")?;
-        let folders = [strict, fixture.config("workers/default")];
+        let folders = [strict, fixture.config("workers/junior")];
         for (program, script) in [
             (
                 "claude",
@@ -255,22 +255,133 @@ fn a_call_keeps_the_account_folder_until_the_worker_login_is_signed_in() -> Resu
         assert!(listed.contains(&line), "{listed}");
     }
 
-    for (agent, option) in [
-        ("claude", "--setting-sources"),
-        ("codex", "--ignore-user-config"),
+    // The account's settings, which the call keeps while the personal CLAUDE.md is left out.
+    let settings = fixture.dir.path().join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap())?;
+    fs::write(&settings, "{}\n")?;
+    let instructions = fixture.config("workers/junior/instructions.md");
+    for (agent, used, unused) in [
+        (
+            "claude",
+            format!(
+                "--setting-sources\nproject,local\n--settings\n{}\n--append-system-prompt-file\n{}\n",
+                settings.display(),
+                instructions.display()
+            ),
+            "--strict-mcp-config",
+        ),
+        (
+            "codex",
+            "-c\ndeveloper_instructions=\"You are a junior".to_owned(),
+            "--ignore-user-config",
+        ),
     ] {
         let err = fixture.called(agent, &[])?;
         let command = format!("`roomia worker login {agent}`");
         assert_eq!(err.matches(&command).count(), 1, "{err}");
-        assert!(!fixture.ran("args")?.contains(option));
+        // Only Codex has no known option that leaves the personal file out.
+        assert_eq!(err.contains("may load"), agent == "codex", "{err}");
+        let line = format!("Instructions: {}\n", instructions.display());
+        assert!(err.contains(&line), "{err}");
+        let args = fixture.ran("args")?;
+        assert!(args.contains(&used), "{args}");
+        assert!(!args.contains(unused), "{args}");
         assert!(!fixture.ran("login")?.contains("worker-logins"));
     }
     // Nothing was made for a login nobody uses.
     assert!(!fixture.config("worker-logins").exists());
     for job in fixture.jobs()? {
-        assert!(job["login"].is_null() && job["folder"].is_null(), "{job}");
+        assert!(job["login"].is_null(), "{job}");
+        assert_eq!(job["folder"]["name"], "junior", "{job}");
+        assert_eq!(
+            job["instructions"],
+            instructions.display().to_string(),
+            "{job}"
+        );
         assert!(job["note"].is_string(), "{job}");
     }
+    Ok(())
+}
+
+/// #384: an agent without worker folders gets the instructions of its role in the prompt.
+#[test]
+fn an_agent_without_worker_folders_gets_its_instructions_in_the_prompt() -> Result<()> {
+    if !nested_bwrap_works() {
+        return Ok(());
+    }
+    let fixture = Fixture::new()?;
+    let program = fixture.dir.path().join("opencode");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+[ "$1" = run ] || exit 1
+for prompt do :; done
+printf '%s' "$prompt" > run-prompt
+printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
+"#,
+    )?;
+    roomia_core::make_test_program(&program)?;
+    let call = || -> Result<(String, String)> {
+        let (_, err) = fixture.ok(&[
+            "call",
+            "--plan=none",
+            "--reason=standalone: fixture work.",
+            "--read=.",
+            "--model=opencode/fixture",
+            "--allow-unknown-model",
+            "--model-reason=Fixture.",
+            "opencode",
+            "Look around",
+        ])?;
+        Ok((fixture.ran("prompt")?, err))
+    };
+
+    let (prompt, err) = call()?;
+    let global = fixture.config("workers/junior/instructions.md");
+    let built_in = fs::read_to_string(&global)?;
+    assert!(prompt.starts_with("Look around"), "{prompt}");
+    assert!(prompt.contains(built_in.trim()), "{prompt}");
+    assert!(err.contains("for opencode may load"), "{err}");
+
+    // The room's own folder wins, and the job names the file that was used.
+    let own = fixture.room.path().join("workers/junior");
+    fs::create_dir_all(&own)?;
+    fs::write(own.join("instructions.md"), "House rule.\n")?;
+    let (prompt, _) = call()?;
+    assert!(prompt.contains("\n\nHouse rule.\n\n"), "{prompt}");
+    assert!(!prompt.contains("You are a junior"), "{prompt}");
+    let used: Vec<_> = fixture
+        .jobs()?
+        .iter()
+        .filter_map(|job| job["instructions"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(used.len(), 2);
+    for path in [global, own.join("instructions.md")] {
+        assert!(used.contains(&path.display().to_string()), "{used:?}");
+    }
+    Ok(())
+}
+
+/// #384: `roomia worker reset` is the way back to the built-in instructions.
+#[test]
+fn reset_restores_the_built_in_instructions_of_a_role() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let path = fixture.config("workers/senior/instructions.md");
+    let (out, _) = fixture.ok(&["worker", "reset", "senior"])?;
+    assert!(out.contains(&path.display().to_string()), "{out}");
+    let built_in = fs::read_to_string(&path)?;
+    fs::write(&path, "Mine.\n")?;
+    let (out, _) = fixture.ok(&["worker", "reset", "senior"])?;
+    assert_eq!(fs::read_to_string(&path)?, built_in);
+    let previous = path.with_file_name("instructions.old.md");
+    assert!(out.contains(&previous.display().to_string()), "{out}");
+    assert_eq!(fs::read_to_string(previous)?, "Mine.\n");
+    assert!(
+        !fixture
+            .roomia(&["worker", "reset", "strict"])?
+            .status
+            .success()
+    );
     Ok(())
 }
 
@@ -368,11 +479,11 @@ fn a_signed_in_claude_call_uses_its_worker_login_and_folder() -> Result<()> {
     let err = fixture.called("claude", &["--continue=true"])?;
     assert!(err.contains("another login folder"), "{err}");
     let args = fixture.ran("args")?;
-    let default = fixture.config("workers/default");
+    let junior = fixture.config("workers/junior");
     assert!(!args.contains("--resume\n"), "{args}");
     assert!(args.contains("--setting-sources\nproject\n"), "{args}");
     assert!(args.contains("--strict-mcp-config\n"), "{args}");
-    let settings = default.join("claude-settings.json");
+    let settings = junior.join("claude-settings.json");
     assert!(
         args.contains(&format!("--settings\n{}\n", settings.display())),
         "{args}"
@@ -392,15 +503,16 @@ fn a_signed_in_claude_call_uses_its_worker_login_and_folder() -> Result<()> {
         )),
         "{args}"
     );
-    assert!(!args.contains("workers/default"), "{args}");
+    assert!(!args.contains("workers/junior"), "{args}");
 
     let used: Vec<_> = fixture
         .jobs()?
         .into_iter()
+        .filter(|job| job["login"].is_string())
         .filter_map(|job| job["folder"]["name"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(used.len(), 2);
-    assert!(used.contains(&"default".into()) && used.contains(&"strict".into()));
+    assert!(used.contains(&"junior".into()) && used.contains(&"strict".into()));
 
     // The agent could read both folders and write neither.
     assert_eq!(
@@ -408,7 +520,7 @@ fn a_signed_in_claude_call_uses_its_worker_login_and_folder() -> Result<()> {
         format!(
             "read {}\nread {}\n",
             fixture.strict().display(),
-            default.display()
+            junior.display()
         )
     );
     assert_eq!(fs::read_to_string(instructions)?, "Be strict.\n");
