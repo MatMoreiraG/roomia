@@ -185,6 +185,10 @@ pub struct JobView {
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,
+    /// The prompt provenance the job's record kept (Memory 3.6): one entry per part of the
+    /// prompt sent. For in-process readers; the text itself is never stored, so none is shown.
+    #[serde(skip)]
+    pub prompt_parts: Option<Vec<PromptPartView>>,
 }
 
 /// One job of a conversation: a session continued over several jobs reads as one history.
@@ -209,6 +213,28 @@ pub struct Revision {
     /// The log's byte length when the revision began, when it was recorded.
     pub at_offset: Option<u64>,
     pub reason: String,
+}
+
+/// One part of the prompt a job was sent, as its record keeps it: which section it was,
+/// who wrote it and how many bytes of prompt text it covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptPartView {
+    /// The section's name in the record, such as `brief_goal`.
+    pub name: String,
+    /// Who wrote it: `caller`, `room`, `roomia`, `job` or `vault`.
+    pub author: String,
+    /// Bytes of prompt text the part covers; a backwards range in the record reads as zero.
+    pub bytes: u64,
+}
+
+impl From<crate::jobs::PromptPart> for PromptPartView {
+    fn from(part: crate::jobs::PromptPart) -> Self {
+        Self {
+            name: part.name,
+            author: part.author,
+            bytes: part.end.saturating_sub(part.start),
+        }
+    }
 }
 
 /// One adapter attempt of a job with the account-wide usage read before and after it.

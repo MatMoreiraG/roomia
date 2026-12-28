@@ -23,7 +23,7 @@ use roomia_core::{
 };
 
 use super::{
-    jobs::{Cost, DiffDoc, JobDetail, JobRow, PromptPart, Report, Stage},
+    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage},
     merge::Diff,
 };
 
@@ -172,49 +172,24 @@ pub fn review(
 /// is.
 pub fn detail(path: &Path, id: &str, reply_bytes: u64) -> Result<JobDetail, String> {
     let room = open(path)?;
-    let job = view::job_view(&room, id, Utc::now()).map_err(|error| format!("{error:#}"))?;
+    let mut job = view::job_view(&room, id, Utc::now()).map_err(|error| format!("{error:#}"))?;
     let file = |extension| view::job_file(&room, id, extension).map_err(|error| error.to_string());
     let (reply, reply_cut) = match read_capped(&file("md")?, reply_bytes) {
         Some((text, cut)) => (Some(text), cut),
         None => (None, false),
     };
     let log = Some(file("log")?).filter(|log| log.is_file());
-    let record = file("json").ok().and_then(|path| std::fs::read(path).ok());
+    // The record `job_view` already parsed carries the prompt provenance; the app does not
+    // read the record a second time for it.
+    let prompt_parts = job.prompt_parts.take();
     Ok(JobDetail {
         report: report(&room, id),
         job,
         reply,
         reply_cut,
         log,
-        prompt_parts: record.as_deref().and_then(prompt_parts),
+        prompt_parts,
     })
-}
-
-/// The prompt provenance a job's record kept (Memory 3.6): one entry per part of the
-/// prompt sent, with its name, author and byte length. `None` for a job recorded
-/// before it, a record without the field, or one that does not parse; entries that
-/// do not parse are skipped.
-fn prompt_parts(record: &[u8]) -> Option<Vec<PromptPart>> {
-    let parts = serde_json::from_slice::<serde_json::Value>(record)
-        .ok()?
-        .get("prompt_parts")?
-        .as_array()?
-        .clone();
-    Some(
-        parts
-            .iter()
-            .filter_map(|part| {
-                let name = part.get("name")?.as_str()?;
-                let author = part.get("author")?.as_str()?;
-                let (start, end) = (part.get("start")?.as_u64()?, part.get("end")?.as_u64()?);
-                Some(PromptPart {
-                    name: name.to_owned(),
-                    author: author.to_owned(),
-                    bytes: end.saturating_sub(start),
-                })
-            })
-            .collect(),
-    )
 }
 
 /// The changed files, review verdict and tokens of job `id`; a part that cannot be read is left
@@ -320,6 +295,7 @@ mod tests {
     use std::{ffi::OsStr, fs};
 
     use super::*;
+    use crate::state::jobs::PromptPart;
 
     #[test]
     fn cancel_passes_room_and_id_as_separate_arguments() {
@@ -407,8 +383,8 @@ mod tests {
         let new = detail(&room, "new", 256 * 1024).unwrap();
         assert_eq!((new.reply, new.log), (None, None));
         // The saved prompt provenance: byte lengths and a backwards range read as zero.
-        // (Core writes only well-formed entries, so a malformed one would make the
-        // whole record unreadable; the parser's skip is only a safeguard.)
+        // (Core writes only well-formed entries; a malformed one fails the record read
+        // itself, so the detail read fails with it.)
         assert_eq!(
             new.prompt_parts,
             Some(vec![
@@ -443,6 +419,56 @@ mod tests {
         assert_eq!(old.prompt_parts, None);
         assert!(detail(&room, "../old", 256 * 1024).is_err());
         assert!(history(&dir.path().join("gone")).is_err());
+    }
+
+    #[test]
+    fn prompt_parts_cover_missing_empty_and_malformed_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = roomia_platform::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("project");
+        let room = project.join(".roomia");
+        let jobs = room.join("jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::write(room.join("sessions.json"), "{}").unwrap();
+        fs::write(
+            room.join("room.toml"),
+            format!("workspace = {project:?}\n[room]\nchairs = 1\n"),
+        )
+        .unwrap();
+        let record = |prompt_parts: &str| {
+            format!(
+                r#"{{"id":"job","status":"done","agent":"codex","model":null,
+                   "effort":null,"task":"task","started":"2026-12-01T10:00:00Z",
+                   "finished":"2026-12-01T10:00:00Z","pid":0,"session":null,"error":null{prompt_parts}}}"#
+            )
+        };
+        // Missing: a record from before Memory 3.6 has no provenance, and neither does
+        // one that stores an explicit null.
+        for missing in ["", r#","prompt_parts":null"#] {
+            fs::write(jobs.join("job.json"), record(missing)).unwrap();
+            assert_eq!(
+                detail(&room, "job", 256 * 1024).unwrap().prompt_parts,
+                None,
+                "{missing}"
+            );
+        }
+        // Empty: the field is there but lists no parts.
+        fs::write(jobs.join("job.json"), record(r#","prompt_parts":[]"#)).unwrap();
+        assert_eq!(
+            detail(&room, "job", 256 * 1024).unwrap().prompt_parts,
+            Some(Vec::new())
+        );
+        // Malformed: a part without its fields, or a field that is not a list, makes the
+        // record unreadable, so the detail read fails instead of showing partial data.
+        for bad in [
+            r#","prompt_parts":[{"name":"task"}]"#,
+            r#","prompt_parts":{"name":"task"}"#,
+            r#","prompt_parts":[{"name":"task","author":"caller","start":"x","end":4}]"#,
+        ] {
+            fs::write(jobs.join("job.json"), record(bad)).unwrap();
+            assert!(detail(&room, "job", 256 * 1024).is_err(), "{bad}");
+        }
     }
 
     #[test]
