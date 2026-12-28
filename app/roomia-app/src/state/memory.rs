@@ -1301,7 +1301,8 @@ impl GraphState {
             .and_then(|map| map.regions.get(sub_id as usize))
             .map(|region| region.bbox)
             && let Some((center, zoom)) =
-                self.camera.fit_for(&[bbox.0, bbox.1], FIT_MARGIN, self.lens)
+                self.camera
+                    .fit_for(&[bbox.0, bbox.1], FIT_MARGIN, self.lens)
         {
             self.camera.glide_to(center, zoom);
         } else {
