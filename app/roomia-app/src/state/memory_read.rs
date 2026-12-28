@@ -5,7 +5,7 @@ use std::{
     fs::{self, OpenOptions},
     hash::{Hash, Hasher},
     io::{BufRead, BufReader, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -17,7 +17,7 @@ use roomia_core::{
         NoteActor, RebuildReport, Vault,
         affects::Affects,
         garden::{self, GardenPlan, GardenRun, ReviewAgent, ReviewPlan},
-        inventory,
+        inventory, is_user_note,
         metrics::{self, ReviewRecord},
         note::Note,
         parts,
@@ -982,17 +982,6 @@ pub fn create_user_note(room_path: &Path) -> Result<String, String> {
         }
     }
     Err(words::no_unused_filename().into())
-}
-
-/// `user/NAME.md`: the only notes the app writes.
-fn is_user_note(relative: &str) -> bool {
-    let rel = Path::new(relative);
-    rel.components().count() == 2
-        && matches!(
-            rel.components().next(),
-            Some(Component::Normal(folder)) if folder == "user"
-        )
-        && rel.extension().is_some_and(|extension| extension == "md")
 }
 
 /// Removes a note "New note" created when the editor closes without saving it, if the file is
