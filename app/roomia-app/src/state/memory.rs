@@ -2913,9 +2913,10 @@ impl NoteRefresh {
 /// for `agent`, and `current` when it is not among them.
 pub fn model_choices(agent: &ReviewAgent, current: Option<&str>) -> Vec<Option<String>> {
     let mut choices: Vec<Option<String>> = vec![None];
+    let mut seen: HashSet<&str> = HashSet::new();
     let listed = agent.model.iter().chain(&agent.models).map(String::as_str);
     for model in listed.chain(current) {
-        if !choices.iter().flatten().any(|seen| seen == model) {
+        if seen.insert(model) {
             choices.push(Some(model.to_owned()));
         }
     }
@@ -3016,7 +3017,9 @@ mod note_refresh_tests {
     use super::{
         GardenPick, NoteRefresh, model_choices, refresh_outcome, refresh_progress, thousands,
     };
-    use roomia_core::vault::garden::{BatchCost, GardenPlan, GardenRun, ReviewAgent, garden_summary};
+    use roomia_core::vault::garden::{
+        BatchCost, GardenPlan, GardenRun, ReviewAgent, garden_summary,
+    };
 
     /// Batches of 8 notes, `batches` of them, with `left` tokens left today.
     fn plan(batches: usize, left: u64) -> GardenPlan {
@@ -3076,6 +3079,28 @@ mod note_refresh_tests {
         assert_eq!(
             model_choices(&agent, Some("other")),
             [None, named("big"), named("small"), named("other")]
+        );
+    }
+
+    #[test]
+    fn model_choices_offer_cached_opencode_models_without_routing_list() {
+        let agent = ReviewAgent {
+            agent: "opencode".into(),
+            models: vec![
+                "cheapllm/deepseek-v4".into(),
+                "opencode/big-pickle".into(),
+                "cheapllm/deepseek-v4".into(),
+            ],
+            ..ReviewAgent::default()
+        };
+        let named = |name: &str| Some(name.to_owned());
+        assert_eq!(
+            model_choices(&agent, Some("opencode/big-pickle")),
+            [
+                None,
+                named("cheapllm/deepseek-v4"),
+                named("opencode/big-pickle"),
+            ]
         );
     }
 

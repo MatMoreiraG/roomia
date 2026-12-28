@@ -2998,7 +2998,7 @@ pub struct PendingReview {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReviewAgent {
     pub agent: String,
-    /// `models` in routing.toml; empty when not listed.
+    /// `models` in routing.toml, or the agent's cached catalog when unlisted; empty when unknown.
     pub models: Vec<String>,
     /// The model to pass, set only for the local agent.
     pub model: Option<String>,
@@ -3100,10 +3100,7 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
             let (tiers, enabled, weight) = settings.ranking(&entry(instance))?;
             enabled.then(|| ReviewAgent {
                 agent: name.to_owned(),
-                models: settings
-                    .models(name)
-                    .map(<[String]>::to_vec)
-                    .unwrap_or_default(),
+                models: review_models(instance, &settings),
                 model: settings.default_model(name, &general).map(str::to_owned),
                 heavy: tiers.contains(&route::Tier::Heavy),
                 weight,
@@ -3114,6 +3111,77 @@ pub fn review_agents(room: &crate::room::Room) -> Result<Vec<ReviewAgent>> {
         .collect();
     rank_reviewers(&mut agents);
     Ok(agents)
+}
+
+/// Models offered for `instance` in vault/wiki pickers: `models` from routing.toml when
+/// configured, otherwise the agent's cached catalog on disk (never runs a CLI or network call).
+fn review_models(
+    instance: &crate::instances::Instance,
+    settings: &crate::route::Settings,
+) -> Vec<String> {
+    let mut config = crate::adapter::Config::default();
+    instance.configure(&mut config);
+    review_models_with(instance, settings, &config, None)
+}
+
+fn review_models_with(
+    instance: &crate::instances::Instance,
+    settings: &crate::route::Settings,
+    config: &crate::adapter::Config,
+    opencode_cache: Option<&Path>,
+) -> Vec<String> {
+    use crate::instances::Agent;
+    if let Some(models) = settings.models(instance.name()) {
+        return models.to_vec();
+    }
+    if cfg!(test) && opencode_cache.is_none() {
+        return Vec::new();
+    }
+    match instance.adapter() {
+        Agent::Opencode => match opencode_cache {
+            Some(path) => crate::adapters::opencode::cached_models_at(path),
+            None => crate::adapters::opencode::cached_models(config),
+        }
+        .unwrap_or_default(),
+        Agent::Codex => {
+            let catalog = crate::models::Catalog::cached("codex", config);
+            let ids = catalog_callable_ids("codex", &catalog);
+            if !ids.is_empty() {
+                ids
+            } else {
+                instance
+                    .quota_key()
+                    .1
+                    .as_deref()
+                    .and_then(crate::adapters::codex::model_catalog)
+                    .map(|models| models.into_iter().map(|model| model.slug).collect())
+                    .unwrap_or_default()
+            }
+        }
+        Agent::Agy | Agent::Cursor | Agent::Devin => {
+            let program = instance.adapter().name();
+            let catalog = crate::models::Catalog::cached(program, config);
+            catalog_callable_ids(program, &catalog)
+        }
+        Agent::Claude | Agent::Copilot | Agent::Local => Vec::new(),
+    }
+}
+
+fn catalog_callable_ids(program: &str, catalog: &crate::models::Catalog) -> Vec<String> {
+    if catalog.is_empty() {
+        return Vec::new();
+    }
+    catalog
+        .choices(program, "")
+        .into_iter()
+        .flat_map(|choice| {
+            if choice.effort_in_id {
+                choice.variants.into_iter().map(|(_, id)| id).collect()
+            } else {
+                vec![choice.id]
+            }
+        })
+        .collect()
 }
 
 /// Everything the review card needs, computed once off the UI thread; [`review_summary`] then
