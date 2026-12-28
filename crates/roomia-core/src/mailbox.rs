@@ -220,23 +220,41 @@ impl Mailbox {
         }
     }
 
-    /// Whether there are unread messages and each carries provisional results and nothing
-    /// else. Marks nothing read; a message that cannot be read counts as something else.
-    pub(crate) fn only_provisional(&self) -> Result<bool> {
+    /// The unread messages when each carries provisional results and nothing else; none when
+    /// any carries something more. Marks nothing read; a message that cannot be read counts as
+    /// something else.
+    pub(crate) fn peek_provisional(&self) -> Result<Vec<Envelope>> {
         let _lock = self.lock()?;
-        let numbers = self.inbox_numbers()?;
-        Ok(!numbers.is_empty()
-            && numbers.into_iter().all(|number| {
-                fs::read(self.inbox_path(number))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Envelope>(&bytes).ok())
-                    .is_some_and(|mail| {
-                        !mail.provisional.is_empty()
-                            && mail.jobs.is_empty()
-                            && mail.quotas.is_empty()
-                            && mail.notices.is_empty()
-                    })
-            }))
+        let mut messages = Vec::new();
+        for number in self.inbox_numbers()? {
+            let Some(mut mail) = fs::read(self.inbox_path(number))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Envelope>(&bytes).ok())
+                .filter(|mail| {
+                    !mail.provisional.is_empty()
+                        && mail.jobs.is_empty()
+                        && mail.quotas.is_empty()
+                        && mail.notices.is_empty()
+                })
+            else {
+                return Ok(Vec::new());
+            };
+            mail.number = number;
+            messages.push(mail);
+        }
+        Ok(messages)
+    }
+
+    /// Reads the messages up to `last`, which the caller already holds from a peek: moves them
+    /// to `log/` and moves the mark there. Newer mail stays unread.
+    pub(crate) fn read_through(&self, last: u64) -> Result<()> {
+        let _lock = self.lock()?;
+        for number in self.inbox_numbers()? {
+            if number <= last {
+                self.move_to_log(number)?;
+            }
+        }
+        self.set_mark(last)
     }
 
     /// Stores the message under the next number and returns that number.
@@ -301,16 +319,22 @@ impl Mailbox {
                     envelope
                 }
             };
-            let to = self.dir.join(LOG).join(file_name(number));
-            fs::rename(&from, &to)?;
-            // The log is pruned by the time of the reading, not of the writing.
-            File::options()
-                .write(true)
-                .open(&to)?
-                .set_modified(SystemTime::now())?;
+            self.move_to_log(number)?;
             messages.push(envelope);
         }
         Ok(messages)
+    }
+
+    /// Moves one inbox message to `log/`. The caller holds the folder lock.
+    fn move_to_log(&self, number: u64) -> Result<()> {
+        let to = self.dir.join(LOG).join(file_name(number));
+        fs::rename(self.inbox_path(number), &to)?;
+        // The log is pruned by the time of the reading, not of the writing.
+        File::options()
+            .write(true)
+            .open(&to)?
+            .set_modified(SystemTime::now())?;
+        Ok(())
     }
 
     /// Moves the mark forward to `number`; it never goes back.

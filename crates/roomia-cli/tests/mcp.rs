@@ -521,6 +521,62 @@ fn unread_mail_blocks_every_tool_but_readmail_and_job_cancel() -> Result<()> {
 }
 
 #[test]
+fn provisional_mail_comes_with_the_reply_and_other_mail_still_blocks() -> Result<()> {
+    use roomia_core::{leader_mail, mailbox::Envelope};
+
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(dir.path().join("mail-gate-on"), "")?;
+    let mailbox = leader_mail::open(room.path())?;
+    let mut provisional = Envelope::new("1 provisional result");
+    provisional
+        .provisional
+        .push("j1 provisional: add docs".into());
+    assert_eq!(mailbox.deliver(provisional.clone())?, 1);
+
+    // The call runs, its reply carries the mail, and the mail counts as read.
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "room_status", json!({"compact": true}))],
+        false,
+    )?;
+    let status = data(&replies[0]);
+    assert!(status["merge_queue"].is_object(), "{status}");
+    assert!(
+        status["unread_mail"]
+            .as_str()
+            .is_some_and(|mail| mail.contains("j1 provisional: add docs")),
+        "{status}"
+    );
+    // The server marks the mail after writing the reply, so it is checked once it has exited.
+    assert_eq!(mailbox.mark()?, 1);
+
+    // One finished job among the unread mail keeps the refusal, with all of it.
+    assert_eq!(mailbox.deliver(provisional)?, 2);
+    let mut finished = Envelope::new("1 job finished");
+    finished.jobs.push("j2 finished".into());
+    assert_eq!(mailbox.deliver(finished)?, 3);
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "room_status", json!({"compact": true}))],
+        false,
+    )?;
+    let text = content(&replies[0]);
+    assert!(
+        text.starts_with("Your call to room_status was not run because you had unread mail."),
+        "{text}"
+    );
+    assert!(
+        text.contains("j1 provisional") && text.contains("j2 finished"),
+        "{text}"
+    );
+    assert_eq!(mailbox.mark()?, 3);
+    Ok(())
+}
+
+#[test]
 fn inbox_exposes_mail_watermark_and_only_readmail_advances_it() -> Result<()> {
     use roomia_core::{
         leader_mail::{self, Watermark},
