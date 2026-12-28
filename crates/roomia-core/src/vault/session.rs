@@ -41,7 +41,8 @@
 //! `schema.rs`. The note is code-written (`writer: roomia`) and rebuilt on every record from the
 //! job and its full reply (`jobs/<id>.md`):
 //!
-//! - the summary: the first sentence of Done, else `Asked: ` and the first sentence of the task;
+//! - the summary: the first sentence of Done (also one outside the parsed report), else
+//!   `Asked: ` and the first sentence of the task;
 //! - *Header* (region `header`): the full task as a quote block, agent, model, effort, role,
 //!   chair, leader run, plan, outcome, duration, tokens, merge, error, violation, workspace
 //!   warning, changed files, and a raw link to `jobs/<id>.md`;
@@ -365,6 +366,11 @@ fn is_heading(line: &str) -> bool {
 }
 
 fn is_report_heading(line: &str) -> bool {
+    is_heading_named(line, "report")
+}
+
+/// A heading whose text is `name`, in any case, with or without a closing `:`.
+fn is_heading_named(line: &str, name: &str) -> bool {
     let line = line.trim();
     is_heading(line)
         && line
@@ -372,7 +378,7 @@ fn is_report_heading(line: &str) -> bool {
             .trim()
             .trim_end_matches(':')
             .trim()
-            .eq_ignore_ascii_case("report")
+            .eq_ignore_ascii_case(name)
 }
 
 fn label_at(line: &str) -> Option<(Label, &str)> {
@@ -450,13 +456,42 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// The session note's one-line summary.
+/// The session note's one-line summary: what the job says it did, else what it was asked.
 pub(crate) fn summary(report: &Report, task: &str) -> String {
-    let text = match &report.done {
+    let done = report.done.as_deref();
+    let text = match done.or_else(|| stray_done(&report.answer)) {
         Some(done) => first_sentence(done),
         None => format!("Asked: {}", first_sentence(task)),
     };
     clip(text.trim(), SUMMARY_CHARS)
+}
+
+/// The first line of the last `Done:` label or `## Done` section in text that is not the parsed
+/// report: a report split by a list or a paragraph, written with headings, or sent with the
+/// report turned off.
+fn stray_done(text: &str) -> Option<&str> {
+    let mut found = None;
+    let mut open = false;
+    for (line, raw) in classify(text).into_iter().zip(text.lines()) {
+        match line {
+            Line::Label(Label::Done, rest) => {
+                open = rest.is_empty();
+                if !open {
+                    found = Some(rest);
+                }
+            }
+            Line::Heading => open = is_heading_named(raw, "done"),
+            Line::Text(text) if open => {
+                if fence_open(text.trim()).is_none() {
+                    found = Some(text);
+                }
+                open = false;
+            }
+            Line::Label(..) => open = false,
+            Line::Text(_) | Line::Blank => {}
+        }
+    }
+    found
 }
 
 /// The note path of job `id` first recorded on `date`, inside the vault.
@@ -1468,6 +1503,20 @@ mod tests {
         );
         let long = "x".repeat(300);
         assert_eq!(summary(&missing, &long).chars().count(), SUMMARY_CHARS);
+    }
+
+    #[test]
+    fn the_summary_takes_a_done_that_is_not_in_the_parsed_report() {
+        for reply in [
+            "Done: Fixed it.\n\nThe details follow.\n\nLeft: nothing",
+            "## Done\n\n- Fixed it.\n",
+            "Done:\n\nFixed it.\n",
+        ] {
+            let report = parse_report(reply);
+            assert_eq!(summary(&report, "task"), "Fixed it.", "{reply}");
+        }
+        let off = Report::off("Done: Fixed it.");
+        assert_eq!(summary(&off, "task"), "Fixed it.");
     }
 
     #[test]

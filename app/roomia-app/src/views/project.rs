@@ -1892,7 +1892,11 @@ impl ProjectView {
         }
         let date = DateTime::from_timestamp(commit.author_time, 0).map_or_else(
             || words::unknown_date().to_owned(),
-            |date| date.format("%Y-%m-%d %H:%M UTC").to_string(),
+            |date| {
+                date.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            },
         );
         let pin = attribution
             .and_then(|attribution| attribution.origin.job_id())

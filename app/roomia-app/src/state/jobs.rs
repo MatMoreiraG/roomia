@@ -29,6 +29,15 @@ use crate::theme::{Color, Theme};
 mod words {
     use roomia_i18n::t;
 
+    pub fn no_cause() -> &'static str {
+        t("jobs_state.no_cause", "no cause was recorded")
+    }
+    pub fn stale_job() -> &'static str {
+        t(
+            "jobs_state.stale_job",
+            "the job's process stopped without recording a result",
+        )
+    }
     pub fn untitled_job() -> &'static str {
         t("room_state.untitled_job", "Untitled job")
     }
@@ -599,6 +608,10 @@ pub struct JobRow {
     /// Empty when the job named no model.
     pub model: String,
     pub title: String,
+    /// The task's whole first line, which the text filter also searches.
+    pub headline: String,
+    /// Why a job that did not finish stopped, in one line.
+    pub cause: Option<String>,
     pub started: DateTime<Utc>,
     pub finished: Option<DateTime<Utc>>,
     pub merge_started: Option<DateTime<Utc>>,
@@ -622,6 +635,25 @@ impl JobRow {
             agent: job.agent.clone(),
             model: job.model.clone().unwrap_or_default(),
             title: title(&job.full_task),
+            headline: job
+                .full_task
+                .lines()
+                .map(plain)
+                .find(|line| !line.is_empty())
+                .unwrap_or_default(),
+            cause: job
+                .error
+                .as_deref()
+                .filter(|_| {
+                    matches!(
+                        job.status,
+                        Status::Failed
+                            | Status::Timeout
+                            | Status::LimitHit
+                            | Status::StoppedAtLimit
+                    )
+                })
+                .map(cause),
             started: job.started,
             finished: job.finished,
             merge_started: job.merge_started,
@@ -669,12 +701,256 @@ impl JobRow {
     }
 }
 
-/// The first non-empty line of a task, with runs of spaces folded.
+/// A job's short title: the first line of its task without markup, with long paths cut to the
+/// file name and the phrases that many tasks share left out, so jobs can be told apart.
 pub fn title(task: &str) -> String {
-    task.lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|| words::untitled_job().into())
+    let line = task
+        .lines()
+        .map(plain)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let line = cut_boilerplate(&shorten_paths(&line));
+    let line = line.trim_end_matches(['.', ':', ',', ';', ' ']);
+    if line.is_empty() {
+        words::untitled_job().into()
+    } else {
+        line.to_owned()
+    }
+}
+
+/// One line of text without its Markdown marks, with runs of spaces folded.
+pub fn plain(line: &str) -> String {
+    let mut rest = line.trim();
+    loop {
+        let next = rest.trim_start_matches(['#', '>']).trim_start();
+        let next = ["- ", "* ", "+ ", "```"]
+            .iter()
+            .find_map(|mark| next.strip_prefix(mark))
+            .unwrap_or(next)
+            .trim_start();
+        if next == rest {
+            break;
+        }
+        rest = next;
+    }
+    // `[text](target)` reads as its text.
+    let mut text = String::new();
+    while let Some((head, tail)) = rest.split_once("](") {
+        let (Some(open), Some(close)) = (head.rfind('['), tail.find(')')) else {
+            break;
+        };
+        text.push_str(&head[..open]);
+        text.push_str(&head[open + 1..]);
+        rest = &tail[close + 1..];
+    }
+    text.push_str(rest);
+    let text = text.replace('`', "").replace("**", "");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cuts `text` to `max` characters at the end of a word, ending in `…` when it was cut.
+pub fn clip_words(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let end = text
+        .char_indices()
+        .nth(max - 1)
+        .map_or(text.len(), |(at, _)| at);
+    let mut head = &text[..end];
+    // A single word longer than the room there is can only be cut inside.
+    if !text[end..].starts_with(' ')
+        && let Some(space) = head.rfind(' ')
+    {
+        head = &head[..space];
+    }
+    let head = head.trim_end_matches([' ', '.', ',', ';', ':', '·', '-', '(']);
+    format!("{head}…")
+}
+
+/// Cuts the folders of each long path in `line`, keeping what tells it apart.
+fn shorten_paths(line: &str) -> String {
+    let short = |word: &str| {
+        let core = word
+            .trim_start_matches(['(', '[', '"', '\''])
+            .trim_end_matches([')', ']', '"', '\'', ',', ';', ':', '.']);
+        let rooted = core.starts_with(['/', '~']);
+        let long = core.len() > 24 || (core.matches('/').count() >= 2 && core.contains('.'));
+        if !core.contains('/') || core.contains("://") || !(rooted || long) {
+            return word.to_owned();
+        }
+        let parts: Vec<&str> = core.split('/').filter(|part| !part.is_empty()).collect();
+        let Some(&name) = parts.last() else {
+            return word.to_owned();
+        };
+        // A name that many folders have needs its folder.
+        let generic = matches!(name, "mod.rs" | "lib.rs" | "main.rs") || name.starts_with("index.");
+        let kept = parts.len().saturating_sub(if generic { 2 } else { 1 });
+        word.replacen(core, &parts[kept..].join("/"), 1)
+    };
+    line.split(' ').map(short).collect::<Vec<_>>().join(" ")
+}
+
+/// Leaves out the phrases that tasks written from one template share.
+fn cut_boilerplate(line: &str) -> String {
+    let mut line = line.to_owned();
+    // ASCII lowering keeps every byte offset.
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("in the ")
+        && let Some(comma) = lower.find(", ")
+        && ["project", "repository", "checkout"]
+            .iter()
+            .any(|word| lower[..comma].contains(word))
+    {
+        let mut rest = line[comma + 2..].chars();
+        if let Some(first) = rest.next() {
+            line = first.to_uppercase().chain(rest).collect();
+        }
+    }
+    for marker in [
+        " exactly as specified",
+        " exactly as described",
+        " as specified in ",
+        " as described in ",
+    ] {
+        if let Some(at) = line.to_ascii_lowercase().find(marker)
+            && line[..at].split_whitespace().count() >= 2
+        {
+            line.truncate(at);
+        }
+    }
+    let lower = line.to_ascii_lowercase();
+    if let Some(at) = lower.find(" of the ") {
+        let mut end = at + " of the ".len();
+        for word in lower[end..].split(' ').take(3) {
+            end += word.len();
+            if matches!(
+                word.trim_end_matches(['.', ',', ':', ';']),
+                "project" | "repository"
+            ) {
+                end -= word.len() - word.trim_end_matches(['.', ',', ':', ';']).len();
+                line.replace_range(at..end, "");
+                break;
+            }
+            end += 1;
+        }
+    }
+    line
+}
+
+/// How `Worktree::recovery` in core starts the text it puts before the cause of a failure.
+const RETAINED: &str = "Job worktree retained at ";
+/// Most characters of a failure's cause.
+const CAUSE_CHARS: usize = 160;
+
+/// How core starts its note of the files a failed job left (`activity::failure_note`); the list
+/// and the cause follow, each after `: `.
+const LEFT_FILES: &str = "The job changed or created these files before it failed";
+/// What core's errors say when it could not tell whether the job changed anything.
+const UNKNOWN_CHANGES: [&str; 2] = ["could not compare changes", "could not snapshot"];
+
+/// Where the recovery steps that start `text` end, and where what follows them starts.
+fn recovery_end(text: &str) -> Option<(usize, usize)> {
+    ["`.: ", " has landed.: "]
+        .iter()
+        .filter_map(|mark| {
+            text.find(mark)
+                .map(|at| (at + mark.len() - 2, at + mark.len()))
+        })
+        .min()
+}
+
+/// Whether a failed job's error says that its checkout was kept.
+pub fn kept_checkout(error: &str) -> bool {
+    error.contains(RETAINED)
+}
+
+/// Why a job failed, in one line: what follows the recovery steps of a kept checkout, without
+/// markup or long paths.
+pub fn cause(error: &str) -> String {
+    let mut text = error.trim();
+    while let Some(start) = text.find(RETAINED) {
+        match recovery_end(&text[start..]) {
+            Some((_, after)) => text = &text[start + after..],
+            None => {
+                text = text[..start].trim_end_matches([':', ' ']);
+                break;
+            }
+        }
+    }
+    if text.starts_with(LEFT_FILES)
+        && let Some((_, after)) = text.split_once(": ")
+        && let Some((_, after)) = after.split_once(": ")
+    {
+        text = after;
+    }
+    // A note about the model list comes before the cause and is not it.
+    if let Some(at) = text.find("no model list available to verify")
+        && let Some(end) = text[at..].find("\".: ")
+    {
+        text = &text[at + end + 4..];
+    }
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return words::no_cause().into();
+    };
+    let mut line = first.to_owned();
+    // A heading says nothing without the line under it.
+    if first.ends_with(':')
+        && let Some(next) = lines.next()
+    {
+        line = format!("{first} {next}");
+    }
+    let line = line.replace(
+        " (observed during the call; concurrent changes may be involved)",
+        "",
+    );
+    if line == "stale job: runner exited without recording a result" {
+        return words::stale_job().into();
+    }
+    clip_words(&shorten_paths(&plain(&line)), CAUSE_CHARS)
+}
+
+/// The whole error for the details of a failed job. With nothing to save, the git commands that
+/// would save the work are left out.
+pub fn technical(error: &str, nothing_to_save: bool) -> String {
+    let mut rest = error.trim();
+    if !nothing_to_save {
+        return rest.to_owned();
+    }
+    let mut out = String::new();
+    while let Some(start) = rest.find(RETAINED) {
+        out.push_str(&rest[..start]);
+        let block = &rest[start..];
+        let kept = block.lines().next().unwrap_or_default();
+        out.push_str(kept.trim_end_matches('.'));
+        let Some((end, _)) = recovery_end(block) else {
+            return out;
+        };
+        rest = &block[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// From the job record (`jobs/ID.json`): the job changed no file and sealed no commit. False
+/// when its error says that files were left, or that core could not tell.
+pub fn nothing_to_save(record: &[u8]) -> bool {
+    let Ok(record) = serde_json::from_slice::<serde_json::Value>(record) else {
+        return false;
+    };
+    let error = record["error"].as_str().unwrap_or_default();
+    !error.contains(LEFT_FILES)
+        && !UNKNOWN_CHANGES.iter().any(|sign| error.contains(sign))
+        && record["changes"]
+            .as_str()
+            .is_none_or(|changes| changes.trim().is_empty())
+        && record["provisional"].is_null()
+        && record["stop"].is_null()
+        && record["merge"]["head"].is_null()
 }
 
 /// A short duration for rows and the panel: `42s`, `3m 05s`, `2h 07m`.
@@ -728,7 +1004,7 @@ pub fn outcome_line(
         Some(stage) => stage.label().to_owned(),
         None => result_label(status).to_owned(),
     };
-    let why = error.and_then(|error| error.lines().map(str::trim).find(|line| !line.is_empty()));
+    let why = error.filter(|error| !error.trim().is_empty()).map(cause);
     match why {
         Some(why) => format!("{result}: {why}"),
         None => result,
@@ -928,6 +1204,7 @@ impl JobFilters {
                     && self.reviewer.is_none_or(|tag| reviewed_as(row.tags(), tag))
                     && (text.is_empty()
                         || row.title.to_lowercase().contains(&text)
+                        || row.headline.to_lowercase().contains(&text)
                         || row.id.to_lowercase().contains(&text))
             })
             .map(|(at, _)| at)
@@ -938,6 +1215,8 @@ impl JobFilters {
 /// A part of the report that starts collapsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fold {
+    /// The technical text of a failure.
+    Error,
     Task,
     Quota,
 }
@@ -1122,6 +1401,8 @@ pub struct JobDetail {
     /// The prompt provenance the job's record kept; `None` for a job recorded before
     /// Memory 3.6 or a record without it.
     pub prompt_parts: Option<Vec<PromptPart>>,
+    /// See [`nothing_to_save`].
+    pub nothing_to_save: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1551,6 +1832,7 @@ mod tests {
             reply: None,
             reply_cut: false,
             log: None,
+            nothing_to_save: false,
             report: Report::default(),
             prompt_parts: None,
         }
@@ -2263,5 +2545,76 @@ mod tests {
         assert_eq!(tab.command_error("a1", now + CANCEL_ERROR_FOR), None);
         assert!(tab.start_command("a1").is_some());
         assert_eq!(tab.command_error("a1", now), None);
+    }
+
+    #[test]
+    fn titles_cut_shared_boilerplate_and_long_paths() {
+        assert_eq!(
+            title(
+                "Implement module src/util/retry.js exactly as specified in docs/retry.md of \
+                 the Node.js project at /home/u/app.\nMore"
+            ),
+            "Implement module retry.js"
+        );
+        assert_eq!(
+            title("## In the repository at /home/u/app, fix `crates/core/src/mod.rs`:"),
+            "Fix src/mod.rs"
+        );
+        assert_eq!(
+            title("Add tests of the Node.js project for [the queue](docs/q.md)."),
+            "Add tests for the queue"
+        );
+        assert_eq!(title("Allow read and/or write"), "Allow read and/or write");
+        assert_eq!(title("```\n"), "Untitled job");
+    }
+
+    #[test]
+    fn clipping_ends_on_a_word() {
+        assert_eq!(clip_words("Fix the panel", 20), "Fix the panel");
+        assert_eq!(clip_words("Fix the panel", 11), "Fix the…");
+        assert_eq!(clip_words("Fix the panel", 8), "Fix the…");
+        assert_eq!(clip_words("ééééé", 3), "éé…");
+        assert_eq!(clip_words("Fix", 0), "");
+    }
+
+    #[test]
+    fn a_failure_cause_comes_without_the_recovery_steps() {
+        let recovery = "Job worktree retained at /w/a/checkout on roomia/a/work.\n\
+                        Inspect it with `git -C /w/a/checkout status`.\n\
+                        Release it with `git -C /p update-ref -d refs/x abc`.";
+        let error = format!("{recovery}: copilot CLI exited:\n/usr/lib/a/b/copilot was killed");
+        assert_eq!(cause(&error), "copilot CLI exited: copilot was killed");
+        let pending = format!(
+            "{recovery}\nThe branch also holds the work of job b at c: merge it only once that \
+             job has landed.: sandbox unavailable"
+        );
+        assert_eq!(cause(&pending), "sandbox unavailable");
+        assert_eq!(cause(recovery), "no cause was recorded");
+        let left = format!("{recovery}: {LEFT_FILES}, so a usable result may exist: a.rs: killed");
+        assert_eq!(cause(&left), "killed");
+        assert_eq!(
+            cause(
+                "senior role violation (observed during the call; concurrent changes may be \
+                   involved):\nwrite outside the role's edit scope: /p/.roomia/board.md\nUndo"
+            ),
+            "senior role violation: write outside the role's edit scope: board.md"
+        );
+        assert_eq!(technical(&error, false), error);
+        assert_eq!(
+            technical(&error, true),
+            "Job worktree retained at /w/a/checkout on roomia/a/work: copilot CLI exited:\n\
+             /usr/lib/a/b/copilot was killed"
+        );
+    }
+
+    #[test]
+    fn a_record_without_changes_has_nothing_to_save() {
+        assert!(nothing_to_save(br#"{"status":"failed"}"#));
+        assert!(!nothing_to_save(br#"{"changes":"src/a.rs"}"#));
+        assert!(!nothing_to_save(
+            br#"{"error":"could not snapshot the job worktree"}"#
+        ));
+        assert!(!nothing_to_save(br#"{"merge":{"head":"abc"}}"#));
+        assert!(!nothing_to_save(b"half"));
     }
 }

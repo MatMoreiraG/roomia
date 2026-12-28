@@ -1461,8 +1461,19 @@ impl Camera {
         delta
     }
 
+    /// How far the view still is from `center` and `zoom`, in screen pixels.
+    fn gap_to(&self, center: Vec2, zoom: f32) -> f32 {
+        ((zoom - self.zoom) * self.viewport[0]).abs()
+            + ((center[0] - self.center[0]) * self.zoom).abs()
+            + ((center[1] - self.center[1]) * self.zoom).abs()
+    }
+
     /// The centre and zoom that show every point with a margin of `margin` screen pixels.
-    pub fn fit_for(&self, points: &[Vec2], margin: f32) -> Option<(Vec2, f32)> {
+    pub fn fit_for<'a>(
+        &self,
+        points: impl IntoIterator<Item = &'a Vec2>,
+        margin: f32,
+    ) -> Option<(Vec2, f32)> {
         let mut min = [f32::MAX; 2];
         let mut max = [f32::MIN; 2];
         for point in points {
@@ -1495,14 +1506,13 @@ impl Camera {
         if self.follow
             && let Some((center, zoom)) = fit
         {
-            moving |= self.ease_toward(center, zoom, fit_ease) > 0.05;
+            self.ease_toward(center, zoom, fit_ease);
+            // What is left of the way, not what this frame moved: the first frame after a rest
+            // has no `dt` and moves nothing, yet "Fit all" must still ask for the next one.
+            moving |= self.gap_to(center, zoom) > 0.5;
         } else if let Some((center, zoom)) = self.glide {
             self.ease_toward(center, zoom, fit_ease);
-            // What is left of the way, in pixels (the first frame, with no `dt`, moves nothing).
-            let gap = ((zoom - self.zoom) * self.viewport[0]).abs()
-                + ((center[0] - self.center[0]) * self.zoom).abs()
-                + ((center[1] - self.center[1]) * self.zoom).abs();
-            if gap > 0.5 {
+            if self.gap_to(center, zoom) > 0.5 {
                 moving = true;
             } else {
                 self.center = center;

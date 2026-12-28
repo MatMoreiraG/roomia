@@ -18,7 +18,7 @@ use roomia_core::{
     view::{AccountQuota, Conversation, JobView, LeaderView, LocalView, RoomView},
 };
 
-use super::merge::MergeSummary;
+use super::{jobs::title, merge::MergeSummary};
 
 mod words {
     use roomia_i18n::t;
@@ -90,9 +90,6 @@ mod words {
     }
     pub fn unreadable(error: &str) -> String {
         t("room_state.unreadable", "unreadable: {error}").replace("{error}", error)
-    }
-    pub fn untitled_job() -> &'static str {
-        t("room_state.untitled_job", "Untitled job")
     }
 }
 
@@ -290,7 +287,7 @@ impl JobLine {
             effort: job.effort,
             role: job.role.clone(),
             task: job.task.clone(),
-            title: job_title(&job.full_task),
+            title: title(&job.full_task),
             folder: job.checkout.as_deref().unwrap_or(workspace).to_owned(),
             elapsed_seconds: job.elapsed(now),
             estimate_minutes: job.estimate_minutes,
@@ -1081,13 +1078,6 @@ pub fn short_path(path: &Path, home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
-fn job_title(task: &str) -> String {
-    let Some(line) = task.lines().find(|line| !line.trim().is_empty()) else {
-        return words::untitled_job().into();
-    };
-    line.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 pub fn chair_job_text(
     title: &str,
     folder: &Path,
@@ -1576,19 +1566,19 @@ mod tests {
     fn chair_job_titles_and_paths() {
         let home = Path::new("/home/u");
         let folder = Path::new("/home/u/project");
-        let empty = job_title("\t\n \n");
+        let empty = title("\t\n \n");
         assert_eq!(
             chair_job_text(&empty, folder, Some(home), 24).0,
             "Untitled job · ~/project"
         );
         assert_eq!(
-            job_title("\n  Update\t the   tests  \nDetails"),
+            title("\n  Update\t the   tests  \nDetails"),
             "Update the tests"
         );
 
         let long = "é".repeat(200);
         let task = format!("\n{long}\nDetails");
-        let title = job_title(&task);
+        let title = title(&task);
         let checkout = Path::new("/home/u/.local/share/roomia/worktrees/abc/écheckout");
         let (line, tooltip) = chair_job_text(&title, checkout, Some(home), 13);
         assert_eq!(line, format!("{long} · …bc/écheckout"));
