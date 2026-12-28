@@ -41,8 +41,9 @@ use roomia_core::{
 };
 
 use super::{
-    hardware,
+    hardware, leader as app_leader,
     line_input::LineInput,
+    room::Leader,
     settings_budgets::{self, BudgetInputs, BudgetRow, RoomInput},
     settings_controls::{Choice, Control, NumberState, Unit, ValueKind, pick_control_free},
     settings_models::{self, ModelAction},
@@ -125,18 +126,6 @@ pub mod text {
     }
     pub fn profile_file() -> &'static str {
         t("settings.sub.profile_file", "Profile file")
-    }
-    pub fn accounts() -> &'static str {
-        t("settings.sub.accounts", "Accounts")
-    }
-    pub fn theme_selection() -> &'static str {
-        t("settings.sub.theme_selection", "Theme selection")
-    }
-    pub fn selected_theme() -> &'static str {
-        t("settings.sub.selected_theme", "Selected theme")
-    }
-    pub fn graphics_card() -> &'static str {
-        t("settings.sub.graphics_card", "Graphics card")
     }
     pub fn hardware() -> &'static str {
         t("settings.sub.hardware", "Hardware")
@@ -227,9 +216,6 @@ mod words {
     pub fn marker_custom() -> &'static str {
         t("settings_view.marker_custom", "(custom)")
     }
-    pub fn marker_leader() -> &'static str {
-        t("settings_view.marker_leader", "(leader)")
-    }
     pub fn default_theme_label() -> &'static str {
         t("settings_view.default_theme_label", "Default (theme.toml)")
     }
@@ -276,12 +262,6 @@ mod words {
     pub fn saved_as_profile(name: &str) -> String {
         t("settings_view.saved_as_profile", "saved as profile {name}").replace("{name}", name)
     }
-    pub fn no_debug_options() -> &'static str {
-        t(
-            "settings_view.no_debug_options",
-            "No debug option is set. An option appears here once its key is in the theme file; `roomia settings list --all` names them.",
-        )
-    }
     pub fn debug_options() -> &'static str {
         t("settings_view.debug_options", "Debug options")
     }
@@ -305,6 +285,64 @@ mod words {
     }
     pub fn use_true_or_false() -> &'static str {
         t("settings_view.use_true_or_false", "Use true or false.")
+    }
+    pub fn default_value(value: &str) -> String {
+        t("settings_view.default_value", "Default: {value}").replace("{value}", value)
+    }
+    pub fn unset() -> &'static str {
+        t("settings_view.unset", "Default")
+    }
+    pub fn no_room_at_start() -> &'static str {
+        t("settings_view.no_room_at_start", "No room")
+    }
+    pub fn last_room_at_start() -> &'static str {
+        t("settings_view.last_room_at_start", "Last open room")
+    }
+    pub fn default_automatic_leader() -> &'static str {
+        t(
+            "settings_view.default_automatic_leader",
+            "Default: automatic detection",
+        )
+    }
+    pub fn default_app_leader(name: &str) -> String {
+        t(
+            "settings_view.default_app_leader",
+            "Default: {name} (General)",
+        )
+        .replace("{name}", name)
+    }
+    pub fn no_resolver_agent() -> &'static str {
+        t("settings_view.no_resolver_agent", "Default: none")
+    }
+    pub fn default_review_agent() -> &'static str {
+        t(
+            "settings_view.default_review_agent",
+            "Default: a light agent of another provider",
+        )
+    }
+    pub fn default_review_model() -> &'static str {
+        t(
+            "settings_view.default_review_model",
+            "Default: Haiku for Claude, else the agent's model",
+        )
+    }
+    pub fn default_wiki_agent() -> &'static str {
+        t(
+            "settings_view.default_wiki_agent",
+            "Default: a cheap available agent",
+        )
+    }
+    pub fn default_note_agent() -> &'static str {
+        t(
+            "settings_view.default_note_agent",
+            "Default: chosen by routing",
+        )
+    }
+    pub fn default_agent_model() -> &'static str {
+        t(
+            "settings_view.default_agent_model",
+            "Default: the agent's own model",
+        )
     }
 }
 
@@ -348,9 +386,9 @@ impl Tab {
         match self {
             Tab::General => &[SubTab::AppAndRooms, SubTab::NotificationsAndTerminal],
             Tab::Room => &[SubTab::ThisRoom, SubTab::AgentRouting, SubTab::ProfileFile],
-            Tab::Agents => &[SubTab::Models, SubTab::Accounts, SubTab::DisplayNames],
-            Tab::Appearance => &[SubTab::ThemeSelection, SubTab::SelectedTheme],
-            Tab::Performance => &[SubTab::GraphicsCard, SubTab::Hardware],
+            Tab::Agents => &[SubTab::Models, SubTab::DisplayNames],
+            Tab::Appearance => &[SubTab::Theme],
+            Tab::Performance => &[SubTab::Hardware],
             Tab::Misc => &[
                 SubTab::Budgets,
                 SubTab::AdvancedAppSettings,
@@ -387,17 +425,11 @@ pub enum SubTab {
     /// The room's profile bar: the profile, Reset all and Save as profile.
     ProfileFile,
     Models,
-    /// The registered accounts (the old Misc page's Accounts file).
-    Accounts,
     /// The display names of the installed agents and registered accounts (names.json).
     DisplayNames,
-    /// The theme file row.
-    ThemeSelection,
-    /// The theme file's other rows.
-    SelectedTheme,
-    /// The Graphics card row.
-    GraphicsCard,
-    /// The hardware.toml rows.
+    /// The theme file's rows.
+    Theme,
+    /// The Graphics card row and the hardware.toml rows.
     Hardware,
     /// Usage: budgets.toml.
     Budgets,
@@ -410,18 +442,15 @@ pub enum SubTab {
 
 impl SubTab {
     #[cfg(test)]
-    pub const ALL: [SubTab; 17] = [
+    pub const ALL: [SubTab; 14] = [
         SubTab::AppAndRooms,
         SubTab::NotificationsAndTerminal,
         SubTab::ThisRoom,
         SubTab::AgentRouting,
         SubTab::ProfileFile,
         SubTab::Models,
-        SubTab::Accounts,
         SubTab::DisplayNames,
-        SubTab::ThemeSelection,
-        SubTab::SelectedTheme,
-        SubTab::GraphicsCard,
+        SubTab::Theme,
         SubTab::Hardware,
         SubTab::Budgets,
         SubTab::AdvancedAppSettings,
@@ -438,11 +467,8 @@ impl SubTab {
             SubTab::AgentRouting => text::agent_routing(),
             SubTab::ProfileFile => text::profile_file(),
             SubTab::Models => settings_models::text::page_title(),
-            SubTab::Accounts => text::accounts(),
             SubTab::DisplayNames => text::display_names(),
-            SubTab::ThemeSelection => text::theme_selection(),
-            SubTab::SelectedTheme => text::selected_theme(),
-            SubTab::GraphicsCard => text::graphics_card(),
+            SubTab::Theme => text::appearance(),
             SubTab::Hardware => text::hardware(),
             SubTab::Budgets => text::budgets(),
             SubTab::AdvancedAppSettings => text::advanced_app_settings(),
@@ -456,9 +482,9 @@ impl SubTab {
         match self {
             SubTab::AppAndRooms | SubTab::NotificationsAndTerminal => Tab::General,
             SubTab::ThisRoom | SubTab::AgentRouting | SubTab::ProfileFile => Tab::Room,
-            SubTab::Models | SubTab::Accounts | SubTab::DisplayNames => Tab::Agents,
-            SubTab::ThemeSelection | SubTab::SelectedTheme => Tab::Appearance,
-            SubTab::GraphicsCard | SubTab::Hardware => Tab::Performance,
+            SubTab::Models | SubTab::DisplayNames => Tab::Agents,
+            SubTab::Theme => Tab::Appearance,
+            SubTab::Hardware => Tab::Performance,
             SubTab::Budgets
             | SubTab::AdvancedAppSettings
             | SubTab::TrustedFolders
@@ -475,10 +501,9 @@ impl SubTab {
             | SubTab::AdvancedAppSettings => Page::General,
             SubTab::ThisRoom | SubTab::ProfileFile => Page::Room,
             SubTab::Models => Page::Models,
-            SubTab::ThemeSelection | SubTab::SelectedTheme => Page::Appearance,
-            SubTab::GraphicsCard | SubTab::Hardware => Page::Performance,
+            SubTab::Theme => Page::Appearance,
+            SubTab::Hardware => Page::Performance,
             SubTab::AgentRouting
-            | SubTab::Accounts
             | SubTab::DisplayNames
             | SubTab::Budgets
             | SubTab::TrustedFolders
@@ -491,7 +516,6 @@ impl SubTab {
     pub fn misc_tab(self) -> Option<MiscTab> {
         match self {
             SubTab::AgentRouting => Some(MiscTab::Routing),
-            SubTab::Accounts => Some(MiscTab::Accounts),
             SubTab::DisplayNames => Some(MiscTab::Names),
             SubTab::Budgets => Some(MiscTab::Budgets),
             SubTab::TrustedFolders => Some(MiscTab::Trust),
@@ -508,9 +532,9 @@ impl SubTab {
 /// profile rows; every other settings.json key is an advanced app setting.
 pub fn settings_key_sub_tab(key: &str) -> SubTab {
     if key == THEME_FILE_KEY {
-        SubTab::ThemeSelection
+        SubTab::Theme
     } else if key == GPU_KEY {
-        SubTab::GraphicsCard
+        SubTab::Hardware
     } else if key.starts_with("on_finish.") || key.starts_with("statusline.") {
         SubTab::NotificationsAndTerminal
     } else if key.starts_with("startup.")
@@ -1067,13 +1091,11 @@ pub fn room_value(value: Option<&toml::Value>) -> String {
     value.map(toml_text).unwrap_or_default()
 }
 
-/// `(custom)` for a setting that differs from a fixed profile value, `(leader)` for one the leader
-/// changed with the profile's leave.
+/// `(custom)` for a setting that differs from the profile's value.
 pub fn marker(row: &RoomFieldValue) -> Option<&'static str> {
     match row.origin {
         FieldOrigin::Profile => None,
-        FieldOrigin::Custom => Some(words::marker_custom()),
-        FieldOrigin::Leader => Some(words::marker_leader()),
+        FieldOrigin::Custom | FieldOrigin::Leader => Some(words::marker_custom()),
     }
 }
 
@@ -1105,6 +1127,150 @@ pub fn row_choices(row: &Row) -> Vec<Choice> {
         }),
         _ => Vec::new(),
     }
+}
+
+/// Whether the theme file sets a debug option: the Diagnostics sub-tab shows only then.
+pub fn debug_option_set(theme_file: Option<&TomlFile>) -> bool {
+    !shown_rows(DEBUG_FIELDS, theme_file).is_empty()
+}
+
+/// What roomia already knows, offered by the choosers of text settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Known {
+    /// `(id, shown name)` of the installed agents, the registered accounts and the agents the
+    /// room's routing.toml names.
+    pub agents: Vec<(String, String)>,
+    /// `(id, shown name)` of the accounts `roomia lead` can start.
+    pub leaders: Vec<(String, String)>,
+    pub profiles: Vec<String>,
+    /// `(id, label)` of each agent's models, from the cached catalogs.
+    pub models: BTreeMap<String, Vec<(String, String)>>,
+    /// `(folder, name)` of the rooms in the main window's list; [`Known::read`] leaves it empty.
+    pub rooms: Vec<(String, String)>,
+}
+
+impl Known {
+    /// Reads files and caches, without running a CLI. Blocking; run off the UI thread.
+    pub fn read(room: Option<&Path>, settings: &Settings) -> Self {
+        let names = Names::load();
+        let named = |id: String| {
+            let shown = names.show(&id).to_owned();
+            (id, shown)
+        };
+        let installed = installed_agents();
+        let registered: Vec<(String, String)> = accounts::all()
+            .into_iter()
+            .map(|account| (account.name, account.service))
+            .collect();
+        let builtin = route::Settings::default();
+        let routing = room
+            .and_then(|room| route::Settings::load(room).ok())
+            .unwrap_or_default();
+        let mut agents: Vec<String> = installed.clone();
+        agents.extend(registered.iter().map(|(name, _)| name.clone()));
+        agents.extend(
+            routing
+                .agents()
+                .filter(|agent| builtin.agents().all(|known| known != *agent))
+                .map(str::to_owned),
+        );
+        let mut seen = BTreeSet::new();
+        agents.retain(|agent| seen.insert(agent.clone()));
+        let leaders = app_leader::lead_choices(&Leader::None, &installed, &registered)
+            .into_iter()
+            .map(|choice| named(choice.account))
+            .collect();
+        let models = settings_models::cached_catalogs(room, settings)
+            .into_iter()
+            .map(|(account, catalog)| {
+                let models = catalog
+                    .models
+                    .into_iter()
+                    .map(|model| (model.id, model.label))
+                    .collect();
+                (account, models)
+            })
+            .collect();
+        Self {
+            agents: agents.into_iter().map(named).collect(),
+            leaders,
+            profiles: profile::states()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|state| state.valid)
+                .map(|state| state.name)
+                .collect(),
+            models,
+            rooms: Vec::new(),
+        }
+    }
+}
+
+/// Whether a text setting has a chooser filled from what roomia knows ([`chooser`]).
+pub fn is_chooser(key: &str) -> bool {
+    chooser(&Known::default(), key, "", "").is_some()
+}
+
+/// The row that names the agent whose models a model chooser lists.
+pub fn model_agent_key(key: &str) -> Option<&'static str> {
+    match key {
+        "merge.auto_review_model" => Some("merge.auto_review_agent"),
+        "vault.wiki_model" => Some("vault.wiki_agent"),
+        "vault.garden_model" => Some("vault.garden_agent"),
+        _ => None,
+    }
+}
+
+/// The choices of a chooser row. Where the setting can be unset, the first one is the empty value,
+/// named after what it falls back to. `agent` is the value of [`model_agent_key`]'s row;
+/// `app_leader` is General's default leader account, for the Room page's leader row.
+pub fn chooser(known: &Known, key: &str, agent: &str, app_leader: &str) -> Option<Vec<Choice>> {
+    let choice = |value: &str, label: &str| Choice::new(value, label, true);
+    let after = |unset: &str, listed: &[(String, String)]| {
+        std::iter::once(choice("", unset))
+            .chain(listed.iter().map(|(value, label)| choice(value, label)))
+            .collect()
+    };
+    let models = || known.models.get(agent).map_or(&[][..], Vec::as_slice);
+    Some(match key {
+        "startup.room" => [
+            choice("none", words::no_room_at_start()),
+            choice("last", words::last_room_at_start()),
+        ]
+        .into_iter()
+        .chain(known.rooms.iter().map(|(path, name)| choice(path, name)))
+        .collect(),
+        "profile.default" => known
+            .profiles
+            .iter()
+            .map(|name| choice(name, name))
+            .collect(),
+        "posture.leader" if app_leader.is_empty() => {
+            after(words::default_automatic_leader(), &known.leaders)
+        }
+        "posture.leader" => after(&words::default_app_leader(app_leader), &known.leaders),
+        "merge.resolver_agent" => after(words::no_resolver_agent(), &known.agents),
+        "merge.auto_review_agent" => after(words::default_review_agent(), &known.agents),
+        "merge.auto_review_model" => after(words::default_review_model(), models()),
+        "vault.wiki_agent" => after(words::default_wiki_agent(), &known.agents),
+        "vault.garden_agent" => after(words::default_note_agent(), &known.agents),
+        "vault.wiki_model" | "vault.garden_model" => after(words::default_agent_model(), models()),
+        _ => return None,
+    })
+}
+
+/// `choices` for a row holding `value`: an unset row with no entry for it gets one naming its
+/// default, so it never reads as an empty Other.
+pub fn with_unset(row: &Row, value: &str, mut choices: Vec<Choice>) -> Vec<Choice> {
+    if value.is_empty() && !choices.iter().any(|choice| choice.value.is_empty()) {
+        let label = if row.default.is_empty() {
+            words::unset().to_owned()
+        } else {
+            words::default_value(row.default)
+        };
+        choices.insert(0, Choice::new("", &label, true));
+    }
+    choices
 }
 
 /// A List row's text as items: comma-separated, trimmed, empties dropped.
@@ -1254,6 +1420,15 @@ impl RoomPage {
         })
     }
 
+    /// The rows the page draws, each with its place in `rows`. A status line or finish notice
+    /// setting that General shows is left to General; room.toml still overrides it.
+    pub fn shown_rows(&self) -> impl Iterator<Item = (usize, &RoomFieldValue)> {
+        self.rows.iter().enumerate().filter(|(_, row)| {
+            !((row.key.starts_with("statusline.") || row.key.starts_with("on_finish."))
+                && settings::field(&row.key).is_some())
+        })
+    }
+
     /// Whether any setting differs from the profile.
     pub fn differs(&self) -> bool {
         self.rows.iter().any(|row| marker(row).is_some())
@@ -1311,6 +1486,9 @@ impl RoomAction {
             Profile::load(name)
         };
         match self {
+            RoomAction::Set(key, value) if is_chooser(key) && value.as_str() == Some("") => {
+                custom::unset_room(room, key, &seen, by)?;
+            }
             RoomAction::Set(key, value) => {
                 custom::set_one(room, key, value.clone(), &seen, by)?;
             }
@@ -1430,6 +1608,9 @@ fn routing_with(
         Some(value) => {
             let value: toml_edit::Value = value.to_string().parse()?;
             table.insert(field, toml_edit::Item::Value(value));
+            if field == "role" {
+                roles::drop_legacy_role_keys(table);
+            }
         }
         None => {
             table.remove(field);
@@ -1574,7 +1755,6 @@ pub enum MiscTab {
     #[default]
     Budgets,
     Routing,
-    Accounts,
     /// The display names of the installed agents and registered accounts (names.json).
     Names,
     Trust,
@@ -1584,10 +1764,9 @@ pub enum MiscTab {
 
 impl MiscTab {
     #[cfg(test)]
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Budgets,
         Self::Routing,
-        Self::Accounts,
         Self::Names,
         Self::Trust,
         Self::Debug,
@@ -1597,7 +1776,6 @@ impl MiscTab {
         match self {
             Self::Budgets => "Budgets",
             Self::Routing => "Routing",
-            Self::Accounts => "Accounts",
             Self::Names => "Display names",
             Self::Trust => "Trust",
             Self::Debug => "Debug",
@@ -1614,7 +1792,6 @@ impl MiscTab {
             Self::Routing => room
                 .map(|room| room.join("routing.toml"))
                 .or_else(settings::path),
-            Self::Accounts => Some(accounts::store()?),
             Self::Names => {
                 Some(roomia_core::names::path().context("HOME or XDG_CONFIG_HOME is required")?)
             }
@@ -1630,6 +1807,9 @@ fn routing_fields(adapter: &str) -> impl Iterator<Item = Row> + '_ {
         .iter()
         .copied()
         .filter(move |field| match field.key {
+            // The marks of each model and effort decide, so there is no default effort row (#373).
+            // routing.toml's key still loads.
+            "effort" => false,
             "plan" | "monthly_cap" | "pace_credits" | "overage" => adapter == "copilot",
             "backend" | "url" | "power" => adapter == "local",
             "limits.five_hour" => Period::FiveHour.supported(adapter),
@@ -1812,7 +1992,6 @@ impl MiscSource {
                 MiscTab::Debug => {
                     read_debug(path.as_deref().context("No theme path.")?).map(MiscData::Editable)
                 }
-                MiscTab::Accounts => read_accounts().map(MiscData::Entries),
                 MiscTab::Names => read_names().map(MiscData::Editable),
                 MiscTab::Trust => Ok(MiscData::Entries(
                     trust::entries()?
@@ -1850,13 +2029,10 @@ fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
             )
         })
         .collect();
-    let note = rows
-        .is_empty()
-        .then(|| words::no_debug_options().to_owned());
     Ok(MiscEditable {
         groups: vec![MiscGroup {
             name: words::debug_options().into(),
-            note,
+            note: None,
             rows,
             windows: Vec::new(),
             pin_mark: None,
@@ -1864,29 +2040,6 @@ fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
         notices: Vec::new(),
         file: MiscFile::Debug(Box::new(file)),
     })
-}
-
-fn read_accounts() -> anyhow::Result<Vec<(String, String)>> {
-    let names = Names::load();
-    Ok(accounts::raw()?
-        .into_iter()
-        .filter_map(|(name, value)| accounts::decode(name, &value))
-        .map(|account| {
-            let name = names.show(&account.name);
-            let label = if name == account.name {
-                account.name.clone()
-            } else {
-                format!("{name} ({})", account.name)
-            };
-            let detail = format!(
-                "{} · {} · {}",
-                account.service,
-                account.auth,
-                account.dir.display()
-            );
-            (label, detail)
-        })
-        .collect())
 }
 
 /// The row every Display names entry shares; the account id is the row's key.
@@ -2194,7 +2347,7 @@ fn read_routing_with(
         if let Some(difference) = difference {
             for (changes, marker) in [
                 (difference.custom, words::marker_custom()),
-                (difference.leader, words::marker_leader()),
+                (difference.leader, words::marker_custom()),
             ] {
                 for setting in changes {
                     if setting
@@ -2734,8 +2887,9 @@ mod tests {
         assert_eq!(Tab::General.default_sub(), SubTab::AppAndRooms);
         assert_eq!(Tab::Room.default_sub(), SubTab::ThisRoom);
         assert_eq!(Tab::Agents.default_sub(), SubTab::Models);
-        assert_eq!(Tab::Appearance.default_sub(), SubTab::ThemeSelection);
-        assert_eq!(Tab::Performance.default_sub(), SubTab::GraphicsCard);
+        assert_eq!(Tab::Appearance.default_sub(), SubTab::Theme);
+        assert_eq!(Tab::Performance.default_sub(), SubTab::Hardware);
+        assert!(!Tab::Appearance.has_strip() && !Tab::Performance.has_strip());
         assert_eq!(Tab::Misc.default_sub(), SubTab::Budgets);
         assert_eq!(Tab::Misc.default_sub().misc_tab(), Some(MiscTab::default()));
         assert_eq!(Tab::About.default_sub(), SubTab::About);
@@ -2760,8 +2914,8 @@ mod tests {
             settings_key_sub_tab("close.cancel_wait_s"),
             SubTab::AppAndRooms
         );
-        assert_eq!(settings_key_sub_tab(THEME_FILE_KEY), SubTab::ThemeSelection);
-        assert_eq!(settings_key_sub_tab(GPU_KEY), SubTab::GraphicsCard);
+        assert_eq!(settings_key_sub_tab(THEME_FILE_KEY), SubTab::Theme);
+        assert_eq!(settings_key_sub_tab(GPU_KEY), SubTab::Hardware);
         for key in [
             "poll.room_ms",
             "posture.mode",
@@ -2780,8 +2934,8 @@ mod tests {
     /// Whether `sub` lists a settings.json key, mirroring the row filters of the file pages.
     fn sub_tab_shows_key(sub: SubTab, key: &str) -> bool {
         match sub {
-            SubTab::ThemeSelection => key == THEME_FILE_KEY,
-            SubTab::GraphicsCard => key == GPU_KEY,
+            SubTab::Theme => key == THEME_FILE_KEY,
+            SubTab::Hardware => key == GPU_KEY,
             SubTab::AppAndRooms
             | SubTab::NotificationsAndTerminal
             | SubTab::AdvancedAppSettings => {
@@ -2843,13 +2997,13 @@ mod tests {
         let mut view = SettingsView::new();
         view.show_sub(SubTab::ProfileFile);
         assert_eq!((view.tab, view.page), (Tab::Room, Page::Room));
-        view.show_tab(Tab::Appearance);
-        assert_eq!(view.sub, SubTab::ThemeSelection);
-        view.show_sub(SubTab::SelectedTheme);
+        view.show_tab(Tab::Agents);
+        assert_eq!(view.sub, SubTab::Models);
+        view.show_sub(SubTab::DisplayNames);
         view.show_tab(Tab::Room);
         assert_eq!(view.sub, SubTab::ProfileFile);
-        view.show_tab(Tab::Appearance);
-        assert_eq!(view.sub, SubTab::SelectedTheme);
+        view.show_tab(Tab::Agents);
+        assert_eq!(view.sub, SubTab::DisplayNames);
         assert_eq!(view.page, Page::Appearance);
     }
 
@@ -3045,9 +3199,10 @@ mod tests {
             panic!("the debug tab did not read");
         };
         assert!(empty.groups[0].rows.is_empty());
-        assert!(empty.groups[0].note.is_some());
+        assert!(!debug_option_set(None));
         // The key in the file shows the row, off.
         std::fs::write(&path, "[debug]\nfps_overlay = false\n").unwrap();
+        assert!(debug_option_set(TomlFile::load(&path).ok().as_ref()));
         let (off, page) = value(&source);
         assert_eq!(off, "false");
         let on = MiscAction {
@@ -3547,12 +3702,14 @@ mod tests {
         // `merge.auto_review` rows (#226), then 65 with the two wiki rows, 66 with
         // `merge.format` (#377), 69 with the wiki model and the note agent and model rows.
         assert_eq!(room.rows.len(), 69);
-        // 276 = 8 accounts * (2 above_default rows + routing rows).
-        assert_eq!((before, after), (276, 159));
+        // Status line and finish notice settings that General shows are left out: seven of them.
+        assert_eq!(room.shown_rows().count(), 62);
+        // 236 = 8 accounts * (2 above_default rows + routing rows).
+        assert_eq!((before, after), (236, 119));
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
-            assert_eq!(routing_fields(name).count(), 33);
-            assert_eq!(group.rows.len(), 19, "{name}");
+            assert_eq!(routing_fields(name).count(), 28);
+            assert_eq!(group.rows.len(), 14, "{name}");
         }
         Ok(())
     }
@@ -3887,8 +4044,8 @@ mod tests {
     fn the_graphics_card_row_offers_three_choices_and_keeps_an_unknown_value() -> anyhow::Result<()>
     {
         // The Graphics card sub-tab of the Performance tab owns the row.
-        assert_eq!(SubTab::GraphicsCard.tab(), Tab::Performance);
-        assert_eq!(SubTab::GraphicsCard.page(), Page::Performance);
+        assert_eq!(SubTab::Hardware.tab(), Tab::Performance);
+        assert_eq!(SubTab::Hardware.page(), Page::Performance);
         let gpu = gpu_row();
         assert_eq!(gpu.key, GPU_KEY);
         let choices = row_choices(&gpu);
@@ -4142,6 +4299,20 @@ mod tests {
                 .any(|line| line.starts_with("Cannot run as junior"))
         );
 
+        // An older file's `roles` would outrank the picked role, so the save drops the old keys.
+        let routing = dir.path().join("routing.toml");
+        let mut old: toml::Table = toml::from_str(&fs::read_to_string(&routing)?)?;
+        let table = old
+            .entry("codex")
+            .or_insert_with(|| toml::Value::Table(Default::default()))
+            .as_table_mut()
+            .unwrap();
+        table.insert("roles".into(), toml::Value::Array(vec!["senior".into()]));
+        table.insert("lock_role".into(), true.into());
+        fs::write(&routing, toml::to_string(&old)?)?;
+        let page = read_routing_with(Some(dir.path()), None, &[])?;
+        let codex = routing_row(&page, "routing.codex.role").expect("codex role row");
+
         // Picking a role writes the existing `routing.<agent>.role` key in routing.toml.
         let save_intern = MiscAction {
             key: codex.key.clone(),
@@ -4151,6 +4322,8 @@ mod tests {
         let saved: toml::Table =
             toml::from_str(&fs::read_to_string(dir.path().join("routing.toml"))?)?;
         assert_eq!(saved["codex"]["role"].as_str(), Some("intern"));
+        assert!(saved["codex"].get("roles").is_none());
+        assert!(saved["codex"].get("lock_role").is_none());
 
         let reread = read_routing_with(Some(dir.path()), None, &[])?;
         let codex_after = routing_row(&reread, "routing.codex.role").unwrap();
@@ -4167,6 +4340,51 @@ mod tests {
             pick_senior.senior_scope(),
             Some(SeniorScope::Agent("codex".into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_chooser_names_the_default_of_an_unset_value() {
+        let known = Known {
+            agents: vec![("codex".into(), "codex".into())],
+            models: BTreeMap::from([("codex".into(), vec![("m".into(), "Model".into())])]),
+            ..Known::default()
+        };
+        let values = |key: &str, agent: &str| -> Vec<String> {
+            let choices = chooser(&known, key, agent, "").unwrap();
+            choices.into_iter().map(|choice| choice.value).collect()
+        };
+        assert_eq!(values("startup.room", ""), ["none", "last"]);
+        assert_eq!(values("vault.wiki_agent", ""), ["", "codex"]);
+        assert_eq!(values("vault.wiki_model", "codex"), ["", "m"]);
+        assert_eq!(values("vault.wiki_model", ""), [""]);
+        assert!(!is_chooser("calls.notes_path"));
+        let leader = chooser(&known, "posture.leader", "", "claude2").unwrap();
+        assert_eq!(leader[0].label, "Default: claude2 (General)");
+        // A fixed-words row that is unset gets an entry too, instead of an empty Other.
+        let row = Row {
+            default: "inherited",
+            ..mapped_row(RowKind::Choice(&["off"]))
+        };
+        let choices = with_unset(&row, "", row_choices(&row));
+        assert_eq!(choices[0].label, "Default: inherited");
+        assert_eq!(with_unset(&row, "off", row_choices(&row)).len(), 1);
+    }
+
+    #[test]
+    fn the_default_entry_of_a_room_chooser_removes_the_key() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        standard_room(dir.path())?;
+        let read = || RoomPage::read(dir.path(), false).map_err(|error| anyhow!(error));
+        run(
+            RoomAction::Set("vault.wiki_agent", "codex".into()),
+            &read()?,
+        )?;
+        assert!(
+            fs::read_to_string(dir.path().join("room.toml"))?.contains("wiki_agent = \"codex\"")
+        );
+        run(RoomAction::Set("vault.wiki_agent", "".into()), &read()?)?;
+        assert!(!fs::read_to_string(dir.path().join("room.toml"))?.contains("wiki_agent = "));
         Ok(())
     }
 }
