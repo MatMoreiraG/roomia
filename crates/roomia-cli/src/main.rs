@@ -984,6 +984,9 @@ enum VaultAction {
         /// Agent or account that writes.
         #[arg(long)]
         agent: Option<String>,
+        /// Model that writes, instead of the one the agent uses when none is named.
+        #[arg(long, requires = "agent")]
+        model: Option<String>,
         /// Language of the pages instead of the app's language setting.
         #[arg(long)]
         language: Option<String>,
@@ -995,7 +998,7 @@ enum VaultAction {
         #[arg(
             long,
             hide = true,
-            conflicts_with_all = ["parts", "apply", "agent", "stop_on_stdin"]
+            conflicts_with_all = ["parts", "apply", "agent", "model", "stop_on_stdin"]
         )]
         auto: bool,
     },
@@ -3999,6 +4002,7 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             parts,
             apply,
             agent,
+            model,
             language,
             stop_on_stdin,
             auto,
@@ -4010,6 +4014,7 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
                     &room,
                     &parts,
                     agent.as_deref(),
+                    model.as_deref(),
                     language.as_deref(),
                     apply,
                     stop_on_stdin,
