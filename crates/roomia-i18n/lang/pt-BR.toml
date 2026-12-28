@@ -747,6 +747,8 @@
 # New room dialog
 "new_room.source_builtin" = "integrado"
 "new_room.source_file" = "seu perfil"
+"new_room.test_command" = "Comando de teste (opcional)"
+"new_room.test_command_note" = "Sem um comando de teste, o trabalho entra sem ser testado."
 "new_room.invalid_profile_name" = "Nome de perfil inválido {name}: use letras minúsculas, dígitos, - e _"
 "new_room.profile_name_placeholder" = "Nome para uma cópia do perfil padrão"
 "new_room.profile_prompt" = "Perfil para a nova sala:"
