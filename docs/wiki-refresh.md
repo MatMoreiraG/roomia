@@ -83,6 +83,14 @@ roomia vault explain --part docs --apply --agent codex
 Repeat `--part` for more parts, and add `--language` to override the app's language. If you give
 a part name that does not exist, the error lists the valid names.
 
+Add `--parallel 4` to send up to four writer calls at once. The CLI accepts 1 to 8 and
+defaults to 1. The app and automatic refresh use 1. Each batch waits for its slowest call.
+One run holds the room lock and files replies in plan order. Each prompt uses source ranges
+and project paths, so running calls together loses no context from earlier notes.
+
+On stop or failure, no new calls start. Calls already out finish and their answers are saved.
+A failed run reports the error after saving the other replies.
+
 Manual generation works on whole parts, not only on changed files or stale claims. For a part
 that was already fully written, expect to pay for all of it again. There is currently no command
 or button that rewrites only the stale claims.

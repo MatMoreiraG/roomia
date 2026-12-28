@@ -895,8 +895,8 @@ fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Resul
 /// `roomia vault explain --part NAME... [--apply --agent A]`: the wiki pages of the chosen
 /// parts, from one read-only job per planned call, going on from the run log. Without `--apply`
 /// only what is left is shown. Lines are printed as things happen; the app reads them. With
-/// `stop_on_stdin`, a line or the end of standard input stops the run once the call that is out
-/// has its reply.
+/// `stop_on_stdin`, a line or the end of standard input stops the run once all calls in flight finish.
+#[allow(clippy::too_many_arguments)]
 pub fn explain(
     room: &Room,
     parts: &[String],
@@ -905,6 +905,7 @@ pub fn explain(
     language: Option<&str>,
     apply: bool,
     stop_on_stdin: bool,
+    parallel: u8,
 ) -> Result<()> {
     let vault = Vault::at(room.path(), &room.workspace());
     let planned = vault.explain_plan(&parts.iter().cloned().collect())?;
@@ -926,9 +927,10 @@ pub fn explain(
     if stop_on_stdin {
         stop_on_input(stop.clone());
     }
-    let done = vault.run_explain(
+    let done = vault.run_explain_parallel(
         &planned,
         &language,
+        usize::from(parallel),
         |prompt| {
             let reason = EXPLAIN_REASON.to_owned();
             let role = Some(Role::Viewer);
@@ -1005,24 +1007,36 @@ fn say_review(done: &Explained) {
 fn explain_step(step: Progress<'_>) {
     match step {
         Progress::Calls(total) => say(&format!("Explain: {total} calls to make.")),
-        Progress::LeftOut { file, reason } => say(&format!("  left out {file}: {reason}")),
+        Progress::LeftOut {
+            number,
+            file,
+            reason,
+        } => {
+            let prefix = number.map_or_else(String::new, |n| format!("call {n}: "));
+            say(&format!("  {prefix}left out {file}: {reason}"));
+        }
+        Progress::Failed { number } => say(&format!("  call {number} failed")),
         Progress::Calling {
             number,
             total,
             files,
         } => say(&format!("Explain call {number} of {total}: {files} files")),
         Progress::Answered {
+            number,
             notes,
             claims,
             rejected,
         } => {
-            say(&format!("  {notes} notes, {claims} claims"));
+            say(&format!("  call {number}: {notes} notes, {claims} claims"));
             for refused in rejected {
                 let file = refused.file.as_deref().unwrap_or("the reply");
                 let line = refused
                     .line
                     .map_or_else(String::new, |line| format!(" (reply line {line})"));
-                say(&format!("  refused {file}{line}: {}", refused.reason));
+                say(&format!(
+                    "  call {number}: refused {file}{line}: {}",
+                    refused.reason
+                ));
             }
         }
     }

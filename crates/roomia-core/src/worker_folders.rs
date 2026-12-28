@@ -270,20 +270,13 @@ fn create_default(global: &Path) -> Result<()> {
     roomia_platform::fs::create_private_dir(global)
         .with_context(|| format!("cannot create {}", global.display()))?;
     // Built beside its final place, so a call never sees half of it.
-    let draft = global.join(format!(
-        ".{DEFAULT}-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    let created = fs::create_dir(&draft)
-        .and_then(|()| {
-            DEFAULT_FILES
-                .iter()
-                .try_for_each(|(name, text)| fs::write(draft.join(name), text))
-        })
-        .and_then(|()| fs::rename(&draft, &path));
-    if let Err(error) = created {
-        let _ = fs::remove_dir_all(&draft);
+    let draft = tempfile::Builder::new()
+        .prefix(".default-")
+        .tempdir_in(global)?;
+    for (name, text) in DEFAULT_FILES {
+        fs::write(draft.path().join(name), text)?;
+    }
+    if let Err(error) = fs::rename(draft.path(), &path) {
         // Another call may have created it first.
         if !path.is_dir() {
             return Err(error).with_context(|| format!("cannot create {}", path.display()));
