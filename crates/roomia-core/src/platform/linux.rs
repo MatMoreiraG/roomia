@@ -129,7 +129,7 @@ fn signal_group(pid: u32, signal: Signal) -> Result<()> {
     Ok(())
 }
 
-const BWRAP: &str = "/usr/bin/bwrap";
+pub(crate) const BWRAP: &str = "/usr/bin/bwrap";
 const RUN: &str = "/run";
 const VAR_RUN: &str = "/var/run";
 const PLUGIN_SANDBOX_HOST: &str = "/run/roomia-plugin-host";
@@ -384,7 +384,7 @@ pub(super) fn piped_option(cmd: &mut Command, option: &str) -> io::Result<io::Pi
     Ok(writer)
 }
 
-/// The cleaned git config files, in memory: they have no path an agent could write, and are gone
+/// Private configuration files in memory have no path an agent could write and are gone
 /// with the last process that holds them, however it ends.
 #[derive(Default)]
 struct Copies(Vec<Arc<fs::File>>);
@@ -393,26 +393,24 @@ impl Copies {
     /// Mounts a cleaned copy over each of `files`, read-only. Every command started with these
     /// mounts needs [`Copies::attach`].
     fn mount(mounts: &mut Command, files: &[git_config::Found]) -> Result<Self> {
-        use std::{io::Write, os::fd::FromRawFd};
-
         let mut copies = Self::default();
         for file in files {
-            // SAFETY: the name is a C string.
-            let fd = unsafe { libc::memfd_create(c"git-config".as_ptr(), libc::MFD_CLOEXEC) };
-            if fd == -1 {
-                return Err(io::Error::last_os_error())
-                    .context("could not make a cleaned copy of the git config");
-            }
-            // SAFETY: the descriptor is new, so nothing else owns it.
-            let mut copy = unsafe { fs::File::from_raw_fd(fd) };
-            copy.write_all(&file.text)?;
-            mounts
-                .arg("--ro-bind-data")
-                .arg(fd.to_string())
-                .arg(&file.path);
-            copies.0.push(Arc::new(copy));
+            copies.add(mounts, &file.path, &file.text)?;
         }
         Ok(copies)
+    }
+
+    fn add(&mut self, mounts: &mut Command, path: &Path, data: &[u8]) -> Result<()> {
+        use nix::sys::memfd::{MFdFlags, memfd_create};
+        use std::{io::Write, os::fd::AsRawFd};
+        let mut copy = fs::File::from(memfd_create(c"sandbox-config", MFdFlags::MFD_CLOEXEC)?);
+        copy.write_all(data)?;
+        mounts
+            .arg("--ro-bind-data")
+            .arg(copy.as_raw_fd().to_string())
+            .arg(path);
+        self.0.push(Arc::new(copy));
+        Ok(())
     }
 
     /// Hands the copies to `cmd`'s child, after roomia's own descriptor cleanup. bwrap reads a
@@ -850,6 +848,38 @@ pub(crate) fn sandbox_command(
     Ok(wrapper)
 }
 
+// OAuth endpoints in Claude Code 2.1.358 (/v1/oauth/token) and codex-cli
+// 0.180.0 (/oauth/token, production and staging). Recheck on CLI upgrades.
+pub(crate) const CLAUDE_TOKEN_HOSTS: &[&str] = &["platform.claude.com"];
+pub(crate) const CODEX_TOKEN_HOSTS: &[&str] = &["auth.openai.com", "auth.api.openai.org"];
+
+/// A refresh can invalidate the user's login before a read-only CLI fails
+/// to save the replacement. Resolve token hosts locally in both families.
+/// Call after descriptor cleanup and environment setup, once per command.
+pub(crate) fn block_login_refresh(cmd: &mut Command, hosts: &[&str]) -> Result<()> {
+    let mut entries = String::from("127.0.0.1 localhost\n::1 localhost\n");
+    for host in hosts {
+        entries.push_str(&format!("127.0.0.2 {host}\n::1 {host}\n"));
+    }
+    let mut copies = Copies::default();
+    copies.add(cmd, Path::new("/etc/hosts"), entries.as_bytes())?;
+    copies.add(cmd, Path::new("/etc/nsswitch.conf"), b"hosts: files dns\n")?;
+    copies.attach(cmd);
+    // Reviews otherwise inherit proxies, which can resolve names remotely.
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    ] {
+        cmd.env_remove(key);
+    }
+    Ok(())
+}
+
 const REVIEW_HOME: &str = "/tmp/roomia-home";
 const REVIEW_READY: &[u8] = b"{\"roomia_codex_ready\":true}\n";
 
@@ -890,11 +920,12 @@ pub(crate) fn codex_review(
 
     roomia_platform::process::close_extra_fds_on_exec(&mut wrapper);
     copies.attach(&mut wrapper);
+    copy_env(&mut wrapper, &cmd);
     if let Some(name) = codex_login_file(&wrapper, &copies, &binary, account)? {
         bind_codex_login(&mut wrapper, account, &name)?;
+        block_login_refresh(&mut wrapper, CODEX_TOKEN_HOSTS)?;
     }
     bind_codex_config(&mut wrapper, account)?;
-    copy_env(&mut wrapper, &cmd);
     wrapper
         .arg("--chdir")
         .arg(workspace)
@@ -905,13 +936,24 @@ pub(crate) fn codex_review(
     Ok(wrapper)
 }
 
-/// --unshare-pid --as-pid-1 gives bwrap a single direct child. It is
-/// still our fixed launcher, blocked until we create .ready.
+/// Make a child output pipe readable without waiting past a session deadline.
+pub(crate) fn set_nonblocking(pipe: &impl std::os::fd::AsFd) -> Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    fcntl(pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+    Ok(())
+}
+
+/// With --unshare-pid --as-pid-1, bubblewrap's only child is the namespace init.
+pub(crate) fn sandbox_init(pid: u32) -> Result<u32> {
+    let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
+    Ok(children.trim().parse()?)
+}
+
+/// The namespace init is still our fixed launcher, blocked until we create .ready.
 pub(crate) fn review_home(pid: u32, line: &[u8]) -> Result<fs::File> {
     use std::os::unix::fs::MetadataExt;
     ensure!(line == REVIEW_READY, "unexpected Codex sandbox startup");
-    let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
-    let child: u32 = children.trim().parse().context("locating Codex sandbox")?;
+    let child = sandbox_init(pid).context("locating Codex sandbox")?;
     let root = PathBuf::from(format!("/proc/{child}/root"));
     let home =
         roomia_platform::fs::open_dir_nofollow(&root.join(REVIEW_HOME.trim_start_matches('/')))?;
@@ -932,26 +974,14 @@ fn codex_login_file(
     account: &Path,
 ) -> Result<Option<std::ffi::OsString>> {
     use crate::adapter::{ProcessLimits, spawn_checked_observed};
-    use nix::{
-        errno::Errno,
-        sys::inotify::{AddWatchFlags, InitFlags, Inotify},
-    };
-    use std::{cell::Cell, collections::BTreeSet, os::fd::AsRawFd};
+    use std::{cell::Cell, os::fd::AsRawFd};
 
     if !account.try_exists()? {
         return Ok(None);
     }
-    let mut candidates = BTreeSet::new();
-    for entry in fs::read_dir(account)? {
-        let entry = entry?;
-        if entry.path().extension() == Some(OsStr::new("json")) {
-            candidates.insert(entry.file_name());
-            ensure!(candidates.len() <= 128, "too many Codex account files");
-        }
-    }
-    if candidates.is_empty() {
+    let Some(files) = LoginProbe::new(account, "Codex", |_| true)? else {
         return Ok(None);
-    }
+    };
     let mut probe = Command::new(BWRAP);
     roomia_platform::process::close_extra_fds_on_exec(&mut probe);
     copies.attach(&mut probe);
@@ -970,7 +1000,6 @@ fn codex_login_file(
         ])
         .arg(binary)
         .args(["login", "status"]);
-    let watch = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK)?;
     let pid = Cell::new(0);
     let mut started = false;
     let output = spawn_checked_observed(
@@ -982,10 +1011,7 @@ fn codex_login_file(
                 let home = review_home(pid.get(), line)?;
                 let root = PathBuf::from(format!("/proc/self/fd/{}", home.as_raw_fd()));
                 let dir = root.join(".codex");
-                for name in &candidates {
-                    fs::File::create_new(dir.join(name))?;
-                }
-                watch.add_watch(&dir, AddWatchFlags::IN_OPEN)?;
+                files.watch(&dir)?;
                 fs::File::create_new(root.join(".ready"))?;
                 started = true;
             }
@@ -998,34 +1024,103 @@ fn codex_login_file(
         started && matches!(output.status.code(), Some(0 | 1)),
         "Codex login probe unavailable"
     );
-    let mut opened = BTreeSet::new();
-    loop {
-        match watch.read_events() {
-            Ok(events) => {
-                for event in events {
-                    ensure!(
-                        !event.mask.contains(AddWatchFlags::IN_Q_OVERFLOW),
-                        "Codex login probe overflow"
-                    );
-                    if let Some(name) = event.name
-                        && candidates.contains(&name)
-                    {
-                        opened.insert(name);
+    files.selected()
+}
+
+/// The status command sees empty placeholders only. The real account directory
+/// is never mounted, and concurrent logins cannot affect the inotify events.
+pub(crate) struct LoginProbe {
+    service: &'static str,
+    candidates: std::collections::BTreeSet<std::ffi::OsString>,
+    watch: nix::sys::inotify::Inotify,
+}
+
+impl LoginProbe {
+    pub(crate) fn new(
+        account: &Path,
+        service: &'static str,
+        include: impl Fn(&OsStr) -> bool,
+    ) -> Result<Option<Self>> {
+        use nix::sys::inotify::{InitFlags, Inotify};
+        let mut candidates = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(account)? {
+            let entry = entry?;
+            if entry.path().extension() == Some(OsStr::new("json")) && include(&entry.file_name()) {
+                candidates.insert(entry.file_name());
+                ensure!(candidates.len() <= 128, "too many {service} account files");
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let watch = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK)?;
+        Ok(Some(Self {
+            service,
+            candidates,
+            watch,
+        }))
+    }
+
+    pub(crate) fn watch(&self, dir: &Path) -> Result<()> {
+        for name in &self.candidates {
+            fs::File::create_new(dir.join(name))?;
+        }
+        self.watch
+            .add_watch(dir, nix::sys::inotify::AddWatchFlags::IN_OPEN)?;
+        Ok(())
+    }
+
+    pub(crate) fn selected(&self) -> Result<Option<std::ffi::OsString>> {
+        use nix::{errno::Errno, sys::inotify::AddWatchFlags};
+        use std::collections::BTreeSet;
+        let Self {
+            service,
+            watch,
+            candidates,
+        } = self;
+        let mut opened = BTreeSet::new();
+        loop {
+            match watch.read_events() {
+                Ok(events) => {
+                    for event in events {
+                        ensure!(
+                            !event.mask.contains(AddWatchFlags::IN_Q_OVERFLOW),
+                            "{service} login probe overflow"
+                        );
+                        if let Some(name) = event.name
+                            && candidates.contains(&name)
+                        {
+                            opened.insert(name);
+                        }
                     }
                 }
+                Err(Errno::EAGAIN) => break,
+                Err(Errno::EINTR) => continue,
+                Err(error) => return Err(error.into()),
             }
-            Err(Errno::EAGAIN) => break,
-            Err(Errno::EINTR) => continue,
-            Err(error) => return Err(error.into()),
         }
+        ensure!(opened.len() <= 1, "ambiguous {service} login probe");
+        Ok(opened.pop_first())
     }
-    ensure!(opened.len() <= 1, "ambiguous Codex login probe");
-    Ok(opened.pop_first())
 }
 
 /// Pin the selected file without read access. bwrap consumes the path descriptor
 /// while building the namespace, before either the launcher or Codex runs.
 fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Result<()> {
+    bind_login(
+        wrapper,
+        account,
+        name,
+        &Path::new(REVIEW_HOME).join(".codex"),
+    )
+}
+
+pub(crate) fn bind_login(
+    wrapper: &mut Command,
+    account: &Path,
+    name: &OsStr,
+    dest: &Path,
+) -> Result<()> {
     use nix::fcntl::{OFlag, openat};
     use std::os::{
         fd::AsRawFd,
@@ -1041,12 +1136,17 @@ fn bind_codex_login(wrapper: &mut Command, account: &Path, name: &OsStr) -> Resu
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.nlink() == 1 && meta.len() <= 1024 * 1024,
-        "unsafe or oversized Codex account file"
+        "unsafe or oversized {} account file",
+        if dest.ends_with(".codex") {
+            "Codex"
+        } else {
+            "Claude"
+        }
     );
     wrapper
         .arg("--ro-bind-fd")
         .arg(file.as_raw_fd().to_string())
-        .arg(Path::new(REVIEW_HOME).join(".codex").join(name));
+        .arg(dest.join(name));
     // SAFETY: only fcntl runs after fork. Keep the descriptor owned by the
     // command and clear CLOEXEC only in the bwrap child, after close_extra_fds.
     unsafe {
