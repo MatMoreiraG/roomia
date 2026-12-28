@@ -1527,6 +1527,8 @@ impl RoomiaApp {
             TopCard::SwitchLeader
             | TopCard::Rooms
             | TopCard::VaultActions
+            | TopCard::LeadModel(_)
+            | TopCard::LeadEffort(_)
             | TopCard::JobsFilter(_)
             | TopCard::Setting(_) => (words::switch_leader(), "switch-leader-card"),
         };
@@ -1545,6 +1547,8 @@ impl RoomiaApp {
                 TopCard::SwitchLeader
                 | TopCard::Rooms
                 | TopCard::VaultActions
+                | TopCard::LeadModel(_)
+                | TopCard::LeadEffort(_)
                 | TopCard::JobsFilter(_)
                 | TopCard::Setting(_),
                 Some(details),
@@ -1714,6 +1718,8 @@ impl RoomiaApp {
             TopCard::SwitchLeader
             | TopCard::Rooms
             | TopCard::VaultActions
+            | TopCard::LeadModel(_)
+            | TopCard::LeadEffort(_)
             | TopCard::JobsFilter(_)
             | TopCard::Setting(_) => (words::switch_leader().to_owned(), Vec::new(), None),
         };
