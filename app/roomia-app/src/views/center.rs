@@ -1538,6 +1538,7 @@ impl RoomiaApp {
             TopCard::SwitchLeader
             | TopCard::Rooms
             | TopCard::VaultActions
+            | TopCard::JobsFilter(_)
             | TopCard::Setting(_) => (words::switch_leader(), "switch-leader-card"),
         };
         let (line, line_color, has_items) = match (which, details) {
@@ -1555,6 +1556,7 @@ impl RoomiaApp {
                 TopCard::SwitchLeader
                 | TopCard::Rooms
                 | TopCard::VaultActions
+                | TopCard::JobsFilter(_)
                 | TopCard::Setting(_),
                 Some(details),
             ) => (details.name.clone(), c.muted, false),
@@ -1723,6 +1725,7 @@ impl RoomiaApp {
             TopCard::SwitchLeader
             | TopCard::Rooms
             | TopCard::VaultActions
+            | TopCard::JobsFilter(_)
             | TopCard::Setting(_) => (words::switch_leader().to_owned(), Vec::new(), None),
         };
         let caption = |text: String| {
