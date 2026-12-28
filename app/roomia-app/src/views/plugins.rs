@@ -90,6 +90,12 @@ mod words {
     pub fn nothing_read_yet() -> &'static str {
         t("plugins.nothing_read_yet", "Nothing was read yet")
     }
+    pub fn what_a_plugin_does() -> &'static str {
+        t(
+            "plugins.what_a_plugin_does",
+            "A plugin adds a feature to Roomia. It runs sandboxed, with only the permissions you grant.",
+        )
+    }
     pub fn import_custom() -> &'static str {
         t("plugins.import_custom", "Import custom plugin")
     }
@@ -975,6 +981,9 @@ impl PluginsWindow {
                         words::nothing_read_yet()
                     },
                 ))
+            })
+            .when(listing.rows.is_empty(), |el| {
+                el.child(note(theme, words::what_a_plugin_does()))
             })
             .when_some(empty, |el, (text, color)| {
                 el.child(div().text_color(hsla(color)).child(text))

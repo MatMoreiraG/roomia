@@ -296,14 +296,16 @@ impl RoomiaApp {
                             },
                         )),
                     );
-                column
-                    .child(auto_row)
-                    .child(if listing.parts.is_empty() {
-                        message(words::no_parts(), c.faint).into_any_element()
-                    } else {
-                        self.wiki_part_rows(&listing.parts, cx)
-                    })
-                    .child(self.wiki_footer(&listing.parts, agents, cx))
+                let column = column.child(auto_row);
+                // With nothing to explain the footer's buttons would do nothing: the reason
+                // stands alone.
+                if listing.parts.is_empty() {
+                    column.child(message(words::no_parts(), c.faint))
+                } else {
+                    column
+                        .child(self.wiki_part_rows(&listing.parts, cx))
+                        .child(self.wiki_footer(&listing.parts, agents, cx))
+                }
             }
         }
         .into_any_element()
