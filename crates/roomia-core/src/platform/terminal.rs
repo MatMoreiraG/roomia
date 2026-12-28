@@ -97,7 +97,8 @@ pub(crate) fn verify_user_terminal(pid: u32) -> Result<()> {
         };
         ensure!(
             !agent_command && !agent_env && executable != "script",
-            "requires a user terminal outside agent and script sessions"
+            "requires a user terminal outside agent and script sessions: open a terminal window \
+             yourself (not one started by an AI agent or a script) and run the same command there"
         );
         ensure!(parent != pid, "invalid terminal process ancestry");
         pid = parent;
