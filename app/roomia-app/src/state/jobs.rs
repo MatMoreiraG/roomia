@@ -701,13 +701,21 @@ impl JobRow {
     }
 }
 
-/// A job's short title: the first line of its task without markup, with long paths cut to the
-/// file name and the phrases that many tasks share left out, so jobs can be told apart.
+/// How a header line that every task of one plan repeats starts, in lower case.
+const HEADER_LABELS: [&str; 4] = ["project:", "repository:", "repo:", "workspace:"];
+
+/// A job's short title: the first line of its task without markup that is not a shared header
+/// such as `Project: ...` (unless there is no other), with long paths cut to the file name and
+/// the phrases that many tasks share left out, so jobs can be told apart.
 pub fn title(task: &str) -> String {
-    let line = task
-        .lines()
-        .map(plain)
-        .find(|line| !line.is_empty())
+    let lines = || task.lines().map(plain).filter(|line| !line.is_empty());
+    let is_header = |line: &String| {
+        let lower = line.to_ascii_lowercase();
+        HEADER_LABELS.iter().any(|label| lower.starts_with(label))
+    };
+    let line = lines()
+        .find(|line| !is_header(line))
+        .or_else(|| lines().next())
         .unwrap_or_default();
     let line = cut_boilerplate(&shorten_paths(&line));
     let line = line.trim_end_matches(['.', ':', ',', ';', ' ']);
@@ -2565,6 +2573,11 @@ mod tests {
             "Add tests for the queue"
         );
         assert_eq!(title("Allow read and/or write"), "Allow read and/or write");
+        assert_eq!(
+            title("**Project:** calculadora, a small one.\n\nWrite the lexer."),
+            "Write the lexer"
+        );
+        assert_eq!(title("Project: calculadora"), "Project: calculadora");
         assert_eq!(title("```\n"), "Untitled job");
     }
 

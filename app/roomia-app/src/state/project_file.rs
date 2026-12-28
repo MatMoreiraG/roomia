@@ -362,6 +362,8 @@ pub enum Preview {
     Binary,
     Text {
         rows: Vec<String>,
+        /// The lexer tokens of each row, as byte ranges into it; empty for an unknown language.
+        tokens: Vec<Vec<Token>>,
         /// 1-based source line number of each row in `rows` (wrapped chunks share their line).
         line_numbers: Vec<usize>,
         max_cols: usize,
@@ -397,26 +399,54 @@ pub fn load_preview(root: &Path, relative: &str) -> Result<Preview, String> {
     }
 
     let mut rows = Vec::new();
+    let mut tokens = Vec::new();
     let mut line_numbers = Vec::new();
+    let lang = HandLexer.language(relative, source.lines().next().unwrap_or(""));
+    let mut state = LexState::default();
     for (ix, mut line) in source.lines().enumerate() {
         let line_number = ix + 1;
+        // The whole line is lexed before it is wrapped, so a token can cross two rows.
+        let mut rest = lang.map_or_else(Vec::new, |lang| HandLexer.line(lang, &mut state, line));
         // Keep very long lines cheap to shape while showing all bytes within the limit.
         while let Some((at, _)) = line.char_indices().nth(MAX_LINE_CHARS) {
             let (head, tail) = line.split_at(at);
             rows.push(head.to_owned());
+            tokens.push(take_row_tokens(&mut rest, at));
             line_numbers.push(line_number);
             line = tail;
         }
         rows.push(line.to_owned());
+        tokens.push(rest);
         line_numbers.push(line_number);
     }
     let max_cols = rows.iter().map(|row| display_cols(row)).max().unwrap_or(0);
     Ok(Preview::Text {
         rows,
+        tokens,
         line_numbers,
         max_cols,
         truncated,
     })
+}
+
+/// Removes the tokens of the first `at` bytes of a line and returns them; those left in `rest`
+/// then count from `at`. A token across the cut is split.
+fn take_row_tokens(rest: &mut Vec<Token>, at: usize) -> Vec<Token> {
+    let mut row = Vec::new();
+    rest.retain_mut(|token| {
+        if token.range.start < at {
+            row.push(Token {
+                range: token.range.start..token.range.end.min(at),
+                class: token.class,
+            });
+        }
+        let keep = token.range.end > at;
+        if keep {
+            token.range = token.range.start.saturating_sub(at)..token.range.end - at;
+        }
+        keep
+    });
+    row
 }
 
 /// Reads and classifies `relative` under `root`. `Err` is a sentence for the UI.
@@ -883,6 +913,34 @@ mod tests {
         };
         assert_eq!(rows.len(), 4);
         assert_eq!(line_numbers, [1, 2, 2, 3]);
+    }
+
+    #[test]
+    fn preview_rows_carry_the_tokens_of_their_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("// {}", "x".repeat(MAX_LINE_CHARS));
+        fs::write(dir.path().join("a.rs"), format!("fn a() {{}}\n{long}\n")).unwrap();
+        let Preview::Text { rows, tokens, .. } = load_preview(dir.path(), "a.rs").unwrap() else {
+            panic!("expected text");
+        };
+        assert_eq!(tokens.len(), rows.len());
+        assert_eq!(
+            tokens[0][0],
+            Token {
+                range: 0..2,
+                class: TokenClass::Keyword
+            }
+        );
+        // A comment cut by the wrap stays a comment on both rows.
+        for (row, tokens) in rows.iter().zip(&tokens).skip(1) {
+            assert_eq!(
+                tokens,
+                &[Token {
+                    range: 0..row.len(),
+                    class: TokenClass::Comment
+                }]
+            );
+        }
     }
 
     #[test]
