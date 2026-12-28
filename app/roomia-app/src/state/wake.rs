@@ -1046,6 +1046,68 @@ mod tests {
     }
 
     #[test]
+    fn mail_waiting_is_false_while_a_waiter_holds_the_listener_lock() -> Result<()> {
+        use roomia_platform::fs::FileLock as _;
+        use std::fs::OpenOptions;
+
+        let room = tempfile::tempdir()?;
+        leader_mail::open(room.path())?.deliver(Envelope::new("1 job finished"))?;
+        assert!(mail_waiting(room.path()));
+
+        // A `roomia mail await` or awaitmail waiter holds listening.lock; the idle notice and
+        // the wake stay quiet even though the mail is still unread.
+        let lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(leader_mail::dir(room.path()).join("listening.lock"))?;
+        lock.lock_file()?;
+        assert!(!mail_waiting(room.path()));
+        lock.unlock_file()?;
+        assert!(mail_waiting(room.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn tick_runs_only_with_unread_mail_or_an_open_delivery() -> Result<()> {
+        struct Busy;
+        impl Transport for Busy {
+            fn deliver(
+                &self,
+                _: &Registration,
+                _: &str,
+                _: &str,
+            ) -> std::result::Result<wake::Accepted, wake::Error> {
+                Err(wake::Error::Transient("try later".to_owned()))
+            }
+        }
+
+        let room = tempfile::tempdir()?;
+        let mut watcher = Watcher::in_memory(room.path());
+        let watermark = |unread: Option<u64>, acknowledged: u64| Watermark {
+            unread,
+            acknowledged,
+        };
+
+        assert!(!should_run_tick(&watcher, watermark(None, 0)));
+        assert!(should_run_tick(&watcher, watermark(Some(1), 0)));
+
+        watcher.register(Registration::new(
+            room.path(),
+            LEADER_RECIPIENT,
+            "codex",
+            Some("thread-1".to_owned()),
+            1,
+            "endpoint",
+        ))?;
+        let attempted = watcher.tick(sample_time(), watermark(Some(1), 0), &Busy)?;
+        assert_eq!(attempted.len(), 1);
+
+        // The transient failure keeps the delivery open: ticks continue after the mail is read.
+        assert!(should_run_tick(&watcher, watermark(None, 1)));
+        Ok(())
+    }
+
+    #[test]
     fn host_registers_skips_idle_ticks_revokes_and_reconciles_on_disk() -> Result<()> {
         let room = tempfile::tempdir()?;
         let leaders_dir = tempfile::tempdir()?;
