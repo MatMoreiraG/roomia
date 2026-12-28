@@ -14,8 +14,7 @@ const MODEL_PERMISSIONS: &str = r#"{
         "efforts": { "high": "ask" }
       }
     }
-  },
-  "call_defaults": { "claude": { "model": "claude-sonnet-5-5" } }
+  }
 }"#;
 
 /// A known boolean key from `FIELDS`; its default is off.
@@ -113,24 +112,5 @@ fn unknown_key_survives_a_set_of_another_key() -> anyhow::Result<()> {
     let after = disk_value(&path)?;
     assert_eq!(after["model_permissions"], original);
     assert_eq!(reloaded.explicit("model_permissions"), Some(&original));
-    Ok(())
-}
-
-#[test]
-fn unknown_key_inside_call_defaults_fails_to_load() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = write_settings(
-        &dir,
-        r#"{ "call_defaults": { "claude": { "model_permissions": {} } } }"#,
-    )?;
-
-    let Err(error) = SettingsFile::load(&path) else {
-        panic!("call_defaults.claude.model_permissions should not load");
-    };
-    let text = format!("{error:#}");
-    assert!(
-        text.contains("is not a setting"),
-        "error should say the key is not a setting, got: {text}"
-    );
     Ok(())
 }

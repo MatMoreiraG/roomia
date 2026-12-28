@@ -526,7 +526,7 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         kind: FieldKind::Bool,
         applies: Applies::Live,
         default: DefaultValue::Bool(true),
-        help: "Require a reason when calling an agent with a non-default model.",
+        help: "Require a reason when calling an agent with a model not marked direct.",
     },
     RoomField {
         key: "posture.leader",

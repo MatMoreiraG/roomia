@@ -227,8 +227,8 @@ fn pick_reviewer(room: &Room, policy: &MergePolicy, author: &str) -> Result<Pick
             .name()
             .to_owned())
     };
-    let defaults = crate::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
+    let general = crate::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
         .unwrap_or_default();
     let named = policy.auto_review_agent.trim();
     if !named.is_empty() {
@@ -238,7 +238,7 @@ fn pick_reviewer(room: &Room, policy: &MergePolicy, author: &str) -> Result<Pick
         let model = reviewer_model(&adapter, &policy.auto_review_model);
         let runs = model
             .as_deref()
-            .or_else(|| settings.default_model(&agent, &defaults));
+            .or_else(|| settings.default_model(&agent, &general));
         let theirs = provider(&adapter, runs)
             .with_context(|| format!("cannot tell the provider of {agent}"))?;
         ensure!(
@@ -372,10 +372,7 @@ impl Job {
         self.merge_landed()
             && self.auto_review.as_ref().is_some_and(|auto| {
                 auto.cleared
-                    && self
-                        .merge
-                        .as_ref()
-                        .and_then(|merge| merge["head"].as_str())
+                    && self.merge.as_ref().and_then(|merge| merge["head"].as_str())
                         == Some(auto.commit.as_str())
             })
     }
@@ -552,7 +549,10 @@ mod tests {
     #[test]
     fn security_changes_are_sensitive_by_path_or_text() {
         for file in ["src/sandbox_ack.rs", ".github/workflows/ci.yml", "auth.rs"] {
-            assert!(risk_of(&[file], "+x\n").is_some_and(|risk| risk.0), "{file}");
+            assert!(
+                risk_of(&[file], "+x\n").is_some_and(|risk| risk.0),
+                "{file}"
+            );
         }
         let diff = "+++ b/a.rs\n+let password = read();\n";
         assert!(risk_of(&["a.rs"], diff).is_some_and(|risk| risk.0));

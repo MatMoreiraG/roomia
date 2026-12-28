@@ -3133,7 +3133,7 @@ mod note_refresh_tests {
 pub struct ReviewRun {
     pub count: usize,
     pub agent: String,
-    /// `None`: the account's default model.
+    /// `None`: no model is named.
     pub model: Option<String>,
 }
 
@@ -3148,7 +3148,7 @@ pub enum NoteReview {
     Idle,
     Planning,
     /// The card shows `plan`, the chosen `count`, and the reviewer: an index into
-    /// `plan.agents` and a model (`None`: the account's default).
+    /// `plan.agents` and a model (`None`: no model is named).
     Planned {
         plan: ReviewPlan,
         count: usize,
@@ -3245,7 +3245,7 @@ impl NoteReview {
         }
     }
 
-    /// Picks the reviewer at `index` of the plan's agents, with its default model.
+    /// Picks the reviewer at `index` of the plan's agents, with no model named.
     pub fn set_reviewer(&mut self, index: usize) {
         if let Self::Planned {
             plan,
@@ -3260,7 +3260,7 @@ impl NoteReview {
         }
     }
 
-    /// Picks the reviewer's model; `None` is the account's default.
+    /// Picks the reviewer's model; `None` names none.
     pub fn set_model(&mut self, wanted: Option<String>) {
         if let Self::Planned { model, .. } = self {
             *model = wanted;

@@ -1,6 +1,5 @@
 //! Regression tests for settings revamp features (#265):
-//! unknown-key preservation with `model_permissions`, `call_defaults` strictness,
-//! built-in model marks, `model_verdict` precedence, dotted model id round-trips,
+//! unknown-key preservation with `model_permissions`, built-in model marks, `model_verdict` precedence, dotted model id round-trips,
 //! and `sandbox_ack` confirmation fingerprinting.
 //!
 //! Each test works in its own temp dir, never the real config or home folder.
@@ -80,45 +79,6 @@ fn unknown_top_level_keys_survive_saving_a_model_mark() -> Result<()> {
     assert_eq!(
         on_disk["future_section"],
         json!({ "nested": [1, 2], "label": "keep" })
-    );
-    Ok(())
-}
-
-#[test]
-fn unknown_key_in_call_defaults_agent_fails_while_unknown_top_level_loads() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-
-    let top_level = write_settings(
-        &dir,
-        r#"{
-  "future_top_level": { "v": 1 },
-  "call_defaults": {
-    "claude": { "model": "claude-sonnet-5-5" }
-  }
-}"#,
-    )?;
-    let loaded = SettingsFile::load(&top_level)?;
-    assert_eq!(loaded.unknown(), ["future_top_level"]);
-    assert_eq!(
-        loaded.settings().call_defaults["claude"].model.as_deref(),
-        Some("claude-sonnet-5-5")
-    );
-
-    let nested = write_settings(
-        &dir,
-        r#"{
-  "call_defaults": {
-    "claude": { "model": "claude-sonnet-5-5", "unknown_field": true }
-  }
-}"#,
-    )?;
-    let Err(error) = SettingsFile::load(&nested) else {
-        panic!("unknown key inside call_defaults.claude should fail to load");
-    };
-    let text = format!("{error:#}");
-    assert!(
-        text.contains("call_defaults.claude.unknown_field") && text.contains("is not a setting"),
-        "unexpected error: {text}"
     );
     Ok(())
 }
@@ -290,17 +250,9 @@ fn model_verdict_picks_the_stricter_of_model_and_effort_marks() -> Result<()> {
 }
 
 #[test]
-fn set_model_permission_preserves_dots_cleans_on_remove_and_pairs_with_call_defaults() -> Result<()>
-{
+fn set_model_permission_preserves_dots_and_cleans_on_remove() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = write_settings(
-        &dir,
-        r#"{
-  "call_defaults": {
-    "codex": { "model": "gpt-6.3-astra" }
-  }
-}"#,
-    )?;
+    let path = write_settings(&dir, "{}")?;
     let mut file = SettingsFile::load(&path)?;
 
     // Dotted model id round-trips as a single object key without splitting on `.`.
@@ -333,16 +285,13 @@ fn set_model_permission_preserves_dots_cleans_on_remove_and_pairs_with_call_defa
         ModelPermission::Direct
     );
 
-    // Blocking a model refuses the calls that name it; unsetting call_defaults.codex.model
-    // clears that default cleanly and keeps the mark.
+    // Blocking a model refuses the calls that name it.
     file.set_model_permission("codex", "gpt-6.3-astra", Some(ModelPermission::Blocked))?;
     assert!(matches!(
         model_verdict(file.settings(), "codex", Some("gpt-6.3-astra"), None),
         CallVerdict::Refuse { .. }
     ));
-    file.unset("call_defaults.codex.model")?;
     let reloaded = SettingsFile::load(&path)?;
-    assert!(reloaded.settings().call_defaults.is_empty());
     assert_eq!(
         reloaded.settings().model_mark("codex", "gpt-6.3-astra"),
         ModelPermission::Blocked

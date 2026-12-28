@@ -38,8 +38,8 @@ fn setup(
     leader_only: bool,
 ) -> Result<(Setup, Vec<Watched>)> {
     let settings = Settings::load(room.path())?;
-    let call_defaults = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
+    let general = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
         .unwrap_or_default();
     let instances = instances::quota_instances(room.path(), &settings, None)?;
     let budgets = Budgets::load(Some(room.path()));
@@ -64,7 +64,7 @@ fn setup(
         let free = posture::is_free(
             instance.adapter().name(),
             None,
-            settings.default_model(instance.account_name(), &call_defaults),
+            settings.default_model(instance.name(), &general),
         );
         if let Some((account, _)) = accounts.iter_mut().find(|(_, other)| *other == key) {
             account.agents.push(instance.name().to_owned());
@@ -232,8 +232,8 @@ pub fn estimate(
     let (setup, costs) = estimate_inputs(room, client)?;
     let names = Names::load();
     let settings = Settings::load(room.path())?;
-    let call_defaults = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
+    let general = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
         .unwrap_or_default();
     Ok(action_cost::estimate(
         &setup,
@@ -242,7 +242,7 @@ pub fn estimate(
             agent,
             name: names.show(agent),
             free: None,
-            model: settings.default_model(agent, &call_defaults),
+            model: settings.default_model(agent, &general),
             effort: settings.effort(agent),
         }),
         task,

@@ -1,7 +1,7 @@
 # Maintainer Guide: `crates/roomia-core/src/models.rs`
 
 ## Purpose
-This module defines the model catalog that the Settings "Default model" dropdown shows for each account. It knows which models an account can actually pick (`ModelState::Available`), which are locked by the plan (`Locked`), and which are only known from static tables (`Unconfirmed`). It also refreshes live catalogs from CLIs (agy, codex, cursor, devin, opencode) at most once per hour, caches the results, and falls back to built-in tables when a CLI is unavailable.
+This module defines the model catalog that the Settings "Models and efforts" page shows for each account. It knows which models an account can actually pick (`ModelState::Available`), which are locked by the plan (`Locked`), and which are only known from static tables (`Unconfirmed`). It also refreshes live catalogs from CLIs (agy, codex, cursor, devin, opencode) at most once per hour, caches the results, and falls back to built-in tables when a CLI is unavailable.
 
 ## How the Parts Fit Together
 - **Public enums and structs**: `ModelState` (Available/Locked/Unconfirmed), `ModelTier` (Opus/Sonnet/Haiku), `ModelChoice` (one dropdown row), `PlanKind` (Free/Paid), `Catalog` (snapshot of a CLI's model list), `CatalogSnapshot` (catalog plus freshness and error metadata).

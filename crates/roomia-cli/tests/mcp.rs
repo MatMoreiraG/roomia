@@ -112,11 +112,9 @@ fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
         match arguments.get("model") {
             None if !needs_none => {
                 arguments.insert("model".into(), json!(model));
-                if !arguments.contains_key("effort_reason") {
-                    arguments
-                        .entry("model_reason")
-                        .or_insert_with(|| json!("Fixture."));
-                }
+                arguments
+                    .entry("model_reason")
+                    .or_insert_with(|| json!("Fixture."));
             }
             Some(Value::Null) => {
                 arguments.remove("model");
@@ -695,16 +693,6 @@ fn data(reply: &Value) -> Value {
     serde_json::from_str(content(reply)).unwrap()
 }
 
-fn write_call_defaults(fixture: &Path, value: Value) -> Result<()> {
-    let dir = fixture.join(".config/roomia");
-    fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join("settings.json"),
-        serde_json::to_string_pretty(&json!({"call_defaults": value}))?,
-    )?;
-    Ok(())
-}
-
 fn answer_caps_request(
     room: &Path,
     answer: call_approval::Answer,
@@ -887,11 +875,9 @@ fn the_marks_of_model_and_effort_decide_a_call() -> Result<()> {
     )?;
     let config = dir.path().join(".config/roomia");
     fs::create_dir_all(&config)?;
-    // The default is not marked direct: being the default does not decide anything.
     fs::write(
         config.join("settings.json"),
         json!({
-            "call_defaults": {"codex": {"model": "ask-model"}},
             "model_permissions": {"accounts": {"codex": {
                 "models": {"direct-model": "direct", "blocked-model": "blocked"},
                 "efforts": {"high": "direct", "max": "blocked"},
@@ -974,18 +960,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         data(&call("codex", extra)?);
     }
 
-    // With a reason, in either field, the call starts at once and the job keeps the reason. A
-    // filed card would hold the call for 60 s and then refuse it.
+    // With a reason the call starts at once and the job keeps the reason. A filed card would
+    // hold the call for 60 s and then refuse it.
     let reason = "The patch crosses two crates.\nUse the model with more context.";
-    for (field, mut extra) in [
-        ("model_reason", json!({"model": "ask-model"})),
-        (
-            "effort_reason",
-            json!({"model": "direct-model", "effort": "low"}),
-        ),
-        ("effort_reason", json!({"model": "ask-model"})),
+    for mut extra in [
+        json!({"model": "ask-model"}),
+        json!({"model": "direct-model", "effort": "low"}),
     ] {
-        extra[field] = reason.into();
+        extra["model_reason"] = reason.into();
         let started = data(&call("codex", extra)?);
         let status = data(&mcp("job_status", json!({"id": started["id"]}))?);
         assert_eq!(status["model_reason"], reason, "{status}");
@@ -1280,11 +1262,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 
     // Without a caps_reason the call is refused before any spend and no card opens. Other
     // reason fields do not stand in for it.
-    for extra in [
-        json!({}),
-        json!({"model_reason": "Needs a longer run."}),
-        json!({"effort_reason": "Needs a longer run."}),
-    ] {
+    for extra in [json!({}), json!({"model_reason": "Needs a longer run."})] {
         let mut refused = args.clone();
         refused
             .as_object_mut()
@@ -1382,8 +1360,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 }
 
 /// `above_default` in settings.json, for the role and the time limit: `deny` refuses and `reason`
-/// runs on the written reason, both without a card; `ask`, the default, opens the card. It does
-/// not decide the model or the effort.
+/// runs on the written reason, both without a card; `ask`, the default, opens the card.
 #[cfg(unix)]
 #[test]
 #[cfg_attr(
@@ -1405,11 +1382,7 @@ fn above_default_modes_deny_or_take_the_written_reason() -> Result<()> {
         fs::create_dir_all(&config)?;
         fs::write(
             config.join("settings.json"),
-            json!({
-                "call_defaults": {"codex": {"model": "default-model", "effort": "low"}},
-                "above_default": {"codex": mode},
-            })
-            .to_string(),
+            json!({"above_default": {"codex": mode}}).to_string(),
         )?;
         Ok(())
     };
@@ -1439,8 +1412,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         args
     };
     let model = json!({
-        "model": "other-model", "effort": "medium",
-        "model_reason": "Needs it.", "effort_reason": "Needs depth.",
+        "model": "other-model", "effort": "medium", "model_reason": "Needs it.",
     });
     let above = [
         (
@@ -1454,7 +1426,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         ),
     ];
 
-    settings(json!({"model": "deny", "effort": "deny", "role": "deny", "caps": "deny"}))?;
+    settings(json!({"role": "deny", "caps": "deny"}))?;
     for (kind, extra) in &above {
         let refusal = mcp("call_agent", with(extra))?;
         assert_eq!(refusal["result"]["isError"], true, "{kind}");
@@ -1475,7 +1447,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     }
     assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
     assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
-    // Within the limits nothing is refused, whatever the model and effort modes say.
+    // Within the limits nothing is refused.
     data(&mcp("call_agent", with(&model))?);
 
     // A role above the limit still opens its card, also beside a reasoned model and effort.
@@ -1505,7 +1477,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     assert_eq!(status["model_reason"], "Needs it.", "{status}");
     assert_eq!(
         status["above_default_reasons"],
-        json!({"effort": "Needs depth.", "role": "Needs to edit.", "caps": "The log is large."}),
+        json!({"role": "Needs to edit.", "caps": "The log is large."}),
         "{status}"
     );
     Ok(())
@@ -2866,9 +2838,9 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
     assert_eq!(third["session_id"], "claude-original");
     assert_eq!(third["input_tokens"], 120001);
     let args = fs::read_to_string(room.path().join("args"))?;
-    assert!(args.starts_with(
-        "--resume\nclaude-original\n--model\nfixture\n--autocompact\n110000\n"
-    ));
+    assert!(
+        args.starts_with("--resume\nclaude-original\n--model\nfixture\n--autocompact\n110000\n")
+    );
     assert!(room.cost_history()?[2].note.is_none());
     Ok(())
 }
@@ -2954,15 +2926,11 @@ fn route_lists_the_defaults_a_call_to_each_agent_would_get() -> Result<()> {
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nsandbox = 'off'\nweight = 9\n",
+        "[codex]\nsandbox = 'off'\nweight = 9\neffort = 'high'\n",
     )?;
     let path = dir.path().join("codex");
     fs::write(&path, "#!/bin/sh\nexit 0\n")?;
     roomia_core::make_test_program(path)?;
-    write_call_defaults(
-        dir.path(),
-        json!({"codex": {"model": "gpt-6.3-astra", "effort": "high"}}),
-    )?;
     let replies = transcript(
         &room,
         dir.path(),
@@ -2973,7 +2941,7 @@ fn route_lists_the_defaults_a_call_to_each_agent_would_get() -> Result<()> {
     assert_eq!(route["ranked"][0]["agent"], "codex");
     let defaults = &route["ranked"][0]["defaults"];
     assert!(defaults.is_object(), "{defaults}");
-    assert_eq!(route["ranked"][0]["model"], "gpt-6.3-astra");
+    assert!(route["ranked"][0]["model"].is_null(), "{route}");
     assert_eq!(defaults["effort"], "high");
     assert_eq!(defaults["role"], "junior");
     assert!(defaults.get("max_role").is_none(), "{defaults}");
@@ -3055,10 +3023,6 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         room.path().join("routing.toml"),
         "[opencode]\nsandbox = 'off'\n",
     )?;
-    write_call_defaults(
-        dir.path(),
-        json!({"opencode": {"model": "opencode/iceman-free"}}),
-    )?;
     let opencode = dir.path().join("opencode");
     fs::write(
         &opencode,
@@ -3076,9 +3040,10 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         false,
     )?;
     // A paid model needs a plan that is not Free, so the second call runs on a paid account.
+    fs::create_dir_all(dir.path().join(".config/roomia"))?;
     fs::write(
         dir.path().join(".config/roomia/settings.json"),
-        json!({"call_defaults": {"opencode": {"model": "opencode/iceman-free"}}, "plan_labels": {"opencode": "Zen"}}).to_string(),
+        json!({"plan_labels": {"opencode": "Zen"}}).to_string(),
     )?;
     let overridden_reply = transcript(
         &room,
@@ -3274,10 +3239,6 @@ fn routes_and_retries_light_calls_with_scripted_agents() -> Result<()> {
         room.path().join("routing.toml"),
         "[opencode]\nsandbox = 'off'\ntiers = ['light']\n",
     )?;
-    write_call_defaults(
-        dir.path(),
-        json!({"opencode": {"model": "opencode/big-pickle"}, "codex": {"model": "example/codex"}}),
-    )?;
     for (name, script) in [
         (
             "opencode",
@@ -3307,9 +3268,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     )?;
     let route = data(&response[0]);
     assert_eq!(route["agent"], "opencode");
-    assert_eq!(route["model"], "opencode/big-pickle");
-    assert_eq!(route["ranked"][0]["model"], "opencode/big-pickle");
-    assert_eq!(route["ranked"][1]["model"], "example/codex");
+    assert!(route["model"].is_null(), "{route}");
     assert_eq!(route["ranked"][1]["agent"], "codex");
     assert_eq!(data(&response[1])["agent"], "codex");
     assert_eq!(data(&response[2])["agent"], "codex");
@@ -3376,7 +3335,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     assert!(preview.status.success());
     let preview = String::from_utf8(preview.stdout)?;
     assert!(preview.starts_with("codex: heavy task"));
-    assert!(preview.contains("codex (model example/codex,"));
+    assert!(preview.contains("codex (weight "), "{preview}");
     let turn = cli(&[
         "call",
         "--plan=none",
@@ -3416,7 +3375,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         room.path().join("routing.toml"),
         "[opencode]\nsandbox = 'off'\n",
     )?;
-    write_call_defaults(dir.path(), json!({}))?;
     assert!(
         cli(&[
             "call",
@@ -8201,7 +8159,6 @@ fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
          [codex3]\nadapter = 'codex'\nconfig_dir = '~/codex3'\nsandbox = 'off'\nrole = 'senior'\n",
     )?;
     confirm_fixture_senior(&room, home)?;
-    write_call_defaults(home, json!({"codex2": {"model": "second-model"}}))?;
     let fake = home.join("codex");
     fs::write(
         &fake,
@@ -9445,10 +9402,6 @@ fn opencode_free_window_does_not_block_another_providers_model() -> Result<()> {
         })
         .to_string(),
     )?;
-    write_call_defaults(
-        home,
-        json!({"opencode": {"models": ["nvidia/moonshotai/kimi-k3.1-pro"]}}),
-    )?;
     let opencode = home.join("opencode");
     fs::write(
         &opencode,
@@ -9465,15 +9418,15 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     )?;
     roomia_core::make_test_program(&opencode)?;
 
-    // A called agent's call takes the account's model row.
-    let reply = called_transcript(
+    let reply = transcript(
         &room,
         home,
         &[tool(
             1,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files","model":null}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","model":"nvidia/moonshotai/kimi-k3.1-pro","model_reason":"Fixture.","task":"Format files"}),
         )],
+        false,
     )?;
     let reply = data(&reply[0]);
     assert_eq!(reply["model"], "nvidia/moonshotai/kimi-k3.1-pro", "{reply}");
@@ -9506,129 +9459,6 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     assert!(
         text.contains("nvidia") && text.contains("quota is limited until"),
         "{text}"
-    );
-    Ok(())
-}
-
-#[test]
-fn opencode_model_rows_skip_a_provider_without_balance() -> Result<()> {
-    let dir = fixture_dir()?;
-    let home = dir.path();
-    let room = Room::init(home.join("room"))?;
-    trust_fixture(&room, home)?;
-    fs::write(
-        room.path().join("routing.toml"),
-        "[opencode]\nsandbox = 'off'\n",
-    )?;
-    write_call_defaults(
-        home,
-        json!({"opencode": {"models": ["kenari/glm", "cheapllm/big#high"]}}),
-    )?;
-    let opencode = home.join("opencode");
-    fs::write(
-        &opencode,
-        r#"#!/bin/sh
-test "$1" = run || exit 1
-model=
-while test "$#" -gt 0; do
-    test "$1" = --model && model=$2
-    shift
-done
-printf '%s\n' "$model" >> "$HOME/opencode-called"
-case "$model" in
-    kenari/*) if test ! -e "$HOME/kenari-paid"; then
-        printf '%s\n' '{"type":"error","sessionID":"s","error":{"message":"insufficient balance"}}'
-        exit 1
-    fi ;;
-esac
-printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
-"#,
-    )?;
-    roomia_core::make_test_program(opencode)?;
-    // A leader's call without a model gets the menu; a called agent's takes the rows.
-    let call = |id: u32| {
-        called_transcript(
-            &room,
-            home,
-            &[tool(
-                id,
-                "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files","model":null}),
-            )],
-        )
-    };
-
-    let failed = call(1)?;
-    assert_eq!(failed[0]["result"]["isError"], true);
-    assert!(
-        content(&failed[0]).contains("OpenCode provider kenari usage limit reached"),
-        "{}",
-        content(&failed[0])
-    );
-
-    let preview = || -> Result<Value> {
-        let args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode",
-            "role":"junior","task":"reply ok","read_only":true,"dry_run":true,"preset":"low",
-            "model":null});
-        Ok(data(
-            &called_transcript(&room, home, &[tool(1, "call_agent", args)])?[0],
-        ))
-    };
-    let dry = preview()?;
-    assert_eq!(dry["contract"]["model"], "cheapllm/big#high", "{dry}");
-    assert!(dry["contract"]["effort"].is_null());
-    assert!(
-        !dry["warnings"].to_string().contains("ignored effort"),
-        "{dry}"
-    );
-
-    // The provider is now unavailable: the second row is taken and recorded with the job.
-    let second = data(&call(2)?[0]);
-    let row = json!({"row": 2, "rows": 2, "all_unavailable": false});
-    assert_eq!(second["model"], "cheapllm/big#high", "{second}");
-    assert_eq!(second["model_row"], row, "{second}");
-    let status = transcript(
-        &room,
-        home,
-        &[tool(3, "job_status", json!({"id": second["id"]}))],
-        false,
-    )?;
-    assert_eq!(data(&status[0])["model_row"], row);
-
-    // Every row unavailable: the first one is called anyway and the reply says so.
-    write_call_defaults(home, json!({"opencode": {"models": ["kenari/glm"]}}))?;
-    let dry = preview()?;
-    assert_eq!(dry["contract"]["model"], "kenari/glm", "{dry}");
-    assert!(
-        dry["warnings"]
-            .to_string()
-            .contains("no default model has an available provider"),
-        "{dry}"
-    );
-    fs::write(home.join("kenari-paid"), "")?;
-    // A model the call names wins over the list.
-    let output = cli(&room, home)
-        .args(UNNAMED_CALL)
-        .args(["opencode", "Format files", "--model", "cheapllm/big"])
-        .args(["--model-reason", "Compare the two."])
-        .output()?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let forced = data(&call(4)?[0]);
-    assert_eq!(forced["model"], "kenari/glm", "{forced}");
-    assert_eq!(forced["model_row"]["all_unavailable"], true, "{forced}");
-    assert!(
-        forced["warning"]
-            .as_str()
-            .is_some_and(|warning| warning.contains("used the first one, kenari/glm, anyway")),
-        "{forced}"
-    );
-    assert_eq!(
-        fs::read_to_string(home.join("opencode-called"))?,
-        "kenari/glm\ncheapllm/big#high\ncheapllm/big\nkenari/glm\n"
     );
     Ok(())
 }
@@ -9762,20 +9592,11 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
     fs::write(home.join("codex"), "#!/bin/sh\nexit 0\n")?;
     roomia_core::make_test_program(home.join("codex"))?;
 
-    // With weekly cap = 5 on agy, Claude (10% used) is refused while Gemini (3% used) is eligible.
+    // With weekly cap = 5 on agy and no model, the tightest window, Claude (10% used), refuses.
     fs::write(
         room.path().join("routing.toml"),
         "[agy]\nweight = 10\nlimits = { weekly = 5 }\n[codex]\nweight = 1\n",
     )?;
-    write_call_defaults(home, json!({"agy": {"model": "gemini-4-carbon-high"}}))?;
-    let output = cli(&room, home)
-        .args(["route", "--tier", "heavy", "review this"])
-        .output()?;
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.starts_with("agy:"), "{stdout}");
-
-    write_call_defaults(home, json!({"agy": {"model": "claude-opus-5-5-high"}}))?;
     let output = cli(&room, home)
         .args(["route", "--tier", "heavy", "review this"])
         .output()?;
@@ -9786,7 +9607,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 }
 
 /// With the Claude weekly window spent and the Gemini windows free, an agy call is checked
-/// against the window of the model it will use: the given model, else the configured default.
+/// against the window of the model it will use: the given one, else the tightest window.
 #[test]
 fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<()> {
     let dir = fixture_dir()?;
@@ -9810,7 +9631,7 @@ fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<(
     // Read the windows once so the cache holds them.
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
     assert!(output.status.success());
-    // A called agent's call, which still runs on the default when it names no model.
+    // A called agent's call, which gets no menu when it names no model.
     let dry = |extra: Value| -> Result<Value> {
         let mut args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"agy","task":"Fix the parser","dry_run":true,"model":null});
         args.as_object_mut()
@@ -9831,9 +9652,8 @@ fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<(
             .collect()
     };
 
-    // A Gemini default and no model given: the Gemini windows decide.
-    write_call_defaults(home, json!({"agy": {"model": "gemini-4-hydrogen-high"}}))?;
-    let reply = dry(json!({}))?;
+    // A Gemini model: the Gemini windows decide.
+    let reply = dry(json!({"model":"gemini-4-hydrogen-high","model_reason":"fixture"}))?;
     assert_eq!(quota_refusals(&reply), Vec::<String>::new(), "{reply}");
     assert_eq!(reply["would_start"], true, "{reply}");
 
@@ -9842,8 +9662,7 @@ fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<(
     assert_eq!(reply["would_start"], false, "{reply}");
     assert!(!quota_refusals(&reply).is_empty(), "{reply}");
 
-    // No model and no default: the tightest window decides, as before.
-    write_call_defaults(home, json!({}))?;
+    // No model: the tightest window decides.
     let reply = dry(json!({}))?;
     assert_eq!(reply["would_start"], false, "{reply}");
     assert!(!quota_refusals(&reply).is_empty(), "{reply}");
@@ -11203,7 +11022,6 @@ fn job_result_and_room_lessons_use_the_agents_cost_history() -> Result<()> {
         room.path().join("routing.toml"),
         "[codex]\nmodels = ['fixture']\neffort = 'high'\n",
     )?;
-    write_call_defaults(home, json!({"codex": {"model": "fixture"}}))?;
     let codex = home.join("codex");
     fs::write(
         &codex,
@@ -11892,7 +11710,7 @@ fn direct_calls_take_optional_plan_membership_and_record_it_in_status() -> Resul
 }
 
 #[test]
-fn a_plain_reason_is_kept_and_inherited_defaults_are_named_on_the_receipt() -> Result<()> {
+fn a_plain_reason_is_kept_on_the_job() -> Result<()> {
     let fixture = WorktreeFixture::new(false, "off")?;
     let room = &fixture.room;
     let invoke = |name, args| -> Result<Value> {
@@ -11901,10 +11719,6 @@ fn a_plain_reason_is_kept_and_inherited_defaults_are_named_on_the_receipt() -> R
     let routing = room.path().join("routing.toml");
     let text = fs::read_to_string(&routing)?;
     fs::write(&routing, text.replace("models = ['fixture']\n", ""))?;
-    write_call_defaults(
-        fixture.root.path(),
-        json!({"chair-a": {"model": "default-model", "effort": "high"}}),
-    )?;
     let call = |args| invoke("call_agent", args);
 
     // A plain reason is kept on the job record and shown as `reason` in the jobs list
@@ -11925,28 +11739,6 @@ fn a_plain_reason_is_kept_and_inherited_defaults_are_named_on_the_receipt() -> R
     assert_eq!(listed["reason"], reason);
     let result = data(&invoke("job_result", json!({"id": id}))?);
     assert_eq!(result["reason"], reason);
-
-    // No model or effort, from a called agent (a leader would get the menu): the account's
-    // call_defaults are used and the receipt says so.
-    let unnamed = json!({
-        "agent": "chair-a", "task": "triage", "model": null, "background": true
-    });
-    let unnamed = tool(1, "call_agent", unnamed);
-    let inherited = data(&called_transcript(room, fixture.root.path(), &[unnamed])?[0]);
-    assert_eq!(inherited["model"], "default-model");
-    assert_eq!(inherited["effort"], "high");
-    assert_eq!(
-        inherited["inherited"],
-        "model and effort inherited from call_defaults"
-    );
-
-    // An explicit model is kept; only the effort is inherited.
-    let explicit = data(&call(json!({
-        "agent": "chair-a", "task": "triage", "model": "explicit-model",
-        "model_reason": "Fixture.", "background": true
-    }))?);
-    assert_eq!(explicit["model"], "explicit-model");
-    assert_eq!(explicit["inherited"], "effort inherited from call_defaults");
     Ok(())
 }
 
@@ -13156,13 +12948,7 @@ mod compatibility {
                 .contains("ignored effort low"),
             "{dropped}"
         );
-        write_call_defaults(
-            f.dir.path(),
-            json!({
-                "opencode":{"model":FLASH,"effort":"high"},
-                "copilot":{"model":"auto","effort":"high"}
-            }),
-        )?;
+        f.routing("[opencode]\neffort = 'high'\n[copilot]\neffort = 'high'\n")?;
         let silent = f.preview("opencode", "junior", json!({"model":FLASH,"timeout":"2s"}))?;
         assert_eq!(silent["contract"]["model"], FLASH, "{silent}");
         assert!(silent["contract"]["effort"].is_null());

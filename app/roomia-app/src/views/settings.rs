@@ -42,8 +42,6 @@ use crate::{
         dropdown::{Dropdown, SettingCard, TopCard},
         hardware::{HardwareConfig, HardwareSource},
         line_input::{self, LineInput, Outcome},
-        model_menu::{ModelEntry, ModelMenu, ModelPick},
-        model_rows::{ModelRows, RowEdit, parts},
         room_actions::text as room_text,
         settings::{SettingsSource, ms},
         settings_budgets::{self, BudgetDraft, BudgetRow},
@@ -153,20 +151,8 @@ mod words {
     pub fn budget_ask_percent(ask: &str) -> String {
         t("settings_window.budget_ask_percent", " · ask {ask}%").replace("{ask}", ask)
     }
-    pub fn add_row() -> &'static str {
-        t("settings_window.add_row", "Add row")
-    }
-    pub fn no_default() -> &'static str {
-        t("settings_window.no_default", "no default")
-    }
     pub fn default() -> &'static str {
         t("settings_window.default", "default")
-    }
-    pub fn free() -> &'static str {
-        t("settings_window.free", "free")
-    }
-    pub fn remove() -> &'static str {
-        t("settings_window.remove", "Remove")
     }
     pub fn custom_overrides() -> &'static str {
         t("settings_window.custom_overrides", "Custom overrides")
@@ -337,18 +323,6 @@ mod words {
     }
     pub fn empty() -> &'static str {
         t("settings_window.empty", "(empty)")
-    }
-    pub fn no_default_cap() -> &'static str {
-        t("settings_window.no_default_cap", "No default")
-    }
-    pub fn other_ellipsis() -> &'static str {
-        t("settings_window.other_ellipsis", "Other...")
-    }
-    pub fn type_model_id() -> &'static str {
-        t("settings_window.type_model_id", "type a model id")
-    }
-    pub fn unconfirmed() -> &'static str {
-        t("settings_window.unconfirmed", "unconfirmed")
     }
     pub fn no_config_folder_settings() -> &'static str {
         t(
@@ -526,7 +500,7 @@ pub struct SettingsWindow {
     pub(super) room: Option<PathBuf>,
     /// The Room page as last read, or why the room cannot be read; `None` before the first read.
     room_page: Option<Result<RoomPage, String>>,
-    /// Expand/collapse and loaded catalogs for the Models and defaults page.
+    /// Expand/collapse and loaded catalogs for the Models and efforts page.
     pub(super) models_ui: ModelsUiState,
     misc_tab: MiscTab,
     /// The agent shown on the Routing sub-tab (the first one when unset or gone).
@@ -536,8 +510,6 @@ pub struct SettingsWindow {
     misc_error: Option<(String, String)>,
     /// Cap and ask typed on one Budgets window and not saved yet.
     budget_draft: Option<BudgetDraft>,
-    /// The effort row's key and what to say after a model change reset its effort.
-    effort_note: Option<(String, String)>,
     /// The About page's last update check; `None` before the first one.
     update_check: Option<UpdateOutcome>,
     /// An update check is running.
@@ -545,8 +517,6 @@ pub struct SettingsWindow {
     pub(super) fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     dropdown: Dropdown,
-    /// The line the arrow keys are on while the Default model list is open.
-    model_cursor: usize,
     /// Takes the keys while a setting's choice list is open, so Escape closes it.
     menu_focus: gpui::FocusHandle,
     /// Takes the keys while a setting's text input is open.
@@ -619,13 +589,11 @@ impl SettingsWindow {
             misc_read_id: 0,
             misc_error: None,
             budget_draft: None,
-            effort_note: None,
             update_check: None,
             checking_updates: false,
             fonts: start.fonts,
             applied_appearance: None,
             dropdown: Dropdown::default(),
-            model_cursor: 0,
             menu_focus: cx.focus_handle(),
             settings_input_focus: cx.focus_handle(),
             senior_focus: cx.focus_handle(),
@@ -812,7 +780,6 @@ impl SettingsWindow {
         self.misc_read_id += 1;
         self.misc_read = None;
         self.misc_error = None;
-        self.effort_note = None;
         self.view.editing = None;
         self.view.status = None;
         self.dropdown.close();
@@ -1343,11 +1310,9 @@ impl SettingsWindow {
                 .absolute()
                 .inset_0()
                 .track_focus(&self.menu_focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    match event.keystroke.key.as_str() {
-                        "escape" => this.close_dropdown(cx),
-                        key @ ("up" | "down" | "enter") => this.model_menu_key(key, window, cx),
-                        _ => {}
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_dropdown(cx);
                     }
                 }))
                 .on_mouse_down(
@@ -2155,16 +2120,6 @@ impl SettingsWindow {
                     .child(note.clone()),
             );
         }
-        if let Some((key, note)) = &self.effort_note
-            && key == &row.key
-        {
-            text = text.child(
-                div()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.warn))
-                    .child(note.clone()),
-            );
-        }
         if let Some((key, error)) = &self.misc_error
             && key == &row.key
         {
@@ -2205,34 +2160,14 @@ impl SettingsWindow {
                 );
             }
         }
-        if let Some(editor) = &row.rows {
-            return self.model_rows(index, text, editor, row.editable, cx);
-        }
         let control = if row.editable {
             let target = ControlKey::Misc(row.key.clone(), index);
-            match (
-                &row.role,
-                &row.effort,
-                ModelMenu::new(&row.models, &row.value),
-            ) {
-                (Some(menu), _, _) => {
+            match &row.role {
+                Some(menu) => {
                     let shown = menu.shown_label();
                     self.choice_control(&target, &shown, menu.current_value(), menu.choices(), cx)
                 }
-                (_, Some(menu), _) => {
-                    let shown = if row.value.is_empty() {
-                        "no default"
-                    } else {
-                        &row.value
-                    };
-                    let choices = menu.choices();
-                    self.choice_control(&target, shown, &row.value, choices, cx)
-                }
-                // A plan that lists models: a dropdown. No list: the text field, as before.
-                (_, None, Some(menu)) if row.field.key == "call_defaults.model" => {
-                    self.model_control(target, row, menu, cx)
-                }
-                _ => self.control(target, row.field, &row.value, cx),
+                None => self.control(target, row.field, &row.value, cx),
             }
         } else {
             div()
@@ -2306,264 +2241,6 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// OpenCode's Default models: the setting's text, one line per model, and Add row.
-    fn model_rows(
-        &self,
-        index: usize,
-        text: gpui::Div,
-        editor: &ModelRows,
-        editable: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let lines: Vec<AnyElement> = (0..editor.rows().len())
-            .map(|line| self.model_line(line, editor, editable, cx))
-            .collect();
-        let add = (editable && editor.can_add()).then(|| {
-            div().flex().child(
-                button(&theme, "model-row-add", words::add_row(), false)
-                    .on_click(cx.listener(|this, _, _, cx| this.edit_model_rows(RowEdit::Add, cx))),
-            )
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .py(px(12.0))
-            .when(index > 0, |el| {
-                el.border_t_1().border_color(hsla(c.line_soft))
-            })
-            .child(text)
-            .when(lines.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.faint))
-                        .child(words::no_default()),
-                )
-            })
-            .children(lines)
-            .children(add)
-            .into_any_element()
-    }
-
-    /// One model: its dropdowns (plain text without a catalog), the free marker and the buttons.
-    fn model_line(
-        &self,
-        line: usize,
-        editor: &ModelRows,
-        editable: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let saved = &editor.rows()[line];
-        let mut el = div().flex().items_center().gap(px(s.small)).child(
-            div()
-                .flex_none()
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.faint))
-                .child(format!("{}.", line + 1)),
-        );
-        if editor.offline() || !editable {
-            el = el.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .font(self.fonts.mono.clone())
-                    .text_size(px(s.text_small))
-                    .child(saved.clone()),
-            );
-        } else {
-            let (provider, model, variant) = parts(saved);
-            let providers = editor
-                .providers(line)
-                .into_iter()
-                .map(|name| {
-                    let edit = RowEdit::Provider(line, name.to_owned());
-                    (name.to_owned(), edit, false, None)
-                })
-                .collect();
-            let models = editor
-                .models(line)
-                .into_iter()
-                .filter_map(|entry| {
-                    let locked = entry.locked();
-                    let (label, free, lock_reason) = match entry {
-                        ModelEntry::Model(model) => (
-                            model.label,
-                            model.free.unwrap_or(false),
-                            model.reason.filter(|_| locked),
-                        ),
-                        ModelEntry::Custom(id) => (id, false, None),
-                        ModelEntry::NoDefault | ModelEntry::Other => return None,
-                    };
-                    let edit = RowEdit::Model(line, label.clone());
-                    Some((label, edit, free, lock_reason))
-                })
-                .collect();
-            el = el
-                .child(div().flex_none().w(px(160.0)).child(self.line_menu(
-                    (line, 0),
-                    provider,
-                    providers,
-                    cx,
-                )))
-                .child(div().flex_1().min_w_0().child(self.line_menu(
-                    (line, 1),
-                    model,
-                    models,
-                    cx,
-                )));
-            let variants = editor.variants(line);
-            if !variants.is_empty() {
-                let variants = std::iter::once("")
-                    .chain(variants)
-                    .map(|name| {
-                        let label = if name.is_empty() {
-                            words::default()
-                        } else {
-                            name
-                        };
-                        let edit = RowEdit::Variant(line, name.to_owned());
-                        (label.to_owned(), edit, false, None)
-                    })
-                    .collect();
-                let shown = if variant.is_empty() {
-                    words::default()
-                } else {
-                    variant
-                };
-                el = el.child(div().flex_none().w(px(110.0)).child(self.line_menu(
-                    (line, 2),
-                    shown,
-                    variants,
-                    cx,
-                )));
-            }
-        }
-        if editor.free(line) {
-            el = el.child(
-                div()
-                    .flex_none()
-                    .px(px(s.tiny))
-                    .rounded(px(theme.radii.button))
-                    .border_1()
-                    .border_color(hsla(c.line))
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.muted))
-                    .child(words::free()),
-            );
-        }
-        if editable {
-            for (name, label, edit) in [
-                ("up", "↑", RowEdit::Up(line)),
-                ("down", "↓", RowEdit::Down(line)),
-                ("remove", words::remove(), RowEdit::Remove(line)),
-            ] {
-                let id = ElementId::NamedInteger(
-                    SharedString::from(format!("model-row-{name}")),
-                    line as u64,
-                );
-                el = el.child(button(&theme, id, label, false).on_click(
-                    cx.listener(move |this, _, _, cx| this.edit_model_rows(edit.clone(), cx)),
-                ));
-            }
-        }
-        el.into_any_element()
-    }
-
-    /// One dropdown of a model line, with a lock reason for options that cannot be picked.
-    fn line_menu(
-        &self,
-        (line, column): (usize, u8),
-        shown: &str,
-        options: Vec<(String, RowEdit, bool, Option<&'static str>)>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let card = TopCard::Setting(SettingCard::ModelRow(line, column));
-        let open = self.dropdown.open() == Some(card);
-        let id = SharedString::from(format!("model-line-{line}-{column}"));
-        let trigger =
-            self.menu_trigger(id.clone(), shown.to_owned().into(), false, open)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.toggle_dropdown(card, true, window, cx)
-                }));
-        let mut control = div().relative().child(trigger);
-        if open {
-            let menu = menu_card(&self.theme, SharedString::from(format!("{id}-menu"))).children(
-                options
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (label, edit, free, lock_reason))| {
-                        let chosen = label == shown;
-                        div()
-                            .id(ElementId::NamedInteger(id.clone(), index as u64))
-                            .px(px(s.pad))
-                            .py(px(s.tiny))
-                            .flex()
-                            .gap(px(s.pad_small))
-                            .items_baseline()
-                            .text_size(px(s.text_label))
-                            .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .when_some(lock_reason, |el, reason| {
-                                el.items_center()
-                                    .text_color(hsla(c.faint))
-                                    .child(icon(Icon::Lock, s.text_small, c.faint))
-                                    .tooltip(wrapped_tip(
-                                        reason.into(),
-                                        theme.clone(),
-                                        self.fonts.ui.clone(),
-                                        360.,
-                                    ))
-                            })
-                            .when(lock_reason.is_none(), |el| {
-                                el.cursor_pointer()
-                                    .hover(|style| style.bg(hsla(c.hover)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.close_dropdown(cx);
-                                        this.edit_model_rows(edit.clone(), cx);
-                                    }))
-                            })
-                            .child(div().child(label))
-                            .when(free, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(s.text_small))
-                                        .text_color(hsla(c.faint))
-                                        .child(words::free()),
-                                )
-                            })
-                    }),
-            );
-            control = control.child(deferred(menu).with_priority(1));
-        }
-        control.into_any_element()
-    }
-
-    /// Makes one change to OpenCode's Default models and saves the list.
-    fn edit_model_rows(&mut self, edit: RowEdit, cx: &mut Context<Self>) {
-        let Some(Ok(MiscData::Editable(page))) = self.misc_read.as_ref().map(|read| &read.data)
-        else {
-            return;
-        };
-        let rows = page
-            .groups
-            .iter()
-            .flat_map(|group| &group.rows)
-            .find_map(|row| row.rows.as_ref())
-            .and_then(|editor| editor.apply(&edit));
-        if let Some(rows) = rows {
-            self.run_misc_action(MiscAction::rows(&rows), false, cx);
-        }
-    }
-
     fn run_misc_action(&mut self, action: MiscAction, keep_mine: bool, cx: &mut Context<Self>) {
         if self.view.busy {
             return;
@@ -2574,16 +2251,11 @@ impl SettingsWindow {
         if !matches!(&current.data, Ok(MiscData::Editable(_))) {
             return;
         }
-        let reset = match &current.data {
-            Ok(MiscData::Editable(page)) => action.effort_reset(page),
-            _ => None,
-        };
         let source = self.misc_source();
         let read_id = self.misc_read_id;
         self.view.busy = true;
         self.view.editing = None;
         self.misc_error = None;
-        self.effort_note = None;
         self.view.status = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -2620,10 +2292,6 @@ impl SettingsWindow {
                                 app.budget_draft = None;
                             }
                             app.misc_read = read;
-                            app.effort_note = reset.map(|reset| {
-                                let note = reset.note();
-                                (reset.key, note)
-                            });
                             if app.file_problem(Page::Misc).is_none() {
                                 app.view.status = Some(Status::Done(action.key));
                             }
@@ -3965,213 +3633,6 @@ impl SettingsWindow {
             }))
             .child(field)
             .into_any_element()
-    }
-
-    /// The Default model row: a dropdown of the agent's models, or the text input once "Other..."
-    /// is picked.
-    fn model_control(
-        &self,
-        target: ControlKey,
-        row: &MiscRow,
-        menu: ModelMenu,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let typing = self
-            .view
-            .editing
-            .as_ref()
-            .is_some_and(|(editing, _)| *editing == row.key);
-        if typing {
-            let field = Row {
-                kind: RowKind::Text,
-                ..row.field
-            };
-            return self.control(target, field, &row.value, cx);
-        }
-        let card = target.card();
-        let open = self.dropdown.open() == Some(card);
-        let (shown, placeholder) = menu.shown();
-        let current = menu.current();
-        let trigger = self
-            .menu_trigger(
-                SharedString::from(format!("model-{}", row.key)),
-                shown.into(),
-                placeholder,
-                open,
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.model_cursor = current;
-                this.toggle_dropdown(card, true, window, cx)
-            }));
-        let mut control = div().relative().child(trigger);
-        if open {
-            control = control.child(deferred(self.model_menu(row, &menu, cx)).with_priority(1));
-        }
-        control.into_any_element()
-    }
-
-    fn model_menu(&self, row: &MiscRow, menu: &ModelMenu, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let current = menu.current();
-        menu_card(
-            &self.theme,
-            SharedString::from(format!("model-menu-{}", row.key)),
-        )
-        .children(menu.entries().iter().enumerate().map(|(index, entry)| {
-            let (label, detail) = match entry {
-                ModelEntry::NoDefault => (words::no_default_cap().to_owned(), String::new()),
-                ModelEntry::Model(model) => {
-                    let tier = model.tier.map(|tier| tier.label());
-                    let detail: Vec<&str> = tier.into_iter().chain(model.reason).collect();
-                    (model.label.clone(), detail.join(", "))
-                }
-                ModelEntry::Custom(id) => (id.clone(), String::new()),
-                ModelEntry::Other => (
-                    words::other_ellipsis().to_owned(),
-                    words::type_model_id().to_owned(),
-                ),
-            };
-            let chosen = index == current && !matches!(entry, ModelEntry::Other);
-            let locked = entry.locked();
-            let pick = menu.pick(index);
-            let key = row.key.clone();
-            let field = row.field;
-            let saved = row.value.clone();
-            // The label is short; the id stays one hover away.
-            let tip = match entry {
-                ModelEntry::Model(model) => Some(wrapped_tip(
-                    model.id.clone().into(),
-                    theme.clone(),
-                    self.fonts.ui.clone(),
-                    360.,
-                )),
-                _ => None,
-            };
-            div()
-                .id(ElementId::NamedInteger(
-                    SharedString::from(format!("model-{}", row.key)),
-                    index as u64,
-                ))
-                .px(px(s.pad))
-                .py(px(s.tiny))
-                .flex()
-                .gap(px(s.pad_small))
-                .items_baseline()
-                .text_size(px(s.text_label))
-                .map(|el| {
-                    if locked {
-                        // Grayed, and nothing that invites a click.
-                        el.items_center().text_color(hsla(c.faint)).child(icon(
-                            Icon::Lock,
-                            s.text_small,
-                            c.faint,
-                        ))
-                    } else {
-                        el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
-                    }
-                })
-                .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
-                .when(index == self.model_cursor, |el| el.bg(hsla(c.hover)))
-                .when_some(tip, |el, tip| el.tooltip(tip))
-                .child(div().child(label))
-                .when(!detail.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(detail),
-                    )
-                })
-                .when(entry.unconfirmed(), |el| {
-                    el.child(
-                        div()
-                            .px(px(s.tiny))
-                            .rounded(px(theme.radii.button))
-                            .border_1()
-                            .border_color(hsla(c.line))
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(words::unconfirmed()),
-                    )
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let Some(pick) = pick.clone() else { return };
-                    if chosen {
-                        this.close_dropdown(cx);
-                    } else {
-                        this.pick_model(&key, field, pick, &saved, window, cx);
-                    }
-                }))
-        }))
-        .into_any_element()
-    }
-
-    /// The Default model list that is open now: its row's key and field, and its menu.
-    fn open_model_menu(&self) -> Option<(String, Row, ModelMenu)> {
-        let TopCard::Setting(SettingCard::Row(open)) = self.dropdown.open()? else {
-            return None;
-        };
-        let Some(Ok(MiscData::Editable(page))) = self.misc_read.as_ref().map(|read| &read.data)
-        else {
-            return None;
-        };
-        let row = page.groups.iter().flat_map(|group| &group.rows).nth(open)?;
-        let menu = ModelMenu::new(&row.models, &row.value)?;
-        (row.field.key == "call_defaults.model").then(|| (row.key.clone(), row.field, menu))
-    }
-
-    /// Up, down and Enter in the open Default model list.
-    fn model_menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((row_key, field, menu)) = self.open_model_menu() else {
-            return;
-        };
-        match key {
-            "up" | "down" => {
-                self.model_cursor = menu.step(self.model_cursor, key == "down");
-                cx.notify();
-            }
-            _ => {
-                let saved = menu.saved().to_owned();
-                if let Some(pick) = menu.pick(self.model_cursor) {
-                    if self.model_cursor == menu.current() && pick != ModelPick::TypeIn {
-                        self.close_dropdown(cx);
-                    } else {
-                        self.pick_model(&row_key, field, pick, &saved, window, cx);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Acts on a line of the Default model list: saves it (empty removes the default, anything
-    /// else is checked like typed text) or opens the text input for "Other...".
-    fn pick_model(
-        &mut self,
-        key: &str,
-        field: Row,
-        pick: ModelPick,
-        saved: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_dropdown(cx);
-        match pick {
-            ModelPick::TypeIn => {
-                self.view.editing = Some((key.to_owned(), LineInput::new(saved)));
-                self.settings_input_focus.focus(window, cx);
-            }
-            ModelPick::Save(text) => {
-                match MiscAction::from_text(self.misc_tab, key, field, &text) {
-                    Ok(action) => self.run_misc_action(action, false, cx),
-                    Err(problem) => {
-                        self.misc_error = Some((key.to_owned(), format!("{problem:#}")))
-                    }
-                }
-            }
-        }
-        cx.notify();
     }
 
     /// A dropdown's button: the value shown, faint when it is a placeholder, and an arrow.

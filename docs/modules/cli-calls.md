@@ -64,8 +64,7 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 - `CallContext` — the shared loaded state; `strict` (MCP or detached runner) tightens the
   quota check.
 - `DryRun`, `ShellNote` — the preview path and the expected-shell downgrade record.
-- `written_reason` is the one reason for model and effort: `model_reason`, else
-  `effort_reason`. With it a value marked ask starts at once, and the job keeps it.
+- `written_reason` is the one reason for model and effort: `model_reason`. With it a value marked ask starts at once, and the job keeps it.
 - Approval helpers `approve_at_ask`, `approve_role`, `approve_caps` file a
   `call_approval` request and wait up to `call_approval::WAIT`. A standing
   `approvals.accounts` policy decides first. From the leader's MCP connection,
@@ -86,8 +85,8 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 - A bad `worker` name, or `worker` on an agent that has no worker folders. `plan_attempts` asks
   `worker_folders::for_call` for the login and folder of each attempt, see
   [worker-folders](worker-folders.md).
-- A named model or effort marked blocked, or one marked ask with no `model_reason` or
-  `effort_reason`. The second refusal lists the account's direct models.
+- A named model or effort marked blocked, or one marked ask with no `model_reason`.
+  The second refusal lists the account's direct models.
 - A locked role (`refuse_locked_role`, e.g. one its adapter contract forbids) — refused up
   front; a locked role never generates an approval request.
 - A model the account's plan cannot use (`refuse_model_above_plan`) — refused before a

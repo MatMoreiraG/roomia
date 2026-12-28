@@ -171,17 +171,6 @@ impl Quota {
         self.check_caps(Default::default(), Utc::now())
     }
 
-    /// Reads a limited window as unknown, for a call that goes ahead despite the limit: the
-    /// preferred OpenCode model when every row of the list is unavailable.
-    pub fn lift_limit(&mut self) {
-        for window in &mut self.windows {
-            if window.used == Reading::Limited {
-                window.used = Reading::Unknown;
-                window.resets_at = None;
-            }
-        }
-    }
-
     /// Refuse before dispatch when a provider says a window is exhausted, so the work can go to
     /// another agent instead of failing after it starts.
     pub fn check_limited(&self) -> Result<()> {

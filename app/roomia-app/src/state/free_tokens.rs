@@ -2,7 +2,7 @@
 //! same label the screen shows next to an account name (`plan_label`, with the `plan_labels`
 //! override from `settings.json`), falling back to the quota reading (`Quota::plan`).
 //! OpenCode jobs use their model's classification when recorded and count as free when the
-//! model is missing because the default model is free. Tokens come from the same cost history
+//! model is missing because OpenCode's own model is free. Tokens come from the same cost history
 //! `roomia cost` reads.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -287,9 +287,6 @@ enum Action {
         /// Opens a 60 s approval card in the Roomia app; refused without it.
         #[arg(long)]
         role_reason: Option<String>,
-        /// Another way to give --model-reason; either one covers the model and the effort.
-        #[arg(long)]
-        effort_reason: Option<String>,
         /// One or two lines explaining why a timeout longer than the role's default time limit
         /// (15m for intern, 60m for junior and senior) is needed. Opens a 60 s approval card in
         /// the Roomia app; refused without it.
@@ -964,7 +961,7 @@ enum VaultAction {
         /// Agent or account to review with; auto routes by `kind = "review"`.
         #[arg(long)]
         agent: Option<String>,
-        /// Model to review with instead of the account's default.
+        /// Model to review with; without it the CLI uses its own.
         #[arg(long)]
         model: Option<String>,
     },
@@ -1591,35 +1588,18 @@ fn route_task(
             })
         })
         .collect();
-    let account_defaults = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
+    let general = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
         .unwrap_or_default();
-    // Route ranks agent names, while call defaults belong to accounts. Resolve that identity with
-    // the same lookup as `calls::config`, then let the core route code consume agent-keyed rows.
-    let call_defaults = installed
-        .iter()
-        .filter_map(|instance| {
-            settings
-                .call_default(instance.name(), instance.account_name(), &account_defaults)
-                .cloned()
-                .map(|default| (instance.name().to_owned(), default))
-        })
-        .collect();
-    let decision = roomia_core::route::route_with_defaults(
-        task,
-        tier,
-        kind,
-        &quotas,
-        settings,
-        &call_defaults,
-        Utc::now(),
-        || Local::default().available(room),
-    );
+    let decision =
+        roomia_core::route::route(task, tier, kind, &quotas, settings, Utc::now(), || {
+            Local::default().available(room)
+        });
     // #218 step 2: the answer also carries the defaults a call to each ranked agent would get.
     // The policy is optional so a room whose room.toml cannot be read still routes as before.
     let policy = roles::Policy::load(room).ok();
     let decision =
-        decision.map(|decision| decision.with_defaults(settings, policy.as_ref(), &call_defaults));
+        decision.map(|decision| decision.with_defaults(settings, policy.as_ref(), &general));
     // #178: an agent another room reserved stays listed with the reason but is never the pick.
     let decision = decision.and_then(|decision| {
         decision
@@ -2433,7 +2413,6 @@ fn run(
             menu_page,
             model_reason,
             role_reason,
-            effort_reason,
             caps_reason,
             allow_unknown_model,
             role,
@@ -2475,7 +2454,6 @@ fn run(
             },
             model_reason,
             role_reason,
-            effort_reason,
             caps_reason,
             allow_unknown_model,
             role,
@@ -4210,7 +4188,6 @@ fn call_command(
     menu: menu::Ask,
     model_reason: Option<String>,
     role_reason: Option<String>,
-    effort_reason: Option<String>,
     caps_reason: Option<String>,
     allow_unknown_model: bool,
     role: Option<String>,
@@ -4276,7 +4253,6 @@ fn call_command(
             model,
             model_reason,
             role_reason,
-            effort_reason,
             caps_reason,
             allow_unknown_model,
             role,
@@ -4384,30 +4360,16 @@ fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Path) -> Resul
             } else {
                 vec![agent.to_owned()]
             };
-            let call_defaults = roomia_core::settings::SettingsFile::load_default()
-                .map(|file| file.settings().call_defaults.clone())
+            let general = roomia_core::settings::SettingsFile::load_default()
+                .map(|file| file.settings().clone())
                 .unwrap_or_default();
             let mut candidates = resolve_worker_candidates(&room, &settings, names)?
                 .into_iter()
                 .peekable();
             while let Some((name, instance)) = candidates.next() {
-                let (mut config, _) = calls::config(
-                    &name,
-                    instance.account_name(),
-                    &Default::default(),
-                    &settings,
-                    &policy,
-                    &call_defaults,
-                );
+                let (mut config, _) =
+                    calls::config(&name, &Default::default(), &settings, &policy, &general);
                 instance.configure(&mut config);
-                calls::choose_model_row(
-                    &mut config,
-                    &instance,
-                    &settings,
-                    None,
-                    agent == "auto",
-                    &call_defaults,
-                );
                 instance.bind_login(&mut config)?;
                 // A junior or senior task declares its file access in its headers (#227).
                 let role = settings

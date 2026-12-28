@@ -201,7 +201,7 @@ impl<'a> Choices<'a> {
                 .flatten()
                 .map(|limit| format!(" {}", limit.reason))
                 .unwrap_or_default();
-            let model = model.unwrap_or("the default model");
+            let model = model.unwrap_or("the CLI's own model");
             format!("{agent}: unsupported effort {requested:?} for {model} with role {role} (allowed: {values}){why}")
         })
     }

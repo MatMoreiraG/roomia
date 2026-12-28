@@ -31,7 +31,7 @@ pub use reviewed::{
 
 use crate::{
     access::{FileWait, JobAccess},
-    adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
+    adapter::{Config, Effort, Usage, provider_refusal},
     adapters::{agy, claude, codex, opencode},
     call_policy::{
         Approver, CheckPolicy, Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode,
@@ -510,12 +510,9 @@ pub(crate) struct Job {
     outside_ack: Option<crate::landed_outside::Acknowledgement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_reason: Option<String>,
-    /// The reasons that took the call above a default, by kind (`role`, `effort`, `caps`).
+    /// The reasons that took the call above a limit, by kind (`role`, `caps`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     above_default_reasons: BTreeMap<String, String>,
-    /// The row of the account's default model list this call took, naming no model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model_row: Option<ModelRow>,
     /// The leader run (`ROOMIA_LEADER_RUN`) that started the job, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_session: Option<String>,
@@ -1091,7 +1088,6 @@ impl Job {
             outside_ack: None,
             model_reason: None,
             above_default_reasons: BTreeMap::new(),
-            model_row: config.model_row,
             parent_session: None,
             paths: Vec::new(),
             access: None,
@@ -2253,7 +2249,7 @@ pub struct Submission {
     pub plan_task: Option<TaskRef>,
     pub outside_plan_reason: Option<String>,
     pub model_reason: Option<String>,
-    /// The reasons that took the call above a default, by kind.
+    /// The reasons that took the call above a limit, by kind.
     pub above_default_reasons: BTreeMap<String, String>,
     pub warnings: Vec<String>,
     pub paths: Vec<String>,
@@ -4090,7 +4086,6 @@ impl Jobs {
             outside_ack: None,
             model_reason: None,
             above_default_reasons: BTreeMap::new(),
-            model_row: None,
             parent_session: None,
             paths: Vec::new(),
             access: None,
@@ -5300,7 +5295,6 @@ impl Jobs {
         job.role = config.role.clone().map(crate::roles::canonical_owned);
         job.model = model;
         job.effort = config.effort;
-        job.model_row = config.model_row;
         job.worker = used_worker(config);
         job.estimate = config.estimate;
         job.timeout_seconds = Some(config.timeout.as_secs_f64());
@@ -6888,9 +6882,11 @@ impl Jobs {
     ) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        let Some(run) = job.stages.test_commands.iter_mut().rev().find(|run| {
-            run.finished.is_none() && run.folder == folder && run.command == command
-        }) else {
+        let Some(run) =
+            job.stages.test_commands.iter_mut().rev().find(|run| {
+                run.finished.is_none() && run.folder == folder && run.command == command
+            })
+        else {
             return Ok(());
         };
         run.finished = Some(Utc::now());
@@ -7514,9 +7510,10 @@ impl Jobs {
         let mut partial = None;
         if !drop.is_empty() {
             let ids: std::collections::BTreeSet<usize> = drop.iter().copied().collect();
-            let (kept, names) = pending
-                .worktree
-                .commit_without(&review.base, &pending.head, &ids)?;
+            let (kept, names) =
+                pending
+                    .worktree
+                    .commit_without(&review.base, &pending.head, &ids)?;
             review.commit.clone_from(&kept);
             partial = Some((std::mem::replace(&mut pending.head, kept), names));
         }
@@ -7652,8 +7649,10 @@ impl Jobs {
         drop(lock);
         // The work is saved as commits; the job will not return to build in its checkout.
         crate::workspace::build_cache::release_at(self.0.parent().unwrap_or(&self.0), &job.id);
-        Ok(json!({"id": job.id, "verdict": "rejected", "work": job.work,
-                  "next_steps": reviewed::next_steps(&job.id, &job.agent, by)}))
+        Ok(
+            json!({"id": job.id, "verdict": "rejected", "work": job.work,
+                  "next_steps": reviewed::next_steps(&job.id, &job.agent, by)}),
+        )
     }
 
     pub(crate) fn run_review_revision(
@@ -8565,9 +8564,6 @@ impl Jobs {
         }
         if job.partial_work {
             view["partial_work"] = true.into();
-        }
-        if let Some(row) = job.model_row {
-            view["model_row"] = json!(row);
         }
         if let Some(worker) = job.worker.as_ref().and_then(WorkerCall::record) {
             view["worker"] = worker;
@@ -9950,7 +9946,10 @@ mod tests {
         let sections = "Goal: Cap the gates\nDecided:\n- Default 2\n- Rejected: a file lock\n\
                         Limits: No new files\nWhere: merge_queue.rs\nDone when: Zero is refused";
         assert_eq!(brief.prompt(""), sections);
-        assert_eq!(brief.prompt("Free text"), format!("Free text\n\n{sections}"));
+        assert_eq!(
+            brief.prompt("Free text"),
+            format!("Free text\n\n{sections}")
+        );
     }
 
     #[test]

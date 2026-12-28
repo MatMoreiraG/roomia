@@ -93,7 +93,7 @@ These do not load with a worker login:
 - `.claude/settings.local.json` in the project. It is your private file for your own sessions.
 - `.mcp.json` in the project. The worker folder decides the MCP servers. Copy a server into
   `mcp.json` to give it to called agents.
-- The default model in your Codex `config.toml`. Set it in roomia's settings instead.
+- The default model in your Codex `config.toml`. Name the model in the call instead.
 - Tokens, keys and gateway addresses in the environment of your shell.
 
 ## What it refuses

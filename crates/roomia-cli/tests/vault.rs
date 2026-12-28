@@ -184,12 +184,6 @@ impl Project {
     fn start_agent(&self, draft: &str, options: &[&str]) -> Result<Value> {
         let home = self.dir.path().join("home");
         fs::create_dir_all(home.join("vault-chair"))?;
-        let config_dir = home.join("config/roomia");
-        fs::create_dir_all(&config_dir)?;
-        fs::write(
-            config_dir.join("settings.json"),
-            r#"{"call_defaults": {"vault-chair": {"model": "fixture-model"}}}"#,
-        )?;
         // Keep agents an earlier fixture wrote (the garden tests add `gardener`).
         let routing = self.path().join(".roomia/routing.toml");
         let mut text = fs::read_to_string(&routing).unwrap_or_default();

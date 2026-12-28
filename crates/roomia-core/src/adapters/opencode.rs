@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     adapter::{
-        self, Adapter, CallMetrics, Config, MeasuredUsage, ModelRow, ProcessLimits, SessionRun,
-        Turn, Usage, command, json_lines, spawn_checked, tokens, turn,
+        self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, SessionRun, Turn, Usage,
+        command, json_lines, spawn_checked, tokens, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
     quota::{
@@ -25,7 +25,6 @@ use crate::{
         record_provider_outcome,
     },
     room::Room,
-    settings::CallDefault,
 };
 
 #[path = "../quota/opencode_class.rs"]
@@ -106,10 +105,7 @@ pub(super) fn call(
                     }
                     None => opencode_limited(config, now)?.map(Some),
                 };
-                // The preferred row is called anyway when no row is available.
-                if let Some(until) = blocked
-                    && !config.model_row.is_some_and(|row| row.all_unavailable)
-                {
+                if let Some(until) = blocked {
                     let mut limit = FreeLimit::new(provider, until, true);
                     if limit.provider.is_none() {
                         limit.notes.extend(provider_note(config, room.path(), now));
@@ -531,54 +527,6 @@ impl ModelClasses {
     pub fn classify(&self, model: &str) -> ProviderClass {
         self.models.class(&self.overrides, model)
     }
-}
-
-pub(crate) fn account_default_model(config: &Config, name: &str) -> Option<String> {
-    let settings = fs::read(opencode_class::config_dir(&config.home).join("settings.json")).ok()?;
-    let settings: Value = serde_json::from_slice(&settings).ok()?;
-    let defaults = settings.get("call_defaults")?;
-    let rows = [config.account.as_deref().unwrap_or(name), name]
-        .into_iter()
-        .find_map(|id| {
-            let entry = CallDefault::deserialize(defaults.get(id)?).ok()?;
-            (!entry.rows().is_empty()).then(|| entry.rows().to_vec())
-        })?;
-    let row = preferred_row(config, &rows, Utc::now())?;
-    Some(rows[row.row - 1].clone())
-}
-
-/// The first enabled row with an available provider, or the first enabled row marked
-/// `all_unavailable`. Zen models are unavailable during the free usage limit.
-pub fn preferred_row(config: &Config, models: &[String], now: DateTime<Utc>) -> Option<ModelRow> {
-    let catalog = cached_catalog(config);
-    first_available(
-        models,
-        &catalog.disabled,
-        |model| match ProviderStatus::for_model(config, model, now) {
-            Some(state) => state == ProviderState::Available,
-            None => matches!(opencode_limited(config, now), Ok(None)),
-        },
-    )
-}
-
-fn first_available(
-    models: &[String],
-    disabled: &[String],
-    available: impl Fn(&str) -> bool,
-) -> Option<ModelRow> {
-    let mut eligible = models.iter().enumerate().filter(|(_, model)| {
-        let id = model.split_once('#').map_or(model.as_str(), |(id, _)| id);
-        !disabled.iter().any(|disabled| disabled == id)
-    });
-    let (first, model) = eligible.next()?;
-    let found = std::iter::once((first, model))
-        .chain(eligible)
-        .find(|(_, model)| available(model));
-    Some(ModelRow {
-        row: found.map_or(first, |(index, _)| index) + 1,
-        rows: models.len(),
-        all_unavailable: found.is_none(),
-    })
 }
 
 /// One model of `/api/model`, for the Settings rows.
@@ -1219,39 +1167,6 @@ mod tests {
         );
         assert!(choices[1].variants.is_empty());
         assert!(parse_api_models(r#"{"data": []}"#).is_none());
-    }
-
-    #[test]
-    fn the_first_row_with_an_available_provider_is_taken() {
-        let models = ["kenari/glm", "cheapllm/big#high", "opencode/big-pickle"].map(str::to_owned);
-        let pick = |down: &[&str]| {
-            first_available(&models, &[], |model| {
-                !down.iter().any(|name| model.starts_with(name))
-            })
-            .map(|row| (row.row, row.rows, row.all_unavailable))
-        };
-        assert_eq!(pick(&[]), Some((1, 3, false)));
-        assert_eq!(pick(&["kenari"]), Some((2, 3, false)));
-        assert_eq!(pick(&["kenari", "cheapllm"]), Some((3, 3, false)));
-        assert_eq!(
-            pick(&["kenari", "cheapllm", "opencode"]),
-            Some((1, 3, true))
-        );
-        assert_eq!(first_available(&[], &[], |_| true), None);
-    }
-
-    #[test]
-    fn default_rows_skip_disabled_models_even_when_all_providers_are_unavailable() {
-        let models = ["paid/off#high", "paid/on"].map(str::to_owned);
-        let disabled = ["paid/off".to_owned()];
-        let row = first_available(&models, &disabled, |_| true).unwrap();
-        assert_eq!((row.row, row.rows, row.all_unavailable), (2, 2, false));
-        let fallback = first_available(&models, &disabled, |_| false).unwrap();
-        assert_eq!(
-            (fallback.row, fallback.rows, fallback.all_unavailable),
-            (2, 2, true)
-        );
-        assert_eq!(first_available(&models[..1], &disabled, |_| true), None);
     }
 
     #[test]

@@ -54,15 +54,15 @@ or stops the server, never writes OpenCode's config, and never adds a provider f
 
    Run `opencode models` and check that `local/...` is in the list.
 4. Pick the model roomia runs. By default it is `local/local`, so the llama.cpp example above
-   needs nothing more. Otherwise set the default model of the `local` account in
-   `~/.config/roomia/settings.json`:
+   needs nothing more. Otherwise mark your model Direct for the `local` account, on the app's
+   Models and efforts page or in `~/.config/roomia/settings.json`:
 
    ```json
-   { "call_defaults": { "local": { "model": "local/qwen3-8b" } } }
+   { "model_permissions": { "accounts": { "local": { "models": { "local/qwen3-8b": "direct" } } } } }
    ```
 
-   A `model` key in the `[local]` table of `routing.toml` is ignored; `call_defaults` is the
-   only place for a default model.
+   Roomia runs the first model marked Direct there. The menu of models offers no choice for the
+   local agent, and a `model` key in the `[local]` table of `routing.toml` is ignored.
 
 ## How roomia checks it
 
