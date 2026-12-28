@@ -52,6 +52,9 @@ automatically. The rooms index and the status line's list of other rooms skip te
 default. `roomia status --json --all` includes them in the index. A temporary room can still be
 opened directly and shows its own jobs. `roomia rooms prune` previews registry entries whose room
 folders are missing. `roomia rooms prune --confirm` removes those entries from the registry only.
+`roomia rooms add DIR` lists an existing room again, and `roomia rooms delete DIR --forget-only`
+removes it from the list. The CLI deletes no room data: the Delete dialog's path checks are only
+in the app. `roomia job cancel --all` cancels the running, waiting and queued jobs of one room.
 Prune and `roomia status --json` first run the room locator's discovery (`RoomPaths`): an enrolled
 room found at a new folder keeps its entry and is listed there, and one fenced by an interrupted
 rename keeps its entry too. Registering or opening the room at its new folder adopts the move
