@@ -1237,6 +1237,11 @@ fn finish_unchanged(
             "cancelled before the job finished; nothing landed",
         ));
     }
+    if let Some(outcome) =
+        only_wrote_deliverables(room, jobs, worktree, id, log, &pending.head, &deliverables)?
+    {
+        return Ok(outcome);
+    }
     // The branch does not move, so there is no turn to hold.
     let landed =
         worktree.land_with_deliverables(room, &Candidate::UpToDate, None, &deliverables, None);
@@ -1265,6 +1270,60 @@ fn finish_unchanged(
     outcome.warning = kept_for_newer_work(worktree, &pending.head)
         .or_else(|| worktree.cleanup_with_deliverables(&pending.head, &deliverables));
     Ok(outcome)
+}
+
+/// The outcome of a job told to edit or move files outside `deliverables/` that changed
+/// nothing and wrote only in there (#390): its work is missing, so it must not count as landed.
+/// The written files are kept in the room and the checkout stays.
+fn only_wrote_deliverables(
+    room: &Room,
+    jobs: &Jobs,
+    worktree: &Worktree,
+    id: &str,
+    log: &MergeLog,
+    head: &str,
+    written: &[PathBuf],
+) -> Result<Option<MergeOutcome>> {
+    if written.is_empty()
+        || !written.iter().all(|file| file.starts_with("deliverables"))
+        || !worktree.sealed_paths(head)?.is_empty()
+    {
+        return Ok(None);
+    }
+    let mut declared = jobs.declared_paths(id);
+    if let Some(access) = jobs.declared_access(id) {
+        declared.extend(access.edit);
+        declared.extend(access.moved);
+        declared.extend(access.shared);
+    }
+    let project = room.workspace();
+    // The whole workspace names no file.
+    declared.retain(|raw| {
+        crate::plan::Area::parse(&project, raw).is_ok_and(|area| {
+            area.parts()
+                .first()
+                .is_some_and(|first| first != "deliverables")
+        })
+    });
+    declared.sort();
+    declared.dedup();
+    if declared.is_empty() {
+        return Ok(None);
+    }
+    let files: Vec<String> = written
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect();
+    let mut reason = format!(
+        "the job did not change the declared {}; it only wrote {}, kept in {}; nothing landed",
+        declared.join(", "),
+        files.join(", "),
+        room.deliverables().display()
+    );
+    if let Some(note) = keep_deliverables(room, worktree, id, log, written)? {
+        reason = format!("{reason}; {note}");
+    }
+    Ok(Some(MergeOutcome::new(MergeState::Blocked, reason)))
 }
 
 /// The warning for a checkout that must stay after its job landed as the commit `head`, because it
@@ -2956,6 +3015,17 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         MergeState::Blocked,
                         "the agent returned an empty reply and changed nothing".to_owned(),
                     ));
+                }
+                if let Some(outcome) = only_wrote_deliverables(
+                    step.room,
+                    &jobs,
+                    worktree,
+                    &step.entry.id,
+                    step.log,
+                    &step.pending.head,
+                    &deliverables,
+                )? {
+                    return Ok(outcome);
                 }
                 Tested::Nothing
             }
@@ -9670,6 +9740,39 @@ echo built > build-output
             ))
         );
         assert!(!checkout.exists(), "{outcome:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_declared_file_written_only_under_deliverables_does_not_land() -> Result<()> {
+        let fx = Fixture::new()?;
+        let worktree = Worktree::create(&fx.room, "a")?;
+        let record = Jobs::new(&fx.room).path("a", "json")?;
+        fs::create_dir_all(record.parent().context("no jobs folder")?)?;
+        fs::write(
+            &record,
+            serde_json::to_vec(&json!({
+                "id": "a", "status": "merging", "agent": "codex", "task": "Write the README",
+                "started": Utc::now(), "pid": process::id(),
+                "birth": jobs::process_birth(process::id()),
+                "access": {"edit": ["README.md"]},
+            }))?,
+        )?;
+        let checkout = worktree.path.clone();
+        fs::create_dir_all(checkout.join("deliverables"))?;
+        fs::write(checkout.join("deliverables/README.md"), "readme\n")?;
+        let head = worktree.seal("a", &[])?;
+
+        let outcome = fx.process("a", PendingMerge::new(worktree, head));
+
+        assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+        let copy = fx.room.path().join("deliverables/README.md");
+        assert_eq!(fs::read_to_string(&copy)?, "readme\n");
+        let reason = outcome.reason.context("no reason")?;
+        assert!(reason.contains("declared README.md"), "{reason}");
+        assert!(reason.contains(&copy.display().to_string()), "{reason}");
+        assert!(checkout.exists());
+        assert_eq!(fx.head()?, fx.base);
         Ok(())
     }
 
