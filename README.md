@@ -367,6 +367,7 @@ Profiles and themes live in the roomia config folder, `$XDG_CONFIG_HOME/roomia` 
 | `theme.toml` | the default theme file the app reads |
 | `themes/NAME.toml` | extra themes offered in Settings > Appearance |
 | `settings.json` | user settings, including your default profile, posture, global chair caps, status line, job completion behavior and selected theme |
+| `layout.toml` | the app's pane layout. It names rooms by their full paths, so it does not carry over to a machine where the rooms are elsewhere |
 
 On load, Roomia copies any missing `profile`, `posture`, `chairs`, `statusline` and `on_finish`
 tables from legacy `config.toml` into `settings.json`, then renames the legacy file to

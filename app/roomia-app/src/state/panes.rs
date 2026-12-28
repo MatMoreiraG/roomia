@@ -513,13 +513,22 @@ pub fn load(path: &Path) -> Option<Layout> {
     (!layout.panes.is_empty()).then_some(layout)
 }
 
-/// Writes `layout` to `path` atomically: a temp file in the same folder, then rename.
+/// [`load`]s `path`. While that file is absent, first copies to it the one an older version kept
+/// at `old`, which is never changed or removed. Reads `old` directly if the copy fails.
+pub fn load_or_adopt(path: &Path, old: Option<&Path>) -> Option<Layout> {
+    if let Some(old) = old
+        && matches!(path.try_exists(), Ok(false))
+        && let Ok(contents) = std::fs::read(old)
+        && let Err(error) = replace(path, &contents)
+    {
+        eprintln!("could not save {}: {error}", path.display());
+        return load(old);
+    }
+    load(path)
+}
+
+/// Writes `layout` to `path` atomically.
 pub fn save(path: &Path, layout: &Layout) -> std::io::Result<()> {
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    std::fs::create_dir_all(dir)?;
     let paths = RoomPaths::read();
     let room_ids = layout
         .room_paths()
@@ -530,12 +539,22 @@ pub fn save(path: &Path, layout: &Layout) -> std::io::Result<()> {
         room_ids: Some(room_ids),
     };
     let body = toml::to_string(&saved).map_err(std::io::Error::other)?;
+    let contents = format!("# roomia's pane layout; safe to delete.\n{body}");
+    replace(path, contents.as_bytes())
+}
+
+/// Replaces `path` atomically: a temp file in the same folder, then rename.
+fn replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".layout-")
         .suffix(".tmp")
         .tempfile_in(dir)?;
-    temp.write_all(b"# roomia's pane layout; safe to delete.\n")?;
-    temp.write_all(body.as_bytes())?;
+    temp.write_all(contents)?;
     temp.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
@@ -840,6 +859,25 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("layout.toml")]);
+    }
+
+    #[test]
+    fn old_layout_is_copied_only_while_the_new_one_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("state").join("layout.toml");
+        let new = dir.path().join("config").join("layout.toml");
+        assert_eq!(load_or_adopt(&new, Some(&old)), None);
+        assert!(!new.exists());
+
+        let first = layout_of(&["a", "b"]);
+        save(&old, &first).unwrap();
+        let original = std::fs::read(&old).unwrap();
+        assert_eq!(load_or_adopt(&new, Some(&old)), Some(first.clone()));
+        assert_eq!(std::fs::read(&new).unwrap(), original);
+        assert_eq!(std::fs::read(&old).unwrap(), original);
+
+        save(&old, &Layout::single(room("later"))).unwrap();
+        assert_eq!(load_or_adopt(&new, Some(&old)), Some(first));
     }
 
     #[test]

@@ -485,7 +485,10 @@ struct BusyChair {
 
 impl Center {
     pub(super) fn new(prefer_saved_focus: bool, cx: &mut Context<RoomiaApp>) -> Self {
-        let layout_path = std::env::var_os("XDG_STATE_HOME")
+        let layout_path =
+            roomia_core::quota::config_root().map(|config| config.join("layout.toml"));
+        // Where older versions kept it.
+        let old_path = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .or_else(|| {
@@ -493,7 +496,9 @@ impl Center {
             })
             .map(|state| state.join("roomia/layout.toml"));
         Self {
-            layout: layout_path.as_deref().and_then(panes::load),
+            layout: layout_path
+                .as_deref()
+                .and_then(|path| panes::load_or_adopt(path, old_path.as_deref())),
             prefer_saved_focus,
             layout_path,
             save: Arc::default(),
