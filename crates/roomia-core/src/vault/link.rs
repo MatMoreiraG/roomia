@@ -179,6 +179,21 @@ impl Terms {
         &self.targets
     }
 
+    /// The note an explicit link names, see [`Names::named`].
+    pub(crate) fn named(&self, link: &str) -> Option<&Target> {
+        self.names.named(link).map(|at| &self.targets[at])
+    }
+
+    /// The notes the `[[links]]` already in `text` name, with each link's offset. Links in
+    /// headings, code and comments name nothing.
+    pub(crate) fn linked(&self, text: &str) -> Vec<(usize, &Target)> {
+        Layout::scan(text)
+            .links
+            .into_iter()
+            .filter_map(|link| Some((link.start, self.named(&text[link])?)))
+            .collect()
+    }
+
     /// The note a whole `name` stands for, as the linker would link it: `None` when no note
     /// claims it, several do, or an exception blocks it.
     pub(crate) fn resolve(&self, name: &str) -> Option<&Target> {
@@ -230,7 +245,10 @@ struct Claim {
 
 /// Builds the term table over every note, user notes included.
 pub(crate) fn term_table(targets: Vec<Target>, exceptions: &Exceptions) -> Terms {
-    let names = Names::new(&targets);
+    let names = Names::new(targets.iter().map(|target| {
+        let aliases = target.aliases.iter().map(String::as_str).collect();
+        (target.path.as_str(), aliases)
+    }));
     let mut groups: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
     for claim in claims(&targets) {
         groups.entry(fold(&claim.text)).or_default().push(claim);
@@ -420,9 +438,10 @@ fn link_name(link: &str) -> String {
     fold(&normalize(name.trim().trim_end_matches('\\').trim()))
 }
 
-/// Notes by the names an explicit link can use, all folded.
-#[derive(Clone, Debug, Default)]
-struct Names {
+/// Notes by the names an explicit link can use, all folded. The linker, lint and the app resolve
+/// `[[links]]` through this, so a name opens the same note everywhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Names {
     /// Vault paths without `.md`.
     paths: HashMap<String, usize>,
     titles: HashMap<String, usize>,
@@ -432,36 +451,40 @@ struct Names {
 }
 
 impl Names {
-    /// Of several notes with one title or alias the shallowest, then alphabetically first, wins.
-    fn new(targets: &[Target]) -> Self {
-        let mut order: Vec<usize> = (0..targets.len()).collect();
-        order.sort_by_key(|&at| {
-            let path = targets[at].path.as_str();
-            (path.matches('/').count(), path)
-        });
+    /// Indexes notes given as vault path (with `.md`) and aliases; [`Names::named`] answers with
+    /// a note's position in `notes`. Of several notes with one title (the file stem) or alias the
+    /// shallowest, then alphabetically first, wins.
+    pub fn new<'a>(notes: impl IntoIterator<Item = (&'a str, Vec<&'a str>)>) -> Self {
+        let notes: Vec<_> = notes.into_iter().collect();
+        let mut order: Vec<usize> = (0..notes.len()).collect();
+        order.sort_by_key(|&at| (notes[at].0.matches('/').count(), notes[at].0));
         let mut names = Self::default();
         for at in order {
-            let target = &targets[at];
-            let path = fold(&normalize(&target.path));
+            let (path, aliases) = &notes[at];
+            let title = fold(stem(path));
+            let path = fold(&normalize(path));
             if let Some(path) = path.strip_suffix(".md") {
                 names.paths.insert(path.to_owned(), at);
             }
-            let title = fold(&target.title);
             if names.titles.contains_key(&title) {
                 names.shared.insert(title);
             } else {
                 names.titles.insert(title, at);
             }
-            for alias in &target.aliases {
-                names.aliases.entry(fold(alias)).or_insert(at);
+            for alias in aliases {
+                let alias = fold(alias.trim());
+                if !alias.is_empty() {
+                    names.aliases.entry(alias).or_insert(at);
+                }
             }
         }
         names
     }
 
-    /// The note a link names: a vault path first, then a title, then an alias. A path never
-    /// falls back to a note in another folder.
-    fn named(&self, link: &str) -> Option<usize> {
+    /// The note a link (`folder/title#heading|label`, without the brackets) names: a vault path
+    /// first, then a title, then an alias, ignoring case. A path never falls back to a note in
+    /// another folder.
+    pub fn named(&self, link: &str) -> Option<usize> {
         let name = link_name(link);
         // A file note for `notes.md` has the stem `notes.md`, so the full name is tried last.
         let bare = name.strip_suffix(".md").unwrap_or(&name);
@@ -584,6 +607,8 @@ fn plural(title: &str) -> String {
 pub(crate) struct Edit {
     pub range: Range<usize>,
     pub target: String,
+    /// The target's vault path; titles can be shared.
+    pub path: String,
     pub surface: String,
     pub replacement: String,
 }
@@ -697,6 +722,7 @@ pub(crate) fn plan(terms: &Terms, path: &str, text: &str) -> LinkPlan {
             Edit {
                 range,
                 target: title,
+                path: terms.targets[target].path.clone(),
                 surface,
                 replacement,
             }
@@ -872,6 +898,8 @@ struct Layout {
     protected: Vec<bool>,
     code: Vec<CodeSpan>,
     tables: Vec<Range<usize>>,
+    /// The insides of the `[[links]]`.
+    links: Vec<Range<usize>>,
 }
 
 enum Block {
@@ -887,6 +915,7 @@ impl Layout {
             protected: vec![false; text.len()],
             code: Vec::new(),
             tables: Vec::new(),
+            links: Vec::new(),
         };
         let body = frontmatter_range(text).map_or(0, |(_, body)| body);
         layout.protect(0..body);
@@ -1037,6 +1066,7 @@ impl Layout {
                             Some(close) => {
                                 let stop = open + 2 + close + 2;
                                 self.protect(at..stop);
+                                self.links.push(open + 2..stop - 2);
                                 at = stop;
                             }
                             None => at = open + 2,

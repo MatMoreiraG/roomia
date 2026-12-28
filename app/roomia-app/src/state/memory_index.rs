@@ -3,8 +3,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use roomia_core::vault::Names;
+
 use super::{
-    memory::{BulletinEntry, BulletinFilter, GraphFacts, link_target, md_stem},
+    memory::{BulletinEntry, BulletinFilter, GraphFacts, link_target},
     note_tree::{Row, TreeNode},
 };
 
@@ -70,57 +72,31 @@ impl std::fmt::Debug for Derived {
     }
 }
 
-/// `resolve_link` with the linear scans replaced by lookups. First match wins in each tier, as
-/// `position` does there.
+/// Where a `[[link]]` goes: the vault's [`Names`] (path, then title, then alias, as lint and the
+/// linker resolve it), then, only in the app, a note's summary.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct ResolveIndex {
-    paths: HashMap<String, usize>,
-    aliases: HashMap<String, usize>,
-    stems: HashMap<String, usize>,
+    names: Names,
     summaries: HashMap<String, usize>,
 }
 
 impl ResolveIndex {
     pub fn new<N: GraphFacts>(notes: &[N]) -> Self {
-        let mut paths = HashMap::new();
-        let mut aliases = HashMap::new();
-        let mut stems = HashMap::new();
+        let names = Names::new(notes.iter().map(|note| (note.path(), note.aliases())));
         let mut summaries = HashMap::new();
         for (index, note) in notes.iter().enumerate() {
-            paths.entry(note.path().to_owned()).or_insert(index);
-            for alias in note.aliases() {
-                aliases.entry(alias.to_ascii_lowercase()).or_insert(index);
-            }
-            stems
-                .entry(md_stem(note.path()).to_owned())
-                .or_insert(index);
             if let Some(summary) = note.summary() {
-                summaries
-                    .entry(summary.to_ascii_lowercase())
-                    .or_insert(index);
+                summaries.entry(summary.to_lowercase()).or_insert(index);
             }
         }
-        Self {
-            paths,
-            aliases,
-            stems,
-            summaries,
-        }
+        Self { names, summaries }
     }
 
     pub fn resolve(&self, target: &str) -> Option<usize> {
-        let (target, with_extension) = link_target(target)?;
-        let by_path = match (
-            self.paths.get(target).copied(),
-            self.paths.get(with_extension.as_str()).copied(),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        by_path
-            .or_else(|| self.aliases.get(&target.to_ascii_lowercase()).copied())
-            .or_else(|| self.stems.get(md_stem(target)).copied())
-            .or_else(|| self.summaries.get(&target.to_ascii_lowercase()).copied())
+        let target = link_target(target)?;
+        self.names
+            .named(target)
+            .or_else(|| self.summaries.get(&target.to_lowercase()).copied())
     }
 }
 

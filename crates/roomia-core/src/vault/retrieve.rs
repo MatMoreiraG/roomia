@@ -456,7 +456,12 @@ impl Vault {
             let Some(target) = terms.targets().iter().find(|target| target.path == rel) else {
                 continue;
             };
-            needles.push(format!("[[{}", target.title.to_lowercase()));
+            // A bare `[[Title` belongs to one note only; the others are linked by path.
+            if terms.named(&target.title).map(|named| &named.path) == Some(&target.path) {
+                needles.push(format!("[[{}", target.title.to_lowercase()));
+            }
+            let path = target.path.strip_suffix(".md").unwrap_or(&target.path);
+            needles.push(format!("[[{}", path.to_lowercase()));
             needles.extend(target.aliases.iter().map(|alias| alias.to_lowercase()));
             needles.extend(target.paths.iter().map(|path| path.to_lowercase()));
         }
@@ -663,23 +668,28 @@ fn terms_of(notes: &BTreeMap<String, Note>) -> Terms {
     link::term_table(targets, &exceptions)
 }
 
-/// Vault paths of the notes `text` names through the term table, in order of first mention.
-/// Matching follows the linker: headings, fenced code and inline code (unless it is exactly a
-/// file, command or setting form) name nothing.
+/// Vault paths of the notes `text` names through the term table or an explicit `[[link]]`, in
+/// order of first mention. Matching follows the linker: headings, fenced code and inline code
+/// (unless it is exactly a file, command or setting form) name nothing.
 fn mentions(terms: &Terms, text: &str) -> Vec<String> {
     // The linker leaves notes without a writer alone, so the text goes in as a roomia note.
     let wrapped = format!("---\nwriter: {}\n---\n{text}", super::CODE_WRITER);
+    let mut found: Vec<(usize, String)> = link::plan(terms, "", &wrapped)
+        .edits
+        .into_iter()
+        .map(|edit| (edit.range.start, edit.path))
+        .collect();
+    found.extend(
+        terms
+            .linked(&wrapped)
+            .into_iter()
+            .map(|(at, target)| (at, target.path.clone())),
+    );
+    found.sort();
     let mut out: Vec<String> = Vec::new();
-    for edit in link::plan(terms, "", &wrapped).edits {
-        let Some(target) = terms
-            .targets()
-            .iter()
-            .find(|target| target.title == edit.target)
-        else {
-            continue;
-        };
-        if !out.contains(&target.path) {
-            out.push(target.path.clone());
+    for (_, path) in found {
+        if !out.contains(&path) {
+            out.push(path);
         }
     }
     out
@@ -1124,6 +1134,27 @@ fn is_word_char(c: char) -> bool {
 mod tests {
     use super::*;
     use crate::vault::{ChangedPath, JobNote};
+
+    #[test]
+    fn mentions_name_the_linked_note_among_shared_titles() {
+        let target = |path: &str, alias: &str| {
+            let text = format!("---\naliases: [{alias}]\n---\n");
+            Target::from_note(path, &Note::parse(&text))
+        };
+        let terms = link::term_table(
+            vec![
+                target("concepts/Chair.md", "stool"),
+                target("knowledge/Chair.md", "seat"),
+            ],
+            &Exceptions::default(),
+        );
+        assert_eq!(mentions(&terms, "Fix the seat"), ["knowledge/Chair.md"]);
+        assert_eq!(
+            mentions(&terms, "See [[knowledge/Chair|it]], then the stool"),
+            ["knowledge/Chair.md", "concepts/Chair.md"]
+        );
+        assert!(mentions(&terms, "`[[knowledge/Chair]]` [[files/Chair]]").is_empty());
+    }
 
     struct Fixture {
         _dir: tempfile::TempDir,

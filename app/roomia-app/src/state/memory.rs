@@ -104,7 +104,7 @@ use super::hardware::Knobs;
 use super::map_level::{
     Level, MAP_ZOOM, MapLevel, MapNote, assigned_slots, ghost_spot, region_members,
 };
-use super::memory_index::{Backlinks, Derived};
+use super::memory_index::{Backlinks, Derived, ResolveIndex};
 use super::note_body::{self, BodyCache, BodySearch, LoadedBody, SearchJob, SearchKey};
 use super::note_tree;
 use super::wiki_parts::WikiParts;
@@ -4876,9 +4876,10 @@ pub fn bulletin_entries(
         .map(str::to_ascii_lowercase);
     let about_raw = filter.about.trim();
     let about_lower = about_raw.to_ascii_lowercase();
-    let about_target = (!about_raw.is_empty())
-        .then(|| resolve_link(notes, about_raw))
-        .flatten();
+    let links_index = (!about_raw.is_empty()).then(|| ResolveIndex::new(notes));
+    let about_target = links_index
+        .as_ref()
+        .and_then(|index| index.resolve(about_raw));
 
     let mut entries: Vec<BulletinEntry> = notes
         .iter()
@@ -4923,9 +4924,9 @@ pub fn bulletin_entries(
                         Some(fact) => fact.links.clone(),
                         None => note.note.links(),
                     };
-                    links
-                        .iter()
-                        .any(|link| resolve_link(notes, link) == Some(target))
+                    links.iter().any(|link| {
+                        links_index.as_ref().and_then(|index| index.resolve(link)) == Some(target)
+                    })
                 });
                 if !text_match && !link_match {
                     return false;
@@ -4965,58 +4966,37 @@ pub(super) fn md_stem(path: &str) -> &str {
     name.strip_suffix(".md").unwrap_or(name)
 }
 
-/// A link target without its `|alias` / `#heading` and `./`, and the same with `.md`.
-pub(super) fn link_target(target: &str) -> Option<(&str, String)> {
+/// A link target without its `|alias` / `#heading`, `./` and the `\` of a table's `\|`.
+pub(super) fn link_target(target: &str) -> Option<&str> {
     let target = target
         .split(['|', '#'])
         .next()
         .unwrap_or_default()
         .trim()
+        .trim_end_matches('\\')
+        .trim()
         .trim_start_matches("./");
-    if target.is_empty() {
-        return None;
-    }
-    let with_extension = if target.ends_with(".md") {
-        target.to_owned()
-    } else {
-        format!("{target}.md")
-    };
-    Some((target, with_extension))
+    (!target.is_empty()).then_some(target)
 }
 
+/// [`ResolveIndex`] built for one link: for tests only.
+#[cfg(test)]
 pub fn resolve_link(notes: &[MemoryNote], target: &str) -> Option<usize> {
-    let (target, with_extension) = link_target(target)?;
-    let stem = md_stem(target);
-    notes
-        .iter()
-        .position(|note| note.path == target || note.path == with_extension)
-        .or_else(|| {
-            notes.iter().position(|note| {
-                note.note
-                    .aliases()
-                    .iter()
-                    .any(|alias| alias.eq_ignore_ascii_case(target))
-            })
-        })
-        .or_else(|| notes.iter().position(|note| md_stem(&note.path) == stem))
-        .or_else(|| {
-            notes.iter().position(|note| {
-                note.note
-                    .summary()
-                    .is_some_and(|summary| summary.eq_ignore_ascii_case(target))
-            })
-        })
+    ResolveIndex::new(notes).resolve(target)
 }
 
 /// The plain O(n²·L) backlinks, kept as the reference the cached index is tested against.
 #[cfg(test)]
 pub fn backlinks(notes: &[MemoryNote], path: &str) -> Vec<usize> {
+    let index = ResolveIndex::new(notes);
     notes
         .iter()
         .enumerate()
         .filter(|(_, note)| {
             note.note.links().iter().any(|target| {
-                resolve_link(notes, target).is_some_and(|target| notes[target].path == path)
+                index
+                    .resolve(target)
+                    .is_some_and(|target| notes[target].path == path)
             })
         })
         .map(|(index, _)| index)
@@ -5073,56 +5053,14 @@ pub fn is_rebuilt(note: &MemoryNote) -> bool {
         .any(|tag| tag.trim().eq_ignore_ascii_case("rebuild"))
 }
 
-/// Every resolved link as `(source, target)`, once each, in note and link order. Resolves the
-/// way [`resolve_link`] does, through indexes, so thousands of notes stay fast.
+/// Every resolved link as `(source, target)`, once each, in note and link order.
 pub fn graph_edges<N: GraphFacts>(notes: &[N]) -> Vec<(usize, usize)> {
-    let mut by_path: HashMap<&str, usize> = HashMap::with_capacity(notes.len());
-    let mut by_stem: HashMap<&str, usize> = HashMap::with_capacity(notes.len());
-    let mut by_alias: HashMap<String, usize> = HashMap::new();
-    let mut by_summary: HashMap<String, usize> = HashMap::with_capacity(notes.len());
-    for (index, note) in notes.iter().enumerate() {
-        by_path.entry(note.path()).or_insert(index);
-        by_stem.entry(md_stem(note.path())).or_insert(index);
-        for alias in note.aliases() {
-            by_alias.entry(alias.to_ascii_lowercase()).or_insert(index);
-        }
-        if let Some(summary) = note.summary() {
-            by_summary
-                .entry(summary.to_ascii_lowercase())
-                .or_insert(index);
-        }
-    }
-    let resolve = |target: &str| -> Option<usize> {
-        let target = target
-            .split(['|', '#'])
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .trim_start_matches("./");
-        if target.is_empty() {
-            return None;
-        }
-        let with_extension = if target.ends_with(".md") {
-            target.to_owned()
-        } else {
-            format!("{target}.md")
-        };
-        let exact = [by_path.get(target), by_path.get(with_extension.as_str())]
-            .into_iter()
-            .flatten()
-            .min()
-            .copied();
-        let lower = target.to_ascii_lowercase();
-        exact
-            .or_else(|| by_alias.get(&lower).copied())
-            .or_else(|| by_stem.get(md_stem(target)).copied())
-            .or_else(|| by_summary.get(&lower).copied())
-    };
+    let index = ResolveIndex::new(notes);
     let mut seen = HashSet::new();
     let mut edges = Vec::new();
     for (source, note) in notes.iter().enumerate() {
         for target in note.links() {
-            if let Some(target) = resolve(&target)
+            if let Some(target) = index.resolve(&target)
                 && seen.insert((source, target))
             {
                 edges.push((source, target));

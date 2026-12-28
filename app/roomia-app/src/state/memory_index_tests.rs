@@ -6,7 +6,7 @@ use roomia_core::vault::{note::Note, stale::Staleness};
 
 use super::{
     memory::{
-        MemoryNote, MemoryTab, Snapshot, backlinks, bulletin_entries, resolve_link, search,
+        MemoryNote, MemoryTab, Snapshot, backlinks, bulletin_entries, search,
         tests::synthetic_notes,
     },
     memory_index::{Backlinks, ResolveIndex},
@@ -21,7 +21,7 @@ fn note(path: &str, front: &str, body: &str) -> MemoryNote {
     }
 }
 
-/// Links of every kind `resolve_link` knows: path, with and without `.md`, `./`, `#heading`,
+/// Links of every kind the app resolves: path, with and without `.md`, `./`, `#heading`,
 /// `|alias`, alias, stem, summary (any case), a link to itself, a dead link, a twin path.
 fn tricky() -> Vec<MemoryNote> {
     vec![
@@ -79,17 +79,27 @@ fn old_rows(tab: &MemoryTab) -> Vec<note_tree::Row> {
 }
 
 #[test]
-fn resolve_index_equals_resolve_link_for_every_link_and_some_misses() {
-    let notes = tricky();
+fn links_resolve_by_path_then_title_then_alias_then_summary() {
+    let notes = vec![
+        note("archive/old/Chair.md", "", ""),
+        note("decisions/seat.md", "aliases: [Chair, Bench]", ""),
+        note("knowledge/Chair.md", "summary: Bench", ""),
+        note("concepts/Chair.md", "summary: Stool", ""),
+    ];
     let index = ResolveIndex::new(&notes);
-    let mut targets: Vec<String> = notes.iter().flat_map(|n| n.note.links()).collect();
-    targets.extend(["", "files/b", "BEE", "zed", "x/y/z", "c", "C.md", "dup"].map(String::from));
-    for target in &targets {
-        assert_eq!(
-            index.resolve(target),
-            resolve_link(&notes, target),
-            "{target:?}"
-        );
+    for (link, wanted) in [
+        // Title beats alias; the shallowest, then alphabetically first, title wins.
+        ("chair", Some(3)),
+        ("knowledge/Chair", Some(2)),
+        ("./knowledge/chair.md#Limits|here", Some(2)),
+        ("knowledge/Chair\\|seat", Some(2)),
+        // A path never opens a note in another folder.
+        ("files/Chair", None),
+        ("bench", Some(1)),
+        ("stool", Some(3)),
+        ("", None),
+    ] {
+        assert_eq!(index.resolve(link), wanted, "{link:?}");
     }
 }
 

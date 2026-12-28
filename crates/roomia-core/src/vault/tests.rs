@@ -1670,6 +1670,26 @@ fn lint_resolves_aliases_case_insensitively() {
 }
 
 #[test]
+fn lint_prefers_titles_and_keeps_paths_in_their_folder() {
+    let fixture = Fixture::plain();
+    fixture.write_note(
+        "index.md",
+        "# Vault\n\n[[Chair]] [[knowledge/Chair\\|seat]] [[files/Chair]]\n",
+    );
+    fixture.write_note("archive.md", "---\naliases: [Chair]\n---\nNothing.\n");
+    fixture.write_note("concepts/Chair.md", "Nothing.\n");
+    fixture.write_note("knowledge/Chair.md", "Nothing.\n");
+    let report = fixture.vault.lint().expect("lint");
+    assert_eq!(
+        report.broken_links,
+        [("index.md".to_owned(), "files/Chair".to_owned())]
+    );
+    assert!(!report.uncited.contains(&"concepts/Chair.md".to_owned()));
+    assert!(!report.uncited.contains(&"knowledge/Chair.md".to_owned()));
+    assert!(report.uncited.contains(&"archive.md".to_owned()));
+}
+
+#[test]
 fn lint_ignores_links_in_code_and_frontmatter() {
     let fixture = Fixture::plain();
     fixture.write_note("index.md", "# Vault\n\n[[knowledge/a]]\n");
