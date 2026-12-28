@@ -1142,15 +1142,33 @@ pub(crate) fn run_with_progress(
     finished: impl Fn(&TestCmd),
     waiting: impl Fn(&str),
 ) -> TestOutcome {
-    // Remove any waiting mark left before the run (e.g. by `hold_gate_slot`) even when the run
-    // returns early because it was cancelled before `admission::acquire` ran.
+    // Remove any waiting mark left before the run (e.g. by a slot or memory wait) even when
+    // the run returns early because it was cancelled before `admission::acquire` ran.
     let _waiting = opts.admission.as_ref().and_then(admission::waiting_guard);
+    let _queued = opts.admission.as_ref().and_then(admission::queued_guard);
     if cmds.is_empty() {
         return TestOutcome::unverified("no test command configured or detected");
     }
 
     // One place in the admission queue for the whole run, not one per command.
     let arrived = admission::arrival_now();
+    // One slot for the whole run too: the parallel-gate cap counts gates, and taking it under
+    // the ledger lock keeps two gates from passing the count before either registers (#268).
+    let _slot = match &opts.admission {
+        Some(gate) => match admission::acquire_slot(
+            gate,
+            arrived,
+            &waiting,
+            &cancelled,
+            (admission::MIN_BACKOFF, admission::MAX_BACKOFF),
+        ) {
+            admission::Admission::Admitted(slot) => slot,
+            admission::Admission::Cancelled => {
+                return TestOutcome::unverified("cancelled before the gate took its slot");
+            }
+        },
+        None => None,
+    };
     let commands: Vec<TestCommandOutcome> = cmds
         .iter()
         .take_while(|_| !cancelled())
@@ -1175,7 +1193,7 @@ pub(crate) fn run_with_progress(
             // Counted as the command starts; a gate already running keeps what it started with.
             let share = opts.admission.as_ref().and_then(|gate| {
                 let cores = std::thread::available_parallelism().ok()?;
-                core_share(cores.get(), admission::admitted_gates(gate))
+                core_share(cores.get(), admission::held_gate_slots(gate))
             });
             let opts = RunOpts {
                 gate_test_threads: opts.gate_test_threads.or(share),
@@ -2360,6 +2378,42 @@ mod tests {
         Ok(())
     }
 
+    /// The gate takes one slot for the whole run: it is held when every command starts and
+    /// freed when the run ends, so several commands cannot deadlock on their own slot and the
+    /// cap counts the gate once, not once per command (issue 268).
+    #[test]
+    fn a_gate_holds_one_slot_for_all_its_commands() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = tempfile::tempdir()?;
+        let mut options = gate_in(room.path());
+        options.admission.as_mut().unwrap().max_parallel = 1;
+        let slot = options
+            .admission
+            .as_ref()
+            .unwrap()
+            .dir
+            .join(format!("{}.slot", std::process::id()));
+        let held_at_start = std::cell::Cell::new(0);
+        let outcome = run_with_progress(
+            dir.path(),
+            &[cmd("", "true"), cmd("", "true")],
+            &options,
+            None,
+            || false,
+            |_| {
+                if slot.exists() {
+                    held_at_start.set(held_at_start.get() + 1);
+                }
+            },
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(held_at_start.get(), 2);
+        assert!(!slot.exists());
+        Ok(())
+    }
+
     #[test]
     fn a_cancel_between_commands_is_unverified() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2757,9 +2811,10 @@ mod tests {
             max_cpu_pressure: f64::INFINITY,
             max_mem_pressure: f64::INFINITY,
         };
-        // The ledger entry of another live gate.
+        // The slot and ledger entry of another live gate.
         fs::create_dir_all(&gate.dir)?;
         let mut other = Command::new("sleep").arg("30").spawn()?;
+        fs::write(gate.dir.join(format!("{}.slot", other.id())), "0 0\n")?;
         fs::write(gate.dir.join(other.id().to_string()), "1 0\n")?;
 
         let script =

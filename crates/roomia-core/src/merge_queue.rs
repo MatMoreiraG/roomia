@@ -76,22 +76,16 @@ const MEM_HOLD_MAX: Duration = Duration::from_secs(10 * 60);
 const MAX_RECOVERIES: u32 = 1;
 
 /// Whether a gate about to start waits in the queue (issue 245): free memory is known and under
-/// `floor`, another gate runs and the wait so far is under `max_wait`. The only running gate is
-/// never held, and an unknown amount of memory never holds.
+/// `floor`, another gate holds a slot and the wait so far is under `max_wait`. The only running
+/// gate is never held, and an unknown amount of memory never holds.
 fn hold_gate(
     free: Option<u64>,
     floor: u64,
-    running_gates: usize,
+    held_slots: usize,
     waited: Duration,
     max_wait: Duration,
 ) -> bool {
-    free.is_some_and(|free| free < floor) && running_gates > 0 && waited < max_wait
-}
-
-/// Whether a gate about to start waits for a slot: `running_gates` already reach `max_parallel`.
-/// With none running the gate starts, whatever the cap.
-fn hold_gate_slot(running_gates: usize, max_parallel: usize) -> bool {
-    running_gates > 0 && running_gates >= max_parallel
+    free.is_some_and(|free| free < floor) && held_slots > 0 && waited < max_wait
 }
 
 /// The blocked reason of a gate that was killed by SIGKILL or timed out while free memory was
@@ -2160,7 +2154,7 @@ impl Step<'_> {
         }
         let admission = policy.admission.gate(self.room.path());
         if let Some(gate) = &admission {
-            self.hold_gate_slot(gate, policy.merge.max_parallel_gates);
+            self.hold_gate_for_memory(gate);
         }
         let opts = RunOpts {
             timeout: policy.merge.test_timeout,
@@ -2213,31 +2207,25 @@ impl Step<'_> {
         })
     }
 
-    /// Holds this gate while `max_parallel` gates already run, without a time limit, and while
-    /// free memory is under [`test_runner::GATE_MEM_FLOOR`] and another gate runs (issue 245),
-    /// for at most [`MEM_HOLD_MAX`] of memory waiting (the slot wait does not count); then it starts anyway.
-    fn hold_gate_slot(&self, gate: &admission::Gate, max_parallel: usize) {
+    /// Holds this gate while free memory is under [`test_runner::GATE_MEM_FLOOR`] and another
+    /// gate holds a slot (issue 245), for at most [`MEM_HOLD_MAX`] of memory waiting; then it
+    /// starts anyway. The parallel cap is not polled here: `admission::acquire_slot` takes the
+    /// slot under the ledger lock when the run starts, so gates cannot pass the count before
+    /// any of them registers (issue 268).
+    fn hold_gate_for_memory(&self, gate: &admission::Gate) {
         let mut mem_waited = Duration::ZERO;
-        let mut noted_slot = false;
-        let mut noted_mem = false;
+        let mut noted = false;
         while !self.stopped() {
-            let running = admission::running_gates(gate);
-            if hold_gate_slot(running, max_parallel) {
-                if !noted_slot {
-                    noted_slot = true;
-                    self.line(format!("holding the gate: {running} gates already run"));
-                }
-                self.phase("waiting for a gate slot");
-            } else if hold_gate(
+            if hold_gate(
                 roomia_platform::memory::available(),
                 test_runner::GATE_MEM_FLOOR,
-                running,
+                admission::gate_slots(gate),
                 mem_waited,
                 MEM_HOLD_MAX,
             ) {
                 mem_waited += MEM_HOLD_SLEEP;
-                if !noted_mem {
-                    noted_mem = true;
+                if !noted {
+                    noted = true;
                     self.line("holding the gate: low free memory while another gate runs");
                 }
                 self.phase("waiting for memory");
@@ -4732,16 +4720,6 @@ mod tests {
         assert!(hold_gate(Some(0), FLOOR, 1, max - SEC, max));
         assert!(!hold_gate(Some(0), FLOOR, 1, max, max));
         assert!(!hold_gate(Some(0), FLOOR, 1, max + SEC, max));
-    }
-
-    #[test]
-    fn a_gate_waits_for_a_slot_only_at_the_cap() {
-        assert!(!hold_gate_slot(0, 2));
-        assert!(!hold_gate_slot(1, 2));
-        assert!(hold_gate_slot(2, 2));
-        assert!(hold_gate_slot(3, 2));
-        assert!(!hold_gate_slot(0, 1));
-        assert!(hold_gate_slot(1, 1));
     }
 
     fn run_of(killed: bool, timed_out: bool, low_memory: bool) -> TestOutcome {

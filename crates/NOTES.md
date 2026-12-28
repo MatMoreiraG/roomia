@@ -642,7 +642,7 @@ At most eight jobs of a room are unfinished at once (`MAX_UNFINISHED` in `jobs.r
 
 `[merge] batch` (`crates/roomia-core/src/call_policy.rs`, default `false`) lets queued jobs share a test run and land as one merge commit, see Batches below. With it off every job is tested and lands alone. It is read when a job gets the turn, so a change counts from the next one. A batch that a dead process left behind is recovered in both cases.
 
-`[merge] max_parallel_gates` (`crates/roomia-core/src/call_policy.rs`, `crates/roomia-core/src/merge_queue.rs`) limits how many test gates run at once, counting the integration checkout. It defaults to 2 and refuses 0 (must be at least 1); when that many gates are already running, `hold_gate_slot` waits in phase `waiting for a gate slot`. `[merge] gate_test_threads` (`crates/roomia-core/src/test_runner.rs`) is an optional integer (at least 1, unset by default); when set, gate check commands receive `RUST_TEST_THREADS=N` and `CARGO_BUILD_JOBS=N` unless the command environment already sets them.
+`[merge] max_parallel_gates` (`crates/roomia-core/src/call_policy.rs`, `crates/roomia-core/src/admission.rs`) limits how many test gates run at once, counting the integration checkout. It defaults to 2 and refuses 0 (must be at least 1); a gate takes its slot under the ledger lock (`admission::acquire_slot`, one `<pid>.slot` per gate for the whole run) and waits in phase `waiting for a gate slot` when the cap is reached. `[merge] gate_test_threads` (`crates/roomia-core/src/test_runner.rs`) is an optional integer (at least 1, unset by default); when set, gate check commands receive `RUST_TEST_THREADS=N` and `CARGO_BUILD_JOBS=N` unless the command environment already sets them.
 
 Set `worktrees = false` under `[workspace]` in `room.toml` to turn this off for a room; writing
 jobs then share the workspace under the locks below, as before. MCP `call_agent {worktree}` and
@@ -1678,13 +1678,16 @@ the test fixtures pass the variable through their cleared environment.
   unless no job runs. A gate command killed by SIGKILL reads `oom:` in the merge reason, not
   "a test command failed".
 - `[merge] max_parallel_gates = 2` (at least 1; 0 is refused) caps gates running at once, counting the
-  integration checkout. A gate at the cap waits ("waiting for a gate slot") with no time limit; the
-  `MEM_HOLD_MAX` bound applies to the memory wait only. With no gate running it always starts.
+  integration checkout. A gate takes its slot atomically under the ledger lock (`<pid>.slot`,
+  `admission::acquire_slot`) and keeps it for its whole run, so the cap counts gates, not
+  commands (issue 268); at the cap it waits ("waiting for a gate slot") with no time limit, and a
+  dead holder's slot is freed by the ledger's pid checks. The `MEM_HOLD_MAX` bound applies to the
+  memory wait only. With no gate running it always starts.
 - A waiting merge gate goes before `roomia check` runs (#342, `admission.rs`). While it holds or is
-  refused it keeps `<room>/admission/<pid>.waiting`, and a `roomia check` command (`Gate::yields`)
-  starts only if both still fit in slots and memory; during `hold_gate_slot` the cost is unknown,
-  so none starts. Running commands go on. A mark of a dead process, or one not rewritten for 60 s,
-  is ignored and deleted.
+  refused it keeps `<room>/admission/<pid>.waiting`, and a `roomia check` gate (`Gate::yields`)
+  takes a slot only while the gates ahead of it still fit in slots; during the slot wait the
+  cost is unknown, so its commands check memory as before. Running commands go on. A mark of a
+  dead process, or one not rewritten for 60 s, is ignored and deleted.
 - `[merge] gate_test_threads` (optional integer, at least 1, unset by default) sets
   `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` on each gate check command unless the command
   environment already sets them.
