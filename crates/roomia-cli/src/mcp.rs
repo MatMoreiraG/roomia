@@ -369,7 +369,9 @@ fn dispatch(
     let mut delivered: Vec<String> = Vec::new();
     // The last event seq an inbox reply carries; the cursor moves there once it is written.
     let mut inbox_through = None;
-    let tool_reply = (method == "tools/call").then(|| call_tool(room, params, connection, write));
+    // Provisional-result mail this reply carries; marked read only once the write succeeds.
+    let mut unread_mail = None;
+    let tool_reply = (method == "tools/call").then(|| gated_call(room, params, connection, write));
     let _replies = lock(&connection.replies);
     let result = match method {
         "initialize" => {
@@ -400,7 +402,8 @@ fn dispatch(
             Err(message) => return write(Some(rpc_error(id, -32602, &message))),
         },
         "tools/call" => {
-            let mut reply = tool_reply.expect("tool ran before locking replies");
+            let (mut reply, mail) = tool_reply.expect("tool ran before locking replies");
+            unread_mail = mail;
             if params["name"] == "job_result" {
                 delivered = match &reply {
                     // Not the result: marking it read could swallow the landing notice.
@@ -442,7 +445,13 @@ fn dispatch(
             } else {
                 connection.reminder(room)
             };
-            let (text, is_error) = reply_text(
+            // Like the posture line: a field on an object, else at the end of the text.
+            let mut mail_text = unread_mail.as_ref().map(|mail| mail.text.as_str());
+            if let (Some(text), Ok(Value::Object(object))) = (mail_text, &mut reply) {
+                object.insert("unread_mail".into(), text.into());
+                mail_text = None;
+            }
+            let (mut text, is_error) = reply_text(
                 reply,
                 reminder,
                 (!is_inbox)
@@ -450,6 +459,10 @@ fn dispatch(
                     .flatten(),
                 lesson_log::notices(room.path()),
             );
+            if let Some(mail) = mail_text {
+                text.push_str("\n\n");
+                text.push_str(mail);
+            }
             // Text and result are moved in, as `json!` would copy them: a review diff is large.
             let mut result =
                 json!({"content": [{"type": "text", "text": null}], "isError": is_error});
@@ -467,6 +480,9 @@ fn dispatch(
         }
         if let Some(seq) = inbox_through {
             let _ = events::advance(room.path(), seq);
+        }
+        if let Some(mail) = &unread_mail {
+            let _ = leader_mail::mark_read(room.path(), mail);
         }
     }
 }
@@ -1191,7 +1207,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "readmail",
-            "Leader only. Read your unread mail: the job, spend and other notices roomia put in your mailbox, in order, then they count as read. Replies `no mail` when there is none. Run it when a notice says `mail N`. While mail is unread, every other tool except job_cancel returns the mail first instead of running.",
+            "Leader only. Read your unread mail: the job, spend and other notices roomia put in your mailbox, in order, then they count as read. Replies `no mail` when there is none. Run it when a notice says `mail N`. While mail is unread, every other tool except job_cancel returns the mail first instead of running; mail that only holds provisional results comes with the reply of a call that does run.",
             json!({}),
             &[],
         ),
@@ -1390,6 +1406,41 @@ impl<W: Fn(Option<Value>)> ToolContext<'_, W> {
     }
 }
 
+/// Runs a tool call under the leader's mail rule. While the leader's mailbox holds unread mail,
+/// every tool but readmail and job_cancel returns the mail instead of running; returning it
+/// counts as reading it. Mail that only says provisional results are ready is informational: the
+/// call runs, and the mail comes back beside its reply, for the caller to mark read once that
+/// reply is written. Called agents (ROOMIA_ROLE set, as human_command checks) are not the leader
+/// and are not blocked.
+fn gated_call(
+    room: &Room,
+    params: &Value,
+    connection: &Connection,
+    write: &impl Fn(Option<Value>),
+) -> (Result<Value>, Option<leader_mail::Provisional>) {
+    let run = || call_tool(room, params, connection, write);
+    // A malformed call is left to `call_tool` to refuse, with the mail untouched.
+    let gated = params["name"].as_str().filter(|name| {
+        !matches!(*name, "readmail" | "job_cancel")
+            && params.get("arguments").is_none_or(Value::is_object)
+            && env::var_os("ROOMIA_ROLE").is_none()
+            && env::var("ROOMIA_MAIL_GATE").as_deref() != Ok("off")
+    });
+    let Some(name) = gated.filter(|_| leader_mail::has_unread(room.path())) else {
+        return (run(), None);
+    };
+    if let Ok(Some(mail)) = leader_mail::peek_provisional(room.path()) {
+        return (run(), Some(mail));
+    }
+    let refusal = leader_mail::read_text(room.path()).map(|mail| {
+        Value::String(format!(
+            "Your call to {name} was not run because you had unread mail. \
+             Read it above, then call again.\n{mail}"
+        ))
+    });
+    (refusal, None)
+}
+
 fn call_tool(
     room: &Room,
     params: &Value,
@@ -1406,21 +1457,6 @@ fn call_tool(
         connection,
         write,
     };
-
-    // While the leader's mailbox holds unread mail, every tool but readmail and job_cancel
-    // returns the mail instead of running; returning it counts as reading it. Called agents
-    // (ROOMIA_ROLE set, as human_command checks) are not the leader and are not blocked.
-    if !matches!(name, "readmail" | "job_cancel")
-        && env::var_os("ROOMIA_ROLE").is_none()
-        && env::var("ROOMIA_MAIL_GATE").as_deref() != Ok("off")
-        && leader_mail::gates_calls(room.path())
-    {
-        let mail = leader_mail::read_text(room.path())?;
-        return Ok(Value::String(format!(
-            "Your call to {name} was not run because you had unread mail. \
-             Read it above, then call again.\n{mail}"
-        )));
-    }
 
     if name == "job_continue" {
         // One door (C11): continuing is a call_agent call with `continue` set to the job.
@@ -2801,6 +2837,58 @@ mod tests {
                 );
                 assert!(text.contains("a job finished"), "{text}");
                 assert_eq!(mailbox.mark().unwrap(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn provisional_mail_is_read_only_after_the_reply_carrying_it_is_written() {
+        crate::with_test_home(
+            "mcp::tests::provisional_mail_is_read_only_after_the_reply_carrying_it_is_written",
+            |home| {
+                use roomia_core::mailbox::Envelope;
+                let room = Room::init(home.join("room")).unwrap();
+                let mailbox = leader_mail::open(room.path()).unwrap();
+                let mut mail = Envelope::new("1 provisional result");
+                mail.provisional.push("j1 provisional: add docs".into());
+                assert_eq!(mailbox.deliver(mail).unwrap(), 1);
+
+                // One call that works and one that fails.
+                for (name, arguments, fails) in [
+                    ("job_status", json!({}), false),
+                    ("job_result", json!({"id": "id none"}), true),
+                ] {
+                    let request = json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments},
+                    });
+                    let reply = std::cell::RefCell::new(Value::Null);
+                    dispatch(&room, request, &Connection::default(), &|written| {
+                        *reply.borrow_mut() = written.unwrap();
+                        false
+                    });
+                    let reply = reply.into_inner();
+                    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+                    assert_eq!(reply["result"]["isError"], fails, "{text}");
+                    assert!(text.contains("j1 provisional: add docs"), "{text}");
+                    assert!(!text.contains("was not run"), "{text}");
+                    assert_eq!(mailbox.mark().unwrap(), 0);
+                }
+
+                // Mail that arrives while the reply is being written is not in it: it stays
+                // unread.
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "job_status", "arguments": {}},
+                });
+                dispatch(&room, request, &Connection::default(), &|_| {
+                    mailbox.deliver(Envelope::new("a job finished")).unwrap();
+                    true
+                });
+                assert_eq!(mailbox.mark().unwrap(), 1);
+                let rest = leader_mail::read_text(room.path()).unwrap();
+                assert!(rest.contains("a job finished"), "{rest}");
+                assert!(!rest.contains("j1 provisional"), "{rest}");
             },
         );
     }
