@@ -5939,6 +5939,7 @@ mod tests {
         // The runner dies: past the start grace the entry reads dead for recovery.
         drop(runner);
         let path = jobs::handoff_lock_path(&jobs_dir, "held", entry.pid);
+        jobs::wait_until_unlocked(&path)?;
         fs::OpenOptions::new()
             .write(true)
             .open(&path)?

@@ -9668,6 +9668,24 @@ pub(crate) fn hold_handoff_lock(jobs_dir: &Path, id: &str, pid: u32) -> Result<F
     }
 }
 
+/// Waits until no open file description holds the runner lock at `path`. A process that a
+/// concurrent test spawns while the lock is held inherits the descriptor (fork copies the fd
+/// table) and keeps the lock until it execs or closes it, so the lock can outlive the `File`
+/// for a moment.
+#[cfg(test)]
+pub(crate) fn wait_until_unlocked(path: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runner_lock_held(&File::open(path)?) {
+        ensure!(
+            Instant::now() < deadline,
+            "{} is still locked",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 /// Whether a runner lock file is held, or young enough to belong to a runner still starting.
 fn runner_file_alive(file: &File) -> bool {
     runner_lock_held(file)
@@ -12659,22 +12677,6 @@ mod tests {
         jobs.save(&job)
     }
 
-    /// Waits until no open file description holds the runner lock at `path`. A process that a
-    /// concurrent test spawns while the lock is held inherits the descriptor (fork copies the fd
-    /// table) and keeps the lock until it execs, so the lock can outlive the `File` for a moment.
-    fn wait_until_unlocked(path: &Path) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while runner_lock_held(&File::open(path)?) {
-            ensure!(
-                Instant::now() < deadline,
-                "{} is still locked",
-                path.display()
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        Ok(())
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn a_liveness_probe_cannot_exclude_the_starting_runner() -> Result<()> {
@@ -12780,6 +12782,7 @@ mod tests {
             ("appr", merge_pid, MERGE_INTERRUPTED_ERROR),
         ] {
             let path = handoff_lock_path(&jobs.0, id, pid);
+            wait_until_unlocked(&path)?;
             File::options()
                 .write(true)
                 .open(&path)?
