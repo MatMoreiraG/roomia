@@ -5,6 +5,7 @@ pub mod card_settlement;
 pub mod catalog;
 mod collect;
 pub mod office_archive;
+pub mod payable_mailbox;
 pub mod quotation_workbook;
 mod records;
 mod sandbox;
