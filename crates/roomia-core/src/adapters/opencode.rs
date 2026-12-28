@@ -617,6 +617,29 @@ fn listed(models: &Models) -> Vec<ListedModel> {
         .collect()
 }
 
+/// The enabled `provider/model` ids from the cached catalog on disk, or `None` when none is
+/// cached. Reads disk only; never runs the CLI.
+pub fn cached_models(config: &Config) -> Option<Vec<String>> {
+    cached_models_at(&catalog_path(config))
+}
+
+pub(crate) fn cached_models_at(path: &Path) -> Option<Vec<String>> {
+    let catalog = read_catalog_file(path);
+    if !catalog.models.is_empty() {
+        return Some(catalog.models);
+    }
+    let picker = catalog.picker.current()?;
+    // Guard against `Catalog::choices` falling back to the static table when every entry is hidden:
+    // only ids reported by `picker` itself (and not disabled) belong to the cached catalog.
+    let ids: Vec<String> = picker
+        .choices("opencode", "")
+        .into_iter()
+        .map(|choice| choice.id)
+        .filter(|id| !catalog.disabled.contains(id) && picker.reported_efforts(id).is_some())
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
 /// The `provider/model` ids `opencode models` prints (it reads its own catalog and makes no model
 /// call), cached in `$XDG_CACHE_HOME/roomia` for a day. `None` when the CLI never gave a list
 /// (not installed, failed).
@@ -1467,6 +1490,45 @@ mod tests {
         for model in ["paid/big", "paid/half", "paid/unpriced", "local/local"] {
             assert_eq!(models.class(&overrides, model), ProviderClass::Paid);
         }
+    }
+
+    #[test]
+    fn cached_models_reads_enabled_models_from_disk_without_running_cli() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(MODELS_FILE);
+        assert_eq!(cached_models_at(&path), None);
+
+        let now = Utc::now();
+        let api = parse_api(API_SAMPLE).unwrap();
+        let mut full = Models::default();
+        full.set_costs(api.costs.unwrap(), now);
+        full.picker = CatalogCache::fetched(now, api.picker.unwrap());
+        fs::write(&path, serde_json::to_vec(&full)?)?;
+        let listed = cached_models_at(&path).unwrap();
+        assert_eq!(listed, full.models);
+        assert!(!listed.iter().any(|id| id == "paid/off"));
+
+        // A cache with only picker entries still yields its enabled ids.
+        let picker_only = Models {
+            picker: full.picker,
+            ..Models::default()
+        };
+        fs::write(&path, serde_json::to_vec(&picker_only)?)?;
+        let from_picker = cached_models_at(&path).unwrap();
+        assert_eq!(from_picker, full.models);
+        assert!(!from_picker.iter().any(|id| id == "paid/off"));
+
+        // A picker whose entries are all hidden never falls back to the static free list.
+        let hidden =
+            parse_api_models(r#"{"data":[{"providerID":"paid","modelID":"off","enabled":false}]}"#)
+                .unwrap();
+        let all_hidden = Models {
+            picker: CatalogCache::fetched(now, hidden),
+            ..Models::default()
+        };
+        fs::write(&path, serde_json::to_vec(&all_hidden)?)?;
+        assert_eq!(cached_models_at(&path), None);
+        Ok(())
     }
 
     #[test]

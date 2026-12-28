@@ -15,8 +15,29 @@ pub mod text {
         t("settings.budgets.cap", "Cap")
     }
 
+    pub fn cap_help() -> &'static str {
+        t(
+            "settings.budgets.cap_help",
+            "Stop delegated calls at this usage percentage (1–100). No approval passes it.",
+        )
+    }
+
     pub fn ask_label() -> &'static str {
         t("settings.budgets.ask", "Ask at")
+    }
+
+    pub fn ask_help() -> &'static str {
+        t(
+            "settings.budgets.ask_help",
+            "Ask for approval before starting a call once usage reaches this percentage (below the cap).",
+        )
+    }
+
+    pub fn empty_help() -> &'static str {
+        t(
+            "settings.budgets.empty_help",
+            "Leave empty for no budget limit.",
+        )
     }
 
     pub fn save() -> &'static str {
@@ -201,6 +222,12 @@ pub struct BudgetRow {
 }
 
 impl BudgetRow {
+    /// Whether this window has an active limit or non-default provenance worth displaying under
+    /// the inputs. A plain unset window with no budget needs no repeated default line.
+    pub fn has_status_line(&self) -> bool {
+        self.effective.is_some() || self.provenance != Provenance::BuiltInDefault
+    }
+
     /// Resolves one row the way `Budgets::limit` and `Settings::account_limits` do: an unexpired
     /// override of a trusted room replaces the cap (the ask stays only below it), then a lower
     /// `routing.toml` cap wins and removes an ask that is not below it.
@@ -433,7 +460,25 @@ mod tests {
         let row = row(&BudgetInputs::default());
         assert_eq!(row.provenance, Provenance::BuiltInDefault);
         assert_eq!(row.effective, None);
+        assert!(!row.has_status_line());
         assert!(row.explanation.contains("not limited"));
+    }
+
+    #[test]
+    fn status_line_shows_when_budget_or_ignored_override_exists() {
+        let configured = row(&BudgetInputs {
+            general_cap: Some(80),
+            trusted: true,
+            ..BudgetInputs::default()
+        });
+        assert!(configured.has_status_line());
+        let ignored = row(&BudgetInputs {
+            room: room(50, None),
+            trusted: false,
+            ..BudgetInputs::default()
+        });
+        assert_eq!(ignored.effective, None);
+        assert!(ignored.has_status_line());
     }
 
     #[test]

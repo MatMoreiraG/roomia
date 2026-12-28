@@ -1621,3 +1621,43 @@ fn auto_batches_respect_parallel_chairs_and_tokens() {
     assert_eq!(free(5, 5, 250), 2);
     assert_eq!(free(5, 0, 1_000), 0);
 }
+
+#[test]
+fn review_models_uses_cached_opencode_catalog_unless_routing_lists_models() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = crate::room::Room::init(dir.path().join("room"))?;
+    let cache = dir.path().join("opencode-models.json");
+    let config = crate::adapter::Config {
+        home: dir.path().to_owned(),
+        ..crate::adapter::Config::default()
+    };
+
+    let settings = crate::route::Settings::load(room.path())?;
+    let opencode = crate::instances::Instance::resolve(&room, &settings, "opencode")?;
+
+    // Missing cache returns empty without running the CLI.
+    assert!(review_models_with(&opencode, &settings, &config, Some(&cache)).is_empty());
+
+    // Cached catalog fills ReviewAgent.models when routing.toml has no models list.
+    fs::write(
+        &cache,
+        r#"{"models":["cheapllm/deepseek-v4","opencode/big-pickle"],"disabled":["paid/off"]}"#,
+    )?;
+    assert_eq!(
+        review_models_with(&opencode, &settings, &config, Some(&cache)),
+        ["cheapllm/deepseek-v4", "opencode/big-pickle"]
+    );
+
+    // An explicit routing.toml models list overrides the cached catalog.
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nmodels = [\"opencode/only\"]\n",
+    )?;
+    let restricted = crate::route::Settings::load(room.path())?;
+    let opencode = crate::instances::Instance::resolve(&room, &restricted, "opencode")?;
+    assert_eq!(
+        review_models_with(&opencode, &restricted, &config, Some(&cache)),
+        ["opencode/only"]
+    );
+    Ok(())
+}
