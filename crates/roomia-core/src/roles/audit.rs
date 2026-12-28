@@ -1522,7 +1522,7 @@ mod tests {
         let _state = state::test_state::StateHome::set(state.path().join("state"));
         let (dir, _) = repository()?;
         let room = Room::init_with_workspace(dir.path().join(".roomia"), Some(dir.path()))?;
-        git(dir.path(), &["add", ".roomia/room.toml"])?;
+        git(dir.path(), &["add", "-f", "--", ".roomia/room.toml"])?;
         git(dir.path(), &["commit", "-qm", "track room.toml"])?;
         let junior = role(&room, 1)?;
         let config = room.path().join("room.toml");
@@ -1556,7 +1556,7 @@ mod tests {
         // Staging the file in Git's index invalidates the exemption.
         let before = Audit::capture(&junior)?;
         atomic_write(&config, b"# roomia wrote\n")?;
-        git(dir.path(), &["add", "--", ".roomia/room.toml"])?;
+        git(dir.path(), &["add", "-f", "--", ".roomia/room.toml"])?;
         let after = Audit::capture(&junior)?;
         let blamed = before
             .violation(&after, &junior, &blame_report())
