@@ -345,6 +345,12 @@ mod words {
     pub fn fact_leader_week() -> &'static str {
         t("center.fact_leader_week", "Active 7 days")
     }
+    pub fn fact_leader_tokens() -> &'static str {
+        t("center.fact_leader_tokens", "Leader tokens")
+    }
+    pub fn claude_code_only() -> &'static str {
+        t("center.claude_code_only", "Claude Code only")
+    }
     pub fn leader_tokens(input: &str, cached: &str, output: &str) -> String {
         t(
             "center.leader_tokens",
@@ -2665,6 +2671,11 @@ impl RoomiaApp {
                 )
             };
             [
+                // Only the Claude Code status line records them; another CLI may be leading.
+                (
+                    words::fact_leader_tokens(),
+                    words::claude_code_only().to_owned(),
+                ),
                 (words::fact_leader_session(), value(usage.session)),
                 (
                     roomia_i18n::t("center.fact_leader_quota", "Session quota use"),
