@@ -270,6 +270,16 @@ impl ReportForm {
             }
         }
     }
+
+    /// The one line that picks the report form when the role instructions already describe the
+    /// shapes (#384): the prompt keeps only what changes per job.
+    pub fn selector(self, reply_lines: usize) -> String {
+        match self {
+            Self::Short => "Report form: short.".to_owned(),
+            Self::Long if reply_lines == 0 => "Report form: long.".to_owned(),
+            Self::Long => format!("Report form: long, at most {} lines.", reply_lines + 3),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

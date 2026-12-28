@@ -59,7 +59,7 @@ const SHARED_FILES: [(&str, &str); 2] = [
 ];
 
 /// The built-in instructions of the worker folder `name`: one per role, and `default`.
-fn built_in(name: &str) -> Option<&'static str> {
+pub(crate) fn built_in(name: &str) -> Option<&'static str> {
     if name == DEFAULT {
         // Never change this text: `Places::own_default` compares folders of older versions with it.
         return Some(include_str!("worker_folders/instructions.md"));
@@ -806,6 +806,17 @@ pub(crate) fn prompt_text(adapter: &str, config: &Config) -> Result<Option<Strin
     Ok((!text.is_empty()).then(|| format!("Instructions for your role:\n\n{text}")))
 }
 
+/// The role whose built-in instructions the call's instructions file holds, ignoring surrounding
+/// whitespace. `None` for a custom, missing, empty or `default` file: its text does not carry the
+/// fixed parts of the prompt, so they stay there (#384).
+pub(crate) fn builtin_role(worker: Option<&WorkerCall>) -> Option<Role> {
+    let text = read_text(worker?.instructions.as_ref()?).ok()??;
+    let text = text.trim();
+    Role::ALL
+        .into_iter()
+        .find(|role| built_in(role.name()).is_some_and(|built| built.trim() == text))
+}
+
 /// Codex follows the global instructions and command rules it finds in its home folder, whatever
 /// the options say. The sandbox binds them read-only, which needs them to exist, so that one
 /// call cannot leave some for the next. Existing ones are never changed.
@@ -1325,6 +1336,38 @@ mod tests {
         assert_eq!(prompt_text("agy", &config)?, None);
         config.worker = None;
         assert_eq!(prompt_text("agy", &config)?, None);
+        Ok(())
+    }
+
+    /// #384: the prompt drops its fixed parts only for the built-in role texts; a custom,
+    /// missing, empty or `default` file keeps them.
+    #[test]
+    fn builtin_role_matches_only_built_in_role_texts() -> Result<()> {
+        let dir = folder(&[
+            ("junior.md", built_in("junior").unwrap()),
+            ("edited.md", "Be brief."),
+            ("default.md", built_in(DEFAULT).unwrap()),
+        ])?;
+        let worker = |name: &str| WorkerCall {
+            instructions: Some(dir.path().join(name)),
+            ..WorkerCall::default()
+        };
+        assert_eq!(
+            builtin_role(Some(&worker("junior.md"))),
+            Some(Role::Contributor)
+        );
+        assert_eq!(builtin_role(Some(&worker("edited.md"))), None);
+        assert_eq!(builtin_role(Some(&worker("default.md"))), None);
+        assert_eq!(builtin_role(None), None);
+        // Surrounding whitespace does not make a built-in text custom.
+        fs::write(
+            dir.path().join("junior.md"),
+            format!("{}\n", built_in("junior").unwrap()),
+        )?;
+        assert_eq!(
+            builtin_role(Some(&worker("junior.md"))),
+            Some(Role::Contributor)
+        );
         Ok(())
     }
 
