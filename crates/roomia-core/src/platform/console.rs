@@ -62,7 +62,9 @@ pub(crate) fn verify_chain(
     shell: (u32, u64),
     inspect: impl Fn(u32) -> std::io::Result<Process>,
 ) -> Result<()> {
-    const OUTSIDE: &str = "requires a user terminal outside agent and script sessions";
+    const OUTSIDE: &str = "requires a user terminal outside agent and script sessions: open a \
+         terminal window yourself (not one started by an AI agent or a script) and run the same \
+         command there";
 
     let mut child = inspect(own).context("checking terminal ancestry")?;
     ensure!(!has_agent_variables(&child), OUTSIDE);
