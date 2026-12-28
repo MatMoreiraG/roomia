@@ -535,51 +535,6 @@ pub fn setup(
     Ok(name)
 }
 
-// The CLI runs writes only from the user's own terminal, which a test process lacks, so the
-// writes are tested here and the refusal in `tests/profiles.rs`.
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn room_set_writes_what_room_get_reads_and_refuses_what_the_readers_refuse() -> Result<()> {
-        let (_state_dir, _state) = crate::temp_state();
-        let dir = tempfile::tempdir()?;
-        let room = Room::init(dir.path().join("room"))?;
-        for (key, value) in [
-            ("room.chairs", "7"),
-            ("vault.wiki", "false"),
-            ("vault.wiki_agent", "codex"),
-            ("routing.codex.weight", "9"),
-        ] {
-            room_set(&room, key, value)?;
-            assert_eq!(room_value(&room, key)?, value, "{key}");
-        }
-        let before = Seen::read(room.path())?;
-        for (key, value) in [("room.chairs", "0"), ("room.chair", "2"), ("chairs", "2")] {
-            assert!(room_set(&room, key, value).is_err(), "{key} = {value}");
-        }
-        assert!(room_value(&room, "chairs").is_err());
-        assert_eq!(Seen::read(room.path())?, before);
-        Ok(())
-    }
-
-    #[test]
-    fn keep_holds_the_rooms_values_and_apply_takes_the_profiles() -> Result<()> {
-        let (_state_dir, _state) = crate::temp_state();
-        let dir = tempfile::tempdir()?;
-        let room = Room::init(dir.path().join("room"))?;
-        room_set(&room, "room.chairs", "7")?;
-        keep(&room, profile::STANDARD)?;
-        assert_eq!(room_value(&room, "room.chairs")?, "7");
-        let followed = leader::room_profile_of(room.path())?.context("no profile")?;
-        assert_eq!(followed.name, profile::STANDARD);
-        apply(&room, profile::STANDARD)?;
-        assert_ne!(room_value(&room, "room.chairs")?, "7");
-        Ok(())
-    }
-}
-
 /// The files of a new room at `room` from profile `name`, checked before anything is written.
 pub fn render_for_init(name: &str, room: &Path, workspace: &Path) -> Result<Rendered> {
     let did = "no room was created, no file was written, and roomia did not fall back to \
@@ -720,4 +675,49 @@ pub fn check(name: &str, base: &Path) -> Result<()> {
          back to another profile",
         failed.join(" and ")
     )
+}
+
+// The CLI runs writes only from the user's own terminal, which a test process lacks, so the
+// writes are tested here and the refusal in `tests/profiles.rs`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_set_writes_what_room_get_reads_and_refuses_what_the_readers_refuse() -> Result<()> {
+        let (_state_dir, _state) = crate::temp_state();
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        for (key, value) in [
+            ("room.chairs", "7"),
+            ("vault.wiki", "false"),
+            ("vault.wiki_agent", "codex"),
+            ("routing.codex.weight", "9"),
+        ] {
+            room_set(&room, key, value)?;
+            assert_eq!(room_value(&room, key)?, value, "{key}");
+        }
+        let before = Seen::read(room.path())?;
+        for (key, value) in [("room.chairs", "0"), ("room.chair", "2"), ("chairs", "2")] {
+            assert!(room_set(&room, key, value).is_err(), "{key} = {value}");
+        }
+        assert!(room_value(&room, "chairs").is_err());
+        assert_eq!(Seen::read(room.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn keep_holds_the_rooms_values_and_apply_takes_the_profiles() -> Result<()> {
+        let (_state_dir, _state) = crate::temp_state();
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        room_set(&room, "room.chairs", "7")?;
+        keep(&room, profile::STANDARD)?;
+        assert_eq!(room_value(&room, "room.chairs")?, "7");
+        let followed = leader::room_profile_of(room.path())?.context("no profile")?;
+        assert_eq!(followed.name, profile::STANDARD);
+        apply(&room, profile::STANDARD)?;
+        assert_ne!(room_value(&room, "room.chairs")?, "7");
+        Ok(())
+    }
 }

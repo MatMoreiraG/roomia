@@ -206,6 +206,7 @@ pub fn efforts(catalog: &AccountCatalog) -> impl Iterator<Item = &String> {
 /// A line of `roomia scores test --json`. Fields and events the screen does not use are left out.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     Empty,
     Plan(Plan),
@@ -343,6 +344,7 @@ pub enum End {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Phase {
     #[default]
     Picking,
@@ -537,6 +539,7 @@ fn parse_plan(output: &str, request: Request) -> Result<Planned, String> {
 
 /// What a running test reports.
 #[derive(Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Message {
     Event(Event),
     /// The CLI has exited. Always the last message.
@@ -874,9 +877,7 @@ fn file_rows(text: &str) -> Vec<String> {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Sent {
     /// The pull request is open.
-    Opened {
-        url: String,
-    },
+    Opened { url: String },
     /// `gh` is missing or failed: the saved file can be added on the page.
     Saved {
         path: String,

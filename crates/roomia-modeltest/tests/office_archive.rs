@@ -679,6 +679,7 @@ mod gate {
             }
             out
         }
+        #[allow(clippy::while_immutable_condition)]
         fn hold(&mut self, id: &str, notice: &Notice) {
             let f = self.f;
             let Order::Hold { name, kinds, days } = &notice.order else {

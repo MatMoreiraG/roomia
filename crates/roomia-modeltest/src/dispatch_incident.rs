@@ -633,6 +633,7 @@ impl World {
         true
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn set_clocks(&mut self) {
         let mut ahead = [60, 120, 75, 0, -35];
         self.rng.shuffle(&mut ahead);
@@ -1316,7 +1317,7 @@ impl World {
         tally.places.insert(course.place);
         let kind = |&(_, (_, i)): &(usize, &(i64, usize))| items[*i].kind;
         let line = || order.iter().enumerate();
-        let receipt = line().filter(|x| kind(x) == Kind::Receipt).last();
+        let receipt = line().rfind(|x| kind(x) == Kind::Receipt);
         let hidden = course.hidden.last();
         tally.moved.insert(match (receipt, hidden) {
             (Some((pos, _)), Some(&(next, _, from))) if next > pos => (Some(from), None),
@@ -1327,7 +1328,7 @@ impl World {
             }
             (None, None) => (None, None),
         });
-        let last = line().filter(|(_, (_, i))| items[*i].shows()).last();
+        let last = line().rfind(|(_, (_, i))| items[*i].shows());
         tally.last.extend(last.map(|(_, &(_, i))| i));
         for (pos, &(_, start)) in line() {
             if !matches!(items[start].kind, Kind::Booking | Kind::Sheet) {

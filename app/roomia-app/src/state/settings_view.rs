@@ -3603,12 +3603,6 @@ mod tests {
         crate::theme::Theme::parse(text).map(drop)
     }
 
-    fn toml_check(text: &str) -> Result<(), String> {
-        toml::from_str::<toml::Table>(text)
-            .map(drop)
-            .map_err(|error| error.to_string())
-    }
-
     fn keys(rows: &[Row]) -> Vec<&'static str> {
         rows.iter().map(|row| row.key).collect()
     }

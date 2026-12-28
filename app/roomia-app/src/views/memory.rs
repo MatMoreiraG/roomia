@@ -1040,9 +1040,9 @@ impl RoomiaApp {
                                 label,
                                 picked == Some(agent.agent.as_str()),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_garden_agent(Some(&name), cx)
-                            }))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.pick_garden_agent(Some(&name), cx),
+                            ))
                         }))
                 });
                 let models = pick.agent().map(|agent| {
@@ -1069,12 +1069,12 @@ impl RoomiaApp {
                     )))
                     .child(agents)
                     .when_some(writers, |el, writers| {
-                        el.child(faint(words::writer().into()))
-                            .child(writers)
-                            .map(|el| match models {
+                        el.child(faint(words::writer().into())).child(writers).map(
+                            |el| match models {
                                 Some(models) => el.child(models),
                                 None => el.child(faint(words::model_needs_writer().into())),
-                            })
+                            },
+                        )
                     })
                     .child(
                         div()
@@ -1134,9 +1134,7 @@ impl RoomiaApp {
                             label,
                             picked,
                         )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| pick(this, choice.clone(), cx)),
-                        )
+                        .on_click(cx.listener(move |this, _, _, cx| pick(this, choice.clone(), cx)))
                     }),
             )
     }

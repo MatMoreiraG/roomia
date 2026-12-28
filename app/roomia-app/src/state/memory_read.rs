@@ -27,6 +27,7 @@ use roomia_core::{
 
 use super::hardware::HardwareLevel;
 use super::lands::is_wiki;
+use super::memory::GardenPick;
 use super::memory::{GraphFacts, IndexedNotes, MemoryNote, Snapshot, is_log_path, stub_note};
 use super::vault_index::{
     self, BuildMeta, Expect, IndexEntry, Invalid, NoteRef, Opened, UpdateStats, VaultIndex,
@@ -35,7 +36,6 @@ use super::vault_index_sync::{
     DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan, stat_walk,
     stat_walk_periodic,
 };
-use super::memory::GardenPick;
 use super::wiki_parts::{ExplainDone, ExplainRequest, WikiChange, WikiRead};
 
 /// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.

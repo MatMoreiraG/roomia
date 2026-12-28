@@ -769,14 +769,12 @@ impl Listing {
                     .format("%Y-%m-%d %H:%M")
                     .to_string(),
             ),
-            (false, None, Some(published)) => {
-                words::cached_copy_published(
-                    &published
-                        .with_timezone(&Local)
-                        .format("%Y-%m-%d")
-                        .to_string(),
-                )
-            }
+            (false, None, Some(published)) => words::cached_copy_published(
+                &published
+                    .with_timezone(&Local)
+                    .format("%Y-%m-%d")
+                    .to_string(),
+            ),
             (false, None, None) => words::not_refreshed().into(),
         }
     }

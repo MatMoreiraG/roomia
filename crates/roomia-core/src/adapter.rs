@@ -2238,8 +2238,10 @@ fn run_call(
     // got one of those files does not get them repeated here. A custom, missing or `default`
     // file keeps them, since its text does not carry them.
     let builtin = worker_folders::builtin_role(config.worker.as_ref());
-    let builtin_writing =
-        matches!(builtin, Some(roles::Role::Contributor | roles::Role::Operator));
+    let builtin_writing = matches!(
+        builtin,
+        Some(roles::Role::Contributor | roles::Role::Operator)
+    );
     let mut prompt = workspace_prompt(
         run_room,
         prompt,
@@ -2442,9 +2444,13 @@ fn run_call(
                     .map(PathBuf::from),
             );
         }
-        if let Some(block) =
-            gate_commands_block(room, &policy, &run_room.workspace(), &changed, builtin_writing)
-        {
+        if let Some(block) = gate_commands_block(
+            room,
+            &policy,
+            &run_room.workspace(),
+            &changed,
+            builtin_writing,
+        ) {
             let start = prompt.len();
             prompt.to_mut().push_str("\n\n");
             prompt.to_mut().push_str(&block);

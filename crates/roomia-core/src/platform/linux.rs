@@ -1287,8 +1287,11 @@ pub(crate) fn block_login_refresh(cmd: &mut Command, hosts: &[&str]) -> Result<(
         entries.push_str(&format!("127.0.0.2 {host}\n::1 {host}\n"));
     }
     let mut copies = Copies::default();
-    copies.add(cmd, Path::new("/etc/hosts"), entries.as_bytes())?;
-    copies.add(cmd, Path::new("/etc/nsswitch.conf"), b"hosts: files dns\n")?;
+    // bwrap cannot mount on a symlink, and Fedora's nsswitch.conf is one.
+    let hosts_file = canonical_or_self(Path::new("/etc/hosts"));
+    let nsswitch = canonical_or_self(Path::new("/etc/nsswitch.conf"));
+    copies.add(cmd, &hosts_file, entries.as_bytes())?;
+    copies.add(cmd, &nsswitch, b"hosts: files dns\n")?;
     copies.attach(cmd);
     // Reviews otherwise inherit proxies, which can resolve names remotely.
     for key in [

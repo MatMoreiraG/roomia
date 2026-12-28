@@ -1259,13 +1259,10 @@ fn leader_summary(sections: &LeaderSections, jobs: &[&LeaderJob]) -> String {
     let text = match (&sections.done, &sections.asked) {
         (Some(done), _) if !done.trim().is_empty() => first_sentence(done),
         (_, Some(asked)) if !asked.trim().is_empty() => format!("Asked: {}", first_sentence(asked)),
-        _ => sections
-            .present()
-            .first()
-            .map_or_else(
-                || job_counts(jobs).unwrap_or_else(|| NO_SUMMARY.to_owned()),
-                |(_, text)| first_sentence(text),
-            ),
+        _ => sections.present().first().map_or_else(
+            || job_counts(jobs).unwrap_or_else(|| NO_SUMMARY.to_owned()),
+            |(_, text)| first_sentence(text),
+        ),
     };
     clip(text.trim(), SUMMARY_CHARS)
 }

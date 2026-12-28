@@ -617,9 +617,7 @@ fn cost_text(cost: &Price) -> String {
         (PriceKind::Points, Some(total), Some(session), Some(window)) => {
             words::cost_points_of(total, window, session)
         }
-        (PriceKind::Points, Some(total), Some(session), None) => {
-            words::cost_points(total, session)
-        }
+        (PriceKind::Points, Some(total), Some(session), None) => words::cost_points(total, session),
         _ => words::cost_unknown().to_owned(),
     }
 }
@@ -886,8 +884,7 @@ impl ScoresWindow {
             let catalogs = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut catalogs =
-                        settings_models::cached_catalogs(room.as_deref(), &settings);
+                    let mut catalogs = settings_models::cached_catalogs(room.as_deref(), &settings);
                     catalogs.retain(|agent, _| scores::testable(room.as_deref(), agent));
                     catalogs
                 })
@@ -1440,11 +1437,12 @@ impl ScoresWindow {
             .when_some(run.current.as_ref(), |el, name| {
                 el.child(words::running_session(name))
             })
-            .children(run.sessions.iter().rev().map(|session| {
-                div()
-                    .text_color(hsla(c.muted))
-                    .child(session_text(session))
-            }))
+            .children(
+                run.sessions
+                    .iter()
+                    .rev()
+                    .map(|session| div().text_color(hsla(c.muted)).child(session_text(session))),
+            )
     }
 
     fn running(&self, run: &Run, cx: &mut Context<Self>) -> Div {
@@ -1880,13 +1878,11 @@ impl ScoresWindow {
                 }))
             })
             .when(can_send, |el| {
-                el.child(
-                    div().flex().child(
-                        button(theme, ("results-send", index), words::send(), false).on_click(
-                            cx.listener(move |this, _, _, cx| this.show_file(tested.clone(), cx)),
-                        ),
+                el.child(div().flex().child(
+                    button(theme, ("results-send", index), words::send(), false).on_click(
+                        cx.listener(move |this, _, _, cx| this.show_file(tested.clone(), cx)),
                     ),
-                )
+                ))
             })
     }
 

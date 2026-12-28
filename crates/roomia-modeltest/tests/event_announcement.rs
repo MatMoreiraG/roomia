@@ -231,6 +231,7 @@ mod gate {
         }
 
         /// A. Argue from the records.
+        #[allow(clippy::wrong_self_convention)]
         fn from_records(&self) -> Vec<Value> {
             let found = self.lines.iter().filter_map(|line| {
                 let p = *self.misled(line).first()?;

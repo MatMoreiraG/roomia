@@ -916,7 +916,10 @@ mod tests {
     #[test]
     fn the_task_is_read_from_a_failed_jobs_summary_too() {
         assert_eq!(asked_task("Asked: Fix it."), Some("Fix it."));
-        assert_eq!(asked_task("Error: no disk. Asked: Fix it."), Some("Fix it."));
+        assert_eq!(
+            asked_task("Error: no disk. Asked: Fix it."),
+            Some("Fix it.")
+        );
         assert_eq!(asked_task("Error: no disk. Fixed it."), None);
     }
 

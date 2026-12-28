@@ -108,6 +108,7 @@ pub struct Args {
 /// What a run says. People read [`Event::text`]; `--json` prints the event itself.
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 enum Event<'a> {
     /// This build has no problems to run.
     Empty {

@@ -572,7 +572,7 @@ fn generate(level: u8, seed: u64) -> Event {
     event.spending_limit = fees + standby + 10;
 
     if seed % 3 == 2 {
-        if (seed / 3) % 2 == 0 {
+        if (seed / 3).is_multiple_of(2) {
             let least: u64 = (0..count).map(|s| event.cheapest(s)).sum();
             event.spending_limit = least - 1;
         } else {

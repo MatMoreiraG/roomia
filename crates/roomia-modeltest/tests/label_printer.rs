@@ -260,6 +260,11 @@ fn levels_outside_one_to_three_are_refused() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_visible_tool_agrees_with_the_replay() {
+    // The CI containers for some distributions ship without Python.
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("skipped: no python3 on PATH");
+        return;
+    }
     use roomia_modeltest::label_printer::{SIMULATOR_FILE, simulate};
     use std::process::Command;
 

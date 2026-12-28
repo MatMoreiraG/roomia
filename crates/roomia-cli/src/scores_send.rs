@@ -331,7 +331,7 @@ fn outgoing_session(
                     .hash()
                     .is_ok_and(|hash| hash == submission.manifest_sha256)
         })
-        .ok_or_else(|| -> Refusal { (None, Reason::NotPublic) })?;
+        .ok_or::<Refusal>((None, Reason::NotPublic))?;
     check_records(observation, &manifest, &submission, &evidence).map_err(unreadable)?;
 
     let config = &evidence.config;

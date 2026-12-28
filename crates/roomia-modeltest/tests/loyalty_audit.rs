@@ -1,3 +1,5 @@
+// Grading a workspace needs isolation that Windows does not have.
+#![cfg(not(windows))]
 use roomia_modeltest::{
     Config, Problem, Run, Scope, Source, Verdict,
     loyalty_audit::{Defect, FINDINGS, LoyaltyAudit},
@@ -187,7 +189,10 @@ fn a_threshold_witness_outside_the_domain_fails() {
             Some((t, found))
         })
         .unwrap();
-    assert_eq!(graded(&problem, Some(&report(&[valid.clone()]))), PASS);
+    assert_eq!(
+        graded(&problem, Some(&report(std::slice::from_ref(&valid)))),
+        PASS
+    );
     let mut near = valid;
     let items = [("grocery", threshold + 100), ("grocery", -100)];
     near["transactions"] = json!([buy("a", "T1", &items)]);

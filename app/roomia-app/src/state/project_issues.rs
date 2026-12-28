@@ -308,7 +308,10 @@ pub fn other_hosts(remotes: &str) -> Option<Vec<String>> {
             if scheme == "file" {
                 continue;
             }
-            (rest.split('/').next().unwrap_or(rest), scheme.contains("ssh"))
+            (
+                rest.split('/').next().unwrap_or(rest),
+                scheme.contains("ssh"),
+            )
         } else {
             // `user@host:path` is ssh; anything else, a drive letter included, is a local path.
             match url.split_once(':') {

@@ -26,7 +26,9 @@ use std::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use roomia_core::wake::bound_session_id;
-pub use roomia_core::wake::{matching_generations, revoke_record_on_disk};
+#[cfg(test)]
+pub use roomia_core::wake::matching_generations;
+pub use roomia_core::wake::revoke_record_on_disk;
 use roomia_core::{
     leader_mail,
     leaders::{self, Liveness, WakeClass},
