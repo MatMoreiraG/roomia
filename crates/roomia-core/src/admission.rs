@@ -433,7 +433,7 @@ fn turn_refusal(
     let ahead_slots = older.len() + usize::from(merge_mb.is_some());
     delays(ahead_mb, ahead_slots).then(|| {
         format!(
-            "waiting for its turn: {} older job gates wait to start",
+            "waiting for its turn: {} older `roomia check` runs wait to start",
             older.len()
         )
     })
@@ -870,7 +870,7 @@ mod tests {
         }
     }
 
-    fn check_gate(dir: &Path) -> Gate {
+    fn roomia_check(dir: &Path) -> Gate {
         Gate {
             yields: true,
             ..gate(dir)
@@ -910,9 +910,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_gate_waits_behind_an_older_one_that_needs_more() {
+    fn a_roomia_check_waits_behind_an_older_one_that_needs_more() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (child, mark) = other_queued(&check, 7400, 1);
         // 3072 for the desktop, 7400 for the older one and 4096 for this one.
         let refused = ask(&check, 14_567);
@@ -921,7 +921,7 @@ mod tests {
         let admitted = ask(&check, 14_568);
         end(child);
         let reason = refused.unwrap_err();
-        assert!(reason.contains("1 older job gates"), "{reason}");
+        assert!(reason.contains("1 older `roomia check` runs"), "{reason}");
         assert!(queued.starts_with("4096 "), "{queued}");
         // The arrival stays the fourth field, where older versions read it; the boot follows.
         let fields: Vec<&str> = queued.split_whitespace().collect();
@@ -937,7 +937,7 @@ mod tests {
     #[test]
     fn every_older_waiter_counts_and_younger_ones_do_not() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (first, _) = other_queued(&check, 4096, 1);
         let (second, _) = other_queued(&check, 4096, 2);
         let (younger, _) = other_queued(&check, 50_000, 200);
@@ -956,7 +956,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let check = Gate {
             max_parallel: 1,
-            ..check_gate(dir.path())
+            ..roomia_check(dir.path())
         };
         let (child, _mark) = other_queued(&check, 1024, 1);
         let refused = ask(&check, 64_000);
@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn a_dead_waiter_does_not_hold_the_queue() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (child, mark) = other_queued(&check, 50_000, 1);
         end(child);
         assert!(ask(&check, 8192).is_ok());
@@ -975,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_gate_ignores_and_keeps_queued_check_gates() {
+    fn a_merge_gate_ignores_and_keeps_queued_roomia_checks() {
         let dir = tempfile::tempdir().unwrap();
         let merge = gate(dir.path());
         let (child, mark) = other_queued(&merge, 50_000, 1);
@@ -987,9 +987,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_gate_keeps_its_place_while_it_waits_and_not_after() {
+    fn a_roomia_check_keeps_its_place_while_it_waits_and_not_after() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (child, _entry) = other_gate(&check, 4096);
         let own = queued_path(&check.dir, std::process::id());
         let places = Mutex::new(Vec::new());
@@ -1015,9 +1015,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_gate_waits_when_it_would_delay_a_waiting_merge_gate() {
+    fn a_roomia_check_waits_when_it_would_delay_a_waiting_merge_gate() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (child, mark) = other_waiter(&check, 7400, 0);
         // 3072 for the desktop, 7400 for the merge and 4096 for the check.
         let refused = ask(&check, 14_567);
@@ -1030,11 +1030,11 @@ mod tests {
     }
 
     #[test]
-    fn a_check_gate_leaves_the_last_slot_to_a_waiting_merge_gate() {
+    fn a_roomia_check_leaves_the_last_slot_to_a_waiting_merge_gate() {
         let dir = tempfile::tempdir().unwrap();
         let check = Gate {
             max_parallel: 1,
-            ..check_gate(dir.path())
+            ..roomia_check(dir.path())
         };
         let (child, _mark) = other_waiter(&check, 1024, 0);
         let refused = ask(&check, 64_000);
@@ -1055,7 +1055,7 @@ mod tests {
     #[test]
     fn marks_of_dead_or_silent_waiters_are_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (dead, dead_mark) = other_waiter(&check, UNKNOWN_PEAK, 0);
         end(dead);
         let (silent, silent_mark) = other_waiter(&check, UNKNOWN_PEAK, MARK_STALE.as_secs());
@@ -1102,7 +1102,7 @@ mod tests {
     fn counting_gates_marks_only_a_merge_gate() {
         let dir = tempfile::tempdir().unwrap();
         let mark = mark_path(&gate(dir.path()).dir, std::process::id());
-        assert_eq!(running_gates(&check_gate(dir.path())), 0);
+        assert_eq!(running_gates(&roomia_check(dir.path())), 0);
         assert!(!mark.exists());
         assert_eq!(running_gates(&gate(dir.path())), 0);
         let text = fs::read_to_string(&mark).unwrap();
@@ -1142,7 +1142,7 @@ mod tests {
         assert!(!mark.exists());
         drop(reservation);
 
-        assert!(waiting_guard(&check_gate(dir.path())).is_none());
+        assert!(waiting_guard(&roomia_check(dir.path())).is_none());
     }
 
     /// A folder where the mark would be written makes the write fail; the gate stays refused.

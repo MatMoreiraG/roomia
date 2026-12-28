@@ -1103,7 +1103,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
 - **Outbox** (`vault/outbox.rs`, T29). `Worktree::create` makes `<checkout>/.roomia-outbox/` and
   adds `/.roomia-outbox/` to the file `git rev-parse --git-path info/exclude` names (a worktree's
   `.git` is a file; the line lands in the job's private common Git dir). Right before both
-  `seal()` calls in `adapter.rs` (first seal and each check-gate fix round) `harvest_outbox` moves
+  `seal()` calls in `adapter.rs` (first seal and each check fix round) `harvest_outbox` moves
   `<Title>.md` files (regular, ≤64 KiB, ≤20) to `<room>/vault/.drafts/<id>/outbox/` and removes
   anything else, so the outbox is empty at seal time even if the exclude line was removed. When the
   job's merge has landed, `record_vault_completion` (`jobs.rs`) calls `ingest_outbox`. A title
@@ -1327,7 +1327,7 @@ Chair chat transcript modules (#266) are in place but not wired into any screen 
 
 Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with absolute paths. Stdio uses newline-delimited JSON-RPC. Tool calls run concurrently and replies can arrive in any order. Match them by JSON-RPC ID. Supported revisions are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`, negotiated at initialize.
 
-- Server lifetime (issue 245): the server ends only when stdin closes or fails. A panic in one request gets a JSON-RPC -32603 reply and the server goes on (poisoned locks are recovered; the job channel restarts after 5 s). A leader's server (no `ROOMIA_ROLE`) appends to `mcp.log` in the room dir (`mcp.log.old` past 256 KB): `start` with its parent pid and `oom_score_adj`, `exit:` with the reason, each `panic:` and the first `stdout write failed:`. A `start` with no `exit` after it was killed by a signal; check `journalctl -k` for the OOM killer. Claude Code does not restart a stdio server that exited: `/mcp` reconnects it. Check gate commands (`test_runner.rs`, `OOM_FIRST`) raise their shell's `oom_score_adj` to 500 so the OOM killer takes builds before the leader, the app or this server. A check command that hits `merge.test_timeout` is `CheckRun::TimedOut`, not `Failed`: the digest and the fix-round prompt (`check::timeout_prompt`) say it is not a code failure, and a block sets `GateOutcome.timed_out` so the error adds that `roomia merge retry ID` is safe. The status line adds `roomia tools down, run /mcp` when `server_log::killed` finds the newest leader server killed by a signal (its `start` has no `exit`, and no unfinished server's process is alive), so the user knows the tools are gone.
+- Server lifetime (issue 245): the server ends only when stdin closes or fails. A panic in one request gets a JSON-RPC -32603 reply and the server goes on (poisoned locks are recovered; the job channel restarts after 5 s). A leader's server (no `ROOMIA_ROLE`) appends to `mcp.log` in the room dir (`mcp.log.old` past 256 KB): `start` with its parent pid and `oom_score_adj`, `exit:` with the reason, each `panic:` and the first `stdout write failed:`. A `start` with no `exit` after it was killed by a signal; check `journalctl -k` for the OOM killer. Claude Code does not restart a stdio server that exited: `/mcp` reconnects it. Test commands (`test_runner.rs`, `OOM_FIRST`) raise their shell's `oom_score_adj` to 500 so the OOM killer takes builds before the leader, the app or this server. A check command that hits `merge.test_timeout` is `CheckRun::TimedOut`, not `Failed`: the digest and the fix-round prompt (`check::timeout_prompt`) say it is not a code failure, and a block sets `GateOutcome.timed_out` so the error adds that `roomia merge retry ID` is safe. The status line adds `roomia tools down, run /mcp` when `server_log::killed` finds the newest leader server killed by a signal (its `start` has no `exit`, and no unfinished server's process is alive), so the user knows the tools are gone.
 
 - Allocator limits (#321, Linux with glibc only): `mcp::serve` first calls `roomia_platform::memory::limit_allocator` (`mallopt` `M_ARENA_MAX` 2, `M_MMAP_THRESHOLD` 131072; not environment variables, so children and gates don't inherit them; a user's `MALLOC_ARENA_MAX` or `MALLOC_MMAP_THRESHOLD_` wins).
 - `room_status {n?, compact?, sections?}` returns the workspace path, board, last `n` minutes entries in order (default 20), chairs and queued jobs, adapters on PATH, stored session IDs and quotas. With `compact: true` it returns paths to the board and minutes, active jobs, and up to 10 unread background or handoff finishes from the past day. This includes finishes whose chairs have been reused. Older records without a saved call mode can also appear. With `sections` (`jobs`, `chairs`, `unread`, `queue`; unknown names error), the reply carries only those sections plus always `cap_alerts` and actionable `warnings` (untrusted room, refused caps, role downgrades, blocked/failed job counts), leaving out quota windows, role tables and briefing (#264).
@@ -1514,9 +1514,9 @@ again as soon as it has picked its session. With `session = "continue"` as the d
 agent therefore run one at a time as before. Calls take the lowest free chair in arrival order among
 eligible jobs. An agent at its cap, or with a continuing call waiting, leaves its next job standing so
 other agents can take free chairs; its later jobs never pass that one. Jobs in their own checkout
-take no workspace lock. A job keeps its chair through checks and fix rounds. In the merge queue it
-only waits, so it gives the chair to queued jobs (#318; its declared files stay held) and takes it
-back afterwards if no other job used it. A review takes it back too, and a send-back waits for a
+take no workspace lock. A job keeps its chair while its agent runs, fix rounds included. In the
+merge queue it only waits, so it gives the chair to queued jobs (#318; its declared files stay
+held) and takes it back afterwards if no other job used it. A review takes it back too, and a send-back waits for a
 chair before its agent resumes. MCP `job_review_approve` and `job_review_send_back` record the
 decision and return at once (#326): a detached `roomia job-run ID` of their own, named by `pid` in
 the record, runs the merge or the revision, and a sent-back job with no free chair waits `queued`.
@@ -1644,7 +1644,7 @@ the test fixtures pass the variable through their cleared environment.
   second ack of the same job changes nothing (`already: true`), even after it was dismissed.
 - `merge_close {id, reason}` (CLI `roomia merge close ID --reason TEXT`) closes a parked or blocked job as accepted with a reason, without landing anything. Use it when nothing needs to land, for example work already done elsewhere or abandoned, instead of `merge retry`. When a merge process died and left its queue entry, recovery drops the entry of a job closed this way, by `merge_ack` or by `job_dismiss`, also when that happens while the recovery tests it (#343, `jobs::closed_record`). Freeing only the chair (`roomia job dismiss`) keeps the recovery.
 - `job_salvage {id}` (CLI `roomia merge salvage ID`) lands a failed, timed-out or limit-hit job's
-  kept checkout through the gate and merge queue; its failure result offers `salvage`.
+  kept checkout through the merge queue; its failure result offers `salvage`.
   `job_continue {id, task?}` resumes that job's session as `call_agent` with `continue` set to the
   job and a note saying where it was cut off; other `call_agent` arguments pass through.
 - The role git hook only refuses commits in the job's own repositories (`ROOMIA_GIT_SCOPE`, the
@@ -1656,12 +1656,11 @@ the test fixtures pass the variable through their cleared environment.
 - `[merge] max_parallel_gates = 2` (at least 1; 0 is refused) caps gates running at once, counting the
   integration checkout. A gate at the cap waits ("waiting for a gate slot") with no time limit; the
   `MEM_HOLD_MAX` bound applies to the memory wait only. With no gate running it always starts.
-- A waiting merge gate goes before check gates (#342, `admission.rs`), which are now only
-  `roomia check` runs. While it holds or is
-  refused it keeps `<room>/admission/<pid>.waiting`, and a check gate (`Gate::yields`) starts only
-  if both still fit in slots and memory; during `hold_gate_slot` the cost is unknown, so no check
-  gate starts. Running gates go on. A mark of a dead process, or one not rewritten for 60 s, is
-  ignored and deleted.
+- A waiting merge gate goes before `roomia check` runs (#342, `admission.rs`). While it holds or is
+  refused it keeps `<room>/admission/<pid>.waiting`, and a `roomia check` command (`Gate::yields`)
+  starts only if both still fit in slots and memory; during `hold_gate_slot` the cost is unknown,
+  so none starts. Running commands go on. A mark of a dead process, or one not rewritten for 60 s,
+  is ignored and deleted.
 - `[merge] gate_test_threads` (optional integer, at least 1, unset by default) sets
   `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` on each gate check command unless the command
   environment already sets them.
@@ -1732,7 +1731,9 @@ Stage times (#350, `StageTimes` in `jobs.rs`, `stages` in a job view): each is w
 is the first seal of the agent's own checkout (`provisional.at` moves and is cleared).
 `entered_merge_queue` is the first queue entry. `gate_memory_granted` is when admission first let a
 merge gate command start, and stays empty without admission. `test_commands` lists each merge gate
-command with `started` and `finished`, one entry per gate run; the `check` gate is not in it.
+command with `started` and `finished`, one entry per gate run; `roomia check` runs are not in it.
+`check_gate_finished` is only read, from records written when a finished job was also tested in its
+own checkout.
 
 MCP call and result replies show previews for long agent text, workspace warnings and failures.
 Use `job_result {id, full: true}` for the full text and warnings, or read the job files on disk.

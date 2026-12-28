@@ -292,6 +292,8 @@ pub struct StageTimes {
     pub agent_started: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_finished: Option<DateTime<Utc>>,
+    /// Only in records written when a finished job was also tested in its own checkout; kept so
+    /// that they read and show as before. Nothing sets it now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_gate_finished: Option<DateTime<Utc>>,
     /// The first commit of what the agent left in its own checkout.
@@ -361,10 +363,6 @@ impl StageTimes {
 
     fn record_agent_finished(&mut self, at: DateTime<Utc>) -> bool {
         Self::set_once(&mut self.agent_finished, at)
-    }
-
-    fn record_check_gate_finished(&mut self, at: DateTime<Utc>) -> bool {
-        Self::set_once(&mut self.check_gate_finished, at)
     }
 
     fn record_commit_sealed(&mut self, at: DateTime<Utc>) -> bool {
@@ -1025,8 +1023,8 @@ impl Job {
             || (self.dismissed.is_some() && !self.status.pending())
     }
 
-    /// Whether the record ended (not queued, running, in the gate) more than `days` days before
-    /// `now`. Always false for `days == 0`.
+    /// Whether the record ended (not queued, running, in review or merging) more than `days`
+    /// days before `now`. Always false for `days == 0`.
     fn ended_before_retention(&self, days: u32, now: DateTime<Utc>) -> bool {
         days > 0
             && !self.status.pending()
@@ -1154,10 +1152,11 @@ impl Job {
     /// ended blocked or parked while
     /// its session can still be resumed and nobody dismissed it or freed the chair.
     fn holds_merge_chair(&self) -> bool {
-        self.holds_gate_chair() || self.holds_blocked_chair()
+        self.holds_unlanded_chair() || self.holds_blocked_chair()
     }
 
-    fn holds_gate_chair(&self) -> bool {
+    /// The chair of a job in review or merging that has not given it up.
+    fn holds_unlanded_chair(&self) -> bool {
         // Older merging records could still name a chair that had already been released.
         matches!(self.status, Status::Review | Status::Merging)
             && self.chair.is_some()
@@ -1188,7 +1187,7 @@ impl Job {
     /// the chair of a job that runs or resolves a conflict, this one never comes free by itself.
     fn holds_chair_for_leader(&self) -> bool {
         !self.stopping
-            && ((self.status == Status::Review && self.holds_gate_chair())
+            && ((self.status == Status::Review && self.holds_unlanded_chair())
                 || self.holds_blocked_chair()
                 || (!self.status.pending() && self.holds_conversation_chair()))
     }
@@ -1442,7 +1441,7 @@ impl Job {
         // Keep reporting the runner while a cancelled adapter exits or the merge queue works.
         // Seat caps check `owns_chair`, so a job that gave up its chair is not counted there.
         let status = if self.stopping
-            || self.holds_gate_chair()
+            || self.holds_unlanded_chair()
             || (self.status == Status::Merging && self.phase.is_some())
         {
             Status::Running
@@ -7809,7 +7808,7 @@ impl Jobs {
     }
 
     /// `job_salvage` (comms C12): a job that died mid-work (failed, timed out or hit a limit)
-    /// and kept its checkout seals that checkout and sends it through the gate and the merge
+    /// and kept its checkout seals that checkout and sends it through the merge
     /// queue, as a finished job would, instead of leaving the leader Git commands to run. Its
     /// partial reply, or a line saying there was none, becomes the job's reply.
     /// `job_continue` (comms C12): the ID and the brief that resume the session of a job that
@@ -7926,7 +7925,7 @@ impl Jobs {
             "checkout": checkout,
             "job_salvage": job.id,
             "continue": job.session.is_some().then_some(&job.id),
-            "hint": "job_salvage lands the kept checkout through the test gate and merge queue. \
+            "hint": "job_salvage lands the kept checkout through the merge queue and its tests. \
                      call_agent with continue set to this job ID resumes the agent's session \
                      instead; its new checkout starts from the room branch, so salvage first if \
                      the agent should see its earlier edits.",
@@ -8022,18 +8021,11 @@ impl Jobs {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status.seated() && !job.stopping, "job cancelled");
-        let check_ran = result
-            .get("check")
-            .and_then(|check| check["state"].as_str())
-            .is_some_and(|state| state != "skipped");
         // The reply was already saved by the adapter.
         let object = result.as_object_mut().context("missing job result")?;
         object.remove("text");
         object.insert("id".into(), id.into());
         job.result = Some(result);
-        if check_ran {
-            job.stages.record_check_gate_finished(Utc::now());
-        }
         self.save(&job)
     }
 
@@ -14882,18 +14874,8 @@ mod tests {
             .agent_finished
             .context("agent_finished")?;
         assert!(agent_finished >= agent_started);
-        assert!(after_reply.stages.check_gate_finished.is_none());
 
-        jobs.save_merge_result(
-            id,
-            json!({"text": "done", "agent": "codex", "check": {"state": "passed"}}),
-        )?;
-        let after_check = jobs.read(id)?;
-        let check_gate_finished = after_check
-            .stages
-            .check_gate_finished
-            .context("check_gate_finished")?;
-        assert!(check_gate_finished >= agent_finished);
+        jobs.save_merge_result(id, json!({"text": "done", "agent": "codex"}))?;
 
         // Default room policy requires leader review, so `enter_merge` does not mark the merge
         // queue entered before review approval.
@@ -14907,7 +14889,7 @@ mod tests {
             .stages
             .waiting_for_review
             .context("waiting_for_review")?;
-        assert!(waiting_for_review >= check_gate_finished);
+        assert!(waiting_for_review >= agent_finished);
         assert!(in_review.stages.review_approved.is_none());
         assert!(in_review.stages.entered_merge_queue.is_none());
         assert!(in_review.stages.ended.is_none());
@@ -14932,7 +14914,6 @@ mod tests {
         assert_eq!(done.stages.called, Some(called));
         assert_eq!(done.stages.agent_started, Some(agent_started));
         assert_eq!(done.stages.agent_finished, Some(agent_finished));
-        assert_eq!(done.stages.check_gate_finished, Some(check_gate_finished));
         assert_eq!(done.stages.waiting_for_review, Some(waiting_for_review));
         assert_eq!(done.stages.review_approved, Some(review_approved));
         assert_eq!(done.stages.entered_merge_queue, Some(entered_merge_queue));
@@ -14941,10 +14922,6 @@ mod tests {
         assert_eq!(view["stages"]["called"], json!(called));
         assert_eq!(view["stages"]["agent_started"], json!(agent_started));
         assert_eq!(view["stages"]["agent_finished"], json!(agent_finished));
-        assert_eq!(
-            view["stages"]["check_gate_finished"],
-            json!(check_gate_finished)
-        );
         assert_eq!(
             view["stages"]["waiting_for_review"],
             json!(waiting_for_review)
@@ -15144,9 +15121,12 @@ mod tests {
 
     #[test]
     fn stage_times_of_an_older_record_still_load() -> Result<()> {
-        let stages: StageTimes =
-            serde_json::from_value(json!({"called": "2026-12-01T10:00:00Z"}))?;
+        let stages: StageTimes = serde_json::from_value(json!({
+            "called": "2026-12-01T10:00:00Z",
+            "check_gate_finished": "2026-12-01T10:05:00Z",
+        }))?;
         assert!(stages.called.is_some());
+        assert!(stages.check_gate_finished.is_some());
         assert!(stages.commit_sealed.is_none());
         assert!(stages.gate_memory_granted.is_none());
         assert!(stages.test_commands.is_empty());
@@ -15185,10 +15165,7 @@ mod tests {
         jobs.start_workspace_run(id)?;
         jobs.save_reply(id, "second reply")?;
         jobs.record_call(id, Some("s1"), None, None, None)?;
-        jobs.save_merge_result(
-            id,
-            json!({"text": "second reply", "agent": "codex", "check": {"state": "passed"}}),
-        )?;
+        jobs.save_merge_result(id, json!({"text": "second reply", "agent": "codex"}))?;
         let after_repeats = jobs.read(id)?;
         assert_eq!(after_repeats.stages, original);
 
@@ -15239,7 +15216,6 @@ mod tests {
         assert!(cancelled.stages.ended.is_some());
         assert!(cancelled.stages.agent_started.is_none());
         assert!(cancelled.stages.agent_finished.is_none());
-        assert!(cancelled.stages.check_gate_finished.is_none());
         assert!(cancelled.stages.waiting_for_review.is_none());
         assert!(cancelled.stages.review_approved.is_none());
         assert!(cancelled.stages.entered_merge_queue.is_none());
@@ -15251,7 +15227,7 @@ mod tests {
                 .is_none()
         );
 
-        // 2. Read-only job: no check gate, review, or merge queue.
+        // 2. Read-only job: no review or merge queue.
         seated(&jobs, "st004", 1)?;
         jobs.start_workspace_run("st004")?;
         jobs.save_reply("st004", "answer")?;
@@ -15261,7 +15237,6 @@ mod tests {
         assert!(read_only.stages.agent_started.is_some());
         assert!(read_only.stages.agent_finished.is_some());
         assert!(read_only.stages.ended.is_some());
-        assert!(read_only.stages.check_gate_finished.is_none());
         assert!(read_only.stages.waiting_for_review.is_none());
         assert!(read_only.stages.review_approved.is_none());
         assert!(read_only.stages.entered_merge_queue.is_none());
@@ -15281,18 +15256,14 @@ mod tests {
         assert!(rejected.stages.entered_merge_queue.is_none());
 
         // 4. Leader-review room skipping review (no edits): `set_phase` while merging marks the
-        // merge queue entered without review timestamps; skipped check gate stays empty.
+        // merge queue entered without review timestamps.
         seated(&jobs, "st006", 1)?;
-        jobs.save_merge_result(
-            "st006",
-            json!({"text": "ok", "agent": "codex", "check": {"state": "skipped"}}),
-        )?;
+        jobs.save_merge_result("st006", json!({"text": "ok", "agent": "codex"}))?;
         jobs.enter_merge("st006")?;
         assert!(jobs.read("st006")?.stages.entered_merge_queue.is_none());
         jobs.set_phase("st006", "merging")?;
         jobs.finish_merge("st006", true, None)?;
         let skipped_review = jobs.read("st006")?;
-        assert!(skipped_review.stages.check_gate_finished.is_none());
         assert!(skipped_review.stages.waiting_for_review.is_none());
         assert!(skipped_review.stages.review_approved.is_none());
         assert!(skipped_review.stages.entered_merge_queue.is_some());

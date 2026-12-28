@@ -1181,7 +1181,7 @@ enum MergeAction {
         reason: String,
     },
     /// Save the work of a job that failed, timed out or hit a limit: seal its kept checkout
-    /// and send it through the gate and the merge queue (MCP `job_salvage`).
+    /// and send it through the merge queue (MCP `job_salvage`).
     Salvage {
         /// Job id to salvage.
         id: String,

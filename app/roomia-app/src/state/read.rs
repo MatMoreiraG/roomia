@@ -428,7 +428,7 @@ mod tests {
     }
 
     /// Issue 108, the input that hid the job: `roomia merge retry` of a job blocked in its chair
-    /// (by the check gate) put it back in `merging` still holding chair 1, and a later job used
+    /// (by a failed check) put it back in `merging` still holding chair 1, and a later job used
     /// chair 1 and left it. Core's visible list then dropped the merging job, so the card had
     /// nothing of this room to name (seen live on job sxveh, 2026-12-07).
     #[test]

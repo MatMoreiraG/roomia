@@ -24,7 +24,7 @@ in `adapters/<program>.rs`; this module stays neutral and dispatches by adapter 
   directory and sign-in variables for the built-in `claude`/`codex`; `SecretEnv`'s `Debug`
   prints keys only.
 - `Usage`, `CallMetrics`, `MeasuredUsage` carry token counts; `Turn` is one agent reply with
-  its session id, text, usage, seconds, warnings, `verification_denials`, `check` gate
+  its session id, text, usage, seconds, warnings, `verification_denials`, `check`
   outcome and `shell_commands`; `Turn::result` builds the JSON the job records, `from_job_result`
   rebuilds a turn from a finished job's result.
 - `call(adapter, room, config, prompt, run)` is the entry: `run_call` does the setup, runs
