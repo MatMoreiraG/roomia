@@ -238,7 +238,7 @@ impl RoomiaApp {
         };
         let open = graph_state.region().map(|open| {
             (
-                open.name.clone(),
+                open.label.clone(),
                 open.sub_name().map(str::to_owned),
                 open.own,
                 open.ghosts(),
@@ -270,7 +270,7 @@ impl RoomiaApp {
                 level.regions.get(id as usize),
             )
         {
-            status = words::status_hover(&region.name, &notes.notes, &status);
+            status = words::status_hover(&region.label, &notes.notes, &status);
         }
         let back_label = match &open {
             Some((_, Some(_), ..)) => words::back_to_region(),
@@ -319,6 +319,8 @@ impl RoomiaApp {
             .text_color(hsla(c.faint))
             .child(status);
         let folders = graph_state.folders.clone();
+        let lands = graph_state.lands.clone();
+        let land_colors = c.land_colors(lands.keys());
         let filter = self.memory.graph_filter.clone();
         let writers = self.memory.graph_writers();
         let chip_style = |active: bool| {
@@ -333,7 +335,7 @@ impl RoomiaApp {
             .memory
             .graph
             .map()
-            .map(|map| globe::lands_of(map, |folder| c.folder_color(folder)))
+            .map(|map| globe::lands_of(map, |land| land_colors.get(land)))
             .unwrap_or_default();
         let filter_bar = div()
             .flex_none()
@@ -524,12 +526,9 @@ impl RoomiaApp {
                     .into_iter()
                     .filter(|folder| folder != "log")
                     .map(|folder| {
-                        let hidden = filter.hidden_folders.contains(&folder);
-                        let color = if hidden {
-                            c.folder_color(&folder).fade(0.25)
-                        } else {
-                            c.folder_color(&folder)
-                        };
+                        let hidden = filter.hides_land(&folder);
+                        let color = land_colors.get(&folder);
+                        let color = if hidden { color.fade(0.25) } else { color };
                         let text_color = if hidden { c.faint.fade(0.45) } else { c.faint };
                         let name = folder.clone();
                         div()
@@ -543,7 +542,7 @@ impl RoomiaApp {
                             .text_color(hsla(text_color))
                             .when(hidden, |el| el.line_through())
                             .child(div().size(px(s.status_dot)).rounded_full().bg(hsla(color)))
-                            .child(folder)
+                            .child(lands.name(&folder))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.memory.toggle_graph_folder(&name);
                                 cx.notify();
@@ -619,7 +618,7 @@ impl RoomiaApp {
     }
 
     /// The sidebar card: a globe with the biome map's continents on it (`graph_map`), in each
-    /// folder's colour. There is no physics; the globe turns only while animations are allowed
+    /// land's colour. There is no physics; the globe turns only while animations are allowed
     /// (see `motion`) and stands still otherwise. The land is cached by the map's key.
     pub(super) fn vault_preview_graph(&self) -> AnyElement {
         let theme = self.theme.clone();
@@ -648,7 +647,8 @@ impl RoomiaApp {
         let map = card_map(graph.map(), || {
             card_map_input(snapshot.map_seed, &card_notes(snapshot, graph))
         });
-        let lands = globe::lands_of(&map, |folder| c.folder_color(folder));
+        let land_colors = c.land_colors(map.regions.iter().map(|region| region.name.as_str()));
+        let lands = globe::lands_of(&map, |land| land_colors.get(land));
         let globe_color = c.accent;
         canvas(
             |_, _, _| (),
@@ -950,7 +950,7 @@ fn card_map(own: Option<&Arc<BiomeMap>>, input: impl FnOnce() -> MapInput) -> Ar
         .unwrap_or_else(|| CARD_MAPS.with(|cache| cache.borrow_mut().get(&input())))
 }
 
-/// The map's input for a vault: one category per folder, weighted by its notes' importance.
+/// The map's input for a vault: one category per land, weighted by its notes' importance.
 /// The same as the graph's Map level uses (`map_level::map_input`), so both share one map.
 fn card_map_input(seed: u64, notes: &[CardNote]) -> MapInput {
     let notes: Vec<MapNote> = notes

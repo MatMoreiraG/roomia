@@ -14,7 +14,7 @@
 //! a [`PreviewJob`]: a bounded, seeded layout computed once per graph (`PreviewLayout`).
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -26,10 +26,11 @@ use super::graph_filter::GraphFilter;
 use super::graph_importance::{Importance, ImportanceParams, WORLD_RADIUS, importance};
 use super::graph_map::{BiomeMap, MapCache};
 use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
+use super::lands::Lands;
 use super::map_level::{MapNote, map_input_with_links, region_slots};
 use super::memory::{
-    Clusters, FOLDERS, GRAPH_SEED, GraphFacts, GraphNote, MemoryNote, NodeInfo, Snapshot,
-    default_selection, folder_group, graph_edges, note_folder,
+    Clusters, GRAPH_SEED, GraphFacts, GraphNote, MemoryNote, NodeInfo, Snapshot, default_selection,
+    graph_edges,
 };
 
 /// The shortest time between two graph rebuilds: ten a second at most.
@@ -39,29 +40,34 @@ pub const REBUILD_INTERVAL: Duration = Duration::from_millis(100);
 /// in its 5% step (most edits) reuses it instead of building the map again.
 static GRAPH_MAPS: Mutex<MapCache> = Mutex::new(MapCache::new());
 
-/// The biome map for `notes`: one region per folder, weighted by importance, with inter-folder
+/// The biome map for `notes`: one region per land, weighted by importance, with inter-land
 /// link counts for subtle directional continent growth.
 fn graph_map(
-    notes: &[impl GraphFacts],
+    lands: &Lands,
+    folders: &[&str],
     edges: &[(usize, usize)],
     importance: &Importance,
     seed: u64,
 ) -> Option<Arc<BiomeMap>> {
-    if notes.is_empty() {
+    if folders.is_empty() {
         return None;
     }
-    let map_notes: Vec<MapNote> = notes
+    let map_notes: Vec<MapNote> = folders
         .iter()
         .enumerate()
-        .map(|(index, note)| MapNote {
-            folder: note_folder(note.path()),
+        .map(|(index, folder)| MapNote {
+            folder,
             salt: 0,
             rank: importance.rank_of(index),
             score: importance.score_of(index),
             faded: false,
         })
         .collect();
-    let input = map_input_with_links(seed, &map_notes, edges);
+    let mut input = map_input_with_links(seed, &map_notes, edges);
+    for cat in &mut input.cats {
+        let name = lands.name(&cat.name);
+        cat.label = (*name != *cat.name).then(|| name.to_string());
+    }
     let mut cache = GRAPH_MAPS
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -83,6 +89,8 @@ pub struct PreparedGraph {
     pub(super) recent: Vec<bool>,
     pub(super) info: Vec<NodeInfo>,
     pub(super) folders: Vec<String>,
+    /// The lands of the whole vault, also in an open region's graph.
+    pub(super) lands: Arc<Lands>,
     pub(super) incident: Vec<Vec<u32>>,
     pub(super) by_path: HashMap<String, usize>,
     pub(super) input: Arc<GraphInput>,
@@ -108,9 +116,14 @@ impl PreparedGraph {
             &ImportanceParams::default(),
         );
         let (degree, neighbours, incident) = link_lists(notes.len(), &edges);
+        // The whole vault's notes, whatever the filter shows: hiding a land moves no other.
+        let paths: Vec<&str> = notes.iter().map(|note| note.path()).collect();
+        let lands = Lands::decide(&paths, &edges);
+        let land_of = |index: usize| lands.land_of(index).unwrap_or(0);
         let info = notes
             .iter()
-            .map(|note| NodeInfo {
+            .enumerate()
+            .map(|(index, note)| NodeInfo {
                 stem: Path::new(note.path())
                     .file_stem()
                     .and_then(|stem| stem.to_str())
@@ -118,26 +131,21 @@ impl PreparedGraph {
                     .to_owned()
                     .into(),
                 title: note.title().into(),
-                folder: note_folder(note.path()).to_owned().into(),
+                folder: lands.list[land_of(index)].key.clone(),
+                land: land_of(index),
                 faded: note.faded(),
                 thick: note.thick(),
                 rebuild: note.rebuilt(),
             })
             .collect();
-        let present: BTreeSet<&str> = notes.iter().map(|note| note_folder(note.path())).collect();
-        let folders = FOLDERS
-            .iter()
-            .copied()
-            .filter(|folder| present.contains(folder))
-            .chain(present.iter().copied().filter(|f| !FOLDERS.contains(f)))
-            .map(str::to_owned)
-            .collect();
+        let folders = lands.keys().map(str::to_owned).collect();
         let by_path = notes
             .iter()
             .enumerate()
             .map(|(index, note)| (note.path().to_owned(), index))
             .collect();
-        let groups: Vec<usize> = notes.iter().map(|note| folder_group(note.path())).collect();
+        let land_groups: Vec<usize> = (0..lands.list.len()).map(|i| lands.group(i)).collect();
+        let groups = (0..notes.len()).map(|i| land_groups[land_of(i)]).collect();
         let today = chrono::Utc::now().date_naive();
         let recent = notes
             .iter()
@@ -151,11 +159,13 @@ impl PreparedGraph {
                     .any(|date| (today - date).num_days() <= 1)
             })
             .collect();
-        let map = graph_map(notes, &edges, &importance, map_seed);
+        let keys: Vec<&str> = (0..notes.len())
+            .map(|index| lands.list[land_of(index)].key.as_ref())
+            .collect();
+        let map = graph_map(&lands, &keys, &edges, &importance, map_seed);
         let (regions, spawn_rank) = map.as_deref().map_or_else(Default::default, |map| {
-            let folders: Vec<&str> = notes.iter().map(|note| note_folder(note.path())).collect();
             let ranks: Vec<u32> = (0..notes.len()).map(|i| importance.rank_of(i)).collect();
-            region_slots(map, &folders, &ranks)
+            region_slots(map, &keys, &ranks)
         });
         let input = Arc::new(GraphInput {
             keys: notes.iter().map(|note| note.path().to_owned()).collect(),
@@ -178,6 +188,7 @@ impl PreparedGraph {
             recent,
             info,
             folders,
+            lands: Arc::new(lands),
             incident,
             by_path,
             input,
@@ -298,7 +309,7 @@ impl GraphJob {
             .as_ref()
             .is_some_and(|path| notes.iter().any(|note| &note.path == path));
         let fallback = default_selection(notes);
-        let visible_mask = filter.visible_mask(notes, chrono::Utc::now());
+        let visible_mask = filter.visible_mask(notes, &graph.lands, chrono::Utc::now());
         BuiltGraph {
             epoch,
             snapshot,

@@ -478,7 +478,7 @@ impl SceneCache {
 }
 
 /// What a scene needs that depends on neither the camera nor the pointer, made once per base:
-/// the folder colours the nodes ask for and the Map level's region colours (each a string-keyed
+/// the land colours the nodes ask for and the Map level's region colours (each a string-keyed
 /// lookup, asked for again by every node, link and dot of every frame before).
 ///
 /// What is left to each frame, because it is in screen pixels or follows the zoom or the hover
@@ -488,20 +488,17 @@ impl SceneCache {
 /// land rings, and the paths tessellated from them (a land keeps its paths only when its rings
 /// did not move; see [`Prior`]).
 struct SceneBase {
-    /// The colour of each of `memory::FOLDERS`.
-    folders: Vec<Color>,
+    /// The colour of each of the vault's lands (`GraphState::lands`).
+    lands: Vec<Color>,
     /// The Map level's region colours by region id (empty at the Region level).
     regions: Vec<Color>,
 }
 
 impl SceneBase {
     fn new(graph: &GraphState, theme: &crate::theme::Theme) -> Self {
-        let c = &theme.colors;
+        let colors = theme.colors.land_colors(graph.lands.keys());
         Self {
-            folders: memory::FOLDERS
-                .iter()
-                .map(|folder| c.folder_color(folder))
-                .collect(),
+            lands: graph.lands.keys().map(|key| colors.get(key)).collect(),
             regions: map_level_of(graph)
                 .map(|level| region_colors(level, theme))
                 .unwrap_or_default(),
@@ -528,9 +525,9 @@ fn map_level_of(graph: &GraphState) -> Option<&MapLevel> {
 }
 
 fn region_colors(level: &MapLevel, theme: &crate::theme::Theme) -> Vec<Color> {
-    (level.map.regions.iter())
-        .map(|region| theme.colors.folder_color(&region.name))
-        .collect()
+    let keys = || level.map.regions.iter().map(|region| region.name.as_str());
+    let colors = theme.colors.land_colors(keys());
+    keys().map(|key| colors.get(key)).collect()
 }
 
 /// Coastline alpha when calm and when hovered, plus the faint hover tint.
@@ -746,22 +743,11 @@ fn build_scene_on(
     // Curves only once zoomed in; `curved_edge_limit` then says how many edges (in drawing
     // order: lit first, then by importance) are curved.
     let curve_ok = !points && zoom >= 0.2;
-    // Every link and node asks for its folder's colour, a string-keyed lookup: the known
-    // folders' colours are worked out once per base (see `SceneBase`) and picked by the node's
-    // group.
-    let known = &shared.folders;
+    // Every link and node asks for its land's colour: they are worked out once per base (see
+    // `SceneBase`).
     let color = |index: usize| {
-        let folder = &graph.info[index].folder;
-        match graph.groups.get(index) {
-            Some(&group)
-                if memory::FOLDERS
-                    .get(group)
-                    .is_some_and(|name| *name == &**folder) =>
-            {
-                known[group]
-            }
-            _ => c.folder_color(folder),
-        }
+        let info = &graph.info[index];
+        (shared.lands.get(info.land).copied()).unwrap_or_else(|| c.folder_color(&info.folder))
     };
     let base = theme.backdrop(c.base);
 
@@ -789,11 +775,7 @@ fn build_scene_on(
         });
         if folder_alpha > 0.01 {
             folders.push(LabelDraw {
-                text: memory::FOLDERS
-                    .get(group)
-                    .copied()
-                    .unwrap_or("other")
-                    .into(),
+                text: graph.lands.group_name(group),
                 at: [center[0], center[1] - rms - s.text_title * 2.0],
                 color: c.muted.fade(folder_alpha),
                 size: s.text_title,
@@ -1593,7 +1575,7 @@ fn map_scene(
         let scale = theme.graph.region_name_size * map_zoom_boost(zoom);
         let size = (base_size * scale / 4.0).round() * 4.0;
         let label = LabelDraw {
-            text: region.name.clone().into(),
+            text: region.label.clone().into(),
             at: [at[0], at[1] - size * LABEL_LINE_HEIGHT * 0.5],
             color: if hover.is_some_and(|hovered| hovered != id) {
                 c.text.fade(0.75)

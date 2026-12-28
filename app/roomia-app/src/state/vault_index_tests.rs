@@ -15,6 +15,7 @@ fn meta() -> BuildMeta {
         built_at_ns: BUILT_AT,
         map_seed: 42,
         critical_hash: critical_hash(&["decisions/".to_owned()]),
+        wiki: true,
     }
 }
 
@@ -75,7 +76,7 @@ impl NoteSource for Disk {
 /// Header length for `meta()`: fixed fields plus its two short strings.
 fn header_end(_: &[u8]) -> usize {
     let meta = meta();
-    8 + 4 + 2 + meta.app_version.len() + 8 + 2 + meta.head.unwrap().len() + 8 * 7
+    8 + 4 + 1 + 2 + meta.app_version.len() + 8 + 2 + meta.head.unwrap().len() + 8 * 7
 }
 
 /// Recomputes both checksums, so a test can reach the structural checks behind them.
@@ -249,6 +250,25 @@ fn missing_file_is_rebuilt() {
     ));
     assert_eq!(index.len(), 3);
     assert!(VaultIndex::open(&path, &expect()).is_ok());
+}
+
+#[test]
+fn the_first_bytes_tell_whether_the_wiki_is_in_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.bin");
+    assert_eq!(built_with_wiki(&path), None);
+    for wiki in [true, false] {
+        let index = build(&BuildMeta { wiki, ..meta() }, &vault(3)).unwrap();
+        write_atomic(&path, &index).unwrap();
+        assert_eq!(built_with_wiki(&path), Some(wiki));
+        let opened = VaultIndex::open(&path, &expect()).unwrap();
+        assert_eq!(opened.header().meta.wiki, wiki);
+    }
+    // An index of another schema counts as none.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[8..12].copy_from_slice(&(SCHEMA_VERSION - 1).to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(built_with_wiki(&path), None);
 }
 
 #[test]

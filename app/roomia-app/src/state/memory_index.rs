@@ -6,6 +6,7 @@ use std::{collections::HashMap, sync::Arc};
 use roomia_core::vault::Names;
 
 use super::{
+    lands::is_wiki,
     memory::{BulletinEntry, BulletinFilter, GraphFacts, link_target},
     note_tree::{Row, TreeNode},
 };
@@ -73,30 +74,56 @@ impl std::fmt::Debug for Derived {
 }
 
 /// Where a `[[link]]` goes: the vault's [`Names`] (path, then title, then alias, as lint and the
-/// linker resolve it), then, only in the app, a note's summary.
+/// linker resolve it), then, only in the app, a note's summary. A page of the wiki is reached by its
+/// whole path only: core does not list the pages, so no title or alias of a note may lead to one.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct ResolveIndex {
     names: Names,
+    /// The notes `names` was built from, as positions in the caller's list.
+    notes: Vec<usize>,
+    /// The wiki's pages by vault path without `.md`, in lowercase.
+    pages: HashMap<String, usize>,
     summaries: HashMap<String, usize>,
 }
 
 impl ResolveIndex {
     pub fn new<N: GraphFacts>(notes: &[N]) -> Self {
-        let names = Names::new(notes.iter().map(|note| (note.path(), note.aliases())));
+        let mut own = Vec::with_capacity(notes.len());
+        let mut pages = HashMap::new();
         let mut summaries = HashMap::new();
         for (index, note) in notes.iter().enumerate() {
+            let path = note.path();
+            if is_wiki(path) {
+                let path = path.strip_suffix(".md").unwrap_or(path);
+                pages.insert(path.to_lowercase(), index);
+                continue;
+            }
+            own.push(index);
             if let Some(summary) = note.summary() {
                 summaries.entry(summary.to_lowercase()).or_insert(index);
             }
         }
-        Self { names, summaries }
+        let names = own.iter().map(|&index| &notes[index]);
+        Self {
+            names: Names::new(names.map(|note| (note.path(), note.aliases()))),
+            notes: own,
+            pages,
+            summaries,
+        }
     }
 
     pub fn resolve(&self, target: &str) -> Option<usize> {
         let target = link_target(target)?;
-        self.names
-            .named(target)
-            .or_else(|| self.summaries.get(&target.to_lowercase()).copied())
+        if let Some(note) = self.names.named(target) {
+            return self.notes.get(note).copied();
+        }
+        let target = target.to_lowercase();
+        // The page of `notes.md` is `notes.md.md`, so the name as written goes first.
+        self.pages
+            .get(&target)
+            .or_else(|| self.pages.get(target.strip_suffix(".md")?))
+            .or_else(|| self.summaries.get(&target))
+            .copied()
     }
 }
 

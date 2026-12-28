@@ -549,6 +549,8 @@ pub(super) struct ProjectView {
     /// Why the last file could not be opened, or what the last `o` / `c` did.
     notice: Option<String>,
     goto: Option<GoTo>,
+    /// The line the file being read opens on (see [`ProjectView::open_at`]).
+    open_line: Option<u32>,
     frames: Option<Rc<RefCell<FrameLog>>>,
 }
 
@@ -585,6 +587,7 @@ impl ProjectView {
             claims_task: None,
             notice: None,
             goto: None,
+            open_line: None,
             frames: std::env::var_os("ROOMIA_FRAME_STATS")
                 .is_some()
                 .then(Default::default),
@@ -944,6 +947,14 @@ impl ProjectView {
         cx.notify();
     }
 
+    /// Opens `path` (from the workspace's root) on `line`, for another tab's link into the code.
+    pub(super) fn open_at(&mut self, path: String, line: u32, cx: &mut Context<Self>) {
+        self.switch_sub(ProjectSub::Files, cx);
+        self.open_file(path, cx);
+        self.open_line = Some(line);
+        cx.notify();
+    }
+
     /// Reads `path` off the UI thread; the file shows when it is ready. A newer request or any
     /// navigation drops the task, so a slow read never replaces what the user moved on to.
     fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
@@ -953,6 +964,7 @@ impl ProjectView {
         let root = root.clone();
         let limits = self.limits;
         self.notice = None;
+        self.open_line = None;
         self.loading = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn({
@@ -981,6 +993,13 @@ impl ProjectView {
         self.image.set(loaded.image);
         self.image_size = loaded.image_size;
         self.file_scroll = UniformListScrollHandle::new();
+        if let Some(line) = self.open_line.take() {
+            let lines = self.listing.file().map_or(0, OpenFile::line_count);
+            let line = project_file::clamp_line(line, lines);
+            self.listing.set_cursor(line);
+            self.file_scroll
+                .scroll_to_item_strict((line as usize).saturating_sub(1), ScrollStrategy::Center);
+        }
         if self.listing.blame_on() {
             self.start_blame(cx);
         }
@@ -1249,6 +1268,10 @@ impl ProjectView {
 
     fn set_sub(&mut self, sub: ProjectSub, window: &mut Window, cx: &mut Context<Self>) {
         self.focus(window, cx);
+        self.switch_sub(sub, cx);
+    }
+
+    fn switch_sub(&mut self, sub: ProjectSub, cx: &mut Context<Self>) {
         if self.sub == sub {
             return;
         }
