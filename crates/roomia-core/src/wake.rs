@@ -1340,6 +1340,66 @@ fn write_records(room: &Path, records: &BTreeMap<DeliveryKey, DeliveryRecord>) -
     atomic_write_private(&path, &bytes).with_context(|| format!("writing {}", path.display()))
 }
 
+/// The exact provider session id `record` is bound to: its recorded `session`, or for Codex —
+/// whose record never learns the id of a new session — the thread id found in this launch's
+/// rollout (`wake_codex::find_thread` under the leader's sessions folder, matched by the
+/// leader's working directory and a start not before the launch, and not one of the room's jobs).
+/// `None` for a session picked in Codex's own list: its rollout is older than this launch, so a
+/// newer one is some other session.
+pub fn bound_session_id(record: &crate::leaders::Record) -> Option<String> {
+    if let Some(session) = record
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(session.to_owned());
+    }
+    if record.program != "codex" || record.picked {
+        return None;
+    }
+    let home = crate::wake_codex::codex_home(record).ok()?;
+    let sessions = crate::wake_codex::sessions_dir(home.as_deref())?;
+    crate::wake_codex::find_thread(&sessions, &record.workspace, record.started, || {
+        crate::jobs::session_ids(&record.room)
+    })
+}
+
+/// Launch generations of active registrations in `registry` matching `record` (same program and
+/// exact session id, resolved through [`bound_session_id`] for Codex).
+pub fn matching_generations(registry: &Registry, record: &crate::leaders::Record) -> Vec<u64> {
+    let Some(session_id) = bound_session_id(record) else {
+        return Vec::new();
+    };
+    let mut matched = BTreeSet::new();
+    for entry in registry.entries() {
+        if !entry.revoked
+            && entry.registration.program == record.program
+            && entry.registration.session_id.as_deref() == Some(session_id.as_str())
+        {
+            matched.insert(entry.registration.generation);
+        }
+    }
+    matched.into_iter().collect()
+}
+
+/// Revokes any persisted active registration in `room` matching `record`, after its leader was
+/// ended. A failure is only reported: the leader is already gone.
+pub fn revoke_record_on_disk(room: &Path, record: &crate::leaders::Record) {
+    if !registry_path(room).is_file() {
+        return;
+    }
+    let result = Registry::load(room).and_then(|mut registry| {
+        for generation in matching_generations(&registry, record) {
+            registry.revoke(generation)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        eprintln!("wake revoke {}: {error:#}", room.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, collections::VecDeque};

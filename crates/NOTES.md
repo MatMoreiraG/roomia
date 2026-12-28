@@ -180,6 +180,13 @@ signals the parent inherited as ignored stay ignored for the CLI. The exit code 
   (`providers/<program>/lead.rs`, `session`) and refuses what the program cannot do. The facts
   per program are `LEAD_SESSIONS` in `roomia-core/src/adapters/<program>.rs`; a unit test checks
   that both agree.
+- **End and take over from a terminal.** `roomia leader stop [--pid PID]` and
+  `roomia lead ACCOUNT --take-over` (`roomia-cli/src/desktop.rs`) do what the app does, with
+  core's `leaders::end_and_check` (which processes left behind still matter) and
+  `wake::revoke_record_on_disk`. Both pass `user_command`, so a job or a leader session is
+  refused. A take-over needs the running leader's account and a program that can resume, checked
+  before anything is ended; with processes left behind it resumes nothing. `roomia update check`
+  (core `updates`) and `roomia crash list|show` (core `crash_reports`) share the app's code too.
 - **Rooms index.** `RoomsIndex` entries carry `leaders` (running ones); a room with a running
   leader and no jobs is listed too. `roomia status --json` shows them.
 - Only leaders started by `roomia lead` are recorded. A CLI started directly, with roomia only

@@ -103,6 +103,8 @@ Before you switch, the outgoing leader writes `.roomia/deliverables/handoff-lead
 
 `roomia lead claude --resume` continues the last session that account led, `--resume ID` names one, and `--fork` resumes a copy under a new id and leaves the original alone.
 
+From your own terminal, `roomia leader stop` ends the room's running leader (`--pid` picks one of several), and `roomia lead claude --take-over` ends it and resumes its session here. Both are refused inside an agent job or a leader session. `roomia update check` asks GitHub for the newest release, only when you run it, and `roomia crash list` and `roomia crash show` read the desktop app's crash reports.
+
 The desktop app can end a leader that is still running, on Linux, macOS and Windows. On Windows that ends the leader's whole process tree at once, apart from the room's running jobs. `roomia rooms rename NAME` renames the project folder on macOS and Linux (on Linux it needs GNU libc), once no leader is running in the room. Renaming a room is not available on Windows yet.
 
 ## All your AIs, working at the same time

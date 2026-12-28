@@ -5,6 +5,9 @@ roomia-app leaves evidence when it dies. All files are in `~/.local/state/roomia
 The app shows a warning while the volume of that folder has less than 10 GiB free
 (`ROOMIA_MIN_FREE_DISK=0` turns it off).
 
+`roomia crash list` lists the reports in `crashes/`, newest first, and `roomia crash show [NAME]`
+prints one (the newest without a name).
+
 | File | What it is |
 |---|---|
 | `crashes/<timestamp>-panic.md` | Written by the panic hook. Newest 20 crash reports are kept. |

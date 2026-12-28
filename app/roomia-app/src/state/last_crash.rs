@@ -2,12 +2,10 @@
 //! (`docs/crash-report.md`). The app shows this on its first screen after a run that did not exit
 //! cleanly. Everything here is pure: it only reads the folder, so it is easy to test.
 
-use std::{
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Utc};
+use roomia_core::crash_reports::report_files;
 use serde_json::Value;
 
 /// The most events the notice keeps.
@@ -139,23 +137,6 @@ fn marker_report(marker: &Value, key: &str) -> Option<(PathBuf, String)> {
     let path = PathBuf::from(marker.get(key)?.as_str()?);
     let text = std::fs::read_to_string(&path).ok()?;
     (!text.trim().is_empty()).then_some((path, text))
-}
-
-/// `*.SUFFIX` files under `dir`, oldest first.
-fn report_files(dir: &Path, suffix: &str) -> Vec<(PathBuf, SystemTime)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(PathBuf, SystemTime)> = entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(suffix))
-        .filter_map(|entry| {
-            let time = entry.metadata().ok()?.modified().ok()?;
-            Some((entry.path(), time))
-        })
-        .collect();
-    files.sort_by_key(|(_, time)| *time);
-    files
 }
 
 /// The newest `*.SUFFIX` written at or after `since`, with its text.

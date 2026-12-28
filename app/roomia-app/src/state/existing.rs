@@ -10,14 +10,12 @@
 
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use roomia_core::leaders::{
-    self, Activity, Ended, Grace, LeftoverProcess, Liveness, Record, TakeOver,
-};
+use roomia_core::leaders::{self, Activity, Liveness, Record, TakeOver};
+pub use roomia_core::leaders::{Leftovers, Resume, check_leftovers, end_for_resume};
 use roomia_core::registry::RoomPaths;
 
 /// A leader of the room that runs outside this window.
@@ -127,258 +125,11 @@ pub fn activity(record: &Record, sample: Duration) -> Activity {
     leaders::activity(record, sample)
 }
 
-/// The processes still worth showing after the other leader exited, apart from the ones that are
-/// not its leftovers at all.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Leftovers {
-    /// The old leader's processes that still run; these need a decision.
-    pub remaining: Vec<LeftoverProcess>,
-    /// The runner of a job of this room and what it started (the merge gate, a called agent);
-    /// grouped apart, never blocking, since the job keeps its own lifecycle.
-    pub jobs: Vec<LeftoverProcess>,
-    /// Older roomia processes whose binary an install replaced (`... (deleted)`); mentioned in one
-    /// short line, never blocking.
-    pub replaced: Vec<LeftoverProcess>,
-}
-
-impl Leftovers {
-    /// `Ready` once nothing remains that needs a decision: jobs of this room and replaced
-    /// binaries are shown but never block.
-    fn into_resume(self) -> Resume {
-        if self.remaining.is_empty() {
-            Resume::Ready
-        } else {
-            Resume::AskAbout(self)
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Resume {
-    Ready,
-    AskAbout(Leftovers),
-}
-
-/// End the other leader. Ask before resuming if any remaining processes need attention.
-pub fn end_for_resume(record: &Record, grace: Grace) -> Result<Resume, String> {
-    match leaders::end(record, grace) {
-        Ok(Ended::Gone { .. }) => Ok(Resume::Ready),
-        Ok(Ended::LeftOver { processes, .. }) => Ok(resolve(&record.room, processes)),
-        Err(error) => Err(format!(
-            "could not end the other leader: {error:#}. Nothing was resumed."
-        )),
-    }
-}
-
-/// Retry after the leader's exit was confirmed. Only check the remaining processes.
-pub fn check_leftovers(record: &Record, wait: Duration) -> Resume {
-    let runners = roomia_core::jobs::running_runners(&record.room);
-    let processes = roomia_term::reap::processes();
-    let job_processes = process_details(&processes);
-    let worktrees = job_worktree_dirs(&record.room);
-    let leftovers =
-        leaders::wait_for_leftovers_filtered(&record.run, record.pid, wait, |leftovers| {
-            let processes = roomia_term::reap::processes();
-            !filter_leftovers_with_job_processes(
-                std::process::id(),
-                &runners,
-                &processes,
-                &job_processes,
-                &worktrees,
-                leftovers.to_vec(),
-            )
-            .remaining
-            .is_empty()
-        });
-    resolve(&record.room, leftovers)
-}
-
-/// Split what `wait_for_leftovers` found from the processes that are not the old leader's. The
-/// runners of this room's live jobs are read here, so the pure split below can be tested with
-/// made-up process trees.
-fn resolve(room: &Path, leftovers: Vec<LeftoverProcess>) -> Resume {
-    let processes = roomia_term::reap::processes();
-    let runners = roomia_core::jobs::running_runners(room);
-    let job_processes = process_details(&processes);
-    let worktrees = job_worktree_dirs(room);
-    filter_leftovers_with_job_processes(
-        std::process::id(),
-        &runners,
-        &processes,
-        &job_processes,
-        &worktrees,
-        leftovers,
-    )
-    .into_resume()
-}
-
-/// Split leftovers using the app's process tree and the known live job runner pids.
-#[cfg(all(test, unix))]
-fn filter_leftovers(
-    own: u32,
-    runners: &[u32],
-    processes: &[roomia_term::reap::Process],
-    leftovers: Vec<LeftoverProcess>,
-) -> Leftovers {
-    filter_leftovers_with_job_processes(own, runners, processes, &[], &[], leftovers)
-}
-
-/// Split what remains apart from the app's own processes, this room's jobs and replaced binaries.
-/// Pure: all process data and the worktrees directory are passed in.
-///
-/// The app's process tree inherited the run id but is not the old leader's, so it is dropped. A
-/// process under a running or merging job runner, a `roomia job-run` process or a job worktree is
-/// kept apart: the job owns it and keeps running. Replaced binaries are kept apart too. Neither
-/// group blocks the resume.
-fn filter_leftovers_with_job_processes(
-    own: u32,
-    runners: &[u32],
-    processes: &[roomia_term::reap::Process],
-    job_processes: &[ProcessDetails],
-    worktrees: &[PathBuf],
-    leftovers: Vec<LeftoverProcess>,
-) -> Leftovers {
-    let own_tree = tree(processes, [own]);
-    let job_roots = runners
-        .iter()
-        .copied()
-        .chain(job_processes.iter().filter_map(|process| {
-            (is_job_runner(&process.command_line)
-                || process
-                    .cwd
-                    .as_deref()
-                    .is_some_and(|cwd| worktrees.iter().any(|worktree| cwd.starts_with(worktree))))
-            .then_some(process.pid)
-        }));
-    let job_tree = tree(processes, job_roots);
-    let mut split = Leftovers::default();
-    for leftover in leftovers {
-        let command_line = job_processes
-            .iter()
-            .find(|process| process.pid == leftover.pid)
-            .map(|process| process.command_line.as_slice())
-            .unwrap_or_default();
-        if own_tree.contains(&leftover.pid) {
-            continue;
-        }
-        if job_tree.contains(&leftover.pid) {
-            split.jobs.push(leftover);
-        } else if is_never_leftover(&leftover.name, command_line) {
-            continue;
-        } else if is_idle_replaced_roomia(&leftover.name, command_line) {
-            split.replaced.push(leftover);
-        } else {
-            split.remaining.push(leftover);
-        }
-    }
-    split
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ProcessDetails {
-    pid: u32,
-    command_line: Vec<OsString>,
-    cwd: Option<PathBuf>,
-}
-
-#[cfg(target_os = "linux")]
-fn process_details(processes: &[roomia_term::reap::Process]) -> Vec<ProcessDetails> {
-    processes
-        .iter()
-        .map(|process| ProcessDetails {
-            pid: process.pid,
-            command_line: roomia_platform::process::command_line(process.pid).unwrap_or_default(),
-            cwd: std::fs::read_link(format!("/proc/{}/cwd", process.pid)).ok(),
-        })
-        .collect()
-}
-
-/// macOS gives command lines but no working folders.
-#[cfg(target_os = "macos")]
-fn process_details(processes: &[roomia_term::reap::Process]) -> Vec<ProcessDetails> {
-    processes
-        .iter()
-        .map(|process| ProcessDetails {
-            pid: process.pid,
-            command_line: roomia_platform::process::command_line(process.pid).unwrap_or_default(),
-            cwd: None,
-        })
-        .collect()
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_details(_processes: &[roomia_term::reap::Process]) -> Vec<ProcessDetails> {
-    Vec::new()
-}
-
-fn job_worktree_dirs(room: &Path) -> Vec<PathBuf> {
-    // If state paths cannot be read, leave these processes in `remaining` rather than exempting
-    // them from the user's decision.
-    roomia_core::room::Room::open(room)
-        .and_then(|room| roomia_core::workspace::process_worktree_dirs(&room))
-        .unwrap_or_default()
-}
-
-/// Processes that are never the old leader's leftovers: the app itself, a roomia MCP server, and
-/// cargo or rustc builds started from the old session. A replaced binary (`... (deleted)`) is
-/// recognised by the same names.
-fn is_never_leftover(name: &str, command_line: &[OsString]) -> bool {
-    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
-    let is_roomia = command_line
-        .first()
-        .and_then(|program| Path::new(program).file_name())
-        .is_some_and(|program| program.to_string_lossy().starts_with("roomia"));
-    matches!(name, "roomia-app" | "cargo" | "rustc")
-        || (is_roomia
-            && command_line
-                .iter()
-                .skip(1)
-                .any(|argument| argument == "mcp"))
-}
-
-/// A roomia whose binary an install replaced and that runs no agent. A replaced `call`, `worker`
-/// or `lead` can still write to the room, and so can any other replaced program.
-fn is_idle_replaced_roomia(name: &str, command_line: &[OsString]) -> bool {
-    name == "roomia (deleted)"
-        && !command_line
-            .iter()
-            .skip(1)
-            .any(|argument| argument == "call" || argument == "worker" || argument == "lead")
-}
-
-fn is_job_runner(command_line: &[OsString]) -> bool {
-    let is_roomia = command_line
-        .first()
-        .and_then(|program| Path::new(program).file_name())
-        .is_some_and(|name| name == "roomia");
-    is_roomia && command_line.iter().any(|argument| argument == "job-run")
-}
-
-/// `roots` and every descendant of them in `processes`.
-fn tree(
-    processes: &[roomia_term::reap::Process],
-    roots: impl IntoIterator<Item = u32>,
-) -> BTreeSet<u32> {
-    let mut found: BTreeSet<u32> = roots.into_iter().collect();
-    loop {
-        let before = found.len();
-        let children: Vec<u32> = processes
-            .iter()
-            .filter(|process| found.contains(&process.parent))
-            .map(|process| process.pid)
-            .collect();
-        found.extend(children);
-        if found.len() == before {
-            break;
-        }
-    }
-    found
-}
-
 /// The stand-in leaders and the fake roomia are shell scripts.
 #[cfg(all(test, unix))]
 mod tests {
     use std::{
+        ffi::OsString,
         fs,
         process::{Command, Stdio},
         thread,
@@ -386,10 +137,33 @@ mod tests {
     };
 
     use chrono::Utc;
+    use roomia_core::leaders::{Grace, LeftoverProcess, ProcessDetails};
     use roomia_term::emulator::Answers;
 
     use super::*;
     use crate::state::leader::{Launch, find_roomia};
+
+    /// Core's split with the app's process list.
+    fn filter_leftovers_with_job_processes(
+        own: u32,
+        runners: &[u32],
+        processes: &[roomia_term::reap::Process],
+        job_processes: &[ProcessDetails],
+        worktrees: &[PathBuf],
+        leftovers: Vec<LeftoverProcess>,
+    ) -> Leftovers {
+        let parents: Vec<_> = processes.iter().map(|p| (p.pid, p.parent)).collect();
+        leaders::filter_leftovers(own, runners, &parents, job_processes, worktrees, leftovers)
+    }
+
+    fn filter_leftovers(
+        own: u32,
+        runners: &[u32],
+        processes: &[roomia_term::reap::Process],
+        leftovers: Vec<LeftoverProcess>,
+    ) -> Leftovers {
+        filter_leftovers_with_job_processes(own, runners, processes, &[], &[], leftovers)
+    }
 
     fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
         let start = Instant::now();

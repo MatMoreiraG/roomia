@@ -36,6 +36,7 @@ mod briefing;
 mod calls;
 mod choices;
 mod cost;
+mod desktop;
 mod handoff;
 mod instances;
 mod languages;
@@ -637,9 +638,28 @@ enum Action {
         /// With --resume: resume a copy under a new session id, leaving the original as it is.
         #[arg(long, requires = "resume")]
         fork: bool,
+        /// End the room's running leader of ACCOUNT and resume its session here. Only the user,
+        /// from their own terminal.
+        #[arg(long, conflicts_with_all = ["resume", "fork"])]
+        take_over: bool,
         /// Extra arguments for the CLI, after `--`.
         #[arg(last = true)]
         args: Vec<String>,
+    },
+    /// End a leader session of this room.
+    Leader {
+        #[command(subcommand)]
+        action: LeaderAction,
+    },
+    /// Check for a new release, as the app's About page does.
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
+    /// List and show the desktop app's crash reports.
+    Crash {
+        #[command(subcommand)]
+        action: CrashAction,
     },
     /// Print or run an interactive session for an agent. For Claude and Codex use call --continue.
     Open {
@@ -1455,6 +1475,34 @@ enum HandoffAction {
     Gemini {
         /// Task text to put in the handoff.
         task: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LeaderAction {
+    /// End the room's running leader. Only the user, from their own terminal.
+    Stop {
+        /// Process to end, when several leaders of the room run.
+        #[arg(long)]
+        pid: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateAction {
+    /// Ask GitHub for the newest release and compare it with this build. Runs only when asked
+    /// and sends what the app's check sends.
+    Check,
+}
+
+#[derive(Subcommand)]
+enum CrashAction {
+    /// List the crash reports, newest first.
+    List,
+    /// Print one report; the newest without NAME.
+    Show {
+        /// A file name `roomia crash list` shows.
+        name: Option<String>,
     },
 }
 
@@ -2479,8 +2527,35 @@ fn run(
             no_job_notifications,
             resume,
             fork,
+            take_over,
             args,
-        } => lead_command(account, no_job_notifications, resume, fork, args, room_path)?,
+        } => lead_command(
+            account,
+            no_job_notifications,
+            resume,
+            fork,
+            take_over,
+            args,
+            room_path,
+        )?,
+        Action::Leader {
+            action: LeaderAction::Stop { pid },
+        } => {
+            user_command()?;
+            desktop::leader_stop(&Room::open(room_path)?, pid)?;
+        }
+        Action::Update {
+            action: UpdateAction::Check,
+        } => println!(
+            "{}",
+            desktop::update_report(&roomia_core::updates::Curl, &desktop::BUILD)?
+        ),
+        Action::Crash {
+            action: CrashAction::List,
+        } => println!("{}", desktop::crash_list()?),
+        Action::Crash {
+            action: CrashAction::Show { name },
+        } => println!("{}", desktop::crash_show(name.as_deref())?),
         Action::Login { agent, yes } => login_command(agent, yes, room_path)?,
         Action::Agents { manual: Some(name) } => println!(
             "{}",
@@ -3610,16 +3685,28 @@ fn lead_command(
     no_job_notifications: bool,
     resume: Option<String>,
     fork: bool,
+    take_over: bool,
     args: Vec<String>,
     room_path: &Path,
 ) -> Result<()> {
+    if take_over {
+        user_command()?;
+    }
     user_terminal()?;
-    let room = Room::open(room_path)?;
+    // Absolute: a take-over starts the leader in the other leader's folder.
+    let room = Room::open(
+        roomia_core::platform::os::fs::canonicalize(room_path)
+            .unwrap_or_else(|_| room_path.to_owned()),
+    )?;
     profiles::ensure_room_valid(&room)?;
-    let resume = resume.map(|session| lead::Resume {
-        session: Some(session).filter(|session| !session.is_empty()),
-        fork,
-    });
+    let resume = if take_over {
+        Some(desktop::take_over(&room, &account, &args)?)
+    } else {
+        resume.map(|session| lead::Resume {
+            session: Some(session).filter(|session| !session.is_empty()),
+            fork,
+        })
+    };
     lead::run(
         &room,
         &account,

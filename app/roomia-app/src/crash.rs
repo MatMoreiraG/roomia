@@ -818,16 +818,7 @@ static LAST_TICK_MS: AtomicI64 = AtomicI64::new(0);
 static LOW_DISK_FREE: AtomicU64 = AtomicU64::new(DISK_NOT_LOW);
 const DISK_NOT_LOW: u64 = u64::MAX;
 
-pub(crate) fn state_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir).join("roomia"));
-    }
-    match std::env::var_os("HOME") {
-        Some(home) => Some(PathBuf::from(home).join(".local/state/roomia")),
-        // Windows usually has no HOME.
-        None => roomia_platform::dirs::state_root(),
-    }
-}
+pub(crate) use roomia_core::crash_reports::state_dir;
 
 /// The free bytes on the crash folder's volume when the last heartbeat found them low. Never
 /// blocks: it reads what the heartbeat thread stored.
