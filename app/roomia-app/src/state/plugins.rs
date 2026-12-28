@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use roomia_core::room::Room;
 use roomia_platform::fs as platform_fs;
 use roomia_plugin::{
@@ -761,9 +761,11 @@ impl Listing {
     pub fn refresh_line(&self, refreshing: bool) -> String {
         match (refreshing, self.refreshed, self.published) {
             (true, ..) => words::refreshing().into(),
-            (false, Some(at), _) => {
-                words::last_refreshed(&at.format("%Y-%m-%d %H:%M UTC").to_string())
-            }
+            (false, Some(at), _) => words::last_refreshed(
+                &at.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string(),
+            ),
             (false, None, Some(published)) => {
                 words::cached_copy_published(&published.format("%Y-%m-%d").to_string())
             }
@@ -1421,7 +1423,10 @@ folders = ["docs"]
         assert_eq!(done.market.verified.refreshed, Some(now));
         assert_eq!(
             done.market.verified.refresh_line(false),
-            format!("Last refreshed {}", now.format("%Y-%m-%d %H:%M UTC"))
+            format!(
+                "Last refreshed {}",
+                now.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+            )
         );
         assert_eq!(done.market.verified.refresh_line(true), "Refreshing…");
         let status = done.market.verified.status(now);

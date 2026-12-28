@@ -43,7 +43,7 @@ Returns `Some(text)` if the reply declares the work unfinished:
 Returns `None` otherwise. Ordinary leftovers (docs, unverified checks) do not count.
 
 ### `summary(report, task) -> String` (private)
-One-line summary for the session note: first sentence of `Done:`, else `Asked: ` + first sentence of task. Clipped to `SUMMARY_CHARS`.
+One-line summary for the session note: first sentence of `Done:` (also a `Done:` or `## Done` outside the parsed report), else `Asked: ` + first sentence of task. Clipped to `SUMMARY_CHARS`.
 
 ### Path helpers (private)
 - `session_path(id, date)` — `sessions/YYYY-MM/Job <id> (date).md`
