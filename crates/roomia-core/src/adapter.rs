@@ -2494,6 +2494,7 @@ fn run_call(
             quota.as_ref(),
             quota_checked_at,
         );
+        role.protection.clear_room_read_only();
         run(run_room, &call_config, &role, &mut session, &prompt)
             .map_err(|error| explain_timeout(agent, error))
     };
@@ -2991,6 +2992,7 @@ fn fix_round(
     let mut result = {
         let _watch = activity::watch_room(call.run_room);
         let _share = (call.watch)();
+        role.protection.clear_room_read_only();
         run(call.run_room, call.config, role, &mut session, prompt)
             .map_err(|error| explain_timeout(call.agent, error))
     };
@@ -3304,6 +3306,7 @@ pub(crate) fn role_command_with(
     writable: impl FnOnce() -> Result<Vec<PathBuf>>,
     additional_writable: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
+    role.protection.clear_room_read_only();
     let routing = room.path().join("routing.toml");
     let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
     let settings = Settings::load(room.path())?;
@@ -3350,7 +3353,7 @@ pub(crate) fn role_command_with(
     #[cfg(target_os = "linux")]
     if review {
         // Never consult the optional sandbox mode or the writable provider directories.
-        return platform::linux::codex_review(
+        let wrapper = platform::linux::codex_review(
             cmd,
             room.path(),
             &workspace,
@@ -3363,7 +3366,10 @@ pub(crate) fn role_command_with(
             },
             &crate::adapters::Codex::account(config),
         )
-        .context("Codex read-only sandbox unavailable");
+        .context("Codex read-only sandbox unavailable")?;
+        // A review binds the whole host read-only, the room included.
+        role.protection.mark_room_read_only();
+        return Ok(wrapper);
     }
     // The sandbox hides the session bus; a CLI with its login in the keyring gets it from here.
     #[cfg(target_os = "linux")]
@@ -3371,7 +3377,12 @@ pub(crate) fn role_command_with(
         && platform::keyring::needs_proxy(agent)?;
     #[cfg(not(target_os = "linux"))]
     let keyring = false;
-    platform::sandbox(
+    // With `Required`, success means wrapped. Only bubblewrap's mounts count: what roomwrap
+    // enforces on macOS and Windows is outside this repository.
+    let room_read_only = cfg!(target_os = "linux")
+        && role.capabilities.scope() == roles::EditScope::ReadOnly
+        && platform::effective_sandbox_mode(Some(role), sandbox) == SandboxMode::Required;
+    let wrapper = platform::sandbox(
         cmd,
         room.path(),
         &workspace,
@@ -3407,7 +3418,11 @@ pub(crate) fn role_command_with(
             }
             Ok(dirs)
         },
-    )
+    )?;
+    if room_read_only {
+        role.protection.mark_room_read_only();
+    }
+    Ok(wrapper)
 }
 
 /// The report this call's final reply should be, or `None` when the prompt keeps the old
