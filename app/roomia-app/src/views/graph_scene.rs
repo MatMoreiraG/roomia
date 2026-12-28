@@ -2110,6 +2110,7 @@ fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx
 mod tests {
     use super::*;
     use crate::state::graph_density::{Density, budget};
+    use crate::state::graph_filter::GraphFilter;
     use crate::state::graph_prepare::PreparedGraph;
     use crate::state::graph_sim::{GraphSim, Params};
     use crate::state::map_level::tests::{
@@ -2945,7 +2946,7 @@ mod tests {
         let mut camera = Camera::default();
         camera.viewport = [1200.0, 800.0];
         let (lo, hi) = level.bounds;
-        let (center, zoom) = camera.fit_for(&[lo, hi], 20.0).unwrap();
+        let (center, zoom) = camera.fit_for(&[lo, hi], 20.0, Lens::OFF).unwrap();
         camera.center = center;
         camera.zoom = zoom * shrink;
         MapView {
@@ -2975,6 +2976,46 @@ mod tests {
         let map = graph.map().cloned().expect("the graph has a map");
         let level = MapLevel::build(map, &notes, (graph.build_id(), 0));
         graph.map_level = Some(std::rc::Rc::new(level));
+    }
+
+    #[test]
+    fn a_new_rooms_two_unlinked_notes_are_both_drawn_through_the_lens() {
+        let theme = crate::theme::Theme::default();
+        let notes = [note("index.md", "type: index"), note("guide.md", "")];
+        // A wide view and a tall one: whichever way the two notes lie, one of them has them
+        // close to the middle of two opposite edges, where the lens stretches the most.
+        for size in [[1400.0, 400.0], [400.0, 1400.0], [800.0, 600.0]] {
+            let mut graph = GraphState::default();
+            graph.lens = Lens {
+                d: theme.graph.lens,
+            };
+            graph.set_notes(&notes, &[]);
+            let mask =
+                GraphFilter::default().visible_mask(&notes, &graph.lands, chrono::Utc::now());
+            graph.set_visible_mask(mask);
+            graph.viewport.set(Viewport {
+                origin: [0.0, 0.0],
+                size,
+            });
+            graph.show();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while graph.advance(Instant::now()) || graph.positions().len() != 2 {
+                assert!(Instant::now() < deadline, "never settled");
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            settle_camera(&mut graph);
+            attach_map(&mut graph);
+            assert!(graph.edges.is_empty());
+            let scene = build_scene(&graph, None, &theme, &budget(Density::High));
+            assert_eq!(scene.nodes.len(), 2, "{size:?}");
+            for node in 0..2 {
+                let at = graph.to_screen(graph.positions()[node]);
+                assert!(
+                    (0.0..=size[0]).contains(&at[0]) && (0.0..=size[1]).contains(&at[1]),
+                    "note {node} is off a {size:?} view at {at:?}"
+                );
+            }
+        }
     }
 
     #[test]
