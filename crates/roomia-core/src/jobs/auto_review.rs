@@ -159,6 +159,14 @@ fn risk(files: &[PathBuf], diff: &str) -> Option<Risk> {
     })
 }
 
+/// Adds [`risk`]'s reason to a diff reply, as information only: nothing when the change is not
+/// risky. The reply's keys are sorted, so this name keeps it ahead of the diff.
+pub(super) fn note_risk(reply: &mut Value, files: &[PathBuf], diff: &str) {
+    if let Some(risk) = risk(files, diff) {
+        reply["change_risk"] = risk.why.into();
+    }
+}
+
 /// The provider whose model an agent of `adapter` runs with `model`, when it can be told.
 fn provider(adapter: &str, model: Option<&str>) -> Option<&'static str> {
     const FAMILIES: &[(&str, &str)] = &[

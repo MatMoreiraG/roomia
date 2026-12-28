@@ -7328,6 +7328,10 @@ impl Jobs {
             .get_or_insert_with(crate::leaders::new_run_id);
         let mut result = json!({"id": job.id, "commit": review.commit, "base": review.base,
                                 "diff": null, "receipt": receipt});
+        // A file list that cannot be read only drops the note.
+        if let Ok(files) = pending.worktree.paths_between(&review.base, &review.commit) {
+            auto_review::note_risk(&mut result, &files, &diff);
+        }
         // Moved in afterwards: `json!` would copy it.
         result["diff"] = diff.into();
         if let Some(auto) = job.waiting_auto_review() {
@@ -14590,6 +14594,47 @@ mod tests {
                 assert_eq!(diff.contains(file), file == own, "{id}: {diff}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_diff_reply_names_the_risk_before_the_diff() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        set_review_mode(&room, "always")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        // A new file is sealed only when the job declared it.
+        let risky = sealed_job(&room, "risky", &["app.toml"], |job| {
+            job.access = Some(JobAccess {
+                edit: vec!["app.toml".into()],
+                ..JobAccess::default()
+            });
+        })?;
+        let plain = sealed_job(&room, "plain", &["seed.txt"], |_| {})?;
+        for (id, pending) in [("risky", &risky), ("plain", &plain)] {
+            assert!(waits(&jobs, id, pending)?.is_some(), "{id}");
+        }
+
+        let shown = jobs.show_diff(&room, "id risky")?;
+        assert_eq!(shown["change_risk"], "configuration: app.toml");
+        let text = serde_json::to_string(&shown)?;
+        assert!(
+            text.find("\"change_risk\"") < text.find("\"diff\""),
+            "{text}"
+        );
+        let other = jobs.show_diff(&room, "id plain")?;
+        assert!(other.get("change_risk").is_none(), "{other}");
+
+        // A landed job's diff comes from the project and says the same.
+        let receipt = shown["receipt"].as_str().context("receipt")?;
+        let (_, pending, _) = jobs.approve_review(&room, "risky", receipt, "fine")?;
+        let (outcome, ()) = merge_while(&room, "risky", pending, || Ok(()))?;
+        assert!(outcome.state.landed(), "{outcome:?}");
+        let landed = jobs.show_diff(&room, "id risky")?;
+        assert_eq!(landed["waiting"], false);
+        assert_eq!(landed["change_risk"], "configuration: app.toml");
         Ok(())
     }
 

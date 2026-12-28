@@ -866,7 +866,8 @@ impl Jobs {
         let source = job
             .diff_source()
             .map_err(|why| anyhow::anyhow!("{}: {}", job.id, why.text()))?;
-        let (base, commit, diff) = match source {
+        // A file list that cannot be read only drops the risk note.
+        let (base, commit, diff, files) = match source {
             Source::Review => {
                 drop(lock);
                 let mut result = self.review_diff(room, &format!("id {}", job.id))?;
@@ -878,7 +879,12 @@ impl Jobs {
                 let project = crate::room_locator::checkout_project(room)?;
                 let (base, diff) =
                     crate::workspace::diff_from(&project, &from, &commit, base.as_deref())?;
-                (base, commit, diff)
+                let files = crate::workspace::merge_numstat(&project, &base, &commit)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|file| PathBuf::from(file.path))
+                    .collect();
+                (base, commit, diff, files)
             }
             Source::Checkout { commit } => {
                 // Read without sealing: looking at a blocked job changes nothing in it.
@@ -890,8 +896,9 @@ impl Jobs {
                     .map_or_else(|| worktree.review_base(), |review| &review.base)
                     .to_owned();
                 let diff = worktree.review_diff(&base, &commit)?;
+                let files = worktree.paths_between(&base, &commit).unwrap_or_default();
                 drop(lock);
-                (base, commit, diff)
+                (base, commit, diff, files)
             }
         };
         let _lock = self.lock()?;
@@ -907,6 +914,7 @@ impl Jobs {
         self.save(&job)?;
         let mut result = json!({"id": job.id, "commit": commit, "base": base, "waiting": false,
                                 "diff": null, "receipt": receipt});
+        auto_review::note_risk(&mut result, &files, &diff);
         // Moved in afterwards: `json!` would copy it.
         result["diff"] = diff.into();
         Ok(result)

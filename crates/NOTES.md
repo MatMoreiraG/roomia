@@ -586,7 +586,8 @@ cheap model of another provider than the job's author read the diff of a risky j
 does. `Jobs::request_merge_review` runs it, once per sealed commit, and the verdict is kept on the
 job (`auto_review`). Risky (`risk`): a path or changed line that looks security sensitive, the merge
 queue, the vault, configuration, or more than 300 changed lines or 15 files. These are name and text
-matches, so they flag too much and can miss a change. A security sensitive change is never sent to
+matches, so they flag too much and can miss a change. A diff reply (`job_review_diff`) names the
+reason as `change_risk`, with `auto_review` on or off; it holds nothing. A security sensitive change is never sent to
 the model: it always waits for a review. It clears only with the exact verdict line its prompt asks
 for, carrying a token made for that call; anything else escalates, including a quota, role or agent
 refusal. Nobody having read a risky commit holds it too.
