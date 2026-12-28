@@ -293,6 +293,40 @@ pub fn categories(issues: &[Issue]) -> Vec<String> {
     set.into_iter().cloned().collect()
 }
 
+/// What to say when the repository has no remote on GitHub.
+pub const NOT_ON_GITHUB: &str = "This project is not on GitHub: it has no GitHub remote.";
+
+/// Reads `git remote -v`. `None` when some remote is, or may be, on GitHub; otherwise the
+/// hosts of the other remotes, which `gh` may still know as GitHub Enterprise.
+pub fn other_hosts(remotes: &str) -> Option<Vec<String>> {
+    let mut hosts = BTreeSet::new();
+    for url in remotes
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+    {
+        let (authority, ssh) = if let Some((scheme, rest)) = url.split_once("://") {
+            if scheme == "file" {
+                continue;
+            }
+            (rest.split('/').next().unwrap_or(rest), scheme.contains("ssh"))
+        } else {
+            // `user@host:path` is ssh; anything else, a drive letter included, is a local path.
+            match url.split_once(':') {
+                Some((host, _)) if host.len() > 1 && !host.contains(['/', '\\']) => (host, true),
+                _ => continue,
+            }
+        };
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host.split(':').next().unwrap_or(host).to_lowercase();
+        // A dotless ssh host is an alias from the ssh config, which only `gh` resolves.
+        if host.contains("github") || host.ends_with(".ghe.com") || (ssh && !host.contains('.')) {
+            return None;
+        }
+        hosts.insert(host);
+    }
+    Some(hosts.into_iter().collect())
+}
+
 /// Why a `gh` call that ran and failed did so, in one line. The order matters: the message
 /// for a remote on another host also mentions `gh auth login`.
 pub fn gh_reason(code: Option<i32>, stderr: &str) -> String {
@@ -303,7 +337,7 @@ pub fn gh_reason(code: Option<i32>, stderr: &str) -> String {
         "point to a known github host",
         "not a git repository",
     ]) {
-        "This project has no GitHub remote.".to_owned()
+        NOT_ON_GITHUB.to_owned()
     } else if has(&["has disabled issues"]) {
         "Issues are disabled for this repository.".to_owned()
     } else if has(&[
@@ -476,8 +510,29 @@ mod tests {
     }
 
     #[test]
+    fn only_remotes_off_github_are_named() {
+        for url in [
+            "https://github.com/example/repo.git",
+            "git@github.com:example/repo.git",
+            "ssh://git@ssh.github.com:443/example/repo.git",
+            "git@work:example/repo.git",
+            "https://acme.ghe.com/example/repo",
+        ] {
+            let remotes = format!("origin\t{url} (fetch)\n");
+            assert_eq!(other_hosts(&remotes), None, "{url}");
+        }
+        assert_eq!(other_hosts(""), Some(Vec::new()));
+        let remotes = "a\t/srv/repo.git (fetch)\n\
+                       b\tfile:///srv/repo.git (fetch)\n\
+                       c\tC:\\repo (fetch)\n\
+                       d\thttps://user@GitLab.com:8443/example/repo (fetch)\n\
+                       d\thttps://user@GitLab.com:8443/example/repo (push)\n";
+        assert_eq!(other_hosts(remotes), Some(vec!["gitlab.com".to_owned()]));
+    }
+
+    #[test]
     fn failures_get_one_clear_line() {
-        let remote = "This project has no GitHub remote.";
+        let remote = NOT_ON_GITHUB;
         assert_eq!(gh_reason(Some(1), "no git remotes found\n"), remote);
         assert_eq!(
             gh_reason(

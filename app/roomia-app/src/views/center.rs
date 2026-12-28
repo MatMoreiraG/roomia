@@ -140,6 +140,12 @@ mod words {
             "Click a room in the sidebar to see it here.",
         )
     }
+    pub fn no_rooms_hint() -> &'static str {
+        t(
+            "center.no_rooms_hint",
+            "Create a room for a project folder, or open one you already have.",
+        )
+    }
     pub fn no_leader_set() -> &'static str {
         t("center.no_leader_set", "no leader set")
     }
@@ -1937,6 +1943,7 @@ impl RoomiaApp {
         let c = &theme.colors;
         let s = &theme.sizes;
         let Some(selected) = room else {
+            let no_rooms = self.shell.index_loaded() && self.shell.entries().is_empty();
             return div()
                 .flex_1()
                 .flex()
@@ -1954,7 +1961,12 @@ impl RoomiaApp {
                         .text_color(hsla(c.muted))
                         .child(words::no_room_selected()),
                 )
-                .child(words::no_room_hint())
+                .child(if no_rooms {
+                    words::no_rooms_hint()
+                } else {
+                    words::no_room_hint()
+                })
+                .child(self.room_start_buttons(cx))
                 .into_any_element();
         };
         let focused = self.shell.selected() == room;

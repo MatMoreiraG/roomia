@@ -74,6 +74,7 @@ pub enum Icon {
     Code,
     File,
     Folder,
+    Plus,
     Close,
     Gear,
     Lock,
@@ -160,6 +161,10 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
                     (1.8, 4.2),
                 ],
             );
+        }
+        Icon::Plus => {
+            poly(&mut p, &[(7., 2.5), (7., 11.5)]);
+            poly(&mut p, &[(2.5, 7.), (11.5, 7.)]);
         }
         Icon::Close => {
             poly(&mut p, &[(3.5, 3.5), (10.5, 10.5)]);

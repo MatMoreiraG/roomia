@@ -184,7 +184,10 @@ mod words {
         t("project.reading_project", "Reading project…")
     }
     pub fn folder_empty() -> &'static str {
-        t("project.folder_empty", "This folder is empty.")
+        t(
+            "project.folder_empty",
+            "This folder is empty. Work done by jobs appears here after it lands.",
+        )
     }
     pub fn showing_up_to(cap: usize) -> String {
         t("project.showing_up_to", "Showing up to {cap} paths.").replace("{cap}", &cap.to_string())
