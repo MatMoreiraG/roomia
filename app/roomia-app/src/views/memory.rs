@@ -28,7 +28,7 @@ use crate::{
     state::memory::{
         self, AffectsRequest, AffectsView, BodyRequest, BodyView, MemoryNote, MemoryView,
         NoteRefresh, NoteReview, OutcomeTone, VaultResultKind, is_proposed, is_unverified,
-        note_title, outcome_tone, resolve_link, thousands,
+        note_title, outcome_tone, thousands,
     },
     state::memory_index::Backlinks,
     state::memory_read,
@@ -2200,7 +2200,14 @@ impl RoomiaApp {
                     } else {
                         entry.outcome.clone()
                     };
-                    let summary_el = linked_inline(&entry.summary, entry.index, notes, &theme, cx);
+                    let summary_el = linked_inline(
+                        &entry.summary,
+                        entry.index,
+                        self.memory.note_links(),
+                        notes,
+                        &theme,
+                        cx,
+                    );
                     div()
                         .id(ElementId::NamedInteger(
                             "memory-bulletin-row".into(),
@@ -3117,6 +3124,7 @@ fn note_metadata(note: &MemoryNote) -> String {
 fn linked_inline(
     text: &str,
     row_id: usize,
+    links: Option<&Backlinks>,
     notes: &[MemoryNote],
     theme: &crate::theme::Theme,
     cx: &mut Context<RoomiaApp>,
@@ -3148,7 +3156,9 @@ fn linked_inline(
             .split_once('|')
             .map(|(_, label)| label)
             .unwrap_or_else(|| target.split('#').next().unwrap_or(target));
-        let resolved = resolve_link(notes, target).and_then(|index| notes.get(index));
+        let resolved = links
+            .and_then(|links| links.resolve(target))
+            .and_then(|index| notes.get(index));
         if let Some(resolved) = resolved {
             let path = resolved.path.clone();
             let id = link_index;
