@@ -23,7 +23,7 @@ use super::{
     graph_scene::note_stem,
     widgets::{button, hsla, note as note_message, pill, tip},
 };
-use crate::state::line_input::{edit_chars, typed};
+use crate::state::line_input::{LineInput, Outcome, edit_chars, typed};
 use crate::{
     state::dropdown::TopCard,
     state::lands::is_wiki,
@@ -73,6 +73,15 @@ pub(super) mod words {
         t(
             "memory.new_note_disabled_tip",
             "Save or close the current editor first.",
+        )
+    }
+    pub fn note_title_placeholder() -> &'static str {
+        t("memory.note_title_placeholder", "Title of the new note")
+    }
+    pub fn note_title_hint() -> &'static str {
+        t(
+            "memory.note_title_hint",
+            "Enter creates the note, Esc cancels.",
         )
     }
     pub fn reading_vault() -> &'static str {
@@ -598,10 +607,11 @@ impl RoomiaApp {
             } else {
                 button(&theme, "memory-new", words::new_note(), true).on_click(cx.listener(
                     |this, _, window, cx| {
-                        this.memory_input = super::MemoryInput::Editor;
-                        this.memory_cursor = 0;
-                        this.memory_editor_focus.focus(window, cx);
-                        this.create_memory_note(cx);
+                        this.memory_input = super::MemoryInput::Title;
+                        this.memory_title = LineInput::default();
+                        this.memory.set_view(MemoryView::Notes);
+                        this.memory_title_focus.focus(window, cx);
+                        cx.notify();
                     },
                 ))
             });
@@ -617,6 +627,8 @@ impl RoomiaApp {
             self.wiki_parts_view(cx)
         } else if editor_open {
             self.memory_editor_view(cx)
+        } else if self.memory_input == super::MemoryInput::Title {
+            self.memory_title_view(cx)
         } else if view == MemoryView::Bulletin {
             self.memory_bulletin_view(cx)
         } else {
@@ -3042,7 +3054,7 @@ impl RoomiaApp {
                 }
                 cx.notify();
             }
-            super::MemoryInput::Finder => {}
+            super::MemoryInput::Finder | super::MemoryInput::Title => {}
             super::MemoryInput::Editor => {
                 let Some(editor) = &mut self.memory.editor else {
                     return;
@@ -3104,6 +3116,106 @@ impl RoomiaApp {
         .detach();
     }
 
+    /// The "New note" title field: Enter creates the note, Escape drops it.
+    fn memory_title_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let (before, after) = self.memory_title.split();
+        let empty = before.is_empty() && after.is_empty();
+        let focus = self.memory_title_focus.clone();
+        let input = div()
+            .id("memory-note-title")
+            .track_focus(&self.memory_title_focus)
+            .w_full()
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(c.accent))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor_text()
+            .text_size(px(s.text))
+            .text_color(hsla(c.text))
+            .child(before)
+            .child(div().w(px(1.)).h(px(s.text)).bg(hsla(c.accent_2)))
+            .child(after)
+            .when(empty, |el| {
+                el.child(
+                    div()
+                        .text_color(hsla(c.faint))
+                        .child(words::note_title_placeholder()),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, window, cx| {
+                    focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.memory_title_key(event, cx);
+            }));
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(480.))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(input)
+                    .child(
+                        div()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child(words::note_title_hint()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn memory_title_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        // Shortcuts pass through to the app.
+        if keystroke.modifiers.control || keystroke.modifiers.platform {
+            return;
+        }
+        let typed = typed(
+            keystroke.key_char.as_deref(),
+            keystroke.modifiers.control,
+            keystroke.modifiers.platform,
+        );
+        match self.memory_title.key(&keystroke.key, typed) {
+            Outcome::Edited => {}
+            Outcome::Submit => {
+                let title = self.memory_title.text();
+                self.memory_title = LineInput::default();
+                self.memory_input = super::MemoryInput::None;
+                self.create_memory_note(title, cx);
+            }
+            Outcome::Cancel => {
+                self.memory_title = LineInput::default();
+                self.memory_input = super::MemoryInput::None;
+                self.focus_pending = true;
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// Removes the empty file "New note" made for a note closed without saving, then reads the
     /// vault again so it leaves the tree.
     fn discard_new_note(&mut self, relative: String, cx: &mut Context<Self>) {
@@ -3129,18 +3241,23 @@ impl RoomiaApp {
         .detach();
     }
 
-    fn create_memory_note(&mut self, cx: &mut Context<Self>) {
+    fn create_memory_note(&mut self, title: String, cx: &mut Context<Self>) {
         let Some(room) = self.shell.selected().map(ToOwned::to_owned) else {
             self.memory.error = Some(words::select_room_before_creating().into());
             cx.notify();
             return;
         };
         self.memory.saving = true;
+        let title = title.trim().to_owned();
+        let title = (!title.is_empty()).then_some(title);
         let read_room = room.clone();
+        let read_title = title.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::state::memory_read::create_user_note(&read_room) })
+                .spawn(async move {
+                    crate::state::memory_read::create_user_note(&read_room, read_title.as_deref())
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.memory.saving = false;
@@ -3149,8 +3266,17 @@ impl RoomiaApp {
                 }
                 match result {
                     Ok(path) => {
-                        app.memory.open_new_note(path);
+                        // A titled note opens on its heading; an empty title keeps a blank note.
+                        let text = title
+                            .as_ref()
+                            .map_or_else(String::new, |title| format!("# {title}\n\n"));
+                        app.memory.open_new_note(path, text);
                         app.memory_input = super::MemoryInput::Editor;
+                        app.memory_cursor = app
+                            .memory
+                            .editor
+                            .as_ref()
+                            .map_or(0, |editor| editor.text.chars().count());
                         app.memory_editor_focus_pending = true;
                         app.read_memory(cx);
                     }
