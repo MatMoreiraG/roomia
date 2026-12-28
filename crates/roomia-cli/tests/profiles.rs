@@ -225,6 +225,45 @@ fn theme_and_hardware_read_and_refuse_to_write_from_an_agent_job() -> Result<()>
 }
 
 #[test]
+fn room_and_profile_writes_refuse_an_agent_job_and_room_get_reads() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let created = fixture.roomia(&["init"])?;
+    assert!(created.status.success(), "{}", stderr(&created));
+    let room = fixture.room();
+    let read = || -> Result<(String, String)> {
+        Ok((
+            fs::read_to_string(room.join("room.toml"))?,
+            fs::read_to_string(room.join("routing.toml"))?,
+        ))
+    };
+    let before = read()?;
+
+    let got = fixture.roomia(&["room", "get", "vault.wiki"])?;
+    assert!(got.status.success(), "{}", stderr(&got));
+    assert_eq!(stdout(&got).trim(), "true");
+
+    for args in [
+        &["room", "set", "room.chairs", "7"][..],
+        &["profile", "keep", "standard"],
+        &["profile", "apply", "standard"],
+        &["profile", "save-as", "mine"],
+    ] {
+        for marker in ["ROOMIA_JOB", "ROOMIA_ROLE"] {
+            let refused = fixture.run(args, &[(marker, "junior")], None)?;
+            assert!(!refused.status.success(), "{args:?} {marker}");
+            assert!(
+                stderr(&refused).contains("only the user"),
+                "{args:?}: {}",
+                stderr(&refused)
+            );
+        }
+    }
+    assert_eq!(read()?, before);
+    assert!(!fixture.config().join("profiles/mine.toml").exists());
+    Ok(())
+}
+
+#[test]
 fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
     let fixture = Fixture::new()?;
     let plain = fixture.roomia(&["settings", "list"])?;

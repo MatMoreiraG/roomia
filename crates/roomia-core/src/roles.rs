@@ -235,7 +235,7 @@ impl FromStr for Role {
 }
 
 /// The current dotted name of a room setting, including keys in obsolete role tables.
-pub(crate) fn current_setting(setting: &str) -> Cow<'_, str> {
+pub fn current_setting(setting: &str) -> Cow<'_, str> {
     if let Some(path) = setting.strip_prefix("roles.") {
         let (name, suffix) = path.split_at(path.find('.').unwrap_or(path.len()));
         let canonical = current_name(name);
