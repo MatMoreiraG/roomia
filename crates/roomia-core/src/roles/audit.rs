@@ -59,8 +59,8 @@ pub(crate) struct Protection {
     /// Paths outside the room that the sandbox binds read-only and the audit does not read.
     read_only: Vec<PathBuf>,
     pub(crate) isolated: Option<WorktreeMounts>,
-    /// Set once the sandbox of the current run is built with the room read-only for the agent.
-    /// Shared by clones: the command builder only borrows the role.
+    /// Set once the sandbox of the current run is built with the room's protected files read-only
+    /// for the agent. Shared by clones: the command builder only borrows the role.
     room_read_only: Arc<AtomicBool>,
 }
 
@@ -508,18 +508,19 @@ impl Audit {
             changes.push("the job committed files without commit permission".into());
         }
         let mut undo = Vec::new();
-        // A sandbox that mounted the room read-only rules out the agent as the writer of the
-        // room's own files.
-        let room_read_only = scope == EditScope::ReadOnly && role.protection.room_read_only();
+        // A sandbox that kept the room's files read-only rules out the agent as their writer: the
+        // config files for any role limited to less than the workspace, so a setting the person
+        // changes during the call is not its write, and the bookkeeping files for a read-only
+        // call. Without that sandbox nothing tells the writers apart, and the change is blamed.
+        let room_read_only = scope != EditScope::Workspace && role.protection.room_read_only();
         let not_the_jobs = |path: &Path| {
             room_read_only
-                && path
-                    .strip_prefix(&role.protection.room)
-                    .ok()
-                    .and_then(Path::to_str)
-                    .is_some_and(|name| {
-                        writes::files(&role.protection.room).any(|file| file == name)
-                    })
+                && path.strip_prefix(&role.protection.room).is_ok_and(|name| {
+                    (!can_commit && CONFIG_FILES.iter().any(|file| name.starts_with(file)))
+                        || (scope == EditScope::ReadOnly
+                            && writes::files(&role.protection.room)
+                                .any(|file| name == Path::new(file)))
+                })
         };
         for path in self
             .files
@@ -1361,6 +1362,39 @@ mod tests {
             || Ok(Vec::new()),
         )?;
         assert!(!senior.protection.room_read_only());
+        Ok(())
+    }
+
+    /// #385: a setting the person changes while an intern call runs is not the intern's write.
+    /// Without the sandbox that keeps the file from the intern, the same change is blamed.
+    #[test]
+    fn a_setting_changed_during_an_intern_call_is_blamed_only_without_the_sandbox() -> Result<()> {
+        for sandboxed in [true, false] {
+            let (dir, _) = repository()?;
+            let room = Room::init_with_workspace(dir.path().join(".roomia"), Some(dir.path()))?;
+            let intern = role(&room, 0)?;
+            assert_eq!(intern.capabilities.scope(), EditScope::Deliverables);
+            if sandboxed {
+                intern.protection.mark_room_read_only();
+            }
+            let before = Audit::capture(&intern)?;
+            let config = room.path().join("room.toml");
+            let mut text = fs::read_to_string(&config)?;
+            text.push_str("\n# changed in Settings\n");
+            atomic_write(&config, text.as_bytes())?;
+            let after = Audit::capture(&intern)?;
+            let mut report = crate::workspace::Report::read_only();
+            report.overlapped = false;
+            report.blame = Some([b".roomia/room.toml".to_vec()].into_iter().collect());
+            let blamed = before.violation(&after, &intern, &report);
+            if sandboxed {
+                assert!(blamed.is_none(), "{}", blamed.unwrap());
+            } else {
+                let blamed = blamed.context("expected a violation")?;
+                assert!(blamed.contains("protected path changed"), "{blamed}");
+                assert!(blamed.contains("room.toml"), "{blamed}");
+            }
+        }
         Ok(())
     }
 
