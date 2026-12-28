@@ -14,6 +14,8 @@ use std::{
 };
 
 use roomia_core::settings::is_theme_file_name;
+/// The filenames offered in Appearance, shared with `roomia theme`.
+pub use roomia_core::settings::{file_label, theme_files};
 use serde::{Deserialize, Serialize};
 
 use crate::state::graph_density::Density;
@@ -1882,26 +1884,6 @@ pub fn default_path() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
     Some(config.join("roomia").join("theme.toml"))
-}
-
-/// The filenames offered in Appearance, in display order after the default.
-pub fn theme_files(default: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(default.with_file_name("themes")) else {
-        return Vec::new();
-    };
-    let mut files: Vec<_> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            (is_theme_file_name(&name) && entry.path().is_file()).then_some(name)
-        })
-        .collect();
-    files.sort_unstable_by(|left, right| file_label(left).cmp(file_label(right)));
-    files
-}
-
-pub fn file_label(name: &str) -> &str {
-    name.strip_suffix(".toml").unwrap_or(name)
 }
 
 /// What the theme file held at the last check.
