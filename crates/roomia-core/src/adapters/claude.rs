@@ -153,7 +153,31 @@ impl Claude {
                 cmd.args(["--disallowedTools", &denied.join(",")]);
             }
         }
-        cmd.args(["--output-format", "stream-json", "--verbose", "-p", &prompt]);
+        Self::print_args(&mut cmd, &prompt);
+        cmd
+    }
+
+    fn print_args(cmd: &mut Command, prompt: &str) {
+        cmd.args(["--output-format", "stream-json", "--verbose", "-p", prompt]);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clean_cmd(&self, workspace: &Path, prompt: &str) -> Command {
+        let mut cmd = command(self.name(), workspace);
+        cmd.args([
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--setting-sources",
+            "",
+            "--no-session-persistence",
+            "--dangerously-skip-permissions",
+            "--disallowedTools",
+            "Agent,Task",
+        ]);
+        self.0.model_arg(&mut cmd, "--model");
+        self.0.effort_arg(&mut cmd);
+        Self::print_args(&mut cmd, prompt);
         cmd
     }
 }
@@ -420,18 +444,71 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
 
 /// `reply` stands in for the `result` event of a CLI that was stopped before it printed one.
 fn parse_with_reply(bytes: &[u8], reply: Option<&str>) -> Result<Turn> {
+    parse_observed(bytes, reply, None)
+}
+
+pub(crate) fn parse_observed(
+    bytes: &[u8],
+    reply: Option<&str>,
+    mut details: Option<(&mut crate::clean_call::Report, &Path)>,
+) -> Result<Turn> {
     let mut session = None;
     let mut result = None;
     let mut requests = Requests::default();
     let mut shell = Vec::new();
     for event in json_lines(bytes) {
         requests.observe(&event);
+        if let Some((report, cache)) = &mut details {
+            report.usage = requests.result.unwrap_or(requests.assistant);
+            if let Some(info) = claude_info(&event) {
+                let _ = cache_rate_event(cache, &event);
+                if info["status"] == "rejected" || requests.rejected_five_hour.is_some() {
+                    report.provider_error = Some("quota rejected".into());
+                }
+            }
+        }
         shell.extend(bash_commands(&event).map(str::to_owned));
         match event["type"].as_str() {
             Some("system") if event["subtype"] == "init" => {
                 session = event["session_id"].as_str().map(str::to_owned);
             }
-            Some("result") => result = Some(event),
+            Some("assistant") if !event["parent_tool_use_id"].is_string() => {
+                if let Some((report, _)) = &mut details
+                    && let Some(model) = event["message"]["model"].as_str()
+                    && model != "<synthetic>"
+                {
+                    report.model = Some(model.to_owned());
+                }
+            }
+            Some("result") => {
+                if let Some((report, _)) = &mut details {
+                    use crate::clean_call::AgentFailure;
+                    if report.model.is_none()
+                        && let Some(models) = event["modelUsage"].as_object()
+                        && models.len() == 1
+                    {
+                        report.model = models.keys().next().cloned();
+                    }
+                    match event["subtype"].as_str() {
+                        Some("error_max_turns" | "error_max_budget_usd") => {
+                            report.failure = Some(AgentFailure::BudgetExhausted)
+                        }
+                        Some("error_max_structured_output_retries") => {
+                            report.failure = Some(AgentFailure::InvalidSubmission)
+                        }
+                        Some("error_timeout") => report.failure = Some(AgentFailure::Timeout),
+                        Some("success") | None if event["is_error"] != true => {
+                            report.completed = true
+                        }
+                        _ => {
+                            report
+                                .provider_error
+                                .get_or_insert_with(|| event["result"].to_string());
+                        }
+                    }
+                }
+                result = Some(event);
+            }
             _ => {}
         }
     }
@@ -1580,7 +1657,10 @@ mod tests {
 
         // A final reply, then only Stop heartbeats: done with the reply, its usage and a warning.
         let (result, log, elapsed) = fake_claude_job(
-            &format!("{init}; {bash}; {bash_done}; {answer}; {early}; {}", endless(&late)),
+            &format!(
+                "{init}; {bash}; {bash_done}; {answer}; {early}; {}",
+                endless(&late)
+            ),
             long,
             grace,
         )?;

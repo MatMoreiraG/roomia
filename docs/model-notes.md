@@ -1,7 +1,14 @@
 # Model notes
 
-**The test described here is not in the program yet**, and roomia ships no results. Until you have
-some, the menu says "not tested" on every row and recommends none.
+Roomia ships no results. Until you have some, the menu says "not tested" on every row.
+
+Run `roomia scores test --agent NAME --model MODEL` to see the plan. Add `--yes` to spend
+quota and run it, or `--resume --yes` to continue. Results stay on this computer.
+
+Clean sessions require Linux, bubblewrap with user namespaces, and a Claude or Codex CLI
+with its own file-based login. Only the task folder is writable on the host. The CLI gets
+a fresh home and a read-only login file. If sign-in needs updating, refresh it outside
+the test before resuming. Other services and saved keys or tokens are refused.
 
 ## The menu
 

@@ -136,6 +136,64 @@ impl Codex {
             .map_or_else(|| codex_sessions(&config.home), |dir| dir.join("sessions"))
     }
 
+    fn exec_args(&self, cmd: &mut Command) {
+        cmd.args(["--skip-git-repo-check", "--json"]);
+        cmd.args(self.0.worker_args());
+        for arg in &self.0.args {
+            if arg == "--search" {
+                cmd.args(["-c", "web_search=\"live\""]);
+            } else {
+                cmd.arg(arg);
+            }
+        }
+        self.0.model_arg(cmd, "-m");
+        if let Some(effort) = self.0.effort {
+            cmd.args([
+                "-c",
+                &format!("model_reasoning_effort=\"{}\"", effort.name()),
+            ]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clean_cmd(&self, workspace: &Path, prompt: &str) -> Command {
+        let mut cmd = command(self.name(), workspace);
+        // The outer sandbox owns the writable roots. Nested workspace-write would
+        // create protected mount points in the delivery.
+        cmd.args(["exec", "--sandbox", "danger-full-access", "--cd"])
+            .arg(workspace);
+        self.exec_args(&mut cmd);
+        cmd.args([
+            "--ephemeral",
+            "--ignore-user-config",
+            "--no-read-memories",
+            "--no-subagents",
+            "-c",
+            "features.multi_agent_v2=false",
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.browser_use_external=false",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.remote_plugin=false",
+            "-c",
+            "features.hooks=false",
+            "-c",
+            "features.external_agent_memory_import=false",
+            "-c",
+            "features.skip_host_skill_discovery=true",
+            "-c",
+            "project_doc_max_bytes=0",
+            "--",
+            prompt,
+        ]);
+        cmd
+    }
+
     pub(crate) fn headless_cmd(
         &self,
         room: &Room,
@@ -165,22 +223,7 @@ impl Codex {
             cmd.arg("--add-dir").arg(dir);
         }
         adapter::add_draft_dir(&mut cmd, room, role);
-        cmd.args(["--skip-git-repo-check", "--json"]);
-        cmd.args(self.0.worker_args());
-        for arg in &self.0.args {
-            if arg == "--search" {
-                cmd.args(["-c", "web_search=\"live\""]);
-            } else {
-                cmd.arg(arg);
-            }
-        }
-        self.0.model_arg(&mut cmd, "-m");
-        if let Some(effort) = self.0.effort {
-            cmd.args([
-                "-c",
-                &format!("model_reasoning_effort=\"{}\"", effort.name()),
-            ]);
-        }
+        self.exec_args(&mut cmd);
         if let Some(limit) = session.compact {
             cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
         }
@@ -408,6 +451,13 @@ pub(crate) fn event_text(event: &Value) -> Option<&str> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Turn> {
+    parse_observed(bytes, None)
+}
+
+pub(crate) fn parse_observed(
+    bytes: &[u8],
+    mut details: Option<&mut crate::clean_call::Report>,
+) -> Result<Turn> {
     let mut session = None;
     let mut text = None;
     let mut totals = None;
@@ -416,6 +466,21 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut shell = Vec::new();
     for event in json_lines(bytes) {
         requests.observe(&event);
+        if let Some(report) = &mut details {
+            report.usage = totals.unwrap_or(requests.usage);
+            // Startup events can name the requested model before a fallback.
+            let answer = matches!(
+                event["type"].as_str(),
+                Some("model.request.completed" | "turn.completed")
+            ) || event_text(&event).is_some();
+            if answer
+                && let Some(model) = event["model"]
+                    .as_str()
+                    .or_else(|| event["item"]["model"].as_str())
+            {
+                report.model = Some(model.to_owned());
+            }
+        }
         match event["type"].as_str() {
             Some("thread.started") => session = event["thread_id"].as_str().map(str::to_owned),
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
@@ -428,6 +493,12 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
             Some("turn.completed") => {
                 let counts: &Value = &event["usage"];
                 totals = counts["input_tokens"].is_u64().then(|| usage(counts));
+                if let Some(report) = &mut details {
+                    report.usage = totals.unwrap_or(requests.usage);
+                    report.completed = true;
+                    // A completed turn supersedes transient retry notices.
+                    report.provider_error = None;
+                }
                 let metric = |key: &str| event[key].as_u64().or_else(|| counts[key].as_u64());
                 reported = CallMetrics {
                     context_start: metric("context_start"),
@@ -435,7 +506,34 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
                     steps: metric("steps"),
                 };
             }
-            Some("turn.failed") => anyhow::bail!("Codex reported a failed turn"),
+            Some("error") => {
+                if let Some(report) = &mut details {
+                    report.provider_error = error_text(&event["message"]);
+                }
+            }
+            Some("turn.failed") => {
+                if let Some(report) = &mut details {
+                    use crate::clean_call::AgentFailure;
+                    report.failure = match event["error"]["code"].as_str() {
+                        Some(
+                            "max_turns"
+                            | "budget_exhausted"
+                            | "max_tokens"
+                            | "context_length_exceeded",
+                        ) => Some(AgentFailure::BudgetExhausted),
+                        Some("turn_timeout") => Some(AgentFailure::Timeout),
+                        Some("invalid_submission" | "agent_aborted") => {
+                            Some(AgentFailure::InvalidSubmission)
+                        }
+                        _ => None,
+                    };
+                    if report.failure.is_none() {
+                        report.provider_error =
+                            error_text(&event["error"]).or_else(|| report.provider_error.take());
+                    }
+                }
+                anyhow::bail!("Codex reported a failed turn")
+            }
             _ => {}
         }
     }
@@ -853,7 +951,7 @@ impl Requests {
 }
 
 /// The three lines that make `codex app-server` answer the rate limits without calling a model.
-const APP_SERVER_REQUESTS: &str = concat!(
+pub(crate) const APP_SERVER_REQUESTS: &str = concat!(
     r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"roomia","title":"roomia","version":"0"}}}"#,
     "\n",
     r#"{"method":"initialized"}"#,
@@ -918,36 +1016,42 @@ pub fn refresh_quota(config: &Config) -> Result<()> {
 /// (the initialize reply, notifications) are ignored.
 fn rate_limits_reply(mut next_line: impl FnMut() -> Option<String>) -> Result<Value> {
     while let Some(line) = next_line() {
-        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if reply["id"] != 2 {
-            continue;
+        if let Some(rates) = rate_limits_line(line.as_bytes())? {
+            return Ok(rates);
         }
-        if let Some(message) = reply["error"]["message"].as_str() {
-            bail!("codex app-server: {message}");
-        }
-        let limits = &reply["result"]["rateLimits"];
-        let mut rates = serde_json::Map::new();
-        for key in ["primary", "secondary"] {
-            let window = &limits[key];
-            if let Some(used) = window["usedPercent"].as_f64() {
-                rates.insert(
-                    key.into(),
-                    json!({"used_percent": used, "resets_at": window["resetsAt"]}),
-                );
-            }
-        }
-        ensure!(
-            !rates.is_empty(),
-            "codex app-server reported no rate-limit windows"
-        );
-        if let Some(plan) = limits["planType"].as_str() {
-            rates.insert("plan_type".into(), plan.into());
-        }
-        return Ok(Value::Object(rates));
     }
     bail!("codex app-server sent no rate-limit reply within 20 s")
+}
+
+pub(crate) fn rate_limits_line(line: &[u8]) -> Result<Option<Value>> {
+    let Ok(reply) = serde_json::from_slice::<Value>(line) else {
+        return Ok(None);
+    };
+    if reply["id"] != 2 {
+        return Ok(None);
+    }
+    if let Some(message) = reply["error"]["message"].as_str() {
+        bail!("codex app-server: {message}");
+    }
+    let limits = &reply["result"]["rateLimits"];
+    let mut rates = serde_json::Map::new();
+    for key in ["primary", "secondary"] {
+        let window = &limits[key];
+        if let Some(used) = window["usedPercent"].as_f64() {
+            rates.insert(
+                key.into(),
+                json!({"used_percent": used, "resets_at": window["resetsAt"]}),
+            );
+        }
+    }
+    ensure!(
+        !rates.is_empty(),
+        "codex app-server reported no rate-limit windows"
+    );
+    if let Some(plan) = limits["planType"].as_str() {
+        rates.insert("plan_type".into(), plan.into());
+    }
+    Ok(Some(Value::Object(rates)))
 }
 
 /// Session support of `roomia lead codex` (`leaders::support`). Checked against codex-cli
