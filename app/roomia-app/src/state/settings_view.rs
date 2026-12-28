@@ -3004,7 +3004,7 @@ mod tests {
         assert_eq!(view.sub, SubTab::ProfileFile);
         view.show_tab(Tab::Agents);
         assert_eq!(view.sub, SubTab::DisplayNames);
-        assert_eq!(view.page, Page::Appearance);
+        assert_eq!(view.page, Page::Misc);
     }
 
     #[test]
