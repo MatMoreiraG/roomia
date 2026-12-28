@@ -68,6 +68,25 @@ The level is the time a skilled person would need:
 2. up to an hour;
 3. up to four hours.
 
+## See the notes
+
+```
+roomia scores [--category build|analyze|document|plan] [--level 1|2|3] [--model TEXT]
+              [--edition NAME] [--details] [--json]
+```
+
+One row for each service, model and effort, with a note in each category. It takes all levels
+together unless you give `--level`, and the newest edition of the test unless you give
+`--edition`. `--model` keeps the models whose name holds the text. The notes are those of the
+latest tested version of the command line program, as in the menu.
+
+`--details` adds, for each row, every level and kind of task with its usable runs and range, the
+program's version, the dates, and where the runs came from: shipped with roomia, this computer or
+the community. A note adds the runs of all sources together; the details list each source on its
+own. `--json` prints the same data for scripts.
+
+It only reads the result files: no agent runs, no quota is used and nothing goes on the network.
+
 ## What a note does not measure
 
 Writing style, design taste, images and personal advice. A note says nothing about them.

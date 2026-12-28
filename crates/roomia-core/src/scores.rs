@@ -29,6 +29,9 @@ pub const DEFAULT_FAILURE_COST: f64 = 0.03;
 /// Observations after which a level stands on its own and borrows nothing from its neighbours.
 const FULL_LEVEL: f64 = 9.0;
 
+/// A note from fewer runs than this gets a `?`.
+pub const FEW: u32 = 30;
+
 /// The normal quantile of a 95% interval.
 const Z: f64 = 1.959_964;
 
@@ -48,6 +51,15 @@ pub enum Category {
 
 impl Category {
     pub const ALL: [Self; 4] = [Self::Build, Self::Analyze, Self::Document, Self::Plan];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Analyze => "analyze",
+            Self::Document => "document",
+            Self::Plan => "plan",
+        }
+    }
 
     pub fn families(self) -> &'static [Family] {
         match self {
@@ -374,6 +386,18 @@ impl Store {
         atomic_write(&path, &text)
     }
 
+    /// The newest edition with a file in the store. `None` without one.
+    pub fn newest_edition(&self) -> io::Result<Option<String>> {
+        let files = match fs::read_dir(&self.dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            files => files?,
+        };
+        Ok(newest(files.flatten().filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            name.strip_suffix(".jsonl").map(str::to_owned)
+        })))
+    }
+
     /// The observations of `edition` in `built_in` texts and in the store. A bad line is
     /// reported and skipped; a missing file is an empty one.
     pub fn load(&self, edition: &str, built_in: &[&str]) -> Result<Loaded> {
@@ -386,6 +410,16 @@ impl Store {
         loaded.read(Origin::File, &text, edition);
         Ok(loaded)
     }
+}
+
+/// Numbers in the name compare as numbers, so `2026.10` is after `2026.9`.
+fn newest(editions: impl Iterator<Item = String>) -> Option<String> {
+    editions.max_by_key(|edition| {
+        edition
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|part| (part.parse::<u64>().unwrap_or(0), part.to_owned()))
+            .collect::<Vec<_>>()
+    })
 }
 
 fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
@@ -512,9 +546,8 @@ fn count<'a>(
 ) -> Counted<'a> {
     let mut counted = Counted::default();
     for run in observations {
-        let asked = run.config == *config
-            && levels.contains(&run.level)
-            && families.contains(&run.family);
+        let asked =
+            run.config == *config && levels.contains(&run.level) && families.contains(&run.family);
         if !asked {
             continue;
         }
@@ -566,6 +599,39 @@ pub struct Note {
     /// Asked for but without observations, so not part of `percent`.
     pub missing: Vec<(Level, Family)>,
     pub left_out: LeftOut,
+}
+
+impl Note {
+    /// The note in a few words, as the menu shows it.
+    pub fn words(&self) -> String {
+        match self.percent {
+            Some(percent) => {
+                let few = if self.n < FEW { " ?" } else { "" };
+                format!("{percent:.0}% of {}{few}", self.n)
+            }
+            None => "not tested".to_owned(),
+        }
+    }
+}
+
+/// The CLI version of the latest test of this model and effort, empty without one. Results are
+/// kept per version, and roomia does not know the installed one without running the CLI.
+pub fn latest_cli(
+    observations: &[Observation],
+    service: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> String {
+    observations
+        .iter()
+        .filter(|run| {
+            run.config.service == service
+                && run.config.model == model
+                && run.config.effort.as_deref() == effort
+        })
+        .max_by_key(|run| run.at)
+        .map(|run| run.config.cli.clone())
+        .unwrap_or_default()
 }
 
 /// The note of `config` in `edition`. Without a level, the measured levels weigh the same;
@@ -1188,6 +1254,12 @@ mod tests {
             .collect();
         assert_eq!((loaded.observations.len(), clusters.len()), (40, 40));
         Ok(())
+    }
+
+    #[test]
+    fn the_newest_edition_compares_numbers() {
+        let editions = ["2026.9", "2026.10", "2025.12"].map(str::to_owned);
+        assert_eq!(newest(editions.into_iter()).as_deref(), Some("2026.10"));
     }
 
     #[test]

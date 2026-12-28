@@ -1,5 +1,6 @@
 //! Offline model-test coordinator. The caller owns the lifecycle of the
 //! authoring sandbox and must stop all its writers before calling grade.
+pub mod catalog;
 mod collect;
 mod records;
 mod sandbox;
@@ -29,7 +30,7 @@ pub trait Problem {
     fn check(&self, session: &mut Session<'_>) -> Result<Outcomes>;
 }
 
-fn visible(problem: &impl Problem) -> Result<Files> {
+fn visible(problem: &(impl Problem + ?Sized)) -> Result<Files> {
     let m = problem.manifest();
     m.bytes()?;
     let files = problem.visible_files();
@@ -41,7 +42,7 @@ fn visible(problem: &impl Problem) -> Result<Files> {
 }
 
 /// Create the visible workspace. Dropping the returned handle removes it.
-pub fn prepare(problem: &impl Problem) -> Result<TempDir> {
+pub fn prepare(problem: &(impl Problem + ?Sized)) -> Result<TempDir> {
     collect::materialize(&visible(problem)?)
 }
 
@@ -196,7 +197,12 @@ impl Bundle {
 /// Freeze the allowed files, run the trusted checker and chain all four records.
 /// Invalid workspaces are refused before launch. Missing required entry points
 /// produce a failed delivery. Isolation errors never count against a model.
-pub fn grade(problem: &impl Problem, root: &Path, run: Run, claims: Vec<Claim>) -> Result<Bundle> {
+pub fn grade(
+    problem: &(impl Problem + ?Sized),
+    root: &Path,
+    run: Run,
+    claims: Vec<Claim>,
+) -> Result<Bundle> {
     let start = Instant::now();
     let m = problem.manifest();
     let inputs = visible(problem)?;

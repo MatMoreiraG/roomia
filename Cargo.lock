@@ -1288,6 +1288,7 @@ dependencies = [
  "clap",
  "libc",
  "roomia-core",
+ "roomia-modeltest",
  "roomia-platform",
  "roomia-plugin",
  "serde",
