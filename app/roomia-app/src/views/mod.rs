@@ -1777,7 +1777,7 @@ impl RoomiaApp {
     }
 
     /// Ends a render: feeds Auto the frame time and prints a statistics line when one is due.
-    fn finish_frame(&mut self, started: Instant) {
+    fn finish_frame(&mut self, started: Instant, low_power: bool) {
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         crate::crash::frame(ms);
         let now = self.auto_now();
@@ -1786,7 +1786,8 @@ impl RoomiaApp {
         let graph = &self.memory.graph;
         let requested = graph.frame_requested.take();
         let dragging = !matches!(graph.drag, crate::state::memory::Drag::None);
-        self.auto.note_continuing(requested || dragging);
+        let throttled = !self.window_active || low_power;
+        self.auto.note_continuing(requested, dragging, throttled);
         if let Some(line) = self.auto.finish_render(ms, now, &self.hardware) {
             eprintln!("{line}");
         }
@@ -2297,7 +2298,8 @@ impl Render for RoomiaApp {
             .children(self.fps_overlay(frame_started))
             .children({
                 // Last: the render's time is known once the tree is built.
-                self.finish_frame(render_started);
+                let low_power = cx.power_mode() == gpui::PowerMode::LowPower;
+                self.finish_frame(render_started, low_power);
                 None::<gpui::AnyElement>
             })
     }

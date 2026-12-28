@@ -66,6 +66,8 @@ pub struct AutoDriver {
     /// When the previous render ended, and whether a frame was asked for after it.
     last_render_at: Option<f64>,
     continuing: bool,
+    /// Whether that frame was requested and unthrottled, so a late interval is a slow frame.
+    paced: bool,
     stats_at: f64,
     /// Whether to return a statistics line (`ROOMIA_FRAME_STATS`).
     stats_on: bool,
@@ -106,6 +108,7 @@ impl AutoDriver {
             window: Window::default(),
             last_render_at: None,
             continuing: false,
+            paced: false,
             stats_at: 0.0,
             stats_on,
             store,
@@ -184,14 +187,22 @@ impl AutoDriver {
         }
     }
 
-    /// Says whether the render about to finish follows a frame that asked for another one (or a
-    /// drag in progress). Only then is the time since the previous render a frame interval; after
-    /// a frame that asked for nothing the app went idle, and the gap is not a slow frame.
-    pub fn note_continuing(&mut self, continuing: bool) {
-        self.continuing = continuing;
+    /// Says what the render about to finish follows: a paint that `requested` another frame, a
+    /// drag in progress (`dragging`), or neither. With either, the time since the previous render
+    /// counts as an interval in the statistics; with neither the app went idle, and the gap is
+    /// not a slow frame.
+    ///
+    /// Auto only judges a requested frame's interval, as a still pointer mid-drag renders
+    /// nothing, and not while the window is `throttled` (GPUI caps an inactive or low-power
+    /// window at 30 fps, just past [`SLOW_INTERVAL_MS`]).
+    pub fn note_continuing(&mut self, requested: bool, dragging: bool, throttled: bool) {
+        self.continuing = requested || dragging;
+        self.paced = requested && !throttled;
     }
 
     /// One render took `root_ms`; the frame cost is the larger of it and the graph's last frame.
+    /// Auto gets that cost, or the interval since the previous render when a requested frame came
+    /// late (over [`SLOW_INTERVAL_MS`]): presentation can be slow while the CPU work is cheap.
     /// Returns a statistics line when one is due.
     pub fn finish_render(
         &mut self,
@@ -205,14 +216,19 @@ impl AutoDriver {
         self.window.sum_ms += ms;
         self.window.worst_ms = self.window.worst_ms.max(ms);
         let continuing = std::mem::take(&mut self.continuing);
+        let paced = std::mem::take(&mut self.paced);
+        let mut judged_ms = ms;
         if let Some(previous) = self.last_render_at.replace(now_s)
             && continuing
         {
-            self.window
-                .intervals
-                .push(((now_s - previous) * 1000.0) as f32);
+            let interval = ((now_s - previous) * 1000.0) as f32;
+            self.window.intervals.push(interval);
+            // Only late intervals: an on-time one would hide a cheap frame from stepping up.
+            if paced && interval > SLOW_INTERVAL_MS {
+                judged_ms = ms.max(interval);
+            }
         }
-        if self.auto && self.controller.record_frame(ms, now_s) {
+        if self.auto && self.controller.record_frame(judged_ms, now_s) {
             self.stage(config);
         }
         self.stats_line(now_s)
@@ -653,6 +669,28 @@ mod tests {
         assert!(line.contains("interval none"), "{line}");
     }
 
+    /// The graph dial after a run of cheap CPU frames 80 ms apart.
+    fn graph_after_late_frames(requested: bool, dragging: bool, throttled: bool) -> Preset {
+        let config = HardwareConfig::default();
+        let mut driver = AutoDriver::new(&config, None, || None, false);
+        // One frame more than the streak: the first has no interval.
+        for i in 0..=SLOW_STREAK_FRAMES {
+            driver.note_continuing(requested, dragging, throttled);
+            driver.finish_render(2.0, f64::from(i) * 0.08, &config);
+        }
+        driver.controller().preset(Dial::Graph)
+    }
+
+    #[test]
+    fn late_requested_frames_lower_auto_even_when_the_cpu_is_cheap() {
+        assert_eq!(graph_after_late_frames(true, false, false), Preset::Medium);
+        assert_eq!(graph_after_late_frames(true, true, false), Preset::Medium);
+        // Drag only (a still pointer), idle repaints (tickers) and a throttled window.
+        assert_eq!(graph_after_late_frames(false, true, false), Preset::High);
+        assert_eq!(graph_after_late_frames(false, false, false), Preset::High);
+        assert_eq!(graph_after_late_frames(true, false, true), Preset::High);
+    }
+
     #[test]
     fn intervals_count_only_after_a_frame_that_asked_for_another() {
         let config = HardwareConfig::default();
@@ -660,7 +698,7 @@ mod tests {
         // Run of requested frames: 16 ms, 16 ms, then one 50 ms hitch.
         driver.finish_render(2.0, 0.100, &config);
         for at in [0.116, 0.132, 0.182] {
-            driver.note_continuing(true);
+            driver.note_continuing(true, false, false);
             driver.finish_render(2.0, at, &config);
         }
         // The app goes idle for 5 s (the last frame asked for nothing), then wakes on an event:
