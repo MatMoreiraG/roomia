@@ -12,7 +12,7 @@
 //!   are the baseline; with none the state is `unknown`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     fs,
     ops::Range,
@@ -425,6 +425,10 @@ impl Project {
             // The file did not exist at `checked`: nothing to compare with.
             return Staleness::Unknown;
         };
+        // A file restored after a committed delete is untracked, which `git diff` counts as gone.
+        if old == new {
+            return Staleness::Fresh;
+        }
         if let Some(needle) = &anchor.needle {
             let prose = is_prose(current);
             let before = window_text(&String::from_utf8_lossy(&old), needle, prose);
@@ -456,25 +460,48 @@ impl Project {
         if !existed {
             return Staleness::Unknown;
         }
-        let Some(mut changed) = self.numstat(base, &anchor.path, current) else {
+        let Some(diff) = self.numstat_output(base, &anchor.path, current) else {
             return Staleness::Unknown;
         };
         let mut lines = 0;
+        let mut added = 0;
+        // Untracked files that are as they were at `base`, by their path then.
+        let mut restored = HashSet::new();
         for (file, tracked) in self.folder_files(current) {
             let Ok(bytes) = fs::read(self.workspace.join(&file)) else {
                 continue;
             };
             let count = count_lines(&bytes);
             lines += count;
-            if !tracked {
-                changed += count;
+            if tracked {
+                continue;
+            }
+            let old = file
+                .strip_prefix(current)
+                .map(|suffix| format!("{}{suffix}", anchor.path));
+            // Only a path the diff reports is worth reading from `base`.
+            match old.filter(|old| {
+                let field = format!("\t{old}");
+                diff.split(|byte| *byte == 0)
+                    .any(|record| record.ends_with(field.as_bytes()))
+            }) {
+                Some(old) if self.blob(base, &old).as_ref() == Some(&bytes) => {
+                    restored.insert(old);
+                }
+                _ => added += count,
             }
         }
-        classify(changed, lines)
+        classify(sum_numstat(&diff, &restored) + added, lines)
     }
 
     /// Lines added plus removed between `base` and the working tree, renames paired up.
     fn numstat(&self, base: &str, path: &str, current: &str) -> Option<usize> {
+        self.numstat_output(base, path, current)
+            .map(|out| sum_numstat(&out, &HashSet::new()))
+    }
+
+    /// The `git diff --numstat -z` output [`Self::numstat`] adds up.
+    fn numstat_output(&self, base: &str, path: &str, current: &str) -> Option<Vec<u8>> {
         let mut command = project_git(&self.workspace);
         command
             .args([
@@ -491,7 +518,7 @@ impl Project {
         if current != path {
             command.arg(current);
         }
-        output(&mut command).map(|out| sum_numstat(&out))
+        output(&mut command)
     }
 
     /// Files under `folder` (tracked, then new ones not ignored), with whether git tracks them.
@@ -629,8 +656,9 @@ fn nul_paths(out: &[u8]) -> Vec<String> {
 }
 
 /// Changed lines in `git diff --numstat -z` output: per file the larger of lines added and lines
-/// removed, so an edited line counts once. A binary change counts as one.
-fn sum_numstat(out: &[u8]) -> usize {
+/// removed, so an edited line counts once. A binary change counts as one. Paths in `skip` are left
+/// out, unless they are part of a rename.
+fn sum_numstat(out: &[u8], skip: &HashSet<String>) -> usize {
     let records: Vec<&[u8]> = out.split(|byte| *byte == 0).collect();
     let mut total = 0;
     let mut index = 0;
@@ -643,9 +671,12 @@ fn sum_numstat(out: &[u8]) -> usize {
         let mut fields = record.splitn(3, '\t');
         let added = fields.next().unwrap_or_default();
         let removed = fields.next().unwrap_or_default();
-        if fields.next().unwrap_or_default().is_empty() {
+        let path = fields.next().unwrap_or_default();
+        if path.is_empty() {
             // A rename: its old and new paths are the next two records.
             index += 2;
+        } else if skip.contains(path) {
+            continue;
         }
         total += added
             .parse::<usize>()
@@ -963,6 +994,83 @@ mod landing_tests {
         fixture.clear_queue();
         let landed = fixture.land("jelse", &["README.md"]);
         assert!(landed.stale.is_empty() && fixture.queue().is_empty());
+    }
+
+    fn anchored(checked: &str, paths: &str) -> String {
+        format!(
+            "---\ntype: how\nsummary: How it works\nwriter: claude2\ncreated: 2026-12-07\n\
+             checked: {checked}\npaths: [{paths}]\n---\nHow it works\n"
+        )
+    }
+
+    #[test]
+    fn a_deleted_source_is_fresh_again_once_restored() {
+        let body = functions("old", 50);
+        let fixture = Fixture::new(&[("src/a.rs", body.clone())]);
+        let head = fixture.git(&["rev-parse", "HEAD"]);
+        for (rel, paths) in [
+            ("knowledge/file.md", "src/a.rs"),
+            ("knowledge/needle.md", "src/a.rs#fn old_0"),
+            ("knowledge/folder.md", "src/"),
+        ] {
+            fixture.set_note(rel, &anchored(&head, paths));
+        }
+        // A folder that is still there has not lost its anchor: its lines changed.
+        let check = |expected: Staleness| {
+            let found = fixture.vault.notes("src/a.rs").expect("notes");
+            assert_eq!(found.len(), 3);
+            for note in found {
+                let expected = match expected {
+                    Staleness::AnchorLost if note.path == "knowledge/folder.md" => {
+                        Staleness::MaybeOutdated
+                    }
+                    other => other,
+                };
+                assert_eq!(note.state, expected, "{}", note.path);
+            }
+        };
+        let source = fixture.workspace.join("src/a.rs");
+
+        // Deleted and restored without a commit. The folder stays, with another file in it.
+        fixture.write("src/keep.txt", "");
+        fs::remove_file(&source).expect("remove");
+        check(Staleness::AnchorLost);
+        fixture.write("src/a.rs", &body);
+        check(Staleness::Fresh);
+
+        // The delete committed, the restored file still untracked.
+        fs::remove_file(&source).expect("remove");
+        fixture.commit("Delete");
+        check(Staleness::AnchorLost);
+        fixture.write("src/a.rs", &body);
+        check(Staleness::Fresh);
+
+        // Then committed too.
+        fixture.commit("Restore");
+        check(Staleness::Fresh);
+    }
+
+    #[test]
+    fn one_changed_source_of_several_makes_the_note_stale() {
+        let body = functions("b", 50);
+        let fixture = Fixture::new(&[("src/a.rs", functions("a", 50)), ("src/b.rs", body.clone())]);
+        let head = fixture.git(&["rev-parse", "HEAD"]);
+        fixture.set_note("knowledge/both.md", &anchored(&head, "src/a.rs, src/b.rs"));
+        fixture.write("src/b.rs", &format!("{body}{}", functions("new", 25)));
+        fixture.commit("Change b");
+
+        // Asked through the unchanged source, the note is still stale, and names the other one.
+        let found = fixture.vault.notes("src/a.rs").expect("notes");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].state, Staleness::MaybeOutdated);
+        fixture.land("jmult", &["src/b.rs"]);
+        let queue = fixture.queue();
+        assert_eq!(queue.len(), 1, "{queue:?}");
+        assert!(
+            queue[0].reason.contains("25 lines of src/b.rs changed"),
+            "{}",
+            queue[0].reason
+        );
     }
 
     #[test]
