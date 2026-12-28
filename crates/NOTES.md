@@ -1857,8 +1857,9 @@ roomia backlog add "Format the board" --agent auto --verify 'test -s board.md'
 roomia worker --max-hours 4
 ```
 
-`roomia worker login ACCOUNT` and `roomia worker logins` are about something else: the login folder
-that called Claude and Codex agents use, and they work on every platform. See
+`roomia worker login ACCOUNT`, `roomia worker logins` and `roomia worker reset ROLE` are about
+something else: the login folder that called Claude and Codex agents use and the instructions of each
+role (#384). They work on every platform. See
 [worker-folders](../docs/modules/worker-folders.md).
 
 The worker holds an exclusive room lock and processes approved regular `backlog/*.md` files by ascending filename. Put `agent:`, `verify:` and `repeat:` headers before a blank line. No headers defaults to local. `backlog add` timestamps names and records the filename and SHA-256 hash under `$XDG_STATE_HOME/roomia/approved/` (default `~/.local/state/roomia/approved/`). `backlog list` marks hand-added or changed files as pending approval. Keep the approval directory outside both the room and the workspace. The worker logs pending versions once and skips them. `backlog approve <file|all>` displays the verify commands before recording approvals. The worker skips verification in untrusted workspaces, including for approved task files. Repeats get a fresh timestamp, keep their approval when unchanged, and use a stable log.

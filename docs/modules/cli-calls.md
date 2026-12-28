@@ -83,7 +83,7 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 - `from_saved` with `worktree: false` or no saved work — refused before any card, job or
   spend; there is no silent fallback to a clean checkout.
 - A bad `worker` name, or `worker` on an agent that has no worker folders. `plan_attempts` asks
-  `worker_folders::for_call` for the login and folder of each attempt, see
+  `worker_folders::for_call` for the login, folder and instructions of each attempt, see
   [worker-folders](worker-folders.md).
 - A named model or effort marked blocked, or one marked ask with no `model_reason`.
   The second refusal lists the account's direct models.

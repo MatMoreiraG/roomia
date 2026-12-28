@@ -1514,22 +1514,28 @@ fn plan_attempts(
             config.model = Some(kept.model.clone());
             config.effort = kept.effort;
         }
+        let adapter = instance.adapter().name();
+        let (shell, role) = shell_role(settings, &cx.roles, options, instance.name(), adapter);
+        // A role that is refused is reported below, by the normal role check.
+        let called = settings
+            .authorize_role(&cx.roles, instance.name(), adapter, role)
+            .map_or(Role::Viewer, |grant| grant.role);
         match worker_folders::for_call(
             instance.adapter(),
             &config,
+            called,
             room,
             cx.roles.trusted,
             options.worker.as_deref(),
             LoginCheck::UseCache,
         ) {
-            Ok(worker) => config.worker = worker,
+            Ok(worker) => config.worker = Some(worker),
             Err(_) if index != 0 => continue,
             Err(error) => match dry.as_mut() {
                 Some(dry) => dry.refuse(&error),
                 None => return Err(error),
             },
         }
-        let adapter = instance.adapter().name();
         if !Config::takes_effort(adapter, config.model.as_deref()) {
             config.effort = None;
         }
@@ -1596,7 +1602,6 @@ fn plan_attempts(
                 )
             });
         }
-        let (shell, role) = shell_role(settings, &cx.roles, options, instance.name(), adapter);
         if index == 0 {
             if let Some(dry) = dry.as_mut() {
                 dry.shell = shell.clone();

@@ -8,6 +8,7 @@ This card gives the standing rules for leading a room.
 - Check cost and route before choosing an agent. A token costs the same on every provider: weigh delegating against doing the work yourself.
 ## Before each call
 - Never ask a called agent to run the test suite or clippy, and never ask it for test counts. The merge queue runs the room's `[tests]` commands when the job finishes and resumes the same agent session with the failure only if they fail. Ask for `cargo fmt` only. Read test counts from the merge record in job_result.
+- Called agents already get the standing rules of their role (`workers/ROLE/instructions.md`): no test suite or clippy, format only the changed files, no commits, declared files only, a short report. Do not repeat them in the prompt.
 - Use the agent's startup card. Use agent_manual for a fresh card after notes change and for current call options.
 - If your client lists tools without schemas (deferred tools), load the schema of call_agent, quota and job_result before the first call.
 - Write every call_agent prompt in English, first line and body, and ask for the final report in English. The first line becomes the job card title. Translate for the user in conversation.
