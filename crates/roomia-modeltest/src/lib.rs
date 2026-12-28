@@ -4,6 +4,7 @@ pub mod booking;
 pub mod card_settlement;
 pub mod catalog;
 mod collect;
+pub mod dispatch_incident;
 pub mod office_archive;
 pub mod quotation_workbook;
 mod records;
