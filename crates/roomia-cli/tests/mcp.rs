@@ -1575,20 +1575,19 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     );
     assert_eq!(event["kind"], "finished");
 
-    // A server shows the event in its footer, on every reply, then stops before the leader
-    // reads it.
+    // A server shows the event in its footer, once while nothing changes, then stops before
+    // the leader reads it.
     let replies = mcp(&[
         tool(2, "room_status", json!({"compact":true})),
         tool(3, "job_status", json!({})),
     ])?;
-    for reply in &replies {
-        let footer = data(reply)["inbox"].as_str().unwrap().to_owned();
-        assert!(
-            footer.starts_with(&format!("1 unread ({id} done)")),
-            "{footer}"
-        );
-        assert!(footer.ends_with("last seq 1. Call inbox."), "{footer}");
-    }
+    let footer = data(&replies[0])["inbox"].as_str().unwrap().to_owned();
+    assert!(
+        footer.starts_with(&format!("1 unread ({id} done)")),
+        "{footer}"
+    );
+    assert!(footer.ends_with("last seq 1. Call inbox."), "{footer}");
+    assert!(!content(&replies[1]).contains("Call inbox."));
     assert!(!room.path().join("leader-inbox.json").exists());
 
     // The restarted server delivers it, once.
@@ -11326,8 +11325,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 }
 
 #[test]
-fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_results() -> Result<()>
-{
+fn the_inbox_footer_shows_on_change_and_status_still_shows_the_unread_results() -> Result<()> {
     let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
@@ -11400,8 +11398,8 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
         response(&mut output)
     };
     // The records were written behind Roomia's back, as by an older binary: the first reply
-    // logs them, oldest finish first. The footer then stays on every reply, not only when a
-    // new finish arrives, until the inbox delivers the events.
+    // logs them, oldest finish first. The footer then returns only when the unread set
+    // changes.
     let inbox = format!(
         "3 unread ({old} done, {fresh} done, {failed} failed), oldest 8m, 1 failed, last seq 3. \
          Call inbox."
@@ -11411,11 +11409,11 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
         inbox
     );
     let status = data(&call(2, "room_status", json!({"compact":true}))?);
-    assert_eq!(status["inbox"], inbox);
+    assert!(status.get("inbox").is_none(), "{status}");
     assert!(status.get("owed").is_none());
     assert!(status.get("board").is_none());
-    assert!(content(&call(3, "cost", json!({}))?).ends_with(&format!("\ninbox: {inbox}")));
-    assert!(content(&call(4, "missing_tool", json!({}))?).ends_with(&format!("\ninbox: {inbox}")));
+    assert!(!content(&call(3, "cost", json!({}))?).contains("\ninbox: "));
+    assert!(!content(&call(4, "missing_tool", json!({}))?).contains("\ninbox: "));
     // A reply that delivers a result leaves it out of its own footer.
     assert_eq!(
         data(&call(5, "job_result", json!({"id":old}))?)["inbox"],
@@ -11434,24 +11432,26 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
             result["partial_reply"],
             json!(room.path().join("jobs").join(format!("{failed}.md")))
         );
-        assert_eq!(
-            result["inbox"],
-            format!("1 unread ({fresh} done), oldest 1m, last seq 3. Call inbox.")
-        );
+        // Reading the failed job changes the set once; reading it again changes nothing.
+        if id == 6 {
+            assert_eq!(
+                result["inbox"],
+                format!("1 unread ({fresh} done), oldest 1m, last seq 3. Call inbox.")
+            );
+        } else {
+            assert!(result.get("inbox").is_none(), "{result}");
+        }
     }
     assert!(bar()?.contains("1 unread"));
     let status = data(&call(8, "room_status", json!({"compact":true}))?);
-    assert_eq!(
-        status["inbox"],
-        format!("1 unread ({fresh} done), oldest 1m, last seq 3. Call inbox.")
-    );
+    assert!(status.get("inbox").is_none(), "{status}");
     assert_eq!(status["unread_jobs"][0]["id"], fresh);
     let later = fixture("later", "done", 0)?;
-    let notice = data(&call(9, "agent_manual", json!({"agent":"codex"}))?);
-    assert_eq!(
-        notice["inbox"],
-        format!("2 unread ({fresh} done, {later} done), oldest 1m, last seq 4. Call inbox.")
+    // A new finish brings the footer back, here on a text reply.
+    let notice = format!(
+        "\ninbox: 2 unread ({fresh} done, {later} done), oldest 1m, last seq 4. Call inbox."
     );
+    assert!(content(&call(9, "cost", json!({}))?).ends_with(&notice));
     let delivered = data(&call(10, "inbox", json!({}))?);
     let events: Vec<_> = delivered["events"]
         .as_array()
