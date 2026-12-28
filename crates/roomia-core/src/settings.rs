@@ -2015,7 +2015,10 @@ const ROOM_TOML_DEFAULTS: &[(&str, &str, &str)] = &[
 pub fn builtin_model_mark(account: &str, model: &str) -> Option<ModelPermission> {
     let direct = match crate::models::program_of(account) {
         "codex" => model == "gpt-6.3-astra",
-        "claude" => matches!(model, "claude-sonnet-5-5" | "claude-haiku-5-5"),
+        "claude" => matches!(
+            model,
+            "claude-sonnet-5-5" | "claude-sonnet-5-6" | "claude-haiku-5-5"
+        ),
         "agy" => model == "gemini-4-neon" || model.starts_with("gemini-4-neon-"),
         _ => false,
     };
@@ -3230,6 +3233,7 @@ mod tests {
         for (account, model) in [
             ("codex", "gpt-6.3-astra"),
             ("claude", "claude-sonnet-5-5"),
+            ("claude", "claude-sonnet-5-6"),
             ("claude", "claude-haiku-5-5"),
             ("claude3", "claude-sonnet-5-5"),
             ("claude2", "claude-haiku-5-5"),

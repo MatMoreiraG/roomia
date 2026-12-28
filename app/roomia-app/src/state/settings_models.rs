@@ -1027,7 +1027,7 @@ mod tests {
         settings.model_permissions.insert(
             "claude".into(),
             AccountPermissions {
-                models: BTreeMap::from([("claude-sonnet-5-5".into(), ModelPermission::Ask)]),
+                models: BTreeMap::from([("claude-sonnet-5-6".into(), ModelPermission::Ask)]),
                 efforts: BTreeMap::from([("high".into(), ModelPermission::Direct)]),
             },
         );
@@ -1042,7 +1042,7 @@ mod tests {
         let sonnet = claude
             .models
             .iter()
-            .find(|r| r.id == "claude-sonnet-5-5")
+            .find(|r| r.id == "claude-sonnet-5-6")
             .unwrap();
         assert_eq!(sonnet.builtin, ModelPermission::Direct);
         assert_eq!(sonnet.explicit, Some(ModelPermission::Ask));
@@ -1062,7 +1062,7 @@ mod tests {
         let opus = claude
             .models
             .iter()
-            .find(|r| r.id == "claude-opus-5-5")
+            .find(|r| r.id == "claude-opus-5-6")
             .unwrap();
         assert_eq!(opus.builtin, ModelPermission::Ask);
         assert_eq!(opus.effective, ModelPermission::Ask);
