@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-Installs roomia and roomwrap on Windows, and lets roomwrap's sandboxes reach
-localhost.
+Installs roomia, its desktop app and roomwrap on Windows, and lets roomwrap's
+sandboxes reach localhost.
 
 .DESCRIPTION
 Run it from a clone of the roomia repository:
@@ -13,10 +13,14 @@ Run it from a clone of the roomia repository:
 It builds and installs, with cargo, into cargo's bin folder (usually
 %USERPROFILE%\.cargo\bin, already on PATH after rustup):
 
-- roomia, the CLI, from this checkout
+- roomia, the CLI, and roomia-plugin-host, which runs plugins, from this
+  checkout
+- roomia-app, the desktop app, from this checkout, with a "roomia" shortcut in
+  the Start menu
 - roomwrap, the Windows sandbox the senior role runs in, from its repository
 
-roomia finds roomwrap.exe next to roomia.exe, so both go to the same folder.
+roomia finds roomwrap.exe next to roomia.exe, and the app finds roomia.exe
+and roomia-plugin-host.exe next to itself, so all go to the same folder.
 
 Last, it does what `roomwrap --allow-loopback` does, as an administrator,
 with Windows' own CheckNetIsolation (nothing built here runs elevated),
@@ -33,11 +37,15 @@ repository, so prefer a commit when that matters.
 
 .PARAMETER SkipLoopback
 Do not run the administrator step.
+
+.PARAMETER SkipApp
+Do not build the desktop app, which takes the longest, or add its shortcut.
 #>
 [CmdletBinding()]
 param(
     [string]$RoomwrapRev = 'fc86091779e678534626750c3a45f6cdf8bfdd5f',
-    [switch]$SkipLoopback
+    [switch]$SkipLoopback,
+    [switch]$SkipApp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,6 +73,13 @@ if (-not (Test-Path (Join-Path $repo 'crates\roomia-cli\Cargo.toml'))) {
     throw "Run this script from a roomia checkout; $repo is not one."
 }
 
+# Windows keeps a running program's file locked, so an upgrade would stop halfway with old and
+# new files side by side.
+$running = Get-Process -Name 'roomia', 'roomia-app', 'roomia-plugin-host' -ErrorAction SilentlyContinue
+if ($running) {
+    throw "Close roomia first: $(($running.Name | Sort-Object -Unique) -join ', ') is running."
+}
+
 # Where cargo installs, chosen here and passed with --root, so the files checked and run below
 # are the ones just built, never whatever PATH or a cargo config points to.
 if ($env:CARGO_INSTALL_ROOT) {
@@ -78,6 +93,11 @@ $bin = Join-Path $root 'bin'
 
 Write-Host 'Installing roomia...'
 Run 'cargo' @('install', '--locked', '--root', $root, '--path', (Join-Path $repo 'crates\roomia-cli'))
+Run 'cargo' @('install', '--locked', '--root', $root, '--path', (Join-Path $repo 'crates\roomia-plugin-host'))
+if (-not $SkipApp) {
+    Write-Host 'Installing the desktop app...'
+    Run 'cargo' @('install', '--locked', '--root', $root, '--path', (Join-Path $repo 'app\roomia-app'))
+}
 
 Write-Host "Installing roomwrap ($RoomwrapRev)..."
 $roomwrapArgs = @('install', '--locked', '--root', $root, '--git', $RoomwrapRepo, '--force')
@@ -93,7 +113,10 @@ Run 'cargo' $roomwrapArgs
 
 $roomia = Join-Path $bin 'roomia.exe'
 $roomwrap = Join-Path $bin 'roomwrap.exe'
-foreach ($installed in @($roomia, $roomwrap)) {
+$app = Join-Path $bin 'roomia-app.exe'
+$files = @($roomia, $roomwrap, (Join-Path $bin 'roomia-plugin-host.exe'))
+if (-not $SkipApp) { $files += $app }
+foreach ($installed in $files) {
     if (-not (Test-Path -LiteralPath $installed -PathType Leaf)) {
         throw "cargo install did not leave $installed."
     }
@@ -156,6 +179,20 @@ exit 0
     } catch {
         Write-Warning 'The administrator prompt was declined. Agents still work, without localhost. Later, from an elevated prompt: roomwrap --allow-loopback'
     }
+}
+
+if (-not $SkipApp) {
+    # The shortcut starts the app in the user's folder, from the file just installed.
+    $programs = [Environment]::GetFolderPath('Programs')
+    $link = Join-Path $programs 'roomia.lnk'
+    # A fresh shortcut: CreateShortcut opens an existing one and would keep its arguments.
+    Remove-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+    $shortcut.TargetPath = $app
+    $shortcut.WorkingDirectory = $env:USERPROFILE
+    $shortcut.Description = 'roomia'
+    $shortcut.Save()
+    Write-Host "Added roomia to the Start menu ($programs)."
 }
 
 Run $roomia @('--version')
