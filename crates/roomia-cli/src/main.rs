@@ -16,7 +16,7 @@ use roomia_core::{
     call_approval,
     call_policy::{Continue, RoomPolicy, parse_duration},
     instances as core_instances,
-    jobs::{Dismissal, Jobs, Reviewer},
+    jobs::{Dismissal, Jobs, Reviewer, Status as JobStatus},
     leader_switch,
     names::Names,
     quota::Budgets,
@@ -485,9 +485,13 @@ enum Action {
         /// job still shows in; an unread result stays unread for the leader.
         #[arg(
             value_name = "CHAIR|ID",
-            required_if_eq_any([("id", "cancel"), ("id", "wait"), ("id", "dismiss")])
+            required_if_eq_any([("id", "wait"), ("id", "dismiss")])
         )]
         target: Option<String>,
+        /// With `cancel`, instead of an id: cancel every running, waiting and queued job of this
+        /// room.
+        #[arg(long, conflicts_with_all = ["target", "recover", "timeout", "until"])]
+        all: bool,
         /// More jobs to wait for (wait only).
         #[arg(value_name = "ID")]
         more: Vec<String>,
@@ -632,6 +636,22 @@ enum RoomsAction {
         /// The room's project folder, when discovery cannot find it next to the room.
         #[arg(long)]
         workspace: Option<PathBuf>,
+    },
+    /// Add an existing room to the rooms list without `init`: the room in DIR, DIR/room or
+    /// DIR/.roomia. Creates no room.
+    Add {
+        /// The room folder, or the project folder that holds it.
+        dir: PathBuf,
+    },
+    /// Remove the room in DIR from the rooms list (needs --forget-only). Refused while a leader
+    /// of the room runs or a job of it runs, waits or is queued. Deleting room data is only in
+    /// the Roomia app.
+    Delete {
+        /// The room folder, or the project folder that holds it.
+        dir: PathBuf,
+        /// Only remove the room from the list; its folder and all its data stay.
+        #[arg(long)]
+        forget_only: bool,
     },
     /// Preview which registry entries have missing folders.
     Prune {
@@ -1466,7 +1486,9 @@ enum AccountAction {
     },
     /// Show account NAME (its id or current name, the primary included: claude, codex) as NEW in
     /// every room. Jobs and costs keep the id, so history stays with the account. NEW equal to
-    /// the id goes back to the id.
+    /// the id goes back to the id. `label` is the same command: it sets the display name of the
+    /// app's Settings, not the per-room label that `account add --label` writes.
+    #[command(visible_alias = "label")]
     Rename {
         /// Account name or id to rename.
         name: String,
@@ -2250,6 +2272,14 @@ fn run(
             ..
         } => rooms_relink(workspace, room_path)?,
         Action::Rooms {
+            action: Some(RoomsAction::Add { dir }),
+            ..
+        } => rooms_add(&dir)?,
+        Action::Rooms {
+            action: Some(RoomsAction::Delete { dir, forget_only }),
+            ..
+        } => rooms_delete(&dir, forget_only)?,
+        Action::Rooms {
             action: Some(RoomsAction::Prune { confirm }),
             ..
         } => rooms_prune(confirm)?,
@@ -2411,6 +2441,7 @@ fn run(
             provisional,
             timeout,
         } => jobs_command(json, wait_finish, provisional, timeout, room_path)?,
+        Action::Job { id, all: true, .. } => cancel_all_jobs(&id, room_path)?,
         Action::Job {
             id,
             target,
@@ -2418,6 +2449,7 @@ fn run(
             timeout,
             until,
             recover,
+            ..
         } => job_command(id, target, more, timeout, until, recover, room_path)?,
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
         Action::Tests {
@@ -2799,6 +2831,106 @@ fn rooms_recover_rename(operation: String) -> Result<()> {
 fn rooms_relink(workspace: Option<PathBuf>, room_path: &Path) -> Result<()> {
     human_command()?;
     relink_room(&Room::open(room_path)?, workspace.as_deref())?;
+    Ok(())
+}
+
+/// The room in `dir`, `dir/room` or `dir/.roomia`: the first holding a `sessions.json`, as the
+/// app's Open room finds it.
+fn room_in(dir: &Path) -> Result<Room> {
+    let dir = roomia_platform::fs::canonicalize(dir)
+        .with_context(|| format!("could not open folder {}", dir.display()))?;
+    let found = [dir.clone(), dir.join("room"), dir.join(".roomia")]
+        .into_iter()
+        .find(|candidate| candidate.join("sessions.json").is_file())
+        .with_context(|| format!("no room in {}", dir.display()))?;
+    Room::open(found)
+}
+
+/// `roomia rooms add DIR`: the app's Open room.
+fn rooms_add(dir: &Path) -> Result<()> {
+    human_command()?;
+    let room = room_in(dir)?;
+    roomia_core::registry::register_room(room.path(), Utc::now())?;
+    println!("Added {} to the rooms list", room.path().display());
+    Ok(())
+}
+
+/// `roomia rooms delete DIR --forget-only`: the app's Delete dialog with only "Remove from the
+/// list" ticked, refused for the same reasons.
+fn rooms_delete(dir: &Path, forget_only: bool) -> Result<()> {
+    human_command()?;
+    // The app's path checks for removing data are not in roomia-core, so the CLI removes none.
+    anyhow::ensure!(
+        forget_only,
+        "the CLI cannot delete room data; use Delete in the Roomia app, or pass --forget-only to \
+         only remove the room from the list"
+    );
+    let room = room_in(dir)?;
+    ensure_room_idle(&room)?;
+    ensure_room_not_moved(&room)?;
+    let path = room.path().display();
+    if roomia_core::registry::forget_room(&room)? {
+        println!("Removed {path} from the rooms list; its folder and data stay");
+    } else {
+        println!("{path} was not in the rooms list");
+    }
+    Ok(())
+}
+
+/// Refuses while a leader of the room runs, or one of its jobs runs, waits or is queued.
+fn ensure_room_idle(room: &Room) -> Result<()> {
+    use roomia_core::leaders;
+
+    let id = room.id()?.map(|id| id.to_string());
+    let blocking = leaders::blocking_for(
+        &leaders::directory()?,
+        room.path(),
+        id.as_deref(),
+        &RoomPaths::read(),
+    );
+    if !blocking.is_empty() {
+        let list: Vec<String> = blocking
+            .iter()
+            .map(|leader| format!("PID {} ({})", leader.pid, leader.program))
+            .collect();
+        anyhow::bail!(
+            "a leader of this room runs: {}; end it first",
+            list.join(", ")
+        );
+    }
+    if room.path().join("jobs").is_dir() {
+        let pending = roomia_core::view::job_history(room, Utc::now())?
+            .iter()
+            .filter(|job| job.status.pending())
+            .count();
+        anyhow::ensure!(
+            pending == 0,
+            "{pending} job(s) of this room run, wait or are queued; let them finish or cancel them first"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a room whose project folder is gone, or that moved since it was recorded.
+fn ensure_room_not_moved(room: &Room) -> Result<()> {
+    use roomia_core::room_locator;
+
+    let workspace = room.workspace();
+    let workspace = roomia_platform::fs::canonicalize(&workspace)
+        .with_context(|| format!("could not resolve project folder {}", workspace.display()))?;
+    if let Some(id) = room.id()? {
+        let location = room_locator::locate(
+            &id,
+            room_locator::Candidates {
+                room: Some(room.path()),
+                workspace: Some(&workspace),
+            },
+        )?;
+        anyhow::ensure!(
+            !location.moved(),
+            "the room or project moved; run `roomia rooms relink` first"
+        );
+    }
     Ok(())
 }
 
@@ -3379,7 +3511,11 @@ fn job_command(
     match id.as_str() {
         "cancel" => println!(
             "{}",
-            jobs.cancel(target.as_deref().context("missing job id to cancel")?)?
+            jobs.cancel(
+                target
+                    .as_deref()
+                    .context("missing job id to cancel (or pass --all)")?
+            )?
         ),
         "dismiss" => {
             human_command()?;
@@ -3411,6 +3547,48 @@ fn job_command(
         }
     }
     Ok(())
+}
+
+/// `roomia job cancel --all`: the app's "Cancel jobs and close", for this room only.
+fn cancel_all_jobs(id: &str, room_path: &Path) -> Result<()> {
+    anyhow::ensure!(id == "cancel", "--all requires job cancel");
+    human_command()?;
+    let room = Room::open(room_path)?;
+    let jobs = Jobs::new(&room);
+    let mut found = cancellable_jobs(&room)?;
+    if found.is_empty() {
+        println!("No running, waiting or queued jobs to cancel.");
+        return Ok(());
+    }
+    // Running jobs go last, so a chair one of them frees cannot start a queued job.
+    found.sort_by_key(|(_, status)| *status == JobStatus::Running);
+    for (id, _) in &found {
+        match jobs.cancel(&format!("id {id}")) {
+            Ok(reply) => println!("{reply}"),
+            Err(error) => eprintln!("{id}: {error:#}"),
+        }
+    }
+    // A job that ended on its own meanwhile is no failure; one still listed here is.
+    let left: Vec<String> = cancellable_jobs(&room)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    anyhow::ensure!(left.is_empty(), "still not cancelled: {}", left.join(", "));
+    Ok(())
+}
+
+/// The running, waiting and queued jobs of the room, the ones the app's close dialog cancels.
+fn cancellable_jobs(room: &Room) -> Result<Vec<(String, JobStatus)>> {
+    Ok(roomia_core::view::job_history(room, Utc::now())?
+        .into_iter()
+        .filter(|job| {
+            matches!(
+                job.status,
+                JobStatus::Running | JobStatus::Waiting | JobStatus::Queued
+            )
+        })
+        .map(|job| (job.id, job.status))
+        .collect())
 }
 
 fn languages_command(action: Option<LanguagesAction>, room_path: &Path) -> Result<()> {
@@ -4557,6 +4735,19 @@ fn tests_detect_previews_then_writes_without_replacing_existing_settings() -> Re
     fs::write(&path, &custom)?;
     detect_config(&room, true)?;
     assert_eq!(fs::read_to_string(path)?, custom);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn account_label_is_account_rename() -> Result<()> {
+    let Action::Account {
+        action: AccountAction::Rename { name, new },
+    } = Cli::try_parse_from(["roomia", "account", "label", "claude2", "work"])?.command
+    else {
+        unreachable!()
+    };
+    assert_eq!((name.as_str(), new.as_str()), ("claude2", "work"));
     Ok(())
 }
 
