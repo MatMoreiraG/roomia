@@ -4,6 +4,7 @@ mod collect;
 mod records;
 mod sandbox;
 mod score;
+pub mod travel_notice;
 
 pub use collect::{Files, collect, input_hash};
 pub use records::*;
