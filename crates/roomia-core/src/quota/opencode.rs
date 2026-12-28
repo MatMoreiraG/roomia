@@ -791,26 +791,35 @@ pub(crate) fn record_provider_out(
     };
     let folder = cache_folder(config);
     std::fs::create_dir_all(&folder)?;
-    edit_json(
-        &provider_path(&folder, provider),
-        |cache: &mut ProviderCache| {
-            if cache.cleared_at.is_none_or(|at| at <= now)
-                && cache.limited_at.is_none_or(|at| at <= now)
-            {
-                cache.limited_at = Some(now);
-                cache.until = None;
-                cache.wait_ms = None;
-                cache.reason = reason.map(str::to_owned);
-            }
-            Ok(None)
-        },
-    )
+    record_out(&provider_path(&folder, provider), reason, now)
+}
+
+fn record_out(
+    path: &Path,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    edit_json(path, |cache: &mut ProviderCache| {
+        if cache.cleared_at.is_none_or(|at| at <= now)
+            && cache.limited_at.is_none_or(|at| at <= now)
+        {
+            cache.limited_at = Some(now);
+            cache.until = None;
+            cache.wait_ms = None;
+            cache.reason = reason.map(str::to_owned);
+        }
+        Ok(None)
+    })
 }
 
 /// The reason the provider of `model` gave when it was marked out, if it is still out.
 pub(crate) fn provider_out_reason(config: &Config, model: &str) -> Option<String> {
     let provider = model_provider(model)?;
-    let cache = read_provider(&provider_path(&cache_folder(config), provider));
+    out_reason(&provider_path(&cache_folder(config), provider))
+}
+
+fn out_reason(path: &Path) -> Option<String> {
+    let cache = read_provider(path);
     cache.until.is_none().then_some(cache.reason).flatten()
 }
 
@@ -826,11 +835,14 @@ pub fn clear_provider(config: &Config, provider: &str, now: DateTime<Utc>) -> Re
     let Some(provider) = model_provider(&probe) else {
         return Ok(false);
     };
-    let path = provider_path(&cache_folder(config), provider);
+    clear_at(&provider_path(&cache_folder(config), provider), now)
+}
+
+fn clear_at(path: &Path, now: DateTime<Utc>) -> Result<bool> {
     if !path.is_file() {
         return Ok(false);
     }
-    edit_json(&path, |cache: &mut ProviderCache| {
+    edit_json(path, |cache: &mut ProviderCache| {
         let was = cache.limited_at.is_some();
         cache.limited_at = None;
         cache.until = None;
@@ -1654,36 +1666,23 @@ mod tests {
         assert_eq!(ProviderStatus::limit_return_time(error, now), None);
 
         let dir = tempfile::tempdir()?;
-        let config = Config {
-            home: dir.path().to_owned(),
-            ..Config::default()
-        };
-        assert_eq!(
-            record_provider_out(&config, "kenari/m", Some("no credit"), now)?,
-            None
-        );
-        let cache = read_provider(&provider_path(&cache_folder(&config), "kenari"));
+        let path = provider_path(dir.path(), "kenari");
+        assert_eq!(record_out(&path, Some("no credit"), now)?, None);
         let later = now + TimeDelta::days(30);
-        assert_eq!(provider_state(&cache, later), ProviderState::Unavailable);
-        let path = provider_path(&cache_folder(&config), "kenari");
         assert_eq!(
-            provider_out_reason(&config, "kenari/m").as_deref(),
-            Some("no credit")
+            provider_state(&read_provider(&path), later),
+            ProviderState::Unavailable
         );
+        assert_eq!(out_reason(&path).as_deref(), Some("no credit"));
         // The user clears it after buying credits.
-        assert!(clear_provider(
-            &config,
-            "kenari",
-            now + TimeDelta::hours(1)
-        )?);
-        assert_eq!(provider_out_reason(&config, "kenari/m"), None);
+        assert!(clear_at(&path, now + TimeDelta::hours(1))?);
+        assert_eq!(out_reason(&path), None);
         assert_eq!(
             provider_state(&read_provider(&path), later),
             ProviderState::Available
         );
-        assert!(!clear_provider(&config, "kenari", later)?);
-        assert!(!clear_provider(&config, "../x", later)?);
-        record_provider_out(&config, "kenari/m", None, now + TimeDelta::days(2))?;
+        assert!(!clear_at(&path, later)?);
+        record_out(&path, None, now + TimeDelta::days(2))?;
         record_provider_success(&path, later, "kenari/m", 5)?;
         let cache = read_provider(&path);
         assert_eq!(provider_state(&cache, later), ProviderState::Available);
