@@ -20,7 +20,9 @@
 //! `ROOMIA_CLAIMS_REPLAY_REPO=DIR cargo test -p roomia-core --test claims_replay -- --nocapture`
 //! replays the history of the checkout DIR instead of this repository's (for example a
 //! bubblewrap checkout): DIR is cloned into the scratch folder and only read, its HEAD is the
-//! tip, and every file a built-in language spec claims is sampled next to the usual list.
+//! tip, and every file a built-in language spec claims is sampled next to the usual list. DIR is
+//! the top folder of a full (not shallow) checkout; give it as an absolute path, since a relative
+//! one is resolved from `crates/roomia-core`.
 //! A named source that cannot be replayed, or a replay that quotes no claims, fails the test
 //! instead of skipping it.
 //!
@@ -276,7 +278,10 @@ fn replay_from(env: Option<&OsStr>, room: &Path) -> Replay {
             broad: false,
         },
         Some(dir) => {
-            let source = PathBuf::from(dir);
+            // Git runs inside the source and clones it by this path, so it must be absolute. A
+            // path that does not resolve is kept as given, to be named by the failure.
+            let source =
+                roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
             Replay {
                 tip: head(&source).unwrap_or_default(),
                 source,
@@ -640,22 +645,13 @@ fn a_named_root_uses_its_head_and_fails_when_unreadable() -> Result<()> {
         .prefix("claims-replay-src-")
         .tempdir_in(scratch)?;
     let root = roomia_platform::fs::canonicalize(dir.path())?;
-    let initialized = command(&root, false).args(["init", "--quiet"]).status()?;
-    assert!(initialized.success());
+    // Isolated git: the user's configuration (commit signing, say) must not reach this.
+    git(&root, &["init", "--quiet"]);
     fs::write(root.join("main.c"), "int main(void) { return 0; }\n")?;
-    let committed = command(&root, false)
-        .args([
-            "-c",
-            "user.name=Replay",
-            "-c",
-            "user.email=replay@example.com",
-            "add",
-            "-A",
-        ])
-        .status()?;
-    assert!(committed.success());
-    let committed = command(&root, false)
-        .args([
+    git(&root, &["add", "-A"]);
+    git(
+        &root,
+        &[
             "-c",
             "user.name=Replay",
             "-c",
@@ -664,9 +660,8 @@ fn a_named_root_uses_its_head_and_fails_when_unreadable() -> Result<()> {
             "--quiet",
             "-m",
             "one",
-        ])
-        .status()?;
-    assert!(committed.success());
+        ],
+    );
 
     let named = replay_from(Some(root.as_os_str()), Path::new("/room"));
     assert!(named.strict);
