@@ -134,10 +134,44 @@ pub fn has_unread(room: &Path) -> bool {
 /// True while unread mail must hold back the leader's next tool call. Mail that only says a
 /// provisional result is ready does not.
 pub fn gates_calls(room: &Path) -> bool {
-    has_unread(room)
-        && !open(room)
-            .and_then(|mailbox| mailbox.only_provisional())
-            .unwrap_or(false)
+    has_unread(room) && !matches!(peek_provisional(room), Ok(Some(_)))
+}
+
+/// Unread mail that only says provisional results are ready, not yet marked read.
+#[derive(Debug)]
+pub struct Provisional {
+    /// The messages as `readmail` would return them.
+    pub text: String,
+    /// The number of the newest of them.
+    last: u64,
+}
+
+/// The unread mail when all of it is provisional results, without marking it read: the caller
+/// calls [`mark_read`] once the text has reached the leader.
+pub fn peek_provisional(room: &Path) -> Result<Option<Provisional>> {
+    if !has_unread(room) {
+        return Ok(None);
+    }
+    let messages = open(room)?.peek_provisional()?;
+    Ok(messages.last().map(|newest| Provisional {
+        text: render(&messages),
+        last: newest.number,
+    }))
+}
+
+/// Marks the mail of a [`peek_provisional`] read. Mail delivered since stays unread.
+pub fn mark_read(room: &Path, mail: &Provisional) -> Result<()> {
+    open(room)?.read_through(mail.last)
+}
+
+fn render(messages: &[Envelope]) -> String {
+    messages
+        .iter()
+        .map(Envelope::text)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_owned()
 }
 
 /// `roomia mail read` and the MCP tool `readmail`: the unread messages as text, or `no mail`.
@@ -146,13 +180,7 @@ pub fn read_text(room: &Path) -> Result<String> {
     if messages.is_empty() {
         return Ok("no mail".into());
     }
-    Ok(messages
-        .iter()
-        .map(Envelope::text)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim_end()
-        .to_owned())
+    Ok(render(&messages))
 }
 
 #[derive(Debug, PartialEq, Eq)]

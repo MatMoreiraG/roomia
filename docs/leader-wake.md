@@ -6,7 +6,9 @@ Two mechanisms get mail to a leader that has finished its turn:
   Every job and spend event appends one message to `<room state>/mail/leader/`. MCP
   `awaitmail` and `roomia mail await` wait for it; `readmail` and `roomia mail read` return it
   and mark it read. While unread mail gates calls, every MCP tool except `readmail`,
-  `job_cancel` and `awaitmail` answers with the mail instead of running.
+  `job_cancel` and `awaitmail` answers with the mail instead of running. Unread mail that only
+  holds provisional results does not gate: the MCP tool runs, returns that mail with its reply
+  and marks it read.
 - **The wake watcher** (`crates/roomia-core/src/wake.rs`, #301) only runs inside the desktop
   app (`app/roomia-app/src/state/wake.rs`). It delivers the fixed line
   `Mail is waiting in the leader mailbox; run readmail.` to an idle leader's exact session, so
