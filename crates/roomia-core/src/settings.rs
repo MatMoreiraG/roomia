@@ -604,7 +604,7 @@ impl Default for OnFinishSettings {
     fn default() -> Self {
         Self {
             report: true,
-            channel: false,
+            channel: true,
             leave_after: 2.0,
             verbosity: "normal".into(),
         }
@@ -649,17 +649,8 @@ pub struct Field {
     pub kind: Kind,
     pub applies: Applies,
     pub help: &'static str,
-    /// Not shown in the Settings window by default: the row appears once the key is present in
-    /// the file, and from then on edits like any other. See [`Field::shown_in`].
+    /// Listed on the tab's Advanced sub-tab of the Settings window: only a few people change it.
     pub advanced: bool,
-}
-
-impl Field {
-    /// Whether the Settings window lists this setting for `file`: every default setting, and an
-    /// advanced one once the file has its key (a `false` or an empty text counts as present).
-    pub fn shown_in(&self, file: Option<&SettingsFile>) -> bool {
-        !self.advanced || file.is_some_and(|file| file.explicit(self.key).is_some())
-    }
 }
 
 const fn number(min: u64, max: u64, unit: &'static str) -> Kind {
@@ -1065,7 +1056,7 @@ pub const FIELDS: &[Field] = &[
         label: "Claude Code job notices",
         kind: Kind::Bool,
         applies: Applies::Live,
-        help: "Controls whether a Claude Code leader receives completion notices for background jobs; the default is `false`. Turn it on with `true` to receive those notices.",
+        help: "Tells a Claude Code leader when a background job finishes, so it does not poll; the default is `true`. Turn it off with `false`.",
         advanced: false,
     },
     Field {
@@ -1233,11 +1224,75 @@ impl Row {
         self.advanced = true;
         self
     }
-
-    pub fn shown(self, present: bool) -> bool {
-        !self.advanced || present
-    }
 }
+
+/// The decimal keys of settings.json, which [`FIELDS`] cannot describe. All are advanced.
+pub const DECIMAL_ROWS: &[Row] = &[
+    row(
+        "posture.tight_used",
+        "Tight quota threshold",
+        RowKind::Decimal,
+        "Percent of a quota used from which an account is tight.",
+        "80",
+    )
+    .advanced(),
+    row(
+        "posture.ahead_of_pace",
+        "Ahead of pace margin",
+        RowKind::Decimal,
+        "Percent points of use above the even pace at which an account is tight.",
+        "20",
+    )
+    .advanced(),
+    row(
+        "posture.spare_left",
+        "Spare quota threshold",
+        RowKind::Decimal,
+        "Percent of a quota left from which it counts as spare.",
+        "30",
+    )
+    .advanced(),
+    row(
+        "posture.spare_within",
+        "Spare window share",
+        RowKind::Decimal,
+        "0 to 1: how close to its reset a window must be for what is left to count as spare.",
+        "0.15",
+    )
+    .advanced(),
+    row(
+        "posture.avoid_used",
+        "Avoid account threshold",
+        RowKind::Decimal,
+        "Percent of a quota used from which an account is avoided.",
+        "90",
+    )
+    .advanced(),
+    row(
+        "statusline.keep_minutes",
+        "Keep finished for minutes",
+        RowKind::Decimal,
+        "Minutes after the first prompt that a finished job stays on the status line.",
+        "15",
+    )
+    .advanced(),
+    row(
+        "statusline.leader_grace",
+        "Leader dismiss grace minutes",
+        RowKind::Decimal,
+        "Minutes a finished job waits for the leader to dismiss it before it leaves anyway.",
+        "120",
+    )
+    .advanced(),
+    row(
+        "on_finish.leave_after",
+        "Leave after read minutes",
+        RowKind::Decimal,
+        "Minutes a finished job stays on the status line after being read.",
+        "2",
+    )
+    .advanced(),
+];
 
 /// The logo styles an `icons.AGENT` row offers.
 pub const ICON_STYLES: [&str; 2] = ["cli", "ai"];
@@ -1320,6 +1375,14 @@ pub const APPEARANCE: &[Row] = &[
         "true",
     ),
     row(
+        "layout.project_blame",
+        "Project file blame",
+        RowKind::Toggle,
+        "Open text files in the Project tab in Blame mode.",
+        "false",
+    )
+    .advanced(),
+    row(
         "graph.lens",
         "Memory graph lens",
         RowKind::Decimal,
@@ -1394,6 +1457,9 @@ pub const APPEARANCE: &[Row] = &[
 /// The level choices a Performance page `level` row offers.
 pub const LEVELS: &[&str] = &["auto", "light", "medium", "high", "max"];
 
+/// The levels `[auto] floor` and `ceiling` take.
+const PRESETS: &[&str] = &["light", "medium", "high", "max"];
+
 /// The Performance page: `level` of hardware.toml, then the knobs pinned under `[custom]`.
 /// A row's key is the file's dotted path, so `custom.*` rows write into `[custom]`.
 pub const PERFORMANCE: &[Row] = &[
@@ -1405,6 +1471,22 @@ pub const PERFORMANCE: &[Row] = &[
          [custom] pins single knobs on top.",
         "auto",
     ),
+    row(
+        "auto.floor",
+        "Lowest automatic level",
+        RowKind::Choice(PRESETS),
+        "auto never picks a level below this one.",
+        "light",
+    )
+    .advanced(),
+    row(
+        "auto.ceiling",
+        "Highest automatic level",
+        RowKind::Choice(PRESETS),
+        "auto never picks a level above this one.",
+        "high",
+    )
+    .advanced(),
     row(
         "custom.graph.label_limit",
         "Graph label limit",
@@ -1757,7 +1839,7 @@ pub const ROUTING_FIELDS: &[Row] = &[
     row(
         "session",
         "Session",
-        RowKind::Text,
+        RowKind::Choice(&["inherit", "fresh", "continue"]),
         "Choose whether a call continues the previous session.",
         "the room's [calls] setting",
     )
@@ -1773,7 +1855,7 @@ pub const ROUTING_FIELDS: &[Row] = &[
     row(
         "on_max_context",
         "At maximum context",
-        RowKind::Text,
+        RowKind::Choice(&["fresh_summary", "compact"]),
         "Choose what happens at the context threshold.",
         "the room's [calls] setting",
     )
@@ -1909,6 +1991,7 @@ pub fn listing(all: bool) -> Vec<Listed> {
         .collect();
     rows.extend(
         [
+            (FILE_NAME, DECIMAL_ROWS),
             (FILE_NAME, ABOVE_DEFAULT_FIELDS),
             (THEME_FILE, APPEARANCE),
             (THEME_FILE, DEBUG_FIELDS),
@@ -1941,20 +2024,9 @@ pub fn listing(all: bool) -> Vec<Listed> {
             .map(|field| Listed {
                 file: "room.toml",
                 key: field.key.to_owned(),
-                advanced: false,
+                advanced: crate::profile::fields::is_advanced(field.key),
                 default: field.default.listing_text(),
                 help: one_line(field.help),
-            }),
-    );
-    rows.extend(
-        ROOM_TOML_DEFAULTS
-            .iter()
-            .map(|(key, default, help)| Listed {
-                file: "room.toml",
-                key: (*key).to_owned(),
-                advanced: false,
-                default: (*default).to_owned(),
-                help: one_line(help),
             }),
     );
     if !all {
@@ -1962,25 +2034,6 @@ pub fn listing(all: bool) -> Vec<Listed> {
     }
     rows
 }
-
-/// `room.toml` keys that have a default but no entry in `ROOM_FIELDS`: key, default, help.
-const ROOM_TOML_DEFAULTS: &[(&str, &str, &str)] = &[
-    (
-        "room.min_free_mem",
-        "auto: 25% of total RAM",
-        "A queued job takes a chair only while this much memory is available. Unset, roomia uses 25% of the machine's RAM; an explicit value, `\"0\"` for no limit, wins.",
-    ),
-    (
-        "vault.garden_daily_tokens",
-        "0",
-        "Tokens garden jobs may spend in one local day. The default `0` spends none, so gardening is off until you set it.",
-    ),
-    (
-        "vault.wiki",
-        "true",
-        "Whether the room has the wiki, the pages written for its user. `false` turns it off; agent memory keeps working.",
-    ),
-];
 
 /// The built-in starting mark of `model` for `account`, if it has one. It applies only while the
 /// settings file has no mark for that model.
@@ -2270,7 +2323,8 @@ impl SettingsFile {
             check_above_value(key, &value).map_err(SaveError::Invalid)?;
         } else if key == HIDDEN_ROOMS_KEY {
             check_hidden_rooms(&value).map_err(SaveError::Invalid)?;
-        } else {
+        } else if agent_key_kind(key).is_none() {
+            // A per-agent value is checked with the whole file on save.
             return Err(SaveError::Invalid(format!("no setting {key}")));
         }
         let mut root = self.root.clone();
@@ -2283,6 +2337,7 @@ impl SettingsFile {
         if field(key).is_none()
             && float_field(key).is_none()
             && parse_above_key(key).is_none()
+            && agent_key_kind(key).is_none()
             && key != HIDDEN_ROOMS_KEY
         {
             return Err(SaveError::Invalid(format!("no setting {key}")));
@@ -2492,8 +2547,19 @@ fn key_kind(key: &str) -> Option<RowKind> {
     } else if key == HIDDEN_ROOMS_KEY {
         Some(RowKind::List)
     } else {
-        None
+        agent_key_kind(key)
     }
+}
+
+/// The kind of a per-agent key, `chairs.AGENT` or `statusline.default_models.AGENT`.
+fn agent_key_kind(key: &str) -> Option<RowKind> {
+    let (agent, kind) = if let Some(agent) = key.strip_prefix("chairs.") {
+        (agent, RowKind::Whole)
+    } else {
+        let agent = key.strip_prefix("statusline.default_models.")?;
+        (agent, RowKind::Text)
+    };
+    (!agent.is_empty() && !agent.contains('.')).then_some(kind)
 }
 
 /// `model_permissions.accounts.ACCOUNT.models.ID` (or `.efforts.ID`) as account, table and id.
@@ -3292,23 +3358,11 @@ mod tests {
     }
 
     #[test]
-    fn an_advanced_field_is_shown_once_its_key_is_in_the_file() {
-        let advanced = field("poll.room_ms").unwrap();
-        assert!(advanced.advanced);
+    fn the_keys_few_people_change_are_advanced() {
+        assert!(field("poll.room_ms").unwrap().advanced);
         assert!(field("poll.registry_ms").unwrap().advanced);
         assert!(field("poll.wake_ms").unwrap().advanced);
         assert!(field("close.confirm_running").is_some_and(|field| !field.advanced));
-        let (_dir, path) = file("{}");
-        let mut loaded = SettingsFile::load(&path).unwrap();
-        assert!(!advanced.shown_in(Some(&loaded)));
-        assert!(!advanced.shown_in(None));
-        loaded.set("poll.room_ms", json!(1500)).unwrap();
-        assert!(advanced.shown_in(Some(&loaded)));
-        // A key removed by editing the file hides the row again.
-        let (_dir, path) = file(r#"{"poll": {"registry_ms": 4000}}"#);
-        let loaded = SettingsFile::load(&path).unwrap();
-        assert!(!advanced.shown_in(Some(&loaded)));
-        assert!(field("poll.registry_ms").unwrap().shown_in(Some(&loaded)));
     }
 
     #[test]
@@ -4040,11 +4094,9 @@ report = false
 
         let (_dir, path) = file("{}");
         let mut loaded = SettingsFile::load(&path).unwrap();
-        assert!(!wake.shown_in(Some(&loaded)));
         assert_eq!(loaded.settings().poll.wake_ms, 1000);
 
         loaded.set("poll.wake_ms", json!(500)).unwrap();
-        assert!(wake.shown_in(Some(&loaded)));
         assert_eq!(loaded.settings().poll.wake_ms, 500);
         assert_eq!(
             SettingsFile::load(&path).unwrap().settings().poll.wake_ms,

@@ -18,7 +18,7 @@ use anyhow::{Context as _, anyhow, ensure};
 use chrono::Utc;
 use roomia_core::{
     accounts::{self, account_dir},
-    call_policy::{OnMaxContext, RoomPolicy},
+    call_approval::Kind as ApprovalKind,
     instances,
     names::Names,
     pin::Reservation,
@@ -33,9 +33,9 @@ use roomia_core::{
     room::Room,
     route, sandbox_ack,
     settings::{
-        self, ABOVE_DEFAULT_FIELDS, APPEARANCE, Applies, DEBUG_FIELDS, ICON_AGENTS, ICON_STYLES,
-        ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row, RowKind, SaveError, Settings,
-        SettingsFile, THEME_FILE_KEY, TomlFile,
+        self, ABOVE_DEFAULT_FIELDS, APPEARANCE, Applies, ApprovalTimeout, DEBUG_FIELDS,
+        DECIMAL_ROWS, ICON_AGENTS, ICON_STYLES, ICONS_KEY, Kind, PERFORMANCE, ROUTING_FIELDS, Row,
+        RowKind, SaveError, Settings, SettingsFile, THEME_FILE_KEY, TomlFile,
     },
     trust,
 };
@@ -136,19 +136,13 @@ pub mod text {
     pub fn trusted_folders() -> &'static str {
         t("settings.sub.trusted_folders", "Trusted folders")
     }
-    pub fn diagnostics() -> &'static str {
-        t("settings.sub.diagnostics", "Diagnostics")
+    pub fn advanced() -> &'static str {
+        t("settings.sub.advanced", "Advanced")
     }
     pub fn notifications_and_terminal() -> &'static str {
         t(
             "settings.sub.notifications_and_terminal",
             "Notifications and terminal",
-        )
-    }
-    pub fn advanced_app_settings() -> &'static str {
-        t(
-            "settings.sub.advanced_app_settings",
-            "Advanced app settings",
         )
     }
     pub fn display_names() -> &'static str {
@@ -182,12 +176,47 @@ mod words {
         )
         .replace("{styles}", styles)
     }
-    pub fn no_default_to_write(label: &str) -> String {
+    pub fn app_setting() -> &'static str {
+        t("settings_view.app_setting", "App setting")
+    }
+    pub fn chairs_everywhere() -> &'static str {
+        t("settings_view.chairs_everywhere", "Chairs over all rooms")
+    }
+    pub fn chairs_everywhere_help() -> &'static str {
         t(
-            "settings_view.no_default_to_write",
-            "{label} has no value to write in place of its default. To remove the key, edit the file.",
+            "settings_view.chairs_everywhere_help",
+            "Most jobs this agent runs at once, counted over all rooms.",
         )
-        .replace("{label}", label)
+    }
+    pub fn default_model() -> &'static str {
+        t("settings_view.default_model", "Usual model")
+    }
+    pub fn default_model_help() -> &'static str {
+        t(
+            "settings_view.default_model_help",
+            "The status line hides a job's model when it is this one.",
+        )
+    }
+    pub fn approval_quota() -> &'static str {
+        t("settings_view.approval_quota", "Past the quota ask level")
+    }
+    pub fn approval_role() -> &'static str {
+        t("settings_view.approval_role", "Above the highest role")
+    }
+    pub fn approval_caps() -> &'static str {
+        t("settings_view.approval_caps", "Above the time limit")
+    }
+    pub fn approval_conversation() -> &'static str {
+        t(
+            "settings_view.approval_conversation",
+            "Past the conversation limit",
+        )
+    }
+    pub fn approval_help() -> &'static str {
+        t(
+            "settings_view.approval_help",
+            "What to answer such a request from this agent: ask you, allow or deny.",
+        )
     }
     pub fn not_whole_number(text: &str) -> String {
         t(
@@ -384,18 +413,30 @@ impl Tab {
     /// The tab's sub-tabs in order; the first is the default.
     pub fn subs(self) -> &'static [SubTab] {
         match self {
-            Tab::General => &[SubTab::AppAndRooms, SubTab::NotificationsAndTerminal],
-            Tab::Room => &[SubTab::ThisRoom, SubTab::AgentRouting, SubTab::ProfileFile],
-            Tab::Agents => &[SubTab::Models, SubTab::DisplayNames],
-            Tab::Appearance => &[SubTab::Theme],
-            Tab::Performance => &[SubTab::Hardware],
+            Tab::General => &[
+                SubTab::AppAndRooms,
+                SubTab::NotificationsAndTerminal,
+                SubTab::GeneralAdvanced,
+            ],
+            Tab::Room => &[
+                SubTab::ThisRoom,
+                SubTab::AgentRouting,
+                SubTab::ProfileFile,
+                SubTab::RoomAdvanced,
+            ],
+            Tab::Agents => &[
+                SubTab::Models,
+                SubTab::DisplayNames,
+                SubTab::AgentsAdvanced,
+            ],
+            Tab::Appearance => &[SubTab::Theme, SubTab::AppearanceAdvanced],
+            Tab::Performance => &[SubTab::Hardware, SubTab::PerformanceAdvanced],
             Tab::Misc => &[
                 SubTab::Budgets,
-                SubTab::AdvancedAppSettings,
                 SubTab::TrustedFolders,
-                SubTab::Diagnostics,
+                SubTab::MiscAdvanced,
             ],
-            Tab::About => &[SubTab::About],
+            Tab::About => &[SubTab::About, SubTab::AboutAdvanced],
         }
     }
 
@@ -413,7 +454,7 @@ impl Tab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubTab {
     /// The General rows for the app and the rooms, plus the hidden-rooms list. The
-    /// notification, status-line and remaining app rows are their own sub-tabs
+    /// notification, status-line and advanced rows are their own sub-tabs
     /// ([`settings_key_sub_tab`]).
     AppAndRooms,
     /// The `on_finish` and `statusline` rows of settings.json.
@@ -433,16 +474,41 @@ pub enum SubTab {
     Hardware,
     /// Usage: budgets.toml.
     Budgets,
-    /// The settings.json rows no other sub-tab claims.
-    AdvancedAppSettings,
+    /// The advanced settings.json rows.
+    GeneralAdvanced,
+    /// The advanced room.toml rows.
+    RoomAdvanced,
+    /// The advanced per-agent rows: routing.toml, chairs, models and approvals.
+    AgentsAdvanced,
+    /// The advanced rows of the theme file.
+    AppearanceAdvanced,
+    /// The advanced rows of hardware.toml.
+    PerformanceAdvanced,
     TrustedFolders,
-    Diagnostics,
+    /// The debug switches.
+    MiscAdvanced,
     About,
+    /// The `roomia` binary the app runs.
+    AboutAdvanced,
 }
 
 impl SubTab {
+    /// Whether the sub-tab lists its page's advanced rows; the others list the common ones.
+    pub fn is_advanced(self) -> bool {
+        matches!(
+            self,
+            SubTab::GeneralAdvanced
+                | SubTab::RoomAdvanced
+                | SubTab::AgentsAdvanced
+                | SubTab::AppearanceAdvanced
+                | SubTab::PerformanceAdvanced
+                | SubTab::MiscAdvanced
+                | SubTab::AboutAdvanced
+        )
+    }
+
     #[cfg(test)]
-    pub const ALL: [SubTab; 14] = [
+    pub const ALL: [SubTab; 19] = [
         SubTab::AppAndRooms,
         SubTab::NotificationsAndTerminal,
         SubTab::ThisRoom,
@@ -453,10 +519,15 @@ impl SubTab {
         SubTab::Theme,
         SubTab::Hardware,
         SubTab::Budgets,
-        SubTab::AdvancedAppSettings,
+        SubTab::GeneralAdvanced,
+        SubTab::RoomAdvanced,
+        SubTab::AgentsAdvanced,
+        SubTab::AppearanceAdvanced,
+        SubTab::PerformanceAdvanced,
         SubTab::TrustedFolders,
-        SubTab::Diagnostics,
+        SubTab::MiscAdvanced,
         SubTab::About,
+        SubTab::AboutAdvanced,
     ];
 
     pub fn label(self) -> &'static str {
@@ -471,25 +542,32 @@ impl SubTab {
             SubTab::Theme => text::appearance(),
             SubTab::Hardware => text::hardware(),
             SubTab::Budgets => text::budgets(),
-            SubTab::AdvancedAppSettings => text::advanced_app_settings(),
+            SubTab::GeneralAdvanced
+            | SubTab::RoomAdvanced
+            | SubTab::AgentsAdvanced
+            | SubTab::AppearanceAdvanced
+            | SubTab::PerformanceAdvanced
+            | SubTab::MiscAdvanced
+            | SubTab::AboutAdvanced => text::advanced(),
             SubTab::TrustedFolders => text::trusted_folders(),
-            SubTab::Diagnostics => text::diagnostics(),
             SubTab::About => text::about(),
         }
     }
 
     pub fn tab(self) -> Tab {
         match self {
-            SubTab::AppAndRooms | SubTab::NotificationsAndTerminal => Tab::General,
-            SubTab::ThisRoom | SubTab::AgentRouting | SubTab::ProfileFile => Tab::Room,
-            SubTab::Models | SubTab::DisplayNames => Tab::Agents,
-            SubTab::Theme => Tab::Appearance,
-            SubTab::Hardware => Tab::Performance,
-            SubTab::Budgets
-            | SubTab::AdvancedAppSettings
-            | SubTab::TrustedFolders
-            | SubTab::Diagnostics => Tab::Misc,
-            SubTab::About => Tab::About,
+            SubTab::AppAndRooms
+            | SubTab::NotificationsAndTerminal
+            | SubTab::GeneralAdvanced => Tab::General,
+            SubTab::ThisRoom
+            | SubTab::AgentRouting
+            | SubTab::ProfileFile
+            | SubTab::RoomAdvanced => Tab::Room,
+            SubTab::Models | SubTab::DisplayNames | SubTab::AgentsAdvanced => Tab::Agents,
+            SubTab::Theme | SubTab::AppearanceAdvanced => Tab::Appearance,
+            SubTab::Hardware | SubTab::PerformanceAdvanced => Tab::Performance,
+            SubTab::Budgets | SubTab::TrustedFolders | SubTab::MiscAdvanced => Tab::Misc,
+            SubTab::About | SubTab::AboutAdvanced => Tab::About,
         }
     }
 
@@ -498,16 +576,18 @@ impl SubTab {
         match self {
             SubTab::AppAndRooms
             | SubTab::NotificationsAndTerminal
-            | SubTab::AdvancedAppSettings => Page::General,
-            SubTab::ThisRoom | SubTab::ProfileFile => Page::Room,
+            | SubTab::GeneralAdvanced
+            | SubTab::AboutAdvanced => Page::General,
+            SubTab::ThisRoom | SubTab::ProfileFile | SubTab::RoomAdvanced => Page::Room,
             SubTab::Models => Page::Models,
-            SubTab::Theme => Page::Appearance,
-            SubTab::Hardware => Page::Performance,
+            SubTab::Theme | SubTab::AppearanceAdvanced => Page::Appearance,
+            SubTab::Hardware | SubTab::PerformanceAdvanced => Page::Performance,
             SubTab::AgentRouting
+            | SubTab::AgentsAdvanced
             | SubTab::DisplayNames
             | SubTab::Budgets
             | SubTab::TrustedFolders
-            | SubTab::Diagnostics => Page::Misc,
+            | SubTab::MiscAdvanced => Page::Misc,
             SubTab::About => Page::About,
         }
     }
@@ -515,59 +595,46 @@ impl SubTab {
     /// Which of the Misc page's files this sub-tab shows, when its page is Misc.
     pub fn misc_tab(self) -> Option<MiscTab> {
         match self {
-            SubTab::AgentRouting => Some(MiscTab::Routing),
+            SubTab::AgentRouting | SubTab::AgentsAdvanced => Some(MiscTab::Routing),
             SubTab::DisplayNames => Some(MiscTab::Names),
             SubTab::Budgets => Some(MiscTab::Budgets),
             SubTab::TrustedFolders => Some(MiscTab::Trust),
-            SubTab::Diagnostics => Some(MiscTab::Debug),
+            SubTab::MiscAdvanced => Some(MiscTab::Debug),
             _ => None,
         }
     }
 }
 
-/// The one sub-tab that lists a settings.json key, by key prefix rather than row position, so a
-/// new field lands in exactly one place. `theme_file` and `render.gpu` belong to the Appearance
-/// and Performance sub-tabs that own them; `on_finish` and `statusline` are the notifications
-/// and terminal rows; the app-and-rooms keys are the startup, sidebar, close, editor and
-/// profile rows; every other settings.json key is an advanced app setting.
+/// The one sub-tab that lists a settings.json key, so a new field lands in exactly one place.
+/// `theme_file` and `render.gpu` belong to the Appearance and Performance sub-tabs that own them
+/// and `roomia_binary` to About; an advanced key is General's Advanced sub-tab; of the rest,
+/// `on_finish` and `statusline` are the notifications and terminal rows and every other one is
+/// an app and rooms row.
 pub fn settings_key_sub_tab(key: &str) -> SubTab {
+    let advanced = settings::field(key).is_some_and(|field| field.advanced)
+        || DECIMAL_ROWS.iter().any(|row| row.key == key);
     if key == THEME_FILE_KEY {
         SubTab::Theme
     } else if key == GPU_KEY {
         SubTab::Hardware
+    } else if key == "roomia_binary" {
+        SubTab::AboutAdvanced
+    } else if advanced {
+        SubTab::GeneralAdvanced
     } else if key.starts_with("on_finish.") || key.starts_with("statusline.") {
         SubTab::NotificationsAndTerminal
-    } else if key.starts_with("startup.")
-        || key.starts_with("sidebar.")
-        || key.starts_with("close.")
-        || matches!(
-            key,
-            "language" | "profile.default" | "editor.command" | "project_editor" | "leader.view"
-        )
-    {
-        SubTab::AppAndRooms
     } else {
-        SubTab::AdvancedAppSettings
+        SubTab::AppAndRooms
     }
 }
 
-/// The General page's rows for `file`: every default field of settings.json, and an advanced one
-/// once the file has its key.
-pub fn general_rows(file: Option<&SettingsFile>) -> Vec<Row> {
-    all_general_rows(|field| field.shown_in(file))
-}
-
-/// Every General row, advanced or not, for lookups by key.
-fn every_general_row() -> Vec<Row> {
-    all_general_rows(|_| true)
-}
-
-fn all_general_rows(shown: impl Fn(&settings::Field) -> bool) -> Vec<Row> {
+/// The General page's rows: every key of settings.json, common and advanced.
+pub fn general_rows() -> Vec<Row> {
     settings::FIELDS
         .iter()
         // The theme file and the graphics card are settings.json keys owned by another page
         // (Appearance and Performance), so General leaves them out.
-        .filter(|field| field.key != THEME_FILE_KEY && field.key != GPU_KEY && shown(field))
+        .filter(|field| field.key != THEME_FILE_KEY && field.key != GPU_KEY)
         .map(|field| {
             let (kind, unit) = match field.kind {
                 Kind::Bool => (RowKind::Toggle, ""),
@@ -586,6 +653,7 @@ fn all_general_rows(shown: impl Fn(&settings::Field) -> bool) -> Vec<Row> {
                 unit,
             }
         })
+        .chain(DECIMAL_ROWS.iter().copied())
         .collect()
 }
 
@@ -656,14 +724,6 @@ pub fn write_icons(
     )
 }
 
-/// The rows of a TOML page, including advanced fields with a key in the file.
-fn shown_rows(rows: &[Row], file: Option<&TomlFile>) -> Vec<Row> {
-    rows.iter()
-        .copied()
-        .filter(|row| row.shown(file.is_some_and(|file| file.get(row.key).is_some())))
-        .collect()
-}
-
 /// The Graphics card row's settings.json key. The renderer reads it at start, so it stays a
 /// settings.json key even though the row sits on the Performance page.
 pub const GPU_KEY: &str = "render.gpu";
@@ -695,63 +755,17 @@ pub fn gpu_value(settings: &Settings) -> String {
     settings.render.gpu.clone()
 }
 
-/// The Appearance page's rows for the theme file being edited.
-pub fn appearance_rows(file: Option<&TomlFile>) -> Vec<Row> {
-    shown_rows(APPEARANCE, file)
+/// The Appearance page's rows of the theme file.
+pub fn appearance_rows() -> Vec<Row> {
+    APPEARANCE.to_vec()
 }
 
 /// The Performance page's rows for hardware.toml, with the Graphics card row (a settings.json key)
-/// after the level and before the `[custom]` knobs.
-pub fn performance_rows(file: Option<&TomlFile>) -> Vec<Row> {
-    let mut rows = shown_rows(PERFORMANCE, file);
+/// after the level and before the other rows.
+pub fn performance_rows() -> Vec<Row> {
+    let mut rows = PERFORMANCE.to_vec();
     rows.insert(1.min(rows.len()), gpu_row());
     rows
-}
-
-/// The change a Reset link makes. A row that is not advanced loses its key ([`Change::Reset`]).
-/// An advanced row gets the value that applies while the key is absent, written explicitly, so the
-/// key stays in the file and the row stays on the page; `hardware_text` is hardware.toml, whose
-/// default is the level's own value.
-pub fn reset_change(page: Page, key: &str, hardware_text: Option<&str>) -> Result<Change, String> {
-    let Some(row) = find_row(page, key).filter(|row| row.advanced) else {
-        return Ok(Change::Reset);
-    };
-    advanced_default(page, row, hardware_text)
-        .map(Change::Set)
-        .ok_or_else(|| words::no_default_to_write(row.label))
-}
-
-/// What an advanced row's default reads as, as a value for the file.
-fn advanced_default(page: Page, row: Row, hardware_text: Option<&str>) -> Option<Value> {
-    let text = match page {
-        Page::General => general_value(&Settings::default(), row.key),
-        Page::Appearance => appearance_value(&Theme::default(), row.key),
-        _ => performance_value(
-            &hardware::parse(&unpinned(hardware_text?, row.key)),
-            row.key,
-        ),
-    };
-    Value::parse(row.kind, &text).ok()
-}
-
-/// hardware.toml without the pin of `key`, so reading it shows the level's own value.
-fn unpinned(text: &str, key: &str) -> String {
-    let Ok(mut table) = toml::from_str::<toml::Table>(text) else {
-        return String::new();
-    };
-    let mut path = key.split('.').peekable();
-    let mut at = &mut table;
-    while let Some(part) = path.next() {
-        if path.peek().is_none() {
-            at.remove(part);
-            break;
-        }
-        match at.get_mut(part).and_then(toml::Value::as_table_mut) {
-            Some(next) => at = next,
-            None => break,
-        }
-    }
-    table.to_string()
 }
 
 /// A Performance row's value as the config in use shows it.
@@ -767,7 +781,15 @@ pub fn performance_value(config: &hardware::HardwareConfig, key: &str) -> String
         .to_owned();
     }
     let knobs = &config.knobs;
+    let preset = |preset| match preset {
+        hardware::Preset::Light => "light",
+        hardware::Preset::Medium => "medium",
+        hardware::Preset::High => "high",
+        hardware::Preset::Max => "max",
+    };
     match key.strip_prefix("custom.").unwrap_or(key) {
+        "auto.floor" => preset(config.auto.floor).to_owned(),
+        "auto.ceiling" => preset(config.auto.ceiling).to_owned(),
         "graph.label_limit" => knobs.graph_label_limit.to_string(),
         "graph.shadow_limit" => knobs.graph_shadow_limit.to_string(),
         "motion.animations" => knobs.animations.to_string(),
@@ -1047,7 +1069,7 @@ impl SettingsView {
 /// The row of a page with this key.
 pub fn find_row(page: Page, key: &str) -> Option<Row> {
     match page {
-        Page::General => every_general_row().into_iter().find(|row| row.key == key),
+        Page::General => general_rows().into_iter().find(|row| row.key == key),
         Page::Appearance => APPEARANCE.iter().copied().find(|row| row.key == key),
         Page::Performance => PERFORMANCE
             .iter()
@@ -1078,7 +1100,7 @@ pub fn room_row(field: &'static RoomField) -> Row {
         key: field.key,
         label: field.label,
         kind,
-        advanced: false,
+        advanced: fields::is_advanced(field.key),
         default: "",
         restart: field.applies == Applies::Restart,
         help: field.help,
@@ -1129,9 +1151,11 @@ pub fn row_choices(row: &Row) -> Vec<Choice> {
     }
 }
 
-/// Whether the theme file sets a debug option: the Diagnostics sub-tab shows only then.
-pub fn debug_option_set(theme_file: Option<&TomlFile>) -> bool {
-    !shown_rows(DEBUG_FIELDS, theme_file).is_empty()
+/// The choices of the Room page's leader view row, whose unset value follows the app setting.
+pub fn room_leader_view_choices() -> Vec<Choice> {
+    std::iter::once(Choice::new("", words::app_setting(), true))
+        .chain(["terminal", "chat"].map(|word| Choice::new(word, word, true)))
+        .collect()
 }
 
 /// What roomia already knows, offered by the choosers of text settings.
@@ -1489,7 +1513,11 @@ impl RoomAction {
             Profile::load(name)
         };
         match self {
-            RoomAction::Set(key, value) if is_chooser(key) && value.as_str() == Some("") => {
+            // Picking the unset entry, or clearing a text whose empty form is no value.
+            RoomAction::Set(key, value)
+                if (is_chooser(key) || matches!(*key, "leader.view" | "room.min_free_mem"))
+                    && value.as_str() == Some("") =>
+            {
                 custom::unset_room(room, key, &seen, by)?;
             }
             RoomAction::Set(key, value) => {
@@ -1907,8 +1935,8 @@ pub struct MiscRow {
     pub marker: Option<&'static str>,
     pub note: Option<String>,
     pub editable: bool,
-    /// The value Reset writes for an editable advanced row.
-    pub default: Option<toml::Value>,
+    /// Its key is in the file, so Reset can remove it.
+    pub resettable: bool,
     /// On an agent's `role` row: its "Highest role without approval" dropdown and restrictions.
     pub role: Option<RoleMenu>,
 }
@@ -1923,7 +1951,7 @@ impl MiscRow {
             marker: None,
             note: None,
             editable,
-            default: None,
+            resettable: false,
             role: None,
         }
     }
@@ -2015,14 +2043,14 @@ impl MiscSource {
 
 fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
     let file = settings::TomlFile::load(path)?;
-    let rows: Vec<MiscRow> = shown_rows(DEBUG_FIELDS, Some(&file))
-        .into_iter()
+    let rows: Vec<MiscRow> = DEBUG_FIELDS
+        .iter()
         .map(|field| MiscRow {
-            // Switching off writes false, and clearing writes false too: the key stays.
-            default: Some(toml::Value::Boolean(false)),
+            // A key in the file can be reset away.
+            resettable: file.get(field.key).is_some(),
             // Anything but a true boolean reads as off.
             ..MiscRow::plain(
-                field,
+                *field,
                 field.key.to_owned(),
                 file.get(field.key)
                     .and_then(|item| item.as_bool())
@@ -2259,38 +2287,85 @@ fn read_routing(room: Option<&Path>) -> anyhow::Result<MiscEditable> {
     read_routing_with(room, settings::path().as_deref(), &registered)
 }
 
-/// Explicit defaults for the editable advanced routing rows.
-fn routing_default(key: &str, adapter: &str, policy: Option<&RoomPolicy>) -> Option<toml::Value> {
-    let number = |value: u64| toml::Value::Integer(i64::try_from(value).unwrap_or(i64::MAX));
-    // The adapter's built-in ranking, not the room's: the room's may be the very value to reset.
-    let builtin = route::Settings::default();
-    match key {
-        "tiers" => builtin.ranking(adapter).map(|(tiers, _, _)| {
-            toml::Value::Array(
-                tiers
-                    .iter()
-                    .map(|tier| toml::Value::String(tier.name().to_owned()))
-                    .collect(),
-            )
-        }),
-        "weight" => builtin
-            .ranking(adapter)
-            .map(|(_, _, weight)| toml::Value::Integer(weight)),
-        "args" => Some(toml::Value::Array(Vec::new())),
-        "models" => Some("any".into()),
-        "limits.five_hour" | "limits.weekly" => Some("none".into()),
-        "session" => Some("inherit".into()),
-        "max_context" => Some(number(policy?.sessions.max_context)),
-        "on_max_context" => Some(
-            match policy?.sessions.on_max_context {
-                OnMaxContext::FreshSummary => "fresh_summary",
-                OnMaxContext::Compact => "compact",
-            }
-            .into(),
+/// The kinds of request a standing approval answers, with their row's label.
+fn approval_kinds() -> [(ApprovalKind, &'static str); 4] {
+    [
+        (ApprovalKind::QuotaAsk, words::approval_quota()),
+        (ApprovalKind::Role, words::approval_role()),
+        (ApprovalKind::Caps, words::approval_caps()),
+        (ApprovalKind::ConversationLimit, words::approval_conversation()),
+    ]
+}
+
+/// An agent's advanced rows of settings.json: its chairs over all rooms, the status line's model
+/// and the standing approvals.
+fn agent_rows(name: &str, file: Option<&SettingsFile>) -> Vec<MiscRow> {
+    let row = |key: &'static str, label: &'static str, kind: RowKind, help: &'static str| Row {
+        key,
+        label,
+        kind,
+        restart: false,
+        help,
+        advanced: true,
+        default: "",
+        unit: "",
+    };
+    let saved = |row: Row, key: String, value: Option<String>, unset: &str| MiscRow {
+        resettable: value.is_some(),
+        ..MiscRow::plain(
+            row,
+            key,
+            value.unwrap_or_else(|| unset.to_owned()),
+            file.is_some(),
+        )
+    };
+    let settings = file.map(SettingsFile::settings);
+    let mut rows = vec![
+        saved(
+            row(
+                "chairs_total",
+                words::chairs_everywhere(),
+                RowKind::Whole,
+                words::chairs_everywhere_help(),
+            ),
+            format!("chairs.{name}"),
+            settings
+                .and_then(|settings| settings.chairs.get(name))
+                .map(ToString::to_string),
+            "",
         ),
-        "reply_lines" => Some(number(u64::try_from(policy?.prompt.reply_lines).ok()?)),
-        _ => None,
-    }
+        saved(
+            row(
+                "default_model",
+                words::default_model(),
+                RowKind::Text,
+                words::default_model_help(),
+            ),
+            format!("statusline.default_models.{name}"),
+            settings.and_then(|settings| settings.statusline.default_models.get(name).cloned()),
+            "",
+        ),
+    ];
+    rows.extend(approval_kinds().map(|(kind, label)| {
+        let decision = settings
+            .and_then(|settings| settings.approvals.accounts.get(name)?.get(kind.name()))
+            .map(|decision| match decision {
+                ApprovalTimeout::Allow => "allow".to_owned(),
+                ApprovalTimeout::Deny => "deny".to_owned(),
+            });
+        saved(
+            row(
+                "approval",
+                label,
+                RowKind::Choice(&["ask", "allow", "deny"]),
+                words::approval_help(),
+            ),
+            format!("approvals.accounts.{name}.{}", kind.name()),
+            decision,
+            "ask",
+        )
+    }));
+    rows
 }
 
 fn agent_role_setting(fields: Option<&toml::Table>) -> AgentRoleSetting {
@@ -2328,7 +2403,7 @@ fn read_routing_with(
         .transpose()?
         .map(Box::new);
 
-    let (seen, table, routing_settings, profile, markers, mut accounts) = if let Some(room) = room {
+    let (seen, table, routing_settings, markers, mut accounts) = if let Some(room) = room {
         let seen = Seen::read(room)?;
         let mut document: toml_edit::DocumentMut = seen
             .routing_text()
@@ -2368,21 +2443,19 @@ fn read_routing_with(
             Some((room.to_owned(), seen)),
             Some(table),
             Some(routing_settings),
-            profile,
             markers,
             accounts,
         )
     } else {
         let defaults = route::Settings::default();
         let accounts: BTreeSet<_> = defaults.agents().map(str::to_owned).collect();
-        (None, None, None, None, BTreeMap::new(), accounts)
+        (None, None, None, BTreeMap::new(), accounts)
     };
 
     for account in registered_accounts {
         accounts.insert(account.clone());
     }
 
-    let policy = room.and_then(|room| RoomPolicy::load(room).ok());
     let role_policy = room
         .and_then(|room| Room::open(room).ok())
         .and_then(|opened| roles::Policy::load(&opened).ok());
@@ -2419,23 +2492,13 @@ fn read_routing_with(
                     .and_then(toml::Value::as_table);
                 rows.extend(
                     routing_fields(adapter.unwrap_or(&name))
-                        .filter_map(|field| {
+                        .map(|field| {
                             let key = format!("routing.{name}.{}", field.key);
                             let marker = markers.get(&key).copied();
                             let raw = fields.and_then(|fields| match field.key.split_once('.') {
                                 Some((parent, child)) => fields.get(parent)?.get(child),
                                 None => fields.get(field.key),
                             });
-                            // The generated tier lists preserve the routing defaults in the file.
-                            // Show the row when the profile sets tiers or the room changes them.
-                            let inherited_tiers = field.key == "tiers"
-                                && marker.is_none()
-                                && profile.as_ref().is_some_and(|profile| {
-                                    profile.routing_value(&name, "tiers").is_none()
-                                });
-                            if !field.shown(raw.is_some() && !inherited_tiers) {
-                                return None;
-                            }
                             let value = match (field.key, raw) {
                                 ("adapter", _) => adapter.unwrap_or_default().to_owned(),
                                 ("config_dir", _) => settings
@@ -2484,18 +2547,9 @@ fn read_routing_with(
                             } else {
                                 (field, None)
                             };
-                            Some(MiscRow {
+                            MiscRow {
                                 marker,
-                                default: field
-                                    .advanced
-                                    .then(|| {
-                                        routing_default(
-                                            field.key,
-                                            adapter.unwrap_or(&name),
-                                            policy.as_ref(),
-                                        )
-                                    })
-                                    .flatten(),
+                                resettable: field.advanced && raw.is_some(),
                                 role: role_menu,
                                 ..MiscRow::plain(
                                     field,
@@ -2504,11 +2558,12 @@ fn read_routing_with(
                                     adapter.is_some()
                                         && !matches!(field.key, "adapter" | "config_dir"),
                                 )
-                            })
+                            }
                         })
                         .filter(|row| adapter.is_some() || row.marker.is_some()),
                 );
             }
+            rows.extend(agent_rows(&name, settings_file.as_deref()));
             let pin_mark = if pin_state.pinned.contains(&name) {
                 Some(PinMark::Pinned)
             } else {
@@ -2622,30 +2677,8 @@ impl MiscAction {
         Ok((!agents.is_empty()).then_some((agents, seen)))
     }
 
-    /// Saves the edit. Clearing an advanced row writes its default and keeps the key, so the row
-    /// does not disappear; where there is no default to write, clearing is refused.
+    /// Saves the edit.
     pub fn run(&self, page: &MiscEditable, keep_mine: bool) -> anyhow::Result<()> {
-        if self.value.is_none()
-            && let Some(row) = page
-                .groups
-                .iter()
-                .flat_map(|group| &group.rows)
-                .find(|row| row.key == self.key && row.field.advanced)
-        {
-            let value = row
-                .default
-                .clone()
-                .with_context(|| words::no_default_to_write(row.field.label))?;
-            return Self {
-                key: self.key.clone(),
-                value: Some(value),
-            }
-            .write(page, keep_mine);
-        }
-        self.write(page, keep_mine)
-    }
-
-    fn write(&self, page: &MiscEditable, keep_mine: bool) -> anyhow::Result<()> {
         match &page.file {
             MiscFile::Debug(file) => {
                 let mut file = if keep_mine {
@@ -2684,7 +2717,15 @@ impl MiscAction {
                 room,
                 settings_file,
             } => {
-                if self.key.starts_with("above_default.") {
+                let in_settings = [
+                    "above_default.",
+                    "chairs.",
+                    "statusline.default_models.",
+                    "approvals.accounts.",
+                ]
+                .iter()
+                .any(|prefix| self.key.starts_with(prefix));
+                if in_settings {
                     let file = settings_file
                         .as_deref()
                         .context("HOME or XDG_CONFIG_HOME is required to save settings.json")?;
@@ -2693,9 +2734,23 @@ impl MiscAction {
                     } else {
                         file.clone()
                     };
-                    if let Some(value) = &self.value {
-                        let text = value.as_str().context("The mode must be text.")?;
-                        file.set(&self.key, serde_json::Value::String(text.to_owned()))?;
+                    if let Some(approval) = self.key.strip_prefix("approvals.accounts.") {
+                        let (account, kind) = approval
+                            .rsplit_once('.')
+                            .context("Missing approval kind.")?;
+                        let (kind, _) = approval_kinds()
+                            .into_iter()
+                            .find(|(known, _)| known.name() == kind)
+                            .context("Unknown approval kind.")?;
+                        let decision = match self.value.as_ref().and_then(toml::Value::as_str) {
+                            None | Some("ask") => None,
+                            Some("allow") => Some(ApprovalTimeout::Allow),
+                            Some("deny") => Some(ApprovalTimeout::Deny),
+                            Some(_) => return Err(anyhow!("Use ask, allow or deny.")),
+                        };
+                        file.set_approval_policy(account, kind, decision)?;
+                    } else if let Some(value) = &self.value {
+                        file.set(&self.key, serde_json::to_value(value)?)?;
                     } else {
                         file.unset(&self.key)?;
                     }
@@ -2772,7 +2827,7 @@ mod tests {
     use std::{env, fs, process::Command};
 
     use super::*;
-    use roomia_core::settings::BUDGET_FIELDS;
+    use roomia_core::{call_policy::RoomPolicy, settings::BUDGET_FIELDS};
 
     fn mapped_row(kind: RowKind) -> Row {
         Row {
@@ -2892,12 +2947,15 @@ mod tests {
         assert_eq!(Tab::Agents.default_sub(), SubTab::Models);
         assert_eq!(Tab::Appearance.default_sub(), SubTab::Theme);
         assert_eq!(Tab::Performance.default_sub(), SubTab::Hardware);
-        assert!(!Tab::Appearance.has_strip() && !Tab::Performance.has_strip());
         assert_eq!(Tab::Misc.default_sub(), SubTab::Budgets);
         assert_eq!(Tab::Misc.default_sub().misc_tab(), Some(MiscTab::default()));
         assert_eq!(Tab::About.default_sub(), SubTab::About);
-        assert!(!Tab::About.has_strip());
-        assert!(Tab::General.has_strip() && Tab::Room.has_strip() && Tab::Misc.has_strip());
+        // Every tab has an Advanced sub-tab, last, so every tab shows its strip.
+        for tab in Tab::ALL {
+            assert!(tab.has_strip(), "{tab:?}");
+            assert!(tab.subs().last().unwrap().is_advanced(), "{tab:?}");
+            assert!(!tab.default_sub().is_advanced(), "{tab:?}");
+        }
         assert_eq!(SettingsView::new().sub, Tab::General.default_sub());
     }
 
@@ -2914,23 +2972,27 @@ mod tests {
         );
         assert_eq!(settings_key_sub_tab("startup.room"), SubTab::AppAndRooms);
         assert_eq!(
-            settings_key_sub_tab("close.cancel_wait_s"),
+            settings_key_sub_tab("close.confirm_running"),
             SubTab::AppAndRooms
         );
+        assert_eq!(settings_key_sub_tab("posture.mode"), SubTab::AppAndRooms);
         assert_eq!(settings_key_sub_tab(THEME_FILE_KEY), SubTab::Theme);
         assert_eq!(settings_key_sub_tab(GPU_KEY), SubTab::Hardware);
+        assert_eq!(
+            settings_key_sub_tab("roomia_binary"),
+            SubTab::AboutAdvanced
+        );
         for key in [
             "poll.room_ms",
-            "posture.mode",
+            "close.cancel_wait_s",
+            "posture.tight_used",
             "quota.refresh_timeout_s",
             "terminal.quit_grace_ms",
             "garden.max_parallel",
+            "statusline.keep_prompts",
+            "on_finish.leave_after",
         ] {
-            assert_eq!(
-                settings_key_sub_tab(key),
-                SubTab::AdvancedAppSettings,
-                "{key}"
-            );
+            assert_eq!(settings_key_sub_tab(key), SubTab::GeneralAdvanced, "{key}");
         }
     }
 
@@ -2941,7 +3003,8 @@ mod tests {
             SubTab::Hardware => key == GPU_KEY,
             SubTab::AppAndRooms
             | SubTab::NotificationsAndTerminal
-            | SubTab::AdvancedAppSettings => {
+            | SubTab::GeneralAdvanced
+            | SubTab::AboutAdvanced => {
                 key != THEME_FILE_KEY && key != GPU_KEY && settings_key_sub_tab(key) == sub
             }
             _ => false,
@@ -3196,16 +3259,9 @@ mod tests {
             assert_eq!(page.groups[0].name, "Debug options");
             (page.groups[0].rows[0].value.clone(), page)
         };
-        // No file: the switch is advanced, so the tab has no row and says why.
-        let read = source.read();
-        let Ok(MiscData::Editable(empty)) = read.data else {
-            panic!("the debug tab did not read");
-        };
-        assert!(empty.groups[0].rows.is_empty());
-        assert!(!debug_option_set(None));
-        // The key in the file shows the row, off.
+        // No file: the switch is listed, off.
+        assert_eq!(value(&source).0, "false");
         std::fs::write(&path, "[debug]\nfps_overlay = false\n").unwrap();
-        assert!(debug_option_set(TomlFile::load(&path).ok().as_ref()));
         let (off, page) = value(&source);
         assert_eq!(off, "false");
         let on = MiscAction {
@@ -3241,8 +3297,11 @@ mod tests {
 
     #[test]
     fn general_rows_follow_core_fields() {
-        let rows = every_general_row();
-        assert_eq!(rows.len(), settings::FIELDS.len() - 2);
+        let rows = general_rows();
+        assert_eq!(
+            rows.len(),
+            settings::FIELDS.len() - 2 + DECIMAL_ROWS.len()
+        );
         assert!(find_row(Page::General, THEME_FILE_KEY).is_none());
         // The graphics card is a Performance row, not a General one.
         assert!(find_row(Page::General, GPU_KEY).is_none());
@@ -3316,6 +3375,11 @@ mod tests {
         rows.iter().map(|row| row.key).collect()
     }
 
+    /// The rows the page's own sub-tab lists, without the advanced ones.
+    fn common(rows: &[Row]) -> Vec<Row> {
+        rows.iter().copied().filter(|row| !row.advanced).collect()
+    }
+
     /// A room with the standard profile's files, for the routing page.
     fn standard_room(dir: &Path) -> anyhow::Result<()> {
         let profile = Profile::load(profile::STANDARD)?;
@@ -3333,21 +3397,19 @@ mod tests {
     }
 
     #[test]
-    fn the_default_pages_list_no_advanced_row() -> anyhow::Result<()> {
+    fn advanced_rows_are_listed_apart_whether_or_not_their_key_is_set() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let general = general_rows(None);
-        assert!(general.iter().all(|row| !row.advanced));
-        // A settings.json that does not name an advanced key shows none either.
-        let path = dir.path().join("settings.json");
-        std::fs::write(&path, r#"{"startup": {"tab": "jobs"}}"#)?;
-        let file = SettingsFile::load(&path)?;
-        assert_eq!(keys(&general_rows(Some(&file))), keys(&general));
-        let appearance = appearance_rows(None);
-        assert!(appearance.iter().all(|row| !row.advanced));
-        let performance = performance_rows(None);
-        assert!(performance.iter().all(|row| !row.advanced));
+        for (rows, key) in [
+            (general_rows(), "poll.room_ms"),
+            (general_rows(), "posture.tight_used"),
+            (appearance_rows(), "graph.lens"),
+            (performance_rows(), "auto.floor"),
+        ] {
+            assert!(keys(&rows).contains(&key), "{key}");
+            assert!(!keys(&common(&rows)).contains(&key), "{key}");
+        }
         assert_eq!(
-            keys(&performance),
+            keys(&common(&performance_rows())),
             [
                 "level",
                 GPU_KEY,
@@ -3357,20 +3419,21 @@ mod tests {
                 "custom.build.scratch"
             ]
         );
-        // Routing: an agent's rows are the default ones.
+
+        // Routing: every row is there, each marked common or advanced.
         standard_room(dir.path())?;
         let page = read_routing_with(Some(dir.path()), None, &[])?;
-        for row in page.groups.iter().flat_map(|group| &group.rows) {
-            assert!(!row.field.advanced, "{} is advanced and shown", row.key);
+        for key in ["weight", "limits.five_hour", "args", "conversation"] {
+            let row = routing_row(&page, &format!("routing.codex.{key}")).unwrap();
+            assert!(row.field.advanced && !row.resettable, "{key}");
         }
-        for key in ["tiers", "weight", "limits.five_hour", "args", "models"] {
-            assert!(
-                routing_row(&page, &format!("routing.codex.{key}")).is_none(),
-                "{key}"
-            );
-        }
-        assert!(routing_row(&page, "routing.codex.enabled").is_some());
-        // The Debug tab has its one switch hidden.
+        assert!(
+            !routing_row(&page, "routing.codex.enabled")
+                .unwrap()
+                .field
+                .advanced
+        );
+        // The debug switch is listed without a theme file.
         let source = MiscSource {
             tab: MiscTab::Debug,
             room: None,
@@ -3379,46 +3442,10 @@ mod tests {
         let Ok(MiscData::Editable(debug)) = source.read().data else {
             panic!("the debug tab did not read");
         };
-        assert!(debug.groups[0].rows.is_empty());
-        Ok(())
-    }
+        assert_eq!(debug.groups[0].rows.len(), 1);
+        assert!(debug.groups[0].rows[0].field.advanced);
 
-    #[test]
-    fn a_key_in_the_file_shows_its_advanced_row_and_a_removed_key_hides_it() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("settings.json");
-        std::fs::write(&path, r#"{"poll": {"room_ms": 1500}, "roomia_binary": ""}"#)?;
-        let file = SettingsFile::load(&path)?;
-        let shown = general_rows(Some(&file));
-        for key in ["poll.room_ms", "roomia_binary"] {
-            assert!(keys(&shown).contains(&key), "{key}");
-        }
-        assert!(!keys(&shown).contains(&"poll.files_ms"));
-        assert_eq!(shown.len(), general_rows(None).len() + 2);
-        // The row is a normal one: its value is the file's.
-        let settings = file.settings();
-        assert_eq!(general_value(settings, "poll.room_ms"), "1500");
-        std::fs::write(&path, r#"{"roomia_binary": ""}"#)?;
-        let file = SettingsFile::load(&path)?;
-        assert!(!keys(&general_rows(Some(&file))).contains(&"poll.room_ms"));
-
-        let theme = dir.path().join("theme.toml");
-        std::fs::write(&theme, "[graph]\nlens = 0.3\n[layout]\ntop_cards = []\n")?;
-        let file = TomlFile::load(&theme)?;
-        let shown = keys(&appearance_rows(Some(&file)));
-        assert!(shown.contains(&"graph.lens") && shown.contains(&"layout.top_cards"));
-        assert_eq!(shown.len(), keys(&appearance_rows(None)).len() + 2);
-
-        let hardware_path = dir.path().join("hardware.toml");
-        std::fs::write(&hardware_path, "[custom]\ngraph.label_limit = 42\n")?;
-        let file = TomlFile::load(&hardware_path)?;
-        let shown = keys(&performance_rows(Some(&file)));
-        assert!(shown.contains(&"custom.graph.label_limit"));
-        assert!(!shown.contains(&"custom.memory.body_cache"));
-
-        // routing.toml: a key in an agent's table shows that row for that agent only.
-        standard_room(dir.path())?;
-        let page = read_routing_with(Some(dir.path()), None, &[])?;
+        // A value set in the file is the row's value.
         MiscAction {
             key: "routing.codex.weight".into(),
             value: Some(toml::Value::Integer(13)),
@@ -3432,14 +3459,12 @@ mod tests {
         .run(&page, false)?;
         let page = read_routing_with(Some(dir.path()), None, &[])?;
         let row = routing_row(&page, "routing.codex.weight").unwrap();
-        assert!(row.field.advanced && row.editable);
+        assert!(row.field.advanced && row.editable && row.resettable);
         assert_eq!(row.value, "13");
-        assert!(routing_row(&page, "routing.claude.weight").is_none());
         let tiers = routing_row(&page, "routing.codex.tiers").unwrap();
         assert!(tiers.field.advanced && tiers.editable);
         assert_eq!(tiers.value, "heavy");
         assert_eq!(tiers.marker, Some("(custom)"));
-        assert!(routing_row(&page, "routing.claude.tiers").is_none());
         Ok(())
     }
 
@@ -3455,7 +3480,7 @@ mod tests {
             file.explicit("close.confirm_running"),
             Some(&serde_json::Value::Bool(false))
         );
-        assert!(keys(&general_rows(Some(&file))).contains(&"close.confirm_running"));
+        assert!(keys(&general_rows()).contains(&"close.confirm_running"));
         // Debug (advanced): on, then off through the same action the toggle runs.
         let theme = dir.path().join("theme.toml");
         std::fs::write(&theme, "[debug]\nfps_overlay = true\n")?;
@@ -3481,84 +3506,21 @@ mod tests {
         };
         assert_eq!(page.groups[0].rows.len(), 1);
         assert_eq!(page.groups[0].rows[0].value, "false");
-        // Clearing the switch writes false too; the key stays.
+        // Reset removes the key; the row stays.
         MiscAction::from_text(MiscTab::Debug, "debug.fps_overlay", DEBUG_FIELDS[0], "")?
             .run(&page, false)?;
-        assert!(std::fs::read_to_string(&theme)?.contains("fps_overlay = false"));
+        assert!(!std::fs::read_to_string(&theme)?.contains("fps_overlay"));
+        let Ok(MiscData::Editable(page)) = source.read().data else {
+            panic!("the debug tab did not read");
+        };
+        assert_eq!(page.groups[0].rows.len(), 1);
         Ok(())
     }
 
     #[test]
-    fn resetting_an_advanced_row_writes_its_default_and_keeps_the_row() -> anyhow::Result<()> {
+    fn resetting_an_advanced_row_removes_its_key_and_keeps_the_row() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General.
-        let path = dir.path().join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{"poll": {"room_ms": 1500}, "posture": {"conserve": "x"}}"#,
-        )?;
-        for (key, expected) in [
-            ("poll.room_ms", serde_json::json!(1000)),
-            ("posture.conserve", serde_json::json!("")),
-        ] {
-            let Ok(Change::Set(value)) = reset_change(Page::General, key, None) else {
-                panic!("{key} resets to its default");
-            };
-            let mut file = SettingsFile::load(&path)?;
-            file.set(key, value.to_json())?;
-            let file = SettingsFile::load(&path)?;
-            assert_eq!(file.explicit(key), Some(&expected), "{key}");
-            assert!(keys(&general_rows(Some(&file))).contains(&key), "{key}");
-        }
-        // A row that is not advanced still loses its key.
-        assert_eq!(
-            reset_change(Page::General, "startup.tab", None),
-            Ok(Change::Reset)
-        );
-
-        // Appearance.
-        let theme = dir.path().join("theme.toml");
-        std::fs::write(&theme, "[graph]\nlens = 0.2\n")?;
-        let Ok(Change::Set(value)) = reset_change(Page::Appearance, "graph.lens", None) else {
-            panic!("graph.lens resets to its default");
-        };
-        let mut file = TomlFile::load(&theme)?;
-        file.set("graph.lens", value.to_toml(), theme_check)?;
-        let file = TomlFile::load(&theme)?;
-        assert_eq!(
-            appearance_value(&Theme::parse(file.text()).unwrap(), "graph.lens"),
-            "0.6"
-        );
-        assert!(keys(&appearance_rows(Some(&file))).contains(&"graph.lens"));
-        assert_eq!(
-            reset_change(Page::Appearance, "layout.tabs", None),
-            Ok(Change::Reset)
-        );
-
-        // Performance: the level's own value, here Light's.
-        let hardware_path = dir.path().join("hardware.toml");
-        std::fs::write(
-            &hardware_path,
-            "level = \"light\"\n[custom]\ngraph.label_limit = 42\n",
-        )?;
-        let text = std::fs::read_to_string(&hardware_path)?;
-        let Ok(Change::Set(value)) =
-            reset_change(Page::Performance, "custom.graph.label_limit", Some(&text))
-        else {
-            panic!("label_limit resets to the level's value");
-        };
-        let mut file = TomlFile::load(&hardware_path)?;
-        file.set("custom.graph.label_limit", value.to_toml(), toml_check)?;
-        let file = TomlFile::load(&hardware_path)?;
-        assert_eq!(hardware::parse(file.text()).knobs.graph_label_limit, 60);
-        assert!(file.get("custom.graph.label_limit").is_some());
-        assert!(keys(&performance_rows(Some(&file))).contains(&"custom.graph.label_limit"));
-        assert_eq!(
-            reset_change(Page::Performance, "custom.terminal.scrollback", Some(&text)),
-            Ok(Change::Reset)
-        );
-
-        // Routing: clearing writes the default.
+        // Routing: clearing removes the key.
         standard_room(dir.path())?;
         let set = |key: &str, value: toml::Value| -> anyhow::Result<()> {
             let page = read_routing_with(Some(dir.path()), None, &[])?;
@@ -3573,22 +3535,17 @@ mod tests {
         set("routing.codex.limits.weekly", toml::Value::Integer(40))?;
         set("routing.codex.models", vec!["gpt".to_owned()].into())?;
         set("routing.codex.session", "fresh".into())?;
-        let default_weight = route::Settings::default().ranking("codex").unwrap().2;
-        for (key, expected) in [
-            ("weight", toml::Value::Integer(default_weight)),
-            ("args", toml::Value::Array(Vec::new())),
-            ("limits.weekly", "none".into()),
-            ("models", "any".into()),
-            ("session", "inherit".into()),
-        ] {
+        for key in ["weight", "args", "limits.weekly", "models", "session"] {
             let page = read_routing_with(Some(dir.path()), None, &[])?;
             let key = format!("routing.codex.{key}");
             let row = routing_row(&page, &key).unwrap();
+            assert!(row.resettable, "{key}");
             let clear = MiscAction::from_text(MiscTab::Routing, &key, row.field, "")?;
             assert_eq!(clear.value, None);
             clear.run(&page, false)?;
             let page = read_routing_with(Some(dir.path()), None, &[])?;
-            assert!(routing_row(&page, &key).is_some(), "{key} left the page");
+            let row = routing_row(&page, &key).expect("the row stays");
+            assert!(!row.resettable, "{key}");
             let table: toml::Table =
                 toml::from_str(&std::fs::read_to_string(dir.path().join("routing.toml"))?)?;
             let value = key
@@ -3596,7 +3553,7 @@ mod tests {
                 .unwrap()
                 .split('.')
                 .try_fold(table.get("codex").unwrap(), |value, part| value.get(part));
-            assert_eq!(value, Some(&expected), "{key}");
+            assert_eq!(value, None, "{key}");
         }
         let routing = route::Settings::load(dir.path())?;
         assert!(routing.models("codex").is_none());
@@ -3605,13 +3562,38 @@ mod tests {
             routing.call_sessions("codex", &policy).continuation,
             policy.sessions.continuation
         );
-        let budgets = Budgets::default();
-        assert!(
-            routing
-                .account_limits(dir.path(), "codex", "codex", None, &budgets)
-                .for_period(Period::Weekly)
-                .is_none()
+        Ok(())
+    }
+
+    #[test]
+    fn the_advanced_agent_rows_write_settings_json() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let save = |key: &str, text: &str| -> anyhow::Result<()> {
+            let page = read_routing_with(None, Some(&path), &[])?;
+            let row = routing_row(&page, key).expect("the row");
+            assert!(row.field.advanced && row.editable, "{key}");
+            MiscAction::from_text(MiscTab::Routing, key, row.field, text)?.run(&page, false)
+        };
+        save("chairs.codex", "3")?;
+        save("statusline.default_models.codex", "gpt")?;
+        save("approvals.accounts.codex.quota-ask", "deny")?;
+        let file = SettingsFile::load(&path)?;
+        assert_eq!(file.settings().chairs.get("codex"), Some(&3));
+        assert_eq!(
+            file.explicit("statusline.default_models.codex"),
+            Some(&serde_json::json!("gpt"))
         );
+        assert_eq!(
+            file.explicit("approvals.accounts.codex.quota-ask"),
+            Some(&serde_json::json!("deny"))
+        );
+        // Ask, and an empty text, remove the key.
+        save("approvals.accounts.codex.quota-ask", "ask")?;
+        save("chairs.codex", "")?;
+        let file = SettingsFile::load(&path)?;
+        assert!(file.explicit("approvals.accounts.codex").is_none());
+        assert!(file.explicit("chairs.codex").is_none());
         Ok(())
     }
 
@@ -3675,23 +3657,22 @@ mod tests {
         assert_eq!(config.knobs.memory_body_cache, 50);
         assert_eq!(config.knobs.graph_curved_edge_limit, 7);
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
-        let file = TomlFile::load(&path)?;
-        assert_eq!(performance_rows(Some(&file)).len(), 10);
         Ok(())
     }
 
     #[test]
     fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General: 50 rows, 27 of them advanced; `render.gpu` lives on Performance.
-        assert_eq!(every_general_row().len(), 50);
-        assert_eq!(general_rows(None).len(), 23);
-        // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
-        assert_eq!(APPEARANCE.len(), 18);
-        assert_eq!(appearance_rows(None).len(), 16);
-        // Performance: 10 hardware.toml rows, plus the Graphics card row (settings.json).
-        assert_eq!(PERFORMANCE.len(), 10);
-        assert_eq!(performance_rows(None).len(), 6);
+        // General: 58 rows, 35 of them advanced (8 of those decimal); `render.gpu` lives on
+        // Performance.
+        assert_eq!(general_rows().len(), 58);
+        assert_eq!(common(&general_rows()).len(), 23);
+        // Appearance: the icons are one row; 3 rows are advanced.
+        assert_eq!(APPEARANCE.len(), 19);
+        assert_eq!(common(&appearance_rows()).len(), 16);
+        // Performance: 12 hardware.toml rows, plus the Graphics card row (settings.json).
+        assert_eq!(PERFORMANCE.len(), 12);
+        assert_eq!(common(&performance_rows()).len(), 6);
         standard_room(dir.path())?;
         let room = RoomPage::read(dir.path(), false).map_err(|error| anyhow!(error))?;
         let page = read_routing_with(Some(dir.path()), None, &[])?;
@@ -3703,16 +3684,25 @@ mod tests {
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
         // 63 with `merge.unanswered_review`, `merge.unanswered_after` and the three
         // `merge.auto_review` rows (#226), then 65 with the two wiki rows, 66 with
-        // `merge.format` (#377), 69 with the wiki model and the note agent and model rows.
-        assert_eq!(room.rows.len(), 69);
+        // `merge.format` (#377), 69 with the wiki model and the note agent and model rows, 80
+        // with the keys that had no row (#388).
+        assert_eq!(room.rows.len(), 80);
         // Status line and finish notice settings that General shows are left out: seven of them.
-        assert_eq!(room.shown_rows().count(), 62);
-        // 236 = 8 accounts * (2 above_default rows + routing rows).
-        assert_eq!((before, after), (236, 119));
+        assert_eq!(room.shown_rows().count(), 73);
+        let common_room = room
+            .shown_rows()
+            .filter(|(_, row)| !fields::is_advanced(&row.key))
+            .count();
+        assert_eq!(common_room, 16);
+        // 236 = 8 accounts * (2 above_default rows + routing rows); each also has 6 rows of
+        // settings.json.
+        assert_eq!((before, after), (236, 284));
         for name in ["claude", "codex"] {
             let group = page.groups.iter().find(|group| group.name == name).unwrap();
             assert_eq!(routing_fields(name).count(), 28);
-            assert_eq!(group.rows.len(), 14, "{name}");
+            assert_eq!(group.rows.len(), 36, "{name}");
+            let common = group.rows.iter().filter(|row| !row.field.advanced).count();
+            assert_eq!(common, 14, "{name}");
         }
         Ok(())
     }
@@ -3978,7 +3968,7 @@ mod tests {
 
     #[test]
     fn the_performance_page_carries_the_graphics_card_row() {
-        let rows = performance_rows(None);
+        let rows = performance_rows();
         let gpu = rows
             .iter()
             .copied()
@@ -3993,7 +3983,7 @@ mod tests {
         assert!(gpu.restart);
         // It sits right after the hardware level, before the `[custom]` knobs.
         assert_eq!(
-            keys(&rows),
+            keys(&common(&rows)),
             [
                 "level",
                 GPU_KEY,
@@ -4004,7 +3994,7 @@ mod tests {
             ]
         );
         // The General page does not list it: the Performance page owns it.
-        assert!(every_general_row().iter().all(|row| row.key != GPU_KEY));
+        assert!(general_rows().iter().all(|row| row.key != GPU_KEY));
         assert!(find_row(Page::Performance, GPU_KEY).is_some());
     }
 
@@ -4018,7 +4008,7 @@ mod tests {
         assert!(file.explicit(GPU_KEY).is_none());
 
         // The dropdown writes one of the row's words through the settings file.
-        let gpu = performance_rows(None)
+        let gpu = performance_rows()
             .into_iter()
             .find(|row| row.key == GPU_KEY)
             .unwrap();

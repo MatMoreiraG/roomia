@@ -220,9 +220,9 @@ Early. The core and the CLI work on Linux. The desktop app is being built: the l
 
 Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy, Devin) and other distributions should work, but they have had much less use, so expect rough edges and please report them. Windows works through an installer script, new and checked only in CI so far (see "Install" below). macOS builds and its tests run in CI, but it is not supported yet.
 
-The app has a Settings window with top tabs (General, Room, Agents, Appearance, Performance, Misc, About) and sub-tabs. Agents > Models marks each model and effort as Blocked, Ask or Direct and sets a default with a star. Room > Agent routing sets the highest role an agent may take without your approval. Misc > Budgets sets a cap and an ask level per account and period. Clicking a chair opens that job's chat in the centre panel; Back or Esc returns. `crates/NOTES.md` describes each page, and `docs/themes.md` covers the `[chat]` section of a theme.
+The app has a Settings window with top tabs (General, Room, Agents, Appearance, Performance, Misc, About) and sub-tabs. Each tab has an Advanced sub-tab for the options only a few people change. Agents > Models marks each model and effort as Blocked, Ask or Direct and sets a default with a star. Room > Agent routing sets the highest role an agent may take without your approval. Misc > Budgets sets a cap and an ask level per account and period. Clicking a chair opens that job's chat in the centre panel; Back or Esc returns. `crates/NOTES.md` describes each page, and `docs/themes.md` covers the `[chat]` section of a theme.
 
-Some defaults: `close.cancel_wait_s` is 35, `garden.max_parallel` 1, `posture.remind_minutes` 0, `statusline.icons` `text`, `on_finish.channel` false, `poll.files_ms` 2000 and `poll.memory_ms` 5000. `quota.near_cap_points` has no effect.
+Some defaults: `close.cancel_wait_s` is 35, `garden.max_parallel` 1, `posture.remind_minutes` 0, `statusline.icons` `text`, `on_finish.channel` true, `poll.files_ms` 2000 and `poll.memory_ms` 5000. `quota.near_cap_points` has no effect.
 
 If a senior agent would run without a required sandbox, `roomia sandbox status` lists it and `roomia sandbox confirm AGENT` confirms it from a terminal. The app asks the same question in a dialog.
 
@@ -397,7 +397,7 @@ Guides for the files you are most likely to edit: [themes](docs/themes.md), [tra
 
 ### Advanced settings
 
-Settings shows a small set of rows by default. To see every Settings key with its default and a short description, run `roomia settings list --all`. The listing marks advanced keys and shows which file to edit. Add a key to `settings.json`, `hardware.toml`, the selected theme file, or the room’s `routing.toml` as listed, and its row appears in Settings. Turning a switch off saves `false`. Reset on an advanced row saves its default explicitly, keeping the row visible.
+Each Settings tab lists the common rows first and the rest under its Advanced sub-tab. To see every Settings key with its default and a short description, run `roomia settings list --all`. The listing marks advanced keys and shows which file to edit. Turning a switch off saves `false`. Reset removes the key, so the default applies again.
 
 To read or change `settings.json` from a terminal, use `roomia settings get KEY`, `roomia settings set KEY VALUE` and `roomia settings unset KEY`. They take the keys listed for `settings.json` (with the agent's name for `AGENT`) and the model and effort marks `model_permissions.accounts.ACCOUNT.models.MODEL` and `model_permissions.accounts.ACCOUNT.efforts.EFFORT` (`blocked`, `ask` or `direct`), with the same checks as the app. `unset` removes the key, so the default applies. `set` and `unset` run only from your own terminal, not from an agent job or a leader session.
 

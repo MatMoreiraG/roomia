@@ -112,7 +112,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # keep_minutes = 15
 # icons = "text"  # text | nerd
 # [on_finish]
-# channel = false  # set true to send job completion notices to a Claude Code leader
+# channel = true  # false stops job completion notices to a Claude Code leader
 # [sandbox]
 # home = "hide-secrets"
 # hide = []

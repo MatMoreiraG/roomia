@@ -106,6 +106,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Maximum number of jobs running at once. Unset, roomia picks 1 or 2 from this machine's RAM and CPU threads.",
     },
     RoomField {
+        key: "room.min_free_mem",
+        section: "room",
+        label: "Minimum free memory",
+        kind: FieldKind::Text,
+        applies: Applies::Live,
+        default: DefaultValue::Auto("auto: 25% of total RAM"),
+        help: "A queued job waits until this much memory is free, such as 4G; 0 for no limit, empty for 25% of RAM.",
+    },
+    RoomField {
         key: "workspace.path",
         section: "workspace",
         label: "Workspace path",
@@ -140,6 +149,24 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         applies: Applies::Live,
         default: DefaultValue::Text("shared"),
         help: "Workspace lock when worktrees are off, for senior jobs.",
+    },
+    RoomField {
+        key: "workspace.build_retention_days",
+        section: "workspace",
+        label: "Keep build folders (days)",
+        kind: integer(0, None),
+        applies: Applies::Live,
+        default: DefaultValue::Integer(crate::call_policy::DEFAULT_BUILD_RETENTION_DAYS as i64),
+        help: "Days an unused build folder is kept before it is removed; 0 keeps them all.",
+    },
+    RoomField {
+        key: "calls.runner",
+        section: "calls",
+        label: "Call runner",
+        kind: FieldKind::Choice(&["inline", "detached"]),
+        applies: Applies::Live,
+        default: DefaultValue::Text("inline"),
+        help: "Run a waited call inside the caller, or in its own process that outlives it.",
     },
     RoomField {
         key: "calls.mode",
@@ -529,6 +556,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Require a reason when calling an agent with a model not marked direct.",
     },
     RoomField {
+        key: "leader.view",
+        section: "leader",
+        label: "Leader view",
+        kind: FieldKind::Choice(&["terminal", "chat"]),
+        applies: Applies::Live,
+        default: DefaultValue::None,
+        help: "How this room's leader is shown; unset follows the app setting.",
+    },
+    RoomField {
         key: "posture.leader",
         section: "posture",
         label: "Leader account",
@@ -554,6 +590,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         applies: Applies::Live,
         default: DefaultValue::Integer(100),
         help: "Lesson entries per agent before prompting a review.",
+    },
+    RoomField {
+        key: "vault.wiki",
+        section: "vault",
+        label: "Wiki",
+        kind: FieldKind::Bool,
+        applies: Applies::Live,
+        default: DefaultValue::Bool(true),
+        help: "Keep wiki pages written for you; off, agent memory keeps working.",
     },
     RoomField {
         key: "vault.wiki_auto_update",
@@ -601,13 +646,67 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "Model the note agent writes with in the app's note refresh; empty leaves the agent's own default. Ignored without a note agent.",
     },
     RoomField {
+        key: "vault.garden_daily_tokens",
+        section: "vault",
+        label: "Note tidying tokens per day",
+        kind: integer(0, None),
+        applies: Applies::Live,
+        default: DefaultValue::Integer(0),
+        help: "Tokens the jobs that tidy the notes may spend in a day; 0 turns tidying off.",
+    },
+    RoomField {
+        key: "vault.critical_paths",
+        section: "vault",
+        label: "Notes always reviewed",
+        kind: FieldKind::StringList,
+        applies: Applies::Live,
+        default: DefaultValue::StringList(&[]),
+        help: "Folders of notes whose tidying is always reviewed.",
+    },
+    RoomField {
+        key: "admission.enabled",
+        section: "admission",
+        label: "Wait for a free machine",
+        kind: FieldKind::Bool,
+        applies: Applies::Live,
+        default: DefaultValue::Bool(true),
+        help: "Make test and check commands wait for free memory and CPU.",
+    },
+    RoomField {
+        key: "admission.reserve_desktop_mb",
+        section: "admission",
+        label: "Memory kept for the desktop (MB)",
+        kind: integer(0, None),
+        applies: Applies::Live,
+        default: DefaultValue::Integer(3072),
+        help: "Memory in megabytes that commands leave free for your desktop.",
+    },
+    RoomField {
+        key: "admission.max_cpu_pressure",
+        section: "admission",
+        label: "CPU pressure limit",
+        kind: integer(0, Some(100)),
+        applies: Applies::Live,
+        default: DefaultValue::Integer(40),
+        help: "A command waits while the machine's CPU pressure is above this percent.",
+    },
+    RoomField {
+        key: "admission.max_mem_pressure",
+        section: "admission",
+        label: "Memory pressure limit",
+        kind: integer(0, Some(100)),
+        applies: Applies::Live,
+        default: DefaultValue::Integer(10),
+        help: "A command waits while the machine's memory pressure is above this percent.",
+    },
+    RoomField {
         key: "on_finish.channel",
         section: "on_finish",
         label: "Claude finish notices",
         kind: FieldKind::Bool,
         applies: Applies::Live,
-        default: DefaultValue::Bool(false),
-        help: "Send background-job completion notices over the Claude Code channel (off by default).",
+        default: DefaultValue::Bool(true),
+        help: "Tell a Claude Code leader when a background job finishes, so it does not poll.",
     },
     RoomField {
         key: "on_finish.report",
@@ -720,6 +819,31 @@ pub const ROOM_FIELDS: &[RoomField] = &[
                change it; the leader never can.",
     },
 ];
+
+/// The room settings on the Room tab's first sub-tab; every other one is advanced.
+const COMMON: &[&str] = &[
+    "room.chairs",
+    "workspace.worktrees",
+    "calls.mode",
+    "calls.timeout",
+    "calls.hard_timeout",
+    "merge.review",
+    "merge.approver",
+    "merge.unanswered_review",
+    "merge.auto_review",
+    "tests.command",
+    "check.enabled",
+    "posture.leader",
+    "accounts.failover",
+    "vault.wiki",
+    "vault.wiki_auto_update",
+    crate::roles::SENIOR_SWITCH,
+];
+
+/// Whether the Settings window lists this `room.toml` key on the Room tab's Advanced sub-tab.
+pub fn is_advanced(key: &str) -> bool {
+    !COMMON.contains(&crate::roles::current_setting(key).as_ref())
+}
 
 /// Looks up one fixed room field by its dotted key.
 pub fn room_field(key: &str) -> Option<&'static RoomField> {
@@ -922,8 +1046,10 @@ mod tests {
                 spec.key,
                 spec.section
             );
-            // Non-empty defaults must parse cleanly in a profile.
-            if let Some(value) = spec.default_value() {
+            // Non-empty defaults must parse cleanly in a profile. No profile holds [admission].
+            if let Some(value) = spec.default_value()
+                && spec.section != "admission"
+            {
                 if spec.key == "calls.notes_path" && value == toml::Value::String(String::new()) {
                     continue;
                 }
