@@ -335,7 +335,10 @@ impl Adapter for Codex {
                         Some(error.context("saving read-only Codex session"));
                 }
                 let parsed = output.and_then(|output| {
-                    if Self::private_review(role) && !output.status.success() {
+                    // Debug builds only: lets a test see why its fake CLI or the sandbox failed.
+                    let show_stderr = cfg!(debug_assertions)
+                        && std::env::var_os("ROOMIA_TEST_REVIEW_STDERR").is_some();
+                    if Self::private_review(role) && !output.status.success() && !show_stderr {
                         bail!("Codex CLI exited with {}", output.status);
                     }
                     if !output.status.success()
