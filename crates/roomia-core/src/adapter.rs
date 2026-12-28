@@ -2236,13 +2236,7 @@ fn run_call(
                 crate::workspace::OUTBOX
             ));
         }
-        record_prompt_append(
-            &mut prompt_parts,
-            start,
-            &prompt,
-            "worktree",
-            "roomia",
-        );
+        record_prompt_append(&mut prompt_parts, start, &prompt, "worktree", "roomia");
     }
     if let Some(line) = &saved_line {
         let start = prompt.len();
@@ -2291,12 +2285,7 @@ fn run_call(
         {
             let summary = jobs.previous_task(id, previous_session)?;
             let prefix = format!("{summary}\n\nCurrent task\n");
-            prepend_prompt_part(
-                &mut prompt_parts,
-                prefix.len(),
-                "previous_session",
-                "job",
-            );
+            prepend_prompt_part(&mut prompt_parts, prefix.len(), "previous_session", "job");
             prompt = format!("{prefix}{prompt}").into();
         }
     }
@@ -2307,8 +2296,7 @@ fn run_call(
         .as_ref()
         .is_some_and(|id| interrupted.contains(id));
     let prompt = if had_interruption {
-        let prefix =
-            "Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n";
+        let prefix = "Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n";
         prepend_prompt_part(&mut prompt_parts, prefix.len(), "interruption", "roomia");
         format!("{prefix}{prompt}").into()
     } else {
@@ -2430,7 +2418,13 @@ fn run_call(
             let start = prompt.len();
             prompt.to_mut().push_str("\n\n");
             prompt.to_mut().push_str(&block);
-            record_prompt_append(&mut prompt_parts, start, &prompt, "automatic_gate", "roomia");
+            record_prompt_append(
+                &mut prompt_parts,
+                start,
+                &prompt,
+                "automatic_gate",
+                "roomia",
+            );
         }
     }
     if let Some(form) = report {
@@ -3421,7 +3415,7 @@ fn report_form(config: &Config, policy: &RoomPolicy, vault: &Vault) -> Option<Re
 fn record_prompt_append(
     parts: &mut Vec<PromptPart>,
     start: usize,
-    prompt: &Cow<'_, str>,
+    prompt: &str,
     name: &str,
     author: &str,
 ) {
@@ -3436,12 +3430,7 @@ fn record_prompt_append(
     }
 }
 
-fn prepend_prompt_part(
-    parts: &mut Vec<PromptPart>,
-    prefix_len: usize,
-    name: &str,
-    author: &str,
-) {
+fn prepend_prompt_part(parts: &mut Vec<PromptPart>, prefix_len: usize, name: &str, author: &str) {
     for part in parts.iter_mut() {
         part.start += prefix_len as u64;
         part.end += prefix_len as u64;
@@ -5569,8 +5558,9 @@ mod tests {
             &[PathBuf::from("crates/app/src/main.rs")],
         )
         .context("block")?;
+        let folder = Path::new("crates").join("app");
         assert!(
-            block.contains("- `cargo test -p app` (in crates/app)"),
+            block.contains(&format!("- `cargo test -p app` (in {})", folder.display())),
             "{block}"
         );
         assert!(!block.contains("cargo test --workspace"), "{block}");

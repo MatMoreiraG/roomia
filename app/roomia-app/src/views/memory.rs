@@ -412,11 +412,8 @@ pub(super) mod words {
     pub fn affects_further(count: usize) -> String {
         match count {
             1 => t("memory.affects_further_one", "and 1 more file uses those").to_owned(),
-            _ => t(
-                "memory.affects_further",
-                "and {count} more files use those",
-            )
-            .replace("{count}", &count.to_string()),
+            _ => t("memory.affects_further", "and {count} more files use those")
+                .replace("{count}", &count.to_string()),
         }
     }
     pub fn affects_tests() -> &'static str {
@@ -2428,40 +2425,43 @@ impl RoomiaApp {
                             .child(note_title(selected)),
                     ),
             )
-            .when(status.is_some() || mark.is_some() || show_unverified, |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(s.small))
-                        .when_some(status, |row, status| {
-                            let (text, background) = if is_proposed(selected) {
-                                (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
-                            } else {
-                                (c.muted, c.raised)
-                            };
-                            row.child(pill(&theme, status.to_owned(), text, background))
-                        })
-                        .when_some(mark, |row, mark| {
-                            let color = mark.color(&theme);
-                            row.child(pill(
-                                &theme,
-                                mark.text(),
-                                color,
-                                color.alpha(theme.opacity.pill_soft),
-                            ))
-                        })
-                        .when(show_unverified, |el| {
-                            el.child(pill(
-                                &theme,
-                                words::unverified(),
-                                c.warn,
-                                c.warn.alpha(theme.opacity.pill_soft),
-                            ))
-                        }),
-                )
-            })
+            .when(
+                status.is_some() || mark.is_some() || show_unverified,
+                |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(s.small))
+                            .when_some(status, |row, status| {
+                                let (text, background) = if is_proposed(selected) {
+                                    (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
+                                } else {
+                                    (c.muted, c.raised)
+                                };
+                                row.child(pill(&theme, status.to_owned(), text, background))
+                            })
+                            .when_some(mark, |row, mark| {
+                                let color = mark.color(&theme);
+                                row.child(pill(
+                                    &theme,
+                                    mark.text(),
+                                    color,
+                                    color.alpha(theme.opacity.pill_soft),
+                                ))
+                            })
+                            .when(show_unverified, |el| {
+                                el.child(pill(
+                                    &theme,
+                                    words::unverified(),
+                                    c.warn,
+                                    c.warn.alpha(theme.opacity.pill_soft),
+                                ))
+                            }),
+                    )
+                },
+            )
             .child(actions)
             .child(
                 div()
@@ -2582,10 +2582,9 @@ impl RoomiaApp {
                 words::affects_needs_look(&words::affects_changed(path, *lines)),
                 c.warn,
             )),
-            Look::Gone { path } => Some((
-                words::affects_needs_look(&words::affects_gone(path)),
-                c.bad,
-            )),
+            Look::Gone { path } => {
+                Some((words::affects_needs_look(&words::affects_gone(path)), c.bad))
+            }
             Look::Unknown { path } => Some((
                 words::affects_needs_look(&words::affects_unknown(path)),
                 c.warn,
@@ -3076,10 +3075,7 @@ fn affects_row(
     let c = &theme.colors;
     let row = div().flex_none().min_w_0().pl(px(s.pad_small));
     let Some(path) = note else {
-        return row
-            .text_color(hsla(c.text))
-            .child(label)
-            .into_any_element();
+        return row.text_color(hsla(c.text)).child(label).into_any_element();
     };
     let hover = c.text;
     row.id(SharedString::from(format!("{kind}-{path}")))

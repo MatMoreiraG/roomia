@@ -791,14 +791,16 @@ pub struct Cost {
 impl Cost {
     /// The sum of `(input, cached, output)` per call; `None` when there was no call.
     pub fn total(calls: impl IntoIterator<Item = (u64, u64, u64)>) -> Option<Self> {
-        calls.into_iter().fold(None, |sum, (input, cached, output)| {
-            let sum: Self = sum.unwrap_or_default();
-            Some(Self {
-                input: sum.input.saturating_add(input),
-                cached: sum.cached.saturating_add(cached),
-                output: sum.output.saturating_add(output),
+        calls
+            .into_iter()
+            .fold(None, |sum, (input, cached, output)| {
+                let sum: Self = sum.unwrap_or_default();
+                Some(Self {
+                    input: sum.input.saturating_add(input),
+                    cached: sum.cached.saturating_add(cached),
+                    output: sum.output.saturating_add(output),
+                })
             })
-        })
     }
 
     pub fn line(self) -> String {

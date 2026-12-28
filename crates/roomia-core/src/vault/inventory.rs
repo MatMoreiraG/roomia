@@ -1802,9 +1802,9 @@ fn is_test_only(attrs: &[Attribute]) -> bool {
         let Meta::List(list) = meta else {
             return meta.path().is_ident("test");
         };
-        let Ok(inner) = list.parse_args_with(
-            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-        ) else {
+        let Ok(inner) = list
+            .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+        else {
             return false;
         };
         if list.path.is_ident("all") {
@@ -1814,7 +1814,10 @@ fn is_test_only(attrs: &[Attribute]) -> bool {
         }
     }
     attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg") && attr.parse_args::<Meta>().is_ok_and(|meta| needs_test(&meta))
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<Meta>()
+                .is_ok_and(|meta| needs_test(&meta))
     })
 }
 

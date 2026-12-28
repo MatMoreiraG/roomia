@@ -6866,9 +6866,11 @@ impl Jobs {
     ) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        let Some(run) = job.stages.test_commands.iter_mut().rev().find(|run| {
-            run.finished.is_none() && run.folder == folder && run.command == command
-        }) else {
+        let Some(run) =
+            job.stages.test_commands.iter_mut().rev().find(|run| {
+                run.finished.is_none() && run.folder == folder && run.command == command
+            })
+        else {
             return Ok(());
         };
         run.finished = Some(Utc::now());
@@ -7492,9 +7494,10 @@ impl Jobs {
         let mut partial = None;
         if !drop.is_empty() {
             let ids: std::collections::BTreeSet<usize> = drop.iter().copied().collect();
-            let (kept, names) = pending
-                .worktree
-                .commit_without(&review.base, &pending.head, &ids)?;
+            let (kept, names) =
+                pending
+                    .worktree
+                    .commit_without(&review.base, &pending.head, &ids)?;
             review.commit.clone_from(&kept);
             partial = Some((std::mem::replace(&mut pending.head, kept), names));
         }
@@ -7630,8 +7633,10 @@ impl Jobs {
         drop(lock);
         // The work is saved as commits; the job will not return to build in its checkout.
         crate::workspace::build_cache::release_at(self.0.parent().unwrap_or(&self.0), &job.id);
-        Ok(json!({"id": job.id, "verdict": "rejected", "work": job.work,
-                  "next_steps": reviewed::next_steps(&job.id, &job.agent, by)}))
+        Ok(
+            json!({"id": job.id, "verdict": "rejected", "work": job.work,
+                  "next_steps": reviewed::next_steps(&job.id, &job.agent, by)}),
+        )
     }
 
     pub(crate) fn run_review_revision(
@@ -9928,7 +9933,10 @@ mod tests {
         let sections = "Goal: Cap the gates\nDecided:\n- Default 2\n- Rejected: a file lock\n\
                         Limits: No new files\nWhere: merge_queue.rs\nDone when: Zero is refused";
         assert_eq!(brief.prompt(""), sections);
-        assert_eq!(brief.prompt("Free text"), format!("Free text\n\n{sections}"));
+        assert_eq!(
+            brief.prompt("Free text"),
+            format!("Free text\n\n{sections}")
+        );
     }
 
     #[test]

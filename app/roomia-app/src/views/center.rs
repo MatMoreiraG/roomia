@@ -188,7 +188,10 @@ mod words {
             ("codex", _) => (t("center.wake_via_codex", "codex queue"), true),
             ("opencode", _) => (t("center.wake_via_opencode", "OpenCode server"), true),
             ("claude", _) => (
-                t("center.wake_via_claude", "Claude Code job channel, if enabled"),
+                t(
+                    "center.wake_via_claude",
+                    "Claude Code job channel, if enabled",
+                ),
                 false,
             ),
             (_, WakeClass::Recurring) => (
@@ -196,7 +199,10 @@ mod words {
                 false,
             ),
             (_, WakeClass::CompletionBased) => (
-                t("center.wake_via_subagent", "the leader’s background subagent"),
+                t(
+                    "center.wake_via_subagent",
+                    "the leader’s background subagent",
+                ),
                 false,
             ),
             _ => (t("center.wake_via_none", "none"), false),
@@ -218,9 +224,12 @@ mod words {
             Some(DeliveryStage::Consumed) => t("center.wake_delivery_consumed", "consumed"),
             Some(DeliveryStage::Failed) => t("center.wake_delivery_failed", "failed"),
         };
-        t("center.wake_tip", "Wake: {mechanism}. Last delivery: {state}.")
-            .replace("{mechanism}", mechanism)
-            .replace("{state}", state)
+        t(
+            "center.wake_tip",
+            "Wake: {mechanism}. Last delivery: {state}.",
+        )
+        .replace("{mechanism}", mechanism)
+        .replace("{state}", state)
     }
     pub fn leader_exit(exit: &str) -> String {
         t("center.leader_exit", "leader {exit}").replace("{exit}", exit)
@@ -2095,32 +2104,25 @@ impl RoomiaApp {
                         )
                     })
                     .when(pane.wake_pending, |el| {
-                            el.child(pill(
-                                &theme,
-                                words::wake_pending(),
-                                c.muted,
-                                c.muted.alpha(theme.opacity.pill_soft),
-                            ))
-                        })
-                        .when_some(
-                            match (&pane.wake_unavailable, &pane.wake_failure) {
-                                (Some(reason), _) => {
-                                    Some((words::wake_unavailable(), reason.clone()))
-                                }
-                                (None, Some(reason)) => {
-                                    Some((words::wake_failed(), words::wake_failed_tip(reason)))
-                                }
-                                (None, None) => None,
-                            },
-                            |el, (label, tip)| {
-                                let id = format!("wake-failed-{}", selected.display());
-                                el.child(
-                                    pill(
-                                        &theme,
-                                        label,
-                                        c.bad,
-                                        c.bad.alpha(theme.opacity.pill_soft),
-                                    )
+                        el.child(pill(
+                            &theme,
+                            words::wake_pending(),
+                            c.muted,
+                            c.muted.alpha(theme.opacity.pill_soft),
+                        ))
+                    })
+                    .when_some(
+                        match (&pane.wake_unavailable, &pane.wake_failure) {
+                            (Some(reason), _) => Some((words::wake_unavailable(), reason.clone())),
+                            (None, Some(reason)) => {
+                                Some((words::wake_failed(), words::wake_failed_tip(reason)))
+                            }
+                            (None, None) => None,
+                        },
+                        |el, (label, tip)| {
+                            let id = format!("wake-failed-{}", selected.display());
+                            el.child(
+                                pill(&theme, label, c.bad, c.bad.alpha(theme.opacity.pill_soft))
                                     .id(SharedString::from(id))
                                     .tooltip(wrapped_tip(
                                         tip.into(),
@@ -2128,9 +2130,9 @@ impl RoomiaApp {
                                         self.fonts.ui.clone(),
                                         s.chair_tooltip_width,
                                     )),
-                                )
-                            },
-                        )
+                            )
+                        },
+                    )
                 } else if elsewhere {
                     el.child(pill(
                         &theme,

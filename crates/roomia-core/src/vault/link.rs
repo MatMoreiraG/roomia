@@ -11,7 +11,7 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     ops::Range,
 };
 
@@ -466,10 +466,13 @@ impl Names {
             if let Some(path) = path.strip_suffix(".md") {
                 names.paths.insert(path.to_owned(), at);
             }
-            if names.titles.contains_key(&title) {
-                names.shared.insert(title);
-            } else {
-                names.titles.insert(title, at);
+            match names.titles.entry(title) {
+                Entry::Occupied(entry) => {
+                    names.shared.insert(entry.key().clone());
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(at);
+                }
             }
             for alias in aliases {
                 let alias = fold(alias.trim());

@@ -439,9 +439,8 @@ impl Vault {
                 filed.note_type() == draft.note_type()
                     && filed.summary() == Some(summary)
                     && filed.body.trim() == draft.body.trim()
-                    && note_title(&draft, kind, summary).is_none_or(|name| {
-                        stem == name || stem.starts_with(&format!("{name} ("))
-                    })
+                    && note_title(&draft, kind, summary)
+                        .is_none_or(|name| stem == name || stem.starts_with(&format!("{name} (")))
             })
             .map(|(_, _, rel, _)| rel.clone())
     }
@@ -866,10 +865,7 @@ The queue holds finished jobs.
         assert_eq!(first.filed.len(), 3, "{first:?}");
         let head = git(fx.vault.root(), &["rev-parse", "HEAD"]);
 
-        let again = fx
-            .vault
-            .ingest_outbox("job7", "codex")?
-            .expect("an outbox");
+        let again = fx.vault.ingest_outbox("job7", "codex")?.expect("an outbox");
         let mut expected = first.filed;
         expected.sort();
         assert_eq!(again.filed, expected, "{again:?}");
@@ -885,10 +881,7 @@ The queue holds finished jobs.
         interrupted(&fx, "job8", &[("Landing order.md", NEW)])?;
         let other = NEW.replace("The queue holds", "The room keeps");
         fs::write(fx.vault.outbox_dir("job8")?.join("Room queue.md"), other)?;
-        let done = fx
-            .vault
-            .ingest_outbox("job8", "codex")?
-            .expect("an outbox");
+        let done = fx.vault.ingest_outbox("job8", "codex")?.expect("an outbox");
         assert_eq!(
             done.filed,
             ["concepts/Landing order.md", "concepts/Room queue.md"],

@@ -372,10 +372,7 @@ impl Job {
         self.merge_landed()
             && self.auto_review.as_ref().is_some_and(|auto| {
                 auto.cleared
-                    && self
-                        .merge
-                        .as_ref()
-                        .and_then(|merge| merge["head"].as_str())
+                    && self.merge.as_ref().and_then(|merge| merge["head"].as_str())
                         == Some(auto.commit.as_str())
             })
     }
@@ -552,7 +549,10 @@ mod tests {
     #[test]
     fn security_changes_are_sensitive_by_path_or_text() {
         for file in ["src/sandbox_ack.rs", ".github/workflows/ci.yml", "auth.rs"] {
-            assert!(risk_of(&[file], "+x\n").is_some_and(|risk| risk.0), "{file}");
+            assert!(
+                risk_of(&[file], "+x\n").is_some_and(|risk| risk.0),
+                "{file}"
+            );
         }
         let diff = "+++ b/a.rs\n+let password = read();\n";
         assert!(risk_of(&["a.rs"], diff).is_some_and(|risk| risk.0));

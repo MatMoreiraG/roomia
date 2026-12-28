@@ -58,11 +58,12 @@ impl RoomiaApp {
         let theme = &self.theme;
         let colors = &theme.colors;
         let sizes = &theme.sizes;
-        let dismiss = button(theme, "disk-dismiss", words::dismiss(), false)
-            .on_click(cx.listener(|this, _, _, cx| {
+        let dismiss = button(theme, "disk-dismiss", words::dismiss(), false).on_click(cx.listener(
+            |this, _, _, cx| {
                 this.low_disk.dismiss();
                 cx.notify();
-            }));
+            },
+        ));
         let card = div()
             .id("low-disk")
             .w(px(sizes.crash_notice_width))

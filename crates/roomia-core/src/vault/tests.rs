@@ -580,11 +580,7 @@ fn owner_confirmation_rejects_same_summary_with_different_scope() -> Result<()> 
 
     let error = fixture
         .vault
-        .record_decision(
-            &different_scope,
-            &stamp,
-            DecisionProvenance::OwnerConfirmed,
-        )
+        .record_decision(&different_scope, &stamp, DecisionProvenance::OwnerConfirmed)
         .expect_err("different scope must not be confirmed");
 
     assert!(error.to_string().contains("decision conflict"), "{error}");

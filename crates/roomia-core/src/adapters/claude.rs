@@ -1580,7 +1580,10 @@ mod tests {
 
         // A final reply, then only Stop heartbeats: done with the reply, its usage and a warning.
         let (result, log, elapsed) = fake_claude_job(
-            &format!("{init}; {bash}; {bash_done}; {answer}; {early}; {}", endless(&late)),
+            &format!(
+                "{init}; {bash}; {bash_done}; {answer}; {early}; {}",
+                endless(&late)
+            ),
             long,
             grace,
         )?;

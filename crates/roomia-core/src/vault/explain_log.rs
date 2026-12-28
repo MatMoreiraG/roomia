@@ -151,9 +151,7 @@ impl RunLog {
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.reply.is_some())
-            .flat_map(|(number, entry)| {
-                entry.ranges.iter().map(move |range| (key(range), number))
-            })
+            .flat_map(|(number, entry)| entry.ranges.iter().map(move |range| (key(range), number)))
             .collect()
     }
 
@@ -299,7 +297,10 @@ mod tests {
         // So does a range whose size changed.
         let mut changed = plan.clone();
         changed.calls[0].ranges[0].bytes = 11;
-        assert_eq!(log.remaining(&changed)[0].ranges, changed.calls[0].ranges[..1]);
+        assert_eq!(
+            log.remaining(&changed)[0].ranges,
+            changed.calls[0].ranges[..1]
+        );
 
         log.forget(&plan.calls[0].ranges)?;
         assert_eq!(RunLog::open(&path)?.remaining(&plan)[0], plan.calls[0]);

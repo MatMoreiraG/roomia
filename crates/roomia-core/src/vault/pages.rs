@@ -109,11 +109,8 @@ impl Vault {
     ) -> Result<PagesWritten> {
         ensure!(self.exists(), "this room has no vault");
         let labels = Labels::of(language);
-        let ranges: Vec<&SourceRange> = project
-            .calls
-            .iter()
-            .flat_map(|call| &call.ranges)
-            .collect();
+        let ranges: Vec<&SourceRange> =
+            project.calls.iter().flat_map(|call| &call.ranges).collect();
         let mut files: BTreeMap<&str, Vec<&SourceRange>> = BTreeMap::new();
         for range in &ranges {
             files.entry(&range.file).or_default().push(range);

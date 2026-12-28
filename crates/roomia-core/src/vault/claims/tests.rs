@@ -529,7 +529,11 @@ fn a_line_leads_to_the_claims_that_quote_it_after_it_moved() {
         .expect("file claim");
     let ids = |file: &str, line: usize| -> Vec<String> {
         let found = fixture.vault.claims_at(file, line).expect("claims at");
-        found.claims.into_iter().map(|(claim, _)| claim.id).collect()
+        found
+            .claims
+            .into_iter()
+            .map(|(claim, _)| claim.id)
+            .collect()
     };
     let one = vec![filed.id.clone()];
     let none = Vec::<String>::new();
@@ -549,7 +553,10 @@ fn a_line_leads_to_the_claims_that_quote_it_after_it_moved() {
     // Moved into another file: found there, and said to need a look.
     fixture.write("src/held.rs", "// Gone.\n");
     fixture.write("src/other.rs", &format!("pub fn other() {{}}\n\n{LOCK_FN}"));
-    let found = fixture.vault.claims_at("src/other.rs", 4).expect("claims at");
+    let found = fixture
+        .vault
+        .claims_at("src/other.rs", 4)
+        .expect("claims at");
     assert_eq!(found.claims.len(), 1);
     assert_eq!(found.claims[0].1.label(), "needs a look");
 

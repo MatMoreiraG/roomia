@@ -5581,10 +5581,7 @@ mod tests {
         );
         assert_ne!(approved["approved_commit"], reviewed.as_str());
         assert!(approved["dropped"].as_str().unwrap().contains("extra"));
-        assert_eq!(
-            fs::read_to_string(fx.project.join("seed"))?,
-            "job change\n"
-        );
+        assert_eq!(fs::read_to_string(fx.project.join("seed"))?, "job change\n");
         assert!(!fx.project.join("extra").exists());
         let saved = format!("roomia/dropped/{id}-{}:extra", &reviewed[..12]);
         assert_eq!(git(&fx.project, &["show", &saved])?.trim(), "extra");
@@ -8341,7 +8338,10 @@ mod tests {
         (1..=30)
             .map(|number| {
                 let text = changed.iter().find(|(at, _)| *at == number);
-                text.map_or_else(|| format!("line {number}\n"), |(_, text)| format!("{text}\n"))
+                text.map_or_else(
+                    || format!("line {number}\n"),
+                    |(_, text)| format!("{text}\n"),
+                )
             })
             .collect()
     }
@@ -8583,33 +8583,38 @@ mod tests {
                     "seconds": 1.0, "session": "author", "job": id,
                 }))?)?;
                 jobs.enter_merge(id)?;
-                jobs.auto_review_with(id, &pending, None, &|room, instance, mut config, prompt| {
-                    assert_eq!(instance.name(), "claude");
-                    assert_eq!(config.model.as_deref(), Some("haiku"));
-                    assert!(config.read_only);
-                    config.home = fx.dir.clone();
-                    adapter::call(
-                        instance.adapter().name(),
-                        room,
-                        &config,
-                        prompt,
-                        |_, _, role, _, prompt| {
-                            calls.set(calls.get() + 1);
-                            assert_eq!(role.name, "intern");
-                            assert!(!role.capabilities.unrestricted_shell());
-                            assert!(prompt.contains("+job = 1"), "{prompt}");
-                            let token = prompt
-                                .split_whitespace()
-                                .find(|word| word.starts_with("VERDICT-"))
-                                .context("no verdict token")?;
-                            adapter::turn(
-                                Some("reviewer-session"),
-                                Some(&format!("Read it.\n{token} {verdict}")),
-                                adapter::Usage::default(),
-                            )
-                        },
-                    )
-                })?;
+                jobs.auto_review_with(
+                    id,
+                    &pending,
+                    None,
+                    &|room, instance, mut config, prompt| {
+                        assert_eq!(instance.name(), "claude");
+                        assert_eq!(config.model.as_deref(), Some("haiku"));
+                        assert!(config.read_only);
+                        config.home = fx.dir.clone();
+                        adapter::call(
+                            instance.adapter().name(),
+                            room,
+                            &config,
+                            prompt,
+                            |_, _, role, _, prompt| {
+                                calls.set(calls.get() + 1);
+                                assert_eq!(role.name, "intern");
+                                assert!(!role.capabilities.unrestricted_shell());
+                                assert!(prompt.contains("+job = 1"), "{prompt}");
+                                let token = prompt
+                                    .split_whitespace()
+                                    .find(|word| word.starts_with("VERDICT-"))
+                                    .context("no verdict token")?;
+                                adapter::turn(
+                                    Some("reviewer-session"),
+                                    Some(&format!("Read it.\n{token} {verdict}")),
+                                    adapter::Usage::default(),
+                                )
+                            },
+                        )
+                    },
+                )?;
                 Ok((id.to_owned(), fx.process(id, pending)))
             },
             |_| json!({"text": "agent reply"}),
@@ -8700,8 +8705,12 @@ mod tests {
             assert!(why.contains(reason), "{why}");
         }
         // A change that is not risky lands without a call.
-        let (fx, outcome, _, calls) =
-            auto_reviewed("auto_review_agent = 'claude'", "notes.txt", 100_000, "CLEAR")?;
+        let (fx, outcome, _, calls) = auto_reviewed(
+            "auto_review_agent = 'claude'",
+            "notes.txt",
+            100_000,
+            "CLEAR",
+        )?;
         assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
         assert_eq!(calls, 0);
         assert_ne!(fx.head()?, fx.base);
@@ -8720,7 +8729,7 @@ mod tests {
         let done = jobs.answer_unanswered(
             &fx.room,
             chrono::Utc::now(),
-            Some(Path::new("/bin/true")),
+            Some(Path::new("/usr/bin/true")),
         )?;
         assert_eq!(done.len(), 1, "{done:?}");
         assert_eq!(done[0]["action"], "landing", "{done:?}");
