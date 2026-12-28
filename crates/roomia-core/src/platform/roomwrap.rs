@@ -1149,18 +1149,19 @@ mod roomwrap_tests {
         false
     }
 
+    /// `cmd.exe` running `body` as a batch file written to `dir`, which the sandbox can read.
+    /// PowerShell finds none of its own commands inside the sandbox.
     #[cfg(windows)]
-    fn powershell(script: &str) -> Command {
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-        // roomia passes no PSModulePath into the sandbox, and PowerShell finds none of its own
-        // commands without it.
+    fn batch(dir: &Path, body: &str) -> Result<Command> {
+        let file = dir.join("steps.cmd");
+        fs::write(
+            &file,
+            format!("@echo off\r\n{}\r\n", body.replace('\n', "\r\n")),
+        )?;
         let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        cmd.env(
-            "PSModulePath",
-            Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\Modules"),
-        );
-        cmd
+        let mut cmd = Command::new(Path::new(&system).join(r"System32\cmd.exe"));
+        cmd.args(["/d", "/c"]).arg(file);
+        Ok(cmd)
     }
 
     #[cfg(windows)]
@@ -1186,16 +1187,16 @@ mod roomwrap_tests {
             },
         )?;
         let script = format!(
-            "$ErrorActionPreference = 'Continue'
-             Write-Output ('notes=' + (Get-Content -Raw '{notes}'))
-             try {{ Set-Content -Path '{notes}' -Value changed -ErrorAction Stop; Write-Output 'home-write=yes' }} catch {{ Write-Output 'home-write=no' }}
-             try {{ Get-Content -Raw '{key}' -ErrorAction Stop | Out-Null; Write-Output 'secret=seen' }} catch {{ Write-Output 'secret=hidden' }}
-             Set-Content -Path built.txt -Value built
-             Write-Output 'done'",
+            "for /f \"usebackq delims=\" %%l in (\"{notes}\") do echo notes=%%l
+(echo changed>\"{notes}\") 2>nul && echo home-write=yes || echo home-write=no
+type \"{key}\" >nul 2>&1 && echo secret=seen || echo secret=hidden
+echo built>built.txt
+echo done
+exit /b 0",
             notes = home.join("notes.txt").display(),
             key = home.join(".ssh").join("id_ed25519").display(),
         );
-        let mut cmd = powershell(&script);
+        let mut cmd = batch(&home, &script)?;
         cmd.current_dir(&checkout);
         let output = wrap(cmd).output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1221,21 +1222,20 @@ mod roomwrap_tests {
     fn change_board(board: &Path) -> Command {
         #[cfg(windows)]
         {
-            let script = format!(
-                "$ErrorActionPreference = 'SilentlyContinue'
-                 $board = '{board}'
-                 Add-Content -LiteralPath $board -Value written
-                 Rename-Item -LiteralPath $board -NewName moved.md
-                 Set-Content -LiteralPath (Join-Path $env:TEMP new.md) -Value replaced
-                 if (Test-Path -LiteralPath (Join-Path $env:TEMP new.md)) {{ Write-Output temp-ok }}
-                 Move-Item -LiteralPath (Join-Path $env:TEMP new.md) -Destination $board -Force
-                 New-Item -ItemType HardLink -Path (Join-Path $env:TEMP hard.md) -Target $board | Out-Null
-                 Add-Content -LiteralPath (Join-Path $env:TEMP hard.md) -Value linked
-                 Write-Output done
-                 exit 0",
-                board = board.display()
-            );
-            powershell(&script)
+            let script = r#"echo written>>"%~1"
+ren "%~1" moved.md
+echo replaced>"%TEMP%\new.md"
+if exist "%TEMP%\new.md" echo temp-ok
+move /Y "%TEMP%\new.md" "%~1" >nul 2>&1
+mklink /H "%TEMP%\hard.md" "%~1" >nul 2>&1
+echo linked>>"%TEMP%\hard.md"
+echo done
+exit /b 0"#;
+            let dir = board.parent().expect("the board's folder").join("steps");
+            fs::create_dir_all(&dir).expect("a folder for the steps");
+            let mut cmd = batch(&dir, script).expect("the steps' file");
+            cmd.arg(board);
+            cmd
         }
         #[cfg(not(windows))]
         {
