@@ -8,6 +8,8 @@
 "chat.cancel_in_jobs_tab" = "A tarefa {job_id} pode ser cancelada na aba Tarefas"
 
 # Jobs view
+"jobs.nothing_to_save" = "O job não alterou nenhum arquivo, então não há nada a salvar."
+"jobs.section.details" = "Detalhes"
 "jobs.select_room" = "Selecione uma sala para ver suas tarefas."
 "jobs.reading" = "Lendo tarefas..."
 "jobs.empty" = "Ainda não há tarefas nesta sala."
@@ -32,7 +34,6 @@
 "jobs.field.duration" = "Duração"
 "jobs.section.merge" = "Merge"
 "jobs.section.changes" = "Alterações"
-"jobs.section.error" = "Erro"
 "jobs.section.quota" = "Cota"
 "jobs.section.task" = "Tarefa"
 "jobs.section.reply" = "Resposta"
@@ -81,6 +82,9 @@
 "jobs.review.auto_escalated" = "O revisor automático escalou: {reason}"
 
 # Sidebar
+"jobs.work_kept" = "As alterações do job continuam no checkout dele. Os detalhes trazem os passos para recuperá-las."
+"jobs_state.no_cause" = "nenhuma causa foi registrada"
+"jobs_state.stale_job" = "o processo do job parou sem registrar um resultado"
 "sidebar.select_folder" = "Selecionar pasta"
 "sidebar.picker_closed" = "O seletor de pastas foi fechado inesperadamente ({error})"
 "sidebar.settings" = "Configurações"

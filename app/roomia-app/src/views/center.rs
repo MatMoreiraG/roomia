@@ -37,7 +37,7 @@ use crate::{
         dropdown::{MenuRow, TopCard, merge_rows},
         icon_style,
         job_read::JobCommand,
-        jobs::{duration, state_colors},
+        jobs::{clip_words, duration, plain, state_colors},
         leader::{self, SwitchEvent, SwitchPhase},
         leader_status::{LeaderStatus, Level, Usage},
         merge::{DiffKind, diff_spans},
@@ -2819,7 +2819,7 @@ impl RoomiaApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(job.task.clone()),
+                    .child(job.title.clone()),
             )
             .child(
                 div()
@@ -3139,6 +3139,9 @@ impl RoomiaApp {
             }
             detail.push_str(&format!("({role})"));
         }
+        // The characters that fit under the agent's name on the narrowest tile.
+        let indent = 2.0 * s.pad_small + s.icon_small + s.icon_gap + 2.0 * s.card_border_width;
+        let chars = chat_preview::activity_chars(s.chair_min_width, s.text_small, indent);
         // Model, effort and role move to the hover once the job has something to show live.
         let hover_identity = chat_preview::identity(job, job.model.as_deref().map(display_name));
         if !finished {
@@ -3148,10 +3151,8 @@ impl RoomiaApp {
                     detail = phase.to_owned();
                 }
             } else {
-                let indent =
-                    2.0 * s.pad_small + s.icon_small + s.icon_gap + 2.0 * s.card_border_width;
-                let chars = chat_preview::activity_chars(s.chair_min_width, s.text_small, indent);
-                let activity = self.chat_activity(room, &job.id, chars);
+                // Cut below, on a word, once the markup is gone.
+                let activity = self.chat_activity(room, &job.id, usize::MAX);
                 if !activity.is_empty() {
                     detail = activity;
                 }
@@ -3173,6 +3174,7 @@ impl RoomiaApp {
         } else if let Some(error) = command_error {
             detail = error.lines().next().unwrap_or(error).to_owned();
         }
+        let detail = clip_words(&plain(&detail), chars);
         // Hidden until the pointer is over the tile; it overlays the right edge, so nothing moves.
         let x = action.filter(|_| !asking && !running).map(|action| {
             let (id, state) = (job.id.clone(), job.state);
@@ -3222,6 +3224,12 @@ impl RoomiaApp {
             self.home.as_deref(),
             s.chair_folder_chars,
         );
+        // A line that stays still is cut on a word; the marquee scrolls the whole one.
+        let still_text = if job.title.chars().count() > chars {
+            clip_words(&job.title, chars)
+        } else {
+            job_text.clone()
+        };
         base.h(px(s.busy_chair_height()))
             .relative()
             .group(chair_group)
@@ -3329,7 +3337,7 @@ impl RoomiaApp {
                                         finished
                                             || !theme.motion.chair_marquee
                                             || !super::motion::moving(),
-                                        |el| el.text_ellipsis().child(job_text.clone()),
+                                        |el| el.text_ellipsis().child(still_text.clone()),
                                     )
                                     .when(
                                         !finished
