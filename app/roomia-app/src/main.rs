@@ -10,7 +10,8 @@
 //! job files. Its own state is one file, the room remembered for `startup.room = "last"`. The
 //! processes it starts are itself (the window runs in a child that a waiting parent watches, see
 //! `crash::supervise`), a room's leader, `roomia --room ROOM lead ACCOUNT` in a terminal, when
-//! the user clicks Start, and the roomia commands behind Refresh and Cancel.
+//! the user clicks Start, and the roomia commands behind Refresh, Cancel and the model test, which
+//! ends with the app.
 
 mod crash;
 mod memory_log;

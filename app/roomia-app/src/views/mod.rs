@@ -27,6 +27,7 @@ mod project_issues;
 mod project_preview;
 mod quota;
 mod room_menu;
+mod scores;
 mod settings;
 pub mod settings_controls;
 mod settings_models;
@@ -289,6 +290,7 @@ pub struct RoomiaApp {
     /// The Settings window while it is open; the gear focuses it instead of opening another.
     settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
     plugins_window: Option<gpui::WindowHandle<plugins::PluginsWindow>>,
+    scores_window: Option<gpui::WindowHandle<scores::ScoresWindow>>,
     delete_window: Option<gpui::WindowHandle<room_menu::DeleteDialog>>,
     /// The theme file the app reads and watches, whether or not it exists.
     theme_path: Option<PathBuf>,
@@ -558,6 +560,7 @@ impl RoomiaApp {
             roomia_flag: options.roomia,
             settings_window: None,
             plugins_window: None,
+            scores_window: None,
             delete_window: None,
             theme_path,
             theme_overridden,
@@ -1561,6 +1564,11 @@ impl RoomiaApp {
                         if let Some(window) = app.plugins_window {
                             let _ = window.update(cx, |plugins, _, cx| {
                                 plugins.sync_theme(app.theme.clone(), app.fonts.clone(), cx);
+                            });
+                        }
+                        if let Some(window) = app.scores_window {
+                            let _ = window.update(cx, |scores, _, cx| {
+                                scores.sync_theme(app.theme.clone(), app.fonts.clone(), cx);
                             });
                         }
                         cx.notify();

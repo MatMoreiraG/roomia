@@ -857,7 +857,11 @@ impl RoomiaApp {
 
     /// The window asks whether it may close. With running jobs, ask what happens to them (they
     /// win over the leader question, which their dialog covers); with running leaders, ask too.
+    /// A running model test comes first: its own window asks.
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.model_test_holds_close(cx) {
+            return false;
+        }
         if matches!(
             self.closing,
             Closing::Ending | Closing::AskingJobs | Closing::CancellingJobs

@@ -3,7 +3,13 @@
 Roomia ships no results. Until you have some, the menu says "not tested" on every row.
 
 Run `roomia scores test --agent NAME --model MODEL` to see the plan. Add `--yes` to spend
-quota and run it, or `--resume --yes` to continue. Results stay on this computer.
+quota and run it, or `--resume --yes` to continue. Results stay on this computer. `--json` prints
+the plan and each session as JSON, one object per line.
+
+In the desktop app, press **Test** on the Quota card. You pick the agent, model, effort and size,
+see the plan and its cost, and confirm before anything runs. Stopping, or closing the window or the
+app, ends the test. The session that was running is lost, finished ones are kept, and you can
+continue later. The same window lists the notes.
 
 Clean sessions require Linux, bubblewrap with user namespaces, and a Claude or Codex CLI
 with its own file-based login. Only the task folder is writable on the host. The CLI gets
