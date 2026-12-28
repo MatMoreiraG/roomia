@@ -201,6 +201,17 @@ jobs:
           $missing = $sids | Where-Object { $listed -notmatch [regex]::Escape($_) }
           foreach ($sid in $sids) { CheckNetIsolation.exe LoopbackExempt -d "-p=$sid" | Out-Null }
           if ($missing) { Write-Error "not exempted: $missing`n$listed"; exit 1 }
+      # The sandbox tests run through the roomwrap the installer pins.
+      - name: Build roomwrap for the sandbox tests
+        shell: bash
+        run: |
+          rev=$(sed -n "s/^ *\[string\]\$RoomwrapRev = '\([0-9a-f]\{40\}\)'.*/\1/p" packaging/windows/install.ps1)
+          [ "${#rev}" = 40 ]
+          cargo install --locked --root "$RUNNER_TEMP/roomwrap" --git https://github.com/MatMoreiraG/roomwrap.git --rev "$rev" roomwrap
+          exe=roomwrap
+          [ "$RUNNER_OS" = Windows ] && exe=roomwrap.exe
+          echo "ROOMIA_TEST_ROOMWRAP=$RUNNER_TEMP/roomwrap/bin/$exe" >> "$GITHUB_ENV"
+          echo "ROOMIA_REQUIRE_ROOMWRAP=1" >> "$GITHUB_ENV"
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
       # The desktop app is its own workspace; build, lint and test it here too.
@@ -228,6 +239,17 @@ jobs:
           workspaces: |
             . -> target
             app -> target
+      # The sandbox tests run through the roomwrap the installer pins.
+      - name: Build roomwrap for the sandbox tests
+        shell: bash
+        run: |
+          rev=$(sed -n "s/^ *\[string\]\$RoomwrapRev = '\([0-9a-f]\{40\}\)'.*/\1/p" packaging/windows/install.ps1)
+          [ "${#rev}" = 40 ]
+          cargo install --locked --root "$RUNNER_TEMP/roomwrap" --git https://github.com/MatMoreiraG/roomwrap.git --rev "$rev" roomwrap
+          exe=roomwrap
+          [ "$RUNNER_OS" = Windows ] && exe=roomwrap.exe
+          echo "ROOMIA_TEST_ROOMWRAP=$RUNNER_TEMP/roomwrap/bin/$exe" >> "$GITHUB_ENV"
+          echo "ROOMIA_REQUIRE_ROOMWRAP=1" >> "$GITHUB_ENV"
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
       # The desktop app is its own workspace; build, lint and test it here too.

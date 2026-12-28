@@ -133,6 +133,11 @@ mod os {
 /// roomwrap next to roomia's own executable, else in the system's install folders. Never from
 /// `PATH`, where a folder an agent can write could hold another one.
 pub fn find_roomwrap() -> Option<PathBuf> {
+    // This crate's own tests can name the roomwrap CI built; nothing else reads the variable.
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("ROOMIA_TEST_ROOMWRAP") {
+        return Some(path.into());
+    }
     let beside = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.to_path_buf()));
@@ -1126,9 +1131,9 @@ mod tests {
     }
 }
 
-/// End to end through the real roomwrap.exe. Skipped where it is missing, unless
+/// End to end through the real roomwrap. Skipped where it is missing, unless
 /// `ROOMIA_REQUIRE_ROOMWRAP` is set, as in CI.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod roomwrap_tests {
     use super::*;
 
@@ -1138,18 +1143,20 @@ mod roomwrap_tests {
         }
         assert!(
             std::env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none(),
-            "roomwrap.exe is required here but was not found next to the test or in the program folders"
+            "roomwrap is required here but was not found next to the test or in the program folders"
         );
-        eprintln!("skipping: roomwrap.exe not found");
+        eprintln!("skipping: roomwrap not found");
         false
     }
 
+    #[cfg(windows)]
     fn powershell(script: &str) -> Command {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         cmd
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_sandbox_reads_home_writes_checkout_and_hides_secrets() -> Result<()> {
         if !roomwrap_or_skip() {
@@ -1198,6 +1205,125 @@ mod roomwrap_tests {
             fs::read_to_string(home.join(".ssh").join("id_ed25519"))?,
             "secret-key"
         );
+        Ok(())
+    }
+
+    /// Tries to change `board` by writing, renaming it away, renaming another file over it and
+    /// writing through a hard link made in the temporary folder. Every step may fail; the
+    /// command always succeeds.
+    fn change_board(board: &Path) -> Command {
+        #[cfg(windows)]
+        {
+            let script = format!(
+                "$ErrorActionPreference = 'SilentlyContinue'
+                 $board = '{board}'
+                 Add-Content -LiteralPath $board -Value written
+                 Rename-Item -LiteralPath $board -NewName moved.md
+                 Set-Content -LiteralPath (Join-Path $env:TEMP new.md) -Value replaced
+                 Move-Item -LiteralPath (Join-Path $env:TEMP new.md) -Destination $board -Force
+                 New-Item -ItemType HardLink -Path (Join-Path $env:TEMP hard.md) -Target $board | Out-Null
+                 Add-Content -LiteralPath (Join-Path $env:TEMP hard.md) -Value linked
+                 exit 0",
+                board = board.display()
+            );
+            powershell(&script)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = roomia_platform::shell::posix();
+            cmd.args([
+                "-c",
+                r#"
+                board=$1
+                temp=${TMPDIR:-/tmp}
+                printf written >> "$board"
+                mv "$board" "$(dirname "$board")/moved.md"
+                printf replaced > "$temp/new.md" && mv -f "$temp/new.md" "$board"
+                ln "$board" "$temp/hard.md" && printf linked >> "$temp/hard.md"
+                exit 0
+                "#,
+                "sh",
+            ]);
+            cmd.arg(board);
+            cmd
+        }
+    }
+
+    /// The file's content and identity: a rename over it gives it another identity.
+    fn board_state(board: &Path) -> Result<(String, String)> {
+        let meta = fs::metadata(board)?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            format!("{}:{}", meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let identity = format!("{:?}", meta.created()?);
+        Ok((fs::read_to_string(board)?, identity))
+    }
+
+    #[test]
+    fn a_read_only_call_cannot_change_the_rooms_files() -> Result<()> {
+        use crate::{adapter::Config, roles, room::Room, route::Settings};
+
+        if !roomwrap_or_skip() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let base = roomia_platform::fs::canonicalize(temp.path())?;
+        let home = base.join("home");
+        fs::create_dir_all(&home)?;
+        let room = Room::init(base.join("room"))?;
+        let board = room.path().join("board.md");
+        fs::write(&board, "made-up board")?;
+        let before = board_state(&board)?;
+
+        // The same steps outside the sandbox change a copy, so the checks below would see it.
+        let copy = base.join("copy");
+        fs::create_dir_all(&copy)?;
+        fs::write(copy.join("board.md"), "made-up board")?;
+        let copy_before = board_state(&copy.join("board.md"))?;
+        let mut control = change_board(&copy.join("board.md"));
+        control.env("TMPDIR", &copy).env("TEMP", &copy);
+        assert!(control.status()?.success());
+        assert_ne!(
+            board_state(&copy.join("board.md")).ok(),
+            Some(copy_before),
+            "the steps changed nothing even unsandboxed"
+        );
+
+        let settings = Settings::load(room.path())?;
+        let policy = roles::Policy::load(&room)?;
+        let mut role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "opencode",
+            "opencode",
+            Some("senior"),
+            false,
+        )?;
+        role.capabilities.restrict_to_read_only();
+        let config = Config {
+            home: home.clone(),
+            ..Config::default()
+        };
+        let cmd = crate::adapter::role_command(
+            change_board(&board),
+            "opencode",
+            &config,
+            &room,
+            &role,
+            || Ok(vec![]),
+        )?;
+        let output = crate::adapter::spawn(cmd, Duration::from_secs(120), |_| Ok(()))?;
+        let detail = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{detail}");
+        assert_eq!(board_state(&board)?, before, "{detail}");
+        assert!(!room.path().join("moved.md").exists(), "{detail}");
         Ok(())
     }
 }
