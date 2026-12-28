@@ -604,6 +604,10 @@ enum Action {
         /// than 30 minutes. Each Claude account costs one minimal paid call.
         #[arg(long, requires = "refresh")]
         force: bool,
+        /// Clear an OpenCode provider's limit mark, for example after adding credits. Only the
+        /// accounts of the named agent when one is given.
+        #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["refresh", "force"])]
+        clear_provider: Option<String>,
     },
     /// List the notes of the tested models, from the result files on this computer.
     #[command(args_conflicts_with_subcommands = true)]
@@ -2969,7 +2973,8 @@ fn run(
             agent,
             refresh,
             force,
-        } => quota_command(agent, refresh, force, room_path)?,
+            clear_provider,
+        } => quota_command(agent, refresh, force, clear_provider, room_path)?,
         Action::Scores(args) => scores_cmd::run(&args, room_path)?,
         Action::Briefing { leader } => briefing_command(leader, room_path)?,
         Action::Open { agent, run } => open_command_run(agent, run, room_path)?,
@@ -3951,8 +3956,8 @@ fn job_command(
         "log" => {
             let selector = target.as_deref().context("missing job id to print")?;
             let path = jobs.log_file(selector)?;
-            let mut log = fs::File::open(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
+            let mut log =
+                fs::File::open(&path).with_context(|| format!("reading {}", path.display()))?;
             io::copy(&mut log, &mut io::stdout().lock())?;
         }
         "dismiss" => {
@@ -4533,9 +4538,7 @@ fn theme_command(action: ThemeAction) -> Result<()> {
                 let file = files
                     .iter()
                     .find(|file| **file == name || file_label(file) == name)
-                    .with_context(|| {
-                        format!("no theme {name}; `roomia theme list` shows them")
-                    })?;
+                    .with_context(|| format!("no theme {name}; `roomia theme list` shows them"))?;
                 settings.set_text(THEME_FILE_KEY, file)?;
             }
         }
@@ -4987,6 +4990,7 @@ fn quota_command(
     agent: Option<String>,
     refresh: bool,
     force: bool,
+    clear_provider: Option<String>,
     room_path: &Path,
 ) -> Result<()> {
     let room = room_path
@@ -4997,6 +5001,15 @@ fn quota_command(
     let path = room.as_ref().map_or(room_path, Room::path);
     let settings = Settings::load(path)?;
     let selected = core_instances::quota_instances(path, &settings, agent.as_deref())?;
+    if let Some(provider) = clear_provider {
+        let cleared = core_instances::clear_opencode_provider(&selected, &provider);
+        match cleared {
+            0 => println!("OpenCode provider {provider} was not limited."),
+            1 => println!("Cleared the limit on OpenCode provider {provider}."),
+            n => println!("Cleared the limit on OpenCode provider {provider} on {n} accounts."),
+        }
+        return Ok(());
+    }
     let workspace = room
         .as_ref()
         .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;

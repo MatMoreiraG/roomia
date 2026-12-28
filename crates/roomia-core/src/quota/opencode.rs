@@ -498,6 +498,9 @@ struct ProviderCache {
     wait_ms: Option<i64>,
     /// When a successful call last cleared a limit.
     cleared_at: Option<DateTime<Utc>>,
+    /// The provider's own words for a mark with no return time, shown in the refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     samples: Vec<CapacitySample>,
     handled: Option<Handled>,
     /// Models that are busy (a shared upstream pool or an overloaded model), with when each one is
@@ -780,6 +783,7 @@ pub(crate) fn record_provider_limit(
 pub(crate) fn record_provider_out(
     config: &Config,
     model: &str,
+    reason: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>> {
     let Some(provider) = model_provider(model) else {
@@ -796,10 +800,45 @@ pub(crate) fn record_provider_out(
                 cache.limited_at = Some(now);
                 cache.until = None;
                 cache.wait_ms = None;
+                cache.reason = reason.map(str::to_owned);
             }
             Ok(None)
         },
     )
+}
+
+/// The reason the provider of `model` gave when it was marked out, if it is still out.
+pub(crate) fn provider_out_reason(config: &Config, model: &str) -> Option<String> {
+    let provider = model_provider(model)?;
+    let cache = read_provider(&provider_path(&cache_folder(config), provider));
+    cache.until.is_none().then_some(cache.reason).flatten()
+}
+
+/// The command that clears a provider that was marked out.
+pub(crate) fn clear_command(provider: &str) -> String {
+    format!("roomia quota --clear-provider {provider}")
+}
+
+/// Clears `provider`'s limit mark, as a call that succeeded would. Returns whether it was
+/// limited. A name that is not a plain provider id changes nothing.
+pub fn clear_provider(config: &Config, provider: &str, now: DateTime<Utc>) -> Result<bool> {
+    let probe = format!("{provider}/x");
+    let Some(provider) = model_provider(&probe) else {
+        return Ok(false);
+    };
+    let path = provider_path(&cache_folder(config), provider);
+    if !path.is_file() {
+        return Ok(false);
+    }
+    edit_json(&path, |cache: &mut ProviderCache| {
+        let was = cache.limited_at.is_some();
+        cache.limited_at = None;
+        cache.until = None;
+        cache.wait_ms = None;
+        cache.reason = None;
+        cache.cleared_at = Some(now);
+        Ok(was)
+    })
 }
 
 /// Records how a call on `model` ended for its provider: a limit-like failure (already marked by
@@ -934,6 +973,7 @@ fn record_provider_success(
             cache.limited_at = None;
             cache.until = None;
             cache.wait_ms = None;
+            cache.reason = None;
             cache.cleared_at = Some(now);
         }
         cache.busy.remove(model);
@@ -1618,11 +1658,32 @@ mod tests {
             home: dir.path().to_owned(),
             ..Config::default()
         };
-        assert_eq!(record_provider_out(&config, "kenari/m", now)?, None);
+        assert_eq!(
+            record_provider_out(&config, "kenari/m", Some("no credit"), now)?,
+            None
+        );
         let cache = read_provider(&provider_path(&cache_folder(&config), "kenari"));
         let later = now + TimeDelta::days(30);
         assert_eq!(provider_state(&cache, later), ProviderState::Unavailable);
         let path = provider_path(&cache_folder(&config), "kenari");
+        assert_eq!(
+            provider_out_reason(&config, "kenari/m").as_deref(),
+            Some("no credit")
+        );
+        // The user clears it after buying credits.
+        assert!(clear_provider(
+            &config,
+            "kenari",
+            now + TimeDelta::hours(1)
+        )?);
+        assert_eq!(provider_out_reason(&config, "kenari/m"), None);
+        assert_eq!(
+            provider_state(&read_provider(&path), later),
+            ProviderState::Available
+        );
+        assert!(!clear_provider(&config, "kenari", later)?);
+        assert!(!clear_provider(&config, "../x", later)?);
+        record_provider_out(&config, "kenari/m", None, now + TimeDelta::days(2))?;
         record_provider_success(&path, later, "kenari/m", 5)?;
         let cache = read_provider(&path);
         assert_eq!(provider_state(&cache, later), ProviderState::Available);

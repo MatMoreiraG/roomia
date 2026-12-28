@@ -28,13 +28,14 @@ pub use limits::{
 mod opencode;
 
 pub use opencode::{
-    FreeAllowance, ProviderState, ProviderStatus, free_allowance, learn_opencode_providers,
-    model_provider, opencode_providers, read_opencode, read_opencode_cached, return_time,
+    FreeAllowance, ProviderState, ProviderStatus, clear_provider, free_allowance,
+    learn_opencode_providers, model_provider, opencode_providers, read_opencode,
+    read_opencode_cached, return_time,
 };
 pub(crate) use opencode::{
-    opencode_limited, out_of_balance, record_model_busy, record_opencode_limit,
-    record_opencode_success, record_provider_limit, record_provider_out, record_provider_outcome,
-    refusal_reason,
+    clear_command, opencode_limited, out_of_balance, provider_out_reason, record_model_busy,
+    record_opencode_limit, record_opencode_success, record_provider_limit, record_provider_out,
+    record_provider_outcome, refusal_reason,
 };
 
 pub(crate) use cursor::record_cursor_limit;

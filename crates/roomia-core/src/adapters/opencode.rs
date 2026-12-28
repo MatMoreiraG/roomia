@@ -20,9 +20,10 @@ use crate::{
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
     quota::{
-        ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
-        record_model_busy, record_opencode_limit, record_opencode_success, record_provider_limit,
-        record_provider_out, record_provider_outcome, refusal_reason,
+        ProviderState, ProviderStatus, Quota, clear_command, opencode_limited, out_of_balance,
+        provider_out_reason, read_opencode, record_model_busy, record_opencode_limit,
+        record_opencode_success, record_provider_limit, record_provider_out,
+        record_provider_outcome, refusal_reason,
     },
     room::Room,
     wake_opencode,
@@ -108,7 +109,12 @@ pub(super) fn call(
                     None => opencode_limited(config, now)?.map(Some),
                 };
                 if let Some(until) = blocked {
-                    let mut limit = FreeLimit::new(provider, until, true);
+                    let mut limit = FreeLimit::new(provider.clone(), until, true);
+                    if until.is_none()
+                        && let Some(model) = provider_model.as_deref()
+                    {
+                        limit = limit.out().because(provider_out_reason(config, model));
+                    }
                     if limit.provider.is_none() {
                         limit.notes.extend(provider_note(config, room.path(), now));
                     }
@@ -192,9 +198,12 @@ pub(super) fn call(
             }
             let before_work = !tool_used && steps.metrics.steps.is_none();
             // Mark the provider before any error is built, so it names the mark that was set.
-            let provider_mark = provider_limit
-                .zip(provider_model.as_deref())
-                .and_then(|(stated, model)| mark_provider_limit(config, model, stated, no_balance));
+            let provider_mark =
+                provider_limit
+                    .zip(provider_model.as_deref())
+                    .and_then(|(stated, model)| {
+                        mark_provider_limit(config, model, stated, no_balance.then_some(&reason))
+                    });
             if let Some((until, sample)) = limit {
                 if let Some(sample) = sample {
                     let _ = sample.collect(config);
@@ -205,9 +214,11 @@ pub(super) fn call(
                 return Err(FreeLimit::busy(provider_model.as_deref(), until, before_work).into());
             }
             if provider_limit.is_some() {
-                return Err(FreeLimit::new(provider, provider_mark, before_work)
-                    .because(reason.take())
-                    .into());
+                let mut limit = FreeLimit::new(provider, provider_mark, before_work);
+                if no_balance {
+                    limit = limit.out();
+                }
+                return Err(limit.because(reason.take()).into());
             }
             let output = output?;
             let parsed = parse(&output.stdout);
@@ -225,17 +236,20 @@ pub(super) fn call(
                     no_balance = out_of_balance(&text);
                     let until = ProviderStatus::limit_return_time(&text, Utc::now());
                     provider_limit = Some(until);
-                    let mark = provider_model
-                        .as_deref()
-                        .and_then(|model| mark_provider_limit(config, model, until, no_balance));
                     let message = text
                         .split_once(ERROR_PREFIX)
                         .map_or(text.as_str(), |(_, rest)| {
                             rest.trim_start_matches(':').trim_start()
                         });
-                    return Err(FreeLimit::new(provider, mark, before_work)
-                        .because(refusal_reason(message))
-                        .into());
+                    let why = refusal_reason(message);
+                    let mark = provider_model.as_deref().and_then(|model| {
+                        mark_provider_limit(config, model, until, no_balance.then_some(&why))
+                    });
+                    let mut limit = FreeLimit::new(provider, mark, before_work);
+                    if no_balance {
+                        limit = limit.out();
+                    }
+                    return Err(limit.because(why).into());
                 }
                 return Err(error);
             }
@@ -272,15 +286,16 @@ pub(super) fn call(
 }
 
 /// Marks the provider limit and returns when the mark ends; the stated time if it cannot be saved.
+/// `out` (with the provider's reason) marks a provider with no credit, which has no end.
 fn mark_provider_limit(
     config: &Config,
     model: &str,
     stated: Option<DateTime<Utc>>,
-    no_balance: bool,
+    out: Option<&Option<String>>,
 ) -> Option<DateTime<Utc>> {
     let now = Utc::now();
-    let marked = if no_balance {
-        record_provider_out(config, model, now)
+    let marked = if let Some(reason) = out {
+        record_provider_out(config, model, reason.as_deref(), now)
     } else {
         record_provider_limit(config, model, stated, now)
     };
@@ -1046,9 +1061,16 @@ pub struct FreeLimit {
     pub(crate) before_work: bool,
     /// The model that is busy (a shared upstream pool); only it is blocked, not the provider.
     busy_model: Option<String>,
+    /// The provider is out until the user clears it, so the refusal names the command.
+    out: bool,
 }
 
 impl FreeLimit {
+    fn out(mut self) -> Self {
+        self.out = self.provider.is_some();
+        self
+    }
+
     fn because(mut self, reason: Option<String>) -> Self {
         self.reason = reason;
         self
@@ -1069,6 +1091,7 @@ impl FreeLimit {
             notes: Vec::new(),
             before_work,
             busy_model: None,
+            out: false,
         }
     }
 }
@@ -1090,6 +1113,7 @@ pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
             notes,
             before_work: limit.before_work,
             busy_model: limit.busy_model.clone(),
+            out: limit.out,
         }
         .into();
     }
@@ -1117,6 +1141,13 @@ impl std::fmt::Display for FreeLimit {
         }
         if let Some(reason) = &self.reason {
             write!(f, ": {reason}")?;
+        }
+        if let (true, Some(provider)) = (self.out, &self.provider) {
+            write!(
+                f,
+                " (out until it is cleared: run `{}`)",
+                clear_command(provider)
+            )?;
         }
         for note in &self.notes {
             write!(f, "\n{note}")?;

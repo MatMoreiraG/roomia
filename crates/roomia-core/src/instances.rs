@@ -995,6 +995,24 @@ pub fn quotas(
 
 /// Refreshes the OpenCode catalog for each selected account. With `settings`, agents the room
 /// does not list are skipped; `None` is for an account the user named.
+/// Clears `provider`'s limit mark on each OpenCode account among `instances` (once per quota
+/// key). Returns the number of accounts where the provider was limited.
+pub fn clear_opencode_provider(instances: &[Instance], provider: &str) -> usize {
+    let mut seen = Vec::new();
+    let mut cleared = 0;
+    for instance in instances {
+        if instance.adapter != Agent::Opencode || seen.contains(&instance.quota_key()) {
+            continue;
+        }
+        seen.push(instance.quota_key());
+        let mut config = Config::default();
+        instance.configure(&mut config);
+        cleared +=
+            usize::from(quota::clear_provider(&config, provider, Utc::now()).unwrap_or(false));
+    }
+    cleared
+}
+
 pub fn learn_opencode_providers(settings: Option<&Settings>, instances: &[Instance]) {
     let mut seen = Vec::new();
     for instance in instances {
