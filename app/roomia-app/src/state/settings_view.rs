@@ -774,33 +774,25 @@ impl Value {
     /// The value typed into a row's input.
     pub fn parse(kind: RowKind, text: &str) -> Result<Self, String> {
         let text = text.trim();
-        match kind {
-            RowKind::Whole => text
-                .parse()
-                .map(Value::Whole)
-                .map_err(|_| words::not_whole_number(&format!("{text:?}"))),
-            RowKind::Decimal => text
-                .parse::<f64>()
-                .ok()
-                .filter(|number| number.is_finite())
-                .map(Value::Decimal)
-                .ok_or_else(|| words::not_number(&format!("{text:?}"))),
-            RowKind::List => Ok(Value::List(
-                text.split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-            )),
-            RowKind::Toggle => match text {
-                "true" => Ok(Value::Bool(true)),
-                "false" => Ok(Value::Bool(false)),
-                _ => Err(words::use_true_or_false_lower().into()),
+        let parsed = settings::parse_row_text(kind, text).map_err(|error| match error {
+            settings::TextError::Whole => words::not_whole_number(&format!("{text:?}")),
+            settings::TextError::Decimal => words::not_number(&format!("{text:?}")),
+            settings::TextError::Toggle => words::use_true_or_false_lower().into(),
+        })?;
+        Ok(match parsed {
+            serde_json::Value::Bool(flag) => Value::Bool(flag),
+            serde_json::Value::Number(number) => match number.as_u64() {
+                Some(whole) if kind == RowKind::Whole => Value::Whole(whole),
+                _ => Value::Decimal(number.as_f64().unwrap_or_default()),
             },
-            RowKind::Choice(_) | RowKind::ThemeFile | RowKind::Text => {
-                Ok(Value::Text(text.to_owned()))
-            }
-        }
+            serde_json::Value::Array(items) => Value::List(
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+            _ => Value::Text(text.to_owned()),
+        })
     }
 
     pub fn to_json(&self) -> serde_json::Value {

@@ -332,54 +332,14 @@ impl ModelAction {
                 account,
                 model,
                 mark,
-            } => apply_model_mark(file, account, model, *mark),
+            } => file.choose_model_permission(account, model, *mark),
             Self::SetEffortMark {
                 account,
                 effort,
                 mark,
-            } => apply_effort_mark(file, account, effort, *mark),
+            } => file.choose_effort_permission(account, effort, *mark),
         }
     }
-}
-
-fn apply_model_mark(
-    file: &mut SettingsFile,
-    account: &str,
-    model: &str,
-    mark: ModelPermission,
-) -> Result<bool, SaveError> {
-    let builtin = builtin_model_mark(account, model).unwrap_or(ModelPermission::Ask);
-    let current_explicit = file
-        .settings()
-        .model_permissions
-        .get(account)
-        .and_then(|entry| entry.models.get(model).copied());
-    let target = if mark == builtin { None } else { Some(mark) };
-    if current_explicit == target {
-        return Ok(false);
-    }
-    file.set_model_permission(account, model, target)?;
-    Ok(true)
-}
-
-fn apply_effort_mark(
-    file: &mut SettingsFile,
-    account: &str,
-    effort: &str,
-    mark: ModelPermission,
-) -> Result<bool, SaveError> {
-    let builtin = ModelPermission::Ask;
-    let current_explicit = file
-        .settings()
-        .model_permissions
-        .get(account)
-        .and_then(|entry| entry.efforts.get(effort).copied());
-    let target = if mark == builtin { None } else { Some(mark) };
-    if current_explicit == target {
-        return Ok(false);
-    }
-    file.set_effort_permission(account, effort, target)?;
-    Ok(true)
 }
 
 /// Expands `ModelChoice` entries into callable model ids, deduplicated in catalog order.

@@ -144,6 +144,48 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
+fn settings_get_reads_and_set_and_unset_refuse_an_agent_job() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let file = fixture.config().join("settings.json");
+    let before = r#"{"poll": {"room_ms": 1500}}"#;
+    fs::write(&file, before)?;
+    for (key, value) in [
+        ("poll.room_ms", "1500"),
+        ("startup.tab", "leader"),
+        (
+            "model_permissions.accounts.codex.models.gpt-6.3-astra",
+            "direct",
+        ),
+    ] {
+        let got = fixture.roomia(&["settings", "get", key])?;
+        assert!(got.status.success(), "{}", stderr(&got));
+        assert_eq!(stdout(&got).trim(), value, "{key}");
+    }
+    let unknown = fixture.roomia(&["settings", "get", "no.such"])?;
+    assert!(!unknown.status.success());
+    assert!(
+        stderr(&unknown).contains("no setting no.such"),
+        "{}",
+        stderr(&unknown)
+    );
+
+    for args in [
+        &["settings", "set", "poll.room_ms", "2000"][..],
+        &["settings", "unset", "poll.room_ms"],
+    ] {
+        let refused = fixture.run(args, &[("ROOMIA_JOB", "abcde")], None)?;
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains("only the user"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    assert_eq!(fs::read_to_string(&file)?, before);
+    Ok(())
+}
+
+#[test]
 fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
     let fixture = Fixture::new()?;
     let plain = fixture.roomia(&["settings", "list"])?;
