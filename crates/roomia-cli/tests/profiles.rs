@@ -186,6 +186,45 @@ fn settings_get_reads_and_set_and_unset_refuse_an_agent_job() -> Result<()> {
 }
 
 #[test]
+fn theme_and_hardware_read_and_refuse_to_write_from_an_agent_job() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::create_dir_all(fixture.config().join("themes"))?;
+    fs::write(
+        fixture.config().join("themes/storm.toml"),
+        "name = \"storm\"\n",
+    )?;
+    let hardware = fixture.config().join("hardware.toml");
+    fs::write(&hardware, "level = \"light\"\n")?;
+
+    let list = fixture.roomia(&["theme", "list"])?;
+    assert!(list.status.success(), "{}", stderr(&list));
+    assert_eq!(stdout(&list), "* default\n  storm\n");
+    let show = fixture.roomia(&["hardware", "show"])?;
+    assert!(show.status.success(), "{}", stderr(&show));
+    assert!(
+        stdout(&show).contains("level = light\n"),
+        "{}",
+        stdout(&show)
+    );
+
+    for args in [
+        &["theme", "set", "storm"][..],
+        &["hardware", "set", "level", "max"],
+    ] {
+        let refused = fixture.run(args, &[("ROOMIA_JOB", "abcde")], None)?;
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains("only the user"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    assert_eq!(fs::read_to_string(&hardware)?, "level = \"light\"\n");
+    assert!(!fixture.config().join("settings.json").exists());
+    Ok(())
+}
+
+#[test]
 fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
     let fixture = Fixture::new()?;
     let plain = fixture.roomia(&["settings", "list"])?;

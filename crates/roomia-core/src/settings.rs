@@ -2933,6 +2933,72 @@ pub fn is_theme_file_name(name: &str) -> bool {
         && path.extension().is_some_and(|ext| ext == "toml")
 }
 
+/// The theme files offered beside `default` (the default theme file), from its `themes` folder,
+/// in display order.
+pub fn theme_files(default: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(default.with_file_name("themes")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            (is_theme_file_name(&name) && entry.path().is_file()).then_some(name)
+        })
+        .collect();
+    files.sort_unstable_by(|left, right| file_label(left).cmp(file_label(right)));
+    files
+}
+
+/// A theme file's name as shown: without `.toml`.
+pub fn file_label(name: &str) -> &str {
+    name.strip_suffix(".toml").unwrap_or(name)
+}
+
+/// The check before a write of hardware.toml. Its reader is lenient (a bad value warns and keeps
+/// the default), so only text that is not TOML is refused.
+pub fn check_hardware_text(text: &str) -> Result<(), String> {
+    toml::from_str::<toml::Table>(text)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// The value typed for the hardware.toml key `key` (a [`PERFORMANCE`] row), as the file holds it.
+pub fn hardware_value(key: &str, text: &str) -> Result<toml_edit::Value, String> {
+    let row = PERFORMANCE
+        .iter()
+        .find(|row| row.key == key)
+        .ok_or_else(|| {
+            let keys: Vec<&str> = PERFORMANCE.iter().map(|row| row.key).collect();
+            format!(
+                "no hardware setting {key}; the keys are {}",
+                keys.join(", ")
+            )
+        })?;
+    let value = parse_row_text(row.kind, text).map_err(|error| {
+        let wanted = match error {
+            TextError::Whole => "a whole number",
+            TextError::Decimal => "a number",
+            TextError::Toggle => "true or false",
+        };
+        format!("{key} must be {wanted}")
+    })?;
+    // The app's dropdown only offers these words.
+    if let RowKind::Choice(words) = row.kind
+        && !value.as_str().is_some_and(|word| words.contains(&word))
+    {
+        return Err(format!("{key} must be one of {}", words.join(", ")));
+    }
+    Ok(match value {
+        Value::Bool(flag) => flag.into(),
+        Value::Number(number) => match number.as_u64() {
+            Some(whole) => i64::try_from(whole).unwrap_or(i64::MAX).into(),
+            None => number.as_f64().unwrap_or_default().into(),
+        },
+        other => other.as_str().unwrap_or_default().into(),
+    })
+}
+
 /// A light check of the editor template, so a save refuses what the app could never run: an
 /// unclosed quote or an unknown `{placeholder}`. The app splits the template itself.
 fn check_editor_command(text: &str) -> Result<(), String> {
@@ -3139,6 +3205,25 @@ fn from_toml(value: toml::Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hardware_values_are_checked_like_the_app_rows() {
+        let value = |key, text| super::hardware_value(key, text).map(|value| value.to_string());
+        assert_eq!(value("level", "max"), Ok("\"max\"".to_owned()));
+        assert_eq!(value("custom.graph.label_limit", "42"), Ok("42".to_owned()));
+        assert_eq!(
+            value("custom.motion.animations", "false"),
+            Ok("false".to_owned())
+        );
+        for (key, text) in [
+            ("level", "ultra"),
+            ("custom.graph.label_limit", "-1"),
+            ("custom.motion.animations", "yes"),
+            ("no.such", "1"),
+        ] {
+            assert!(value(key, text).is_err(), "{key} {text}");
+        }
+    }
+
     #[test]
     fn builtin_model_marks() {
         let mut settings = Settings::default();

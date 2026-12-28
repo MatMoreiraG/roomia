@@ -391,6 +391,8 @@ Settings shows a small set of rows by default. To see every Settings key with it
 
 To read or change `settings.json` from a terminal, use `roomia settings get KEY`, `roomia settings set KEY VALUE` and `roomia settings unset KEY`. They take the keys listed for `settings.json` (with the agent's name for `AGENT`) and the model and effort marks `model_permissions.accounts.ACCOUNT.models.MODEL` and `model_permissions.accounts.ACCOUNT.efforts.EFFORT` (`blocked`, `ask` or `direct`), with the same checks as the app. `unset` removes the key, so the default applies. `set` and `unset` run only from your own terminal, not from an agent job or a leader session.
 
+For the theme and hardware settings, `roomia theme list` shows the default theme and the files in the `themes` folder, `roomia theme show` prints the one in use and `roomia theme set NAME` chooses one (`default` goes back to `theme.toml`). Keys inside a theme file are edited in the app or by hand. `roomia hardware show` prints the Performance keys of `hardware.toml` and `roomia hardware set KEY VALUE` changes one, for example `roomia hardware set level light`. Both `set` commands run only from your own terminal. `roomia job log ID` prints a job's log, the file the app's Open log button opens.
+
 ## Safety
 
 The leader and the user are not restricted. Everything below applies to agents roomia calls.

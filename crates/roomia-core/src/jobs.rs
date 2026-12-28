@@ -5390,6 +5390,17 @@ impl Jobs {
         self.save(&job)
     }
 
+    /// The log file of the job `selector` names, the one the app's "Open log" opens.
+    pub fn log_file(&self, selector: &str) -> Result<PathBuf> {
+        let id = self.resolve_job_id(selector)?;
+        let path = self.path(&id, "log")?;
+        ensure!(
+            fs::symlink_metadata(&path).is_ok_and(|file| file.is_file()),
+            "job {id} has no log"
+        );
+        Ok(path)
+    }
+
     /// The full job ID for a chair (`3X`), `id ID`, a bare ID or an ID prefix.
     pub fn resolve_job_id(&self, selector: &str) -> Result<String> {
         self.resolve(selector)
@@ -10171,6 +10182,24 @@ mod tests {
         let entry = jobs.session_history(&room, "h0004")?.remove(0);
         assert_eq!(entry.task, "h0004");
         assert_eq!(entry.log_path, jobs.path("h0004", "log")?);
+        Ok(())
+    }
+
+    #[test]
+    fn log_file_finds_the_log_by_id_prefix_and_says_when_there_is_none() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        history_job(&jobs, "h0001", Some("work"), Some("s1"), 1)?;
+        let path = jobs.path("h0001", "log")?;
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        assert!(jobs.log_file("h0001").is_err());
+        fs::write(&path, "line\n")?;
+        assert_eq!(jobs.log_file("h00")?, path);
+        assert!(jobs.log_file("zzzzz").is_err());
         Ok(())
     }
 
