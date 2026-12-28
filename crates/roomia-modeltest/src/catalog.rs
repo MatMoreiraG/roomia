@@ -48,9 +48,9 @@ pub fn problems(edition: &str) -> Vec<Entry> {
             )?))
         },
         |level, seed| {
-            Ok(Box::new(
-                crate::quotation_workbook::QuotationWorkbook::new(level, seed)?,
-            ))
+            Ok(Box::new(crate::quotation_workbook::QuotationWorkbook::new(
+                level, seed,
+            )?))
         },
         |level, seed| {
             Ok(Box::new(crate::shipment_import::ShipmentImport::new(
@@ -73,9 +73,9 @@ pub fn problems(edition: &str) -> Vec<Entry> {
             )?))
         },
         |level, seed| {
-            Ok(Box::new(
-                crate::event_announcement::EventAnnouncement::new(level, seed)?,
-            ))
+            Ok(Box::new(crate::event_announcement::EventAnnouncement::new(
+                level, seed,
+            )?))
         },
         |level, seed| {
             Ok(Box::new(crate::loyalty_audit::LoyaltyAudit::new(

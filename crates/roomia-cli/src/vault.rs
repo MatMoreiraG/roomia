@@ -27,8 +27,7 @@ use roomia_core::{
         lint::LintReport,
         metrics,
         note::NoteType,
-        obsidian,
-        retrieve,
+        obsidian, retrieve,
     },
 };
 

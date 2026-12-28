@@ -626,7 +626,11 @@ fn the_user_edits_and_deletes_their_notes_from_a_terminal() -> Result<()> {
         .arg(command.get_program())
         .args(command.get_args())
         .args(["note", "edit", "user/mine.md"])
-        .envs(command.get_envs().filter_map(|(key, value)| Some((key, value?))));
+        .envs(
+            command
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        );
     let out = terminal::terminal_output(&mut piped)?;
     assert!(out.status.success(), "{out:?}");
     assert_eq!(fs::read_to_string(&note)?, "From a pipe.\n");

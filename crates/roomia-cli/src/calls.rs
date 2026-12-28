@@ -2067,6 +2067,14 @@ fn run_preflight(
             crate::preflight::contract_check(agent, role, roles, task),
         );
     }
+    // A linked CLI configuration the sandbox can't protect, routed calls included.
+    if let Some(first) = attempts.first() {
+        preflight.extend(crate::preflight::linked_config_check(
+            room,
+            first.agent,
+            &first.config,
+        ));
+    }
     // A local call the machine cannot run now (battery, lid, heat) is refused before a job record
     // exists, so it never shows as a failed job. The backlog worker waits for the machine instead.
     // Checked before the preflight refusals: it is the more specific reason.
@@ -2085,10 +2093,9 @@ fn run_preflight(
             None => return Err(error),
         }
     }
-    for check in preflight
-        .iter()
-        .filter(|check| check.refuses() && (checked || check.check == "contract"))
-    {
+    for check in preflight.iter().filter(|check| {
+        check.refuses() && (checked || matches!(check.check, "contract" | "cli_config"))
+    }) {
         let error = anyhow::anyhow!("{}; no job was started", check.detail);
         match dry.as_mut() {
             Some(dry) => dry.refuse(&error),

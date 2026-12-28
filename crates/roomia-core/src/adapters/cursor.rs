@@ -195,6 +195,11 @@ pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
         (".config/cursor", false),
     ] {
         let path = home.join(relative);
+        // `~/.config/cursor` holds only configuration: linked, the sandbox keeps it read-only.
+        if !create && let Some(real) = crate::platform::linked_config_folder(&path)? {
+            dirs.push(real);
+            continue;
+        }
         match fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(
                 metadata.is_dir(),

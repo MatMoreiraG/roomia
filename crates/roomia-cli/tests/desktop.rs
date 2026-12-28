@@ -45,7 +45,9 @@ fn crash_list_and_show_read_the_apps_reports() -> Result<()> {
     fs::create_dir_all(&reports)?;
     fs::write(reports.join("20261201-100000-000-panic.md"), "boom\x1b[2J")?;
     let output = roomia(home, home, &["crash", "list"]).output()?;
-    assert!(String::from_utf8_lossy(&output.stdout).contains("panic  20261201-100000-000-panic.md"));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("panic  20261201-100000-000-panic.md")
+    );
     let output = roomia(home, home, &["crash", "show"]).output()?;
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("boom"), "{text}");
