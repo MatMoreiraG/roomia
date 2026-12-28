@@ -5,12 +5,13 @@
 //! running leader asks first, then ends every process the leaders started (`state::leader`).
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement,
+    AnyElement, App, Context, Entity, Focusable, FontWeight, Global, IntoElement, ParentElement,
     SharedString, Styled, Subscription, Window, deferred, div, prelude::*, px,
 };
 use roomia_core::{
@@ -152,6 +153,9 @@ mod words {
     pub fn start_account(account: &str) -> String {
         t("terminal.start_account", "Start {account}").replace("{account}", account)
     }
+    pub fn account_choice(account: &str) -> String {
+        t("terminal.account_choice", "Account: {account}").replace("{account}", account)
+    }
     pub fn cli_default() -> &'static str {
         t("terminal.cli_default", "CLI default")
     }
@@ -189,6 +193,37 @@ mod words {
     pub fn closing_confirm() -> &'static str {
         t("terminal.closing_confirm", "End them and close")
     }
+}
+
+/// The account picked in the Start panel, by room and CLI. Kept while the app runs.
+#[derive(Default)]
+struct StartAccounts(HashMap<(PathBuf, String), String>);
+
+impl Global for StartAccounts {}
+
+/// The dropdown of a Start row's model list, and of its account list: both are
+/// `TopCard::LeadModel`, told apart by parity.
+fn model_card(row: usize) -> TopCard {
+    TopCard::LeadModel(row * 2)
+}
+
+fn account_card(row: usize) -> TopCard {
+    TopCard::LeadModel(row * 2 + 1)
+}
+
+/// The choices grouped by CLI, in the order each CLI and account first appears.
+fn by_program(choices: &[StartChoice]) -> Vec<Vec<&StartChoice>> {
+    let mut groups: Vec<Vec<&StartChoice>> = Vec::new();
+    for choice in choices {
+        match groups
+            .iter_mut()
+            .find(|group| group[0].program == choice.program)
+        {
+            Some(group) => group.push(choice),
+            None => groups.push(vec![choice]),
+        }
+    }
+    groups
 }
 
 /// A room's leader terminal.
@@ -1095,6 +1130,7 @@ impl RoomiaApp {
                 args: Vec::new(),
             }
             .display();
+            let groups = by_program(choices);
             body = body
                 .child(words::no_leader_running(&self.short(&details.workspace)))
                 .child(
@@ -1110,18 +1146,33 @@ impl RoomiaApp {
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
+                        .flex_col()
+                        .items_start()
                         .gap(px(s.pad_small))
                         .when_some(resume, |row, saved| {
                             row.child(self.resume_last_button(saved, cx))
                         })
-                        .children(choices.iter().enumerate().map(|(ix, choice)| {
+                        .children(groups.into_iter().enumerate().map(|(ix, group)| {
                             let details = details.clone();
-                            let choice = choice.clone();
+                            // The room's leader is the first choice, so it is the default here.
+                            let choice = cx
+                                .try_global::<StartAccounts>()
+                                .and_then(|picked| {
+                                    let key = (details.room.clone(), group[0].program.clone());
+                                    picked.0.get(&key)
+                                })
+                                .and_then(|account| {
+                                    group.iter().find(|choice| choice.account == *account)
+                                })
+                                .unwrap_or(&group[0]);
+                            let choice = (*choice).clone();
+                            let account = (group.len() > 1).then(|| {
+                                self.account_chooser(&details.room, ix, &group, &choice, cx)
+                            });
                             let label: SharedString = if choice.configured {
-                                words::start_room_leader(&choice.account)
+                                words::start_room_leader(&choice.program)
                             } else {
-                                words::start_account(&choice.account)
+                                words::start_account(&choice.program)
                             }
                             .into();
                             let start = button(
@@ -1161,6 +1212,7 @@ impl RoomiaApp {
                                         cx,
                                     )
                                 })))
+                                .children(account)
                                 .children(model)
                                 .children(effort)
                         })),
@@ -1247,6 +1299,66 @@ impl RoomiaApp {
         cx.notify();
     }
 
+    /// The account button of a CLI with more than one account, with its list while open.
+    fn account_chooser(
+        &self,
+        room: &Path,
+        ix: usize,
+        group: &[&StartChoice],
+        current: &StartChoice,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let card = account_card(ix);
+        let toggle = button(
+            theme,
+            gpui::ElementId::NamedInteger("lead-account".into(), ix as u64),
+            SharedString::from(words::account_choice(&current.account)),
+            false,
+        )
+        .child("▾")
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.toggle_dropdown(card, true, window, cx);
+        }));
+        let mut control = div().relative().child(toggle);
+        if self.dropdown.open() == Some(card) {
+            let rows = group.iter().enumerate().map(|(row, choice)| {
+                let selected = choice.account == current.account;
+                let key = (room.to_owned(), choice.program.clone());
+                let account = choice.account.clone();
+                div()
+                    .id(gpui::ElementId::NamedInteger(
+                        "lead-choice".into(),
+                        row as u64,
+                    ))
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny))
+                    .cursor_pointer()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(if selected { c.accent_2 } else { c.text }))
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .child(choice.account.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.default_global::<StartAccounts>()
+                            .0
+                            .insert(key.clone(), account.clone());
+                        this.close_dropdown(cx);
+                        cx.notify();
+                    }))
+            });
+            let list = menu_card(theme, "lead-choice-menu")
+                .right_auto()
+                .min_w_full()
+                .whitespace_nowrap()
+                .children(rows);
+            // Deferred so the list is above the window's click-away backdrop.
+            control = control.child(deferred(list).with_priority(1));
+        }
+        control.into_any_element()
+    }
+
     /// The model (or effort) button next to a Start button, with its list while open.
     fn lead_chooser(
         &self,
@@ -1262,7 +1374,7 @@ impl RoomiaApp {
         let (card, name) = if effort {
             (TopCard::LeadEffort(ix), "lead-effort")
         } else {
-            (TopCard::LeadModel(ix), "lead-model")
+            (model_card(ix), "lead-model")
         };
         let pick = self.lead_pick(room, &choice.account);
         let current = if effort { pick.effort } else { pick.model };

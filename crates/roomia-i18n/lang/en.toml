@@ -1223,6 +1223,7 @@
 "sidebar.settings" = "Settings"
 "sidebar.show" = "Show"
 "sidebar.vault_no_room" = "Open a room to see its notes."
+"terminal.account_choice" = "Account: {account}"
 "terminal.cli_default" = "CLI default"
 "terminal.close" = "Close"
 "terminal.closing_cancel" = "Cancel"

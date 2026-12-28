@@ -417,6 +417,7 @@
 "terminal.no_leader_running" = "Nenhum líder está em execução nesta janela para esta sala. Apenas sessões iniciadas pelo roomia são lembradas. Iniciar executa isto em {workspace}:"
 "terminal.start_room_leader" = "Iniciar {account} (líder da sala)"
 "terminal.start_account" = "Iniciar {account}"
+"terminal.account_choice" = "Conta: {account}"
 "terminal.cli_default" = "Padrão da CLI"
 "terminal.effort_choice" = "Esforço: {effort}"
 "terminal.model_choice" = "Modelo: {model}"
