@@ -243,7 +243,8 @@ fn session_share(
 }
 
 /// The leader tokens of one room. Each total covers whole sessions: `today` (since 00:00 UTC) and
-/// `week` count every token of the sessions last recorded in that window.
+/// `week` count every token of the sessions last recorded in that window. Sessions recorded after
+/// `now` are left out.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct RoomUsage {
     /// The most recently recorded session.
@@ -265,7 +266,7 @@ impl RoomUsage {
     }
 }
 
-/// `None` when no session was recorded for the room.
+/// `None` when no session was recorded for the room up to `now`.
 pub fn room_usage(entries: &[Entry], room_key: &str, now: DateTime<Utc>) -> Option<RoomUsage> {
     let room = entries
         .iter()
@@ -277,6 +278,7 @@ fn totals<'a>(
     room: impl Iterator<Item = &'a Entry> + Clone,
     now: DateTime<Utc>,
 ) -> Option<(RoomUsage, &'a Entry)> {
+    let room = room.filter(|entry| entry.updated_at <= now.timestamp());
     let latest = room.clone().max_by_key(|entry| entry.updated_at)?;
     let today = now.date_naive().and_time(NaiveTime::MIN).and_utc();
     let since = |start: DateTime<Utc>| {
@@ -296,6 +298,20 @@ fn totals<'a>(
     Some((usage, latest))
 }
 
+/// The room's totals, narrowed to one Claude account when `account` is given.
+fn account_totals<'a>(
+    entries: &'a [Entry],
+    room_key: &str,
+    account: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<(RoomUsage, &'a Entry)> {
+    let matching = entries.iter().filter(|entry| {
+        entry.room_key.as_deref() == Some(room_key)
+            && account.is_none_or(|id| entry.adapter == "claude" && entry.account_key == id)
+    });
+    totals(matching, now)
+}
+
 /// Match the latest room session to its own account's history. An estimate already
 /// has the selected account's readings, so it can pass them along with its key.
 pub fn for_room(
@@ -310,11 +326,7 @@ pub fn for_room(
     }
     let entries = load(&file);
     let key = room_key(room);
-    let matching = entries.iter().filter(|entry| {
-        entry.room_key.as_deref() == Some(&key)
-            && account.is_none_or(|(id, _)| entry.adapter == "claude" && entry.account_key == id)
-    });
-    let (mut usage, latest) = totals(matching, now)?;
+    let (mut usage, latest) = account_totals(&entries, &key, account.map(|(id, _)| id), now)?;
     let id = &latest.account_key;
     if let Some((_, samples)) = account {
         usage.session_share = session_share(samples, &latest.session_id, now);
@@ -686,6 +698,56 @@ mod tests {
         });
         assert_eq!(usage, Some((1, 1, 3)));
         assert_eq!(room_usage(&entries, "c", now), None);
+    }
+
+    fn room_entry(session: &str, input: u64, updated_at: i64) -> Entry {
+        Entry {
+            session_id: session.into(),
+            adapter: "claude".into(),
+            account_key: "default".into(),
+            room_key: Some("a".into()),
+            tokens: TokenTotals {
+                input_tokens: input,
+                ..TokenTotals::default()
+            },
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn future_sessions_are_neither_latest_nor_counted() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        let entries = [
+            room_entry("next second", 1, now.timestamp() + 1),
+            room_entry("current", 2, now.timestamp()),
+            room_entry("earlier", 4, (now - TimeDelta::days(2)).timestamp()),
+            room_entry("next week", 8, (now + TimeDelta::days(7)).timestamp()),
+        ];
+        for account in [None, Some("default")] {
+            let found = account_totals(&entries, "a", account, now).map(|(usage, latest)| {
+                (
+                    latest.session_id.as_str(),
+                    usage.session.input_tokens,
+                    usage.session_updated_at,
+                    usage.today.input_tokens,
+                    usage.week.input_tokens,
+                )
+            });
+            assert_eq!(found, Some(("current", 2, now.timestamp(), 2, 6)));
+        }
+    }
+
+    #[test]
+    fn a_room_with_only_future_sessions_has_no_usage() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        let entries = [
+            room_entry("next second", 1, now.timestamp() + 1),
+            room_entry("next week", 2, (now + TimeDelta::days(7)).timestamp()),
+        ];
+        for account in [None, Some("default")] {
+            assert!(account_totals(&entries, "a", account, now).is_none());
+        }
+        assert_eq!(room_usage(&entries, "a", now), None);
     }
 
     #[test]
