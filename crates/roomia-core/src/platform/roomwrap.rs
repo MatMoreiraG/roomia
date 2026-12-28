@@ -485,7 +485,7 @@ pub(crate) fn test_sandbox_args(checkout: &Path, home: HomeMounts<'_>) -> Result
     valid_mount(checkout)?;
     let mut mounts = Mounts::new();
     mounts.flag("--unshare-net");
-    let (base, _) = mount_home(&mut mounts, &home)?;
+    let (base, own_home) = mount_home(&mut mounts, &home)?;
     if home.mode == SandboxHome::Private {
         ensure!(
             !base.starts_with(checkout),
@@ -493,12 +493,30 @@ pub(crate) fn test_sandbox_args(checkout: &Path, home: HomeMounts<'_>) -> Result
         );
     }
     mounts.bind("--bind", checkout);
-    if home.mode == SandboxHome::HideSecrets {
+    if home.mode != SandboxHome::Real {
         for path in hidden_paths(&home, &[checkout], &[], None)? {
-            mounts.hide(&path);
+            if needs_mask(&base, own_home.as_deref(), &mounts, &path) {
+                mounts.hide(&path);
+            }
         }
     }
     Ok(mounts)
+}
+
+/// Whether the sandbox has to hide `path`, one of [`hidden_paths`]. A private home leaves the
+/// real one, `base`, unbound, so inside it only what a bind shows again, whole or in part, needs
+/// a rule; a rule for the rest would break the private home's own promise of an empty home.
+fn needs_mask(base: &Path, own_home: Option<&Path>, mounts: &Mounts, path: &Path) -> bool {
+    own_home.is_none_or(|own| {
+        !path.starts_with(base)
+            || program_folders::mount_rules(mounts.options())
+                .iter()
+                .any(|(rule, target)| {
+                    *rule != "hidden"
+                        && target != own
+                        && (path.starts_with(target) || target.starts_with(path))
+                })
+    })
 }
 
 /// The same rules as the Linux role sandbox (`linux::sandbox_command`), as roomwrap options.
@@ -606,13 +624,15 @@ pub(crate) fn sandbox_args(
         }
     }
 
-    let hidden = if home.mode == SandboxHome::HideSecrets {
+    let hidden = if home.mode != SandboxHome::Real {
         hidden_paths(&home, &[room, workspace], writable_dirs, policy.cli)?
     } else {
         BTreeSet::new()
     };
     for path in &hidden {
-        mounts.hide(path);
+        if needs_mask(&base, own_home.as_deref(), &mounts, path) {
+            mounts.hide(path);
+        }
     }
 
     for dir in writable_dirs {

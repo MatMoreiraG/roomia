@@ -547,7 +547,7 @@ pub(super) fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Res
     valid_mount(checkout)?;
     let mut wrapper = sandbox_root(false, false, BuildScratch::Disk);
     wrapper.arg("--unshare-net");
-    if home.mode == SandboxHome::Private {
+    let private = if home.mode == SandboxHome::Private {
         let home = roomia_platform::fs::canonicalize(home.home)?;
         valid_mount(&home)?;
         ensure!(
@@ -557,14 +557,35 @@ pub(super) fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Res
         wrapper
             .args(["--perms", "0700", "--tmpfs"])
             .arg(&home)
-            .env("HOME", home);
-    }
+            .env("HOME", &home);
+        Some(home)
+    } else {
+        None
+    };
     wrapper.arg("--bind").arg(checkout).arg(checkout);
     mount_test_fixture_cache(&mut wrapper, &home, &[checkout]);
-    if home.mode == SandboxHome::HideSecrets {
-        mount_hidden(&mut wrapper, &hidden_paths(home, &[checkout], &[], None)?);
+    if home.mode != SandboxHome::Real {
+        let hidden = hidden_paths(home, &[checkout], &[], None)?;
+        let masks: Vec<_> = hidden
+            .iter()
+            .filter(|(path, _)| needs_mask(private.as_deref(), &wrapper, path))
+            .collect();
+        mount_hidden(&mut wrapper, masks);
     }
     Ok(wrapper)
+}
+
+/// Whether the role or test sandbox has to mount `mask`. The empty private HOME already hides
+/// what is in it, and a mount there would recreate the host path, so there only a mask that a
+/// bind shows again, whole or in part, is needed.
+fn needs_mask(private: Option<&Path>, mounts: &Command, mask: &Path) -> bool {
+    private.is_none_or(|home| {
+        !mask.starts_with(home)
+            || git_config::shows(mounts.get_args(), mask)
+            || program_folders::mount_rules(mounts.get_args())
+                .iter()
+                .any(|(rule, target)| *rule != "hidden" && target.starts_with(mask))
+    })
 }
 
 fn wrap_test(mounts: &Command, cmd: Command) -> Command {
@@ -720,21 +741,22 @@ pub(crate) fn sandbox_command(
     // `EditScope::Deliverables` `delivery_dirs`) and `--ro-bind` mounts would re-expose earlier
     // masks beneath them, so masks that do not contain a `writable_dir` are emitted last.
     let mut hidden = std::collections::BTreeMap::new();
-    let canonical_writable: Vec<_> = if home.mode == SandboxHome::HideSecrets {
+    let canonical_writable: Vec<_> = if home.mode != SandboxHome::Real {
         writable_dirs.iter().map(canonical_or_self).collect()
     } else {
         Vec::new()
     };
     let contains_writable =
         |mask: &Path| canonical_writable.iter().any(|dir| dir.starts_with(mask));
-    if home.mode == SandboxHome::HideSecrets {
+    if home.mode != SandboxHome::Real {
         hidden = hidden_paths(home, &[room, workspace], writable_dirs, policy.cli)?;
-        mount_hidden(
-            &mut wrapper,
-            hidden
-                .iter()
-                .filter(|(path, _)| contains_writable(path.as_path())),
-        );
+        let masks: Vec<_> = hidden
+            .iter()
+            .filter(|(path, _)| {
+                contains_writable(path) && needs_mask(private.as_deref(), &wrapper, path)
+            })
+            .collect();
+        mount_hidden(&mut wrapper, masks);
     }
     for dir in writable_dirs {
         valid_mount(dir)?;
@@ -817,12 +839,13 @@ pub(crate) fn sandbox_command(
         .arg("--ro-bind")
         .arg(policy.routing)
         .arg(policy.routing);
-    mount_hidden(
-        &mut wrapper,
-        hidden
-            .iter()
-            .filter(|(path, _)| !contains_writable(path.as_path())),
-    );
+    let masks: Vec<_> = hidden
+        .iter()
+        .filter(|(path, _)| {
+            !contains_writable(path) && needs_mask(private.as_deref(), &wrapper, path)
+        })
+        .collect();
+    mount_hidden(&mut wrapper, masks);
     wrapper.arg("--chdir").arg(workspace).env("PWD", workspace);
     Ok(wrapper)
 }
