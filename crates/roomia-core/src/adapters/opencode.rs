@@ -25,6 +25,7 @@ use crate::{
         record_provider_outcome, refusal_reason,
     },
     room::Room,
+    wake_opencode,
 };
 
 #[path = "../quota/opencode_class.rs"]
@@ -638,10 +639,11 @@ fn refresh_picker(config: &Config) -> Models {
     models::update_cache(&catalog_path(config), |cache: &mut Models| {
         let now = Utc::now();
         let mut costs = None;
-        let mut changed = cache.picker.refresh(now, || {
+        let mut changed = cache.picker.refresh_result(now, || {
             let api = fetch_api(config)?;
             costs = api.costs;
             api.picker
+                .ok_or_else(|| "the answer had no picker data".to_owned())
         });
         // The same answer carries the prices, so the model list need not ask for them again.
         if let Some(costs) = costs {
@@ -665,11 +667,45 @@ struct Costs {
     zero_cost: Vec<String>,
 }
 
-fn fetch_api(config: &Config) -> Option<ApiData> {
+/// Asks a private server for the models. It answers an empty list until its plugins have loaded,
+/// and `opencode api` doesn't wait for that, so this asks until two answers in a row are the
+/// same. `opencode api` against the managed service also fails when that service's port is taken;
+/// `serve --port 0` picks a free one.
+fn fetch_api(config: &Config) -> Result<ApiData, String> {
+    let password = wake_opencode::new_password();
     let mut cmd = models::catalog_command("opencode", config);
     cmd.current_dir(std::env::temp_dir());
-    cmd.args(["api", "GET", "/api/model"]);
-    models::capture_catalog(cmd, parse_api, CATALOG_TIMEOUT)
+    cmd.args(["serve", "--port", "0"])
+        .env(wake_opencode::PASSWORD_ENV, &password);
+    let deadline = Instant::now() + CATALOG_TIMEOUT;
+    let mut data = None;
+    let mut listening = false;
+    let served = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
+        let line = String::from_utf8_lossy(line);
+        let Some((_, endpoint)) = line.split_once("listening on ") else {
+            return Ok(());
+        };
+        listening = true;
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            if let Some(answer) = wake_opencode::get(endpoint.trim(), &password, "/api/model") {
+                data = parse_api(&answer).filter(|_| answer == last);
+                if data.is_some() {
+                    break;
+                }
+                last = answer;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        bail!("model list read")
+    });
+    if let Some(data) = data {
+        return Ok(data);
+    }
+    if !listening && let Err(error) = served {
+        return Err(format!("{error:#}"));
+    }
+    Err("opencode serve did not answer /api/model".to_owned())
 }
 
 fn parse_api(text: &str) -> Option<ApiData> {
@@ -806,7 +842,7 @@ fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option
         // The running service knows every model's price. Older OpenCode versions print them with
         // `models --verbose`, and one without that flag exits with an error, so fall back to the
         // plain list: the providers still show, only the costs are unknown.
-        if let Some(api) = fetch_api(config)
+        if let Ok(api) = fetch_api(config)
             && let Some(costs) = api.costs
         {
             let now = Utc::now();
