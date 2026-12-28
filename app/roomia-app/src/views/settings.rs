@@ -3967,13 +3967,7 @@ impl SettingsWindow {
                         None => TomlFile::load(&path)
                             .map_err(|error| SaveError::Invalid(format!("{error:#}"))),
                     };
-                    // hardware.toml parses leniently; the check only refuses text that is not
-                    // TOML at all.
-                    let check = |text: &str| {
-                        toml::from_str::<toml::Table>(text)
-                            .map(|_| ())
-                            .map_err(|error| error.to_string())
-                    };
+                    let check = roomia_core::settings::check_hardware_text;
                     Saved::Performance(file.and_then(|mut file| {
                         let change = match change {
                             Change::Reset => settings_view::reset_change(

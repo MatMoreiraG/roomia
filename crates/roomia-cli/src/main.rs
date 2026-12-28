@@ -1,7 +1,5 @@
-#[cfg(test)]
-use std::fs;
 use std::{
-    env,
+    env, fs,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
     time::Duration,
@@ -172,6 +170,16 @@ enum Action {
     Settings {
         #[command(subcommand)]
         action: SettingsAction,
+    },
+    /// List, show and choose the Roomia app's theme files.
+    Theme {
+        #[command(subcommand)]
+        action: ThemeAction,
+    },
+    /// Show and set the Roomia app's hardware.toml.
+    Hardware {
+        #[command(subcommand)]
+        action: HardwareAction,
     },
     /// Answer the install questions (everything pre-selected) to write your default profile.
     Setup {
@@ -493,16 +501,17 @@ enum Action {
         )]
         timeout: Option<Duration>,
     },
-    /// Inspect a job, cancel it, wait for its result, or free the chair its result shows in.
+    /// Inspect a job, cancel it, wait for its result, print its log, or free the chair its
+    /// result shows in.
     Job {
-        /// Job id, or `cancel`, `wait` or `dismiss`.
-        #[arg(value_name = "CHAIR|ID|cancel|wait|dismiss")]
+        /// Job id, or `cancel`, `wait`, `log` or `dismiss`.
+        #[arg(value_name = "CHAIR|ID|cancel|wait|log|dismiss")]
         id: String,
-        /// Id of the job to cancel, wait for or dismiss. `dismiss` frees the chair a finished
-        /// job still shows in; an unread result stays unread for the leader.
+        /// Id of the job to cancel, wait for, print the log of or dismiss. `dismiss` frees the
+        /// chair a finished job still shows in; an unread result stays unread for the leader.
         #[arg(
             value_name = "CHAIR|ID",
-            required_if_eq_any([("id", "wait"), ("id", "dismiss")])
+            required_if_eq_any([("id", "wait"), ("id", "log"), ("id", "dismiss")])
         )]
         target: Option<String>,
         /// With `cancel`, instead of an id: cancel every running, waiting and queued job of this
@@ -732,6 +741,32 @@ enum SettingsAction {
     },
     /// Remove a settings.json key so its default applies. Only the user, from their own terminal.
     Unset { key: String },
+}
+
+#[derive(Subcommand)]
+enum ThemeAction {
+    /// List the default theme and the files in the themes folder; * marks the one in use.
+    List,
+    /// Print the theme in use: its name, file and contents.
+    Show,
+    /// Use a theme from `roomia theme list` (`default` is theme.toml). Only the user, from their
+    /// own terminal.
+    Set { name: String },
+}
+
+#[derive(Subcommand)]
+enum HardwareAction {
+    /// Print each hardware.toml setting as the file has it, or its default.
+    Show,
+    /// Set a hardware.toml key, with the checks of the app's Settings window. Only the user, from
+    /// their own terminal.
+    Set {
+        /// A key `roomia hardware show` prints.
+        key: String,
+        /// true or false, a number or a word, as the key takes.
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2370,6 +2405,8 @@ fn run(
         } => statusline_command(standalone, no_color, room_path, explicit_room)?,
         Action::Profile { action } => profile_command(action, &cwd, room_path)?,
         Action::Settings { action } => settings_command(action)?,
+        Action::Theme { action } => theme_command(action)?,
+        Action::Hardware { action } => hardware_command(action)?,
         Action::Setup {
             name,
             yes,
@@ -3731,7 +3768,7 @@ fn job_command(
     let jobs = Jobs::new(&room);
     if recover {
         anyhow::ensure!(
-            !matches!(id.as_str(), "cancel" | "wait" | "dismiss"),
+            !matches!(id.as_str(), "cancel" | "wait" | "log" | "dismiss"),
             "--recover takes a job id: roomia job ID --recover"
         );
         let id = jobs.resolve_job_id(&id)?;
@@ -3757,6 +3794,13 @@ fn job_command(
                     .context("missing job id to cancel (or pass --all)")?
             )?
         ),
+        "log" => {
+            let selector = target.as_deref().context("missing job id to print")?;
+            let path = jobs.log_file(selector)?;
+            let mut log = fs::File::open(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            io::copy(&mut log, &mut io::stdout().lock())?;
+        }
         "dismiss" => {
             human_command()?;
             let id = target.as_deref().context("missing job id to dismiss")?;
@@ -4229,6 +4273,102 @@ fn settings_command(action: SettingsAction) -> Result<()> {
         SettingsAction::Unset { key } => {
             user_command()?;
             SettingsFile::load_default()?.unset_key(&key)?;
+        }
+    }
+    Ok(())
+}
+
+/// `theme.toml` in the roomia config folder, the default theme; other themes are in `themes/`
+/// beside it.
+fn default_theme_path() -> Result<PathBuf> {
+    Ok(roomia_core::settings::path()
+        .context("no config folder: HOME is not set")?
+        .with_file_name(roomia_core::settings::THEME_FILE))
+}
+
+fn theme_command(action: ThemeAction) -> Result<()> {
+    use roomia_core::settings::{THEME_FILE_KEY, file_label, theme_files};
+
+    let default = default_theme_path()?;
+    let files = theme_files(&default);
+    match action {
+        ThemeAction::List => {
+            let chosen = SettingsFile::load_default()?.get_text(THEME_FILE_KEY)?;
+            let mark = |selected: bool| if selected { "*" } else { " " };
+            println!("{} default", mark(chosen.is_empty()));
+            for name in &files {
+                println!("{} {}", mark(*name == chosen), file_label(name));
+            }
+        }
+        ThemeAction::Show => {
+            let chosen = SettingsFile::load_default()?.get_text(THEME_FILE_KEY)?;
+            let (label, path) = if chosen.is_empty() {
+                ("default", default)
+            } else {
+                (
+                    file_label(&chosen),
+                    default.with_file_name("themes").join(&chosen),
+                )
+            };
+            println!("theme: {label}");
+            println!("file: {}", path.display());
+            match fs::read_to_string(&path) {
+                Ok(text) => print!("\n{text}"),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    println!("The file does not exist.");
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {}", path.display()));
+                }
+            }
+        }
+        ThemeAction::Set { name } => {
+            user_command()?;
+            let mut settings = SettingsFile::load_default()?;
+            if name == "default" {
+                settings.unset_key(THEME_FILE_KEY)?;
+            } else {
+                let file = files
+                    .iter()
+                    .find(|file| **file == name || file_label(file) == name)
+                    .with_context(|| {
+                        format!("no theme {name}; `roomia theme list` shows them")
+                    })?;
+                settings.set_text(THEME_FILE_KEY, file)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hardware_command(action: HardwareAction) -> Result<()> {
+    use roomia_core::settings::{
+        HARDWARE_FILE, PERFORMANCE, TomlFile, check_hardware_text, hardware_value,
+    };
+
+    let path = roomia_core::settings::path()
+        .context("no config folder: HOME is not set")?
+        .with_file_name(HARDWARE_FILE);
+    match action {
+        HardwareAction::Show => {
+            let file = TomlFile::load(&path)?;
+            println!("file: {}", path.display());
+            for row in PERFORMANCE {
+                match file.get(row.key).and_then(|item| item.as_value()) {
+                    Some(value) => {
+                        let value = value
+                            .as_str()
+                            .map_or_else(|| value.to_string().trim().to_owned(), str::to_owned);
+                        println!("{} = {value}", row.key);
+                    }
+                    None => println!("{} (not set; default: {})", row.key, row.default),
+                }
+            }
+        }
+        HardwareAction::Set { key, value } => {
+            user_command()?;
+            let value = hardware_value(&key, &value).map_err(anyhow::Error::msg)?;
+            TomlFile::load(&path)?.set(&key, value, check_hardware_text)?;
         }
     }
     Ok(())
