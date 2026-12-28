@@ -5048,6 +5048,8 @@ name=${name##*\\}
 if cwd=$(pwd -W 2>/dev/null); then cwd=$(printf '%s' "$cwd" | /usr/bin/tr / '\\'); else cwd=$PWD; fi
 printf '%s' "$cwd" > "$CODEX_HOME/cwd"
 if [ "$3" = read-only ]; then
+    # A failed check is silent; the trace on stderr names it.
+    set -x
     test "$cwd/.roomia" = "$ROOMIA_JOB_ROOM"
     test "$GIT_OPTIONAL_LOCKS" = 0
     test "$GIT_CONFIG_GLOBAL" = /dev/null
@@ -5161,7 +5163,9 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     }
 
     fn command(&self) -> Command {
-        cli(&self.room, self.root.path())
+        let mut command = cli(&self.room, self.root.path());
+        command.env("ROOMIA_TEST_REVIEW_STDERR", "1");
+        command
     }
 
     /// Removes the fixture's `worktrees` key, so the room uses the default.
