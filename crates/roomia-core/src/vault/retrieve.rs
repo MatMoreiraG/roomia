@@ -1502,7 +1502,8 @@ mod tests {
             .expect("log");
         assert_eq!(
             format_log(&rows),
-            "- 2026-12-03 10:00 codex failed [[Job a3 (2026-12-03)]]: tried.\n"
+            "- 2026-12-03 10:00 codex failed [[Job a3 (2026-12-03)]]: \
+             Error: cargo test failed: 2 tests. tried.\n"
         );
     }
 }
