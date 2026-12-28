@@ -5,6 +5,7 @@ pub mod card_settlement;
 pub mod catalog;
 mod collect;
 pub mod event_announcement;
+pub mod label_printer;
 pub mod loyalty_audit;
 pub mod office_archive;
 pub mod payable_mailbox;
