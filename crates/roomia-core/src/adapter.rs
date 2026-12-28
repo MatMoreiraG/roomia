@@ -5671,7 +5671,23 @@ mod tests {
             },
         )?;
         assert_eq!(first.text, reply);
-        assert_eq!(fs::read_to_string(project.join("lock.rs"))?, CLAIMED);
+        // A synchronous call declares no paths, so its edit waits for leader review.
+        let pending = only_job(&room)?;
+        let id = pending["id"].as_str().context("job id")?;
+        let review = Jobs::new(&room).review_diff(&room, id)?;
+        assert!(
+            review["diff"]
+                .as_str()
+                .is_some_and(|diff| diff.contains("hold_lock"))
+        );
+        assert!(vault.claims()?.claims.is_empty());
+        let receipt = review["receipt"].as_str().context("review receipt")?;
+        let approved = merge_queue::approve_review(&room, id, receipt, "Checked hold_lock")?;
+        assert_eq!(
+            fs::read_to_string(project.join("lock.rs"))?,
+            CLAIMED,
+            "{approved}"
+        );
         let job = only_job(&room)?;
         assert!(
             job["warnings"]
