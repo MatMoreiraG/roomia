@@ -159,6 +159,9 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   (by finish time) whose record names that chair, until another job takes the chair; otherwise it
   is free. Reading or dismissing a result does not free it here. Core adds those results as
   `RoomView::chair_results` (left out of the JSON output), next to its visible jobs.
+- The card shows only chair occupants (this room's chairs, and busy chairs of other open rooms).
+  A job without a chair that is testing or blocked has no tile: see the Merge queue card and the
+  Jobs tab. A chair's own job keeps its state, including testing and waiting for leader review.
 - Occupied tiles show the agent (the chair number is the tile's place; free tiles say
   `chair N`), state, elapsed time, and available model, effort and role. The third line shows the first non-empty line of the job task and its working folder.
   The read-only snapshot looks for the job's checkout and uses the room workspace when there is
