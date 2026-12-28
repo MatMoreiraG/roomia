@@ -23,6 +23,7 @@ use roomia_core::{
     registry::RoomPaths,
     roles,
     room::Room,
+    room_data,
     route::{Decision, Settings, Tier, register_instance, unlink_instance},
     settings::{ApprovalTimeout, Approvals, SettingsFile},
     trust,
@@ -617,6 +618,33 @@ enum Action {
     },
 }
 
+// What `roomia rooms delete` removes. Not a doc comment, as on `BriefArgs`.
+#[derive(clap::Args)]
+struct DeleteArgs {
+    /// Only remove the room from the list, at once; its folder and all its data stay.
+    #[arg(long, conflicts_with_all = ["list_entry", "settings", "sessions", "jobs", "vault"])]
+    forget_only: bool,
+    /// Remove the room's entry in the rooms list.
+    #[arg(long)]
+    list_entry: bool,
+    /// Reset room settings: room.toml (all but where the project is), routing.toml, the
+    /// profile difference and log, the trust record and the usage history.
+    #[arg(long)]
+    settings: bool,
+    /// Delete the saved leader sessions and leader history.
+    #[arg(long)]
+    sessions: bool,
+    /// Delete job records, logs and kept job checkouts.
+    #[arg(long)]
+    jobs: bool,
+    /// Delete vault notes, memory graph, minutes and deliverables.
+    #[arg(long)]
+    vault: bool,
+    /// Remove the chosen parts. Without it they are only printed.
+    #[arg(long)]
+    yes: bool,
+}
+
 #[derive(Subcommand)]
 enum RoomsAction {
     /// Rename this room's project folder in place. Jobs, retained checkouts, the merge queue,
@@ -643,15 +671,15 @@ enum RoomsAction {
         /// The room folder, or the project folder that holds it.
         dir: PathBuf,
     },
-    /// Remove the room in DIR from the rooms list (needs --forget-only). Refused while a leader
-    /// of the room runs or a job of it runs, waits or is queued. Deleting room data is only in
-    /// the Roomia app.
+    /// Remove the room in DIR from the rooms list, or delete its data. Each part has its own
+    /// flag, as each has a checkbox in the app's Delete dialog. Without --yes it prints what
+    /// would be removed and changes nothing; --forget-only needs no --yes. Refused while a leader
+    /// of the room runs or a job of it runs, waits or is queued. The project's files stay.
     Delete {
         /// The room folder, or the project folder that holds it.
         dir: PathBuf,
-        /// Only remove the room from the list; its folder and all its data stay.
-        #[arg(long)]
-        forget_only: bool,
+        #[command(flatten)]
+        parts: DeleteArgs,
     },
     /// Preview which registry entries have missing folders.
     Prune {
@@ -2276,9 +2304,9 @@ fn run(
             ..
         } => rooms_add(&dir)?,
         Action::Rooms {
-            action: Some(RoomsAction::Delete { dir, forget_only }),
+            action: Some(RoomsAction::Delete { dir, parts }),
             ..
-        } => rooms_delete(&dir, forget_only)?,
+        } => rooms_delete(&dir, &parts)?,
         Action::Rooms {
             action: Some(RoomsAction::Prune { confirm }),
             ..
@@ -2855,26 +2883,169 @@ fn rooms_add(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `roomia rooms delete DIR --forget-only`: the app's Delete dialog with only "Remove from the
-/// list" ticked, refused for the same reasons.
-fn rooms_delete(dir: &Path, forget_only: bool) -> Result<()> {
+/// `roomia rooms delete DIR`: the app's Delete dialog, one flag per checkbox, refused for the
+/// same reasons. --forget-only removes the list entry at once. The other parts are all checked
+/// first, and removed only with --yes. The path checks are core's `room_data`.
+fn rooms_delete(dir: &Path, parts: &DeleteArgs) -> Result<()> {
     human_command()?;
-    // The app's path checks for removing data are not in roomia-core, so the CLI removes none.
+    // The app's order: data first and the list entry last, so a failure leaves the room listed.
+    let chosen: Vec<RoomPart> = [
+        (parts.sessions, RoomPart::Sessions),
+        (parts.jobs, RoomPart::Jobs),
+        (parts.vault, RoomPart::Vault),
+        (parts.settings, RoomPart::Settings),
+        (parts.list_entry, RoomPart::ListEntry),
+    ]
+    .into_iter()
+    .filter_map(|(picked, part)| picked.then_some(part))
+    .collect();
     anyhow::ensure!(
-        forget_only,
-        "the CLI cannot delete room data; use Delete in the Roomia app, or pass --forget-only to \
-         only remove the room from the list"
+        parts.forget_only || !chosen.is_empty(),
+        "nothing chosen: pass --forget-only to only remove the room from the list, or name each \
+         part to remove with --list-entry, --settings, --sessions, --jobs or --vault"
     );
     let room = room_in(dir)?;
     ensure_room_idle(&room)?;
     ensure_room_not_moved(&room)?;
     let path = room.path().display();
-    if roomia_core::registry::forget_room(&room)? {
-        println!("Removed {path} from the rooms list; its folder and data stay");
-    } else {
-        println!("{path} was not in the rooms list");
+    if parts.forget_only {
+        if roomia_core::registry::forget_room(&room)? {
+            println!("Removed {path} from the rooms list; its folder and data stay");
+        } else {
+            println!("{path} was not in the rooms list");
+        }
+        return Ok(());
+    }
+    let project = room_data::project_of(&room).map_err(anyhow::Error::msg)?;
+    // Every chosen part passes its checks before any is removed.
+    let mut planned = Vec::new();
+    for part in &chosen {
+        planned.extend(part.plan(&room, &project)?);
+    }
+    if !parts.yes {
+        println!("Would remove from the room {path}:");
+        for line in planned {
+            println!("  {line}");
+        }
+        println!("Nothing was changed. Run again with --yes to remove it.");
+        return Ok(());
+    }
+    for part in chosen {
+        println!("{}", part.remove(&room, &project)?);
     }
     Ok(())
+}
+
+/// One part of a room that `roomia rooms delete` can remove.
+#[derive(Clone, Copy)]
+enum RoomPart {
+    Sessions,
+    Jobs,
+    Vault,
+    Settings,
+    ListEntry,
+}
+
+impl RoomPart {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Sessions => "--sessions",
+            Self::Jobs => "--jobs",
+            Self::Vault => "--vault",
+            Self::Settings => "--settings",
+            Self::ListEntry => "--list-entry",
+        }
+    }
+
+    /// What removing this part takes away, one line each, after its checks. Changes nothing in
+    /// the room or the project.
+    fn plan(self, room: &Room, project: &Path) -> Result<Vec<String>> {
+        use roomia_core::leaders;
+
+        let flag = self.flag();
+        let lines = match self {
+            Self::Sessions => {
+                let id = room.id()?.map(|id| id.to_string());
+                let saved = leaders::sessions_for_located(
+                    &leaders::directory()?,
+                    room.path(),
+                    id.as_deref(),
+                    &RoomPaths::read(),
+                );
+                let line = format!("saved leader sessions ({}) and history", saved.len());
+                vec![line]
+            }
+            Self::Jobs => entry_lines(room_data::jobs_targets(room, project))?,
+            Self::Vault => entry_lines(room_data::vault_targets(room, project))?,
+            Self::Settings => {
+                let mut lines = entry_lines(room_data::settings_targets(room, project))?;
+                for line in &mut lines {
+                    if line.ends_with("room.toml") {
+                        line.push_str(" (all but where the project is)");
+                    }
+                }
+                if trust::entries()?.contains(project) {
+                    lines.push(format!("the trust record of {}", project.display()));
+                }
+                lines
+            }
+            Self::ListEntry => vec!["the room's entry in the rooms list".to_owned()],
+        };
+        if lines.is_empty() {
+            return Ok(vec![format!("{flag}: nothing to remove")]);
+        }
+        Ok(lines
+            .into_iter()
+            .map(|line| format!("{flag}: {line}"))
+            .collect())
+    }
+
+    /// Removes this part and says what went.
+    fn remove(self, room: &Room, project: &Path) -> Result<String> {
+        use roomia_core::leaders;
+
+        Ok(match self {
+            Self::Sessions => {
+                let dir = leaders::directory()?;
+                let removed = leaders::forget_history_located(&dir, room, &RoomPaths::read())?;
+                format!("{removed} saved leader session(s) removed")
+            }
+            Self::Jobs => {
+                let removed = room_data::remove_jobs(room, project).map_err(anyhow::Error::msg)?;
+                format!("Job records removed; {removed} kept checkout(s) removed")
+            }
+            Self::Vault => {
+                room_data::remove_vault(room, project).map_err(anyhow::Error::msg)?;
+                "Vault notes, memory graph, minutes and deliverables removed".to_owned()
+            }
+            Self::Settings => {
+                room_data::reset_settings(room, project).map_err(anyhow::Error::msg)?;
+                "Settings reset; trust record and usage history removed".to_owned()
+            }
+            Self::ListEntry => {
+                if roomia_core::registry::forget_room(room)? {
+                    "Removed from the rooms list".to_owned()
+                } else {
+                    "It was not in the rooms list".to_owned()
+                }
+            }
+        })
+    }
+}
+
+/// The paths a `room_data` check found, for printing. A link says that only it goes.
+fn entry_lines(targets: Result<Vec<PathBuf>, String>) -> Result<Vec<String>> {
+    Ok(targets
+        .map_err(anyhow::Error::msg)?
+        .into_iter()
+        .map(|target| {
+            if target.is_symlink() {
+                format!("{} (a link; what it points to stays)", target.display())
+            } else {
+                target.display().to_string()
+            }
+        })
+        .collect())
 }
 
 /// Refuses while a leader of the room runs, or one of its jobs runs, waits or is queued.

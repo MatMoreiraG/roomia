@@ -341,6 +341,7 @@ fn scan_app() -> (BTreeMap<String, String>, Vec<String>) {
     let mut files = Vec::new();
     collect_rs_files(&app_src_dir(), &mut files);
     files.push(manifest_dir().join("../roomia-core/src/leader_usage.rs"));
+    files.push(manifest_dir().join("../roomia-core/src/room_data.rs"));
     files.sort();
 
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
