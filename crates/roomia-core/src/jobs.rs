@@ -53,7 +53,7 @@ use crate::{
     },
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
-    view::{JobView, Options},
+    view::{JobView, Options, PromptPartView},
     worker_folders::WorkerCall,
     workspace::{Parent, SavedStart, SavedWork},
 };
@@ -5706,6 +5706,9 @@ impl Jobs {
             file_wait: job.file_wait,
             parents: job.parents,
             conversation: job.conversation,
+            prompt_parts: job
+                .prompt_parts
+                .map(|parts| parts.into_iter().map(PromptPartView::from).collect()),
             shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
                 .quota_attempts

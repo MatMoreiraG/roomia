@@ -1234,6 +1234,11 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
     path the task or `paths` names or by an item the task names (plain words need backticks).
     Named item first, then file, file name, folder, newest, id; at most 480 tokens
     (`contract::prompt_tokens`), header included; empty when nothing matches. No wiki, no model.
+  - Gate C replay (`tests/claims_replay.rs`): quotes claims at first-parent ages and checks them
+    later, judged by `git diff`/`git blame`; fails over 1% wrong or under 100 `Current` verdicts.
+    `ROOMIA_CLAIMS_REPLAY_REPO=DIR` replays DIR's history instead (read-only `clone --shared`,
+    HEAD as tip, broad sampling of every built-in language plus prose files); a named source that
+    cannot be replayed or quotes nothing fails instead of skipping. The report names its source.
 - **`roomia vault notes PATH`**: PATH is relative to the current folder when that is inside the
   workspace, else to the workspace; an absolute path must be inside it; `.` lists every anchored
   note. A note matches when an anchor is PATH, sits under it, or is a folder covering it. Left

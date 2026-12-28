@@ -930,15 +930,7 @@ pub fn quota_line(attempt: &QuotaAttemptView) -> String {
 
 /// One part of the prompt a job was sent, as its record keeps it (Memory 3.6): which
 /// section it was and who wrote it. The text itself is never stored, so none is shown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PromptPart {
-    /// The section's name in the record, such as `brief_goal`.
-    pub name: String,
-    /// Who wrote it: `caller`, `room`, `roomia`, `job` or `vault`.
-    pub author: String,
-    /// Bytes of prompt text the part covers.
-    pub bytes: u64,
-}
+pub use roomia_core::view::PromptPartView as PromptPart;
 
 /// The label of one prompt part; a name roomia does not know is shown as written.
 pub fn prompt_part_label(name: &str) -> String {
@@ -1313,6 +1305,7 @@ mod tests {
             file_wait: None,
             parents: Vec::new(),
             conversation: None,
+            prompt_parts: None,
         }
     }
 
