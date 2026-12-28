@@ -187,15 +187,20 @@ pub struct SessionShare {
 }
 
 impl SessionShare {
-    pub fn summary(self) -> String {
+    /// Only the windows with an observed rise; `None` when there is none.
+    pub fn summary(self) -> Option<String> {
         use roomia_i18n::t;
-        let percent = |value: Option<f32>| match value {
-            Some(value) => format!("{value:.1}%"),
-            None => t("leader_usage.unknown", "unknown").to_owned(),
-        };
-        t("leader_usage.windows", "5 h {five_hour} · weekly {weekly}")
-            .replace("{five_hour}", &percent(self.five_hour))
-            .replace("{weekly}", &percent(self.weekly))
+        let part = |text: &str, value: f32| text.replace("{share}", &format!("{value:.1}%"));
+        let parts: Vec<_> = [
+            self.five_hour
+                .map(|value| part(t("leader_usage.five_hour", "5 h {share}"), value)),
+            self.weekly
+                .map(|value| part(t("leader_usage.weekly", "weekly {share}"), value)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 }
 
@@ -257,12 +262,17 @@ pub struct RoomUsage {
 
 impl RoomUsage {
     pub fn session_summary(self) -> String {
-        roomia_i18n::t(
-            "leader_usage.session",
-            "Leader session {tokens} · observed quota use {windows}",
-        )
-        .replace("{tokens}", &self.session.summary())
-        .replace("{windows}", &self.session_share.summary())
+        use roomia_i18n::t;
+        let mut text = t("leader_usage.session", "Leader session {tokens}")
+            .replace("{tokens}", &self.session.summary());
+        if let Some(windows) = self.session_share.summary() {
+            text.push_str(" · ");
+            text.push_str(
+                &t("leader_usage.observed", "observed quota use {windows}")
+                    .replace("{windows}", &windows),
+            );
+        }
+        text
     }
 }
 
@@ -666,6 +676,24 @@ mod tests {
         samples[2].resets_at = samples[1].resets_at;
         samples[1].leader = None;
         assert_eq!(session_share(&samples, "one", now).five_hour, None);
+    }
+
+    #[test]
+    fn unreadable_shares_are_not_shown() {
+        assert_eq!(SessionShare::default().summary(), None);
+        let weekly = SessionShare {
+            five_hour: None,
+            weekly: Some(1.0),
+        };
+        assert_eq!(weekly.summary().as_deref(), Some("weekly 1.0%"));
+        let usage = RoomUsage {
+            session: TokenTotals::default(),
+            session_share: SessionShare::default(),
+            session_updated_at: 0,
+            today: TokenTotals::default(),
+            week: TokenTotals::default(),
+        };
+        assert!(!usage.session_summary().contains("quota"));
     }
 
     #[test]

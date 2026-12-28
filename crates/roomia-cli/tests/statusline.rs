@@ -413,7 +413,8 @@ fn leader_session_share_reaches_status_and_route() -> Result<()> {
     };
     report(100, 42, 81)?;
     let status = command(&["status"])?;
-    assert!(status.contains("5 h unknown · weekly unknown"), "{status}");
+    assert!(status.contains("Leader session "), "{status}");
+    assert!(!status.contains("observed quota use"), "{status}");
     report(200, 45, 82)?;
     report(200, 90, 99)?;
     for text in [

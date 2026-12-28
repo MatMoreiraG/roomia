@@ -87,14 +87,15 @@ The line is printed only inside a room:
 session's first usable reading and its latest one. They are not tokens, and not a share that the
 session is proven to have spent: other work on the same account raises the same number.
 
-A value is `unknown` when Roomia cannot establish the rise, for example when:
+A window is left out when Roomia cannot establish its rise, and with neither window the quota
+part is not shown (`session_share` in `status --json` holds `null`). For example when:
 
 - there are not two readings at different times in the same period;
 - the window has reset;
 - the latest reading did not come from this session;
 - the history no longer reaches the session's start, or the readings are inconsistent.
 
-`unknown` does not mean zero.
+A window left out does not mean zero.
 
 ## Missing and unsupported sources
 
