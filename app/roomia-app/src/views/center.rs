@@ -43,7 +43,9 @@ use crate::{
         merge::{DiffKind, diff_spans},
         panes::{self, Layout, Split},
         plan_label,
-        room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
+        room::{
+            Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock, without_checkout,
+        },
         settings::ms,
     },
     theme::{Color, Theme},
@@ -2710,7 +2712,7 @@ impl RoomiaApp {
             .flatten()
             .collect::<Vec<_>>()
         });
-        // Wide enough for "Session quota use" on one line.
+        // The column's width; a label wider than it stays on one line and pushes its value.
         let label_width = s.sidebar_width * 0.48;
         let issues = details
             .account_issues
@@ -2730,8 +2732,9 @@ impl RoomiaApp {
                         .text_size(px(s.text_label))
                         .child(
                             div()
-                                .w(px(label_width))
+                                .min_w(px(label_width))
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .text_color(hsla(c.faint))
                                 .child(label),
                         )
@@ -2927,7 +2930,12 @@ impl RoomiaApp {
                                 .min_w_0()
                                 .gap(px(s.icon_gap))
                                 .children(details.chairs.iter().map(|chair| {
-                                    tile().child(self.chair(&details.room, chair, cx))
+                                    tile().child(self.chair(
+                                        &details.room,
+                                        &details.workspace,
+                                        chair,
+                                        cx,
+                                    ))
                                 }))
                                 .children(
                                     foreign
@@ -3073,7 +3081,13 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn chair(&self, room: &Path, chair: &Chair, cx: &mut Context<Self>) -> AnyElement {
+    fn chair(
+        &self,
+        room: &Path,
+        workspace: &Path,
+        chair: &Chair,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -3193,6 +3207,7 @@ impl RoomiaApp {
         } else if let Some(error) = command_error {
             detail = error.lines().next().unwrap_or(error).to_owned();
         }
+        let detail = without_checkout(&detail, &job.folder, workspace, self.home.as_deref());
         let detail = clip_words(&plain(&detail), chars);
         // Hidden until the pointer is over the tile; it overlays the right edge, so nothing moves.
         let x = action.filter(|_| !asking && !running).map(|action| {
@@ -3240,6 +3255,7 @@ impl RoomiaApp {
         let (job_text, tooltip) = chair_job_text(
             &job.title,
             &job.folder,
+            workspace,
             self.home.as_deref(),
             s.chair_folder_chars,
         );

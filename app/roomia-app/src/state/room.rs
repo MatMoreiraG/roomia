@@ -1078,21 +1078,43 @@ pub fn short_path(path: &Path, home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
+/// The line and the tooltip of a chair's job. A job in its own checkout shows the title alone;
+/// the tooltip always has the whole folder.
 pub fn chair_job_text(
     title: &str,
     folder: &Path,
+    workspace: &Path,
     home: Option<&Path>,
     folder_chars: usize,
 ) -> (String, String) {
+    let tooltip = format!("{title}\n{}", folder.display());
+    if folder != workspace {
+        return (title.to_owned(), tooltip);
+    }
     let path = short_path(folder, home).replace(['\r', '\n'], " ");
     let short = match path.char_indices().nth_back(folder_chars.saturating_sub(1)) {
         Some((i, ch)) if i > 0 => format!("…{}", &path[i + ch.len_utf8()..]),
         _ => path,
     };
-    (
-        format!("{title} · {short}"),
-        format!("{title}\n{}", folder.display()),
-    )
+    (format!("{title} · {short}"), tooltip)
+}
+
+/// `text` with the paths inside the job's checkout shown relative to it. A job that runs in the
+/// workspace keeps its text as it is.
+pub fn without_checkout(
+    text: &str,
+    folder: &Path,
+    workspace: &Path,
+    home: Option<&Path>,
+) -> String {
+    if folder == workspace {
+        return text.to_owned();
+    }
+    [folder.display().to_string(), short_path(folder, home)]
+        .iter()
+        .fold(text.to_owned(), |text, path| {
+            text.replace(&format!("{path}/"), "").replace(path, ".")
+        })
 }
 
 #[cfg(test)]
@@ -1568,7 +1590,7 @@ mod tests {
         let folder = Path::new("/home/u/project");
         let empty = title("\t\n \n");
         assert_eq!(
-            chair_job_text(&empty, folder, Some(home), 24).0,
+            chair_job_text(&empty, folder, folder, Some(home), 24).0,
             "Untitled job · ~/project"
         );
         assert_eq!(
@@ -1580,9 +1602,31 @@ mod tests {
         let task = format!("\n{long}\nDetails");
         let title = title(&task);
         let checkout = Path::new("/home/u/.local/share/roomia/worktrees/abc/écheckout");
-        let (line, tooltip) = chair_job_text(&title, checkout, Some(home), 13);
+        let (line, tooltip) = chair_job_text(&title, checkout, checkout, Some(home), 13);
         assert_eq!(line, format!("{long} · …bc/écheckout"));
         assert_eq!(tooltip, format!("{long}\n{}", checkout.display()));
+        let (line, tooltip) = chair_job_text(&title, checkout, folder, Some(home), 13);
+        assert_eq!(line, long);
+        assert_eq!(tooltip, format!("{long}\n{}", checkout.display()));
+
+        let text = format!("Read {0}/src/a.rs in {0}", checkout.display());
+        assert_eq!(
+            without_checkout(&text, checkout, folder, Some(home)),
+            "Read src/a.rs in ."
+        );
+        assert_eq!(
+            without_checkout(
+                "~/.local/share/roomia/worktrees/abc/écheckout/a.rs",
+                checkout,
+                folder,
+                Some(home)
+            ),
+            "a.rs"
+        );
+        assert_eq!(
+            without_checkout(&text, checkout, checkout, Some(home)),
+            text
+        );
     }
 
     fn quota_window(used: Reading) -> Window {
