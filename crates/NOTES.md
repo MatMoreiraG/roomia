@@ -1706,6 +1706,8 @@ the test fixtures pass the variable through their cleared environment.
   work"); a dry run lists it as a refusal. The new job records `from_saved`, `chain` (earlier
   jobs, oldest first) and `depth`; if it stops too, its ask ends "This is step N of chain A > B".
   `continue: ID` alone on a job with saved work says in the prompt that the checkout is clean.
+  A send-back that times out, fails or is cancelled records no `work` when it ends; the first
+  `from_saved` (a dry run too) saves the reviewed commit on `roomia/job/<id>` and records it (#379).
 - `roomia job ID --recover` prints the Git steps to recover a kept checkout by hand. A stopped
   job's text no longer carries them; other failures still do.
 - The status line paints a stopped job in colour 177 and shows the time since it stopped, like a

@@ -1277,6 +1277,23 @@ impl Job {
                 .is_some_and(|verdict| verdict.action == ReviewAction::SentBack)
     }
 
+    /// Whether a send-back ended without a new review request: it timed out, failed, was
+    /// cancelled or interrupted, or stopped at a limit.
+    fn send_back_stopped(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Failed
+                | Status::Timeout
+                | Status::LimitHit
+                | Status::Blocked
+                | Status::StoppedAtLimit
+        ) && self
+            .reviews
+            .last()
+            .and_then(|review| review.verdict.as_ref())
+            .is_some_and(|verdict| verdict.action == ReviewAction::SentBack)
+    }
+
     /// The revision's process stopped early. The job blocks instead of failing, so
     /// `roomia merge retry` can bring its checkout back to leader review.
     fn interrupt_revision(&mut self, now: DateTime<Utc>) {
@@ -5391,7 +5408,12 @@ impl Jobs {
             .resolve(selector)
             .or_else(|_| self.resolve_id(selector))
             .with_context(|| format!("job {selector} has no saved work"))?;
-        let job = self.read(&id)?;
+        let mut job = self.read(&id)?;
+        if job.work.as_ref().is_none_or(|work| work.commit.is_none()) && job.send_back_stopped() {
+            job = self
+                .save_reviewed_work(room, &id)
+                .with_context(|| format!("job {id} has no saved work"))?;
+        }
         let saved = job.work.as_ref().and_then(|work| {
             let commit = work.commit.clone()?;
             crate::workspace::saved_branch_at(room, &id, &commit).then(|| SavedStart {
@@ -5402,6 +5424,37 @@ impl Jobs {
             })
         });
         saved.with_context(|| format!("job {id} has no saved work"))
+    }
+
+    /// Saves the commit the leader reviewed as the work of a job whose send-back timed out,
+    /// failed or was cancelled (#379). Done when `from_saved` first asks, so every way a
+    /// revision can end is covered.
+    fn save_reviewed_work(&self, room: &Room, id: &str) -> Result<Job> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.work.as_ref().is_some_and(|work| work.commit.is_some()) || !job.send_back_stopped() {
+            return Ok(job);
+        }
+        let review = job.reviews.last().context("missing review request")?;
+        let saved = crate::workspace::Worktree::load(room, id)?.save_review(
+            room,
+            &review.base,
+            &review.commit,
+        )?;
+        // A stop at a limit may have recorded work without a commit: keep its other facts.
+        let stopped = job.work.take().unwrap_or_default();
+        job.work = Some(SavedWork {
+            branch: saved.branch,
+            commit: saved.commit,
+            base: saved.base,
+            patch: saved.patch,
+            worktree: saved.worktree,
+            files: saved.files,
+            diff_stat: saved.diff_stat,
+            ..stopped
+        });
+        self.save(&job)?;
+        Ok(job)
     }
 
     /// Records that the job's checkout starts from the saved work of `parent` (`from_saved`):
@@ -14331,6 +14384,56 @@ mod tests {
         Ok(jobs
             .request_merge_review(id, pending, None)?
             .then(|| jobs.review_reason_of(id).unwrap_or_default()))
+    }
+
+    #[test]
+    fn a_send_back_that_stops_leaves_the_reviewed_commit_for_from_saved() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let idle = crate::adapter::CallTimeout::Idle(Duration::from_secs(600));
+        let timeout = anyhow::Error::new(idle);
+        let failure = anyhow::anyhow!("the agent errored");
+        // ID, how the revision ends: an error, or none for a cancel.
+        for (id, error) in [
+            ("sbtime", Some(&timeout)),
+            ("sbfail", Some(&failure)),
+            ("sbstop", None),
+        ] {
+            let pending = pending_edit(&room, id, id)?;
+            let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+            job.reviews.push(ReviewRequest {
+                base: pending.worktree.review_base().into(),
+                commit: pending.head.clone(),
+                requested: Utc::now(),
+                receipt: None,
+                verdict: Some(review_verdict(ReviewAction::SentBack, "tighten it")?),
+                dropped: None,
+                followup: Default::default(),
+            });
+            jobs.save(&job)?;
+            // Still revising: nothing is saved yet.
+            assert!(jobs.saved_start(&room, id).is_err(), "{id}");
+            match error {
+                Some(error) => jobs.finish_run(id, Err(error), true)?,
+                None => {
+                    job.status = Status::Failed;
+                    job.error = Some(CANCELLED_ERROR.into());
+                    jobs.save(&job)?;
+                }
+            }
+
+            let start = jobs.saved_start(&room, id)?;
+            assert_eq!(start.commit, pending.head, "{id}");
+            assert_eq!(start.base, pending.worktree.review_base(), "{id}");
+            let work = jobs.read(id)?.work.context("saved work")?;
+            assert_eq!(work.files, ["seed.txt"], "{id}");
+            let child =
+                crate::workspace::Worktree::create_from(&room, &format!("{id}c"), Some(&start))?;
+            assert_eq!(fs::read_to_string(child.path.join("seed.txt"))?, id);
+        }
+        Ok(())
     }
 
     fn senior(job: &mut Job) {
