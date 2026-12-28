@@ -53,6 +53,7 @@ mod profiles;
 mod prompt_check;
 mod providers;
 mod sandbox_cmd;
+mod scores_cmd;
 mod statusline;
 mod vault;
 
@@ -586,6 +587,8 @@ enum Action {
         #[arg(long, requires = "refresh")]
         force: bool,
     },
+    /// List the notes of the tested models, from the result files on this computer.
+    Scores(scores_cmd::Args),
     /// Print the leader's posture and briefing, as MCP gives it on connect.
     Briefing {
         /// The leader's CLI (claude, codex, agy...); defaults to claude inside Claude Code.
@@ -2753,6 +2756,7 @@ fn run(
             refresh,
             force,
         } => quota_command(agent, refresh, force, room_path)?,
+        Action::Scores(args) => scores_cmd::run(&args)?,
         Action::Briefing { leader } => briefing_command(leader, room_path)?,
         Action::Open { agent, run } => open_command_run(agent, run, room_path)?,
         Action::Mcp {
