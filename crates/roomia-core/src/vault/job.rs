@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     CODE_WRITER, NewNote, NoteActor, Stamp, Vault, atomic_write, coverage, ensure_titled,
     filing_fields,
+    link::Repair,
     note::{Frontmatter, Note, NoteType, Value},
     output, project_git, session, text,
 };
@@ -304,18 +305,21 @@ impl Vault {
             "the session note {note} belongs to another writer"
         );
         fs::create_dir_all(note_file.parent().context("missing session directory")?)?;
+        // The agent and day pages are written after the note that links them.
+        let agent = session::agent_path(job.account);
+        let day = session::day_path(date);
+        let links = Repair::read(&self.root, &[&agent, &day, &note]);
         let text = coverage::redact_secrets(&session::render_session(
             job,
             &report,
             date,
             previous.as_deref(),
+            &links,
         ));
         atomic_write(&note_file, text.as_bytes())?;
         let mut paths = vec![note];
 
         let all = session::session_rows(&self.root, None);
-        let day = session::day_path(date);
-        let agent = session::agent_path(job.account);
         for (path, text) in [
             (
                 day.clone(),
@@ -334,7 +338,8 @@ impl Vault {
             let Some(text) = text else { continue };
             let file = self.root.join(&path);
             fs::create_dir_all(file.parent().context("missing page directory")?)?;
-            atomic_write(&file, text.as_bytes())?;
+            // Their rows quote summaries, which may hold links.
+            atomic_write(&file, links.text(&text).0.as_bytes())?;
             paths.push(path);
         }
         Ok(paths)

@@ -89,6 +89,7 @@ use super::{
     CODE_WRITER, Vault,
     generated::{get_region, set_region},
     job::JobNote,
+    link::Repair,
     note::{Frontmatter, Note, SUMMARY_CHARS, Value},
     schema::{self, COMMON_PROPERTIES, Kind, Source},
 };
@@ -657,7 +658,7 @@ fn push_detail(out: &mut String, label: &str, text: Option<&str>) {
     }
 }
 
-fn header(job: &JobNote<'_>, attempts: u32, raw: &str) -> String {
+fn header(job: &JobNote<'_>, attempts: u32, raw: &str, links: &Repair) -> String {
     let mut out = quote(job.task.trim(), usize::MAX, raw);
     out.push('\n');
     let account = schema::title_for(Kind::Agent, &Source::Name(job.account));
@@ -713,6 +714,11 @@ fn header(job: &JobNote<'_>, attempts: u32, raw: &str) -> String {
     if !job.changes.is_empty() {
         let files: Vec<&str> = job.changes.iter().map(|change| change.path()).collect();
         let _ = writeln!(out, "- Changed: {}", files.join(", "));
+        // On a line of its own: maps read the paths of the line above as plain text.
+        let pages: Vec<String> = files.iter().filter_map(|file| links.page(file)).collect();
+        if !pages.is_empty() {
+            let _ = writeln!(out, "- Wiki pages: {}", pages.join(", "));
+        }
     }
     let _ = writeln!(out, "- Raw output: {raw}");
     out
@@ -755,12 +761,13 @@ fn region_block(name: &str) -> String {
 }
 
 /// The session note of `job`, first recorded on `date`. `previous` is the note as it stands,
-/// whose earlier attempt rows are kept.
-pub(crate) fn render_session(
+/// whose earlier attempt rows are kept. `links` leaves no link in it that opens nothing.
+pub(super) fn render_session(
     job: &JobNote<'_>,
     report: &Report,
     date: &str,
     previous: Option<&str>,
+    links: &Repair,
 ) -> String {
     let mut rows = attempt_rows(previous);
     rows.insert(job.attempt.max(1), attempt_row(job, report));
@@ -857,7 +864,7 @@ pub(crate) fn render_session(
         body,
     }
     .render();
-    text = set_region(&text, "header", &header(job, attempts, &raw));
+    text = set_region(&text, "header", &header(job, attempts, &raw, links));
     let table = rows.values().cloned().collect::<Vec<_>>().join("\n");
     text = set_region(&text, "attempts", &format!("{ATTEMPTS_HEAD}\n{table}"));
     if show_reply {
@@ -873,7 +880,7 @@ pub(crate) fn render_session(
     if let Some(link) = previous.and_then(filed_link) {
         text = set_filed(&text, link);
     }
-    text
+    links.text(&text).0
 }
 
 /// What a day or agent page shows of one session note.
@@ -1597,14 +1604,25 @@ mod tests {
     fn an_ended_conversation_adds_one_header_line() {
         let mut note = job("Done: Fixed.\nLeft: nothing", "done", None, 1);
         note.conversation = Some("3 of 8 round trips, ended: dismissed");
-        let text = render_session(&note, &Report::off(note.reply), "2026-12-07", None);
+        let links = Repair::default();
+        let report = Report::off(note.reply);
+        let text = render_session(&note, &report, "2026-12-07", None, &links);
         assert!(
             text.contains("- Conversation: 3 of 8 round trips, ended: dismissed\n"),
             "{text}"
         );
         note.conversation = None;
-        let text = render_session(&note, &Report::off(note.reply), "2026-12-07", None);
+        let text = render_session(&note, &report, "2026-12-07", None, &links);
         assert!(!text.contains("- Conversation:"), "{text}");
+    }
+
+    #[test]
+    fn a_session_note_links_no_missing_note() {
+        let note = job("See [[full/path]].", "done", None, 1);
+        let report = Report::off(note.reply);
+        let text = render_session(&note, &report, "2026-12-07", None, &Repair::default());
+        assert!(text.contains("See `full/path`."), "{text}");
+        assert!(!text.contains("[["), "{text}");
     }
 
     fn time(text: &str) -> DateTime<FixedOffset> {

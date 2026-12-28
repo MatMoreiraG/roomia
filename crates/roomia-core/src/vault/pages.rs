@@ -323,26 +323,31 @@ pub(super) fn is_untouched(path: &str, bytes: &[u8]) -> bool {
         })
 }
 
+/// Where the page of `file` goes below `wiki/files/`, before any numbering.
+pub(super) fn page_key(file: &str) -> String {
+    let parts: Vec<String> = file
+        .split('/')
+        .map(|part| {
+            let part: String = unbracketed(part)
+                .chars()
+                .map(|c| if matches!(c, '#' | '^' | '|') { '-' } else { c })
+                .collect();
+            // Dot folders are hidden from the person, and some are ignored by the vault's git.
+            match part.strip_prefix('.') {
+                Some(rest) => format!("dot_{rest}"),
+                None => part,
+            }
+        })
+        .collect();
+    parts.join("/")
+}
+
 /// The page of each file, as a vault path without `.md`. Names that would meet are numbered.
 fn page_names<'a>(files: &BTreeSet<&'a str>) -> BTreeMap<&'a str, String> {
     let mut taken = BTreeSet::new();
     let mut names = BTreeMap::new();
     for &file in files {
-        let parts: Vec<String> = file
-            .split('/')
-            .map(|part| {
-                let part: String = unbracketed(part)
-                    .chars()
-                    .map(|c| if matches!(c, '#' | '^' | '|') { '-' } else { c })
-                    .collect();
-                // Dot folders are hidden from the person, and some are ignored by the vault's git.
-                match part.strip_prefix('.') {
-                    Some(rest) => format!("dot_{rest}"),
-                    None => part,
-                }
-            })
-            .collect();
-        let base = format!("{WIKI_FOLDER}/files/{}", parts.join("/"));
+        let base = format!("{WIKI_FOLDER}/files/{}", page_key(file));
         let mut name = base.clone();
         let mut number = 2;
         while !taken.insert(name.to_lowercase()) {
