@@ -8,6 +8,7 @@ mod records;
 mod sandbox;
 mod score;
 pub mod travel_notice;
+pub mod travel_policy;
 
 pub use collect::{Files, collect, input_hash};
 pub use records::*;
