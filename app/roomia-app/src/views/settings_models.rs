@@ -14,7 +14,7 @@ use roomia_core::settings::{ModelPermission, SaveError};
 use super::{
     settings::{FILE_PAGE_INSET, SettingsWindow},
     settings_controls::{self, GroupEvent},
-    widgets::{hsla, wrapped_tip},
+    widgets::{button, hsla, wrapped_tip},
 };
 use crate::state::{
     settings_models::{
@@ -277,6 +277,45 @@ impl SettingsWindow {
                 let default_pin = PinState::default();
                 let pin_state = self.models_ui.pin_state.as_ref().unwrap_or(&default_pin);
                 let page = build_page_from_catalogs(catalogs, &self.settings, pin_state);
+                if !page.accounts.is_empty() {
+                    let names: Vec<String> = page
+                        .accounts
+                        .iter()
+                        .map(|block| block.account.clone())
+                        .collect();
+                    let all_open = self
+                        .models_ui
+                        .all_expanded(names.iter().map(String::as_str));
+                    let any_open = self
+                        .models_ui
+                        .any_expanded(names.iter().map(String::as_str));
+                    let expand_btn = button(&theme, "models-expand-all", text::expand_all(), false)
+                        .when(all_open, |el| el.opacity(0.5).cursor_default())
+                        .when(!all_open, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.models_ui.expand_all(names.iter().map(String::as_str));
+                                cx.notify();
+                            }))
+                        });
+                    let collapse_btn =
+                        button(&theme, "models-collapse-all", text::collapse_all(), false)
+                            .when(!any_open, |el| el.opacity(0.5).cursor_default())
+                            .when(any_open, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.models_ui.collapse_all();
+                                    cx.notify();
+                                }))
+                            });
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s.small))
+                            .pb(px(s.tiny))
+                            .child(expand_btn)
+                            .child(collapse_btn),
+                    );
+                }
                 for (index, block) in page.accounts.iter().enumerate() {
                     list = list.child(self.account_block(index, block, cx));
                 }

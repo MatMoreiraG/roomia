@@ -6,6 +6,7 @@
 //! settings.json and the Room page's files.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -51,11 +52,11 @@ use crate::{
         settings_models::{self, ModelsUiState},
         settings_roles::{self, Outcome as SeniorOutcome, RoleSummary, SeniorWithoutSandbox, Step},
         settings_view::{
-            self, Change, DEFAULT_THEME_LABEL, Known, MiscAction, MiscData, MiscRead, MiscRow,
-            MiscSource, MiscTab, PROFILE_MENU, Page, PendingEdit, PinMark, RoomAction, RoomPage,
-            SAVE_AS, SeniorPrompt, SettingsView, Status, SubTab, Tab, Value, marker,
-            performance_value, room_folder, room_row, room_value, run_senior, senior_gate,
-            senior_stamp,
+            self, Change, DEFAULT_THEME_LABEL, Known, MiscAction, MiscData, MiscGroup, MiscRead,
+            MiscRow, MiscSource, MiscTab, PROFILE_MENU, Page, PendingEdit, PinMark, RoomAction,
+            RoomPage, RoutingSummary, SAVE_AS, SeniorPrompt, SettingsView, Status, SubTab, Tab,
+            Value, marker, performance_value, room_folder, room_row, room_value, run_senior,
+            senior_gate, senior_stamp,
         },
         updates::{self, Curl, Outcome as UpdateOutcome},
     },
@@ -343,6 +344,68 @@ mod words {
             "No config folder to save hardware.toml in.",
         )
     }
+    pub fn routing_col_agent() -> &'static str {
+        t("settings_window.routing_col_agent", "Agent")
+    }
+    pub fn routing_col_status() -> &'static str {
+        t("settings_window.routing_col_status", "Status")
+    }
+    pub fn routing_col_role() -> &'static str {
+        t("settings_window.routing_col_role", "Role")
+    }
+    pub fn routing_col_sandbox() -> &'static str {
+        t("settings_window.routing_col_sandbox", "Sandbox")
+    }
+    pub fn routing_col_details() -> &'static str {
+        t("settings_window.routing_col_details", "Overrides")
+    }
+    pub fn routing_enabled() -> &'static str {
+        t("settings_window.routing_enabled", "Enabled")
+    }
+    pub fn routing_disabled() -> &'static str {
+        t("settings_window.routing_disabled", "Disabled")
+    }
+    pub fn routing_custom_count(count: usize) -> String {
+        t("settings_window.routing_custom_count", "{count} custom")
+            .replace("{count}", &count.to_string())
+    }
+    pub fn filter_placeholder() -> &'static str {
+        t("settings_window.filter_placeholder", "Filter settings…")
+    }
+    pub fn filter_no_match() -> &'static str {
+        t(
+            "settings_window.filter_no_match",
+            "No settings match this filter.",
+        )
+    }
+    pub fn remove() -> &'static str {
+        t("settings_window.remove", "Remove")
+    }
+    pub fn untrust_title() -> &'static str {
+        t(
+            "settings_window.untrust_title",
+            "Remove trust for this folder?",
+        )
+    }
+    pub fn untrust_body() -> &'static str {
+        t(
+            "settings_window.untrust_body",
+            "Room settings, extra CLI arguments and verification commands for this folder will be ignored until you trust it again with roomia trust.",
+        )
+    }
+    pub fn untrust_confirm() -> &'static str {
+        t("settings_window.untrust_confirm", "Remove trust")
+    }
+    pub fn untrust_done(path: &str) -> String {
+        t("settings_window.untrust_done", "removed trust for {path}").replace("{path}", path)
+    }
+    pub fn untrust_failed(error: &str) -> String {
+        t(
+            "settings_window.untrust_failed",
+            "Could not remove trust: {error}",
+        )
+        .replace("{error}", error)
+    }
 }
 
 /// What a background save gives back.
@@ -499,8 +562,20 @@ pub struct SettingsWindow {
     /// Expand/collapse and loaded catalogs for the Models and efforts page.
     pub(super) models_ui: ModelsUiState,
     misc_tab: MiscTab,
-    /// The agent shown on the Routing sub-tab (the first one when unset or gone).
-    misc_agent: Option<String>,
+    /// Agents expanded on the Routing / Agents Advanced sub-tabs.
+    routing_expanded: BTreeSet<String>,
+    /// Sections expanded on the Room > Advanced sub-tab.
+    room_advanced_expanded: BTreeSet<String>,
+    /// Live filter text for Room > Advanced.
+    room_filter: LineInput,
+    /// Takes keys while the Room > Advanced filter box is focused.
+    room_filter_focus: gpui::FocusHandle,
+    /// Trusted folder awaiting confirmation before trust is removed.
+    untrust_confirm: Option<PathBuf>,
+    /// Takes keys while the untrust confirmation modal is open.
+    untrust_focus: gpui::FocusHandle,
+    /// The untrust confirmation modal just opened and must take focus on the next render.
+    focus_untrust: bool,
     misc_read: Option<Arc<MiscRead>>,
     misc_read_id: u64,
     misc_error: Option<(String, String)>,
@@ -585,7 +660,13 @@ impl SettingsWindow {
             room_page: None,
             models_ui: ModelsUiState::default(),
             misc_tab: MiscTab::default(),
-            misc_agent: None,
+            routing_expanded: BTreeSet::new(),
+            room_advanced_expanded: BTreeSet::new(),
+            room_filter: LineInput::new(""),
+            room_filter_focus: cx.focus_handle(),
+            untrust_confirm: None,
+            untrust_focus: cx.focus_handle(),
+            focus_untrust: false,
             misc_read: None,
             misc_read_id: 0,
             misc_error: None,
@@ -872,6 +953,7 @@ impl SettingsWindow {
         let misc = self.misc_source();
         self.room = room;
         self.room_page = None;
+        self.room_filter = LineInput::new("");
         self.models_ui.pin_state = None;
         self.read_known(cx);
         if self.view.page == Page::Room {
@@ -1385,6 +1467,7 @@ impl SettingsWindow {
         let old_misc = self.misc_tab;
         self.view.show_sub(sub);
         self.dropdown.close();
+        self.untrust_confirm = None;
         let page = sub.page();
         if let Some(misc) = sub.misc_tab() {
             self.misc_tab = misc;
@@ -1405,7 +1488,7 @@ impl SettingsWindow {
     }
 
     /// The window's content: the tabs and a close button over the open sub-tab.
-    fn page_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn page_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -1491,7 +1574,7 @@ impl SettingsWindow {
             Page::General | Page::Appearance => self.file_page(self.view.sub, cx),
             Page::Models => self.models_page(cx),
             Page::Performance => self.performance_page(self.view.sub, cx),
-            Page::Room => self.room_page_view(self.view.sub, cx),
+            Page::Room => self.room_page_view(self.view.sub, window, cx),
             Page::Misc => self.misc_page(cx),
             Page::About => self.about_page(cx),
         };
@@ -1654,6 +1737,8 @@ impl SettingsWindow {
                 .child(self.room_picker(cx))
                 .into_any_element();
         }
+        let routing = self.misc_tab == MiscTab::Routing;
+        let budgets = self.misc_tab == MiscTab::Budgets;
         let mut list = div()
             .id(SharedString::from(format!(
                 "misc-rows-{}",
@@ -1663,35 +1748,79 @@ impl SettingsWindow {
             .min_h_0()
             .overflow_y_scroll()
             .px(px(s.pad + s.small))
-            .py(px(s.pad_small));
+            .py(px(s.pad_small))
+            .when(routing, |el| el.flex().flex_col().gap(px(s.small)));
         let data = self.misc_read.as_ref().map(|read| &read.data);
-        let routing = self.misc_tab == MiscTab::Routing;
-        let shown = match data {
-            Some(Ok(MiscData::Editable(page))) if routing => page
-                .groups
-                .iter()
-                .map(|group| &group.name)
-                .find(|name| Some(*name) == self.misc_agent.as_ref())
-                .or_else(|| page.groups.first().map(|group| &group.name))
-                .cloned(),
-            _ => None,
-        };
         match data {
             Some(Ok(MiscData::Editable(page))) => {
+                let advanced = self.view.sub.is_advanced();
+                if budgets {
+                    list = list.child(self.budgets_legend());
+                }
+                if routing && !page.groups.is_empty() {
+                    let names: Vec<String> =
+                        page.groups.iter().map(|group| group.name.clone()).collect();
+                    let all_open = names
+                        .iter()
+                        .all(|name| self.routing_expanded.contains(name));
+                    let any_open = names
+                        .iter()
+                        .any(|name| self.routing_expanded.contains(name));
+                    let expand_btn = button(
+                        theme,
+                        "routing-expand-all",
+                        settings_models::text::expand_all(),
+                        false,
+                    )
+                    .when(all_open, |el| el.opacity(0.5).cursor_default())
+                    .when(!all_open, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            for name in &names {
+                                this.routing_expanded.insert(name.clone());
+                            }
+                            cx.notify();
+                        }))
+                    });
+                    let collapse_btn = button(
+                        theme,
+                        "routing-collapse-all",
+                        settings_models::text::collapse_all(),
+                        false,
+                    )
+                    .when(!any_open, |el| el.opacity(0.5).cursor_default())
+                    .when(any_open, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| {
+                            this.routing_expanded.clear();
+                            cx.notify();
+                        }))
+                    });
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s.small))
+                            .pb(px(s.tiny))
+                            .child(expand_btn)
+                            .child(collapse_btn),
+                    );
+                    if !advanced {
+                        list = list.child(self.routing_table_header());
+                    }
+                }
                 let mut index = 0;
-                for group in &page.groups {
-                    if routing && shown.as_ref() != Some(&group.name) {
+                for (group_index, group) in page.groups.iter().enumerate() {
+                    if routing {
+                        list = list.child(self.routing_group_card(
+                            group_index,
+                            index,
+                            group,
+                            advanced,
+                            cx,
+                        ));
                         index += group.rows.len();
                         continue;
                     }
-                    let advanced = self.view.sub.is_advanced();
                     list = list.child(self.settings_section_header(group.name.clone()));
-                    if routing
-                        && !advanced
-                        && let Some(mark) = &group.pin_mark
-                    {
-                        list = list.child(self.pin_mark_row(&group.name, mark));
-                    }
                     if let Some(note) = &group.note {
                         list = list.child(
                             div()
@@ -1700,29 +1829,18 @@ impl SettingsWindow {
                                 .child(note.clone()),
                         );
                     }
+                    let mut visible_in_group = 0usize;
                     for row in &group.rows {
                         // The index counts every row, so both sub-tabs keep each row's id.
                         if row.field.advanced == advanced {
-                            list = list.child(self.misc_row(index, row, cx));
+                            list = list.child(self.misc_row(index, visible_in_group > 0, row, cx));
+                            visible_in_group += 1;
                         }
                         index += 1;
                     }
-                    for window in &group.windows {
-                        list = list.child(self.budget_window(index, window, cx));
+                    for (win_pos, window) in group.windows.iter().enumerate() {
+                        list = list.child(self.budget_window(index, win_pos > 0, window, cx));
                         index += 1;
-                    }
-                    if routing
-                        && !advanced
-                        && let Some((roles, reason)) =
-                            roomia_core::agent_limits::locked_roles(&group.name)
-                    {
-                        list = list.child(self.locked_role_row(&group.name, &roles, reason));
-                    }
-                    if routing
-                        && !advanced
-                        && let Some(limit) = roomia_core::agent_limits::sandbox_lock(&group.name)
-                    {
-                        list = list.child(self.sandbox_required_row(&group.name, limit.reason));
                     }
                 }
                 if !page.notices.is_empty() {
@@ -1738,70 +1856,73 @@ impl SettingsWindow {
                         }));
                 }
             }
-            Some(Ok(MiscData::Entries(entries))) => {
+            Some(Ok(MiscData::Trusted(entries))) => {
                 if entries.is_empty() {
-                    list = list.child(words::no_trusted_workspaces());
-                }
-                for (label, detail) in entries {
                     list = list.child(
                         div()
+                            .text_size(px(s.text_label))
+                            .text_color(hsla(c.muted))
+                            .child(words::no_trusted_workspaces()),
+                    );
+                }
+                for (index, path) in entries.iter().enumerate() {
+                    let full = path.display().to_string();
+                    let short = self.short(path);
+                    let to_remove = path.clone();
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s.pad_small))
                             .py(px(s.pad_small))
                             .border_b_1()
                             .border_color(hsla(c.line_soft))
-                            .child(label.clone())
-                            .when(!detail.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(s.text_small))
-                                        .text_color(hsla(c.muted))
-                                        .child(detail.clone()),
+                            .child(
+                                div()
+                                    .id(ElementId::NamedInteger(
+                                        "trusted-folder-path".into(),
+                                        index as u64,
+                                    ))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font(self.fonts.mono.clone())
+                                    .text_size(px(s.text_label))
+                                    .text_color(hsla(c.text))
+                                    .tooltip(wrapped_tip(
+                                        full.into(),
+                                        theme.clone(),
+                                        self.fonts.mono.clone(),
+                                        480.,
+                                    ))
+                                    .child(short),
+                            )
+                            .child(
+                                button(
+                                    theme,
+                                    ElementId::NamedInteger(
+                                        "trusted-folder-remove".into(),
+                                        index as u64,
+                                    ),
+                                    words::remove(),
+                                    false,
                                 )
-                            }),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.untrust_confirm = Some(to_remove.clone());
+                                        this.focus_untrust = true;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     );
                 }
             }
             None => list = list.child(words::reading()),
             Some(Err(_)) => {}
         }
-        // Routing has a long list of options per agent: one chip per agent, one agent at a time.
-        let agent_strip = match data {
-            Some(Ok(MiscData::Editable(page))) if routing => Some(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(s.tiny))
-                    .px(px(s.pad_small))
-                    .py(px(s.tiny))
-                    .border_b_1()
-                    .border_color(hsla(c.line_soft))
-                    .children(page.groups.iter().map(|group| {
-                        let name = group.name.clone();
-                        let active = shown.as_ref() == Some(&name);
-                        div()
-                            .id(SharedString::from(format!("routing-agent-{name}")))
-                            .h(px(s.row_height))
-                            .px(px(s.pad_small + s.tiny))
-                            .rounded(px(theme.radii.row))
-                            .flex()
-                            .items_center()
-                            .text_size(px(s.text_label))
-                            .cursor_pointer()
-                            .text_color(hsla(if active { c.text } else { c.faint }))
-                            .when(active, |el| el.bg(hsla(c.raised)))
-                            .when(!active, |el| {
-                                el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                            })
-                            .child(name.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.misc_agent = Some(name.clone());
-                                cx.notify();
-                            }))
-                    })),
-            ),
-            _ => None,
-        };
         let command = match self.misc_tab {
             MiscTab::Names => Some("roomia account rename <id> <name>"),
             MiscTab::Trust => Some("roomia trust"),
@@ -1814,7 +1935,6 @@ impl SettingsWindow {
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
             .child(self.file_header(Page::Misc, cx))
-            .when_some(agent_strip, |el, strip| el.child(strip))
             .when_some(command, |el, command| {
                 el.child(
                     div()
@@ -1829,6 +1949,504 @@ impl SettingsWindow {
             })
             .child(list)
             .into_any_element()
+    }
+
+    /// Top-of-page legend explaining Cap and Ask at on the Budgets page.
+    fn budgets_legend(&self) -> AnyElement {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .pb(px(s.small))
+            .text_size(px(s.text_small))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(px(s.small))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.text))
+                            .child(settings_budgets::text::cap_label()),
+                    )
+                    .child(
+                        div()
+                            .text_color(hsla(c.muted))
+                            .child(settings_budgets::text::cap_help()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(px(s.small))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.text))
+                            .child(settings_budgets::text::ask_label()),
+                    )
+                    .child(
+                        div()
+                            .text_color(hsla(c.muted))
+                            .child(settings_budgets::text::ask_help()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(hsla(c.faint))
+                    .child(settings_budgets::text::empty_help()),
+            )
+            .into_any_element()
+    }
+
+    /// Column headings for the Agent routing summary table.
+    fn routing_table_header(&self) -> AnyElement {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(s.small))
+            .px(px(s.pad_small))
+            .pt(px(2.0))
+            .text_size(px(s.text_small))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(c.faint))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(160.0))
+                    .child(words::routing_col_agent()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(76.0))
+                    .child(words::routing_col_status()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(136.0))
+                    .child(words::routing_col_role()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(96.0))
+                    .child(words::routing_col_sandbox()),
+            )
+            .child(div().flex_1().min_w_0().child(words::routing_col_details()))
+            .into_any_element()
+    }
+
+    /// One collapsible agent card for Room > Agent routing and Agents > Advanced. Even while
+    /// collapsed, the header shows status, role, sandbox and overrides so the whole room is
+    /// readable without clicking through every agent.
+    fn routing_group_card(
+        &self,
+        group_index: usize,
+        base_index: usize,
+        group: &MiscGroup,
+        advanced: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let expanded = self.routing_expanded.contains(&group.name);
+        let summary = RoutingSummary::from_group(group, advanced);
+        let agent_name = group.name.clone();
+
+        let mut extra_parts = summary.details.clone();
+        if !advanced && let Some(mark) = &group.pin_mark {
+            match mark {
+                PinMark::Pinned => {
+                    extra_parts.insert(0, settings_models::text::pinned_mark().to_owned())
+                }
+                PinMark::Reserved(res) => extra_parts.insert(
+                    0,
+                    format!(
+                        "{} {}",
+                        settings_models::text::reserved_prefix(),
+                        res.reason
+                    ),
+                ),
+            }
+        }
+        let extra_text = extra_parts.join(" · ");
+
+        let header = if !advanced {
+            let status_el = match summary.enabled {
+                Some(true) => div()
+                    .flex_none()
+                    .w(px(76.0))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.good))
+                    .child(words::routing_enabled()),
+                Some(false) => div()
+                    .flex_none()
+                    .w(px(76.0))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(words::routing_disabled()),
+                None => div()
+                    .flex_none()
+                    .w(px(76.0))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child("—"),
+            };
+            let mut details_el = div()
+                .id(ElementId::NamedInteger(
+                    "routing-agent-details".into(),
+                    group_index as u64,
+                ))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.muted))
+                .child(extra_text.clone());
+            if !extra_text.is_empty() {
+                details_el = details_el.tooltip(wrapped_tip(
+                    extra_text.into(),
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                    360.,
+                ));
+            }
+            div()
+                .id(ElementId::NamedInteger(
+                    "routing-agent-header".into(),
+                    group_index as u64,
+                ))
+                .flex()
+                .items_center()
+                .gap(px(s.small))
+                .py(px(s.tiny))
+                .cursor_pointer()
+                .hover(|style| style.text_color(hsla(c.accent_2)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.routing_expanded.remove(&agent_name) {
+                        this.routing_expanded.insert(agent_name.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(160.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(hsla(c.muted))
+                                .child(if expanded { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(s.text_label))
+                                .text_color(hsla(c.text))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(group.name.clone()),
+                        )
+                        .when(summary.custom_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.warn))
+                                    .child(words::routing_custom_count(summary.custom_count)),
+                            )
+                        }),
+                )
+                .child(status_el)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(136.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.text))
+                        .child(summary.role.unwrap_or_else(|| "—".to_owned())),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(96.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(summary.sandbox.unwrap_or_else(|| "—".to_owned())),
+                )
+                .child(details_el)
+        } else {
+            let mut details_el = div()
+                .id(ElementId::NamedInteger(
+                    "routing-adv-details".into(),
+                    group_index as u64,
+                ))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.muted))
+                .child(extra_text.clone());
+            if !extra_text.is_empty() {
+                details_el = details_el.tooltip(wrapped_tip(
+                    extra_text.into(),
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                    360.,
+                ));
+            }
+            div()
+                .id(ElementId::NamedInteger(
+                    "routing-agent-header".into(),
+                    group_index as u64,
+                ))
+                .flex()
+                .items_center()
+                .gap(px(s.small))
+                .py(px(s.tiny))
+                .cursor_pointer()
+                .hover(|style| style.text_color(hsla(c.accent_2)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.routing_expanded.remove(&agent_name) {
+                        this.routing_expanded.insert(agent_name.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(160.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(hsla(c.muted))
+                                .child(if expanded { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(s.text_label))
+                                .text_color(hsla(c.text))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(group.name.clone()),
+                        )
+                        .when(summary.custom_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.warn))
+                                    .child(words::routing_custom_count(summary.custom_count)),
+                            )
+                        }),
+                )
+                .child(details_el)
+        };
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .px(px(s.pad_small))
+            .py(px(s.tiny))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.line_soft))
+            .bg(hsla(c.raised.alpha(0.35)))
+            .child(header);
+
+        if expanded {
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .pl(px(s.pad))
+                .pt(px(s.tiny))
+                .border_t_1()
+                .border_color(hsla(c.line_soft));
+            if !advanced && let Some(mark) = &group.pin_mark {
+                body = body.child(self.pin_mark_row(&group.name, mark));
+            }
+            if let Some(note) = &group.note {
+                body = body.child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.warn))
+                        .child(note.clone()),
+                );
+            }
+            let mut visible = 0usize;
+            for (offset, row) in group.rows.iter().enumerate() {
+                if row.field.advanced == advanced {
+                    body = body.child(self.misc_row(base_index + offset, visible > 0, row, cx));
+                    visible += 1;
+                }
+            }
+            if !advanced
+                && let Some((roles, reason)) = roomia_core::agent_limits::locked_roles(&group.name)
+            {
+                body = body.child(self.locked_role_row(&group.name, &roles, reason));
+            }
+            if !advanced && let Some(limit) = roomia_core::agent_limits::sandbox_lock(&group.name) {
+                body = body.child(self.sandbox_required_row(&group.name, limit.reason));
+            }
+            card = card.child(body);
+        }
+
+        card.into_any_element()
+    }
+
+    /// Removes trust for a folder off the UI thread after confirmation, then reloads the list.
+    fn remove_trusted_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.untrust_confirm = None;
+        if self.view.busy {
+            return;
+        }
+        let source = self.misc_source();
+        let read_id = self.misc_read_id;
+        let shown = self.short(&path);
+        self.view.busy = true;
+        self.view.status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let wanted = source.clone();
+            let (result, read) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = settings_view::remove_trusted_folder(&path);
+                    let read = result.is_ok().then(|| Arc::new(wanted.read()));
+                    (result, read)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.view.busy = false;
+                if app.view.page == Page::Misc
+                    && app.misc_tab == MiscTab::Trust
+                    && app.misc_read_id == read_id
+                {
+                    match result {
+                        Ok(_) => {
+                            app.misc_read = read;
+                            app.view.status = Some(Status::Done(words::untrust_done(&shown)));
+                        }
+                        Err(error) => {
+                            app.view.status = Some(Status::Problem(words::untrust_failed(
+                                &format!("{error:#}"),
+                            )));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Confirmation modal before removing a folder from the trusted list.
+    fn untrust_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let path = self.untrust_confirm.as_ref()?;
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let confirm_path = path.clone();
+        let confirm = button(&theme, "untrust-confirm", words::untrust_confirm(), true).on_click(
+            cx.listener(move |this, _, _, cx| {
+                this.remove_trusted_folder(confirm_path.clone(), cx);
+            }),
+        );
+        let cancel = button(&theme, "untrust-cancel", words::cancel(), false).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.untrust_confirm = None;
+                cx.notify();
+            }),
+        );
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .max_w(px(520.0))
+            .p(px(s.pad))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.accent))
+            .bg(hsla(c.raised))
+            .child(
+                div()
+                    .text_size(px(s.text_label))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(words::untrust_title()),
+            )
+            .child(
+                div()
+                    .font(self.fonts.mono.clone())
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.text))
+                    .child(path.display().to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(words::untrust_body()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(s.pad_small))
+                    .child(confirm)
+                    .child(cancel),
+            );
+        Some(
+            div()
+                .id("untrust-modal")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .track_focus(&self.untrust_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.untrust_confirm = None;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, _| {})
+                .occlude()
+                .child(div().absolute().inset_0().bg(hsla(c.base)).opacity(0.7))
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     /// The Routing tab's small mark for one agent: "pinned to this room" when this room holds
@@ -1921,8 +2539,15 @@ impl SettingsWindow {
     }
 
     /// One budget window of an account: cap and ask threshold as a pair with one Save, and the
-    /// line that says where the effective value comes from.
-    fn budget_window(&self, index: usize, row: &BudgetRow, cx: &mut Context<Self>) -> AnyElement {
+    /// line that says where the effective value comes from (omitted when unset with the built-in
+    /// default).
+    fn budget_window(
+        &self,
+        index: usize,
+        divider: bool,
+        row: &BudgetRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let s = &self.theme.sizes;
         let c = &self.theme.colors;
         let (account, period) = (row.account.clone(), row.period);
@@ -1942,10 +2567,16 @@ impl SettingsWindow {
                 false => draft.cap.clone(),
             });
             let value = typed.unwrap_or_else(|| saved.map(|v| v.to_string()).unwrap_or_default());
-            let label = if ask {
-                settings_budgets::text::ask_label()
+            let (label, help) = if ask {
+                (
+                    settings_budgets::text::ask_label(),
+                    settings_budgets::text::ask_help(),
+                )
             } else {
-                settings_budgets::text::cap_label()
+                (
+                    settings_budgets::text::cap_label(),
+                    settings_budgets::text::cap_help(),
+                )
             };
             let control = field.map(|field| {
                 let field = Row {
@@ -1962,30 +2593,50 @@ impl SettingsWindow {
                 .gap(px(s.tiny))
                 .child(
                     div()
+                        .id(SharedString::from(format!("budget-label-{key}")))
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
+                        .tooltip(wrapped_tip(
+                            help.into(),
+                            self.theme.clone(),
+                            self.fonts.ui.clone(),
+                            320.,
+                        ))
                         .child(label),
                 )
                 .children(control)
         };
         let cap = field(false);
         let ask = field(true);
-        let effective = match row.effective {
-            Some(value) => format!(
-                "{} {}%{}",
-                settings_budgets::text::effective(),
-                value.cap,
-                value.ask.map_or(String::new(), |ask| {
-                    words::budget_ask_percent(&ask.to_string())
-                })
-            ),
-            None => settings_budgets::text::none().to_owned(),
-        };
-        let provenance = row.provenance.text();
-        let ignored = matches!(
-            row.provenance,
-            settings_budgets::Provenance::IgnoredUntrusted { .. }
-        );
+        let status_line = row.has_status_line().then(|| {
+            let effective = match row.effective {
+                Some(value) => format!(
+                    "{} {}%{}",
+                    settings_budgets::text::effective(),
+                    value.cap,
+                    value.ask.map_or(String::new(), |ask| {
+                        words::budget_ask_percent(&ask.to_string())
+                    })
+                ),
+                None => settings_budgets::text::none().to_owned(),
+            };
+            let provenance = row.provenance.text();
+            let ignored = matches!(
+                row.provenance,
+                settings_budgets::Provenance::IgnoredUntrusted { .. }
+            );
+            div()
+                .id(SharedString::from(format!("budget-source-{window_key}")))
+                .text_size(px(s.text_small))
+                .text_color(hsla(if ignored { c.warn } else { c.muted }))
+                .child(format!("{effective} · {provenance}"))
+                .tooltip(wrapped_tip(
+                    row.explanation.clone().into(),
+                    self.theme.clone(),
+                    self.fonts.ui.clone(),
+                    360.,
+                ))
+        });
         let error = self
             .misc_error
             .as_ref()
@@ -2008,7 +2659,7 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(s.tiny))
             .py(px(s.pad_small))
-            .when(index > 0, |el| {
+            .when(divider, |el| {
                 el.border_t_1().border_color(hsla(c.line_soft))
             })
             .child(
@@ -2026,19 +2677,7 @@ impl SettingsWindow {
                     .child(ask)
                     .children(save),
             )
-            .child(
-                div()
-                    .id(SharedString::from(format!("budget-source-{window_key}")))
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(if ignored { c.warn } else { c.muted }))
-                    .child(format!("{effective} · {provenance}"))
-                    .tooltip(wrapped_tip(
-                        row.explanation.clone().into(),
-                        self.theme.clone(),
-                        self.fonts.ui.clone(),
-                        360.,
-                    )),
-            )
+            .children(status_line)
             .children(error.map(|error| {
                 div()
                     .text_size(px(s.text_small))
@@ -2127,7 +2766,13 @@ impl SettingsWindow {
         }
     }
 
-    fn misc_row(&self, index: usize, row: &MiscRow, cx: &mut Context<Self>) -> AnyElement {
+    fn misc_row(
+        &self,
+        index: usize,
+        divider: bool,
+        row: &MiscRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let s = &self.theme.sizes;
         let c = &self.theme.colors;
         let marker = row.marker.map(|marker| {
@@ -2230,7 +2875,7 @@ impl SettingsWindow {
             .min_w_0()
             .tooltip(tip)
             .child(text);
-        let frame = self.row_frame(index, text, reset, control);
+        let frame = self.row_frame(divider, text, reset, control);
         if let Some(menu) = &row.role {
             return div()
                 .flex()
@@ -2821,7 +3466,7 @@ impl SettingsWindow {
             });
             self.reset_link(id).on_click(on_click)
         });
-        self.row_frame(index, text, reset, control)
+        self.row_frame(index > 0, text, reset, control)
     }
 
     /// A row's left side: the label with a marker after it, if any, then the help. The setting's
@@ -2890,7 +3535,7 @@ impl SettingsWindow {
     /// A setting row: its text, the Reset link when there is one, and its control.
     fn row_frame(
         &self,
-        index: usize,
+        divider: bool,
         text: impl IntoElement,
         reset: Option<impl IntoElement>,
         control: AnyElement,
@@ -2901,7 +3546,7 @@ impl SettingsWindow {
             .items_center()
             .gap(px(16.0))
             .py(px(12.0))
-            .when(index > 0, |el| {
+            .when(divider, |el| {
                 el.border_t_1().border_color(hsla(c.line_soft))
             })
             .child(text)
@@ -2911,7 +3556,7 @@ impl SettingsWindow {
     }
 
     /// The Room page: the room's file header, its profile bar and a row per setting.
-    fn room_page_view(&self, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
+    fn room_page_view(&self, sub: SubTab, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let page = div()
             .flex_1()
@@ -2924,7 +3569,7 @@ impl SettingsWindow {
             Some(Ok(room)) if sub == SubTab::ProfileFile => page
                 .child(self.room_bar(room, cx))
                 .children(self.switch_dialog(room, cx)),
-            Some(Ok(room)) => page.child(self.room_rows(room, sub, cx)),
+            Some(Ok(room)) => page.child(self.room_rows(room, sub, window, cx)),
             // The header says why.
             Some(Err(_)) => page,
             None if self.room.is_none() => page.child(self.room_picker(cx)),
@@ -3217,21 +3862,269 @@ impl SettingsWindow {
 
     /// One row per setting of core's field list, then the room's other settings
     /// (`limits.ACCOUNT.*`, `roles.ROLE.*`...), which are shown here and edited in the file.
-    fn room_rows(&self, page: &RoomPage, sub: SubTab, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.theme.sizes;
-        let rows: Vec<AnyElement> = page
-            .shown_rows()
-            .filter(|(_, row)| fields::is_advanced(&row.key) == sub.is_advanced())
-            .map(|(index, row)| self.room_setting_row(page, index, row, cx))
-            .collect();
-        div()
+    /// Room > Advanced groups them into collapsible sections with a live filter box.
+    fn room_rows(
+        &self,
+        page: &RoomPage,
+        sub: SubTab,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        if !sub.is_advanced() {
+            let rows: Vec<AnyElement> = page
+                .shown_rows()
+                .filter(|(_, row)| !fields::is_advanced(&row.key))
+                .enumerate()
+                .map(|(pos, (index, row))| self.room_setting_row(page, index, pos > 0, row, cx))
+                .collect();
+            return div()
+                .id("settings-rows-Room")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(s.pad + s.small))
+                .pb(px(s.pad))
+                .children(rows)
+                .into_any_element();
+        }
+
+        let query = self.room_filter.text();
+        let filtering = !query.trim().is_empty();
+        let sections = settings_view::group_room_advanced(page, &query);
+        let focused = self.room_filter_focus.is_focused(window);
+        let (before, after) = self.room_filter.split();
+
+        let filter_box = div()
+            .id("room-advanced-filter")
+            .flex_1()
+            .min_w_0()
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(if focused { c.accent } else { c.line }))
+            .cursor_text()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(s.text_label))
+            .track_focus(&self.room_filter_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.room_filter_focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let keystroke = &event.keystroke;
+                let typed = line_input::typed(
+                    keystroke.key_char.as_deref(),
+                    keystroke.modifiers.control,
+                    keystroke.modifiers.platform,
+                );
+                match this.room_filter.key(&keystroke.key, typed) {
+                    Outcome::Edited => {}
+                    Outcome::Cancel => {
+                        this.room_filter = LineInput::new("");
+                    }
+                    Outcome::Submit => {}
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .map(|el| {
+                if focused {
+                    el.child(before)
+                        .child(div().w(px(1.)).h(px(s.text_label)).bg(hsla(c.accent_2)))
+                        .child(after)
+                        .child(div().flex_1())
+                } else if query.is_empty() {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .text_color(hsla(c.faint))
+                            .child(words::filter_placeholder()),
+                    )
+                } else {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_color(hsla(c.text))
+                            .child(query.clone()),
+                    )
+                }
+            })
+            .when(!query.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("room-advanced-filter-clear")
+                        .flex_none()
+                        .px(px(s.tiny))
+                        .cursor_pointer()
+                        .text_color(hsla(c.muted))
+                        .hover(|style| style.text_color(hsla(c.text)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.room_filter = LineInput::new("");
+                            cx.notify();
+                        }))
+                        .child("×"),
+                )
+            });
+
+        let section_ids: Vec<String> = sections.iter().map(|section| section.id.clone()).collect();
+        let all_open = !section_ids.is_empty()
+            && section_ids
+                .iter()
+                .all(|id| self.room_advanced_expanded.contains(id));
+        let any_open = section_ids
+            .iter()
+            .any(|id| self.room_advanced_expanded.contains(id));
+
+        let toolbar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.small))
+            .px(px(s.pad + s.small))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line_soft))
+            .child(filter_box)
+            .when(!filtering && !section_ids.is_empty(), |el| {
+                let ids = section_ids.clone();
+                let expand_btn = button(
+                    &theme,
+                    "room-adv-expand-all",
+                    settings_models::text::expand_all(),
+                    false,
+                )
+                .when(all_open, |el| el.opacity(0.5).cursor_default())
+                .when(!all_open, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        for id in &ids {
+                            this.room_advanced_expanded.insert(id.clone());
+                        }
+                        cx.notify();
+                    }))
+                });
+                let collapse_btn = button(
+                    &theme,
+                    "room-adv-collapse-all",
+                    settings_models::text::collapse_all(),
+                    false,
+                )
+                .when(!any_open, |el| el.opacity(0.5).cursor_default())
+                .when(any_open, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.room_advanced_expanded.clear();
+                        cx.notify();
+                    }))
+                });
+                el.child(expand_btn).child(collapse_btn)
+            });
+
+        let mut list = div()
             .id("settings-rows-Room")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .px(px(s.pad + s.small))
-            .pb(px(s.pad))
-            .children(rows)
+            .py(px(s.pad_small))
+            .flex()
+            .flex_col()
+            .gap(px(s.small));
+
+        if sections.is_empty() && filtering {
+            list = list.child(
+                div()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(c.muted))
+                    .child(words::filter_no_match()),
+            );
+        }
+
+        for (sec_index, section) in sections.iter().enumerate() {
+            let expanded = filtering || self.room_advanced_expanded.contains(&section.id);
+            let sec_id = section.id.clone();
+            let header = div()
+                .id(ElementId::NamedInteger(
+                    "room-adv-section".into(),
+                    sec_index as u64,
+                ))
+                .flex()
+                .items_center()
+                .gap(px(s.icon_gap))
+                .py(px(s.tiny))
+                .cursor_pointer()
+                .hover(|style| style.text_color(hsla(c.accent_2)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.room_advanced_expanded.remove(&sec_id) {
+                        this.room_advanced_expanded.insert(sec_id.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(hsla(c.muted))
+                        .child(if expanded { "▾" } else { "▸" }),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(s.text_label))
+                        .text_color(hsla(c.text))
+                        .child(format!("{} ({})", section.label, section.rows.len())),
+                )
+                .when(section.custom_count > 0, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.warn))
+                            .child(words::routing_custom_count(section.custom_count)),
+                    )
+                });
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .px(px(s.pad_small))
+                .py(px(s.tiny))
+                .rounded(px(theme.radii.card))
+                .border_1()
+                .border_color(hsla(c.line_soft))
+                .bg(hsla(c.raised.alpha(0.35)))
+                .child(header);
+            if expanded {
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .pl(px(s.pad))
+                    .pt(px(s.tiny))
+                    .border_t_1()
+                    .border_color(hsla(c.line_soft));
+                for (pos, (index, row)) in section.rows.iter().enumerate() {
+                    body = body.child(self.room_setting_row(page, *index, pos > 0, row, cx));
+                }
+                card = card.child(body);
+            }
+            list = list.child(card);
+        }
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(list)
             .into_any_element()
     }
 
@@ -3242,6 +4135,7 @@ impl SettingsWindow {
         &self,
         page: &RoomPage,
         index: usize,
+        divider: bool,
         setting: &RoomFieldValue,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3300,7 +4194,7 @@ impl SettingsWindow {
                 .child(shown)
                 .into_any_element(),
         };
-        self.row_frame(index, text, reset, control)
+        self.row_frame(divider, text, reset, control)
     }
 
     fn row_control(&self, page: Page, row: Row, value: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -4267,6 +5161,10 @@ impl Render for SettingsWindow {
             self.focus_senior = false;
             self.senior_focus.focus(window, cx);
         }
+        if self.focus_untrust {
+            self.focus_untrust = false;
+            self.untrust_focus.focus(window, cx);
+        }
         let theme = self.theme.clone();
         div()
             .relative()
@@ -4277,9 +5175,10 @@ impl Render for SettingsWindow {
             .font(self.fonts.ui.clone())
             .text_size(px(theme.sizes.text))
             .text_color(hsla(theme.colors.text))
-            .child(self.page_view(cx))
+            .child(self.page_view(window, cx))
             .children(self.menu_backdrop(cx))
             .children(self.senior_modal(cx))
+            .children(self.untrust_modal(cx))
     }
 }
 

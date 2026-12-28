@@ -373,6 +373,54 @@ mod words {
             "Default: the agent's own model",
         )
     }
+    pub fn section_room() -> &'static str {
+        t("settings_view.section.room", "Room")
+    }
+    pub fn section_workspace() -> &'static str {
+        t("settings_view.section.workspace", "Workspace")
+    }
+    pub fn section_calls() -> &'static str {
+        t("settings_view.section.calls", "Calls")
+    }
+    pub fn section_mcp() -> &'static str {
+        t("settings_view.section.mcp", "MCP")
+    }
+    pub fn section_merge() -> &'static str {
+        t("settings_view.section.merge", "Merge queue")
+    }
+    pub fn section_tests() -> &'static str {
+        t("settings_view.section.tests", "Tests")
+    }
+    pub fn section_check() -> &'static str {
+        t("settings_view.section.check", "Check")
+    }
+    pub fn section_leader() -> &'static str {
+        t("settings_view.section.leader", "Leader")
+    }
+    pub fn section_accounts() -> &'static str {
+        t("settings_view.section.accounts", "Accounts")
+    }
+    pub fn section_lessons() -> &'static str {
+        t("settings_view.section.lessons", "Lessons")
+    }
+    pub fn section_vault() -> &'static str {
+        t("settings_view.section.vault", "Vault and wiki")
+    }
+    pub fn section_admission() -> &'static str {
+        t("settings_view.section.admission", "Admission")
+    }
+    pub fn section_sandbox() -> &'static str {
+        t("settings_view.section.sandbox", "Sandbox")
+    }
+    pub fn section_protect() -> &'static str {
+        t("settings_view.section.protect", "Protected paths")
+    }
+    pub fn section_limits() -> &'static str {
+        t("settings_view.section.limits", "Room budgets")
+    }
+    pub fn section_roles() -> &'static str {
+        t("settings_view.section.roles", "Roles")
+    }
 }
 
 /// The top tabs of the Settings window.
@@ -424,11 +472,7 @@ impl Tab {
                 SubTab::ProfileFile,
                 SubTab::RoomAdvanced,
             ],
-            Tab::Agents => &[
-                SubTab::Models,
-                SubTab::DisplayNames,
-                SubTab::AgentsAdvanced,
-            ],
+            Tab::Agents => &[SubTab::Models, SubTab::DisplayNames, SubTab::AgentsAdvanced],
             Tab::Appearance => &[SubTab::Theme, SubTab::AppearanceAdvanced],
             Tab::Performance => &[SubTab::Hardware, SubTab::PerformanceAdvanced],
             Tab::Misc => &[
@@ -556,9 +600,9 @@ impl SubTab {
 
     pub fn tab(self) -> Tab {
         match self {
-            SubTab::AppAndRooms
-            | SubTab::NotificationsAndTerminal
-            | SubTab::GeneralAdvanced => Tab::General,
+            SubTab::AppAndRooms | SubTab::NotificationsAndTerminal | SubTab::GeneralAdvanced => {
+                Tab::General
+            }
             SubTab::ThisRoom
             | SubTab::AgentRouting
             | SubTab::ProfileFile
@@ -1462,6 +1506,98 @@ impl RoomPage {
     }
 }
 
+/// One collapsible section of Room > Advanced settings.
+pub struct RoomSection<'a> {
+    pub id: String,
+    pub label: String,
+    pub rows: Vec<(usize, &'a RoomFieldValue)>,
+    pub custom_count: usize,
+}
+
+/// Section id for a room setting: its fixed `RoomField::section`, or the first segment of a
+/// dynamic key such as `limits.claude.weekly_cap`.
+pub fn room_section_key(row: &RoomFieldValue) -> &str {
+    row.field
+        .map(|field| field.section)
+        .unwrap_or_else(|| row.key.split('.').next().unwrap_or("other"))
+}
+
+/// Human-readable title for a room setting section.
+pub fn room_section_label(section: &str) -> String {
+    match section {
+        "room" => words::section_room().to_owned(),
+        "workspace" => words::section_workspace().to_owned(),
+        "calls" => words::section_calls().to_owned(),
+        "mcp" => words::section_mcp().to_owned(),
+        "merge" => words::section_merge().to_owned(),
+        "tests" => words::section_tests().to_owned(),
+        "check" => words::section_check().to_owned(),
+        "leader" | "posture" => words::section_leader().to_owned(),
+        "accounts" => words::section_accounts().to_owned(),
+        "lessons" => words::section_lessons().to_owned(),
+        "vault" => words::section_vault().to_owned(),
+        "admission" => words::section_admission().to_owned(),
+        "sandbox" => words::section_sandbox().to_owned(),
+        "protect" => words::section_protect().to_owned(),
+        "limits" => words::section_limits().to_owned(),
+        "roles" => words::section_roles().to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Whether `row` matches every whitespace-separated word of `query` (case-insensitive) against
+/// its key, label, help text or section title.
+pub fn room_row_matches_filter(row: &RoomFieldValue, section_label: &str, query: &str) -> bool {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|word| word.to_lowercase())
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    let key = row.key.to_lowercase();
+    let label = row
+        .field
+        .map(|field| field.label.to_lowercase())
+        .unwrap_or_default();
+    let help = row
+        .field
+        .map(|field| field.help.to_lowercase())
+        .unwrap_or_default();
+    let section = section_label.to_lowercase();
+    words.iter().all(|word| {
+        key.contains(word) || label.contains(word) || help.contains(word) || section.contains(word)
+    })
+}
+
+/// Groups the Room > Advanced rows into ordered collapsible sections, filtered by `query`.
+pub fn group_room_advanced<'a>(page: &'a RoomPage, query: &str) -> Vec<RoomSection<'a>> {
+    let mut sections: Vec<RoomSection<'a>> = Vec::new();
+    for (index, row) in page
+        .shown_rows()
+        .filter(|(_, row)| fields::is_advanced(&row.key))
+    {
+        let id = room_section_key(row);
+        let label = room_section_label(id);
+        if !room_row_matches_filter(row, &label, query) {
+            continue;
+        }
+        let custom = usize::from(marker(row).is_some());
+        if let Some(existing) = sections.iter_mut().find(|section| section.id == id) {
+            existing.rows.push((index, row));
+            existing.custom_count += custom;
+        } else {
+            sections.push(RoomSection {
+                id: id.to_owned(),
+                label,
+                rows: vec![(index, row)],
+                custom_count: custom,
+            });
+        }
+    }
+    sections
+}
+
 /// A change the Room page asks roomia-core for. Each is logged in the room's
 /// `profile-changes.jsonl` as `user (app)`.
 #[derive(Clone, Debug, PartialEq)]
@@ -1890,7 +2026,13 @@ impl MiscRead {
 
 pub enum MiscData {
     Editable(MiscEditable),
-    Entries(Vec<(String, String)>),
+    /// Trusted workspace paths recorded in `trusted.json`.
+    Trusted(Vec<PathBuf>),
+}
+
+/// Removes `path` from the trusted folders list. Only removes trust; never grants it.
+pub fn remove_trusted_folder(path: &Path) -> anyhow::Result<PathBuf> {
+    trust::remove(path)
 }
 
 pub struct MiscEditable {
@@ -1926,6 +2068,110 @@ pub struct MiscGroup {
     pub windows: Vec<BudgetRow>,
     /// The Routing page's pin mark for this agent, when it has one.
     pub pin_mark: Option<PinMark>,
+}
+
+/// Compact one-line overview of an agent's routing settings, readable without expanding the card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutingSummary {
+    pub enabled: Option<bool>,
+    pub role: Option<String>,
+    pub sandbox: Option<String>,
+    pub details: Vec<String>,
+    pub custom_count: usize,
+}
+
+impl RoutingSummary {
+    pub fn from_group(group: &MiscGroup, advanced: bool) -> Self {
+        let mut enabled = None;
+        let mut role = None;
+        let mut sandbox = None;
+        let mut details = Vec::new();
+        let mut custom_count = 0usize;
+
+        if !advanced && roomia_core::agent_limits::sandbox_lock(&group.name).is_some() {
+            sandbox = Some("required".to_owned());
+        }
+
+        for row in &group.rows {
+            if row.field.advanced != advanced {
+                continue;
+            }
+            if row.marker.is_some() {
+                custom_count += 1;
+            }
+            let value = row.value.trim();
+            if !advanced {
+                match row.field.key {
+                    "enabled" => enabled = Some(value == "true"),
+                    "role" => {
+                        role = row
+                            .role
+                            .as_ref()
+                            .map(|menu| menu.shown_label())
+                            .or_else(|| (!value.is_empty()).then(|| value.to_owned()));
+                    }
+                    "sandbox" => {
+                        if sandbox.is_none() {
+                            let shown = if value.is_empty() {
+                                row.field.default
+                            } else {
+                                value
+                            };
+                            if !shown.is_empty() {
+                                sandbox = Some(shown.to_owned());
+                            }
+                        }
+                    }
+                    "routes" if !value.is_empty() => details.push(format!("routes: {value}")),
+                    "chairs" if !value.is_empty() => details.push(format!("chairs: {value}")),
+                    "mode" if !value.is_empty() => details.push(format!("mode: {value}")),
+                    "workspace" if !value.is_empty() => details.push(format!("lock: {value}")),
+                    "timeout" if !value.is_empty() => details.push(format!("timeout: {value}")),
+                    "hard_timeout" if !value.is_empty() => details.push(format!("hard: {value}")),
+                    "plan" if !value.is_empty() => details.push(format!("plan: {value}")),
+                    "backend" if !value.is_empty() => details.push(format!("backend: {value}")),
+                    "above_default.role" if !value.is_empty() && value != "ask" => {
+                        details.push(format!("above role: {value}"));
+                    }
+                    "above_default.caps" if !value.is_empty() && value != "ask" => {
+                        details.push(format!("above time: {value}"));
+                    }
+                    _ => {}
+                }
+            } else {
+                match row.field.key {
+                    "weight" if !value.is_empty() => details.push(format!("weight: {value}")),
+                    "tiers" if !value.is_empty() => details.push(format!("tiers: {value}")),
+                    "chairs_total" if !value.is_empty() => {
+                        details.push(format!("all-room chairs: {value}"));
+                    }
+                    "limits.five_hour" if !value.is_empty() => {
+                        details.push(format!("5 h cap: {value}"));
+                    }
+                    "limits.weekly" if !value.is_empty() => {
+                        details.push(format!("weekly cap: {value}"));
+                    }
+                    "models" if !value.is_empty() => details.push(format!("models: {value}")),
+                    "conversation" if value == "true" => details.push("conversation".to_owned()),
+                    "allow_connected_apps" if value == "true" => {
+                        details.push("connected apps".to_owned());
+                    }
+                    "approval" if !value.is_empty() && value != "ask" => {
+                        details.push(format!("{}: {value}", row.field.label));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Self {
+            enabled,
+            role,
+            sandbox,
+            details,
+            custom_count,
+        }
+    }
 }
 
 pub struct MiscRow {
@@ -2024,12 +2270,7 @@ impl MiscSource {
                     read_debug(path.as_deref().context("No theme path.")?).map(MiscData::Editable)
                 }
                 MiscTab::Names => read_names().map(MiscData::Editable),
-                MiscTab::Trust => Ok(MiscData::Entries(
-                    trust::entries()?
-                        .into_iter()
-                        .map(|path| (path.display().to_string(), String::new()))
-                        .collect(),
-                )),
+                MiscTab::Trust => Ok(MiscData::Trusted(trust::entries()?.into_iter().collect())),
             }
         })();
         MiscRead {
@@ -2293,7 +2534,10 @@ fn approval_kinds() -> [(ApprovalKind, &'static str); 4] {
         (ApprovalKind::QuotaAsk, words::approval_quota()),
         (ApprovalKind::Role, words::approval_role()),
         (ApprovalKind::Caps, words::approval_caps()),
-        (ApprovalKind::ConversationLimit, words::approval_conversation()),
+        (
+            ApprovalKind::ConversationLimit,
+            words::approval_conversation(),
+        ),
     ]
 }
 
@@ -2978,10 +3222,7 @@ mod tests {
         assert_eq!(settings_key_sub_tab("posture.mode"), SubTab::AppAndRooms);
         assert_eq!(settings_key_sub_tab(THEME_FILE_KEY), SubTab::Theme);
         assert_eq!(settings_key_sub_tab(GPU_KEY), SubTab::Hardware);
-        assert_eq!(
-            settings_key_sub_tab("roomia_binary"),
-            SubTab::AboutAdvanced
-        );
+        assert_eq!(settings_key_sub_tab("roomia_binary"), SubTab::AboutAdvanced);
         for key in [
             "poll.room_ms",
             "close.cancel_wait_s",
@@ -3298,10 +3539,7 @@ mod tests {
     #[test]
     fn general_rows_follow_core_fields() {
         let rows = general_rows();
-        assert_eq!(
-            rows.len(),
-            settings::FIELDS.len() - 2 + DECIMAL_ROWS.len()
-        );
+        assert_eq!(rows.len(), settings::FIELDS.len() - 2 + DECIMAL_ROWS.len());
         assert!(find_row(Page::General, THEME_FILE_KEY).is_none());
         // The graphics card is a Performance row, not a General one.
         assert!(find_row(Page::General, GPU_KEY).is_none());
@@ -4378,6 +4616,55 @@ mod tests {
         );
         run(RoomAction::Set("vault.wiki_agent", "".into()), &read()?)?;
         assert!(!fs::read_to_string(dir.path().join("room.toml"))?.contains("wiki_agent = "));
+        Ok(())
+    }
+
+    #[test]
+    fn routing_summary_reads_common_and_advanced_fields() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        standard_room(dir.path())?;
+        let page = read_routing_with(Some(dir.path()), None, &[])?;
+        let codex = page
+            .groups
+            .iter()
+            .find(|group| group.name == "codex")
+            .unwrap();
+        let common = RoutingSummary::from_group(codex, false);
+        assert_eq!(common.enabled, Some(true));
+        assert_eq!(common.role.as_deref(), Some("Junior (default)"));
+        assert_eq!(common.sandbox.as_deref(), Some("inherited"));
+        assert_eq!(common.custom_count, 0);
+
+        let advanced = RoutingSummary::from_group(codex, true);
+        assert!(advanced.enabled.is_none());
+        assert!(
+            advanced
+                .details
+                .iter()
+                .any(|item| item.starts_with("weight:"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn room_advanced_groups_into_sections_and_filters() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        standard_room(dir.path())?;
+        let page = RoomPage::read(dir.path(), false).map_err(|error| anyhow!(error))?;
+        let all_sections = group_room_advanced(&page, "");
+        assert!(all_sections.len() >= 10, "sections: {}", all_sections.len());
+        let grouped_count: usize = all_sections.iter().map(|s| s.rows.len()).sum();
+        let expected_count = page
+            .shown_rows()
+            .filter(|(_, row)| fields::is_advanced(&row.key))
+            .count();
+        assert_eq!(grouped_count, expected_count);
+
+        let filtered = group_room_advanced(&page, "sandbox");
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().all(|s| !s.rows.is_empty()));
+        assert!(filtered.iter().any(|s| s.id == "sandbox"));
+        assert!(group_room_advanced(&page, "zzz-no-such-setting-xyz").is_empty());
         Ok(())
     }
 }
