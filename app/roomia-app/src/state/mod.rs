@@ -69,6 +69,7 @@ pub mod room;
 pub mod room_actions;
 pub mod room_usage;
 pub mod rooms;
+pub mod scores;
 pub mod settings;
 pub mod settings_budgets;
 pub mod settings_controls;

@@ -10,6 +10,7 @@ use std::{
     fs::{self, TryLockError},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 
@@ -52,6 +53,8 @@ const CLAIMS_FILE: &str = "claims.json";
 const MAX_CLAIMS_BYTES: u64 = 64 * 1024;
 /// In a saved bundle: the observation that is still to be added to the results.
 const PENDING: &str = "pending.json";
+/// Held while a result is saved, so that `--stop-with-stdin` never cuts a save short.
+static SAVING: Mutex<()> = Mutex::new(());
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -76,6 +79,230 @@ pub struct Args {
     /// Run the sessions; without it only the plan is printed.
     #[arg(long)]
     yes: bool,
+    /// Print what happens as JSON, one object per line.
+    #[arg(long)]
+    json: bool,
+    /// Stop at once when standard input closes. The desktop app holds the other end, so a test
+    /// it started ends with it, however the app ends.
+    #[arg(long, hide = true)]
+    stop_with_stdin: bool,
+}
+
+/// What a run says. People read [`Event::text`]; `--json` prints the event itself.
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Event<'a> {
+    /// This build has no problems to run.
+    Empty {
+        edition: &'a str,
+    },
+    Plan(Plan<'a>),
+    /// The end of a call without `--yes`. `problem` is why this computer cannot run the sessions.
+    NotStarted {
+        problem: Option<String>,
+    },
+    SessionStarted {
+        at: usize,
+        of: usize,
+        name: &'a str,
+    },
+    /// The session has a result, and it is saved.
+    SessionEnded {
+        at: usize,
+        of: usize,
+        name: &'a str,
+        usable: bool,
+        /// The model that answered instead of the one asked; the result is then not counted.
+        other_model: Option<&'a str>,
+        /// The model asked for.
+        model: &'a str,
+        seconds: f64,
+        tokens: u64,
+    },
+    /// Every session of the plan has run.
+    AllRun {
+        sessions: usize,
+        tokens: u64,
+    },
+    /// The model's notes, as `roomia scores` prints them.
+    Results {
+        notes: String,
+    },
+    /// The run stopped early and can go on later.
+    Paused {
+        reason: &'a str,
+    },
+}
+
+/// What a run would do, or is about to do.
+#[derive(Serialize)]
+struct Plan<'a> {
+    edition: &'a str,
+    service: &'a str,
+    model: &'a str,
+    effort: Option<&'a str>,
+    quick: bool,
+    category: Option<Category>,
+    sessions: usize,
+    /// The names of the sessions that already have a result.
+    done: Vec<String>,
+    to_run: usize,
+    /// `None` when nothing is left to run.
+    cost: Option<Price>,
+    /// Where the result files are kept.
+    folder: String,
+}
+
+/// The predicted share of the tightest quota window, in the menu's words.
+#[derive(Serialize)]
+struct Price {
+    /// `free`, `points` or `unknown`.
+    kind: &'static str,
+    /// Of all the sessions together.
+    total: Option<String>,
+    /// Of one session.
+    session: Option<String>,
+    window: Option<String>,
+    left: Option<String>,
+    left_window: Option<String>,
+    resets: Option<String>,
+}
+
+impl Price {
+    fn new(outlook: &Outlook, sessions: usize, now: DateTime<Utc>) -> Self {
+        let (kind, predicted) = match outlook.cost {
+            Cost::Free => ("free", None),
+            Cost::Points { predicted, .. } => ("points", Some(predicted)),
+            Cost::Unknown => ("unknown", None),
+        };
+        let left = outlook.left.as_ref();
+        Self {
+            kind,
+            total: predicted.map(|points| menu::points(points * sessions as f64)),
+            session: predicted.map(menu::points),
+            window: predicted.and(outlook.window.clone()),
+            left: left.map(|(left, _)| format!("{left:.0}%")),
+            left_window: left.map(|(_, window)| window.clone()),
+            resets: left
+                .and(outlook.resets_at)
+                .map(|reset| posture::reset_time(reset, now)),
+        }
+    }
+
+    fn text(&self) -> String {
+        let cost = match (&self.total, &self.session) {
+            (Some(total), Some(session)) => {
+                let of = self
+                    .window
+                    .as_ref()
+                    .map(|window| format!(" of the {window} window"))
+                    .unwrap_or_default();
+                format!("about {total}{of} ({session} a session)")
+            }
+            _ if self.kind == "free" => "free".to_owned(),
+            _ => "unknown, no job of this model has been measured".to_owned(),
+        };
+        let left = match (&self.left, &self.left_window) {
+            (Some(left), Some(window)) => {
+                let resets = self
+                    .resets
+                    .as_ref()
+                    .map(|reset| format!(", resets {reset}"))
+                    .unwrap_or_default();
+                format!("; {left} of {window} left{resets}")
+            }
+            _ => String::new(),
+        };
+        format!("Predicted cost: {cost}{left}.")
+    }
+}
+
+impl Plan<'_> {
+    fn text(&self) -> String {
+        let category = self
+            .category
+            .map(|category| format!(", {}", category.name()))
+            .unwrap_or_default();
+        let mut lines = vec![
+            format!(
+                "Test of {} {}, effort {}: edition {}, {}{category}",
+                self.service,
+                self.model,
+                self.effort.unwrap_or("default"),
+                self.edition,
+                if self.quick { "quick" } else { "full" },
+            ),
+            format!(
+                "{} sessions: {} done, {} to run.",
+                self.sessions,
+                self.done.len(),
+                self.to_run
+            ),
+        ];
+        if !self.done.is_empty() {
+            lines.push(format!("Done: {}", self.done.join(", ")));
+        }
+        lines.extend(self.cost.as_ref().map(Price::text));
+        lines.join("\n")
+    }
+}
+
+impl Event<'_> {
+    /// The words for a person; `None` for what only a program follows.
+    fn text(&self) -> Option<String> {
+        Some(match self {
+            Self::Empty { edition } => format!(
+                "There are no test problems of edition {edition} in this build yet; nothing to \
+                 run."
+            ),
+            Self::Plan(plan) => plan.text(),
+            Self::NotStarted { problem } => {
+                let problem = problem
+                    .as_ref()
+                    .map(|problem| format!("This computer cannot run them: {problem}\n"))
+                    .unwrap_or_default();
+                format!("{problem}Nothing was started. Add --yes to run the sessions.")
+            }
+            Self::SessionStarted { .. } => return None,
+            Self::SessionEnded {
+                at,
+                of,
+                name,
+                usable,
+                other_model,
+                model,
+                seconds,
+                tokens,
+            } => {
+                let result = match other_model {
+                    Some(other) => format!("answered by {other}, not {model}: not counted"),
+                    None if *usable => "usable".to_owned(),
+                    None => "not usable".to_owned(),
+                };
+                format!("{at} of {of}, {name}: {result} ({seconds:.0} s, {tokens} tokens)")
+            }
+            Self::AllRun { sessions, tokens } => {
+                format!("{sessions} sessions run, {tokens} tokens.")
+            }
+            Self::Results { notes } => {
+                format!("\n{notes}\nThese results are on this computer only; nothing was sent.")
+            }
+            Self::Paused { reason } => (*reason).to_owned(),
+        })
+    }
+}
+
+/// Ends this process when standard input closes. The sandboxes die with the process that started
+/// them, and what was saved stays for `--resume`.
+fn stop_with_stdin() -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("stop-with-stdin".to_owned())
+        .spawn(|| {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+            std::process::exit(130);
+        })?;
+    Ok(())
 }
 
 /// Runs one session. An implementation runs the agent with `folder` as its workspace, in the
@@ -339,6 +566,9 @@ fn finished(observations: Vec<Observation>, who: &Who) -> (BTreeSet<(String, u32
 }
 
 pub fn run(args: &Args, room_path: &Path) -> Result<()> {
+    if args.stop_with_stdin {
+        stop_with_stdin()?;
+    }
     // As for `roomia quota`: the accounts and their caps can be read without a room.
     let room = room_path
         .join("sessions.json")
@@ -414,8 +644,15 @@ pub fn run(args: &Args, room_path: &Path) -> Result<()> {
         &mut Shipped(&instance),
         &mut account,
         // A reader that went away must not end a run with paid sessions in it.
-        &mut |line| {
-            let _ = writeln!(io::stdout(), "{line}");
+        &mut |event| {
+            let line = if args.json {
+                serde_json::to_string(event).ok()
+            } else {
+                event.text()
+            };
+            if let Some(line) = line {
+                let _ = writeln!(io::stdout(), "{line}");
+            }
         },
     )
 }
@@ -434,7 +671,7 @@ fn execute(
     entries: &[Entry],
     sessions: &mut dyn Sessions,
     account: &mut dyn Account,
-    say: &mut dyn FnMut(&str),
+    say: &mut dyn FnMut(&Event),
 ) -> Result<()> {
     let who = &request.who;
     ensure!(
@@ -442,9 +679,7 @@ fn execute(
         "a quick run is of one category: add --category build|analyze|document|plan"
     );
     if entries.is_empty() {
-        say(&format!(
-            "There are no test problems of edition {EDITION} in this build yet; nothing to run."
-        ));
+        say(&Event::Empty { edition: EDITION });
         return Ok(());
     }
     let mut ids = BTreeSet::new();
@@ -489,35 +724,23 @@ fn execute(
     }
     let isolation = isolation(problems.values());
 
-    let category = scope
-        .category
-        .map(|category| format!(", {}", category.name()))
-        .unwrap_or_default();
-    say(&format!(
-        "Test of {} {}, effort {}: edition {EDITION}, {}{category}",
-        who.service,
-        who.model,
-        who.effort.as_deref().unwrap_or("default"),
-        if scope.quick { "quick" } else { "full" },
-    ));
-    say(&format!(
-        "{} sessions: {} done, {} to run.",
-        planned.len(),
-        done.len(),
-        todo.len()
-    ));
-    if !done.is_empty() {
-        let names: Vec<String> = done.iter().map(Planned::name).collect();
-        say(&format!("Done: {}", names.join(", ")));
-    }
-    if !todo.is_empty() {
-        say(&cost_line(&account.outlook(), todo.len(), Utc::now()));
-    }
+    say(&Event::Plan(Plan {
+        edition: EDITION,
+        service: &who.service,
+        model: &who.model,
+        effort: who.effort.as_deref(),
+        quick: scope.quick,
+        category: scope.category,
+        sessions: planned.len(),
+        done: done.iter().map(Planned::name).collect(),
+        to_run: todo.len(),
+        cost: (!todo.is_empty()).then(|| Price::new(&account.outlook(), todo.len(), Utc::now())),
+        folder: store.dir().display().to_string(),
+    }));
     if !request.yes {
-        if let Err(error) = &isolation {
-            say(&format!("This computer cannot run them: {error:#}"));
-        }
-        say("Nothing was started. Add --yes to run the sessions.");
+        say(&Event::NotStarted {
+            problem: isolation.err().map(|error| format!("{error:#}")),
+        });
         return Ok(());
     }
 
@@ -537,13 +760,13 @@ fn execute(
         };
         running.go(&todo, cli, sessions, account, say)?
     };
-    say("");
-    say(&scores_cmd::notes(store, EDITION, &who.model)?);
-    say("These results are on this computer only; nothing was sent.");
+    say(&Event::Results {
+        notes: scores_cmd::notes(store, EDITION, &who.model)?,
+    });
     match stop {
         None => Ok(()),
         Some(Stop::Paused(why)) => {
-            say(&why);
+            say(&Event::Paused { reason: &why });
             Ok(())
         }
         Some(Stop::Failed(why)) => bail!(why),
@@ -581,38 +804,6 @@ fn isolation<'a>(problems: impl Iterator<Item = &'a Box<dyn Problem>>) -> Result
         }
     }
     Ok(())
-}
-
-/// The predicted share of the tightest quota window, in the menu's words.
-fn cost_line(outlook: &Outlook, sessions: usize, now: DateTime<Utc>) -> String {
-    let cost = match outlook.cost {
-        Cost::Free => "free".to_owned(),
-        Cost::Points { predicted, .. } => {
-            let of = outlook
-                .window
-                .as_ref()
-                .map(|window| format!(" of the {window} window"))
-                .unwrap_or_default();
-            format!(
-                "about {}{of} ({} a session)",
-                menu::points(predicted * sessions as f64),
-                menu::points(predicted)
-            )
-        }
-        Cost::Unknown => "unknown, no job of this model has been measured".to_owned(),
-    };
-    let left = outlook
-        .left
-        .as_ref()
-        .map(|(left, window)| {
-            let resets = outlook
-                .resets_at
-                .map(|reset| format!(", resets {}", posture::reset_time(reset, now)))
-                .unwrap_or_default();
-            format!("; {left:.0}% of {window} left{resets}")
-        })
-        .unwrap_or_default();
-    format!("Predicted cost: {cost}{left}.")
 }
 
 fn lock(runs: &Path, key: &str) -> Result<fs::File> {
@@ -870,7 +1061,7 @@ impl Running<'_> {
         mut cli: String,
         sessions: &mut dyn Sessions,
         account: &mut dyn Account,
-        say: &mut dyn FnMut(&str),
+        say: &mut dyn FnMut(&Event),
     ) -> Result<Option<Stop>> {
         let who = self.who;
         let mut tokens = 0u64;
@@ -893,6 +1084,11 @@ impl Running<'_> {
                 2 => 30,
                 _ => 60,
             };
+            say(&Event::SessionStarted {
+                at: at + 1,
+                of: todo.len(),
+                name: &name,
+            });
             let ran = sessions.run(&Session {
                 folder: folder.path(),
                 service: &who.service,
@@ -995,22 +1191,22 @@ impl Running<'_> {
                     return Ok(Some(not_a_result(&reason)));
                 }
             };
-            save(self.runs, &id, &bundle, self.store, &observation)?;
-            log("recorded", None)?;
+            {
+                let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+                save(self.runs, &id, &bundle, self.store, &observation)?;
+                log("recorded", None)?;
+            }
 
-            let result = match &answered_by {
-                Some(other) if *other != who.model => {
-                    format!("answered by {other}, not {}: not counted", who.model)
-                }
-                _ if observation.usable == Some(true) => "usable".to_owned(),
-                _ => "not usable".to_owned(),
-            };
-            say(&format!(
-                "{} of {}, {name}: {result} ({seconds:.0} s, {} tokens)",
-                at + 1,
-                todo.len(),
-                ran.tokens
-            ));
+            say(&Event::SessionEnded {
+                at: at + 1,
+                of: todo.len(),
+                name: &name,
+                usable: observation.usable == Some(true),
+                other_model: answered_by.as_deref().filter(|other| *other != who.model),
+                model: &who.model,
+                seconds,
+                tokens: ran.tokens,
+            });
             if !cli.is_empty() && cli != version && at + 1 < todo.len() {
                 return Ok(Some(Stop::Paused(format!(
                     "Stopped: the CLI of {} changed from {cli} to {version}, and results are kept \
@@ -1020,7 +1216,10 @@ impl Running<'_> {
             }
             cli = version;
         }
-        say(&format!("{} sessions run, {tokens} tokens.", todo.len()));
+        say(&Event::AllRun {
+            sessions: todo.len(),
+            tokens,
+        });
         Ok(None)
     }
 }
@@ -1234,6 +1433,8 @@ mod tests {
         sessions: Fakes,
         account: Allowance,
         said: Vec<String>,
+        /// The same, as `--json` prints it.
+        events: Vec<serde_json::Value>,
     }
 
     impl Bench {
@@ -1244,6 +1445,7 @@ mod tests {
                 sessions: Fakes::default(),
                 account: Allowance { room: usize::MAX },
                 said: Vec::new(),
+                events: Vec::new(),
             }
         }
 
@@ -1258,14 +1460,26 @@ mod tests {
         fn run(&mut self, request: &Request) -> Result<()> {
             let store = self.store();
             let said = &mut self.said;
+            let events = &mut self.events;
             execute(
                 request,
                 &store,
                 &self.entries,
                 &mut self.sessions,
                 &mut self.account,
-                &mut |line| said.push(line.to_owned()),
+                &mut |event| {
+                    said.extend(event.text());
+                    events.push(serde_json::to_value(event).unwrap());
+                },
             )
+        }
+
+        /// The names of the events, in order.
+        fn event_names(&self) -> Vec<&str> {
+            self.events
+                .iter()
+                .map(|event| event["event"].as_str().unwrap())
+                .collect()
         }
 
         fn said(&self) -> String {
@@ -1376,6 +1590,59 @@ mod tests {
         assert!(said.contains("12 sessions: 0 done, 12 to run."), "{said}");
         assert!(said.contains("about 6% of the 5h window"), "{said}");
         assert!(said.contains("Nothing was started"), "{said}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_plan_event_holds_the_sessions_the_cost_and_the_folder() -> Result<()> {
+        let mut bench = Bench::new(catalog_of(6));
+        let request = Request {
+            yes: false,
+            ..quick_documents()
+        };
+        bench.run(&request)?;
+        assert_eq!(bench.event_names(), ["plan", "not_started"]);
+        let plan = &bench.events[0];
+        assert_eq!(plan["sessions"], 12);
+        assert_eq!(plan["to_run"], 12);
+        assert_eq!(plan["quick"], true);
+        assert_eq!(plan["category"], "document");
+        assert_eq!(plan["cost"]["kind"], "points");
+        assert_eq!(plan["cost"]["total"], "6%");
+        assert_eq!(plan["cost"]["session"], "0.5%");
+        assert_eq!(plan["cost"]["window"], "5h");
+        assert_eq!(plan["cost"]["left"], "80%");
+        let folder = bench.store().dir().display().to_string();
+        assert_eq!(plan["folder"], folder.as_str());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn events_follow_each_session_and_the_pause() -> Result<()> {
+        let mut bench = Bench::new(catalog_of(6));
+        bench.account.room = 2;
+        bench.sessions.steps = VecDeque::from([Step::Good, Step::OtherModel]);
+        bench.run(&quick_documents())?;
+        assert_eq!(
+            bench.event_names(),
+            [
+                "plan",
+                "session_started",
+                "session_ended",
+                "session_started",
+                "session_ended",
+                "results",
+                "paused",
+            ]
+        );
+        assert_eq!(bench.events[1]["at"], 1);
+        assert_eq!(bench.events[1]["of"], 12);
+        assert_eq!(bench.events[2]["usable"], true);
+        assert_eq!(bench.events[2]["other_model"], serde_json::Value::Null);
+        assert_eq!(bench.events[4]["other_model"], "other");
+        let reason = bench.events[6]["reason"].as_str().unwrap();
+        assert!(reason.contains("the cap is reached"), "{reason}");
         Ok(())
     }
 
