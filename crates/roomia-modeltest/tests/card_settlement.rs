@@ -24,6 +24,10 @@ fn edition_builds_distinct_observations() -> Result<()> {
         (Family::Code, roomia_modeltest::booking::PROBLEM_ID),
         (Family::Data, PROBLEM_ID),
         (
+            Family::Data,
+            roomia_modeltest::quotation_workbook::PROBLEM_ID,
+        ),
+        (
             Family::Document,
             roomia_modeltest::travel_notice::PROBLEM_ID,
         ),

@@ -35,7 +35,7 @@ pub fn problems(edition: &str) -> Vec<Entry> {
         return Vec::new();
     }
     type Maker = fn(u8, u64) -> Result<Box<dyn Problem>>;
-    let makers: [Maker; 3] = [
+    let makers: [Maker; 4] = [
         |level, seed| {
             Ok(Box::new(crate::travel_notice::TravelNotice::new(
                 level, seed,
@@ -46,6 +46,11 @@ pub fn problems(edition: &str) -> Vec<Entry> {
             Ok(Box::new(crate::card_settlement::CardSettlement::new(
                 level, seed,
             )?))
+        },
+        |level, seed| {
+            Ok(Box::new(
+                crate::quotation_workbook::QuotationWorkbook::new(level, seed)?,
+            ))
         },
     ];
     let mut entries = Vec::new();
