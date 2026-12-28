@@ -3952,6 +3952,15 @@ pub fn capture(cmd: Command, timeout: Duration) -> Result<Output> {
 
 /// Capture a catalog without logging, with a bound on stdout and stderr together.
 pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<Output> {
+    watch_model_catalog(cmd, timeout, |_| Ok(()))
+}
+
+/// As [`capture_model_catalog`] for a server: it is stopped when `on_line` fails.
+pub(crate) fn watch_model_catalog(
+    cmd: Command,
+    timeout: Duration,
+    on_line: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Output> {
     spawn(
         cmd,
         ProcessLimits {
@@ -3959,7 +3968,7 @@ pub(crate) fn capture_model_catalog(cmd: Command, timeout: Duration) -> Result<O
             output_limit: Some(16 << 20),
             ..timeout.into()
         },
-        |_| Ok(()),
+        on_line,
     )
 }
 
