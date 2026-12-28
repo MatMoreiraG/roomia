@@ -19,7 +19,8 @@ use roomia_core::{
     roles::Role,
     room::Room,
     vault::{
-        NewNote, NoteActor, NoteChange, Vault,
+        Names, NewNote, NoteActor, NoteChange, Vault,
+        affects::{Affects, FileRow, Look},
         claims::{Claim, ClaimCheck},
         explain_run::{Answer, Explained, Progress},
         garden::{self, Batch, GardenAuthor, GardenRun},
@@ -27,7 +28,7 @@ use roomia_core::{
         lint::LintReport,
         metrics,
         note::NoteType,
-        obsidian, retrieve,
+        obsidian, parts, retrieve,
     },
 };
 
@@ -277,6 +278,221 @@ pub fn delete_user_note(room: &Room, slug: &str) -> Result<PathBuf> {
     vault
         .delete_note(NoteActor::User, &path)?
         .context("no vault yet: run `roomia vault init`")
+}
+
+/// `roomia note new-user [TITLE] [--file F]`: creates `user/NAME.md` and returns where it is.
+/// The name comes from the title, else from the time. The caller has checked that the user runs
+/// it.
+pub fn new_user_note(room: &Room, title: Option<&str>, file: Option<&Path>) -> Result<PathBuf> {
+    let vault = existing(room)?;
+    let title = title.map(str::trim).filter(|title| !title.is_empty());
+    let text = match file {
+        Some(file) => std::fs::read_to_string(file)
+            .with_context(|| format!("could not read {}", file.display()))?,
+        None => title.map_or_else(String::new, |title| format!("# {title}\n\n")),
+    };
+    let stem = match title {
+        Some(title) => {
+            // A cut can land on a joining dash.
+            let stem: String = roomia_core::vault::slug(title).chars().take(100).collect();
+            stem.trim_end_matches('-').to_owned()
+        }
+        None => format!("note-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")),
+    };
+    let folder = vault.root().join("user");
+    std::fs::create_dir_all(&folder)
+        .with_context(|| format!("could not create {}", folder.display()))?;
+    for number in 1..=100 {
+        let name = if number == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}-{number}.md")
+        };
+        let path = folder.join(&name);
+        // Taking the name first keeps an existing note from being written over.
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not create {}", path.display()));
+            }
+        }
+        if let Err(error) = vault.save_user_note(NoteActor::User, &format!("user/{name}"), &text) {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        return Ok(path);
+    }
+    bail!("no unused file name for {stem} under user/")
+}
+
+/// `roomia note copy NAME`: returns where the copy is. The caller has checked that the user
+/// runs it.
+pub fn copy_to_user_note(room: &Room, name: &str) -> Result<PathBuf> {
+    existing(room)?
+        .copy_note(NoteActor::User, name, None)?
+        .context("no vault yet: run `roomia vault init`")
+}
+
+/// `roomia vault affects PATH`: for a file or a note, what its file note affects and the notes
+/// that link to the note.
+pub fn affects(room: &Room, cwd: &Path, path: &Path) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let listed = vault.all_notes(false)?;
+    let names = Names::new(
+        listed
+            .iter()
+            .map(|listed| (listed.path.as_str(), listed.note.aliases())),
+    );
+    let relative = workspace_relative(&workspace, cwd, path)
+        .ok()
+        .filter(|relative| !relative.is_empty());
+    let file_note = relative.as_deref().and_then(|file| {
+        listed.iter().position(|listed| {
+            let note = &listed.note;
+            note.note_type() == Some("file")
+                && !note.belongs_to_user()
+                && note.status() != Some("removed")
+                && (note.field("path") == Some(file) || note.paths().contains(&file))
+        })
+    });
+    let found = file_note.or_else(|| path.to_str().and_then(|name| names.named(name)));
+    let Some(at) = found else {
+        let file = relative
+            .filter(|relative| workspace.join(relative).exists())
+            .with_context(|| format!("no file or note matches {}", path.display()))?;
+        let mut out = format!("{file} has no file note, so what it affects is not known.\n");
+        let anchored = vault.notes(&file)?;
+        let anchored: Vec<String> = anchored.iter().map(|found| found.path.clone()).collect();
+        section_all(&mut out, "Notes anchored at it", &anchored);
+        return Ok(out);
+    };
+    let target = &listed[at];
+    let mut out = format!("{}\n", target.path);
+    match vault.affects(&target.path)? {
+        Some(found) => write_affects(&mut out, &found),
+        None => {
+            let anchors: Vec<String> = target
+                .note
+                .paths()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            section_all(&mut out, "Anchored at", &anchors);
+        }
+    }
+    let backlinks: Vec<String> = listed
+        .iter()
+        .enumerate()
+        .filter(|(other, listed)| {
+            *other != at
+                && listed
+                    .note
+                    .links()
+                    .iter()
+                    .any(|link| names.named(link) == Some(at))
+        })
+        .map(|(_, listed)| listed.path.clone())
+        .collect();
+    if backlinks.is_empty() {
+        out.push_str("No backlinks.\n");
+    } else {
+        section_all(&mut out, "Linked from", &backlinks);
+    }
+    Ok(out)
+}
+
+fn write_affects(out: &mut String, found: &Affects) {
+    let count = |lines: &Option<usize>| {
+        lines.map_or_else(String::new, |lines| format!(" ({lines} lines)"))
+    };
+    let look = match &found.look {
+        Look::Fresh => "fresh".to_owned(),
+        Look::Untied => "names no code".to_owned(),
+        Look::Little { lines } => format!("changed a little{}", count(lines)),
+        Look::Changed { path, lines } => format!("{path} changed{}", count(lines)),
+        Look::Gone { path } => format!("{path} is gone"),
+        Look::Unknown { path } => format!("nothing to compare {path} with"),
+    };
+    let _ = writeln!(out, "File: {} ({look})", found.file);
+    let row = |row: &FileRow| match &row.note {
+        Some(note) => format!("{} ({note})", row.file),
+        None => row.file.clone(),
+    };
+    let users: Vec<String> = found.users.iter().map(row).collect();
+    if users.is_empty() {
+        out.push_str("No file was found that imports it.\n");
+    } else {
+        section_all(out, "Imported by", &users);
+    }
+    if found.further > 0 {
+        let _ = writeln!(out, "{} more files import one of these.", found.further);
+    }
+    if found.tested_inside {
+        out.push_str("The file holds tests of its own.\n");
+    }
+    let tests: Vec<String> = found.tests.iter().map(row).collect();
+    section_all(out, "Tests", &tests);
+    section_all(out, "Commands a job runs for it", &found.commands);
+    if !found.trusted && !found.commands.is_empty() {
+        out.push_str("The workspace is not trusted: jobs land without running them.\n");
+    }
+    section_all(out, "Decisions and problems", &found.tied);
+    section_all(out, "Room rules", &found.room_rules);
+}
+
+/// Like [`section`], with no cap; nothing when `items` is empty.
+fn section_all(out: &mut String, title: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "{title}: {}", items.len());
+    for item in items {
+        let _ = writeln!(out, "- {item}");
+    }
+}
+
+/// `roomia vault explain --list`: one line per wiki part with its state, the age of an outdated
+/// one and its estimated tokens. No model call.
+pub fn list_parts(room: &Room) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.wiki() {
+        return Ok("The wiki is off. Memory keeps working.\n".to_owned());
+    }
+    let options = inventory::Options {
+        room: Some(room.path().to_owned()),
+        ..Default::default()
+    };
+    let records = room.path().join(parts::RECORDS_FILE);
+    let listing = parts::list(&workspace, &records, &options)?;
+    if listing.parts.is_empty() {
+        return Ok("No parts to explain.\n".to_owned());
+    }
+    let now = chrono::Utc::now();
+    let mut out = String::new();
+    for part in &listing.parts {
+        let state = match part.state {
+            parts::State::NeverDone => "never done".to_owned(),
+            parts::State::UpToDate => "up to date".to_owned(),
+            parts::State::OutOfDate { since } => {
+                let minutes = (now - since).num_minutes().max(0);
+                let age = match minutes {
+                    0..60 => format!("{minutes}m"),
+                    60..1440 => format!("{}h", minutes / 60),
+                    _ => format!("{}d", minutes / 1440),
+                };
+                format!("out of date for {age}")
+            }
+        };
+        let _ = writeln!(out, "{}  {state}  ~{} tokens", part.name, part.tokens);
+    }
+    Ok(out)
 }
 
 fn with_actor<T>(room: &Room, run: impl FnOnce(NoteActor<'_>) -> Result<T>) -> Result<T> {
@@ -1796,6 +2012,38 @@ pub fn find(room: &Room, term: &str) -> Result<String> {
     let hits = vault.find(term)?;
     log_lookup(room, term, !hits.is_empty());
     Ok(retrieve::format_find(term, &hits))
+}
+
+/// What `roomia vault find --all TERM` prints: every match, each with its first section, with
+/// no byte limit.
+pub fn find_all(room: &Room, term: &str) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let hits = vault.find_all(term)?;
+    log_lookup(room, term, !hits.is_empty());
+    if hits.is_empty() {
+        return Ok(retrieve::format_find(term, &hits));
+    }
+    let mut out = String::new();
+    for hit in &hits {
+        let mut tags = vec![hit.kind.as_str()];
+        tags.extend(hit.status.as_deref());
+        tags.extend(hit.stale);
+        let _ = write!(out, "- {} ({})", hit.path, tags.join(", "));
+        if !hit.markers.is_empty() {
+            let _ = write!(out, " {}", hit.markers);
+        }
+        if !hit.summary.is_empty() {
+            let _ = write!(out, ": {}", hit.summary);
+        }
+        out.push('\n');
+        if !hit.section.is_empty() {
+            let _ = writeln!(out, "  {}", hit.section);
+        }
+    }
+    Ok(out)
 }
 
 /// What `roomia vault log` prints: one line per session that passes `filter`, newest first.

@@ -973,6 +973,13 @@ enum VaultAction {
         /// workspace.
         path: PathBuf,
     },
+    /// Show what a file or note affects: the files that import it, its tests, the commands a
+    /// job runs for it, the tied decisions and problems, and the notes linking to its note.
+    /// No model call.
+    Affects {
+        /// A workspace file, or a note's name or vault path.
+        path: PathBuf,
+    },
     /// Statements about the code, each stored with the lines that prove it. No model call.
     Claim {
         #[command(subcommand)]
@@ -1095,8 +1102,17 @@ enum VaultAction {
     Explain {
         /// A part as the app lists it: a crate folder, a top folder, or `.` for the files at the
         /// root. May be repeated.
-        #[arg(long = "part", value_name = "PART", required_unless_present = "auto")]
+        #[arg(long = "part", value_name = "PART", required_unless_present_any = ["auto", "list"])]
         parts: Vec<String>,
+        /// List the parts with their state (never done, up to date, or out of date and for how
+        /// long) and estimated tokens. No model call.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "parts", "apply", "agent", "model", "language", "parallel", "stop_on_stdin", "auto"
+            ]
+        )]
+        list: bool,
         /// Call the agent and write the pages.
         #[arg(long, requires = "agent")]
         apply: bool,
@@ -1131,6 +1147,9 @@ enum VaultAction {
         /// A note name, path, alias or any text; several words are joined with spaces.
         #[arg(required = true, num_args = 1.., value_name = "TERM")]
         term: Vec<String>,
+        /// Print every match, not only 5, with no byte limit.
+        #[arg(long)]
+        all: bool,
     },
     /// List session notes, newest first, one line each.
     Log {
@@ -1221,6 +1240,19 @@ enum NoteAction {
         /// Why the note is marked.
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Create a note of your own under user/ and print its path (user only).
+    NewUser {
+        /// Names the file and heads the note; without it the name comes from the time.
+        title: Option<String>,
+        /// Take the note's text from this file.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
+    /// Copy a note to one of your notes under user/ and print its path (user only).
+    Copy {
+        /// Note name or vault path.
+        name: String,
     },
     /// Replace the text of one of your notes under user/ (user only).
     Edit {
@@ -4236,8 +4268,16 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
         VaultAction::Migrate { apply } => print!("{}", vault::migrate(&room, apply)?),
         VaultAction::Rebuild => print!("{}", vault::rebuild(&room)?),
         VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
-        VaultAction::Find { term } => print!("{}", vault::find(&room, &term.join(" "))?),
+        VaultAction::Affects { path } => print!("{}", vault::affects(&room, cwd, &path)?),
+        VaultAction::Find { term, all: false } => {
+            print!("{}", vault::find(&room, &term.join(" "))?);
+        }
+        VaultAction::Find { term, all: true } => {
+            print!("{}", vault::find_all(&room, &term.join(" "))?);
+        }
+        VaultAction::Explain { list: true, .. } => print!("{}", vault::list_parts(&room)?),
         VaultAction::Explain {
+            list: false,
             parts,
             apply,
             agent,
@@ -4370,6 +4410,15 @@ fn note_command(action: NoteAction, cwd: &Path, room_path: &Path) -> Result<()> 
             reason,
         } => {
             vault::change_note(&room, &slug, NoteChange::Mark { status, reason })?;
+        }
+        NoteAction::NewUser { title, file } => {
+            user_command_piped()?;
+            let path = vault::new_user_note(&room, title.as_deref(), file.as_deref())?;
+            println!("{}", path.display());
+        }
+        NoteAction::Copy { name } => {
+            user_command()?;
+            println!("{}", vault::copy_to_user_note(&room, &name)?.display());
         }
         NoteAction::Edit { slug, file } => {
             user_command_piped()?;

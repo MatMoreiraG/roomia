@@ -12,6 +12,7 @@ use chrono::Utc;
 use clap::Subcommand;
 use roomia_core::room::Room;
 use roomia_plugin::{
+    activity_log::{self, Filter, LogError, Status},
     approval::Approver,
     broker, cli,
     grants::{self, By, Grants},
@@ -44,8 +45,29 @@ pub enum Action {
     },
     /// Run an installed plugin in roomia-plugin-host.
     Run { id: String },
+    /// Read or check a plugin's activity log.
+    Log {
+        #[command(subcommand)]
+        action: LogAction,
+    },
     #[command(flatten)]
     Management(cli::Action),
+}
+
+#[derive(Subcommand)]
+pub enum LogAction {
+    /// Print the plugin's activity, one record per line, oldest first. It does not check the
+    /// log: use `plugin log verify` for that.
+    Show {
+        /// Plugin id.
+        id: String,
+    },
+    /// Check that the plugin's activity log was not changed. Exits 1 when it is broken and 2
+    /// when it cannot be checked.
+    Verify {
+        /// Plugin id.
+        id: String,
+    },
 }
 
 pub fn run(action: Action, room_path: &Path) {
@@ -109,6 +131,14 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             })?;
             println!("Revoked {count} grant(s) for {id}.");
         }
+        Action::Log { action } => {
+            let dir = broker::default_log_dir()
+                .context("could not locate the plugin activity log directory")?;
+            match action {
+                LogAction::Show { id } => show_log(&dir, &id)?,
+                LogAction::Verify { id } => verify_log(&dir, &id),
+            }
+        }
         Action::Run { id } => {
             let paths = Paths::user()?;
             let (dir, manifest) = install::current(&paths, &id)?;
@@ -135,6 +165,54 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn show_log(dir: &Path, id: &str) -> Result<()> {
+    let shown = match activity_log::show(dir, id, &Filter::default()) {
+        Ok(shown) => shown,
+        Err(LogError::NotFound(_)) => {
+            println!("No activity yet.");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut out = io::stdout().lock();
+    for record in &shown.records {
+        // A record holds text a plugin chose, which must not drive the terminal.
+        let line: String = activity_log::format_record(record)
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        writeln!(out, "{line}")?;
+    }
+    if shown.unreadable_lines > 0 {
+        eprintln!("Unreadable lines: {}", shown.unreadable_lines);
+    }
+    Ok(())
+}
+
+fn verify_log(dir: &Path, id: &str) {
+    let report = match activity_log::verify(dir, id) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(error.exit_code());
+        }
+    };
+    for note in &report.notes {
+        println!("Note: {note}");
+    }
+    match &report.status {
+        Status::Intact => println!("OK: {} records.", report.records),
+        Status::Broken { seq, reason } => {
+            println!("Broken at seq {seq}: {reason}");
+            std::process::exit(1);
+        }
+        Status::AnchorsBroken { n, reason } => {
+            println!("Broken at anchor {n}: {reason}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn require_terminal(role_set: bool, terminal: bool) -> Result<()> {
