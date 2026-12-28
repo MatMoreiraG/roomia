@@ -2067,6 +2067,13 @@ fn run_preflight(
             crate::preflight::contract_check(agent, role, roles, task),
         );
     }
+    // A project the sandbox hides, routed calls included: reported first, the rest depends on it.
+    if let Some(first) = attempts.first()
+        && let Some(check) =
+            crate::preflight::hidden_project_check(room, first.agent, &first.config)
+    {
+        preflight.insert(0, check);
+    }
     // A linked CLI configuration the sandbox can't protect, routed calls included.
     if let Some(first) = attempts.first() {
         preflight.extend(crate::preflight::linked_config_check(
@@ -2094,7 +2101,8 @@ fn run_preflight(
         }
     }
     for check in preflight.iter().filter(|check| {
-        check.refuses() && (checked || matches!(check.check, "contract" | "cli_config"))
+        check.refuses()
+            && (checked || matches!(check.check, "contract" | "cli_config" | "project_path"))
     }) {
         let error = anyhow::anyhow!("{}; no job was started", check.detail);
         match dry.as_mut() {

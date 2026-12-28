@@ -3501,18 +3501,8 @@ pub(crate) fn role_command_with(
     let workspace = roomia_platform::fs::canonicalize(room.workspace())?;
     let settings = Settings::load(room.path())?;
     let sandbox = settings.sandbox_mode(config.agent(agent), role.trusted);
-    let (mut mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
-    hide.extend(
-        settings
-            .agents()
-            .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
-    );
-    hide.extend(config.hidden_account_dirs.iter().cloned());
+    let (mut mode, hide) = platform::call_hidden(room.path(), &settings, agent, config)?;
     let worker_login = config.worker_login();
-    if worker_login.is_some() && agent == "codex" {
-        // Codex reads the user's own skills from here, whatever its home folder is.
-        hide.push(".agents/skills".into());
-    }
     config.env_args(&mut cmd, agent);
     if let Some(id) = jobs::current_id() {
         cmd.env("ROOMIA_JOB", id)

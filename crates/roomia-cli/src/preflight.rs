@@ -184,6 +184,20 @@ pub fn contract_check(
     )
 }
 
+/// A room or workspace under a path the sandbox hides: refused before a job exists. `None`
+/// when there is nothing to report.
+pub fn hidden_project_check(room: &Room, agent: Agent, config: &Config) -> Option<Check> {
+    let error = roomia_core::platform::refuse_hidden_project(
+        room,
+        agent.name(),
+        config,
+        config.role.as_deref(),
+    )
+    .err()?;
+    let detail = format!("{error:#}");
+    Some(Check::new("project_path", Some(false), detail, true))
+}
+
 /// The CLI configuration the call reaches through symbolic links: refused before a job exists
 /// when the sandbox can't protect it. `None` when there is no link to report.
 pub fn linked_config_check(room: &Room, agent: Agent, config: &Config) -> Option<Check> {
@@ -217,6 +231,7 @@ pub fn doctor(room_path: &Path) -> Result<()> {
         let mut config = Config::default();
         instance.configure(&mut config);
         let mut found = checks(&room, &instance, None, false);
+        found.extend(hidden_project_check(&room, instance.adapter(), &config));
         found.extend(linked_config_check(&room, instance.adapter(), &config));
         for check in found.iter().filter(|check| check.ok.is_some()) {
             let mark = if check.ok == Some(true) {

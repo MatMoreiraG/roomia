@@ -2086,7 +2086,8 @@ pub(super) fn hidden_paths(
         }
         anyhow::ensure!(
             !required.iter().any(|dir| dir.starts_with(&resolved)),
-            "sandbox hide path contains the room or workspace: {}",
+            "sandbox hide path contains the room or workspace: {}; agents cannot work there, so \
+             move the project out of that folder",
             resolved.display()
         );
         paths.insert(resolved.clone(), fs::metadata(resolved)?.is_dir());
