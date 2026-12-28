@@ -1300,7 +1300,8 @@ impl GraphState {
             .and_then(|open| open.sub_map.as_ref())
             .and_then(|map| map.regions.get(sub_id as usize))
             .map(|region| region.bbox)
-            && let Some((center, zoom)) = self.camera.fit_for(&[bbox.0, bbox.1], FIT_MARGIN)
+            && let Some((center, zoom)) =
+                self.camera.fit_for(&[bbox.0, bbox.1], FIT_MARGIN, self.lens)
         {
             self.camera.glide_to(center, zoom);
         } else {
@@ -2169,8 +2170,9 @@ impl GraphState {
                 let shown = (self.positions().iter().enumerate())
                     .filter(|&(node, _)| self.is_visible(node))
                     .map(|(_, at)| at);
-                (self.camera.fit_for(shown, FIT_MARGIN))
-                    .or_else(|| self.camera.fit_for(self.positions(), FIT_MARGIN))
+                let lens = self.lens;
+                (self.camera.fit_for(shown, FIT_MARGIN, lens))
+                    .or_else(|| self.camera.fit_for(self.positions(), FIT_MARGIN, lens))
             })
             .flatten();
         let moving = self.camera.tick(dt, fit);
@@ -5591,7 +5593,8 @@ pub(crate) mod tests {
         }
         // The hidden notes take no part in the framing.
         let shown = &graph.positions()[..3];
-        let (center, _) = graph.camera.fit_for(shown, FIT_MARGIN).unwrap();
+        let lens = graph.lens;
+        let (center, _) = graph.camera.fit_for(shown, FIT_MARGIN, lens).unwrap();
         let at = graph.camera.to_screen(center);
         assert!((at[0] - 400.0).abs() < 1.0 && (at[1] - 300.0).abs() < 1.0);
     }
