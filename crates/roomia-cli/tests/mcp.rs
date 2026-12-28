@@ -6113,7 +6113,8 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
     assert!(content(&replies[1]).contains("report must be a boolean"));
 
     let footer = "Reply in at most 5 lines; put details in files.";
-    let report = "Your final reply is your report, in two lines: `Done: ...` and `Left: ...`";
+    // The built-in role instructions describe the shape; the prompt only picks it (#384).
+    let report = "Report form: short.";
     for (args, expect_report) in [
         (json!({}), true),
         (json!({"report": true}), true),
@@ -8003,7 +8004,9 @@ fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
     fs::write(
         &codex,
         r#"#!/bin/sh
-case "$*" in
+# The prompt alone: the role's instructions are among the other arguments.
+for prompt do :; done
+case "$prompt" in
   *first*)
     : > solo-a
     printf 'a' > common

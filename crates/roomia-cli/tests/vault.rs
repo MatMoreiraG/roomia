@@ -226,7 +226,7 @@ case "$prompt" in
 esac
 case "$prompt" in
     *no-vault*) printf '%s\n' "$prompt" | grep -F 'Reply in at most 5 lines' >/dev/null ;;
-    *) printf '%s\n' "$prompt" | grep -F 'Your final reply is your report' >/dev/null
+    *) printf '%s\n' "$prompt" | grep -F 'Report form: ' >/dev/null
        if printf '%s\n' "$prompt" | grep -F 'Reply in at most' >/dev/null; then exit 14; fi
        grep -Fx 'paths: auto' "$draft" >/dev/null
        grep -Fx '<!-- Only what the next agent cannot see in the code. Empty is fine. -->' "$draft" >/dev/null ;;

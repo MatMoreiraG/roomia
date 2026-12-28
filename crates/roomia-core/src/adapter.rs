@@ -2234,12 +2234,19 @@ fn run_call(
     let report = (!resolving)
         .then(|| report_form(&config, &policy, &vault))
         .flatten();
+    // The fixed parts of the prompt live in the built-in role instructions (#384); a call that
+    // got one of those files does not get them repeated here. A custom, missing or `default`
+    // file keeps them, since its text does not carry them.
+    let builtin = worker_folders::builtin_role(config.worker.as_ref());
+    let builtin_writing =
+        matches!(builtin, Some(roles::Role::Contributor | roles::Role::Operator));
     let mut prompt = workspace_prompt(
         run_room,
         prompt,
         config.prompt,
         policy.notes_path.as_deref(),
         report.is_some(),
+        builtin.is_none(),
     )?;
     record_prompt_append(
         &mut prompt_parts,
@@ -2248,7 +2255,7 @@ fn run_call(
         "call_options",
         "room",
     );
-    if worktree.is_some() && !resolving {
+    if worktree.is_some() && !resolving && !builtin_writing {
         let start = prompt.len();
         prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared (`paths`, or access edit and move; end a folder with /). Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
         if vault.exists() && !config.read_only {
@@ -2435,7 +2442,9 @@ fn run_call(
                     .map(PathBuf::from),
             );
         }
-        if let Some(block) = gate_commands_block(room, &policy, &run_room.workspace(), &changed) {
+        if let Some(block) =
+            gate_commands_block(room, &policy, &run_room.workspace(), &changed, builtin_writing)
+        {
             let start = prompt.len();
             prompt.to_mut().push_str("\n\n");
             prompt.to_mut().push_str(&block);
@@ -2465,14 +2474,23 @@ fn run_call(
     }
     let report_requested = report.is_some();
     if let Some(form) = report {
-        // The report replaces the Draft line, the verification line and the footer.
+        // The report replaces the Draft line, the verification line and the footer. With the
+        // built-in role instructions the prompt keeps only the per-job form; their text holds
+        // the shape (#384). Any other instructions file keeps the whole suffix, so a replaced
+        // role file does not leave the reply without the format the vault parses.
         let start = prompt.len();
         prompt.to_mut().push_str("\n\n");
-        prompt
-            .to_mut()
-            .push_str(&form.suffix(config.prompt.reply_lines));
-        if writes_workspace {
-            prompt.to_mut().push_str(JOB_FACTS);
+        if builtin.is_some() {
+            prompt
+                .to_mut()
+                .push_str(&form.selector(config.prompt.reply_lines));
+        } else {
+            prompt
+                .to_mut()
+                .push_str(&form.suffix(config.prompt.reply_lines));
+            if writes_workspace {
+                prompt.to_mut().push_str(JOB_FACTS);
+            }
         }
         record_prompt_append(&mut prompt_parts, start, &prompt, "report", "roomia");
     }
@@ -3658,15 +3676,21 @@ fn gate_commands_block(
     policy: &RoomPolicy,
     checkout: &Path,
     changed: &[PathBuf],
+    commands_only: bool,
 ) -> Option<String> {
     let (cmds, _, _) = test_runner::plan_with_closure(room, &policy.tests, checkout, changed);
     if cmds.is_empty() {
         return None;
     }
-    let mut block = String::from(
+    // `commands_only`: the fixed sentence lives in the role instructions (#384), which know
+    // the list by its short label.
+    let mut block = if commands_only {
+        "Merge queue checks:"
+    } else {
         "Checks that run automatically when your work lands; the merge queue runs them, so do \
-         not run them yourself:",
-    );
+         not run them yourself:"
+    }
+    .to_owned();
     let mut shown = 0;
     for cmd in &cmds {
         let line = if cmd.folder.as_os_str().is_empty() {
@@ -3674,11 +3698,11 @@ fn gate_commands_block(
         } else {
             format!("- `{}` (in {})", cmd.command, cmd.folder.display())
         };
-        if crate::contract::prompt_tokens(&format!("{block}\n{line}")) > GATE_TOKENS {
+        let next = format!("{block}\n{line}");
+        if crate::contract::prompt_tokens(&next) > GATE_TOKENS {
             break;
         }
-        block.push('\n');
-        block.push_str(&line);
+        block = next;
         shown += 1;
     }
     let rest = cmds.len() - shown;
@@ -3704,6 +3728,7 @@ fn workspace_prompt<'a>(
     options: PromptOptions,
     notes_path: Option<&Path>,
     report: bool,
+    unverified_line: bool,
 ) -> Result<Cow<'a, str>> {
     let mut prompt = Cow::Borrowed(prompt);
     match options.notes {
@@ -3752,7 +3777,8 @@ fn workspace_prompt<'a>(
     if report {
         return Ok(prompt);
     }
-    if options.notes != Notes::None || options.reply_lines > 0 {
+    // The built-in role instructions already say never to claim a check that was not run.
+    if unverified_line && (options.notes != Notes::None || options.reply_lines > 0) {
         prompt.to_mut().push_str(
             "\n\nIf you cannot run a verification step requested in the task, name it in your reply and say what blocked it.",
         );
@@ -5311,8 +5337,16 @@ mod tests {
         room.write_board(
             "# Board\n\n## Now (today)\nCurrent work.\n### Detail\nMore.\n\n## Next\nLater.\n\n## Decisions\nAgreed.\n\n## Rules\nOther.\n",
         )?;
-        let default =
-            |notes| workspace_prompt(&room, "Do the task", PromptOptions::default(), notes, false);
+        let default = |notes| {
+            workspace_prompt(
+                &room,
+                "Do the task",
+                PromptOptions::default(),
+                notes,
+                false,
+                true,
+            )
+        };
         assert!(!default(None)?.contains("for project notes"));
         fs::write(dir.path().join("AGENTS.md"), "")?;
         assert!(default(None)?.contains("AGENTS.md for project notes"));
@@ -5344,6 +5378,7 @@ mod tests {
             },
             None,
             false,
+            true,
         )?;
         assert!(brief.contains("## Now (today)\nCurrent work.\n### Detail\nMore."));
         assert!(brief.contains("## Decisions\nAgreed."));
@@ -5360,6 +5395,7 @@ mod tests {
             },
             None,
             false,
+            true,
         )?;
         assert_eq!(none, "Do the task");
         Ok(())
@@ -5603,6 +5639,108 @@ mod tests {
         Ok(())
     }
 
+    /// #384: with the built-in role instructions the prompt keeps only what changes per job —
+    /// the gate's commands, the report form — while a custom instructions file keeps the fixed
+    /// parts, so a replaced role file is not left without the report format the vault parses.
+    #[test]
+    fn built_in_role_instructions_replace_the_fixed_prompt_parts() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        fs::write(
+            room.path().join("room.toml"),
+            "[tests]\ncommand = \"cargo test --workspace\"\n",
+        )?;
+        Vault::init(room.path(), &project)?;
+        let instructions = temp.path().join("instructions.md");
+        fs::write(
+            &instructions,
+            worker_folders::built_in("junior").context("built-in")?,
+        )?;
+        let worker = || {
+            Some(WorkerCall {
+                instructions: Some(instructions.clone()),
+                ..WorkerCall::default()
+            })
+        };
+        let mut seen = String::new();
+        call(
+            "codex",
+            &room,
+            &Config {
+                worker: worker(),
+                ..checkout_config(&temp)
+            },
+            "Implement",
+            |_, _, _, _, prompt| {
+                seen = prompt.to_owned();
+                turn(Some("sess-bi"), Some(FULL_REPORT), Usage::default())
+            },
+        )?;
+        assert!(
+            !seen.contains("This checkout is reserved for your chair."),
+            "{seen}"
+        );
+        assert!(!seen.contains("Checks that run automatically"), "{seen}");
+        assert!(
+            seen.contains("Merge queue checks:\n- `cargo test --workspace`"),
+            "{seen}"
+        );
+        assert!(!seen.contains("Your final reply is your report"), "{seen}");
+        assert!(!seen.contains(JOB_FACTS), "{seen}");
+        assert!(!seen.contains("verification step requested"), "{seen}");
+        assert!(seen.contains("Report form: short."), "{seen}");
+
+        // A replaced role file keeps the fixed parts.
+        fs::write(&instructions, "Be brief.")?;
+        let mut seen = String::new();
+        call(
+            "codex",
+            &room,
+            &Config {
+                worker: worker(),
+                ..checkout_config(&temp)
+            },
+            "Implement",
+            |_, _, _, _, prompt| {
+                seen = prompt.to_owned();
+                turn(Some("sess-custom"), Some(FULL_REPORT), Usage::default())
+            },
+        )?;
+        assert!(
+            seen.contains("This checkout is reserved for your chair."),
+            "{seen}"
+        );
+        assert!(seen.contains("Checks that run automatically"), "{seen}");
+        assert!(seen.contains("Your final reply is your report"), "{seen}");
+        assert!(seen.contains(JOB_FACTS), "{seen}");
+
+        // Report off: the built-in instructions also cover the verification line.
+        fs::write(
+            room.path().join("room.toml"),
+            "[tests]\ncommand = \"cargo test --workspace\"\n[vault]\nreport = false\n",
+        )?;
+        fs::write(
+            &instructions,
+            worker_folders::built_in("junior").context("built-in")?,
+        )?;
+        let mut seen = String::new();
+        call(
+            "codex",
+            &room,
+            &Config {
+                worker: worker(),
+                ..checkout_config(&temp)
+            },
+            "Implement",
+            |_, _, _, _, prompt| {
+                seen = prompt.to_owned();
+                turn(Some("sess-bi-off"), Some("ok"), Usage::default())
+            },
+        )?;
+        assert!(!seen.contains("verification step requested"), "{seen}");
+        assert!(seen.contains("Reply in at most"), "{seen}");
+        Ok(())
+    }
+
     const CLAIMED: &str = "pub fn hold_lock() {\n    let first = open();\n    wait(first);\n}\n";
 
     /// Stores a claim on line 2 of `file`.
@@ -5828,7 +5966,7 @@ mod tests {
         let policy = RoomPolicy::load(room.path())?;
         let checkout = room.workspace();
         // Nothing declared: the plan falls back to the root command, as the gate's does.
-        let block = gate_commands_block(&room, &policy, &checkout, &[]).context("block")?;
+        let block = gate_commands_block(&room, &policy, &checkout, &[], false).context("block")?;
         assert_eq!(
             block,
             "Checks that run automatically when your work lands; the merge queue runs them, \
@@ -5840,6 +5978,7 @@ mod tests {
             &policy,
             &checkout,
             &[PathBuf::from("crates/app/src/main.rs")],
+            false,
         )
         .context("block")?;
         let folder = Path::new("crates").join("app");
