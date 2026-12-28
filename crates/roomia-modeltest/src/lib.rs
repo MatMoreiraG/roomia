@@ -1,5 +1,6 @@
 //! Offline model-test coordinator. The caller owns the lifecycle of the
 //! authoring sandbox and must stop all its writers before calling grade.
+pub mod booking;
 pub mod catalog;
 mod collect;
 mod records;
