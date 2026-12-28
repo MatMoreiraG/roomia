@@ -1,5 +1,8 @@
 //! Entry gate of D2. Two reference solutions and all near misses are built here from the
 //! visible files alone.
+// Grading collects the workspace, which needs Unix to verify hard links.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use anyhow::Result;
 use roomia_modeltest::{
     Bundle, Config, Files, Problem, Record, ReportVerdict, Run, Scope, Source, Verdict, prepare,
@@ -1001,16 +1004,19 @@ fn gate(level: u8) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn level_1_gate() -> Result<()> {
     gate(1)
 }
+#[cfg(unix)]
 #[test]
 fn level_2_gate() -> Result<()> {
     gate(2)
 }
+#[cfg(unix)]
 #[test]
-fn level_3_gate() -> Result<()> {
+fn level_3_gate()-> Result<()> {
     gate(3)
 }
 
@@ -1051,8 +1057,9 @@ fn bundles_repeat_and_situations_vary() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn formulas_follow_the_published_format() -> Result<()> {
+fn formulas_follow_the_published_format()-> Result<()> {
     let p = QuotationWorkbook::new(1, 4)?;
     let right = Facts::read(&p.visible_files()).helper_columns("");
     for e in TRUE_FORMULAS {
@@ -1066,8 +1073,9 @@ fn formulas_follow_the_published_format() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn spelling_is_free_and_bad_files_only_fail() -> Result<()> {
+fn spelling_is_free_and_bad_files_only_fail()-> Result<()> {
     let p = QuotationWorkbook::new(1, 4)?;
     let right = Facts::read(&p.visible_files()).helper_columns("");
     let b = deliver(&p, Some(&respell(&right)), None)?;
