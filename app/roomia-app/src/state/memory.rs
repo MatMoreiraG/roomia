@@ -2163,7 +2163,7 @@ impl GraphState {
             .last_tick
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32());
         // Fits the notes the filter shows: hidden ones must not push them off or shrink them.
-        // With nothing shown, the whole graph.
+        // With nothing shown, the whole graph. A new room fits its whole map too.
         let fit = self
             .camera
             .follow
@@ -2172,7 +2172,12 @@ impl GraphState {
                     .filter(|&(node, _)| self.is_visible(node))
                     .map(|(_, at)| at);
                 let lens = self.lens;
-                (self.camera.fit_for(shown, FIT_MARGIN, lens))
+                // The corners of the whole map, empty continents included.
+                let land: Vec<Vec2> = (self.map())
+                    .filter(|_| self.region.is_none() && self.len() <= NEW_ROOM_NOTES)
+                    .and_then(|map| map.bounds())
+                    .map_or_else(Vec::new, |(lo, hi)| vec![lo, hi]);
+                (self.camera.fit_for(shown.chain(&land), FIT_MARGIN, lens))
                     .or_else(|| self.camera.fit_for(self.positions(), FIT_MARGIN, lens))
             })
             .flatten();
@@ -2411,6 +2416,10 @@ fn space_due(
 
 /// Screen pixels kept free around a fitted graph.
 pub const FIT_MARGIN: f32 = 36.0;
+
+/// Up to this many notes, fewer than one per known folder, a room is new: the graph frames its
+/// whole map, not only its notes.
+const NEW_ROOM_NOTES: usize = FOLDERS.len();
 
 /// A radius on screen: the world radius scaled by zoom, within limits.
 pub fn screen_radius(world: f32, zoom: f32) -> f32 {

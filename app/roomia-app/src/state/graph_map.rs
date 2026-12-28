@@ -12,8 +12,14 @@
 //! warp splits off a region become ocean, or go to the neighbour that surrounds them. Weights are
 //! quantized in 5% steps, so a new note moves a coast by a cell or two at most and the same
 //! input gives the same map, bit for bit.
+//!
+//! A known folder without notes, and the wiki without pages, still show as the smallest land
+//! ([`BiomeMap::blank`]), so the whole map is there from the first day. Those are only drawn:
+//! they are no region, and move no coast and no note.
 
 use std::{collections::BTreeMap, fmt, sync::Arc};
+
+use roomia_core::vault::pages::WIKI_FOLDER;
 
 use super::graph_sim::Vec2;
 use super::lands::is_wiki;
@@ -159,6 +165,8 @@ pub struct BiomeMap {
     /// Region id per cell, row by row; [`OCEAN`] for none.
     owner: Vec<u8>,
     pub regions: Vec<Region>,
+    /// The empty continents (see [`blank_regions`]): no owner cell, region id or physics.
+    pub blank: Vec<Region>,
     /// Hash of the quantized input: same key, same map.
     pub key: u64,
     /// Per region, its cells by distance to the core.
@@ -593,7 +601,56 @@ fn build_sites(seed: u64, sites: &[Site], links: &[(String, String, u32)], key: 
             region.label = label.clone();
         }
     }
+    map.blank = blank_regions(&grid, &warped, &map.owner, seed, sites);
     map
+}
+
+/// The known folders with no note, and the wiki's land when it has no page. Each is the smallest
+/// land, cut wherever `land` (the categories with notes) already is. `sites` is [`resolve`]'s.
+fn blank_regions(
+    grid: &Grid,
+    warped: &[Vec2],
+    land: &[u8],
+    seed: u64,
+    sites: &[Site],
+) -> Vec<Region> {
+    // A wiki land may stand on the anchor of an empty folder.
+    let taken = |at: Vec2| {
+        sites
+            .iter()
+            .any(|site| site.bucket.is_some() && site.anchor == at)
+    };
+    let wiki_key = format!("{WIKI_FOLDER}/");
+    // Name, label and anchor. The known folders come first in `sites`.
+    let mut places: Vec<(&str, &str, Vec2)> = sites[..ANCHORS.len()]
+        .iter()
+        .filter(|site| site.bucket.is_none() && !taken(site.anchor))
+        .map(|site| (site.name.as_str(), site.name.as_str(), site.anchor))
+        .collect();
+    if !sites.iter().any(|site| is_wiki(&site.name)) {
+        // With no wiki land, every other site is an unknown folder, on the first free slots.
+        let at = place_lands(&[(wiki_key.as_str(), 0)], &[], sites.len() - ANCHORS.len());
+        places.push((wiki_key.as_str(), WIKI_FOLDER, scale(at[0], D)));
+    }
+    let names: Vec<String> = places.iter().map(|(name, ..)| (*name).to_owned()).collect();
+    let anchors: Vec<Vec2> = places.iter().map(|&(.., at)| at).collect();
+    let radii = vec![MIN_RADIUS; places.len()];
+    let shapes: Vec<ContinentShape> = names
+        .iter()
+        .map(|name| ContinentShape::new(seed, name, Vec::new()))
+        .collect();
+    let mut owner = rasterize(grid, warped, &anchors, &radii, &shapes);
+    for (cell, &with_notes) in owner.iter_mut().zip(land) {
+        if with_notes != OCEAN {
+            *cell = OCEAN;
+        }
+    }
+    let mut regions = finalize_map(grid, owner, &names, &anchors, &radii, &[], 1.0, 0).regions;
+    for (region, (_, label, _)) in regions.iter_mut().zip(&places) {
+        region.label = (*label).to_owned();
+    }
+    regions.retain(|region| region.cells > 0);
+    regions
 }
 
 /// Derives per-region stats, chamfer cores, spawn ordering and simplified contours from an owner
@@ -702,6 +759,7 @@ fn finalize_map(
         size: size as u16,
         owner,
         regions,
+        blank: Vec::new(),
         key,
         order,
     }
@@ -938,6 +996,7 @@ pub fn subdivide(
         size: GRID,
         owner: vec![OCEAN; size * size],
         regions: Vec::new(),
+        blank: Vec::new(),
         key: 0,
         order: Vec::new(),
     };
@@ -1166,6 +1225,18 @@ impl BiomeMap {
             self.origin[0] + ((index % size) as f32 + 0.5 + 0.9 * jitter[0]) * self.cell,
             self.origin[1] + ((index / size) as f32 + 0.5 + 0.9 * jitter[1]) * self.cell,
         ]
+    }
+
+    /// The box around every land, the empty continents included: (min, max).
+    pub fn bounds(&self) -> Option<(Vec2, Vec2)> {
+        (self.regions.iter().chain(&self.blank))
+            .map(|region| region.bbox)
+            .reduce(|(a, b), (lo, hi)| {
+                (
+                    [a[0].min(lo[0]), a[1].min(lo[1])],
+                    [b[0].max(hi[0]), b[1].max(hi[1])],
+                )
+            })
     }
 
     /// Region id of a category, if it has land.
@@ -2060,6 +2131,27 @@ mod tests {
         let reserved = ANCHORS.iter().find(|(n, _)| *n == FOLDERS[0]).unwrap().1;
         assert_eq!(map.owner_at(scale(reserved, D)), None);
         assert_eq!(map.regions.len(), 16);
+    }
+
+    #[test]
+    fn a_vault_with_two_notes_yields_all_the_continents() {
+        let map = build(&MapInput {
+            seed: 7,
+            cats: vec![cat("other", 2.0, 2)],
+            links: Vec::new(),
+        });
+        let mut names: Vec<&str> = (map.regions.iter().chain(&map.blank))
+            .map(|region| region.name.as_str())
+            .collect();
+        names.sort_unstable();
+        let mut want = FOLDERS.to_vec();
+        want.extend(["other", "wiki/"]);
+        want.sort_unstable();
+        assert_eq!(names, want);
+        for (name, at) in ANCHORS {
+            let region = map.blank.iter().find(|region| region.name == *name);
+            assert_eq!(region.unwrap().anchor, scale(*at, D), "{name}");
+        }
     }
 
     #[test]

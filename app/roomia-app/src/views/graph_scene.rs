@@ -1361,10 +1361,11 @@ fn blend_region_colors(a: gpui::Hsla, b: gpui::Hsla) -> gpui::Hsla {
     }
 }
 
-/// The Map level's frame: every land with notes, filled with its folder colour, the hovered one
-/// outlined and the others dimmed; each region's best `map_dots_per_region` dots; and region
-/// names placed greedily by importance so none overlaps another. The overview cables and
-/// individual map links connect the prepared dots.
+/// The Map level's frame: every land, filled with its folder colour, the hovered one outlined
+/// and the others dimmed, those with no note shown (empty or filtered out) dimmed too; each
+/// region's best `map_dots_per_region` dots; and region names placed greedily by importance, the
+/// lands with no note last, so none overlaps another. The overview cables and individual map
+/// links connect the prepared dots.
 #[cfg(test)]
 pub(super) fn build_map_scene(
     level: &MapLevel,
@@ -1405,27 +1406,33 @@ fn map_scene(
     let base = theme.backdrop(c.base);
     let has_notes = |id: usize| level.regions.get(id).is_some_and(|r| r.notes > 0);
 
+    // The regions by id, then the empty continents, which have no region id of their own.
+    let every: Vec<_> = map.regions.iter().chain(&map.blank).collect();
     let mut lands = Vec::new();
-    for (id, region) in map.regions.iter().enumerate() {
-        if !has_notes(id) || !box_shown(region.bbox) {
+    for (id, region) in every.iter().enumerate() {
+        if !box_shown(region.bbox) {
             continue;
         }
-        let color = region_colors[id];
+        let color = (region_colors.get(id).copied())
+            .unwrap_or_else(|| c.folder_color(&region.name));
         let hovered = hover == Some(id as u8);
-        let fill = Some(color.alpha(if hovered {
+        let strength = if has_notes(id) { 1.0 } else { LAND_DIM };
+        let fill_alpha = if hovered {
             LAND_HOVER_TINT.max(theme.graph.land_fill_alpha)
         } else if hover.is_some() {
             theme.graph.land_fill_alpha * LAND_DIM
         } else {
             theme.graph.land_fill_alpha
-        }));
-        let stroke = Some(if hovered {
-            color.alpha(LAND_HOVER_COAST_ALPHA)
+        };
+        let fill = Some(color.alpha(fill_alpha * strength));
+        let coast_alpha = if hovered {
+            LAND_HOVER_COAST_ALPHA
         } else if hover.is_some() {
-            color.alpha(LAND_DIM_COAST_ALPHA)
+            LAND_DIM_COAST_ALPHA
         } else {
-            color.alpha(LAND_COAST_ALPHA)
-        });
+            LAND_COAST_ALPHA
+        };
+        let stroke = Some(color.alpha(coast_alpha * strength));
         lands.push(LandDraw {
             region: id as u8,
             contours: region
@@ -1558,8 +1565,10 @@ fn map_scene(
     // placed is left out.
     let mut placed: Vec<[f32; 4]> = Vec::new();
     let mut region_labels = Vec::new();
-    for id in level.by_weight() {
-        let Some(region) = map.regions.get(id as usize) else {
+    let order = (level.by_weight().into_iter().map(usize::from))
+        .chain((0..every.len()).filter(|&id| !has_notes(id)));
+    for id in order {
+        let Some(region) = every.get(id) else {
             continue;
         };
         let at = screen(region.core);
@@ -1577,7 +1586,9 @@ fn map_scene(
         let label = LabelDraw {
             text: region.label.clone().into(),
             at: [at[0], at[1] - size * LABEL_LINE_HEIGHT * 0.5],
-            color: if hover.is_some_and(|hovered| hovered != id) {
+            color: if !has_notes(id) {
+                c.text.fade(0.5)
+            } else if hover.is_some_and(|hovered| hovered as usize != id) {
                 c.text.fade(0.75)
             } else {
                 c.text
@@ -3437,7 +3448,9 @@ mod tests {
         // A note hover left over from the Region level names nothing here.
         graph.hover = Some(0);
         let scene = build_scene(&graph, Some(0), &theme, &budget(Density::High));
-        assert_eq!(scene.lands.len(), regions);
+        let ids = graph.map_level.as_ref().unwrap().regions.len();
+        let with_notes = scene.lands.iter().filter(|l| usize::from(l.region) < ids);
+        assert_eq!(with_notes.count(), regions);
         assert!(scene.labels.is_empty(), "note names at the Map level");
         assert!(scene.halos.is_empty() && scene.folders.is_empty());
         assert!(!scene.region_labels.is_empty());
@@ -3483,10 +3496,14 @@ mod tests {
             &theme,
             &budget(Density::High),
         );
-        assert_eq!(scene.lands.len(), regions_with_notes(&level));
-        assert_eq!(scene.lands.len(), MAP_FOLDERS.len());
+        // The empty continents come after the regions.
+        let lands: Vec<_> = (scene.lands.iter())
+            .filter(|land| usize::from(land.region) < level.regions.len())
+            .collect();
+        assert_eq!(lands.len(), regions_with_notes(&level));
+        assert_eq!(lands.len(), MAP_FOLDERS.len());
         assert!(scene.labels.is_empty());
-        for land in &scene.lands {
+        for land in lands {
             assert!(!land.contours.is_empty());
             assert!(
                 land.fill
