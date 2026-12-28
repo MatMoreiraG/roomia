@@ -384,7 +384,7 @@ pub(super) fn piped_option(cmd: &mut Command, option: &str) -> io::Result<io::Pi
     Ok(writer)
 }
 
-/// The cleaned git config files, in memory: they have no path an agent could write, and are gone
+/// Private configuration files in memory have no path an agent could write and are gone
 /// with the last process that holds them, however it ends.
 #[derive(Default)]
 struct Copies(Vec<Arc<fs::File>>);
@@ -393,26 +393,24 @@ impl Copies {
     /// Mounts a cleaned copy over each of `files`, read-only. Every command started with these
     /// mounts needs [`Copies::attach`].
     fn mount(mounts: &mut Command, files: &[git_config::Found]) -> Result<Self> {
-        use std::{io::Write, os::fd::FromRawFd};
-
         let mut copies = Self::default();
         for file in files {
-            // SAFETY: the name is a C string.
-            let fd = unsafe { libc::memfd_create(c"git-config".as_ptr(), libc::MFD_CLOEXEC) };
-            if fd == -1 {
-                return Err(io::Error::last_os_error())
-                    .context("could not make a cleaned copy of the git config");
-            }
-            // SAFETY: the descriptor is new, so nothing else owns it.
-            let mut copy = unsafe { fs::File::from_raw_fd(fd) };
-            copy.write_all(&file.text)?;
-            mounts
-                .arg("--ro-bind-data")
-                .arg(fd.to_string())
-                .arg(&file.path);
-            copies.0.push(Arc::new(copy));
+            copies.add(mounts, &file.path, &file.text)?;
         }
         Ok(copies)
+    }
+
+    fn add(&mut self, mounts: &mut Command, path: &Path, data: &[u8]) -> Result<()> {
+        use nix::sys::memfd::{MFdFlags, memfd_create};
+        use std::{io::Write, os::fd::AsRawFd};
+        let mut copy = fs::File::from(memfd_create(c"sandbox-config", MFdFlags::MFD_CLOEXEC)?);
+        copy.write_all(data)?;
+        mounts
+            .arg("--ro-bind-data")
+            .arg(copy.as_raw_fd().to_string())
+            .arg(path);
+        self.0.push(Arc::new(copy));
+        Ok(())
     }
 
     /// Hands the copies to `cmd`'s child, after roomia's own descriptor cleanup. bwrap reads a
@@ -850,6 +848,38 @@ pub(crate) fn sandbox_command(
     Ok(wrapper)
 }
 
+// OAuth endpoints in Claude Code 2.1.358 (/v1/oauth/token) and codex-cli
+// 0.180.0 (/oauth/token, production and staging). Recheck on CLI upgrades.
+pub(crate) const CLAUDE_TOKEN_HOSTS: &[&str] = &["platform.claude.com"];
+pub(crate) const CODEX_TOKEN_HOSTS: &[&str] = &["auth.openai.com", "auth.api.openai.org"];
+
+/// A refresh can invalidate the user's login before a read-only CLI fails
+/// to save the replacement. Resolve token hosts locally in both families.
+/// Call after descriptor cleanup and environment setup, once per command.
+pub(crate) fn block_login_refresh(cmd: &mut Command, hosts: &[&str]) -> Result<()> {
+    let mut entries = String::from("127.0.0.1 localhost\n::1 localhost\n");
+    for host in hosts {
+        entries.push_str(&format!("127.0.0.2 {host}\n::1 {host}\n"));
+    }
+    let mut copies = Copies::default();
+    copies.add(cmd, Path::new("/etc/hosts"), entries.as_bytes())?;
+    copies.add(cmd, Path::new("/etc/nsswitch.conf"), b"hosts: files dns\n")?;
+    copies.attach(cmd);
+    // Reviews otherwise inherit proxies, which can resolve names remotely.
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    ] {
+        cmd.env_remove(key);
+    }
+    Ok(())
+}
+
 const REVIEW_HOME: &str = "/tmp/roomia-home";
 const REVIEW_READY: &[u8] = b"{\"roomia_codex_ready\":true}\n";
 
@@ -890,11 +920,12 @@ pub(crate) fn codex_review(
 
     roomia_platform::process::close_extra_fds_on_exec(&mut wrapper);
     copies.attach(&mut wrapper);
+    copy_env(&mut wrapper, &cmd);
     if let Some(name) = codex_login_file(&wrapper, &copies, &binary, account)? {
         bind_codex_login(&mut wrapper, account, &name)?;
+        block_login_refresh(&mut wrapper, CODEX_TOKEN_HOSTS)?;
     }
     bind_codex_config(&mut wrapper, account)?;
-    copy_env(&mut wrapper, &cmd);
     wrapper
         .arg("--chdir")
         .arg(workspace)

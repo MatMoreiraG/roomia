@@ -89,7 +89,10 @@ mod linux {
         adapter::Config,
         adapters::{Claude, Codex, claude, codex},
         instances::Agent,
-        platform::linux::{BWRAP, LoginProbe, bind_login},
+        platform::linux::{
+            BWRAP, CLAUDE_TOKEN_HOSTS, CODEX_TOKEN_HOSTS, LoginProbe, bind_login,
+            block_login_refresh,
+        },
         quota,
     };
     use anyhow::{Context, Result, ensure};
@@ -105,6 +108,15 @@ mod linux {
 
     const WORK: &str = "/task";
     const HOME: &str = "/home/test";
+    const RENEW: &str = "login needs renewing: use the CLI once outside the test";
+
+    fn token_hosts(agent: Agent) -> &'static [&'static str] {
+        match agent {
+            Agent::Claude => CLAUDE_TOKEN_HOSTS,
+            Agent::Codex => CODEX_TOKEN_HOSTS,
+            _ => unreachable!(),
+        }
+    }
 
     pub(super) fn run(
         instance: &Instance,
@@ -130,10 +142,7 @@ mod linux {
             .quota_key()
             .1
             .context("no account folder for the CLI login")?;
-        let binary = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .filter(|dir| dir.is_absolute())
-            .find_map(|dir| roomia_platform::fs::program_in(&dir, agent.name().as_ref()))
-            .with_context(|| format!("{} CLI not installed", agent.name()))?;
+        let binary = cli_path(agent)?;
         let config = Config {
             model: Some(session.model.to_owned()),
             effort: session
@@ -154,6 +163,13 @@ mod linux {
             .checked_add(session.limit)
             .context("invalid session time limit")?;
         sandbox.session(session, config, deadline, ran)
+    }
+
+    fn cli_path(agent: Agent) -> Result<std::path::PathBuf> {
+        env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .find_map(|dir| roomia_platform::fs::program_in(&dir, agent.name().as_ref()))
+            .with_context(|| format!("{} CLI not installed", agent.name()))
     }
 
     struct Sandbox<'a> {
@@ -236,11 +252,11 @@ mod linux {
                 "/usr/lib64",
                 "/usr/share",
                 "/etc/resolv.conf",
-                "/etc/hosts",
                 "/etc/ssl/certs/ca-certificates.crt",
             ] {
                 cmd.args(["--ro-bind-try", path, path]);
             }
+            block_login_refresh(&mut cmd, token_hosts(self.agent))?;
             let executable = Path::new("/run").join(self.agent.name());
             cmd.arg("--ro-bind").arg(self.binary).arg(&executable);
             if self.agent == Agent::Claude {
@@ -516,8 +532,11 @@ mod linux {
     }
 
     // Never persist raw stderr, failed result text, URLs or request headers.
-    fn reason(message: &str) -> Option<&'static str> {
+    fn reason(agent: Agent, message: &str) -> Option<&'static str> {
         let text = message.to_ascii_lowercase();
+        if token_hosts(agent).iter().any(|host| text.contains(host)) {
+            return Some(RENEW);
+        }
         [
             (
                 "quota or rate limit reached",
@@ -535,7 +554,7 @@ mod linux {
                 ][..],
             ),
             (
-                "login failed. Refresh the CLI login outside the test",
+                RENEW,
                 &[
                     "login",
                     "not logged in",
@@ -547,6 +566,13 @@ mod linux {
                     "401",
                     "oauth",
                     "refresh token",
+                    "token refresh",
+                    "token expired",
+                    "token has expired",
+                    "expired token",
+                    "expired_token",
+                    "127.0.0.2:443",
+                    "[::1]:443",
                     "api key",
                     "read-only file system",
                 ],
@@ -639,7 +665,9 @@ mod linux {
             .input_tokens
             .saturating_add(report.usage.output_tokens);
 
-        if output.success()
+        // Some CLIs exit nonzero during shutdown after a complete reply.
+        // Stderr is only a diagnostic for an otherwise failed turn.
+        if output.status.is_some()
             && parsed.is_ok()
             && report.completed
             && report.failure.is_none()
@@ -647,12 +675,15 @@ mod linux {
         {
             return End::Finished;
         }
-        let issue = report
+        let provider = report
             .provider_error
             .as_deref()
-            .and_then(reason)
-            .or_else(|| reason(&String::from_utf8_lossy(&output.stderr)));
-        if let Some(issue) = issue {
+            .and_then(|text| reason(agent, text));
+        let stderr = reason(agent, &String::from_utf8_lossy(&output.stderr));
+        if provider == Some(RENEW) || stderr == Some(RENEW) {
+            return End::Infrastructure(RENEW.into());
+        }
+        if let Some(issue) = provider.or(stderr) {
             return End::Infrastructure(format!("{}: {issue}", agent.name()));
         }
         if let Some(failure) = report.failure {
@@ -661,15 +692,131 @@ mod linux {
         if output.status.is_none() && report.provider_error.is_none() {
             return End::Agent(AgentFailure::Timeout);
         }
-        let reason = reason(&String::from_utf8_lossy(&output.stdout))
-            .unwrap_or("CLI did not return a complete result");
-        End::Infrastructure(format!("{}: {reason}", agent.name()))
+        match reason(agent, &String::from_utf8_lossy(&output.stdout)) {
+            Some(RENEW) => End::Infrastructure(RENEW.into()),
+            issue => End::Infrastructure(format!(
+                "{}: {}",
+                agent.name(),
+                issue.unwrap_or("CLI did not return a complete result")
+            )),
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use std::path::PathBuf;
+
+        #[test]
+        fn only_token_hosts_are_redirected_in_both_families() -> Result<()> {
+            for agent in [Agent::Claude, Agent::Codex] {
+                let sandbox = Sandbox {
+                    agent,
+                    binary: Path::new("/fixture/cli"),
+                    account: Path::new("/unused"),
+                    bwrap: Path::new(BWRAP),
+                };
+                let cmd = sandbox.command(None, None)?;
+                let args: Vec<_> = cmd.get_args().collect();
+                let contents = |path: &str| -> Result<String> {
+                    let mounts: Vec<_> = args
+                        .windows(3)
+                        .filter(|args| args[0] == "--ro-bind-data" && args[2] == path)
+                        .collect();
+                    assert_eq!(mounts.len(), 1, "{path}");
+                    let fd: i32 = mounts[0][1].to_str().unwrap().parse()?;
+                    Ok(fs::read_to_string(format!("/proc/self/fd/{fd}"))?)
+                };
+                assert_eq!(contents("/etc/nsswitch.conf")?, "hosts: files dns\n");
+                let hosts = contents("/etc/hosts")?;
+                let entries: Vec<_> = hosts
+                    .lines()
+                    .map(|line| line.split_once(' ').unwrap())
+                    .collect();
+                let expected: &[&str] = match agent {
+                    Agent::Claude => &["platform.claude.com"],
+                    Agent::Codex => &["auth.openai.com", "auth.api.openai.org"],
+                    _ => unreachable!(),
+                };
+                for &host in expected {
+                    assert!(entries.contains(&("127.0.0.2", host)));
+                    assert!(entries.contains(&("::1", host)));
+                }
+                for model in [
+                    "api.anthropic.com",
+                    "api.openai.com",
+                    "chatgpt.com",
+                    "gov.chatgpt.com",
+                    "gov.api.openai.com",
+                ] {
+                    assert!(!hosts.split_whitespace().any(|word| word == model));
+                }
+            }
+            Ok(())
+        }
+
+        // cargo test -p roomia-core --lib real_cli_resolver -- --ignored --nocapture
+        // In the offline namespace, observe the actual CLI's HTTP client connecting
+        // to a listener on the sink address. No login, model request or live MCP server.
+        fn probe_resolver(agent: Agent) -> Result<()> {
+            let binary = cli_path(agent)?;
+            let sandbox = Sandbox {
+                agent,
+                binary: &binary,
+                account: Path::new("/unused"),
+                bwrap: Path::new(BWRAP),
+            };
+            for host in token_hosts(agent) {
+                let mut cmd = sandbox.command(None, None)?;
+                cmd.args(["--", "/usr/bin/python3", "-I", "-c", r#"
+import socket, subprocess, sys, selectors
+cli, host = sys.argv[1:]
+sel = selectors.DefaultSelector()
+for family, addr in ((socket.AF_INET, "127.0.0.2"), (socket.AF_INET6, "::1")):
+    # An unspecified family can select IPv4 alone on a loopback-only network.
+    answers = {a[4][0] for a in socket.getaddrinfo(host, 443, family, socket.SOCK_STREAM)}
+    assert answers == {addr}, (host, answers)
+    listener = socket.socket(family)
+    listener.bind((addr, 38443))
+    listener.listen()
+    sel.register(listener, selectors.EVENT_READ, addr)
+url = "https://" + host + ":38443/mcp"
+if cli.endswith("claude"):
+    subprocess.run([cli, "mcp", "add", "--transport", "http", "probe", url], check=True, stdout=subprocess.DEVNULL)
+    args = ["mcp", "list"]
+else:
+    args = ["mcp", "login", "probe", "-c", 'mcp_servers.probe.url="' + url + '"']
+with subprocess.Popen([cli, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+    try:
+        ready = sel.select(timeout=5)
+        assert ready, "no connection to blocked address for " + host
+        print(host, ready[0][0].data)
+    finally:
+        child.kill()
+"#]).arg(Path::new("/run").join(agent.name())).arg(host);
+                let output = capture(cmd, Instant::now() + Duration::from_secs(15), false)?;
+                ensure!(
+                    output.success(),
+                    "{}: {}",
+                    host,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                eprint!("{}", String::from_utf8_lossy(&output.stdout));
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires installed Claude Code, bubblewrap and Python 3"]
+        fn real_cli_resolver_claude() -> Result<()> {
+            probe_resolver(Agent::Claude)
+        }
+
+        #[test]
+        #[ignore = "requires installed Codex, bubblewrap and Python 3"]
+        fn real_cli_resolver_codex() -> Result<()> {
+            probe_resolver(Agent::Codex)
+        }
 
         fn available() -> bool {
             Command::new(BWRAP)
@@ -829,7 +976,7 @@ echo '{"type":"result","session_id":"one","result":"done","usage":{"input_tokens
         }
 
         #[test]
-        fn codex_can_write_the_delivery_without_reporting_a_model() -> Result<()> {
+        fn complete_codex_delivery_wins_over_stderr_and_nonzero_exit() -> Result<()> {
             if !available() {
                 return Ok(());
             }
@@ -841,6 +988,8 @@ echo done > answer
 echo '{"type":"thread.started","thread_id":"one"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}'
+echo 'closing login connection' >&2
+exit 1
 "#,
             )?;
             let ran = fixture.run(BWRAP, Duration::from_secs(5));
@@ -848,6 +997,27 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}'
             assert_eq!(ran.answered_by, None);
             assert_eq!(ran.tokens, 12);
             assert_eq!(fs::read_to_string(fixture.folder.join("answer"))?, "done\n");
+            Ok(())
+        }
+
+        #[test]
+        fn expired_login_needs_renewal_outside_the_sandbox() -> Result<()> {
+            if !available() {
+                return Ok(());
+            }
+            for (agent, script) in [
+                (Agent::Claude, "echo 'OAuth token has expired' >&2; exit 1"),
+                (
+                    Agent::Codex,
+                    r#"echo '{"type":"turn.failed","error":{"message":"connection refused at auth.openai.com"}}'; exit 1"#,
+                ),
+            ] {
+                let ran = Fixture::new(agent, script)?.run(BWRAP, Duration::from_secs(5));
+                assert!(
+                    matches!(ran.end, End::Infrastructure(ref reason) if reason == RENEW),
+                    "{ran:?}"
+                );
+            }
             Ok(())
         }
 
