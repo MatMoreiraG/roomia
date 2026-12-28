@@ -746,6 +746,9 @@ impl RoomiaApp {
                     scores.read_notes(cx);
                     scores
                 });
+                // Escape needs something focused to reach the window.
+                let focus = scores.read(cx).focus.clone();
+                focus.focus(window, cx);
                 let weak = scores.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     weak.update(cx, |scores, cx| scores.may_close(AskClose::Window, cx))
@@ -797,6 +800,8 @@ pub(super) struct ScoresWindow {
     offer: Offer,
     offer_scroll: UniformListScrollHandle,
     ask_close: Option<AskClose>,
+    /// The window's root, focused when no field is.
+    focus: FocusHandle,
     filter: Filter,
     model_input: LineInput,
     model_focus: FocusHandle,
@@ -834,6 +839,7 @@ impl ScoresWindow {
             offer: Offer::default(),
             offer_scroll: UniformListScrollHandle::new(),
             ask_close: None,
+            focus: cx.focus_handle(),
             filter: Filter::default(),
             model_input: LineInput::default(),
             model_focus: cx.focus_handle(),
@@ -879,7 +885,12 @@ impl ScoresWindow {
         cx.spawn(async move |this, cx| {
             let catalogs = cx
                 .background_executor()
-                .spawn(async move { settings_models::cached_catalogs(room.as_deref(), &settings) })
+                .spawn(async move {
+                    let mut catalogs =
+                        settings_models::cached_catalogs(room.as_deref(), &settings);
+                    catalogs.retain(|agent, _| scores::testable(room.as_deref(), agent));
+                    catalogs
+                })
                 .await;
             let _ = this.update(cx, |scores, cx| {
                 scores.catalogs = Some(catalogs);
@@ -1113,7 +1124,7 @@ impl ScoresWindow {
             }
             Outcome::Cancel => {
                 *input = LineInput::new(filter);
-                window.blur(cx);
+                self.focus.focus(window, cx);
             }
         }
         cx.notify();
@@ -1986,6 +1997,7 @@ impl Render for ScoresWindow {
             .font(self.fonts.ui.clone())
             .text_size(px(s.text))
             .text_color(hsla(theme.colors.text))
+            .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     this.close(window, cx);

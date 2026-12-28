@@ -25,6 +25,8 @@ use std::{
 use chrono::{DateTime, Utc};
 use roomia_core::{
     adapter::{Effort, capture},
+    instances::Instance,
+    route,
     scores::{Category, Family, Source},
 };
 use roomia_platform::process::{self, GroupChild, Stop};
@@ -182,6 +184,15 @@ impl Request {
         }
         args
     }
+}
+
+/// Whether `roomia scores test` can run sessions of `agent`, as routed in `room`.
+pub fn testable(room: Option<&Path>, agent: &str) -> bool {
+    let routing = room
+        .and_then(|dir| route::Settings::load(dir).ok())
+        .unwrap_or_default();
+    Instance::resolve_at(room.unwrap_or(Path::new(".")), &routing, agent)
+        .is_ok_and(|instance| instance.runs_clean_sessions())
 }
 
 /// The efforts of `catalog` that a test can be asked for.

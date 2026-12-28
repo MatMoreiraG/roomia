@@ -303,6 +303,12 @@ impl Instance {
         self.dir.as_deref()
     }
 
+    /// Whether [`crate::clean_call`] takes this instance: only claude and codex can be isolated,
+    /// and only with the CLI's own file login.
+    pub fn runs_clean_sessions(&self) -> bool {
+        matches!(self.adapter, Agent::Claude | Agent::Codex) && self.saved_login.is_none()
+    }
+
     /// A saved key or token cannot be supplied by a read-only CLI login mount.
     #[cfg(target_os = "linux")]
     pub(crate) fn has_saved_login(&self) -> bool {
