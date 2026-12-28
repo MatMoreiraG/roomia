@@ -235,36 +235,19 @@ fn model_verdict_picks_the_stricter_of_model_and_effort_marks() -> Result<()> {
         }
       }
     }
-  },
-  "call_defaults": {
-    "claude": {
-      "model": "claude-sonnet-5-5",
-      "effort": "low"
-    }
   }
 }"#,
     )?;
     let loaded = SettingsFile::load(&path)?;
     let settings = loaded.settings();
-    let default = settings.call_defaults.get("claude");
 
     // Direct + Direct (and Direct + omitted effort) -> Direct.
     assert_eq!(
-        model_verdict(
-            settings,
-            "claude",
-            None,
-            Some("claude-sonnet-5-5"),
-            Some("low")
-        ),
+        model_verdict(settings, "claude", Some("claude-sonnet-5-5"), Some("low")),
         CallVerdict::Direct
     );
     assert_eq!(
-        model_verdict(settings, "claude", None, Some("claude-sonnet-5-5"), None),
-        CallVerdict::Direct
-    );
-    assert_eq!(
-        model_verdict(settings, "claude", default, None, None),
+        model_verdict(settings, "claude", Some("claude-sonnet-5-5"), None),
         CallVerdict::Direct
     );
 
@@ -273,47 +256,34 @@ fn model_verdict_picks_the_stricter_of_model_and_effort_marks() -> Result<()> {
         model_verdict(
             settings,
             "claude",
-            None,
             Some("claude-sonnet-5-5"),
             Some("medium")
         ),
         CallVerdict::Ask { .. }
     ));
     assert!(matches!(
-        model_verdict(settings, "claude", None, Some("claude-ask"), Some("low")),
+        model_verdict(settings, "claude", Some("claude-ask"), Some("low")),
         CallVerdict::Ask { .. }
     ));
 
     // Blocked model refuses regardless of effort.
     assert!(matches!(
-        model_verdict(
-            settings,
-            "claude",
-            None,
-            Some("claude-opus-5-5"),
-            Some("low")
-        ),
+        model_verdict(settings, "claude", Some("claude-opus-5-5"), Some("low")),
         CallVerdict::Refuse { .. }
     ));
     assert!(matches!(
-        model_verdict(settings, "claude", None, Some("claude-opus-5-5"), None),
+        model_verdict(settings, "claude", Some("claude-opus-5-5"), None),
         CallVerdict::Refuse { .. }
     ));
 
     // Direct model with Blocked effort refuses.
     assert!(matches!(
-        model_verdict(
-            settings,
-            "claude",
-            None,
-            Some("claude-sonnet-5-5"),
-            Some("max")
-        ),
+        model_verdict(settings, "claude", Some("claude-sonnet-5-5"), Some("max")),
         CallVerdict::Refuse { .. }
     ));
     // Ask model with Blocked effort also refuses.
     assert!(matches!(
-        model_verdict(settings, "claude", None, Some("claude-ask"), Some("max")),
+        model_verdict(settings, "claude", Some("claude-ask"), Some("max")),
         CallVerdict::Refuse { .. }
     ));
     Ok(())
@@ -363,12 +333,11 @@ fn set_model_permission_preserves_dots_cleans_on_remove_and_pairs_with_call_defa
         ModelPermission::Direct
     );
 
-    // Blocking a model that is the account's call_defaults model refuses default calls;
-    // unsetting call_defaults.codex.model clears that default cleanly.
+    // Blocking a model refuses the calls that name it; unsetting call_defaults.codex.model
+    // clears that default cleanly and keeps the mark.
     file.set_model_permission("codex", "gpt-6.3-astra", Some(ModelPermission::Blocked))?;
-    let default = file.settings().call_defaults.get("codex");
     assert!(matches!(
-        model_verdict(file.settings(), "codex", default, None, None),
+        model_verdict(file.settings(), "codex", Some("gpt-6.3-astra"), None),
         CallVerdict::Refuse { .. }
     ));
     file.unset("call_defaults.codex.model")?;

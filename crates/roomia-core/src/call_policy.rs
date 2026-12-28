@@ -27,123 +27,6 @@ pub const DEFAULT_BUILD_RETENTION_DAYS: u32 = 7;
 /// The leader must have read an agent's card within this many minutes to call it (issue 142).
 pub const DEFAULT_CARD_READ_MINUTES: u64 = 30;
 
-/// What differs between a call's requested model/effort and the account's `call_defaults`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CallDefaultDiff {
-    pub default_model: Option<String>,
-    pub requested_model: Option<String>,
-    pub default_effort: Option<String>,
-    pub requested_effort: Option<String>,
-}
-
-impl CallDefaultDiff {
-    /// Human-readable summary of requested vs default model/effort (for the approval card and logs).
-    pub fn detail(&self) -> String {
-        let mut parts = Vec::new();
-        if let (Some(want), Some(got)) = (&self.default_model, &self.requested_model) {
-            parts.push(format!("model {got} (default {want})"));
-        }
-        if let (Some(want), Some(got)) = (&self.default_effort, &self.requested_effort) {
-            parts.push(format!("effort {got} (default {want})"));
-        }
-        parts.join(", ")
-    }
-}
-
-/// Compare a call's model and effort with the account's default (`call_defaults` in
-/// settings.json). No default, or a field the default leaves out, accepts anything and returns
-/// `Ok(None)`. A model listed in `approved_models` (exact match), at the account's default effort
-/// (or no effort), also returns `Ok(None)`. A difference without a `model_reason` is refused; with
-/// a `model_reason`, returns `Ok(Some(diff))` so the caller can ask for approval in the app.
-pub fn check_call_default(
-    account: &str,
-    default: Option<&crate::settings::CallDefault>,
-    model: Option<&str>,
-    effort: Option<&str>,
-    model_reason: Option<&str>,
-) -> Result<Option<CallDefaultDiff>> {
-    let Some(default) = default else {
-        return Ok(None);
-    };
-    let approved_model =
-        model.is_some_and(|got| default.approved_models.iter().any(|entry| entry == got));
-    let at_default_or_no_effort = match (default.effort.as_deref(), effort) {
-        (_, None) => true,
-        (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
-        (None, Some(_)) => false,
-    };
-    if approved_model && at_default_or_no_effort {
-        return Ok(None);
-    }
-    let model_diff = default
-        .first_model()
-        .zip(model)
-        .filter(|(want, got)| !want.eq_ignore_ascii_case(got));
-    let effort_diff = default
-        .effort
-        .as_deref()
-        .zip(effort)
-        .filter(|(want, got)| !want.eq_ignore_ascii_case(got));
-    if model_diff.is_none() && effort_diff.is_none() {
-        return Ok(None);
-    }
-    if !model_reason.is_some_and(|reason| !reason.trim().is_empty()) {
-        match (model_diff, effort_diff) {
-            (Some((want, got)), None) => bail!(
-                "{account} defaults to {want} in call_defaults. To call {got}, add a model_reason with one or two lines explaining why this model is needed."
-            ),
-            (None, Some((want, got))) => bail!(
-                "{account} defaults to effort {want} in call_defaults. To call with effort {got}, add a model_reason with one or two lines explaining why this effort is needed."
-            ),
-            (Some((want_model, got_model)), Some((want_effort, got_effort))) => bail!(
-                "{account} defaults to {want_model} (effort {want_effort}) in call_defaults. To call {got_model} (effort {got_effort}), add a model_reason with one or two lines explaining why this model and effort are needed."
-            ),
-            (None, None) => unreachable!(),
-        }
-    }
-    Ok(Some(CallDefaultDiff {
-        default_model: model_diff.map(|(want, _)| want.to_owned()),
-        requested_model: model_diff.map(|(_, got)| got.to_owned()),
-        default_effort: effort_diff.map(|(want, _)| want.to_owned()),
-        requested_effort: effort_diff.map(|(_, got)| got.to_owned()),
-    }))
-}
-
-/// An effort above the account's default effort, which needs an `effort_reason` and an approval
-/// card of its own.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EffortAbove {
-    /// The effort in the account's `call_defaults`.
-    pub default: String,
-    /// The higher effort the call asks for.
-    pub requested: String,
-}
-
-impl EffortAbove {
-    /// Human-readable summary for the approval card and the dry-run preview.
-    pub fn detail(&self) -> String {
-        format!("effort {} (default {})", self.requested, self.default)
-    }
-}
-
-/// Whether `effort` is higher than the default effort of `default` (`call_defaults` in
-/// settings.json). It follows [`check_call_default`]: an account with no default, or a default
-/// with no effort, accepts any effort, and a call that names none asks for nothing. Levels
-/// compare in [`Effort`] order; a level that is not one of them is not "above" anything, so it
-/// stays with the `model_reason` rule of [`check_call_default`].
-pub fn effort_above_default(
-    default: Option<&crate::settings::CallDefault>,
-    effort: Option<&str>,
-) -> Option<EffortAbove> {
-    let want = default?.effort.as_deref()?;
-    let got = effort?;
-    let level = |name: &str| name.to_ascii_lowercase().parse::<Effort>().ok();
-    (level(got)? > level(want)?).then(|| EffortAbove {
-        default: want.to_owned(),
-        requested: got.to_owned(),
-    })
-}
-
 /// Format a positive duration concisely for approval cards and refusal messages.
 pub fn format_duration(duration: Duration) -> String {
     let secs = duration.as_secs();
@@ -210,70 +93,90 @@ pub fn timeout_above_role_limit(
 /// What the model and effort marks of an account say about one call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallVerdict {
-    /// Both marks are Direct: the call may run without asking.
+    /// Every value the call names is marked Direct: it may run without a reason.
     Direct,
-    /// The call needs approval; `reason` says why.
+    /// The call needs a written reason; `reason` names the values that need it.
     Ask { reason: String },
     /// The call must not run; `reason` says what is blocked.
     Refuse { reason: String },
 }
 
-/// Judge a call by the `model_permissions` marks of `account`. A model or effort the call leaves
-/// out falls back to the account's `call_defaults` (the "star"). The stricter mark wins: any
-/// Blocked refuses, Direct needs both Direct, anything else asks. An effort that is neither named
-/// nor defaulted counts as Direct; a missing model asks unless the effort is blocked.
+/// Judge the model and effort a call names by the `model_permissions` marks of `account`. The
+/// stricter mark wins: any Blocked refuses, all Direct runs, anything else asks. A value the call
+/// leaves out is not judged, so a call that names neither is Direct.
 pub fn model_verdict(
     settings: &crate::settings::Settings,
     account: &str,
-    default: Option<&crate::settings::CallDefault>,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> CallVerdict {
     use crate::settings::ModelPermission;
 
-    let star_model = model.is_none();
-    let model = model.or_else(|| default.and_then(|default| default.first_model()));
-    let star_effort = effort.is_none();
-    let effort = effort.or_else(|| default.and_then(|default| default.effort.as_deref()));
-
-    let model_mark = model.map(|model| settings.model_mark(account, model));
-    let effort_mark = effort.map(|effort| settings.effort_mark(account, effort));
-
-    for (kind, name, mark, star) in [
-        ("model", model, model_mark, star_model),
-        ("effort", effort, effort_mark, star_effort),
-    ] {
-        if let (Some(name), Some(ModelPermission::Blocked)) = (name, mark) {
-            let reason = if star {
-                format!(
-                    "The default {kind} {name} of {account} is blocked. Pick another default {kind} for {account} in Settings."
-                )
-            } else {
-                format!("The {kind} {name} is blocked for {account}.")
-            };
-            return CallVerdict::Refuse { reason };
-        }
-    }
-
-    let Some(model) = model else {
-        return CallVerdict::Ask {
-            reason: format!("No model is set for {account}, so the call needs approval."),
-        };
+    let model = model.map(|name| (format!("model {name}"), settings.model_mark(account, name)));
+    let effort = effort.map(|name| {
+        (
+            format!("effort {name}"),
+            settings.effort_mark(account, name),
+        )
+    });
+    let marked = |wanted: ModelPermission| -> Vec<&str> {
+        [&model, &effort]
+            .into_iter()
+            .flatten()
+            .filter(|(_, mark)| *mark == wanted)
+            .map(|(name, _)| name.as_str())
+            .collect()
     };
-    let model_direct = model_mark == Some(ModelPermission::Direct);
-    let effort_direct = effort_mark.is_none_or(|mark| mark == ModelPermission::Direct);
-    if model_direct && effort_direct {
+
+    let blocked = marked(ModelPermission::Blocked);
+    if !blocked.is_empty() {
+        let verb = if blocked.len() == 1 { "is" } else { "are" };
+        return CallVerdict::Refuse {
+            reason: format!(
+                "The {} {verb} blocked for {account}.",
+                blocked.join(" and the ")
+            ),
+        };
+    }
+    let ask = marked(ModelPermission::Ask);
+    if ask.is_empty() {
         return CallVerdict::Direct;
     }
-    let reason = match (model_direct, effort) {
-        (false, Some(effort)) if !effort_direct => {
-            format!("The model {model} and the effort {effort} need approval for {account}.")
+    let verb = if ask.len() == 1 { "needs" } else { "need" };
+    CallVerdict::Ask {
+        reason: format!(
+            "The {} {verb} a written reason for {account}.",
+            ask.join(" and the ")
+        ),
+    }
+}
+
+/// The models of `account` marked Direct: the ones roomia knows for its program, then the others
+/// marked in settings.json.
+pub fn direct_models(settings: &crate::settings::Settings, account: &str) -> Vec<String> {
+    let known = crate::models::models_for(account, "")
+        .into_iter()
+        .flat_map(|choice| {
+            if choice.effort_in_id {
+                choice.variants.into_iter().map(|(_, id)| id).collect()
+            } else {
+                vec![choice.id]
+            }
+        });
+    let marked = settings
+        .model_permissions
+        .get(account)
+        .into_iter()
+        .flat_map(|entry| entry.models.keys().cloned());
+    let mut direct = Vec::new();
+    for model in known.chain(marked) {
+        if settings.model_mark(account, &model) == crate::settings::ModelPermission::Direct
+            && !direct.contains(&model)
+        {
+            direct.push(model);
         }
-        (false, _) => format!("The model {model} needs approval for {account}."),
-        (true, Some(effort)) => format!("The effort {effort} needs approval for {account}."),
-        (true, None) => unreachable!("effort_direct is true without an effort"),
-    };
-    CallVerdict::Ask { reason }
+    }
+    direct
 }
 
 /// Check the optional reason of a call outside a plan: any non-empty text is accepted and
@@ -1422,33 +1325,6 @@ mod tests {
         }
     }
 
-    fn default_of(model: Option<&str>, effort: Option<&str>) -> crate::settings::CallDefault {
-        crate::settings::CallDefault {
-            model: model.map(str::to_owned),
-            effort: effort.map(str::to_owned),
-            models: Vec::new(),
-            approved_models: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn effort_above_default_needs_a_default_effort_and_a_higher_level() {
-        let medium = default_of(Some("sonnet"), Some("Medium"));
-        let above = effort_above_default(Some(&medium), Some("HIGH")).unwrap();
-        assert_eq!(above.detail(), "effort HIGH (default Medium)");
-        assert!(effort_above_default(Some(&medium), Some("max")).is_some());
-        // Same, lower, or no effort asks for nothing extra.
-        assert_eq!(effort_above_default(Some(&medium), Some("medium")), None);
-        assert_eq!(effort_above_default(Some(&medium), Some("low")), None);
-        assert_eq!(effort_above_default(Some(&medium), None), None);
-        // No default, or a default without an effort, accepts any effort.
-        assert_eq!(effort_above_default(None, Some("max")), None);
-        let model_only = default_of(Some("sonnet"), None);
-        assert_eq!(effort_above_default(Some(&model_only), Some("max")), None);
-        // A level that is not an effort name stays with the model_reason rule.
-        assert_eq!(effort_above_default(Some(&medium), Some("turbo")), None);
-    }
-
     #[test]
     fn timeout_above_role_limit_checks_role_limit() {
         let intern_limit = Duration::from_secs(900);
@@ -1486,149 +1362,6 @@ mod tests {
         assert_eq!(senior.detail(), "timeout 90m (senior limit 60m)");
     }
 
-    #[test]
-    fn approved_models_skip_reason_and_card_at_default_or_no_effort() {
-        let mut with_effort = default_of(Some("sonnet"), Some("medium"));
-        with_effort.approved_models = vec!["haiku".into()];
-
-        // Listed model at default effort or with no effort skips model_reason and approval card.
-        assert_eq!(
-            check_call_default("claude2", Some(&with_effort), Some("haiku"), None, None).unwrap(),
-            None
-        );
-        assert_eq!(
-            check_call_default(
-                "claude2",
-                Some(&with_effort),
-                Some("haiku"),
-                Some("medium"),
-                None
-            )
-            .unwrap(),
-            None
-        );
-        // Exact match only: different case still asks.
-        assert!(
-            check_call_default("claude2", Some(&with_effort), Some("Haiku"), None, None).is_err()
-        );
-        // Unlisted model still asks.
-        assert!(
-            check_call_default("claude2", Some(&with_effort), Some("opus"), None, None).is_err()
-        );
-        assert!(
-            check_call_default(
-                "claude2",
-                Some(&with_effort),
-                Some("opus"),
-                None,
-                Some("needs deeper reasoning")
-            )
-            .unwrap()
-            .is_some()
-        );
-        // Listed model at a non-default effort still asks.
-        assert!(
-            check_call_default(
-                "claude2",
-                Some(&with_effort),
-                Some("haiku"),
-                Some("high"),
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            check_call_default(
-                "claude2",
-                Some(&with_effort),
-                Some("haiku"),
-                Some("high"),
-                Some("needs high effort")
-            )
-            .unwrap()
-            .is_some()
-        );
-        // No default effort: no effort skips, explicit effort still asks.
-        let mut no_effort = default_of(Some("sonnet"), None);
-        no_effort.approved_models = vec!["haiku".into()];
-        assert_eq!(
-            check_call_default("claude2", Some(&no_effort), Some("haiku"), None, None).unwrap(),
-            None
-        );
-        assert!(
-            check_call_default(
-                "claude2",
-                Some(&no_effort),
-                Some("haiku"),
-                Some("high"),
-                None
-            )
-            .is_err()
-        );
-        // Empty list changes nothing.
-        let empty = default_of(Some("sonnet"), Some("medium"));
-        assert!(check_call_default("claude2", Some(&empty), Some("haiku"), None, None).is_err());
-    }
-
-    #[test]
-    fn call_default_passes_refuses_and_takes_a_model_reason() {
-        let both = default_of(Some("sonnet"), Some("high"));
-        let check =
-            |default: Option<&crate::settings::CallDefault>, model, effort, model_reason| {
-                check_call_default("claude2", default, model, effort, model_reason)
-            };
-        // Same pair passes; omitted fields pass; no default passes.
-        assert_eq!(
-            check(Some(&both), Some("sonnet"), Some("high"), None).unwrap(),
-            None
-        );
-        assert_eq!(check(Some(&both), None, None, None).unwrap(), None);
-        assert_eq!(check(None, Some("opus"), Some("max"), None).unwrap(), None);
-        // A model difference without a model_reason is refused with the exact text.
-        let message = format!(
-            "{:#}",
-            check(Some(&both), Some("opus"), Some("high"), None).unwrap_err()
-        );
-        assert_eq!(
-            message,
-            "claude2 defaults to sonnet in call_defaults. To call opus, add a model_reason with one or two lines explaining why this model is needed."
-        );
-        assert!(check(Some(&both), Some("opus"), Some("high"), Some("  ")).is_err());
-        // With a model_reason it returns the diff for approval.
-        let diff = check(Some(&both), Some("opus"), Some("low"), Some("needs depth"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            diff.detail(),
-            "model opus (default sonnet), effort low (default high)"
-        );
-        // One field set compares only that field.
-        let only_effort = default_of(None, Some("high"));
-        assert_eq!(
-            check(Some(&only_effort), Some("opus"), Some("high"), None).unwrap(),
-            None
-        );
-        let message = format!(
-            "{:#}",
-            check(Some(&only_effort), Some("opus"), Some("low"), None).unwrap_err()
-        );
-        assert!(
-            message.contains("claude2 defaults to effort high in call_defaults")
-                && message.contains("effort low")
-                && message.contains("model_reason"),
-            "{message}"
-        );
-        let diff = check(
-            Some(&only_effort),
-            Some("opus"),
-            Some("low"),
-            Some("quick pass"),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(diff.detail(), "effort low (default high)");
-    }
-
     fn marked(
         models: &[(&str, crate::settings::ModelPermission)],
         efforts: &[(&str, crate::settings::ModelPermission)],
@@ -1658,15 +1391,17 @@ mod tests {
     fn model_verdict_combines_model_and_effort_marks() {
         use crate::settings::ModelPermission::{Ask, Blocked, Direct};
         let verdict = |settings: &crate::settings::Settings, model, effort| {
-            model_verdict(settings, "claude2", None, model, effort)
+            model_verdict(settings, "claude2", model, effort)
         };
         let both = marked(&[("opus", Direct)], &[("high", Direct)]);
         assert_eq!(
             verdict(&both, Some("opus"), Some("high")),
             CallVerdict::Direct
         );
-        // An effort with no name and no default does not weaken the verdict.
+        // A value the call does not name is not judged.
         assert_eq!(verdict(&both, Some("opus"), None), CallVerdict::Direct);
+        assert_eq!(verdict(&both, None, Some("high")), CallVerdict::Direct);
+        assert_eq!(verdict(&both, None, None), CallVerdict::Direct);
 
         let model_ask = marked(&[("opus", Ask)], &[("high", Direct)]);
         let CallVerdict::Ask { reason } = verdict(&model_ask, Some("opus"), Some("high")) else {
@@ -1687,99 +1422,45 @@ mod tests {
         let model_blocked = marked(&[("opus", Blocked)], &[("max", Ask)]);
         let reason = refusal(verdict(&model_blocked, Some("opus"), Some("max")));
         assert!(reason.contains("model opus"), "{reason}");
+
+        let both_blocked = marked(&[("opus", Blocked)], &[("max", Blocked)]);
+        assert_eq!(
+            refusal(verdict(&both_blocked, Some("opus"), Some("max"))),
+            "The model opus and the effort max are blocked for claude2."
+        );
+
+        // Missing marks ask; ids are matched exactly, so case matters.
+        assert_eq!(
+            verdict(&both, Some("Opus"), Some("HIGH")),
+            CallVerdict::Ask {
+                reason: "The model Opus and the effort HIGH need a written reason for claude2."
+                    .into()
+            }
+        );
+        assert_eq!(
+            verdict(&both, Some("opus"), Some("low")),
+            CallVerdict::Ask {
+                reason: "The effort low needs a written reason for claude2.".into()
+            }
+        );
     }
 
     #[test]
-    fn model_verdict_uses_the_star_when_the_call_names_nothing() {
-        use crate::settings::ModelPermission::{Blocked, Direct};
+    fn direct_models_joins_built_in_and_file_marks() {
+        use crate::settings::ModelPermission::{Ask, Blocked, Direct};
         let settings = marked(
-            &[("sonnet", Direct), ("opus", Blocked)],
-            &[("high", Direct), ("max", Blocked)],
+            &[
+                ("claude-sonnet-5-5", Ask),
+                ("my-model", Direct),
+                ("opus", Blocked),
+            ],
+            &[],
         );
-        let star = default_of(Some("sonnet"), Some("high"));
-        // Nothing named: the star is used.
         assert_eq!(
-            model_verdict(&settings, "claude2", Some(&star), None, None),
-            CallVerdict::Direct
+            direct_models(&settings, "claude2"),
+            ["claude-haiku-5-5", "my-model"]
         );
-        // No model named and no default model: Ask.
-        for default in [None, Some(&default_of(None, Some("high")))] {
-            let CallVerdict::Ask { reason } =
-                model_verdict(&settings, "claude2", default, None, None)
-            else {
-                panic!("expected Ask");
-            };
-            assert!(reason.contains("No model is set"), "{reason}");
-        }
-        // A blocked star used by a call that names nothing points to Settings.
-        let blocked = default_of(Some("opus"), Some("high"));
-        let reason = refusal(model_verdict(
-            &settings,
-            "claude2",
-            Some(&blocked),
-            None,
-            None,
-        ));
-        assert!(
-            reason.contains("Settings") && reason.contains("opus"),
-            "{reason}"
-        );
-        let blocked = default_of(Some("sonnet"), Some("max"));
-        let reason = refusal(model_verdict(
-            &settings,
-            "claude2",
-            Some(&blocked),
-            None,
-            None,
-        ));
-        assert!(
-            reason.contains("Settings") && reason.contains("max"),
-            "{reason}"
-        );
-        // A named model overrides a blocked star; a named effort overrides a blocked star effort.
-        assert_eq!(
-            model_verdict(&settings, "claude2", Some(&blocked), None, Some("high")),
-            CallVerdict::Direct
-        );
-        let blocked_model = default_of(Some("opus"), None);
-        assert_eq!(
-            model_verdict(
-                &settings,
-                "claude2",
-                Some(&blocked_model),
-                Some("sonnet"),
-                None
-            ),
-            CallVerdict::Direct
-        );
-        // A named blocked model is refused without the Settings hint.
-        let reason = refusal(model_verdict(
-            &settings,
-            "claude2",
-            Some(&star),
-            Some("opus"),
-            None,
-        ));
-        assert!(!reason.contains("Settings"), "{reason}");
-        // An unlisted model asks; ids are matched exactly, so case matters.
-        assert!(matches!(
-            model_verdict(&settings, "claude2", Some(&star), Some("haiku"), None),
-            CallVerdict::Ask { .. }
-        ));
-        assert!(matches!(
-            model_verdict(&settings, "claude2", Some(&star), Some("Sonnet"), None),
-            CallVerdict::Ask { .. }
-        ));
-        assert!(matches!(
-            model_verdict(
-                &settings,
-                "claude2",
-                Some(&star),
-                Some("sonnet"),
-                Some("HIGH")
-            ),
-            CallVerdict::Ask { .. }
-        ));
+        assert!(direct_models(&settings, "copilot").is_empty());
     }
 
     #[test]
