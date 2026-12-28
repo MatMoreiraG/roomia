@@ -1470,6 +1470,7 @@ mod tests {
         let admitted = ask(&check, 8192);
         end(waiting_merge);
         assert!(admitted.is_ok());
+        drop(admitted);
 
         // A merge gate that already holds its own slot and waits for memory is still yielded to.
         let (slotted_merge, _mark) = other_waiter(&check, 7400, 0);
@@ -1477,7 +1478,8 @@ mod tests {
         let refused = ask(&check, 14_567);
         let fits = ask(&check, 14_568);
         end(slotted_merge);
-        assert!(refused.unwrap_err().contains("merge gate"));
+        let reason = refused.unwrap_err();
+        assert!(reason.contains("merge gate"), "{reason}");
         assert!(fits.is_ok());
     }
 
