@@ -1161,7 +1161,9 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
 - **The report** (`call_policy::ReportForm`, `adapter.rs` `report_form`): in a room with a
   vault, a call's prompt ends with the report suffix: the final reply is the job's report
   (`Done`, `Went wrong`, `Learned`, `Decisions`, `Left`, at most `reply_lines + 3` lines), or the
-  two-line form when `requires_short_report(estimate)` is false. It replaces the Draft line, the
+  two-line form when `requires_short_report(estimate)` is false. With a built-in role
+  instructions file the prompt keeps only `Report form: ...` (`ReportForm::selector`) and the
+  role file holds the shapes (#384). It replaces the Draft line, the
   verification line and the `Reply in at most N lines` footer. `call_agent` `report: false`,
   `roomia call --no-report` (kept in the job's `prompt.report`) or `[vault] report = false` in
   room.toml keep the old Draft line and footer, and the session note is filed with
