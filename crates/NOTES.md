@@ -1724,7 +1724,9 @@ the job lands, stops or enters leader review, `job_result` returns them with `pr
 (never marked read, no review receipt), `job_status` shows the paths, and `roomia jobs
 --wait-finish ID --provisional` returns. A background job also logs one `provisional` event per
 agent run, dropped from `inbox` once the job moves on; the job's own notice still follows. Mail
-that only holds provisional results does not hold back the leader's next tool call. Jobs in the
+that only holds provisional results does not hold back the leader's next tool call (#370):
+`mcp.rs` `gated_call` runs it and returns the mail with the reply (`unread_mail` on an object,
+else at the end of the text), and marks it read only after that reply is written. Jobs in the
 shared checkout finish when their agent does, so they have none.
 
 Stage times (#350, `StageTimes` in `jobs.rs`, `stages` in a job view): each is written once. `commit_sealed`
