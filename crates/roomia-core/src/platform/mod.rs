@@ -1169,6 +1169,81 @@ pub(crate) fn sandbox(
     }
 }
 
+/// The home mode `room.toml` sets and what a call of `agent` hides beyond [`SECRET_PATHS`]:
+/// `[sandbox] hide` and the account folders.
+pub(crate) fn call_hidden(
+    room: &Path,
+    settings: &crate::route::Settings,
+    agent: &str,
+    config: &crate::adapter::Config,
+) -> Result<(SandboxHome, Vec<PathBuf>)> {
+    let (mode, mut hide) = crate::call_policy::sandbox_home(room)?;
+    hide.extend(
+        settings
+            .agents()
+            .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
+    );
+    hide.extend(config.hidden_account_dirs.iter().cloned());
+    if config.worker_login().is_some() && agent == "codex" {
+        // Codex reads the user's own skills from here, whatever its home folder is.
+        hide.push(".agents/skills".into());
+    }
+    Ok((mode, hide))
+}
+
+/// Refuse a room or workspace under a path the sandbox of this call hides, for the preflight.
+/// The called agent's own state is no exception: its adapter may mount over it. Only a required
+/// sandbox counts.
+pub fn refuse_hidden_project(
+    room: &crate::room::Room,
+    agent: &str,
+    config: &crate::adapter::Config,
+    role: Option<&str>,
+) -> Result<()> {
+    let settings = crate::route::Settings::load(room.path())?;
+    let policy = crate::roles::Policy::load(room)?;
+    let restricted = role
+        .and_then(|role| policy.capabilities(role).ok())
+        .is_some_and(|capabilities| {
+            capabilities.scope() != crate::roles::EditScope::Workspace || !capabilities.network
+        });
+    if !restricted
+        && settings.sandbox_mode(config.agent(agent), policy.trusted) != SandboxMode::Required
+    {
+        return Ok(());
+    }
+    let (mut mode, hide) = call_hidden(room.path(), &settings, agent, config)?;
+    if !policy.trusted {
+        mode = SandboxHome::HideSecrets;
+    }
+    // A home that does not resolve hides nothing here; the sandbox reports it when it starts.
+    if mode == SandboxHome::Real || roomia_platform::fs::canonicalize(&config.home).is_err() {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    {
+        let cli = Some(if config.worker_login().is_some() && agent == "codex" {
+            "codex-worker"
+        } else {
+            agent
+        });
+        let workspace = room.workspace();
+        let required = [workspace.as_path(), room.path()];
+        let home = HomeMounts {
+            home: &config.home,
+            mode,
+            hide: &hide,
+        };
+        #[cfg(target_os = "linux")]
+        linux::hidden_paths(home, &required, &[], cli)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        roomwrap::hidden_paths(&home, &required, &[], cli)?;
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    let _ = hide;
+    Ok(())
+}
+
 /// Prepare the platform sandbox for all test commands in an integration checkout.
 pub(crate) fn test_sandbox(
     room: &crate::room::Room,

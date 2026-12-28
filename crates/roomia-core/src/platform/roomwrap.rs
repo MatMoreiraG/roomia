@@ -450,7 +450,7 @@ fn fresh_dir(root: &Path) -> Result<PathBuf> {
 
 /// The secrets to hide inside the home, outermost only. `required` paths must stay visible and
 /// `agent_dirs` (the called agent's own state) are left out.
-fn hidden_paths(
+pub(super) fn hidden_paths(
     home: &HomeMounts<'_>,
     required: &[&Path],
     agent_dirs: &[PathBuf],
@@ -485,7 +485,8 @@ fn hidden_paths(
         }
         ensure!(
             !required.iter().any(|dir| dir.starts_with(&resolved)),
-            "sandbox hide path contains the room or workspace: {}",
+            "sandbox hide path contains the room or workspace: {}; agents cannot work there, so \
+             move the project out of that folder",
             resolved.display()
         );
         paths.insert(resolved);

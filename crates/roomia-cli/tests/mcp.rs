@@ -2477,6 +2477,39 @@ fn preflight_refuses_a_missing_agent_before_a_job_exists() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn preflight_refuses_a_project_the_sandbox_hides() -> Result<()> {
+    let dir = fixture_dir()?;
+    let project = dir.path().join(".cache/claude-tmp/project");
+    fs::create_dir_all(&project)?;
+    let room = Room::init(project.join("room"))?;
+    // Claude's own state folder is refused too.
+    for agent in ["codex", "claude"] {
+        let refused = transcript(
+            &room,
+            dir.path(),
+            &[tool(
+                1,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":agent,"task":"Fix the parser"}),
+            )],
+            false,
+        )?
+        .remove(0);
+        assert_eq!(refused["result"]["isError"], true);
+        let text = content(&refused);
+        assert!(
+            text.contains(".cache/claude-tmp")
+                && text.contains("move the project")
+                && text.contains("no job was started"),
+            "{text}"
+        );
+    }
+    assert_eq!(job_records(&room)?, 0);
+    Ok(())
+}
+
 #[test]
 fn a_model_the_free_plan_cannot_use_is_refused_before_a_job_exists() -> Result<()> {
     let dir = fixture_dir()?;
