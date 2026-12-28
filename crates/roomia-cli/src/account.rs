@@ -292,7 +292,7 @@ pub fn worker_login(name: &str) -> Result<()> {
     let (account, agent) = worker_account(name)?;
     let dir = worker_folders::login_dir(&account)?;
     os::fs::create_private_dir(&dir)?;
-    let default = worker_folders::ensure_default()?;
+    let folders = worker_folders::ensure_role_folders()?;
     println!(
         "Sign in with account {name}: its called agents will use this login. If the browser is \
          signed in to another account, copy the URL into a private window."
@@ -315,9 +315,22 @@ pub fn worker_login(name: &str) -> Result<()> {
         agent.name()
     );
     println!(
-        "Called agents of {name} now use this login and the worker folder {}.",
-        default.display()
+        "Called agents of {name} now use this login and the worker folder of their role in {}.",
+        folders.display()
     );
+    Ok(())
+}
+
+/// Put roomia's built-in instructions back into the global worker folder `name` (#384).
+pub fn worker_reset(name: &str) -> Result<()> {
+    let reset = worker_folders::reset(name)?;
+    println!(
+        "{} holds the built-in instructions.",
+        reset.instructions.display()
+    );
+    if let Some(previous) = reset.previous {
+        println!("The ones it replaced are in {}.", previous.display());
+    }
     Ok(())
 }
 

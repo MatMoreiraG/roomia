@@ -639,8 +639,8 @@ pub(crate) struct Job {
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation: Option<Conversation>,
-    /// The worker login and worker folder of the last attempt (#330). Older jobs have none: they
-    /// ran in the account's own folder.
+    /// The worker login, worker folder and instructions of the last attempt (#330, #384). Older
+    /// jobs have none: they ran in the account's own folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker: Option<WorkerCall>,
     /// The process (PID and start time) of a leader's foreground call that waits for this job
