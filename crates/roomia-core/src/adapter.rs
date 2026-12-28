@@ -1435,7 +1435,7 @@ pub(crate) fn call(
         Some(worktree) if result.is_err() && Jobs::new(room).stopped_at_limit(worktree.id()) => {
             result?
         }
-        Some(worktree) => result.with_context(|| worktree.recovery())?,
+        Some(worktree) => result.with_context(|| worktree.after_failure())?,
         None => result?,
     };
     if let Some((worktree, head)) = worktree.zip(head) {
