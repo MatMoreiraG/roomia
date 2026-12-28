@@ -17,26 +17,40 @@
 //! Three in four claims come from files that changed afterwards, so alarms are more frequent
 //! here than for claims picked evenly.
 //!
+//! `ROOMIA_CLAIMS_REPLAY_REPO=DIR cargo test -p roomia-core --test claims_replay -- --nocapture`
+//! replays the history of the checkout DIR instead of this repository's (for example a
+//! bubblewrap checkout): DIR is cloned into the scratch folder and only read, its HEAD is the
+//! tip, and every file a built-in language spec claims is sampled next to the usual list.
+//! A named source that cannot be replayed, or a replay that quotes no claims, fails the test
+//! instead of skipping it.
+//!
 //! The report: `cargo test -p roomia-core --test claims_replay -- --nocapture`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsStr,
     fmt::Write as _,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use roomia_core::vault::{
-    Vault,
-    claims::{Claim, Evidence, Place, Reason, Verdict},
+use anyhow::Result;
+use roomia_core::{
+    languages::LanguageSet,
+    vault::{
+        Vault,
+        claims::{Claim, Evidence, Place, Reason, Verdict},
+    },
 };
 
 /// The newest commit replayed. Pinned so that the sample, and so the result, stays the same.
 const TIP: &str = "077f546c4003f8c1cb3520c98a63bd58c66a9a6e";
-/// First-parent commits behind [`TIP`] at which claims are quoted.
+/// Names the checkout whose history is replayed instead of this repository's.
+const REPO_ENV: &str = "ROOMIA_CLAIMS_REPLAY_REPO";
+/// First-parent commits behind the tip at which claims are quoted.
 const AGES: [usize; 8] = [10, 25, 50, 100, 200, 350, 500, 700];
-/// Commits after the quote at which each claim is checked, besides [`TIP`] itself.
+/// Commits after the quote at which each claim is checked, besides the tip itself.
 const STEPS: [usize; 3] = [1, 10, 50];
 const CLAIMS_PER_COMMIT: usize = 40;
 /// The longest sampled excerpt.
@@ -46,8 +60,14 @@ const FEWEST_CURRENT: usize = 100;
 
 #[test]
 fn replayed_history_attaches_at_most_one_claim_in_a_hundred_to_the_wrong_place() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if let Some(why) = cannot_replay(&root) {
+    let room = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let replay = replay_from(std::env::var_os(REPO_ENV).as_deref(), &room);
+    if let Some(why) = cannot_replay(&replay.source, &replay.tip) {
+        assert!(
+            !replay.strict,
+            "cannot replay {}: {why}",
+            replay.source.display()
+        );
         eprintln!("skipped: {why}");
         return;
     }
@@ -59,21 +79,25 @@ fn replayed_history_attaches_at_most_one_claim_in_a_hundred_to_the_wrong_place()
         .expect("temporary folder");
     let base = roomia_platform::fs::canonicalize(dir.path()).expect("canonical folder");
     let repo = base.join("repo");
-    let cloned = command(&root, false)
-        .args(["clone", "--quiet", "--shared", "--no-checkout", "."])
+    let cloned = command(&replay.source, false)
+        .args(["clone", "--quiet", "--shared", "--no-checkout"])
+        .arg(&replay.source)
         .arg(&repo)
         .status()
         .expect("run git");
     assert!(cloned.success(), "could not clone the repository");
 
-    let listed = git(&repo, &["rev-list", "--first-parent", TIP]);
+    let langs = replay.broad.then(LanguageSet::built_in);
+    let listed = git(&repo, &["rev-list", "--first-parent", &replay.tip]);
     let history: Vec<&str> = listed.lines().collect();
     let vault = Vault::at(&base.join("room"), &repo);
-    let (claims, refused) = quote_claims(&vault, &repo, &history);
-    if claims.is_empty() {
-        eprintln!("skipped: the history before {TIP} is too short");
-        return;
-    }
+    let (claims, refused) = quote_claims(&vault, &repo, &history, &replay.tip, langs.as_ref());
+    assert!(
+        !claims.is_empty(),
+        "no claims quoted: the history before {} is too short\n{}",
+        replay.tip,
+        replay.describe()
+    );
 
     // Which claims are checked at which commit, so that each commit is checked out once.
     let mut plan: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -133,7 +157,7 @@ fn replayed_history_attaches_at_most_one_claim_in_a_hundred_to_the_wrong_place()
     }
 
     let current = tally.current();
-    let report = tally.report(claims.len(), refused);
+    let report = tally.report(claims.len(), refused, &replay.describe());
     eprintln!("{report}");
     assert!(current >= FEWEST_CURRENT, "too few cases\n{report}");
     assert!(
@@ -173,12 +197,13 @@ impl Tally {
         self.by_diff + self.by_blame + self.wrong.len()
     }
 
-    fn report(&self, claims: usize, refused: usize) -> String {
+    fn report(&self, claims: usize, refused: usize, source: &str) -> String {
         let current = self.current();
         let wrong = self.wrong.len();
         let false_alarms: usize = self.alarms.values().map(|(_, wrongly)| wrongly).sum();
         let mut out = format!(
-            "claims: {claims} quoted, {refused} quotes refused\n\
+            "source: {source}\n\
+             claims: {claims} quoted, {refused} quotes refused\n\
              checks: {}, of which git diff says {} kept their lines untouched\n\
              current: {current}: right by diff {}, right by blame {}, wrong {wrong} ({:.2}%)\n\
              needs a look: {}, false alarms {false_alarms} ({:.2}% of untouched)\n",
@@ -216,8 +241,66 @@ fn kind(reason: &Reason) -> &'static str {
     }
 }
 
+/// Which history is replayed: this repository's pinned sample by default, or the checkout
+/// [`REPO_ENV`] names. The named checkout is only read, never written.
+struct Replay {
+    /// The git checkout cloned for the replay.
+    source: PathBuf,
+    /// The newest commit replayed: [`TIP`] here, HEAD of a named checkout.
+    tip: String,
+    /// A named source that cannot be replayed fails the test instead of skipping it.
+    strict: bool,
+    /// Sample every file a built-in language spec claims, for repositories in other languages.
+    broad: bool,
+}
+
+impl Replay {
+    /// What the report names as the replayed history.
+    fn describe(&self) -> String {
+        if self.strict {
+            format!("{} at {}", self.source.display(), self.tip)
+        } else {
+            format!("this repository at {}", self.tip)
+        }
+    }
+}
+
+/// The replay [`REPO_ENV`] asks for, or this repository's pinned one when it is unset or empty.
+fn replay_from(env: Option<&OsStr>, room: &Path) -> Replay {
+    let named = env.filter(|dir| !dir.is_empty());
+    match named {
+        None => Replay {
+            source: room.to_path_buf(),
+            tip: TIP.to_owned(),
+            strict: false,
+            broad: false,
+        },
+        Some(dir) => {
+            let source = PathBuf::from(dir);
+            Replay {
+                tip: head(&source).unwrap_or_default(),
+                source,
+                strict: true,
+                broad: true,
+            }
+        }
+    }
+}
+
+/// The commit `repo`'s HEAD names, if it is a git checkout git can read.
+fn head(repo: &Path) -> Option<String> {
+    let out = command(repo, false)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 /// Why this checkout has no history to replay, if it has none.
-fn cannot_replay(root: &Path) -> Option<String> {
+fn cannot_replay(root: &Path, tip: &str) -> Option<String> {
     let ask = |args: &[&str]| {
         let out = command(root, false)
             .args(args)
@@ -233,8 +316,8 @@ fn cannot_replay(root: &Path) -> Option<String> {
         Some("true") => return Some("this is a shallow clone".to_owned()),
         _ => return Some("this is not a git checkout git can read".to_owned()),
     }
-    if ask(&["cat-file", "-t", TIP]).as_deref() != Some("commit") {
-        return Some(format!("commit {TIP} is not in this repository"));
+    if ask(&["cat-file", "-t", tip]).as_deref() != Some("commit") {
+        return Some(format!("commit {tip} is not in this repository"));
     }
     None
 }
@@ -242,9 +325,12 @@ fn cannot_replay(root: &Path) -> Option<String> {
 /// Git in `dir`; `isolated` leaves out the configuration of the user and the system.
 fn command(dir: &Path, isolated: bool) -> Command {
     let mut git = roomia_platform::programs::git();
-    git.current_dir(dir)
-        .stdin(Stdio::null())
-        .args(["-c", "core.quotePath=false", "-c", "color.ui=false"]);
+    git.current_dir(dir).stdin(Stdio::null()).args([
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "color.ui=false",
+    ]);
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -293,33 +379,51 @@ impl Sequence {
     }
 }
 
-fn is_sampled(path: &str) -> bool {
-    [".rs", ".md", ".toml", ".sh", ".ps1", ".yml"]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+fn is_sampled(path: &str, langs: Option<&LanguageSet>) -> bool {
+    const EXTENSIONS: &[&str] = &[".rs", ".md", ".toml", ".sh", ".ps1", ".yml"];
+    /// Prose and data files no built-in language spec claims; only a named repository's
+    /// replay samples them, so this repository's pinned sample stays the same.
+    const OTHER: &[&str] = &[".markdown", ".txt", ".rst", ".adoc"];
+    EXTENSIONS.iter().any(|extension| path.ends_with(extension))
+        || langs.is_some_and(|langs| {
+            langs.for_path(path).is_some()
+                || OTHER.iter().any(|extension| path.ends_with(extension))
+        })
 }
 
-fn paths(listing: &str) -> Vec<String> {
+fn paths(listing: &str, langs: Option<&LanguageSet>) -> Vec<String> {
     listing
         .split('\0')
-        .filter(|path| is_sampled(path))
+        .filter(|path| is_sampled(path, langs))
         .map(str::to_owned)
         .collect()
 }
 
 /// Claims quoted at each of [`AGES`], with the age; and how many quotes were refused.
-fn quote_claims(vault: &Vault, repo: &Path, history: &[&str]) -> (Vec<(usize, Claim)>, usize) {
+fn quote_claims(
+    vault: &Vault,
+    repo: &Path,
+    history: &[&str],
+    tip: &str,
+    langs: Option<&LanguageSet>,
+) -> (Vec<(usize, Claim)>, usize) {
     let mut sequence = Sequence(0x9e37_79b9_7f4a_7c15);
     let mut claims = Vec::new();
     let mut refused = 0;
     for age in AGES.into_iter().filter(|age| *age < history.len()) {
         let old = history[age];
         checkout(repo, old);
-        let all = paths(&git(repo, &["ls-tree", "-r", "-z", "--name-only", old]));
-        let since = paths(&git(
-            repo,
-            &["diff", "-z", "--name-only", "--no-renames", old, TIP],
-        ));
+        let all = paths(
+            &git(repo, &["ls-tree", "-r", "-z", "--name-only", old]),
+            langs,
+        );
+        let since = paths(
+            &git(
+                repo,
+                &["diff", "-z", "--name-only", "--no-renames", old, tip],
+            ),
+            langs,
+        );
         let present: BTreeSet<&String> = all.iter().collect();
         let changed: Vec<String> = since
             .into_iter()
@@ -510,4 +614,83 @@ fn origins(
         }
     }
     found
+}
+
+/// Without `ROOMIA_CLAIMS_REPLAY_REPO` the replay is this repository's pinned one, sampled
+/// by the historical extension list only.
+#[test]
+fn without_a_named_root_the_pinned_replay_is_unchanged() {
+    let room = Path::new("/room");
+    for env in [None, Some(OsStr::new(""))] {
+        let replay = replay_from(env, room);
+        assert_eq!(replay.source, room);
+        assert_eq!(replay.tip, TIP);
+        assert!(!replay.strict);
+        assert!(!replay.broad);
+    }
+}
+
+/// A named root replays its own HEAD, strictly, with the broad sample; a path git cannot
+/// read fails instead of skipping.
+#[test]
+fn a_named_root_uses_its_head_and_fails_when_unreadable() -> Result<()> {
+    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(scratch)?;
+    let dir = tempfile::Builder::new()
+        .prefix("claims-replay-src-")
+        .tempdir_in(scratch)?;
+    let root = roomia_platform::fs::canonicalize(dir.path())?;
+    let initialized = command(&root, false).args(["init", "--quiet"]).status()?;
+    assert!(initialized.success());
+    fs::write(root.join("main.c"), "int main(void) { return 0; }\n")?;
+    let committed = command(&root, false)
+        .args([
+            "-c",
+            "user.name=Replay",
+            "-c",
+            "user.email=replay@example.com",
+            "add",
+            "-A",
+        ])
+        .status()?;
+    assert!(committed.success());
+    let committed = command(&root, false)
+        .args([
+            "-c",
+            "user.name=Replay",
+            "-c",
+            "user.email=replay@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "one",
+        ])
+        .status()?;
+    assert!(committed.success());
+
+    let named = replay_from(Some(root.as_os_str()), Path::new("/room"));
+    assert!(named.strict);
+    assert!(named.broad);
+    assert_eq!(named.source, root);
+    assert_eq!(named.tip, git(&root, &["rev-parse", "HEAD"]).trim());
+    assert!(cannot_replay(&named.source, &named.tip).is_none());
+
+    let missing = replay_from(Some(OsStr::new("/no/such/repo")), Path::new("/room"));
+    assert!(missing.strict);
+    assert!(cannot_replay(&missing.source, &missing.tip).is_some());
+    Ok(())
+}
+
+/// The broad sample adds the files built-in language specs claim and prose files; the pinned
+/// sample is unchanged.
+#[test]
+fn the_broad_sample_covers_other_languages_only_when_named() {
+    let langs = LanguageSet::built_in();
+    assert!(is_sampled("bind-mount.c", Some(&langs)));
+    assert!(is_sampled("tests/run_checks.py", Some(&langs)));
+    assert!(is_sampled("NEWS.txt", Some(&langs)));
+    assert!(is_sampled("src/lib.rs", None));
+    assert!(!is_sampled("bind-mount.c", None));
+    assert!(!is_sampled("NEWS.txt", None));
+    assert!(!is_sampled("logo.png", Some(&langs)));
 }
