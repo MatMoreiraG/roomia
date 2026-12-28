@@ -1105,7 +1105,10 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   `GardenPlan::order` holds the order, so `garden_summary(plan, N)` prices any count without
   files), starts at `GardenPlan::fitting_count`, and Run spawns `roomia vault garden --apply
   --count N`, reading `vault-garden.jsonl` each second for progress. Estimates leave out retries
-  and reviews.
+  and reviews. The card also saves `[vault] garden_agent` / `garden_model` (`GardenPick`) and
+  passes `--agent A [--model M]`: A must list `routes = ["vault"]`, takes each batch first and is
+  the only call that names M. `--auto` reads neither key. The wiki's `[vault] wiki_model` applies
+  only with `wiki_agent` (Generate and `explain --auto`).
 - **Review of pending notes** (`roomia vault review [--apply] [--count N] [--agent A] [--model
   M]`, `Vault::review_plan`). A gardened `written` note is pending when never reviewed or when
   the note (vault commit) or its source changed after its last review (`garden::review_state`);

@@ -1046,10 +1046,21 @@ enum VaultAction {
         /// and critical notes first, then the others, the oldest first in each group.
         #[arg(long, value_name = "N")]
         count: Option<usize>,
+        /// Gardener each batch goes to first, one of those listing `routes = ["vault"]`;
+        /// without it routing picks.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Model that gardener writes with; without it the CLI uses its own. A retry on another
+        /// agent names none.
+        #[arg(long, requires = "agent")]
+        model: Option<String>,
         /// Start only the batches the queue makes by itself: the first batch of each source
         /// folder with enough queued notes, within the free chairs and the day's tokens.
         /// Does nothing while `garden_daily_tokens` is 0.
-        #[arg(long, conflicts_with_all = ["plan", "apply", "only", "packet", "count"])]
+        #[arg(
+            long,
+            conflicts_with_all = ["plan", "apply", "only", "packet", "count", "agent", "model"]
+        )]
         auto: bool,
     },
     /// Review the notes never reviewed or changed since their last review, one read-only job
@@ -4247,6 +4258,8 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             only,
             packet,
             count,
+            agent,
+            model,
             auto,
         } => {
             if auto {
@@ -4254,7 +4267,16 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             } else {
                 print!(
                     "{}",
-                    vault::garden(&room, cwd, apply, only.as_deref(), packet, count)?
+                    vault::garden(
+                        &room,
+                        cwd,
+                        apply,
+                        only.as_deref(),
+                        packet,
+                        count,
+                        agent.as_deref(),
+                        model.as_deref(),
+                    )?
                 );
             }
         }

@@ -43,6 +43,8 @@ pub enum WikiRead {
         auto_update: bool,
         /// `[vault] wiki_agent`, the writer the user picked for this room.
         saved_agent: Option<String>,
+        /// `[vault] wiki_model`, the model saved for that writer.
+        saved_model: Option<String>,
     },
 }
 
@@ -52,6 +54,11 @@ pub enum WikiChange {
     Wiki(bool),
     AutoUpdate(bool),
     Agent(String),
+    /// The writer's model, saved with its writer; `None` leaves the CLI's default.
+    Model {
+        agent: String,
+        model: Option<String>,
+    },
 }
 
 /// What the app and the thread running `roomia vault explain` share.
@@ -112,6 +119,7 @@ fn call_of(line: &str) -> Option<(usize, usize)> {
 #[derive(Debug)]
 pub struct ExplainRequest {
     pub agent: String,
+    pub model: Option<String>,
     pub parts: Vec<String>,
     pub control: Arc<RunControl>,
 }
@@ -134,6 +142,8 @@ pub struct WikiParts {
     /// The checked rows, by part name.
     chosen: BTreeSet<String>,
     agent: Option<String>,
+    /// The model of `agent`; `None` leaves the CLI's default.
+    model: Option<String>,
     /// Counts reads, so only the answer to the latest one is kept.
     request: u64,
     /// The room of the run that is going, and its control.
@@ -164,6 +174,7 @@ impl WikiParts {
         self.ended = None;
         Some(ExplainRequest {
             agent,
+            model: self.model.clone(),
             parts: self.chosen.iter().cloned().collect(),
             control,
         })
@@ -215,6 +226,7 @@ impl WikiParts {
             listing,
             agents,
             saved_agent,
+            saved_model,
             ..
         }) = &read
         {
@@ -224,8 +236,10 @@ impl WikiParts {
                 |name: &Option<String>| agents.iter().any(|a| Some(&a.agent) == name.as_ref());
             if listed(saved_agent) {
                 self.agent.clone_from(saved_agent);
+                self.model.clone_from(saved_model);
             } else if !listed(&self.agent) {
                 self.agent = cheap_reviewer(agents).map(|index| agents[index].agent.clone());
+                self.model = None;
             }
         }
         self.read = Some(read);
@@ -249,8 +263,23 @@ impl WikiParts {
         self.agent.as_deref()
     }
 
+    /// A change of agent clears the model.
     pub fn pick_agent(&mut self, name: &str) {
-        self.agent = Some(name.to_owned());
+        if self.agent.as_deref() != Some(name) {
+            self.agent = Some(name.to_owned());
+            self.model = None;
+        }
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// Ignored without an agent.
+    pub fn pick_model(&mut self, model: Option<String>) {
+        if self.agent.is_some() {
+            self.model = model;
+        }
     }
 
     /// How many rows are checked and the sum of their estimates.
@@ -316,7 +345,32 @@ mod tests {
                 .collect(),
             auto_update: false,
             saved_agent: None,
+            saved_model: None,
         })
+    }
+
+    #[test]
+    fn the_model_follows_its_agent() {
+        let mut wiki = WikiParts::default();
+        let mut saved = read(&[("a", 10)], &["one", "two"]);
+        if let Ok(WikiRead::On {
+            saved_agent,
+            saved_model,
+            ..
+        }) = &mut saved
+        {
+            *saved_agent = Some("two".to_owned());
+            *saved_model = Some("small".to_owned());
+        }
+        let request = wiki.start();
+        wiki.finish(request, saved);
+        wiki.toggle("a");
+        wiki.pick_agent("two");
+        assert_eq!(wiki.model(), Some("small"));
+        let run = wiki.start_run(Path::new("/room")).expect("a run");
+        assert_eq!(run.model.as_deref(), Some("small"));
+        wiki.pick_agent("one");
+        assert_eq!(wiki.model(), None);
     }
 
     #[test]
