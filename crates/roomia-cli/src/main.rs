@@ -45,6 +45,7 @@ mod lead;
 mod lesson_log;
 mod manual;
 mod mcp;
+mod menu;
 mod plan;
 mod plugin;
 mod preflight;
@@ -263,9 +264,20 @@ enum Action {
         task: Option<String>,
         #[command(flatten)]
         brief: BriefArgs,
-        /// Model to use instead of the account's default model.
+        /// Model to use. Without it nothing starts and the call prints the models to choose from;
+        /// --continue with a job and --from-saved take that job's model.
         #[arg(long)]
         model: Option<String>,
+        /// Kind of task the menu of models is for: build, analyze, document or plan.
+        #[arg(long, value_name = "KIND", value_parser = parse_category)]
+        category: Option<roomia_core::scores::Category>,
+        /// Size of the task for the menu: 1 (up to 15 minutes of a skilled person), 2 (an hour)
+        /// or 3 (four hours).
+        #[arg(long, value_name = "1|2|3", value_parser = parse_level)]
+        level: Option<roomia_core::scores::Level>,
+        /// Page of the menu to print.
+        #[arg(long, value_name = "N", conflicts_with = "model")]
+        menu_page: Option<usize>,
         /// One or two lines explaining why this model and effort are needed. Required when the
         /// call names a model or an effort (a preset's effort included) not marked direct for the
         /// account; refused without it. Kept with the job.
@@ -1538,6 +1550,18 @@ fn parse_agent_name(name: &str) -> Result<String, String> {
     }
 }
 
+fn parse_category(name: &str) -> Result<roomia_core::scores::Category, String> {
+    serde_json::from_value(name.into())
+        .map_err(|_| format!("{name} is not build, analyze, document or plan"))
+}
+
+fn parse_level(level: &str) -> Result<roomia_core::scores::Level, String> {
+    level
+        .parse::<u8>()
+        .map_err(|_| format!("level {level} is not 1, 2 or 3"))?
+        .try_into()
+}
+
 fn route_task(
     room: &Room,
     task: &str,
@@ -2398,6 +2422,9 @@ fn run(
             task,
             brief,
             model,
+            category,
+            level,
+            menu_page,
             model_reason,
             role_reason,
             effort_reason,
@@ -2432,6 +2459,12 @@ fn run(
             agent,
             (task.unwrap_or_default(), brief.into()),
             model,
+            menu::Ask {
+                category,
+                level,
+                page: menu_page,
+                ..Default::default()
+            },
             model_reason,
             role_reason,
             effort_reason,
@@ -4165,6 +4198,7 @@ fn call_command(
     agent: String,
     (task, brief): (String, roomia_core::jobs::Brief),
     model: Option<String>,
+    menu: menu::Ask,
     model_reason: Option<String>,
     role_reason: Option<String>,
     effort_reason: Option<String>,
@@ -4259,10 +4293,14 @@ fn call_command(
             expected_shell,
             shell_free,
             shell_rule: true,
+            // A called agent that delegates is not a leader and gets no menu.
+            leader: std::env::var_os("ROOMIA_ROLE").is_none().then_some(menu),
             ..Default::default()
         },
     )?;
-    if dry_run {
+    if menu::is_menu(&result) {
+        println!("{}", menu::table(&result));
+    } else if dry_run {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else if let Some(text) = result["text"].as_str() {
         if let Some(role) = result["role"].as_str() {

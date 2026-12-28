@@ -37,7 +37,7 @@ use crate::{
     instances::{InstanceLogin, refresh_accounts, refresh_quotas},
     manual,
     mcp::check_quota,
-    providers, route_task,
+    menu, providers, route_task,
 };
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits and Anthropic's terms bar bypassing protective measures.";
@@ -226,6 +226,15 @@ pub struct Options<'a> {
     pub approval_prompt: Option<&'a ApprovalPrompt<'a>>,
     pub approvals: Approvals,
     pub model: Option<String>,
+    /// Set only by a leader's `call_agent` and by `roomia call` outside a job: such a call gets
+    /// the menu of models when it names none. Roomia's own callers (backlog worker, garden,
+    /// automatic review, plan dispatch) and called agents leave it unset and run on the
+    /// account's defaults.
+    pub leader: Option<menu::Ask>,
+    /// The model and effort come from a row of the menu: no default fills a missing effort.
+    pub exact: bool,
+    /// The job a leader's call continues or starts from; it runs on that job's model.
+    pub kept: Option<jobs::JobModel>,
     /// Why the named model and effort are needed; required when either is not marked direct.
     pub model_reason: Option<String>,
     /// Why a role above the agent's highest role is needed; required for that approval.
@@ -819,7 +828,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
     let name = instances::id(&settings, &names, name);
     let task = options.brief.prompt(task);
     let task: &str = &task;
-    let cx = CallContext::load(room, settings, name, task, &options)?;
+    let mut cx = CallContext::load(room, settings, name, task, &options)?;
     options.approvals = cx
         .settings_file
         .as_ref()
@@ -866,9 +875,186 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
             return roomia_core::adapter::conversation_turn(room, &selector, task);
         }
     }
+    let mut started = false;
+    let (kind, row) = match menu_step(&cx, name, &options)? {
+        MenuStep::Reply(menu) => return Ok(menu),
+        MenuStep::Run => return run_call(&cx, name, &mut options, &mut started),
+        MenuStep::Start(kind, row) => (kind, row),
+    };
+    // The pick goes the normal way, as a call that names the row's agent, model and effort.
+    let auto = std::mem::replace(&mut cx.auto, false);
+    options.model = Some(row.model.clone());
+    options.effort.clone_from(&row.effort);
+    options.exact = true;
+    let error = match run_call(&cx, &row.agent, &mut options, &mut started) {
+        Err(error) if !started => error,
+        result => return result,
+    };
+    // Nothing started. When the row itself is gone, the leader gets the rows there are now;
+    // any other refusal (a missing reason, a role) is the call's own.
+    cx.auto = auto;
+    match new_menu(&cx, name, &options, kind) {
+        Ok(Some(menu)) if !menu.still_offers(&row) => {
+            let why = format!("row {} no longer holds: {error:#}", row.number);
+            Ok(show_menu(menu, &options, Some(&why)))
+        }
+        _ => Err(error),
+    }
+}
+
+/// What a call does about the menu of models.
+enum MenuStep {
+    /// Start nothing and return this menu.
+    Reply(Value),
+    /// Run the call as it is.
+    Run,
+    /// Run the call with this row of a menu for this kind of task.
+    Start(menu::Kind, menu::Row),
+}
+
+/// Whether the call gets a menu, picks from one, or runs. Only a leader's call that names no
+/// model gets one; a call that names a job to continue or start from keeps that job's model.
+fn menu_step(cx: &CallContext, name: &str, options: &Options<'_>) -> Result<MenuStep> {
+    let Some(ask) = &options.leader else {
+        return Ok(MenuStep::Run);
+    };
+    let picks = ask.menu.is_some() || ask.pick.is_some();
+    if options.model.is_some() {
+        ensure!(
+            !picks,
+            "pass menu and pick, or name the model and effort, not both"
+        );
+        return Ok(MenuStep::Run);
+    }
+    if options.from_saved.is_some() || matches!(options.continuation, Some(Continue::Job(_))) {
+        ensure!(
+            !picks,
+            "a call that continues a job or starts from its saved work keeps its model; drop \
+             menu and pick, or name model and effort"
+        );
+        return Ok(MenuStep::Run);
+    }
+    ensure!(
+        ask.pick.is_none() || options.effort.is_none(),
+        "a picked row has its own effort; drop effort, or name model and effort"
+    );
+    let scope = menu_scope(cx, options);
+    let step = menu::with_menus(|menus| menu::step(ask, &scope, name, menus, Utc::now()))?;
+    let why = match step {
+        menu::Step::Start { kind, row } => return Ok(MenuStep::Start(kind, row)),
+        menu::Step::Page { id, menu } => {
+            let page = ask.page.unwrap_or(1);
+            return Ok(MenuStep::Reply(menu.reply(&id, page, None, options.mcp)));
+        }
+        menu::Step::New { why } => why,
+    };
+    Ok(match new_menu(cx, name, options, ask.kind(cx.task))? {
+        Some(menu) => MenuStep::Reply(show_menu(menu, options, why.as_deref())),
+        None => {
+            ensure!(
+                ask.pick.is_none(),
+                "{name} takes no model; drop menu and pick"
+            );
+            MenuStep::Run
+        }
+    })
+}
+
+fn menu_scope(cx: &CallContext, options: &Options<'_>) -> menu::Scope {
+    menu::Scope {
+        task: cx.task.trim().to_owned(),
+        role: options.role.clone(),
+        access: options.access.clone(),
+    }
+}
+
+/// Build the menu for the named agent, or for every one that could take an auto call. `None`
+/// when only agents that take no model are left, so there is nothing to choose.
+fn new_menu(
+    cx: &CallContext,
+    name: &str,
+    options: &Options<'_>,
+    kind: menu::Kind,
+) -> Result<Option<menu::Menu>> {
+    let CallContext {
+        room,
+        ref settings,
+        ref roles,
+        ..
+    } = *cx;
+    let takes_model = |instance: &Instance| instance.adapter() != Agent::Local;
+    let instances = if cx.auto {
+        instances::all(room, settings)?
+            .into_iter()
+            .filter(|instance| {
+                instance.installed(room)
+                    && roomia_core::pin::reserved_elsewhere(room, instance.name()).is_none()
+            })
+            .collect()
+    } else {
+        let instance = Instance::resolve(room, settings, name)?;
+        if takes_model(&instance) {
+            reservation_refusal(cx, &instance)?;
+            let checks = crate::preflight::checks(room, &instance, None, false);
+            if let Some(check) = checks.iter().find(|check| check.refuses()) {
+                anyhow::bail!("{}; no job was started", check.detail);
+            }
+        }
+        vec![instance]
+    };
+    let (instances, fixed): (Vec<_>, Vec<_>) = instances.into_iter().partition(takes_model);
+    if instances.is_empty() {
+        return Ok(None);
+    }
+    let accounts: Vec<(Instance, Effort)> = instances
+        .into_iter()
+        .map(|instance| {
+            let (agent, adapter) = (instance.name(), instance.adapter().name());
+            let (_, role) = shell_role(settings, roles, options, agent, adapter);
+            let max_effort = settings
+                .authorize_role(roles, agent, adapter, role)
+                .map_or(Effort::Max, |grant| roles.of(grant.role).max_effort);
+            (instance, max_effort)
+        })
+        .collect();
+    let fallback = GeneralSettings::default();
+    let source = menu::Source {
+        room,
+        routing: settings,
+        settings: cx
+            .settings_file
+            .as_ref()
+            .map_or(&fallback, |file| file.settings()),
+        file: cx.settings_file.as_ref(),
+        allow_unknown_model: options.allow_unknown_model,
+    };
+    let no_model = fixed
+        .iter()
+        .map(|instance| instance.name().to_owned())
+        .collect();
+    let inputs = menu::gather(&source, &accounts, no_model);
+    let scope = menu_scope(cx, options);
+    Ok(Some(menu::build(scope, kind, &inputs, Utc::now())))
+}
+
+/// Keep a new menu for a later pick and return the page the call asks for.
+fn show_menu(menu: menu::Menu, options: &Options<'_>, why: Option<&str>) -> Value {
+    let page = options.leader.as_ref().and_then(|ask| ask.page);
+    let id = menu::with_menus(|menus| menus.keep(menu.clone(), Utc::now()));
+    menu.reply(&id, page.unwrap_or(1), why, options.mcp)
+}
+
+/// The call once its model is settled. `started` is set just before a job is.
+fn run_call(
+    cx: &CallContext,
+    name: &str,
+    options: &mut Options<'_>,
+    started: &mut bool,
+) -> Result<Value> {
+    let room = cx.room;
     let mut dry = options.dry_run.then(DryRun::default);
     // An invalid continuation still leaves a named target whose policy we can preview.
-    let mut agents = match choose_agents(&cx, name, &mut options) {
+    let mut agents = match choose_agents(cx, name, options) {
         Err(error) if name != "auto" && matches!(options.continuation, Some(Continue::Job(_))) => {
             let Some(dry) = dry.as_mut() else {
                 return Err(error);
@@ -895,7 +1081,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
             primary.name()
         );
     }
-    let read_cards = check_card_reads(&cx, &agents, &options)?;
+    let read_cards = check_card_reads(cx, &agents, options)?;
     let budgets = Budgets::load(Some(room.path()));
     // A dry run reads only cached quota: a refresh may run a provider CLI.
     let quota_mode = if options.dry_run {
@@ -903,10 +1089,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
     } else {
         roomia_core::view::Mode::Refresh
     };
-    resolve_from_saved(&cx, &mut options, &mut dry)?;
-    inherit_access(&cx, &mut options);
-    let planned = plan_attempts(&cx, &agents, &options, &budgets, quota_mode, &mut dry)?;
-    let (preflight, primary_worktree) = run_preflight(&cx, &agents, &planned, &options, &mut dry)?;
+    resolve_from_saved(cx, options, &mut dry)?;
+    inherit_access(cx, options);
+    inherit_model(cx, options);
+    let planned = plan_attempts(cx, &agents, options, &budgets, quota_mode, &mut dry)?;
+    let (preflight, primary_worktree) = run_preflight(cx, &agents, &planned, options, &mut dry)?;
     let PlannedAttempts {
         attempts,
         quota_warnings,
@@ -933,10 +1120,10 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
         warnings,
         displayed_warnings,
     } = collect_notices(
-        &cx,
+        cx,
         &agents,
         &attempts,
-        &options,
+        options,
         dry.is_some(),
         background,
         total,
@@ -956,11 +1143,12 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options<'_>) -> Re
             });
         return Ok(dry.result(&attempts, preflight, contract, background, warnings));
     }
+    *started = true;
     let result = start_job(
-        &cx,
+        cx,
         attempts,
         &first_name,
-        options,
+        std::mem::take(options),
         shell,
         above_reasons,
         background,
@@ -1207,6 +1395,33 @@ fn inherit_access(cx: &CallContext, options: &mut Options) {
         });
 }
 
+/// A leader's call that names no model and continues a job, or starts from its saved work, runs
+/// on that job's model and effort. [`kept_model`] leaves out an agent of another service.
+fn inherit_model(cx: &CallContext, options: &mut Options) {
+    if options.leader.is_none() || options.model.is_some() {
+        return;
+    }
+    let continued = match &options.continuation {
+        Some(Continue::Job(id)) => Some(id),
+        _ => None,
+    };
+    options.kept = continued
+        .into_iter()
+        .chain(&options.from_saved)
+        .find_map(|id| cx.jobs.model_of(id));
+}
+
+/// The earlier job whose model `instance` takes: only an agent of the same service can.
+fn kept_model<'a>(
+    cx: &CallContext,
+    options: &'a Options<'_>,
+    instance: &Instance,
+) -> Option<&'a jobs::JobModel> {
+    let kept = options.kept.as_ref()?;
+    let ran = Instance::resolve(cx.room, &cx.settings, &kept.agent).ok()?;
+    (ran.adapter() == instance.adapter()).then_some(kept)
+}
+
 /// The attempts of a call and what building them found out.
 struct PlannedAttempts {
     attempts: Vec<Attempt>,
@@ -1358,6 +1573,11 @@ fn plan_attempts(
             call_defaults,
         );
         instance.configure(&mut config);
+        let kept = kept_model(cx, options, instance);
+        if let Some(kept) = kept {
+            config.model = Some(kept.model.clone());
+            config.effort = kept.effort;
+        }
         match worker_folders::for_call(
             instance.adapter(),
             &config,
@@ -1377,7 +1597,10 @@ fn plan_attempts(
             &mut config,
             instance,
             settings,
-            options.model.as_deref(),
+            options
+                .model
+                .as_deref()
+                .or(kept.map(|kept| kept.model.as_str())),
             auto,
             call_defaults,
         );
@@ -1385,7 +1608,12 @@ fn plan_attempts(
         if !Config::takes_effort(adapter, config.model.as_deref()) {
             config.effort = None;
         }
-        let preset_effort = apply_preset(&mut config, instance, settings, options);
+        let mut preset_effort = apply_preset(&mut config, instance, settings, options);
+        if options.exact && options.effort.is_none() {
+            // The row left the effort to the CLI, so neither a default nor the preset sets one.
+            config.effort = None;
+            preset_effort = None;
+        }
         // A preset's effort counts as a requested level.
         let requested_effort = options
             .effort
@@ -1393,13 +1621,26 @@ fn plan_attempts(
             .filter(|level| !ignores_effort(adapter, config.model.as_deref(), level))
             .or_else(|| preset_effort.map(Effort::name));
         let modes = general.above_modes(instance.name(), instance.account_name());
-        if let Err(error) = check_model_permissions(
+        // The model of an earlier job needs no new reason, but a block since then holds.
+        let blocked = kept.and_then(|kept| {
+            let effort = kept.effort.map(Effort::name);
+            let account = instance.account_name();
+            match model_verdict(general, account, Some(&kept.model), effort) {
+                CallVerdict::Refuse { reason } => Some(anyhow::anyhow!(
+                    "{reason} It is what job {} ran on; name another model.",
+                    kept.id
+                )),
+                CallVerdict::Direct | CallVerdict::Ask { .. } => None,
+            }
+        });
+        let allowed = check_model_permissions(
             general,
             instance.account_name(),
             options.model.as_deref(),
             requested_effort,
             reason.as_deref(),
-        ) {
+        );
+        if let Err(error) = blocked.map_or(allowed, Err) {
             if index != 0 {
                 continue;
             }
@@ -2067,6 +2308,21 @@ fn collect_notices(
     }
 }
 
+/// What the receipt says about the values the call took from the job it continues or starts from.
+fn kept_note(options: &Options<'_>, first: &Attempt) -> Option<String> {
+    let kept = options.kept.as_ref()?;
+    if first.config.model.as_deref() != Some(kept.model.as_str()) {
+        return None;
+    }
+    let same_effort = options.effort.is_none() && first.config.effort == kept.effort;
+    let values = if same_effort {
+        "model and effort"
+    } else {
+        "model"
+    };
+    Some(format!("{values} taken from job {}", kept.id))
+}
+
 /// What the receipt says about the values the call took from the account's `call_defaults`
 /// because it passed no `model` or `effort`: "model and effort inherited from call_defaults".
 fn inherited_defaults(cx: &CallContext, options: &Options<'_>, first: &Attempt) -> Option<String> {
@@ -2136,7 +2392,8 @@ fn start_job(
         ..
     } = *cx;
     let first = attempts.first().context("no agent to call")?;
-    let inherited = inherited_defaults(cx, &options, first);
+    let inherited =
+        kept_note(&options, first).or_else(|| inherited_defaults(cx, &options, first));
     let model_reason = written_reason(&options);
     let warning = warnings
         .iter()
@@ -3260,7 +3517,7 @@ fn refuse_locked_role(adapter: &str, grant: &roles::Grant) -> Result<()> {
 
 /// Refuses a model the account's plan cannot use, before a chair or a worktree is taken. The
 /// rule is `plans::refused_on_plan`: a model the research does not list goes through.
-fn refuse_model_above_plan(
+pub(crate) fn refuse_model_above_plan(
     settings: Option<&SettingsFile>,
     instance: &Instance,
     model: Option<&str>,

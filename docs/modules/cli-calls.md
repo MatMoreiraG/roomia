@@ -15,6 +15,11 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 - `call` is the orchestrator. It loads a `CallContext` once (room policy, roles policy,
   jobs, the task's request to run tests when `[check]` is on, whether the runner is `detached`),
   then runs the steps below.
+- `menu_step` decides whether the call gets the menu of models (`menu.rs`), picks from one, or
+  runs. Only a call with `Options::leader` set can get a menu: the MCP `call_agent` of a leader
+  and `roomia call` outside a job set it. Plan dispatch, the backlog worker, the garden,
+  automatic review and called agents that delegate leave it `None`. `run_call` is the rest of
+  the call, once the model is settled.
 - `choose_agents` picks the candidates: the session of a continued job (`Continue::Job`),
   the ranked list from `route_task` for `auto`, or the single named instance.
 - `plan_attempts` builds one `Attempt` per qualifying agent — a resolved adapter `Config`
@@ -36,7 +41,8 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 ## Order of events in `call`
 
 1. Load settings, normalize the name, build `CallContext`; clean `expected_shell` /
-   `shell_free`.
+   `shell_free`. Then `menu_step`: a leader's call that names no model returns here with the
+   menu, before any job, chair or approval card.
 2. `choose_agents`, then `check_card_reads` (a leader must recently have read each called
    agent's card), then `resolve_from_saved`.
 3. `plan_attempts`: per attempt — model/effort resolution and permission, role

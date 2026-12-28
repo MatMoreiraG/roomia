@@ -1,5 +1,6 @@
 use roomia_core::platform::os::fs::FileLock as _;
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -25,8 +26,21 @@ fn request(id: u32, method: &str, params: Value) -> Value {
 const OUTSIDE_REASON: &str = "standalone: fixture work.";
 
 /// `--shell-free` keeps a senior call senior (#247); tests of the expected_shell rule pass their
-/// own arguments. `--read=.` declares the file access a junior or senior call needs (#227).
-const OUTSIDE_CALL: [&str; 5] = [
+/// own arguments. `--read=.` declares the file access a junior or senior call needs (#227). It
+/// names a model, or the call would only return the menu (#373); [`UNNAMED_CALL`] names none.
+const OUTSIDE_CALL: [&str; 7] = [
+    "call",
+    "--plan=none",
+    "--reason=standalone: fixture work.",
+    "--shell-free=fixture work",
+    "--read=.",
+    "--model=fixture",
+    "--model-reason=Fixture.",
+];
+
+/// [`OUTSIDE_CALL`] without a model, for a call that names its own, continues a job or goes to an
+/// agent that takes none.
+const UNNAMED_CALL: [&str; 5] = [
     "call",
     "--plan=none",
     "--reason=standalone: fixture work.",
@@ -34,11 +48,25 @@ const OUTSIDE_CALL: [&str; 5] = [
     "--read=.",
 ];
 
+/// The model a fixture call names: OpenCode's Free plan refuses one it does not list, and an auto
+/// call may land there; Copilot's takes only `auto`.
+fn fixture_model(agent: Option<&str>) -> &'static str {
+    match agent {
+        None | Some("auto") => "opencode/iceman-free",
+        Some(agent) if agent.starts_with("opencode") => "opencode/iceman-free",
+        Some("copilot") => "auto",
+        Some(_) => "fixture",
+    }
+}
+
 /// An MCP `tools/call` request. These tests read the reply of the call itself, so a delegating
 /// call without `background` waits in the foreground; pass `null` to send it omitted. A
 /// `call_agent` without `expected_shell` or `shell_free` gets `shell_free`, so a senior call stays
 /// senior; pass `shell_free: null` to send neither. A `call_agent` without `access` declares a
-/// read of the workspace (#227); pass `access: null` to send none.
+/// read of the workspace (#227); pass `access: null` to send none. A `call_agent` without `model`
+/// names [`fixture_model`] and a reason, or it would only return the menu (#373); pass
+/// `model: null` to send none. One that continues or starts from a job keeps that job's model, and
+/// one that picks from a menu gets the row's.
 fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
     if matches!(name, "call_agent" | "job_continue")
         && let Some(arguments) = arguments.as_object_mut()
@@ -73,6 +101,27 @@ fn tool(id: u32, name: &str, mut arguments: Value) -> Value {
                 arguments.remove("access");
             }
             Some(_) => {}
+        }
+        let agent = arguments.get("agent").and_then(Value::as_str);
+        let model = fixture_model(agent);
+        let needs_none = agent == Some("local")
+            || arguments.get("continue").is_some_and(Value::is_string)
+            || ["from_saved", "menu", "pick"]
+                .iter()
+                .any(|key| arguments.contains_key(*key));
+        match arguments.get("model") {
+            None if !needs_none => {
+                arguments.insert("model".into(), json!(model));
+                if !arguments.contains_key("effort_reason") {
+                    arguments
+                        .entry("model_reason")
+                        .or_insert_with(|| json!("Fixture."));
+                }
+            }
+            Some(Value::Null) => {
+                arguments.remove("model");
+            }
+            _ => {}
         }
     }
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
@@ -333,7 +382,21 @@ fn response(output: &mut impl BufRead) -> Result<Value> {
 }
 
 fn transcript(room: &Room, path: &Path, lines: &[Value], malformed: bool) -> Result<Vec<Value>> {
-    let mut child = mcp(room, path)?;
+    exchange(mcp_command(room, path), lines, malformed)
+}
+
+/// [`transcript`] of a called agent that may delegate. It is not a leader, so its call that names
+/// no model gets no menu and runs on the account's defaults (#373).
+fn called_transcript(room: &Room, path: &Path, lines: &[Value]) -> Result<Vec<Value>> {
+    let mut command = mcp_command(room, path);
+    command
+        .env("ROOMIA_ROLE", "junior")
+        .env("ROOMIA_DELEGATE", "1");
+    exchange(command, lines, false)
+}
+
+fn exchange(mut command: Command, lines: &[Value], malformed: bool) -> Result<Vec<Value>> {
+    let mut child = command.spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let replies = (|| -> Result<_> {
@@ -735,6 +798,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     let open = |task: &str| -> Result<String> {
         let mut args = base(task);
         args["agent"] = "codex".into();
+        args["model"] = "default-model".into();
+        args["model_reason"] = "Fixture.".into();
         args["conversation"] = true.into();
         let opened = data(&mcp(args)?);
         Ok(opened["id"].as_str().unwrap().to_owned())
@@ -901,11 +966,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     }
     assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
 
-    // Direct values, and a call that names neither, start with no reason.
+    // Direct values, with or without an effort, start with no reason.
     for extra in [
         json!({"model": "direct-model", "effort": "high"}),
-        json!({"effort": "high"}),
-        json!({}),
+        json!({"model": "direct-model"}),
     ] {
         data(&call("codex", extra)?);
     }
@@ -927,6 +991,256 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         assert_eq!(status["model_reason"], reason, "{status}");
     }
     assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    Ok(())
+}
+
+/// A room with Codex and Claude for the menu of models (#373): Codex has a direct, an ask, a
+/// blocked and an unmarked model. The fake Codex leaves a file `ran` when it runs.
+fn menu_fixture(home: &Path) -> Result<Room> {
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 10\n")?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\n\
+         models = ['direct-model', 'ask-model', 'blocked-model', 'other-model']\n\
+         [claude]\nsandbox = 'off'\nmodels = ['claude-model']\n",
+    )?;
+    let config = home.join(".config/roomia");
+    fs::create_dir_all(&config)?;
+    fs::write(
+        config.join("settings.json"),
+        json!({"model_permissions": {"accounts": {
+            "codex": {
+                "models": {
+                    "direct-model": "direct", "ask-model": "ask", "blocked-model": "blocked",
+                },
+                "efforts": {"high": "direct", "max": "blocked"},
+            },
+            "claude": {"models": {"claude-model": "direct"}},
+        }}})
+        .to_string(),
+    )?;
+    write_fixture_script(
+        &home.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+: > '{}'
+echo '{{"type":"thread.started","thread_id":"fixture"}}'
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"Finished."}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+"#,
+            home.join("ran").display()
+        ),
+    )?;
+    write_fixture_script(&home.join("claude"), "#!/bin/sh\nexit 1\n")?;
+    Ok(room)
+}
+
+/// The number of the row of a menu with this model.
+fn menu_row(menu: &Value, model: &str) -> Result<u64> {
+    let rows = menu["rows"].as_array().context("rows")?;
+    rows.iter()
+        .find(|row| row["model"] == model)
+        .and_then(|row| row["n"].as_u64())
+        .with_context(|| format!("no row for {model}: {menu}"))
+}
+
+#[test]
+fn a_leader_call_without_a_model_starts_nothing_and_returns_the_menu() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = menu_fixture(home)?;
+    let menu = |extra: Value| -> Result<Value> {
+        let mut args = json!({
+            "plan": "none", "reason": OUTSIDE_REASON, "task": "Review the patch", "model": null,
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let reply = transcript(&room, home, &[tool(1, "call_agent", args)], false)?.remove(0);
+        Ok(data(&reply))
+    };
+    let agents = |menu: &Value| -> BTreeSet<String> {
+        let rows = menu["rows"].as_array().unwrap();
+        rows.iter()
+            .map(|row| row["agent"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // A named agent gets its own rows: the model marked ask says so, the blocked one is left out
+    // and the unmarked one is only counted.
+    let named = menu(json!({"agent": "codex"}))?;
+    assert_eq!(agents(&named), BTreeSet::from(["codex".to_owned()]));
+    let rows = named["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{named}");
+    let direct = &rows[menu_row(&named, "direct-model")? as usize - 1];
+    assert_eq!(direct["effort"], "high");
+    assert_eq!(direct["note"], "not tested");
+    assert!(direct.get("ask").is_none(), "{direct}");
+    let ask = &rows[menu_row(&named, "ask-model")? as usize - 1];
+    assert_eq!(ask["ask"], true, "{ask}");
+    let text = named.to_string();
+    assert!(!text.contains("blocked-model"), "{text}");
+    assert!(!text.contains("other-model"), "{text}");
+    assert!(
+        named["more"]
+            .as_str()
+            .is_some_and(|more| more.contains("1 more model of codex needs a reason")),
+        "{named}"
+    );
+
+    // The kind is guessed from the task. Without results nothing is recommended.
+    assert_eq!(named["category"], "analyze");
+    assert_eq!(named["level"], 2);
+    assert_eq!(named["guessed"], true);
+    assert_eq!(named["note"], "no test results yet for analyze level 2");
+    assert!(rows.iter().all(|row| row.get("rec").is_none()), "{named}");
+    let told = menu(json!({"agent": "codex", "category": "plan", "level": 3}))?;
+    assert_eq!(told["category"], "plan");
+    assert_eq!(told["level"], 3);
+    assert_eq!(told["guessed"], false);
+
+    // `auto`, or no agent, gets the rows of every agent.
+    let both = BTreeSet::from(["claude".to_owned(), "codex".to_owned()]);
+    assert_eq!(agents(&menu(json!({"agent": "auto"}))?), both);
+    assert_eq!(agents(&menu(json!({}))?), both);
+
+    // The command line prints the same rows as a table.
+    let output = cli(&room, home)
+        .args(UNNAMED_CALL)
+        .args(["codex", "Review the patch"])
+        .output()?;
+    let table = String::from_utf8(output.stdout)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        table.contains("category analyze, level 2 (guessed; pass category and level to change)"),
+        "{table}"
+    );
+    assert!(
+        table
+            .lines()
+            .any(|line| line.contains("ask-model") && line.ends_with("needs a reason")),
+        "{table}"
+    );
+
+    assert!(!home.join("ran").exists());
+    assert_eq!(job_records(&room)?, 0);
+    assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_pick_starts_its_row_and_a_row_that_no_longer_holds_returns_a_new_menu() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = menu_fixture(home)?;
+    write_codex_quota(home, 10)?;
+    // A menu lives in the memory of one server, so every call goes to the same one.
+    let mut child = mcp(&room, home)?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut call = |extra: Value| -> Result<Value> {
+        let mut args = json!({
+            "plan": "none", "reason": OUTSIDE_REASON, "agent": "auto", "task": "Review the patch",
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        writeln!(input, "{}", tool(1, "call_agent", args))?;
+        response(&mut output)
+    };
+    let model_of = |job: &Value| -> Result<(String, String, Option<String>)> {
+        let id = job["id"].as_str().context("job id")?;
+        let ran = roomia_core::jobs::Jobs::new(&room)
+            .model_of(id)
+            .context("job model")?;
+        let effort = ran.effort.map(|effort| effort.name().to_owned());
+        Ok((ran.agent, ran.model, effort))
+    };
+    let row = |model: &str| {
+        let effort = Some("high".to_owned());
+        ("codex".to_owned(), model.to_owned(), effort)
+    };
+
+    // A row marked ask needs a written reason, and then starts as it stands.
+    let menu = data(&call(json!({"model": null}))?);
+    let ask = menu_row(&menu, "ask-model")?;
+    let refused = call(json!({"menu": menu["menu"], "pick": ask}))?;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        content(&refused).contains("The model ask-model needs a written reason for codex."),
+        "{refused}"
+    );
+    assert_eq!(job_records(&room)?, 0);
+    let picked = data(&call(json!({
+        "menu": menu["menu"], "pick": ask, "model_reason": "It needs more context.",
+    }))?);
+    assert_eq!(model_of(&picked)?, row("ask-model"));
+
+    // A direct row needs none.
+    let direct = menu_row(&menu, "direct-model")?;
+    let picked = data(&call(json!({"menu": menu["menu"], "pick": direct}))?);
+    assert_eq!(model_of(&picked)?, row("direct-model"));
+    let id = picked["id"].as_str().context("job id")?;
+    wait_until_settled(&room, id)?;
+
+    // A call that continues the job keeps its model and effort, and the receipt says so.
+    let next = data(&call(json!({"agent": "codex", "continue": id, "background": true}))?);
+    assert_eq!(
+        next["inherited"],
+        format!("model and effort taken from job {id}")
+    );
+    assert_eq!(model_of(&next)?, row("direct-model"));
+    wait_until_settled(&room, next["id"].as_str().context("job id")?)?;
+    assert_eq!(job_records(&room)?, 3);
+
+    // An id this server does not know, or a menu for another task, gets a new menu.
+    for (extra, expected) in [
+        (
+            json!({"menu": "nope", "pick": 1}),
+            "menu nope is unknown or older than 10 minutes",
+        ),
+        (
+            json!({"menu": menu["menu"], "pick": direct, "task": "Review the docs"}),
+            "was for another task",
+        ),
+    ] {
+        let fresh = data(&call(extra)?);
+        assert_ne!(fresh["menu"], menu["menu"]);
+        let why = fresh["why"].as_str().context("why")?;
+        assert!(why.contains(expected), "{why}");
+    }
+
+    // The quota ran out after the menu was given.
+    write_codex_quota(home, 100)?;
+    let fresh = data(&call(json!({"menu": menu["menu"], "pick": direct}))?);
+    assert_ne!(fresh["menu"], menu["menu"]);
+    let why = fresh["why"].as_str().context("why")?;
+    assert!(
+        why.starts_with(&format!("row {direct} no longer holds: ")),
+        "{why}"
+    );
+    let rows = fresh["rows"].as_array().context("rows")?;
+    let last = rows.last().context("a row")?;
+    assert_eq!(last["agent"], "codex", "{fresh}");
+    assert!(
+        last["left"]
+            .as_str()
+            .is_some_and(|left| left.starts_with("out of quota")),
+        "{fresh}"
+    );
+    assert_eq!(job_records(&room)?, 3);
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+
+    drop(input);
+    drop(output);
+    child.wait()?;
     Ok(())
 }
 
@@ -959,6 +1273,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     let mut args = json!({
         "plan": "none", "reason": OUTSIDE_REASON, "agent": "codex",
         "role": "intern", "task": "Review the patch", "timeout": "20m",
+        "model": "default-model", "model_reason": "Fixture.",
     });
 
     // Without a caps_reason the call is refused before any spend and no card opens. Other
@@ -1112,6 +1427,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     let base = json!({
         "plan": "none", "reason": OUTSIDE_REASON, "agent": "codex",
         "role": "intern", "task": "Review the patch",
+        "model": "default-model", "model_reason": "Fixture.",
     });
     let with = |extra: &Value| {
         let mut args = base.clone();
@@ -2774,7 +3090,7 @@ fn call_agent_default_receipt_is_short_and_keeps_warnings_and_refusals() -> Resu
         room.path().join("costs.log"),
         format!(
             "{}\n",
-            json!({"time": Utc::now(), "agent": "codex", "model": null, "effort": null,
+            json!({"time": Utc::now(), "agent": "codex", "model": "fixture", "effort": null,
                    "input_tokens": 100_000, "cached_tokens": 0, "output_tokens": 0,
                    "seconds": 120.0, "session": "s", "job": "prev"})
         ),
@@ -2954,7 +3270,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             tool(
                 1,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Format files","full_estimate":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Format files","full_estimate":true,
+                       "model":"opencode/big-pickle","model_reason":"Fixture."}),
             ),
             tool(
                 2,
@@ -2985,7 +3302,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     assert!(opencode_args.contains("--model\nopencode/big-pickle\n"));
     assert!(opencode_args.contains("--model\nopencode/iceman-free\n"));
     let codex_args = fs::read_to_string(room.path().join("codex-args"))?;
-    assert!(codex_args.contains("-m\nexample/codex\n"));
+    assert!(codex_args.contains("-m\nopencode/big-pickle\n"));
     assert!(codex_args.contains("-m\nopencode/iceman-free\n"));
     let costs = || -> Result<Vec<Value>> {
         Ok(fs::read_to_string(room.path().join("costs.log"))?
@@ -3015,6 +3332,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         "--reason=standalone: fixture work.",
         "--shell-free=fixture work",
         "--read=.",
+        "--model=example/codex",
+        "--model-reason=Fixture.",
         "auto",
         "Design a cache",
     ])?;
@@ -3054,6 +3373,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
             "--read=.",
+            "--model=fixture",
+            "--model-reason=Fixture.",
             "codex",
             "Format files"
         ])?
@@ -3062,11 +3383,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     );
     let costs = costs()?;
     assert_eq!(costs.len(), 5);
-    assert_eq!(costs[0]["model"], "example/codex");
+    assert_eq!(costs[0]["model"], "opencode/big-pickle");
     assert_eq!(costs[1]["model"], "opencode/iceman-free");
     assert_eq!(costs[2]["model"], "example/codex");
     assert_eq!(costs[3]["model"], "example/cli");
-    assert_eq!(costs[4]["model"], Value::Null);
+    assert_eq!(costs[4]["model"], "fixture");
 
     write_fixture_script(
         &dir.path().join("codex"),
@@ -3103,7 +3424,7 @@ fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex-intern]\nadapter = 'codex'\nrole = 'intern'\n[codex-senior]\nadapter = 'codex'\nrole = 'senior'\n",
+        "[codex-intern]\nmodels = ['fixture']\nadapter = 'codex'\nrole = 'intern'\n[codex-senior]\nmodels = ['fixture']\nadapter = 'codex'\nrole = 'senior'\n",
     )?;
     let codex = dir.path().join("codex");
     fs::write(
@@ -3408,6 +3729,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "--reason=standalone: fixture work.",
         "--shell-free=fixture work",
         "--read=.",
+        "--model=fixture",
+        "--model-reason=Fixture.",
         "codex",
         "timeout-me",
         "--timeout",
@@ -3453,6 +3776,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
             "--read=.",
+            "--model=fixture",
+            "--model-reason=Fixture.",
             "codex",
             "after timeout"
         ])?
@@ -3486,6 +3811,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
             "--read=.",
+            "--model=fixture",
+            "--model-reason=Fixture.",
             "codex",
             "second after timeout",
             "--continue"
@@ -3501,6 +3828,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "--reason=standalone: fixture work.",
         "--shell-free=fixture work",
         "--read=.",
+        "--model=fixture",
+        "--model-reason=Fixture.",
         "codex",
         "cancel-me",
         "--background",
@@ -3533,6 +3862,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "--reason=standalone: fixture work.",
         "--shell-free=fixture work",
         "--read=.",
+        "--model=fixture",
+        "--model-reason=Fixture.",
         "codex",
         "queue-me",
         "--background",
@@ -3611,6 +3942,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
             "--read=.",
+            "--model=fixture",
+            "--model-reason=Fixture.",
             "codex",
             "after cancellation",
             "--continue"
@@ -3629,6 +3962,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
             "--read=.",
+            "--model=fixture",
+            "--model-reason=Fixture.",
             "codex",
             "ordinary call"
         ])?
@@ -4671,7 +5006,7 @@ impl WorktreeFixture {
         let mut routing = String::new();
         for agent in ["chair-a", "chair-b", "chair-reader"] {
             fs::create_dir(fixture.root.path().join(agent))?;
-            routing.push_str(&format!("[{agent}]\nadapter = 'codex'\nconfig_dir = '~/{agent}'\nrole = 'senior'\nworkspace = 'exclusive'\nsandbox = '{sandbox}'\n"));
+            routing.push_str(&format!("[{agent}]\nmodels = ['fixture']\nadapter = 'codex'\nconfig_dir = '~/{agent}'\nrole = 'senior'\nworkspace = 'exclusive'\nsandbox = '{sandbox}'\n"));
         }
         fs::write(fixture.room.path().join("routing.toml"), routing)?;
         trust_fixture(&fixture.room, fixture.root.path())?;
@@ -7389,7 +7724,7 @@ fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> R
     roomia_core::make_test_program(&control)?;
     for background in [false, true] {
         let mut call = cli(&room, root);
-        call.args(OUTSIDE_CALL).args(["local", "summarise"]);
+        call.args(UNNAMED_CALL).args(["local", "summarise"]);
         if background {
             call.arg("--background");
         }
@@ -7449,7 +7784,7 @@ esac
         .arg("--room")
         .arg(room.path())
         .env("PATH", std::env::join_paths([root, room.path()])?)
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
         .args(["local", "write deliverable", "--background"])
         .output()?;
     assert!(
@@ -7640,6 +7975,13 @@ fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
     // Senior codex calls share the workspace lock, which this test tracks.
     raise_to_senior(&a, "codex")?;
     raise_to_senior(&b, "codex")?;
+    // With a model list the call has no warning of its own beside the workspace one.
+    let routing = a.path().join("routing.toml");
+    let text = fs::read_to_string(&routing)?;
+    fs::write(
+        &routing,
+        text.replacen("[codex]\n", "[codex]\nmodels = ['fixture']\n", 1),
+    )?;
     let codex = dir.path().join("codex");
     fs::write(
         &codex,
@@ -7835,7 +8177,8 @@ exit 4
     )?;
     roomia_core::make_test_program(&fake)?;
     let start = cli(&room, home)
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
+        .args(["--model=second-model", "--model-reason=Fixture."])
         .args(["codex2", "second", "--background"])
         .output()?;
     assert!(
@@ -7892,7 +8235,7 @@ exit 4
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("belongs to codex2"));
     let resumed = cli(&room, home)
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
         .args(["auto", "same instance", "--continue", id])
         .output()?;
     assert!(
@@ -8024,6 +8367,8 @@ fi
                 "--reason=standalone: fixture work.",
                 "--shell-free=fixture work",
                 "--read=.",
+                "--model=fixture",
+                "--model-reason=Fixture.",
                 instance,
                 "say ok",
             ][..],
@@ -8847,7 +9192,8 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
     stats(900)?;
 
     let output = cli(&room, home)
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
+        .args(["--model=opencode/iceman-free", "--model-reason=Fixture."])
         .args(["auto", "format this"])
         .output()?;
     assert!(
@@ -8903,7 +9249,8 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
         .to_string(),
     )?;
     let output = cli(&room, home)
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
+        .args(["--model=opencode/iceman-free", "--model-reason=Fixture."])
         .args(["auto", "format partial task"])
         .output()?;
     assert!(!output.status.success());
@@ -8969,7 +9316,8 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
     roomia_core::make_test_program(opencode)?;
 
     let output = cli(&room, home)
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
+        .args(["--model=opencode/iceman-free", "--model-reason=Fixture."])
         .args(["opencode", "format this"])
         .output()?;
     assert!(!output.status.success());
@@ -8990,7 +9338,8 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
 
     // A CLI call also refuses a known limit before creating a job.
     let output = cli(&room, home)
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
+        .args(["--model=opencode/iceman-free", "--model-reason=Fixture."])
         .args(["opencode", "review this"])
         .output()?;
     assert!(!output.status.success());
@@ -9035,7 +9384,7 @@ fn opencode_free_window_does_not_block_another_providers_model() -> Result<()> {
         room.path().join("routing.toml"),
         "[opencode]\nsandbox = 'off'\n",
     )?;
-    // The account's own free window is spent; the call's model row names another provider.
+    // The account's own free window is spent; the call's model is another provider's.
     fs::create_dir_all(home.join("cache/roomia"))?;
     fs::write(
         home.join("cache/roomia/opencode-quota.json"),
@@ -9065,15 +9414,15 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     )?;
     roomia_core::make_test_program(&opencode)?;
 
-    let reply = transcript(
+    // A called agent's call takes the account's model row.
+    let reply = called_transcript(
         &room,
         home,
         &[tool(
             1,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files","model":null}),
         )],
-        false,
     )?;
     let reply = data(&reply[0]);
     assert_eq!(reply["model"], "nvidia/moonshotai/kimi-k3.1-pro", "{reply}");
@@ -9145,16 +9494,16 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
 "#,
     )?;
     roomia_core::make_test_program(opencode)?;
+    // A leader's call without a model gets the menu; a called agent's takes the rows.
     let call = |id: u32| {
-        transcript(
+        called_transcript(
             &room,
             home,
             &[tool(
                 id,
                 "call_agent",
-                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files","model":null}),
             )],
-            false,
         )
     };
 
@@ -9168,9 +9517,10 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
 
     let preview = || -> Result<Value> {
         let args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode",
-            "role":"junior","task":"reply ok","read_only":true,"dry_run":true,"preset":"low"});
+            "role":"junior","task":"reply ok","read_only":true,"dry_run":true,"preset":"low",
+            "model":null});
         Ok(data(
-            &transcript(&room, home, &[tool(1, "call_agent", args)], false)?[0],
+            &called_transcript(&room, home, &[tool(1, "call_agent", args)])?[0],
         ))
     };
     let dry = preview()?;
@@ -9207,7 +9557,7 @@ printf '%s\n' '{"type":"text","sessionID":"s","part":{"text":"done"}}'
     fs::write(home.join("kenari-paid"), "")?;
     // A model the call names wins over the list.
     let output = cli(&room, home)
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
         .args(["opencode", "Format files", "--model", "cheapllm/big"])
         .args(["--model-reason", "Compare the two."])
         .output()?;
@@ -9409,13 +9759,14 @@ fn agy_call_is_checked_against_the_window_of_the_model_it_will_use() -> Result<(
     // Read the windows once so the cache holds them.
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
     assert!(output.status.success());
+    // A called agent's call, which still runs on the default when it names no model.
     let dry = |extra: Value| -> Result<Value> {
-        let mut args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"agy","task":"Fix the parser","dry_run":true});
+        let mut args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"agy","task":"Fix the parser","dry_run":true,"model":null});
         args.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         Ok(data(
-            &transcript(&room, home, &[tool(1, "call_agent", args)], false)?.remove(0),
+            &called_transcript(&room, home, &[tool(1, "call_agent", args)])?.remove(0),
         ))
     };
     let quota_refusals = |reply: &Value| -> Vec<String> {
@@ -9649,6 +10000,10 @@ fn senior_token_warning_shows_only_on_failure_and_old_role_tables_are_ignored() 
     // The test reads the background job in-process, which marks it read only outside a job
     // (`ROOMIA_ROLE`); allow it unread so the CLI call after it passes the lock either way.
     fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 1\n")?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nmodels = ['fixture']\n",
+    )?;
     let codex = home.join("codex");
     fs::write(
         &codex,
@@ -11070,7 +11425,7 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
         tool(
             4,
             "call_agent",
-            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","role":"admin"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","role":"admin","model":"fixture-a"}),
         ),
         tool(
             5,
@@ -11097,7 +11452,7 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
     assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
 
     let output = cli(&room, home)
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
         .args([
             "codex",
             "review",
@@ -11403,7 +11758,11 @@ fn direct_calls_take_optional_plan_membership_and_record_it_in_status() -> Resul
             "--dry-run",
         ][..],
     ] {
-        let output = fixture.command().args(args).output()?;
+        let output = fixture
+            .command()
+            .args(args)
+            .args(["--model=fixture", "--model-reason=Fixture."])
+            .output()?;
         assert!(
             output.status.success(),
             "{}",
@@ -11461,6 +11820,7 @@ fn direct_calls_take_optional_plan_membership_and_record_it_in_status() -> Resul
         .command()
         .args(["call", "chair-b", "ordinary", "--plan", &reference])
         .args(["--read", "."])
+        .args(["--model=fixture", "--model-reason=Fixture."])
         .output()?;
     assert!(
         output.status.success(),
@@ -11487,6 +11847,9 @@ fn a_plain_reason_is_kept_and_inherited_defaults_are_named_on_the_receipt() -> R
     let invoke = |name, args| -> Result<Value> {
         Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))
     };
+    let routing = room.path().join("routing.toml");
+    let text = fs::read_to_string(&routing)?;
+    fs::write(&routing, text.replace("models = ['fixture']\n", ""))?;
     write_call_defaults(
         fixture.root.path(),
         json!({"chair-a": {"model": "default-model", "effort": "high"}}),
@@ -11512,10 +11875,13 @@ fn a_plain_reason_is_kept_and_inherited_defaults_are_named_on_the_receipt() -> R
     let result = data(&invoke("job_result", json!({"id": id}))?);
     assert_eq!(result["reason"], reason);
 
-    // No model or effort: the account's call_defaults are used and the receipt says so.
-    let inherited = data(&call(json!({
-        "agent": "chair-a", "task": "triage", "background": true
-    }))?);
+    // No model or effort, from a called agent (a leader would get the menu): the account's
+    // call_defaults are used and the receipt says so.
+    let unnamed = json!({
+        "agent": "chair-a", "task": "triage", "model": null, "background": true
+    });
+    let unnamed = tool(1, "call_agent", unnamed);
+    let inherited = data(&called_transcript(room, fixture.root.path(), &[unnamed])?[0]);
     assert_eq!(inherited["model"], "default-model");
     assert_eq!(inherited["effort"], "high");
     assert_eq!(
@@ -11868,11 +12234,15 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     raise_to_senior(&room, "cursor")?;
     write_fixture_script(&root.path().join("agent"), FAKE_CURSOR)?;
     let call = |args: &[&str]| {
-        cli(&room, root.path())
-            .args(OUTSIDE_CALL)
+        let mut command = cli(&room, root.path());
+        command
+            .args(UNNAMED_CALL)
             .args(args)
-            .args(["--role", "senior"])
-            .output()
+            .args(["--role", "senior"]);
+        if !args.contains(&"--model") {
+            command.args(["--model=composer-2.5", "--model-reason=Fixture."]);
+        }
+        command.output()
     };
     let stderr =
         |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
@@ -11895,8 +12265,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     );
     assert!(first.ends_with("write=blocked\n"), "{first}");
 
-    // Writing: --force and the call_defaults model, in the workspace.
-    write_call_defaults(root.path(), json!({"cursor": {"model": "composer-2.5"}}))?;
+    // Writing: --force and the model, in the workspace.
     let write = call(&["cursor", "Write the file"])?;
     assert!(write.status.success(), "{}", stderr(&write));
     assert_eq!(fs::read_to_string(project.join("pwned.txt"))?, "written\n");
@@ -11972,7 +12341,8 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     // A role that restricts the shell is refused before the CLI runs.
     let before = cursor_calls(root.path())?.len();
     let intern = cli(&room, root.path())
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
+        .args(["--model=composer-2.5", "--model-reason=Fixture."])
         .args(["cursor", "Look", "--role", "intern"])
         .output()?;
     assert!(!intern.status.success());
@@ -11999,7 +12369,8 @@ fn a_writing_cursor_call_works_in_the_job_checkout() -> Result<()> {
     write_fixture_script(&home.join("agent"), FAKE_CURSOR)?;
     let output = fixture
         .command()
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
+        .args(["--model=composer-2.5", "--model-reason=Fixture."])
         .arg("--path=pwned.txt")
         .args(["cursor", "Write the file"])
         .output()?;
@@ -12124,11 +12495,15 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     raise_to_senior(&room, "devin")?;
     write_fixture_script(&root.path().join("devin"), FAKE_DEVIN)?;
     let call = |args: &[&str]| {
-        cli(&room, root.path())
-            .args(OUTSIDE_CALL)
+        let mut command = cli(&room, root.path());
+        command
+            .args(UNNAMED_CALL)
             .args(args)
-            .args(["--role", "senior"])
-            .output()
+            .args(["--role", "senior"]);
+        if !args.contains(&"--model") {
+            command.args(["--model=swe-2-flash", "--model-reason=Fixture."]);
+        }
+        command.output()
     };
     let stderr =
         |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
@@ -12158,9 +12533,8 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     );
     assert!(first.ends_with("write=blocked\n"), "{first}");
 
-    // Writing under the enforced sandbox: --permission-mode dangerous and the call_defaults
-    // model, in the workspace.
-    write_call_defaults(root.path(), json!({"devin": {"model": "swe-2-flash"}}))?;
+    // Writing under the enforced sandbox: --permission-mode dangerous and the model, in the
+    // workspace.
     let write = call(&["devin", "Write the file"])?;
     assert!(write.status.success(), "{}", stderr(&write));
     assert_eq!(fs::read_to_string(project.join("pwned.txt"))?, "written\n");
@@ -12236,7 +12610,8 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     // A role that restricts the shell is refused before the CLI runs.
     let before = devin_calls(root.path())?.len();
     let intern = cli(&room, root.path())
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
+        .args(["--model=swe-2-flash", "--model-reason=Fixture."])
         .args(["devin", "Look", "--role", "intern"])
         .output()?;
     assert!(!intern.status.success());
@@ -12263,7 +12638,8 @@ fn a_writing_devin_call_works_in_the_job_checkout() -> Result<()> {
     write_fixture_script(&home.join("devin"), FAKE_DEVIN)?;
     let output = fixture
         .command()
-        .args(OUTSIDE_CALL)
+        .args(UNNAMED_CALL)
+        .args(["--model=swe-2-flash", "--model-reason=Fixture."])
         .arg("--path=pwned.txt")
         .args(["devin", "Write the file"])
         .output()?;
@@ -12706,10 +13082,8 @@ mod compatibility {
         let f = Fixture::new()?;
         let dry = f.preview("codex", "junior", json!({"read_only":false}))?;
         assert_eq!(dry["contract"]["role"], "junior", "{dry}");
-        assert!(
-            dry["contract"]["model"].is_null() && dry["contract"]["effort"].is_null(),
-            "{dry}"
-        );
+        assert_eq!(dry["contract"]["model"], "fixture", "{dry}");
+        assert!(dry["contract"]["effort"].is_null(), "{dry}");
         let review = f.preview(
             "claude",
             "junior",

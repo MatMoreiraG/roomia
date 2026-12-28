@@ -263,6 +263,8 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
             "call",
             "vault-chair",
             draft,
+            "--model",
+            "fixture-model",
             "--effort",
             "high",
             "--model-reason",

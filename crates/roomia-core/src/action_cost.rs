@@ -15,6 +15,7 @@ use crate::{
     posture::{Account, Setup},
     quota::{Quota, Reading, limits::Period},
     room::CostEntry,
+    scores::Cost,
 };
 
 /// Earlier jobs the estimate looks at, newest first.
@@ -254,6 +255,57 @@ impl QuotaForecast {
             None
         }
     }
+
+    /// What one delegation would take from `quota`, already narrowed to the model, and what is
+    /// left there. The cost is the median of the forecast the receipt shows.
+    pub fn outlook(self, quota: &Quota, free: bool, now: DateTime<Utc>) -> Outlook {
+        let windows = || {
+            quota.windows.iter().filter_map(|window| {
+                let (left, _) = quota.window_headroom(window, now)?;
+                Some((window, left))
+            })
+        };
+        let tightest = windows().min_by(|(_, a), (_, b)| a.total_cmp(b));
+        let measured = windows()
+            .filter_map(|(window, left)| Some((window, self.for_window(&window.name)?.low, left)))
+            .max_by(|(_, a, a_left), (_, b, b_left)| {
+                let share = |points: f64, left: f64| points / left.max(f64::MIN_POSITIVE);
+                share(*a, *a_left).total_cmp(&share(*b, *b_left))
+            });
+        let (cost, window) = match measured {
+            _ if free => (Cost::Free, None),
+            Some((window, predicted, remaining)) => (
+                Cost::Points {
+                    predicted,
+                    remaining,
+                },
+                Some(short(&window.name)),
+            ),
+            None => (Cost::Unknown, None),
+        };
+        Outlook {
+            cost,
+            window,
+            left: tightest.map(|(window, left)| (left, short(&window.name))),
+            resets_at: tightest.and_then(|(window, _)| window.resets_at),
+            exhausted: tightest.is_some_and(|(_, left)| left <= 0.0)
+                || quota.check_reported_caps(self, now).is_err(),
+        }
+    }
+}
+
+/// The cost of one delegation and the state of its account, for the menu of models.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outlook {
+    pub cost: Cost,
+    /// The window `cost` is measured in, such as `5h`.
+    pub window: Option<String>,
+    /// Points left in the tightest window, and that window.
+    pub left: Option<(f64, String)>,
+    /// When the tightest window resets.
+    pub resets_at: Option<DateTime<Utc>>,
+    /// Nothing is left, or the call would cross the cap.
+    pub exhausted: bool,
 }
 
 /// Forecast in percentage points, from the median through the 90th percentile.
@@ -697,6 +749,48 @@ mod tests {
             leader_adapter: Some("claude".into()),
             ..Setup::default()
         }
+    }
+
+    #[test]
+    fn an_outlook_measures_the_window_a_call_presses_most() {
+        let window = |name: &str, used: Reading| Window {
+            name: name.into(),
+            used,
+            resets_at: Some(now() + TimeDelta::hours(3)),
+            read_at: Some(now()),
+            credits: None,
+        };
+        let mut quota = account("claude", None, false).quota;
+        quota.windows = vec![
+            window("5 h", Reading::Exact(20.0)),
+            window("Weekly", Reading::Exact(90.0)),
+        ];
+        let prediction = |low| Some(Prediction { low, high: low });
+        let forecast = QuotaForecast {
+            five_hour: prediction(8.0),
+            weekly: prediction(2.0),
+        };
+        let outlook = forecast.outlook(&quota, false, now());
+        // 2 of 10 points weigh more than 8 of 80.
+        assert_eq!(
+            outlook.cost,
+            Cost::Points {
+                predicted: 2.0,
+                remaining: 10.0
+            }
+        );
+        assert_eq!(outlook.window.as_deref(), Some("week"));
+        assert_eq!(outlook.left, Some((10.0, "week".to_owned())));
+        assert!(!outlook.exhausted);
+
+        let none = QuotaForecast::default();
+        assert_eq!(none.outlook(&quota, true, now()).cost, Cost::Free);
+        assert_eq!(none.outlook(&quota, false, now()).cost, Cost::Unknown);
+        quota.windows[0].used = Reading::Limited;
+        assert!(none.outlook(&quota, false, now()).exhausted);
+        // A window past its reset says nothing about what is left.
+        quota.windows[0].resets_at = Some(now());
+        assert!(!none.outlook(&quota, false, now()).exhausted);
     }
 
     #[test]

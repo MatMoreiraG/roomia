@@ -43,7 +43,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     agent_roles, briefing, calls, can_delegate, handoff, human_command,
     instances::{refresh_accounts, refresh_quotas},
-    lesson_log, manual, open_command,
+    lesson_log, manual, menu, open_command,
     providers::claude_code::job_channel,
     route_task, shell_quote, vault,
 };
@@ -1099,7 +1099,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let model_reason = json!({"type": "string", "description": "One or two lines explaining why this model and effort are needed. Required when the call names a model or an effort (a preset's effort included) that the user did not mark direct for the account; refused without it. With it the call starts at once and nobody is asked. A blocked model or effort is refused with or without it. Kept with the job."});
     let mut call = tool(
         "call_agent",
-        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves. A junior or senior call must declare the files the job may edit, move or read with access ({edit, move, read} arrays of workspace paths; a call that only reads declares read), or it is refused before any spend; continue with a job ID and from_saved take that job's declaration, and intern calls need none. The receipt and room_status show it. Returns a short receipt with a one-line cost_summary and any warnings; pass full_estimate or dry_run for the full cost_estimate.",
+        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Never ask a called agent to run the test suite or clippy because the merge queue runs them and sends failures back. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set from_saved to a stopped job's ID to start from its saved work. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves. A call without a model starts nothing and returns a menu of models to pick from. A junior or senior call must declare the files the job may edit, move or read with access ({edit, move, read} arrays of workspace paths; a call that only reads declares read), or it is refused before any spend; continue with a job ID and from_saved take that job's declaration, and intern calls need none. The receipt and room_status show it. Returns a short receipt with a one-line cost_summary and any warnings; pass full_estimate or dry_run for the full cost_estimate.",
         json!({"agent": call_agent, "task": string, "role": role, "model": string, "model_reason": model_reason, "role_reason": role_reason, "effort_reason": effort_reason, "caps_reason": caps_reason, "conversation_reason": conversation_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "preset": preset, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": {"type": "string", "description": "Stop the call after this long without CLI output, such as 10m or 2h. Longer than the role's default time limit (15m for intern, 60m for junior and senior) needs caps_reason."}, "background": {"type": "boolean", "description": "Default true: the call returns once the job starts or is queued, with its ID and chair. Pass false to wait for the result in the foreground. Clients with a tool call deadline such as agy always run jobs in the background."}, "continue": {"type": ["boolean", "string"], "description": "Resume an agent session only; the checkout still starts from the room branch."}, "conversation": {"type": "boolean", "description": "Read-only call that keeps its chair for follow-up turns (#249). Alone it opens a conversation on the new job; with continue naming a job it sends the next turn to that job's open conversation, which must be read-only; at its round-trip limit it needs conversation_reason when the conversation's on_limit is ask, and a cancel limit ends the conversation."}, "from_saved": {"type": "string", "description": "Job ID or prefix of a job stopped at a limit: this call's checkout starts from that job's saved commit. Combine with continue to resume its session, or start fresh on any agent. Refused before any spend when the job has no saved work."}, "worker": {"type": "string", "description": "For Claude and Codex calls: the worker folder (instructions, permissions, MCP servers, skills) the agent runs with, by name. Looked up in the room's .roomia/workers, then in workers of roomia's config folder; default is used when omitted. Refused before any spend when unknown. Takes effect once the account's worker login is signed in; the job's worker field says what was used."}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "access": {"type": "object", "description": "Required for a junior or senior call (the role it ends up with, the default included), optional for intern. Declared file access for the job: workspace paths (a trailing / marks a folder) the job may edit, move or rename, or only read. At most 200 entries across the three lists; a path in both move and edit counts as move, and edits of Cargo.lock, crates/NOTES.md, docs/themes.md or a mod.rs are recorded as shared.", "properties": {"edit": {"type": "array", "items": string}, "move": {"type": "array", "items": string}, "read": {"type": "array", "items": string}}}, "expected_shell": {"type": "array", "items": string, "description": "For a senior call: the shell commands the agent is expected to run, as prefixes with a trailing * such as \"cargo fmt*\" or \"git log*\". A senior call with neither expected_shell nor shell_free runs as junior when the agent accepts junior (role_downgraded says so). Commands outside the list are recorded as shell_deviations where the agent's output shows them; nothing is stopped. Intern and junior calls ignore it."}, "shell_free": {"type": "string", "description": "Instead of expected_shell: a one-line reason for open investigation with no list. Keeps the call senior and is kept with the job."}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns role_check (accepted, the role refusal, or why a senior call without expected_shell runs as junior), all refusals, required approvals and the capability contract. Codex includes shell_enforced_off. No job, no approval card, no spend."}, "full_estimate": {"type": "boolean", "description": "Include the full multi-line cost_estimate text in the reply; by default only a one-line cost_summary is returned."}}),
         // `task` or `goal` is needed; `tool_call_agent` checks it, as a top-level `anyOf` is
         // refused by some model APIs.
@@ -1114,6 +1114,12 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
         json!({"type": "string", "description": "Optional. Restrictions on this job."});
     properties["where"] = json!({"type": "string", "description": "Optional. The files or places that matter and why."});
     properties["done"] = json!({"type": "string", "description": "Optional. What must be true when the job is finished."});
+    properties["category"] = json!({"type": "string", "enum": ["build", "analyze", "document", "plan"], "description": "Kind of task, for the menu."});
+    properties["level"] = json!({"type": "integer", "enum": [1, 2, 3], "description": "Size for a skilled person: 15 minutes, an hour, four hours."});
+    properties["menu"] = json!({"type": "string", "description": "Menu id, with pick."});
+    properties["pick"] = json!({"type": "integer", "minimum": 1, "description": "Row of that menu to start; send the same task."});
+    properties["menu_page"] =
+        json!({"type": "integer", "minimum": 1, "description": "Page of the menu."});
     vec![
         tool(
             "room_status",
@@ -1812,6 +1818,36 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
                 .context("worker must be a worker folder name")
         })
         .transpose()?;
+    let number = |key: &str| {
+        args.get(key)
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|number| usize::try_from(number).ok())
+                    .filter(|number| *number > 0)
+                    .with_context(|| format!("{key} must be a number from 1"))
+            })
+            .transpose()
+    };
+    let menu = menu::Ask {
+        category: args
+            .get("category")
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .context("category must be build, analyze, document or plan")
+            })
+            .transpose()?,
+        level: args
+            .get("level")
+            .map(|value| serde_json::from_value(value.clone()).context("level must be 1, 2 or 3"))
+            .transpose()?,
+        menu: args
+            .get("menu")
+            .map(|_| cx.string("menu").map(str::to_owned))
+            .transpose()?,
+        pick: number("pick")?,
+        page: number("menu_page")?,
+    };
     if !dry_run
         && let (Some(name), Some(role)) = (name.filter(|name| *name != "auto"), role.as_deref())
     {
@@ -1926,6 +1962,10 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             approval_prompt: (!connection.called_agent).then_some(&prompt),
             approvals: Default::default(),
             model,
+            // A called agent that delegates is not a leader and gets no menu.
+            leader: (!connection.called_agent).then_some(menu),
+            exact: false,
+            kept: None,
             model_reason,
             role_reason,
             effort_reason,
@@ -1964,7 +2004,15 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
         },
     );
     let result = result.map(|mut result| {
+        if menu::is_menu(&result) {
+            return result;
+        }
         let names = Names::load();
+        // A picked or kept model is only in the receipt.
+        let model = args["model"]
+            .as_str()
+            .or_else(|| result["model"].as_str())
+            .map(str::to_owned);
         if let Some((setup, costs, now)) = &estimate_inputs
             && let Some(agent) = result["agent"].as_str()
         {
@@ -1972,12 +2020,12 @@ fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Result<Value> {
             let call_defaults = roomia_core::settings::SettingsFile::load_default()
                 .map(|file| file.settings().call_defaults.clone())
                 .unwrap_or_default();
-            let free = args["model"].as_str().and_then(|model| {
+            let free = model.as_deref().and_then(|model| {
                 (settings.as_ref()?.adapter(agent) == Some("opencode"))
                     .then(|| posture::is_free("opencode", None, Some(model)))
             });
-            let model = args["model"]
-                .as_str()
+            let model = model
+                .as_deref()
                 .or_else(|| settings.as_ref()?.default_model(agent, &call_defaults));
             let delegate = action_cost::Delegate {
                 agent,

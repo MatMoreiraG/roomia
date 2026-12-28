@@ -1498,6 +1498,15 @@ pub struct SessionJob {
     pub label: String,
 }
 
+/// The agent, model and effort of an earlier job ([`Jobs::model_of`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobModel {
+    pub id: String,
+    pub agent: String,
+    pub model: String,
+    pub effort: Option<Effort>,
+}
+
 // Older jobs recorded the adapter in "agent" and the account only in their plan or cost row.
 /// What the memory admission sees when seating queued jobs: `[room] min_free_mem` and the
 /// memory available now (`None` where it cannot be read, which never blocks a seat).
@@ -4924,6 +4933,19 @@ impl Jobs {
     pub fn declared_access(&self, prefix: &str) -> Option<JobAccess> {
         let id = self.resolve_id(prefix).ok()?;
         self.read(&id).ok()?.access
+    }
+
+    /// What the job `prefix` ran on, for a call that continues it or starts from its saved work.
+    /// `None` when there is no such job or its model is not known.
+    pub fn model_of(&self, prefix: &str) -> Option<JobModel> {
+        let id = self.resolve_id(prefix).ok()?;
+        let job = self.read(&id).ok()?;
+        Some(JobModel {
+            id,
+            agent: job.agent,
+            model: job.model?,
+            effort: job.effort,
+        })
     }
 
     pub(crate) fn conflict_author(&self, id: &str) -> Result<(String, Config)> {

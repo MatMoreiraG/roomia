@@ -165,6 +165,8 @@ impl Fixture {
             "--reason=standalone: fixture work.",
             "--shell-free=fixture work",
             "--read=.",
+            "--model=fixture",
+            "--model-reason=Fixture.",
             agent,
             "Look around",
         ];

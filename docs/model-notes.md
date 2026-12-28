@@ -1,14 +1,40 @@
 # Model notes
 
-**The menu and the test described here are not in the program yet.** Only the part that stores
-results, computes notes and picks a recommendation exists, and nothing uses it so far. Roomia
-ships no results.
+**The test described here is not in the program yet**, and roomia ships no results. Until you have
+some, the menu says "not tested" on every row and recommends none.
+
+## The menu
+
+When a leader calls an agent without naming a model, roomia starts nothing. It answers with a
+menu: the models that could do the task, each with its note, its cost and what is left of its
+quota. The leader picks one. `roomia call` prints the same menu as a table.
+
+- **What is listed.** Models you marked direct or ask, and models with test results. Blocked ones
+  never show. Models without a mark are only counted.
+- **"needs a reason"** means the call must also say why it wants that model (`model_reason`).
+- **"(recommended)"** marks one row, and only when at least one row has test results for that kind
+  of task. The leader can pick any other.
+- **Cost** is the share of the account's tightest limit the task should use, or "free". It says
+  "unknown" when there are too few earlier jobs to tell.
+- **Order.** The recommended row first, then the cheapest. Accounts out of quota come last, with
+  the time they reset.
+
+The leader can say what kind of task it is, with `category` and `level` (both explained below).
+If it does not, roomia guesses from the words of the task and says so.
+
+To pick, the leader repeats the call with `menu` and `pick`, or names the agent, model and effort.
+A menu can be picked from for 10 minutes, for the same task. If the row can no longer run, for
+example because the quota ran out, roomia starts nothing and answers with a new menu. In a
+terminal, pick by naming the agent, `--model` and `--effort`.
+
+A call that continues a job keeps that job's model. Local agents take no model, so they start at
+once. Work roomia starts by itself, such as the backlog, never gets a menu.
 
 ## What a note is
 
 A note answers one question: of the test tasks this model was given, how many deliveries could be
 used as they came? A delivery is usable or it is not; there are no half points. "78% of 9" means
-nine test tasks, 78% of them usable.
+nine test tasks, 78% of them usable. A "?" after it means few tests: fewer than 30.
 
 A note belongs to one setup: the service, the model, the effort and the version of its command
 line program. The same model at two efforts has two notes. Two accounts of the same service share
