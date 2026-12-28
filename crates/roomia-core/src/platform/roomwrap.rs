@@ -1156,7 +1156,8 @@ mod roomwrap_tests {
     fn cmd_line(line: &str) -> Command {
         let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let mut cmd = Command::new(Path::new(&system).join(r"System32\cmd.exe"));
-        cmd.args(["/d", "/c", line]);
+        // cmd.exe reads its own command line, not argv, so the line goes in unquoted.
+        std::os::windows::process::CommandExt::raw_arg(cmd.args(["/d", "/c"]), line);
         cmd
     }
 
