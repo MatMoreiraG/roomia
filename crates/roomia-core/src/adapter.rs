@@ -2448,6 +2448,7 @@ fn run_call(
             );
         }
     }
+    let report_requested = report.is_some();
     if let Some(form) = report {
         // The report replaces the Draft line, the verification line and the footer.
         let start = prompt.len();
@@ -2455,6 +2456,9 @@ fn run_call(
         prompt
             .to_mut()
             .push_str(&form.suffix(config.prompt.reply_lines));
+        if writes_workspace {
+            prompt.to_mut().push_str(JOB_FACTS);
+        }
         record_prompt_append(&mut prompt_parts, start, &prompt, "report", "roomia");
     }
     if config.prompt.notes != Notes::None
@@ -2749,9 +2753,18 @@ fn run_call(
     if resolving {
         return result.map(|turn| (turn, None));
     }
+    let keep_facts = |turn: &Turn, head: Option<&str>| {
+        if writes_workspace
+            && report_requested
+            && let Err(error) = jobs.keep_job_facts(&job, &turn.text, head)
+        {
+            eprintln!("Warning: could not save facts of job {job}: {error:#}");
+        }
+    };
     if let Some(worktree) = worktree {
         let turn = result?;
         let head = seal_turn(room, &jobs, &job, &vault, worktree, &turn)?;
+        keep_facts(&turn, Some(&head));
         jobs.save_merge_result(&job, turn.result(adapter, &config))?;
         return Ok((turn, Some(head)));
     }
@@ -2771,7 +2784,10 @@ fn run_call(
                 && !error.is::<crate::share_watch::ShareReached>();
         });
     }
-    result.map(|turn| (turn, None))
+    result.map(|turn| {
+        keep_facts(&turn, None);
+        (turn, None)
+    })
 }
 
 /// Moves the notes the agent left in the checkout's outbox into the vault drafts right before
@@ -3565,6 +3581,11 @@ pub(crate) fn role_command_with(
     }
     Ok(wrapper)
 }
+
+const JOB_FACTS: &str = "
+Optionally append up to 5 facts about code you changed that save the next agent a search or mistake. Omit if none. For each, give two lines without copying source:
+@@claim One sentence of at most 300 characters.
+@@quote path/to/file 12-15";
 
 /// The report this call's final reply should be, or `None` when the prompt keeps the old
 /// verification line and footer: the call passed `report: false` (`--no-report`), the room has
@@ -5395,7 +5416,7 @@ mod tests {
                  Went wrong: errors, dead ends, your own mistakes, and any verification step you could not run, with what blocked it.\n\
                  Learned: one line per fact the code does not show, as `name: fact`. If a vault note is wrong, `name: wrong: what is true`.\n\
                  Decisions: a choice you made and the alternative you rejected.\n\
-                 Left: what is unfinished or should be checked; \"nothing\" if nothing.\n\n\
+                 Left: what is unfinished or should be checked; \"nothing\" if nothing.{JOB_FACTS}\n\n\
                  {cap_on}"
             ),
             "{long}"
@@ -5422,7 +5443,7 @@ mod tests {
             assert_eq!(
                 ending(&short),
                 format!(
-                    "Your final reply is your report, in two lines: `Done: ...` and `Left: ...` (\"nothing\" is fine). Add `Went wrong:` or `Learned: name: fact` only if there is one. If the task asks for an answer in a set format, give it first.\n\n\
+                    "Your final reply is your report, in two lines: `Done: ...` and `Left: ...` (\"nothing\" is fine). Add `Went wrong:` or `Learned: name: fact` only if there is one. If the task asks for an answer in a set format, give it first.{JOB_FACTS}\n\n\
                      {cap_on}"
                 ),
                 "{short}"
@@ -5615,6 +5636,83 @@ mod tests {
         let with = prompt_with_claim(Some("src/lock.rs"))?;
         assert!(with.contains(block), "{with}");
         assert_eq!(with.replacen(block, "", 1), without);
+        Ok(())
+    }
+
+    #[test]
+    fn landed_report_teaches_the_next_call_with_wiki_off() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        fs::write(room.path().join("room.toml"), "[vault]\nwiki = false\n")?;
+        git_out(&project, &["mv", "seed", "lock.rs"])?;
+        git_out(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-qm",
+                "lock",
+            ],
+        )?;
+        let vault = Vault::init(room.path(), &project)?;
+        let config = checkout_config(&temp);
+        let reply = "Done: changed lock.rs.\nLeft: nothing\n@@claim Opening comes first.\n@@quote lock.rs 2-2\n@@claim Bad range.\n@@quote lock.rs 99-100";
+        let first = call(
+            "codex",
+            &room,
+            &config,
+            "Fix lock.rs",
+            |checkout, _, _, _, prompt| {
+                assert!(prompt.contains(JOB_FACTS));
+                fs::write(checkout.workspace().join("lock.rs"), CLAIMED)?;
+                turn(Some("sess-write"), Some(reply), Usage::default())
+            },
+        )?;
+        assert_eq!(first.text, reply);
+        // A synchronous call declares no paths, so its edit waits for leader review.
+        let pending = only_job(&room)?;
+        let id = pending["id"].as_str().context("job id")?;
+        let review = Jobs::new(&room).review_diff(&room, id)?;
+        assert!(
+            review["diff"]
+                .as_str()
+                .is_some_and(|diff| diff.contains("hold_lock"))
+        );
+        assert!(vault.claims()?.claims.is_empty());
+        let receipt = review["receipt"].as_str().context("review receipt")?;
+        let approved = merge_queue::approve_review(&room, id, receipt, "Checked hold_lock")?;
+        assert_eq!(
+            fs::read_to_string(project.join("lock.rs"))?,
+            CLAIMED,
+            "{approved}"
+        );
+        let job = only_job(&room)?;
+        assert!(
+            job["warnings"]
+                .to_string()
+                .contains("cannot quote 99 to 100"),
+            "{job}"
+        );
+        let claims = vault.claims()?.claims;
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].writer, "codex");
+        assert_eq!(claims[0].job.as_deref(), job["id"].as_str());
+        call(
+            "codex",
+            &room,
+            &config,
+            "Review lock.rs",
+            |_, _, _, _, prompt| {
+                assert!(
+                    prompt.contains("Opening comes first. (lock.rs:2)"),
+                    "{prompt}"
+                );
+                assert!(!prompt.contains("Bad range. (lock.rs:"));
+                turn(Some("sess-read"), Some(FULL_REPORT), Usage::default())
+            },
+        )?;
         Ok(())
     }
 
