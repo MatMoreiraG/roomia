@@ -775,7 +775,9 @@ pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tem
 /// in a row are the same. Something in the sandbox may print the address or answer in the server's
 /// place, so only the port counts, and time and size are limited.
 fn fetch_api(config: &Config) -> Option<ApiData> {
-    if !crate::instances::executable(&config.home, "curl".as_ref()) {
+    // Windows lets no program outside connect to a server inside the sandbox, not even with
+    // `roomwrap --allow-loopback` (tried on Windows Server 2025).
+    if cfg!(windows) || !crate::instances::executable(&config.home, "curl".as_ref()) {
         return None;
     }
     let password = wake_opencode::new_password();
