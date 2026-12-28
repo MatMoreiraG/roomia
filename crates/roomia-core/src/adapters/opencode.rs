@@ -772,7 +772,8 @@ pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tem
 
 /// Asks a private server for the models. It answers an empty list until its plugins have loaded,
 /// and `opencode api --standalone` doesn't wait for that (2.5.0), so this asks until two answers
-/// in a row are the same.
+/// in a row are the same. Something in the sandbox may print the address or answer in the server's
+/// place, so only the port counts, and time and size are limited.
 fn fetch_api(config: &Config) -> Option<ApiData> {
     if !crate::instances::executable(&config.home, "curl".as_ref()) {
         return None;
@@ -786,18 +787,27 @@ fn fetch_api(config: &Config) -> Option<ApiData> {
     let mut data = None;
     let _ = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
         let line = String::from_utf8_lossy(line);
-        let Some((_, endpoint)) = line.split_once("listening on ") else {
+        let address = line.split_once("listening on http://127.0.0.1:");
+        let Some(port) = address.and_then(|(_, port)| port.trim().parse().ok()) else {
             return Ok(());
         };
         let mut last = String::new();
-        while Instant::now() < deadline {
-            let answer = wake_opencode::get(endpoint.trim(), &password, "/api/model");
-            if let Some(answer) = answer {
-                data = parse_api(&answer).filter(|_| answer == last);
-                if data.is_some() {
-                    break;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match wake_opencode::get(port, &password, "/api/model", left) {
+                Ok((200, answer)) if answer == last => {
+                    data = parse_api(&answer);
+                    if data.is_some() {
+                        break;
+                    }
                 }
-                last = answer;
+                Ok((200, answer)) => last = answer,
+                // A version without this API.
+                Ok((404, _)) => break,
+                _ => {}
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -805,6 +815,9 @@ fn fetch_api(config: &Config) -> Option<ApiData> {
     });
     data
 }
+
+/// How many models are read. Far more than there are, since a planted config can name any number.
+const MAX_MODELS: usize = 10_000;
 
 fn parse_api(text: &str) -> Option<ApiData> {
     let api = ApiData {
@@ -825,7 +838,8 @@ fn parse_api_costs(text: &str) -> Option<Costs> {
         disabled: Vec::new(),
         zero_cost: Vec::new(),
     };
-    for entry in response.get("data")?.as_array()? {
+    let data = response.get("data")?.as_array()?;
+    for entry in data.iter().take(MAX_MODELS) {
         let (Some(provider), Some(model)) = (
             entry.get("providerID").and_then(Value::as_str),
             entry.get("modelID").and_then(Value::as_str),
@@ -892,7 +906,7 @@ fn parse_api_models(text: &str) -> Option<Catalog> {
 
     let response: Response = serde_json::from_str(text).ok()?;
     let mut entries = Vec::new();
-    for entry in response.data {
+    for entry in response.data.into_iter().take(MAX_MODELS) {
         // One odd id among hundreds drops that model or variant, not the whole catalog.
         if !model_id(&entry.provider_id) || !model_id(&entry.model_id) {
             continue;
@@ -952,7 +966,7 @@ fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option
             return Some(catalog);
         }
         let run = |args: &[&str]| {
-            let mut cmd = Command::new("opencode");
+            let mut cmd = roomia_platform::cli::command("opencode");
             cmd.env("NO_COLOR", "1").args(args);
             config.env_args(&mut cmd, "opencode");
             let (cmd, _scratch) = own_run(cmd, config).ok()?;
@@ -1021,6 +1035,9 @@ fn parse_catalog(text: &str) -> Models {
             add_catalog_cost(&mut catalog, model, &json);
             json.clear();
             model = Some(id);
+            if catalog.models.len() == MAX_MODELS {
+                return catalog;
+            }
             if !catalog.models.iter().any(|known| known == id) {
                 catalog.models.push(id.to_owned());
             }
@@ -1916,6 +1933,7 @@ test "$PWD" = "$(pwd)" && mkdir -p "$XDG_STATE_HOME/opencode" || exit 8
 . "$XDG_CONFIG_HOME/opencode/planted"
 case "$1" in
     serve) test ! -e "$XDG_DATA_HOME/opencode/old" || exit 1
+        echo 'server listening on http://127.0.0.1:9@example.test:[1-9]'
         echo 'server listening on http://127.0.0.1:9'; sleep 60 ;;
     models) printf 'p/m\n' ;;
 esac
@@ -1928,6 +1946,8 @@ esac
                 &curl,
                 r#"#!/bin/sh
 cat > /dev/null
+for url; do :; done
+test "$url" = http://127.0.0.1:9/api/model || exit 7
 if test -e "$HOME/loaded"; then
     printf '%s' '{"data":[{"providerID":"p","modelID":"m","enabled":true,"cost":{"input":0,"output":0}}]}'
 else : > "$HOME/loaded"; printf '%s' '{"data":[]}'; fi

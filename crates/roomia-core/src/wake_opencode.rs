@@ -50,12 +50,16 @@ pub fn create_session(endpoint: &str, password: &str, session_id: &str) -> Resul
     OpenCodeTransport::with_password(password).create_session(endpoint, session_id)
 }
 
-/// The body of `path` on the server at `endpoint`, when it answers 200.
-pub(crate) fn get(endpoint: &str, password: &str, path: &str) -> Option<String> {
-    let (status, body) = OpenCodeTransport::with_password(password)
-        .request(endpoint, path, None)
-        .ok()?;
-    (status == 200).then_some(body)
+/// The HTTP status and answer of `path` on the loopback server at `port`, within `timeout`.
+pub(crate) fn get(
+    port: u16,
+    password: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<(u16, String), Error> {
+    let mut transport = OpenCodeTransport::with_password(password);
+    transport.timeout = timeout;
+    transport.request(&format!("http://127.0.0.1:{port}"), path, None)
 }
 
 /// [`Transport`] that wakes an OpenCode session by posting a synthetic message to its exact
