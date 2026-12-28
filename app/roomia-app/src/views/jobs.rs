@@ -8,8 +8,8 @@ use std::{ops::Range, path::Path, time::Instant};
 use chrono::Utc;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight, IntoElement, KeyDownEvent,
-    ListHorizontalSizingBehavior, MouseButton, ParentElement, SharedString, Styled,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    ListHorizontalSizingBehavior, MouseButton, ParentElement, ScrollStrategy, SharedString, Styled,
+    UniformListScrollHandle, Window, deferred, div, prelude::*, px, uniform_list,
 };
 
 use roomia_core::{
@@ -20,15 +20,17 @@ use roomia_core::{
 
 use super::{
     RoomiaApp, Tab,
-    widgets::{Icon, button, hsla, note},
+    widgets::{Icon, button, hsla, menu_card, note},
 };
 use crate::state::{
     Details,
+    dropdown::TopCard,
     job_read::{self, JobCommand, ReviewCommand},
     jobs::{
-        DiffLoad, Dot, Fold, JobDetail, LineKind, Loaded, Marks, Stage, TagKind, against_estimate,
-        cancellable, deviation_summary, done_and_left, duration, local_time, no_diff_reason,
-        outcome_line, prompt_part_line, quota_line, result_label, short_time, verdict_line,
+        DiffLoad, Dot, Facet, Fold, JobDetail, LineKind, Loaded, Marks, Stage, TagKind,
+        against_estimate, cancellable, deviation_summary, done_and_left, duration, local_time,
+        no_diff_reason, outcome_line, prompt_part_line, quota_line, result_label, short_time,
+        verdict_line,
     },
     line_input::{self, LineInput, Outcome},
     merge::{Diff, MergeEntry, QueueState, kind_color},
@@ -119,14 +121,16 @@ impl RoomiaApp {
         };
         let rows = self.jobs.rows();
         let count = self.jobs.row_list().len();
+        let shown = self.jobs.visible_len();
         let body = match (self.shell.selected(), rows) {
             (None, _) => message(text::select_room().into(), c.faint),
             (Some(_), None) => message(text::reading().into(), c.faint),
             (Some(_), Some(Err(error))) => message(error.clone().into(), c.bad),
             (Some(_), Some(Ok(_))) if count == 0 => message(text::empty().into(), c.faint),
+            (Some(_), Some(Ok(_))) if shown == 0 => message(text::no_matches().into(), c.faint),
             _ => uniform_list(
                 "jobs",
-                count,
+                shown,
                 cx.processor(|this, range: Range<usize>, _window: &mut Window, cx| {
                     this.job_rows(range, cx)
                 }),
@@ -151,7 +155,9 @@ impl RoomiaApp {
             .child(text::history_heading())
             .child(div().flex_1())
             .when(count > 0, |el| {
-                el.child(if count == 1 {
+                el.child(if shown < count {
+                    text::count_of(shown, count)
+                } else if count == 1 {
                     text::count_one().to_owned()
                 } else {
                     text::count_many(count)
@@ -164,6 +170,7 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .child(head)
+            .when(count > 0, |el| el.child(self.jobs_filter_row(window, cx)))
             .child(body);
         let panel = self.job_panel(window, cx);
         div()
@@ -176,6 +183,160 @@ impl RoomiaApp {
                 Side::Left => el.children(panel).child(list),
             })
             .into_any_element()
+    }
+
+    /// The filters above the history list: state, agent, reviewer and text.
+    fn jobs_filter_row(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let focused = self.jobs_filter_focus.is_focused(window);
+        let (before, after) = self.jobs.filter_input().split();
+        let empty = before.is_empty() && after.is_empty();
+        let shown = match (focused, empty) {
+            (true, _) => format!("{before}▏{after}"),
+            (false, true) => text::filter_placeholder().to_owned(),
+            (false, false) => format!("{before}{after}"),
+        };
+        let input = div()
+            .id("jobs-text-filter")
+            .track_focus(&self.jobs_filter_focus)
+            .flex_1()
+            .min_w(px(s.jobs_filter_width))
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(if focused { c.accent } else { c.line }))
+            .cursor_text()
+            .text_size(px(s.text_label))
+            .text_color(hsla(if empty && !focused { c.faint } else { c.text }))
+            .child(shown)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.jobs_filter_focus.focus(window, cx);
+                    window.prevent_default();
+                    cx.notify();
+                }),
+            )
+            .on_key_down(
+                cx.listener(|this, event: &KeyDownEvent, _, cx| this.jobs_filter_key(event, cx)),
+            );
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line_soft))
+            .child(self.jobs_filter(Facet::State, cx))
+            .child(self.jobs_filter(Facet::Agent, cx))
+            .child(self.jobs_filter(Facet::Reviewer, cx))
+            .child(input)
+    }
+
+    /// A filter's button and, while open, its list under it.
+    fn jobs_filter(&self, facet: Facet, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let (name, id) = match facet {
+            Facet::State => (text::filter_state(), "jobs-filter-state"),
+            Facet::Agent => (text::filter_agent(), "jobs-filter-agent"),
+            Facet::Reviewer => (text::filter_reviewer(), "jobs-filter-reviewer"),
+        };
+        let card = TopCard::JobsFilter(facet);
+        let open = self.dropdown.open() == Some(card);
+        let chosen = self.jobs.chosen(facet);
+        let trigger = div()
+            .id(id)
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .whitespace_nowrap()
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(if open { c.accent } else { c.line }))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(c.hover)))
+            .text_size(px(s.text_label))
+            .child(div().text_color(hsla(c.faint)).child(name))
+            .child(chosen.label())
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(if open { "▴" } else { "▾" }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_dropdown(card, true, window, cx);
+            }));
+        div()
+            .relative()
+            .flex_none()
+            .child(trigger)
+            .when(open, |el| {
+                let choices = self.jobs.choices(facet);
+                let list = menu_card(theme, "jobs-filter-menu")
+                    .right_auto()
+                    .min_w_full()
+                    .whitespace_nowrap()
+                    .children(choices.into_iter().enumerate().map(|(index, choice)| {
+                        let picked = choice == chosen;
+                        div()
+                            .id(ElementId::NamedInteger(id.into(), index as u64))
+                            .flex_none()
+                            .px(px(s.pad))
+                            .py(px(s.tiny))
+                            .text_size(px(s.text_label))
+                            .cursor_pointer()
+                            .when(picked, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .hover(|style| style.bg(hsla(c.hover)))
+                            .child(choice.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jobs.choose(choice.clone());
+                                this.jobs_scroll
+                                    .scroll_to_item_strict(0, ScrollStrategy::Top);
+                                this.close_dropdown(cx);
+                            }))
+                    }));
+                // Deferred so the list is above the window's click-away backdrop.
+                el.child(deferred(list).with_priority(1))
+            })
+    }
+
+    /// Keys in the text filter: Enter keeps the text, Escape clears it, and both leave the box.
+    fn jobs_filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        // Shortcuts go on to the app.
+        if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
+            return;
+        }
+        let typed = line_input::typed(
+            stroke.key_char.as_deref(),
+            stroke.modifiers.control,
+            stroke.modifiers.platform,
+        );
+        let (outcome, changed) = self.jobs.type_filter(&stroke.key, typed);
+        if changed {
+            self.jobs_scroll
+                .scroll_to_item_strict(0, ScrollStrategy::Top);
+        }
+        if outcome != Outcome::Edited {
+            self.focus_pending = true;
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// The open job's report on the left, in place of the list, and its diff on the right.
@@ -513,9 +674,8 @@ impl RoomiaApp {
         let c = &theme.colors;
         let now = Utc::now();
         let open = self.jobs.open().map(ToOwned::to_owned);
-        let rows = self.jobs.row_list();
         range
-            .filter_map(|ix| rows.get(ix).map(|row| (ix, row)))
+            .filter_map(|ix| self.jobs.visible_row(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let selected = open.as_deref() == Some(row.id.as_str());
                 let id = row.id.clone();
@@ -1639,6 +1799,32 @@ mod text {
 
     pub fn count_many(count: usize) -> String {
         t("jobs.count_many", "{count} jobs").replace("{count}", &count.to_string())
+    }
+
+    pub fn count_of(shown: usize, total: usize) -> String {
+        t("jobs.count_of", "{shown} of {total}")
+            .replace("{shown}", &shown.to_string())
+            .replace("{total}", &total.to_string())
+    }
+
+    pub fn no_matches() -> &'static str {
+        t("jobs.no_matches", "No job matches the filters.")
+    }
+
+    pub fn filter_state() -> &'static str {
+        t("jobs.filter.state", "State")
+    }
+
+    pub fn filter_agent() -> &'static str {
+        t("jobs.filter.agent", "Agent")
+    }
+
+    pub fn filter_reviewer() -> &'static str {
+        t("jobs.filter.reviewer", "Reviewer")
+    }
+
+    pub fn filter_placeholder() -> &'static str {
+        t("jobs.filter.text_placeholder", "Filter by title or id")
     }
 
     pub fn landed_outside() -> &'static str {
