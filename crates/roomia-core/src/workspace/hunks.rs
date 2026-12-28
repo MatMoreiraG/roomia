@@ -10,7 +10,8 @@ use super::*;
 /// sense together) where it cannot be split.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
-    /// 1-based, in the order of the diff: what `roomia merge approve --drop` takes.
+    /// 1-based, in the order of the diff: what `roomia merge approve --drop` and `roomia merge
+    /// revert --only` take.
     pub id: usize,
     /// The `@@` line of a hunk; `None` for a whole file.
     pub header: Option<String>,
@@ -241,6 +242,23 @@ struct Plan {
     first: Vec<usize>,
     sections: Vec<Section>,
     units: Vec<(Unit, Part)>,
+}
+
+impl Plan {
+    /// Refuses `ids` that name a change this diff does not have.
+    fn check_ids(&self, ids: &BTreeSet<usize>) -> Result<()> {
+        if let Some(unknown) = ids.iter().find(|id| **id == 0 || **id > self.units.len()) {
+            anyhow::bail!(
+                "there is no change {unknown}; this diff has changes 1 to {}",
+                self.units.len()
+            );
+        }
+        Ok(())
+    }
+
+    fn into_units(self) -> Vec<Unit> {
+        self.units.into_iter().map(|(unit, _)| unit).collect()
+    }
 }
 
 fn raw_changes(raw: &[u8]) -> Result<Vec<Change>> {
@@ -523,24 +541,68 @@ fn git_with_index(dir: &Path, index: &Path, args: &[&str], input: &[u8]) -> Resu
     Ok(output.stdout)
 }
 
+/// Splits `base..head`, read in the checkout `path`, into changes.
+fn plan_between(path: &Path, base: &str, head: &str) -> Result<Plan> {
+    let diff = |options: &[&str]| -> Result<Vec<u8>> {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
+        args.extend(options);
+        args.extend([base, head, "--"]);
+        Ok(worktree_git(path, args)?.stdout)
+    };
+    let raw = diff(&["--raw", "-z", "--no-renames", "--no-abbrev"])?;
+    let listed = diff(&["--name-status", "-z", "-M"])?;
+    plan(&raw, &listed, &patch_between(path, base, head)?)
+}
+
+/// The changes the landed commit `head` of the project makes itself (see [`own_start`]), placed
+/// in the lines of [`diff_from`]. [`Worktree::revert_target`] takes their ids.
+pub(crate) fn landed_units(
+    project: &Path,
+    from: &str,
+    head: &str,
+    base: Option<&str>,
+) -> Result<Vec<Unit>> {
+    let start = own_start(project, from, head, base)?;
+    Ok(plan_between(project, &start, head)?.into_units())
+}
+
 impl Worktree {
     fn plan_units(&self, base: &str, head: &str) -> Result<Plan> {
-        let diff = |options: &[&str]| -> Result<Vec<u8>> {
-            let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
-            args.extend(options);
-            args.extend([base, head, "--"]);
-            Ok(worktree_git(&self.path, args)?.stdout)
-        };
-        let raw = diff(&["--raw", "-z", "--no-renames", "--no-abbrev"])?;
-        let listed = diff(&["--name-status", "-z", "-M"])?;
-        plan(&raw, &listed, &patch_between(&self.path, base, head)?)
+        plan_between(&self.path, base, head)
     }
 
     /// The changes of `base..head` a reviewer can drop, placed in the lines of
     /// [`Worktree::review_diff`].
     pub(crate) fn units(&self, base: &str, head: &str) -> Result<Vec<Unit>> {
-        let plan = self.plan_units(base, head)?;
-        Ok(plan.units.into_iter().map(|(unit, _)| unit).collect())
+        Ok(self.plan_units(base, head)?.into_units())
+    }
+
+    /// What [`Worktree::commit_revert`] goes back to from the landed commit `head`: the commit
+    /// its own changes start at (see [`own_start`]), or with `only` the tree of `head` without
+    /// those of its [`landed_units`]. Also names the chosen changes, or nothing when the whole
+    /// job goes back, which choosing every change does too.
+    pub(crate) fn revert_target(
+        &self,
+        from: &str,
+        head: &str,
+        base: Option<&str>,
+        only: Option<&BTreeSet<usize>>,
+    ) -> Result<(String, Vec<String>)> {
+        let start = own_start(&self.project, from, head, base)?;
+        let Some(only) = only else {
+            return Ok((start, Vec::new()));
+        };
+        ensure!(
+            !only.is_empty(),
+            "no change to revert was named; name at least one"
+        );
+        // Split where `landed_units` does, so that the ids are the ones the user was shown.
+        let plan = plan_between(&self.project, &start, head)?;
+        plan.check_ids(only)?;
+        if only.len() == plan.units.len() {
+            return Ok((start, Vec::new()));
+        }
+        self.tree_without(&plan, head, only)
     }
 
     /// Writes the commit that holds `head` without the changes `dropped` of `base..head`, and
@@ -555,20 +617,40 @@ impl Worktree {
     ) -> Result<(String, Vec<String>)> {
         let plan = self.plan_units(base, head)?;
         ensure!(!dropped.is_empty(), "no change to drop");
-        if let Some(unknown) = dropped
-            .iter()
-            .find(|id| **id == 0 || **id > plan.units.len())
-        {
-            anyhow::bail!(
-                "there is no change {unknown}; this diff has changes 1 to {}",
-                plan.units.len()
-            );
-        }
+        plan.check_ids(dropped)?;
         ensure!(
             dropped.len() < plan.units.len(),
             "every change is dropped, so nothing would land; reject the job instead"
         );
+        let (tree, names) = self.tree_without(&plan, head, dropped)?;
 
+        // The commit descends from the job's start and, after a conflict resolution, from the
+        // room commit it was resolved on.
+        let git = &self.common_git_dir;
+        let mut parents = vec![self.base.clone()];
+        if let Some(room) = self.resolved_on(head)? {
+            if is_ancestor(git, &self.base, room)? {
+                parents.clear();
+            }
+            parents.push(room.to_owned());
+        }
+        let subject = chair_subject(&self.id, false);
+        let mut args = vec!["commit-tree", tree.as_str()];
+        for parent in &parents {
+            args.extend(["-p", parent.as_str()]);
+        }
+        args.extend(["-m", subject.as_str()]);
+        Ok((git_text(git, &args)?, names))
+    }
+
+    /// Writes the tree of `head` without the changes `dropped` of `plan`, which must all be in
+    /// it, and returns it with the names of those changes.
+    fn tree_without(
+        &self,
+        plan: &Plan,
+        head: &str,
+        dropped: &BTreeSet<usize>,
+    ) -> Result<(String, Vec<String>)> {
         // For each change, whether it goes back whole, or which of its hunks do.
         let mut revert_whole = vec![false; plan.changes.len()];
         let mut revert_some: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
@@ -641,23 +723,7 @@ impl Worktree {
             &removals,
         )?;
         let tree = String::from_utf8(git_with_index(git, &index, &["write-tree"], &[])?)?;
-
-        // The commit descends from the job's start and, after a conflict resolution, from the
-        // room commit it was resolved on.
-        let mut parents = vec![self.base.clone()];
-        if let Some(room) = self.resolved_on(head)? {
-            if is_ancestor(git, &self.base, room)? {
-                parents.clear();
-            }
-            parents.push(room.to_owned());
-        }
-        let subject = chair_subject(&self.id, false);
-        let mut args = vec!["commit-tree", tree.trim()];
-        for parent in &parents {
-            args.extend(["-p", parent.as_str()]);
-        }
-        args.extend(["-m", subject.as_str()]);
-        Ok((git_text(git, &args)?, names))
+        Ok((tree.trim().to_owned(), names))
     }
 
     /// Saves the work before changes were dropped from it: the whole commit `head` on a branch of
