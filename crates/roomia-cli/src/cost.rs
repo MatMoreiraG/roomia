@@ -171,7 +171,7 @@ fn leader_windows(entries: &[Entry], now: DateTime<Utc>) -> Option<(LeaderTotals
         let Some(at) = DateTime::from_timestamp(entry.updated_at, 0) else {
             continue;
         };
-        if at < week {
+        if at < week || at > now {
             continue;
         }
         add_leader_tokens(&mut seven, entry);
@@ -400,5 +400,29 @@ mod tests {
         );
         assert_eq!((week.input, week.cache_read, week.output), (300, 3_000, 30));
         assert!(leader_windows(&[], now).is_none());
+    }
+
+    #[test]
+    fn leader_windows_skip_future_and_invalid_timestamps_and_keep_the_cutoff() {
+        let now = DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut entries = vec![
+            leader_entry("now", 1, 10, 100, "2026-12-19T12:00:00Z"),
+            leader_entry("cutoff", 2, 20, 200, "2026-12-12T12:00:00Z"),
+            leader_entry("too-old", 4, 40, 400, "2026-12-12T11:59:59Z"),
+            leader_entry("next-second", 8, 80, 800, "2026-12-19T12:00:01Z"),
+            leader_entry("next-day", 16, 160, 1_600, "2026-12-20T12:00:00Z"),
+        ];
+        for updated_at in [i64::MIN, i64::MAX] {
+            let mut invalid = leader_entry("invalid", 32, 320, 3_200, "2026-12-19T12:00:00Z");
+            invalid.updated_at = updated_at;
+            entries.push(invalid);
+        }
+
+        let (today, week) = leader_windows(&entries, now).unwrap();
+
+        assert_eq!((today.input, today.cache_read, today.output), (1, 10, 100));
+        assert_eq!((week.input, week.cache_read, week.output), (3, 30, 300));
     }
 }
