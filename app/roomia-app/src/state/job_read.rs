@@ -23,7 +23,7 @@ use roomia_core::{
 };
 
 use super::{
-    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage},
+    jobs::{Cost, DiffDoc, JobDetail, JobRow, PromptPart, Report, Stage},
     merge::Diff,
 };
 
@@ -179,13 +179,42 @@ pub fn detail(path: &Path, id: &str, reply_bytes: u64) -> Result<JobDetail, Stri
         None => (None, false),
     };
     let log = Some(file("log")?).filter(|log| log.is_file());
+    let record = file("json").ok().and_then(|path| std::fs::read(path).ok());
     Ok(JobDetail {
         report: report(&room, id),
         job,
         reply,
         reply_cut,
         log,
+        prompt_parts: record.as_deref().and_then(prompt_parts),
     })
+}
+
+/// The prompt provenance a job's record kept (Memory 3.6): one entry per part of the
+/// prompt sent, with its name, author and byte length. `None` for a job recorded
+/// before it, a record without the field, or one that does not parse; entries that
+/// do not parse are skipped.
+fn prompt_parts(record: &[u8]) -> Option<Vec<PromptPart>> {
+    let parts = serde_json::from_slice::<serde_json::Value>(record)
+        .ok()?
+        .get("prompt_parts")?
+        .as_array()?
+        .clone();
+    Some(
+        parts
+            .iter()
+            .filter_map(|part| {
+                let name = part.get("name")?.as_str()?;
+                let author = part.get("author")?.as_str()?;
+                let (start, end) = (part.get("start")?.as_u64()?, part.get("end")?.as_u64()?);
+                Some(PromptPart {
+                    name: name.to_owned(),
+                    author: author.to_owned(),
+                    bytes: end.saturating_sub(start),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// The changed files, review verdict and tokens of job `id`; a part that cannot be read is left
@@ -350,7 +379,12 @@ mod tests {
         let new_record = jobs.join("new.json");
         let merged = fs::read_to_string(&new_record).unwrap().replacen(
             '{',
-            r#"{"merge":{"state":"accepted"},"#,
+            r#"{"merge":{"state":"accepted"},"prompt_parts":[
+                {"name":"task","author":"caller","start":0,"end":10},
+                {"name":"brief_goal","author":"caller","start":10,"end":30},
+                {"name":"vault_draft","author":"vault","start":30,"end":55},
+                {"name":"odd","author":"roomia","start":9,"end":4},
+                {"name":"capabilities","author":"roomia","start":55,"end":90}],"#,
             1,
         );
         fs::write(new_record, merged).unwrap();
@@ -372,6 +406,41 @@ mod tests {
         assert_eq!(old.log, Some(jobs.join("old.log")));
         let new = detail(&room, "new", 256 * 1024).unwrap();
         assert_eq!((new.reply, new.log), (None, None));
+        // The saved prompt provenance: byte lengths and a backwards range read as zero.
+        // (Core writes only well-formed entries, so a malformed one would make the
+        // whole record unreadable; the parser's skip is only a safeguard.)
+        assert_eq!(
+            new.prompt_parts,
+            Some(vec![
+                PromptPart {
+                    name: "task".into(),
+                    author: "caller".into(),
+                    bytes: 10,
+                },
+                PromptPart {
+                    name: "brief_goal".into(),
+                    author: "caller".into(),
+                    bytes: 20,
+                },
+                PromptPart {
+                    name: "vault_draft".into(),
+                    author: "vault".into(),
+                    bytes: 25,
+                },
+                PromptPart {
+                    name: "odd".into(),
+                    author: "roomia".into(),
+                    bytes: 0,
+                },
+                PromptPart {
+                    name: "capabilities".into(),
+                    author: "roomia".into(),
+                    bytes: 35,
+                },
+            ])
+        );
+        // A job recorded before Memory 3.6 has no provenance.
+        assert_eq!(old.prompt_parts, None);
         assert!(detail(&room, "../old", 256 * 1024).is_err());
         assert!(history(&dir.path().join("gone")).is_err());
     }

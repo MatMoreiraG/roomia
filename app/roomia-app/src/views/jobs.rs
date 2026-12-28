@@ -28,7 +28,7 @@ use crate::state::{
     jobs::{
         DiffLoad, Dot, Fold, JobDetail, LineKind, Loaded, Marks, Stage, TagKind, against_estimate,
         cancellable, deviation_summary, done_and_left, duration, local_time, no_diff_reason,
-        outcome_line, quota_line, result_label, short_time, verdict_line,
+        outcome_line, prompt_part_line, quota_line, result_label, short_time, verdict_line,
     },
     line_input::{self, LineInput, Outcome},
     merge::{Diff, MergeEntry, QueueState, kind_color},
@@ -1056,6 +1056,20 @@ impl RoomiaApp {
                         text::field_duration(),
                         against_estimate(seconds, job.estimate_minutes),
                     )),
+            )
+            .when_some(
+                detail
+                    .prompt_parts
+                    .as_ref()
+                    .filter(|parts| !parts.is_empty()),
+                |el, parts| {
+                    el.child(section(text::section_prompt()))
+                        .children(parts.iter().map(|part| {
+                            text(prompt_part_line(part))
+                                .text_color(hsla(c.faint))
+                                .font(self.fonts.mono.clone())
+                        }))
+                },
             );
         let body = body.child(fold_head(
             "job-fold-task",
@@ -1725,6 +1739,10 @@ mod text {
 
     pub fn section_task() -> &'static str {
         t("jobs.section.task", "Task")
+    }
+
+    pub fn section_prompt() -> &'static str {
+        t("jobs.section.prompt", "Prompt")
     }
 
     pub fn section_reply() -> &'static str {

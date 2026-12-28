@@ -88,6 +88,63 @@ mod words {
         )
         .replace("{count}", &count.to_string())
     }
+    pub fn prompt_part_task() -> &'static str {
+        t("jobs_state.prompt_part.task", "Task")
+    }
+    pub fn prompt_part_brief_goal() -> &'static str {
+        t("jobs_state.prompt_part.brief_goal", "Goal")
+    }
+    pub fn prompt_part_brief_decided() -> &'static str {
+        t("jobs_state.prompt_part.brief_decided", "Decided")
+    }
+    pub fn prompt_part_brief_limits() -> &'static str {
+        t("jobs_state.prompt_part.brief_limits", "Limits")
+    }
+    pub fn prompt_part_brief_where() -> &'static str {
+        t("jobs_state.prompt_part.brief_where", "Where")
+    }
+    pub fn prompt_part_brief_done() -> &'static str {
+        t("jobs_state.prompt_part.brief_done", "Done when")
+    }
+    pub fn prompt_part_call_options() -> &'static str {
+        t("jobs_state.prompt_part.call_options", "Call options")
+    }
+    pub fn prompt_part_worktree() -> &'static str {
+        t("jobs_state.prompt_part.worktree", "Worktree")
+    }
+    pub fn prompt_part_saved_work() -> &'static str {
+        t("jobs_state.prompt_part.saved_work", "Saved work")
+    }
+    pub fn prompt_part_pending_work() -> &'static str {
+        t("jobs_state.prompt_part.pending_work", "Pending work")
+    }
+    pub fn prompt_part_previous_session() -> &'static str {
+        t(
+            "jobs_state.prompt_part.previous_session",
+            "Previous session",
+        )
+    }
+    pub fn prompt_part_interruption() -> &'static str {
+        t("jobs_state.prompt_part.interruption", "Interruption")
+    }
+    pub fn prompt_part_vault_pointers() -> &'static str {
+        t("jobs_state.prompt_part.vault_pointers", "Vault pointers")
+    }
+    pub fn prompt_part_vault_draft() -> &'static str {
+        t("jobs_state.prompt_part.vault_draft", "Vault draft")
+    }
+    pub fn prompt_part_stored_facts() -> &'static str {
+        t("jobs_state.prompt_part.stored_facts", "Stored facts")
+    }
+    pub fn prompt_part_automatic_gate() -> &'static str {
+        t("jobs_state.prompt_part.automatic_gate", "Automatic gate")
+    }
+    pub fn prompt_part_report() -> &'static str {
+        t("jobs_state.prompt_part.report", "Report")
+    }
+    pub fn prompt_part_capabilities() -> &'static str {
+        t("jobs_state.prompt_part.capabilities", "Capabilities")
+    }
     pub fn quota_five_hour() -> &'static str {
         t("jobs_state.quota_five_hour", "5 h")
     }
@@ -871,6 +928,62 @@ pub fn quota_line(attempt: &QuotaAttemptView) -> String {
     parts.join(" · ")
 }
 
+/// One part of the prompt a job was sent, as its record keeps it (Memory 3.6): which
+/// section it was and who wrote it. The text itself is never stored, so none is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptPart {
+    /// The section's name in the record, such as `brief_goal`.
+    pub name: String,
+    /// Who wrote it: `caller`, `room`, `roomia`, `job` or `vault`.
+    pub author: String,
+    /// Bytes of prompt text the part covers.
+    pub bytes: u64,
+}
+
+/// The label of one prompt part; a name roomia does not know is shown as written.
+pub fn prompt_part_label(name: &str) -> String {
+    match name {
+        "task" => words::prompt_part_task().into(),
+        "brief_goal" => words::prompt_part_brief_goal().into(),
+        "brief_decided" => words::prompt_part_brief_decided().into(),
+        "brief_limits" => words::prompt_part_brief_limits().into(),
+        "brief_where" => words::prompt_part_brief_where().into(),
+        "brief_done" => words::prompt_part_brief_done().into(),
+        "call_options" => words::prompt_part_call_options().into(),
+        "worktree" => words::prompt_part_worktree().into(),
+        "saved_work" => words::prompt_part_saved_work().into(),
+        "pending_work" => words::prompt_part_pending_work().into(),
+        "previous_session" => words::prompt_part_previous_session().into(),
+        "interruption" => words::prompt_part_interruption().into(),
+        "vault_pointers" => words::prompt_part_vault_pointers().into(),
+        "vault_draft" => words::prompt_part_vault_draft().into(),
+        "stored_facts" => words::prompt_part_stored_facts().into(),
+        "automatic_gate" => words::prompt_part_automatic_gate().into(),
+        "report" => words::prompt_part_report().into(),
+        "capabilities" => words::prompt_part_capabilities().into(),
+        _ => name.to_owned(),
+    }
+}
+
+/// One prompt part as the panel shows it: `Goal · caller · 120 B`.
+pub fn prompt_part_line(part: &PromptPart) -> String {
+    format!(
+        "{} · {} · {}",
+        prompt_part_label(&part.name),
+        part.author,
+        prompt_bytes(part.bytes)
+    )
+}
+
+/// `120 B`, `4.0 KiB`, `1.2 MiB`.
+fn prompt_bytes(count: u64) -> String {
+    match count {
+        0..1_024 => format!("{count} B"),
+        1_024..1_048_576 => format!("{:.1} KiB", count as f64 / 1024.0),
+        _ => format!("{:.1} MiB", count as f64 / 1_048_576.0),
+    }
+}
+
 /// What the panel shows of one job: its record, its final reply and where its raw log is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobDetail {
@@ -882,6 +995,9 @@ pub struct JobDetail {
     /// The raw log (`<id>.log`), when it exists.
     pub log: Option<PathBuf>,
     pub report: Report,
+    /// The prompt provenance the job's record kept; `None` for a job recorded before
+    /// Memory 3.6 or a record without it.
+    pub prompt_parts: Option<Vec<PromptPart>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1207,6 +1323,7 @@ mod tests {
             reply_cut: false,
             log: None,
             report: Report::default(),
+            prompt_parts: None,
         }
     }
 
@@ -1546,6 +1663,47 @@ mod tests {
         tab.show_room(Path::new("/b"));
         assert!(tab.rows().is_none());
         assert!(tab.detail("a1").is_none());
+    }
+
+    #[test]
+    fn prompt_parts_map_to_labels_and_lines() {
+        for (name, label) in [
+            ("task", "Task"),
+            ("brief_goal", "Goal"),
+            ("brief_decided", "Decided"),
+            ("brief_limits", "Limits"),
+            ("brief_where", "Where"),
+            ("brief_done", "Done when"),
+            ("call_options", "Call options"),
+            ("worktree", "Worktree"),
+            ("saved_work", "Saved work"),
+            ("pending_work", "Pending work"),
+            ("previous_session", "Previous session"),
+            ("interruption", "Interruption"),
+            ("vault_pointers", "Vault pointers"),
+            ("vault_draft", "Vault draft"),
+            ("stored_facts", "Stored facts"),
+            ("automatic_gate", "Automatic gate"),
+            ("report", "Report"),
+            ("capabilities", "Capabilities"),
+        ] {
+            assert_eq!(prompt_part_label(name), label, "{name}");
+        }
+        assert_eq!(prompt_part_label("something_new"), "something_new");
+        let part = PromptPart {
+            name: "brief_goal".into(),
+            author: "caller".into(),
+            bytes: 120,
+        };
+        assert_eq!(prompt_part_line(&part), "Goal · caller · 120 B");
+        assert_eq!(
+            prompt_part_line(&PromptPart {
+                name: "task".into(),
+                author: "job".into(),
+                bytes: 5 * 1024,
+            }),
+            "Task · job · 5.0 KiB"
+        );
     }
 
     #[test]
