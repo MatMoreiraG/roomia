@@ -394,7 +394,7 @@ impl Vault {
     /// `item` is the gardened note the draft's title names now.
     fn applied_note(
         &self,
-        commits: &[(u64, String, String)],
+        commits: &[(u64, String, String, bool)],
         harvested: u64,
         title: &str,
         text: &str,
@@ -856,7 +856,7 @@ The queue holds finished jobs.
     fn a_replayed_ingest_applies_nothing_twice_and_keeps_its_record() -> Result<()> {
         let fx = Fixture::new();
         // A legacy type is filed under a summary slug, so its title never names it.
-        let legacy = NEW.replace("type: concept", "type: gotcha");
+        let legacy = NEW.replace("type: concept", "type: trap");
         let notes = [
             ("Landing order.md", NEW),
             ("Branch trap.md", legacy.as_str()),
