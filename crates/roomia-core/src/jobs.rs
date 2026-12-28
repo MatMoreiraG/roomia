@@ -912,6 +912,8 @@ struct JobVault {
     /// session note is filed with `report: off`, not parsed for one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     report_off: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    facts: Vec<crate::vault::explain_reply::JobFact>,
     /// Merge retries so far; the session note's attempt number is this plus one.
     #[serde(default, skip_serializing_if = "is_zero")]
     retries: u32,
@@ -3025,6 +3027,7 @@ impl Jobs {
             report_off: !report,
             metrics_logged: false,
             retries: 0,
+            facts: Vec::new(),
             landed: false,
         });
         self.save(&job)?;
@@ -3057,6 +3060,21 @@ impl Jobs {
             }
         }
         best
+    }
+
+    pub(crate) fn keep_job_facts(&self, id: &str, reply: &str, head: Option<&str>) -> Result<()> {
+        let (facts, warnings) = crate::vault::explain_reply::job_facts(reply, head);
+        if facts.is_empty() && warnings.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if let Some(run) = &mut job.vault {
+            run.facts = facts;
+            job.warnings.extend(warnings);
+            self.save(&job)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn record_vault_changes(
@@ -3286,6 +3304,23 @@ impl Jobs {
                 .iter()
                 .map(|change| change.path().to_owned())
                 .collect();
+            if landed.is_some() || job.status == Status::Done {
+                for fact in &run.facts {
+                    let actor = crate::vault::NoteActor::Agent {
+                        writer: &job.agent,
+                        job: &job.id,
+                    };
+                    let result = if paths.contains(&fact.file) {
+                        vault.file_job_fact(actor, fact)
+                    } else {
+                        Err(anyhow::anyhow!("file not tracked among this job's changes"))
+                    };
+                    if let Err(reason) = result {
+                        job.warnings
+                            .push(format!("Job fact {} refused: {reason}", fact.number));
+                    }
+                }
+            }
             if !paths.is_empty() {
                 match vault.after_landing(&Landing {
                     job: &job.id,
@@ -10192,6 +10227,7 @@ mod tests {
             report_off: false,
             metrics_logged: true,
             retries: 0,
+            facts: Vec::new(),
             landed: false,
         });
         jobs.save(&job)?;
@@ -10265,6 +10301,7 @@ mod tests {
             report_off: false,
             metrics_logged: true,
             retries: 0,
+            facts: Vec::new(),
             landed: false,
         });
         jobs.save(&job)?;
@@ -10385,6 +10422,7 @@ mod tests {
             report_off: false,
             metrics_logged: true,
             retries: 0,
+            facts: Vec::new(),
             landed: false,
         });
         jobs.save(&job)?;

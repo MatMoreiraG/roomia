@@ -614,6 +614,114 @@ fn checked_quote(vault: &Vault, prompt: &Prompt, quote: &Quote<'_>) -> Result<Ev
     Ok(found)
 }
 
+/// A report gives coordinates only. The sealed revision stays fixed through merge retries.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct JobFact {
+    pub number: usize,
+    pub text: String,
+    pub file: String,
+    pub first: usize,
+    pub last: usize,
+    pub revision: Option<String>,
+}
+
+/// Only the trailing section counts. Examples in a fenced answer are ordinary prose.
+pub(super) fn split_job_facts(reply: &str) -> (&str, &str) {
+    let mut end = reply.len();
+    let mut start = reply.len();
+    for line in reply.split_inclusive('\n').rev() {
+        end -= line.len();
+        let trimmed = line.trim();
+        if trimmed.starts_with("@@claim ") {
+            start = end;
+        } else if !(trimmed.is_empty()
+            || trimmed == "@@end"
+            || trimmed == "@@quote"
+            || trimmed.starts_with("@@quote "))
+        {
+            break;
+        }
+    }
+    reply.split_at(start)
+}
+
+pub(crate) fn job_facts(reply: &str, revision: Option<&str>) -> (Vec<JobFact>, Vec<String>) {
+    let mut facts = Vec::new();
+    let mut warnings = Vec::new();
+    let mut lines = split_job_facts(reply)
+        .1
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .peekable();
+    let mut number = 0;
+    while let Some(line) = lines.next() {
+        let Some(text) = line.strip_prefix("@@claim ") else {
+            continue;
+        };
+        number += 1;
+        if number > 5 {
+            warnings.push("Job facts after the first 5 refused".into());
+            break;
+        }
+        let text = text.trim();
+        let quote = lines.next_if(|line| line.starts_with("@@quote "));
+        let parse = || -> Result<JobFact> {
+            ensure!(
+                text.chars().count() <= 300,
+                "sentence exceeds 300 characters"
+            );
+            ensure!(
+                scan_secrets(text).is_empty(),
+                "sentence may contain a secret"
+            );
+            let (file, first, last) = quote
+                .and_then(|line| place(line["@@quote ".len()..].trim()))
+                .context("missing or invalid @@quote file first-last lines")?;
+            ensure!(scan_secrets(file).is_empty(), "path may contain a secret");
+            let file = super::index::normalize(file)
+                .filter(|s| !s.is_empty())
+                .context("path outside workspace")?;
+            ensure!(first > 0 && first <= last, "invalid line range");
+            Ok(JobFact {
+                number,
+                text: text.into(),
+                file,
+                first,
+                last,
+                revision: revision.map(str::to_owned),
+            })
+        };
+        match parse() {
+            Ok(fact) => facts.push(fact),
+            Err(reason) => warnings.push(format!("Job fact {number} refused: {reason}")),
+        }
+    }
+    (facts, warnings)
+}
+
+#[test]
+fn report_facts_are_independent_and_bounded() {
+    let example = "Arguments:\n```\n@@claim Example\n@@quote x 1-2\n```\nDone: documented.";
+    assert_eq!(split_job_facts(example), (example, ""));
+    let reply = format!(
+        "Done: yes\n@@claim Missing\n@@claim Valid\n@@quote src/a b.rs 2-4\n@@claim {}\n@@quote x 1-1\n@@claim Outside\n@@quote ../x 1-1\n@@claim Fifth\n@@quote x 1-1\n@@claim Sixth\n@@quote x 1-1",
+        "é".repeat(301)
+    );
+    let (facts, warnings) = job_facts(&reply, Some("commit"));
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[0].file, "src/a b.rs");
+    assert_eq!((facts[0].first, facts[0].last), (2, 4));
+    assert_eq!(facts[1].number, 5);
+    assert_eq!(warnings.len(), 4);
+    for (warning, reason) in warnings
+        .iter()
+        .zip(["missing", "300", "outside", "first 5"])
+    {
+        assert!(warning.contains(reason), "{warning}");
+    }
+}
+
 /// `PATH FIRST-LAST`, or `PATH LINE`.
 fn place(text: &str) -> Option<(&str, usize, usize)> {
     let (file, lines) = text.rsplit_once(' ')?;

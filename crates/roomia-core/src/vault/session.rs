@@ -17,7 +17,7 @@
 //! - **Continuation.** A text line right below a label line (no blank line between) belongs to
 //!   that label. A blank line is allowed between two labels.
 //! - **Where the report ends.** The report is the last run of label lines. A run ends at a
-//!   markdown heading, or at the first text line that follows a blank line. Chatter after a
+//!   trailing fact section, a markdown heading, or the first text line after a blank line. Chatter after a
 //!   blank line is therefore not part of the report; chatter glued to the last label line is.
 //! - **`## Report`.** A heading whose text is `Report` (any level, any case, optional `:`) just
 //!   before the run is dropped from the answer. Any heading ends a run.
@@ -179,7 +179,7 @@ struct Run<'a> {
 
 /// Reads the report out of a job's final reply (rules in the module docs).
 pub(crate) fn parse_report(reply: &str) -> Report {
-    let lines = classify(reply);
+    let lines = classify(super::explain_reply::split_job_facts(reply).0);
     let mut last: Option<Run<'_>> = None;
     let mut current: Option<Run<'_>> = None;
     let mut gap = false;
@@ -1351,6 +1351,10 @@ mod tests {
     fn declared_unfinished_reads_left_and_blocked_lines() {
         use super::declared_unfinished as unfinished;
         assert_eq!(unfinished("Done: all of it.\nLeft: nothing"), None);
+        assert_eq!(
+            unfinished("Done: fixed.\nLeft: docs\n@@claim Reject unfinished jobs.\n@@quote x 1-2"),
+            None
+        );
         assert_eq!(unfinished("Done: x.\nLeft: None."), None);
         assert_eq!(unfinished("Fixed the parser, tests pass."), None);
         // Ordinary leftovers do not make a job unfinished.
