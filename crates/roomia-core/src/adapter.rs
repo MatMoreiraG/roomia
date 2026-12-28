@@ -3682,14 +3682,15 @@ fn gate_commands_block(
     if cmds.is_empty() {
         return None;
     }
-    // `commands_only`: the fixed sentence lives in the role instructions (#384).
+    // `commands_only`: the fixed sentence lives in the role instructions (#384), which know
+    // the list by its short label.
     let mut block = if commands_only {
-        String::new()
+        "Merge queue checks:"
     } else {
         "Checks that run automatically when your work lands; the merge queue runs them, so do \
          not run them yourself:"
-            .to_owned()
-    };
+    }
+    .to_owned();
     let mut shown = 0;
     for cmd in &cmds {
         let line = if cmd.folder.as_os_str().is_empty() {
@@ -3697,11 +3698,7 @@ fn gate_commands_block(
         } else {
             format!("- `{}` (in {})", cmd.command, cmd.folder.display())
         };
-        let next = if block.is_empty() {
-            line.clone()
-        } else {
-            format!("{block}\n{line}")
-        };
+        let next = format!("{block}\n{line}");
         if crate::contract::prompt_tokens(&next) > GATE_TOKENS {
             break;
         }
@@ -3710,13 +3707,7 @@ fn gate_commands_block(
     }
     let rest = cmds.len() - shown;
     if rest > 0 {
-        let line = format!("- …and {rest} more in [tests]");
-        if block.is_empty() {
-            block = line;
-        } else {
-            block.push('\n');
-            block.push_str(&line);
-        }
+        block.push_str(&format!("\n- …and {rest} more in [tests]"));
     }
     Some(block)
 }
@@ -5346,8 +5337,16 @@ mod tests {
         room.write_board(
             "# Board\n\n## Now (today)\nCurrent work.\n### Detail\nMore.\n\n## Next\nLater.\n\n## Decisions\nAgreed.\n\n## Rules\nOther.\n",
         )?;
-        let default =
-            |notes| workspace_prompt(&room, "Do the task", PromptOptions::default(), notes, false);
+        let default = |notes| {
+            workspace_prompt(
+                &room,
+                "Do the task",
+                PromptOptions::default(),
+                notes,
+                false,
+                true,
+            )
+        };
         assert!(!default(None)?.contains("for project notes"));
         fs::write(dir.path().join("AGENTS.md"), "")?;
         assert!(default(None)?.contains("AGENTS.md for project notes"));
@@ -5379,6 +5378,7 @@ mod tests {
             },
             None,
             false,
+            true,
         )?;
         assert!(brief.contains("## Now (today)\nCurrent work.\n### Detail\nMore."));
         assert!(brief.contains("## Decisions\nAgreed."));
@@ -5395,6 +5395,7 @@ mod tests {
             },
             None,
             false,
+            true,
         )?;
         assert_eq!(none, "Do the task");
         Ok(())
@@ -5679,7 +5680,10 @@ mod tests {
             "{seen}"
         );
         assert!(!seen.contains("Checks that run automatically"), "{seen}");
-        assert!(seen.contains("- `cargo test --workspace`"), "{seen}");
+        assert!(
+            seen.contains("Merge queue checks:\n- `cargo test --workspace`"),
+            "{seen}"
+        );
         assert!(!seen.contains("Your final reply is your report"), "{seen}");
         assert!(!seen.contains(JOB_FACTS), "{seen}");
         assert!(!seen.contains("verification step requested"), "{seen}");
