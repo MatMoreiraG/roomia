@@ -458,6 +458,22 @@ impl RoomiaApp {
             .collect()
     }
 
+    /// `(folder, name)` of every room in the list, for Settings' "Room at start" chooser.
+    pub(super) fn known_room_folders(&self) -> Vec<(String, String)> {
+        self.shell
+            .entries()
+            .iter()
+            .map(|entry| {
+                let folder = entry.room.display().to_string();
+                let name = match &entry.project {
+                    Some(name) => words::room_and_folder(name, &folder),
+                    None => folder.clone(),
+                };
+                (folder, name)
+            })
+            .collect()
+    }
+
     /// Show a hidden room again after saving the change to settings.json.
     pub(super) fn show_hidden_room(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(path) = self.settings_path.clone() else {

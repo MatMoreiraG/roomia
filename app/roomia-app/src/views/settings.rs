@@ -12,10 +12,10 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, ElementId, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Task,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    deferred, div, prelude::*, px, size,
+    AnyElement, Bounds, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Task, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, deferred, div,
+    prelude::*, px, size,
 };
 use roomia_core::{
     profile::{
@@ -51,10 +51,11 @@ use crate::{
         settings_models::{self, ModelsUiState},
         settings_roles::{self, Outcome as SeniorOutcome, RoleSummary, SeniorWithoutSandbox, Step},
         settings_view::{
-            self, Change, DEFAULT_THEME_LABEL, MiscAction, MiscData, MiscRead, MiscRow, MiscSource,
-            MiscTab, PROFILE_MENU, Page, PendingEdit, PinMark, RoomAction, RoomPage, SAVE_AS,
-            SeniorPrompt, SettingsView, Status, SubTab, Tab, Value, marker, performance_value,
-            room_folder, room_row, room_value, run_senior, senior_gate, senior_stamp,
+            self, Change, DEFAULT_THEME_LABEL, Known, MiscAction, MiscData, MiscRead, MiscRow,
+            MiscSource, MiscTab, PROFILE_MENU, Page, PendingEdit, PinMark, RoomAction, RoomPage,
+            SAVE_AS, SeniorPrompt, SettingsView, Status, SubTab, Tab, Value, marker,
+            performance_value, room_folder, room_row, room_value, run_senior, senior_gate,
+            senior_stamp,
         },
         updates::{self, Curl, Outcome as UpdateOutcome},
     },
@@ -124,12 +125,6 @@ mod words {
     pub fn checking() -> &'static str {
         t("settings_window.checking", "Checking...")
     }
-    pub fn no_registered_accounts() -> &'static str {
-        t(
-            "settings_window.no_registered_accounts",
-            "No registered accounts.",
-        )
-    }
     pub fn no_trusted_workspaces() -> &'static str {
         t(
             "settings_window.no_trusted_workspaces",
@@ -138,9 +133,6 @@ mod words {
     }
     pub fn reading() -> &'static str {
         t("settings_window.reading", "Reading…")
-    }
-    pub fn copy() -> &'static str {
-        t("settings_window.copy", "Copy")
     }
     pub fn locked_roles(roles: &str) -> String {
         t("settings_window.locked_roles", "Locked roles: {roles}").replace("{roles}", roles)
@@ -311,12 +303,6 @@ mod words {
         t("settings_window.profile_value", "Profile {name}: {text}")
             .replace("{name}", name)
             .replace("{text}", text)
-    }
-    pub fn profile_leader_may_change() -> &'static str {
-        t(
-            "settings_window.profile_leader_may_change",
-            "The profile lets the leader change it.",
-        )
     }
     pub fn last_change(change: &str) -> String {
         t("settings_window.last_change", "Last change: {change}").replace("{change}", change)
@@ -531,6 +517,8 @@ pub struct SettingsWindow {
     /// The hidden rooms for Settings > Rooms, read from the main window outside a draw: the first
     /// draw happens inside the main window's own update, where reading it again panics.
     hidden_rooms: Vec<(String, String)>,
+    /// What the choosers offer, as last read.
+    known: Known,
 }
 
 impl SettingsWindow {
@@ -556,12 +544,13 @@ impl SettingsWindow {
         let main_rooms = start.main.upgrade().map(|main| {
             cx.observe(&main, |settings, main, cx| {
                 settings.hidden_rooms = main.read(cx).hidden_room_labels();
+                settings.known.rooms = main.read(cx).known_room_folders();
                 if settings.view.sub == SubTab::AppAndRooms {
                     cx.notify();
                 }
             })
         });
-        Self {
+        let window = Self {
             view: SettingsView::new(),
             main: start.main,
             theme: start.theme,
@@ -602,7 +591,34 @@ impl SettingsWindow {
             _tasks: tasks,
             _main_rooms: main_rooms,
             hidden_rooms: Vec::new(),
-        }
+            known: Known::default(),
+        };
+        window.read_known(cx);
+        window
+    }
+
+    /// Reads what the choosers offer, off the UI thread.
+    fn read_known(&self, cx: &mut Context<Self>) {
+        let selected = self.room.clone();
+        let settings = (*self.settings).clone();
+        cx.spawn(async move |this, cx| {
+            let wanted = selected.clone();
+            let known = cx
+                .background_executor()
+                .spawn(async move {
+                    let room = selected.as_deref().map(room_folder);
+                    Known::read(room.as_deref(), &settings)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.room == wanted {
+                    let rooms = std::mem::take(&mut app.known.rooms);
+                    app.known = Known { rooms, ..known };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Reads the hidden rooms once the window exists, after the update that opened it ends.
@@ -611,6 +627,7 @@ impl SettingsWindow {
             this.update(cx, |settings, cx| {
                 if let Some(main) = settings.main.upgrade() {
                     settings.hidden_rooms = main.read(cx).hidden_room_labels();
+                    settings.known.rooms = main.read(cx).known_room_folders();
                     cx.notify();
                 }
             })
@@ -759,7 +776,7 @@ impl SettingsWindow {
     fn misc_source(&self) -> MiscSource {
         let room = match self.misc_tab {
             MiscTab::Budgets | MiscTab::Routing => self.room.clone(),
-            MiscTab::Accounts | MiscTab::Names | MiscTab::Trust | MiscTab::Debug => None,
+            MiscTab::Names | MiscTab::Trust | MiscTab::Debug => None,
         };
         MiscSource {
             tab: self.misc_tab,
@@ -843,6 +860,7 @@ impl SettingsWindow {
         let misc = self.misc_source();
         self.room = room;
         self.room_page = None;
+        self.read_known(cx);
         if self.view.page == Page::Room {
             self.view.editing = None;
             self.view.status = None;
@@ -1358,6 +1376,9 @@ impl SettingsWindow {
         if let Some(misc) = sub.misc_tab() {
             self.misc_tab = misc;
         }
+        if matches!(page, Page::General | Page::Room) && old_page != page {
+            self.read_known(cx);
+        }
         if page == Page::Room {
             self.read_room_page(false, cx);
         } else if page == Page::Models && (old_page != page || self.models_ui.catalogs.is_none()) {
@@ -1368,6 +1389,17 @@ impl SettingsWindow {
             self.read_misc(false, cx);
         }
         cx.notify();
+    }
+
+    /// The open tab's sub-tabs as the strip lists them.
+    fn shown_subs(&self) -> impl Iterator<Item = SubTab> {
+        let debug = settings_view::debug_option_set(self.appearance_file.as_ref());
+        self.view
+            .tab
+            .subs()
+            .iter()
+            .copied()
+            .filter(move |sub| *sub != SubTab::Diagnostics || debug)
     }
 
     /// The window's content: the tabs and a close button over the open sub-tab.
@@ -1433,7 +1465,7 @@ impl SettingsWindow {
                 .bg(hsla(theme.backdrop(c.bar)))
                 .border_b_1()
                 .border_color(hsla(c.line_soft))
-                .children(self.view.tab.subs().iter().copied().map(|sub| {
+                .children(self.shown_subs().map(|sub| {
                     let active = sub == self.view.sub;
                     div()
                         .id(SharedString::from(format!("settings-sub-{:?}", sub)))
@@ -1458,11 +1490,10 @@ impl SettingsWindow {
             | SubTab::NotificationsAndTerminal
             | SubTab::AdvancedAppSettings => self.file_page(self.view.sub, cx),
             SubTab::Models => self.models_page(cx),
-            SubTab::ThemeSelection | SubTab::SelectedTheme => self.file_page(self.view.sub, cx),
-            SubTab::GraphicsCard | SubTab::Hardware => self.performance_page(self.view.sub, cx),
+            SubTab::Theme => self.file_page(self.view.sub, cx),
+            SubTab::Hardware => self.performance_page(self.view.sub, cx),
             SubTab::ThisRoom | SubTab::ProfileFile => self.room_page_view(self.view.sub, cx),
             SubTab::AgentRouting
-            | SubTab::Accounts
             | SubTab::DisplayNames
             | SubTab::Budgets
             | SubTab::TrustedFolders
@@ -1694,11 +1725,7 @@ impl SettingsWindow {
             }
             Some(Ok(MiscData::Entries(entries))) => {
                 if entries.is_empty() {
-                    list = list.child(if self.misc_tab == MiscTab::Accounts {
-                        words::no_registered_accounts()
-                    } else {
-                        words::no_trusted_workspaces()
-                    });
+                    list = list.child(words::no_trusted_workspaces());
                 }
                 for (label, detail) in entries {
                     list = list.child(
@@ -1761,7 +1788,6 @@ impl SettingsWindow {
             _ => None,
         };
         let command = match self.misc_tab {
-            MiscTab::Accounts => Some("roomia account"),
             MiscTab::Names => Some("roomia account rename <id> <name>"),
             MiscTab::Trust => Some("roomia trust"),
             _ => None,
@@ -1783,17 +1809,7 @@ impl SettingsWindow {
                         .gap(px(s.pad_small))
                         .px(px(s.pad + s.small))
                         .pt(px(s.pad_small))
-                        .child(div().font(self.fonts.mono.clone()).child(command))
-                        .when(self.misc_tab == MiscTab::Accounts, |el| {
-                            el.child(
-                                button(theme, "copy-account-command", words::copy(), false)
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            command.to_owned(),
-                                        ))
-                                    }),
-                            )
-                        }),
+                        .child(div().font(self.fonts.mono.clone()).child(command)),
                 )
             })
             .child(list)
@@ -2390,8 +2406,6 @@ impl SettingsWindow {
         .into_iter()
         .enumerate()
         .filter(|(_, row)| match sub {
-            SubTab::ThemeSelection => row.key == THEME_FILE_KEY,
-            SubTab::SelectedTheme => row.key != THEME_FILE_KEY,
             // The settings.json rows split by key prefix (`settings_key_sub_tab`), so a split
             // keeps every row's id.
             SubTab::AppAndRooms
@@ -2457,9 +2471,6 @@ impl SettingsWindow {
             .into_iter()
             .enumerate()
         {
-            if (row.key == settings_view::GPU_KEY) != (sub == SubTab::GraphicsCard) {
-                continue;
-            }
             if row.key.starts_with("custom.") && !custom_header_shown {
                 custom_header_shown = true;
                 list = list.child(self.settings_section_header(words::custom_overrides()));
@@ -2472,7 +2483,7 @@ impl SettingsWindow {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        if !status.is_empty() && sub == SubTab::Hardware {
+        if !status.is_empty() {
             list = list.child(
                 div()
                     .text_size(px(s.text_small))
@@ -2622,9 +2633,7 @@ impl SettingsWindow {
                             .child(shown),
                     )
                     .when(
-                        exists
-                            && !(page == Page::Misc
-                                && matches!(self.misc_tab, MiscTab::Accounts | MiscTab::Trust)),
+                        exists && !(page == Page::Misc && self.misc_tab == MiscTab::Trust),
                         |el| {
                             el.child(
                                 button(
@@ -3095,9 +3104,7 @@ impl SettingsWindow {
     fn room_rows(&self, page: &RoomPage, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.theme.sizes;
         let rows: Vec<AnyElement> = page
-            .rows
-            .iter()
-            .enumerate()
+            .shown_rows()
             .map(|(index, row)| self.room_setting_row(page, index, row, cx))
             .collect();
         div()
@@ -3111,7 +3118,7 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// One room setting: its label with `(custom)` or `(leader)` after it, a hover with the
+    /// One room setting: its label with `(custom)` after it, a hover with the
     /// profile's value and the last logged change, a Reset when it differs from the profile, and
     /// its control.
     fn room_setting_row(
@@ -3128,10 +3135,9 @@ impl SettingsWindow {
         let shown = room_value(setting.value.as_ref());
         let differs = marker(setting).is_some();
         let tag = marker(setting).map(|text| {
-            let color = if setting.custom { c.warn } else { c.accent_2 };
             div()
                 .text_size(px(s.text_small))
-                .text_color(hsla(color))
+                .text_color(hsla(c.warn))
                 .child(text)
         });
         let (label, help, restart) = match row {
@@ -3146,9 +3152,6 @@ impl SettingsWindow {
                 text => words::profile_value(name, &text),
             },
         };
-        if setting.leader_may_change {
-            hover = format!("{hover}\n{}", words::profile_leader_may_change());
-        }
         if let Some(change) = page.last_change.get(&setting.key) {
             hover = format!("{hover}\n{}", words::last_change(change));
         }
@@ -3195,11 +3198,24 @@ impl SettingsWindow {
         // The typed controls: a row whose kind has one is drawn by it. Budget cap and ask are
         // saved as a pair, so they keep the text field.
         let paired = matches!(target, ControlKey::Misc(..)) && self.misc_tab == MiscTab::Budgets;
+        if let ControlKey::Fixed(page, name) = &target
+            && let Some(choices) = self.chooser_choices(*page, name)
+        {
+            return self.dropdown_row(&target, row, value, choices, cx);
+        }
         if !paired {
             match settings_view::row_control(&row) {
                 Control::Switch => return self.switch_row(&target, value, cx),
                 Control::DropdownOther | Control::Dropdown => {
-                    return self.dropdown_row(&target, row, value, cx);
+                    let mut choices = settings_view::row_choices(&row);
+                    if row.kind == RowKind::ThemeFile {
+                        choices.extend(
+                            self.theme_files
+                                .iter()
+                                .map(|name| Choice::new(name, theme::file_label(name), true)),
+                        );
+                    }
+                    return self.dropdown_row(&target, row, value, choices, cx);
                 }
                 Control::Checkboxes => return self.checkbox_row(&target, row, value, cx),
                 Control::OrderedList => return self.ordered_row(&target, row, value, cx),
@@ -3389,25 +3405,32 @@ impl SettingsWindow {
         .into_any_element()
     }
 
-    /// A fixed-choice row (and the theme file): the dropdown with an Other entry. Other's text is
-    /// the row's plain text field, so it types and saves exactly like one.
+    /// The choices roomia knows for a text setting, when it has a chooser.
+    fn chooser_choices(&self, page: Page, key: &str) -> Option<Vec<Choice>> {
+        let agent = settings_view::model_agent_key(key)
+            .map(|agent| self.control_value(&ControlKey::Fixed(page, agent)))
+            .unwrap_or_default();
+        let app_leader = if page == Page::Room {
+            self.settings.posture.leader.as_str()
+        } else {
+            ""
+        };
+        settings_view::chooser(&self.known, key, &agent, app_leader)
+    }
+
+    /// A row with choices (fixed words, the theme file, or what roomia knows): the dropdown with
+    /// an Other entry. Other's text types and saves like the row's plain text field.
     fn dropdown_row(
         &self,
         target: &ControlKey,
         row: Row,
         value: &str,
+        choices: Vec<Choice>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme.clone();
         let key = target.key().to_owned();
-        let mut choices = settings_view::row_choices(&row);
-        if row.kind == RowKind::ThemeFile {
-            choices.extend(
-                self.theme_files
-                    .iter()
-                    .map(|name| Choice::new(name, theme::file_label(name), true)),
-            );
-        }
+        let choices = settings_view::with_unset(&row, value, choices);
         let mut state = DropdownOtherState::new(value, &choices);
         let editing = self
             .view
@@ -3424,6 +3447,7 @@ impl SettingsWindow {
         let open = self.dropdown.open() == Some(target.card());
         let card = target.card();
         let entity = cx.entity().downgrade();
+        let typed_target = target.clone();
         let target = target.clone();
         let saved = value.to_owned();
         let event_key = key.clone();
@@ -3471,7 +3495,15 @@ impl SettingsWindow {
                 }
             }
         };
-        settings_controls::dropdown_other(&theme, &key, &state, open, editing, on_event)
+        let dropdown =
+            settings_controls::dropdown_other(&theme, &key, &state, open, editing, on_event);
+        div()
+            .id(SharedString::from(format!("dropdown-{key}")))
+            .when(editing, |el| el.track_focus(&self.settings_input_focus))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                this.settings_input_key(&typed_target, row, event, cx)
+            }))
+            .child(dropdown)
             .into_any_element()
     }
 
@@ -3830,11 +3862,11 @@ impl SettingsWindow {
     }
 
     fn save_control(&mut self, target: &ControlKey, value: Value, cx: &mut Context<Self>) {
+        // An empty text is the default: the key goes. The Room page's change does that itself.
+        let empty = matches!(&value, Value::Text(text) if text.is_empty());
         match target {
             ControlKey::Fixed(page, key) => {
-                let change = if *key == THEME_FILE_KEY
-                    && matches!(&value, Value::Text(name) if name.is_empty())
-                {
+                let change = if empty && *page != Page::Room {
                     Change::Reset
                 } else {
                     Change::Set(value)
@@ -3844,7 +3876,7 @@ impl SettingsWindow {
             ControlKey::Misc(key, _) => self.run_misc_action(
                 MiscAction {
                     key: key.clone(),
-                    value: Some(value.to_toml_value()),
+                    value: (!empty).then(|| value.to_toml_value()),
                 },
                 false,
                 cx,
