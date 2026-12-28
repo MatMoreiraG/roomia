@@ -185,10 +185,70 @@ pub fn set(room: &Room, setting: &str, value: &str, reason: &str, by: &str) -> R
 const BY_CLI: &str = "user (cli)";
 
 /// `roomia room get KEY`: the room's value of one setting. A room.toml setting shows the value in
-/// effect; a routing setting shows what routing.toml holds.
-pub fn room_get(room: &Room, key: &str) -> Result<()> {
-    println!("{}", room_value(room, key)?);
+/// effect; a routing setting shows what routing.toml holds. Without KEY, every setting.
+pub fn room_get(room: &Room, key: Option<&str>) -> Result<()> {
+    match key {
+        Some(key) => println!("{}", room_value(room, key)?),
+        None => {
+            for (key, value) in room_values(room)? {
+                println!("{key} = {value}");
+            }
+        }
+    }
     Ok(())
+}
+
+/// Every room.toml setting, then every key routing.toml holds, as [`room_value`] shows them.
+fn room_values(room: &Room) -> Result<Vec<(String, String)>> {
+    let profile = leader::room_profile_of(room.path()).ok().flatten();
+    let mut values: Vec<(String, String)> =
+        fields::for_room(room.path(), profile.as_ref(), account_dir)?
+            .into_iter()
+            .map(|row| {
+                let value = shown_value(room, &row.key, row.value);
+                (row.key, value)
+            })
+            .collect();
+    if !values.iter().any(|(key, _)| key == "vault.wiki") {
+        values.push((
+            "vault.wiki".to_owned(),
+            shown_value(room, "vault.wiki", None),
+        ));
+    }
+    let mut tables = vec![("routing".to_owned(), routing_table(room)?)];
+    while let Some((prefix, table)) = tables.pop() {
+        for (name, value) in table {
+            let key = format!("{prefix}.{name}");
+            match value {
+                toml::Value::Table(table) => tables.push((key, table)),
+                value => {
+                    let value = shown_value(room, &key, Some(value));
+                    values.push((key, value));
+                }
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn routing_table(room: &Room) -> Result<toml::Table> {
+    let text = Seen::read(room.path())?.routing_text().to_owned();
+    let mut document: toml_edit::DocumentMut = text.parse().context("reading routing.toml")?;
+    roles::canonicalize_routing(document.as_table_mut());
+    toml::from_str(&document.to_string()).context("reading routing.toml")
+}
+
+fn shown_value(room: &Room, key: &str, value: Option<toml::Value>) -> String {
+    match value {
+        Some(toml::Value::String(text)) => text,
+        Some(value) => value.to_string(),
+        // The one wiki switch outside the field list; unset means on.
+        None if key == "vault.wiki" => Vault::at(room.path(), &room.workspace()).wiki().to_string(),
+        None => match fields::room_field(key) {
+            Some(field) => format!("(not set; default: {})", field.default.listing_text()),
+            None => "(not set)".to_owned(),
+        },
+    }
 }
 
 fn room_value(room: &Room, key: &str) -> Result<String> {
@@ -202,11 +262,7 @@ fn room_value(room: &Room, key: &str) -> Result<String> {
         "{key:?} is not a setting: name one such as room.chairs, vault.wiki or routing.claude.weight"
     );
     let value = if routing {
-        let text = Seen::read(room.path())?.routing_text().to_owned();
-        let mut document: toml_edit::DocumentMut = text.parse().context("reading routing.toml")?;
-        roles::canonicalize_routing(document.as_table_mut());
-        let table: toml::Table =
-            toml::from_str(&document.to_string()).context("reading routing.toml")?;
+        let table = routing_table(room)?;
         let mut value = table.get(parts[1]);
         for part in &parts[2..] {
             value = value.and_then(|value| value.get(part));
@@ -219,16 +275,7 @@ fn room_value(room: &Room, key: &str) -> Result<String> {
             .find(|row| row.key == key.as_ref())
             .and_then(|row| row.value)
     };
-    Ok(match value {
-        Some(toml::Value::String(text)) => text,
-        Some(value) => value.to_string(),
-        // The one wiki switch outside the field list; unset means on.
-        None if key == "vault.wiki" => Vault::at(room.path(), &room.workspace()).wiki().to_string(),
-        None => match fields::room_field(&key) {
-            Some(field) => format!("(not set; default: {})", field.default.listing_text()),
-            None => "(not set)".to_owned(),
-        },
-    })
+    Ok(shown_value(room, &key, value))
 }
 
 /// `text` as the value of `key`: TOML, a bare word being a string. A setting that holds text

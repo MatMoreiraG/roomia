@@ -224,6 +224,14 @@ pub fn notice(room: &Room) -> String {
     )
 }
 
+/// [`notice`] worded to the user, for their own terminal.
+pub fn user_notice(room: &Room) -> String {
+    format!(
+        "untrusted: to trust this folder, run `roomia trust {}`",
+        shell_quote(&room.workspace().to_string_lossy())
+    )
+}
+
 pub(crate) fn shell_quote(text: &str) -> String {
     if !text.is_empty()
         && text

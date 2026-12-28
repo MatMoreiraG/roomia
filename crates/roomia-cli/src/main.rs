@@ -805,8 +805,9 @@ enum HardwareAction {
 
 #[derive(Subcommand)]
 enum RoomSettingAction {
-    /// Print one setting, such as room.chairs, vault.wiki or routing.claude.weight.
-    Get { key: String },
+    /// Print one setting, such as room.chairs, vault.wiki or routing.claude.weight; without KEY,
+    /// every setting with its value.
+    Get { key: Option<String> },
     /// Change one setting. Only from your own terminal. Logged.
     Set {
         key: String,
@@ -2404,8 +2405,26 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
     }))
 }
 
+/// What a bare `roomia` prints in place of every command.
+const START_HERE: &str = "\
+Run AI agents in a shared room
+
+Start here:
+  roomia setup               answer the install questions
+  roomia init                create a room in this project
+  roomia lead ACCOUNT        open a leader session (claude, codex, ...)
+  roomia call AGENT [TASK]   delegate a task to an agent
+  roomia status              show the room
+
+`roomia --help` lists every command.
+";
+
 fn parse_cli() -> Cli {
     let args: Vec<_> = env::args_os().collect();
+    if args.len() == 1 {
+        eprint!("{START_HERE}");
+        std::process::exit(2);
+    }
     let mut command = args.iter().skip(1);
     let first = loop {
         match command.next().and_then(|arg| arg.to_str()) {
@@ -2991,6 +3010,10 @@ fn run(
 }
 
 fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        room_path.join("sessions.json").is_file(),
+        "there is no room here: run `roomia init` to create one"
+    );
     let room = Room::open(room_path)?;
     let view = RoomView::build(
         &room,
@@ -3060,7 +3083,9 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
         for agent in roomia_core::pin::pinned_agents(&room) {
             println!("{agent}: reserved for this room.");
         }
-        if let Ok(queue) = &view.merge_queue {
+        if let Ok(queue) = &view.merge_queue
+            && queue.job_records > 0
+        {
             let share = queue
                 .landed_outside_share
                 .map_or("n/a".to_owned(), |share| format!("{share:.1}%"));
@@ -3617,10 +3642,20 @@ fn init_command(
             }
         }
         if !trust::is_trusted(&room)? {
-            eprintln!("{}", trust::notice(&room));
+            eprintln!("{}", cli_trust_notice(&room));
         }
     }
     Ok(())
+}
+
+/// The untrusted notice, worded to whoever reads it: the user in their own terminal, else the
+/// agent that has to ask them.
+fn cli_trust_notice(room: &Room) -> String {
+    if reviewer() == Reviewer::User {
+        trust::user_notice(room)
+    } else {
+        trust::notice(room)
+    }
 }
 
 fn account_command(action: AccountAction, room_path: &Path) -> Result<()> {
@@ -4461,7 +4496,9 @@ fn profile_command(action: ProfileAction, cwd: &Path, room_path: &Path) -> Resul
 
 fn room_setting_command(action: RoomSettingAction, room_path: &Path) -> Result<()> {
     match action {
-        RoomSettingAction::Get { key } => profiles::room_get(&Room::open(room_path)?, &key),
+        RoomSettingAction::Get { key } => {
+            profiles::room_get(&Room::open(room_path)?, key.as_deref())
+        }
         RoomSettingAction::Set { key, value } => {
             user_command()?;
             profiles::room_set(&Room::open(room_path)?, &key, &value)
@@ -4624,9 +4661,10 @@ fn call_command(
     let workspace = room.workspace();
     let access = roomia_core::access::JobAccess::declare(workspace.as_path(), edit, moved, read)?;
     let permissions = agent_roles(&room)?;
-    if let Some(notice) = permissions["trust_notice"].as_str() {
+    if permissions["trust_notice"].is_string() {
         eprintln!(
-            "{notice}; ignored settings: {}",
+            "{}; ignored settings: {}",
+            cli_trust_notice(&room),
             permissions["ignored_settings"]
         );
     }

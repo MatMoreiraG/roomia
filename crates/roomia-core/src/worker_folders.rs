@@ -561,7 +561,7 @@ pub fn for_call(
             let dir = login_dir(&account)?;
             match agent.login_state_in(&dir, &workspace, check) {
                 LoginState::LoggedIn => Ok(roomia_platform::fs::canonicalize(&dir)?),
-                LoginState::LoggedOut => Err(not_signed_in(&account, &folder.name)),
+                LoginState::LoggedOut => Err(not_signed_in(&account)),
                 LoginState::Unknown => bail!(unchecked(&account, adapter)),
             }
         }
@@ -588,12 +588,8 @@ pub fn for_call(
     Ok(worker)
 }
 
-fn not_signed_in(account: &str, folder: &str) -> String {
-    format!(
-        "The worker login of {account} is not signed in, so the call uses the account's own \
-         folder and settings, and only the instructions of worker folder {folder}. To change that, \
-         run `roomia worker login {account}` once in a terminal."
-    )
+fn not_signed_in(account: &str) -> String {
+    format!("Optional: {account} has no worker login (`roomia worker login {account}`).")
 }
 
 /// Says that the user's own instructions may load in a call without a worker login, or `None` when
@@ -1572,7 +1568,7 @@ mod tests {
     #[test]
     fn a_call_records_only_what_it_used() {
         assert_eq!(WorkerCall::default().record(), None);
-        let note = not_signed_in("claude2", "junior");
+        let note = not_signed_in("claude2");
         assert!(note.contains("`roomia worker login claude2`"), "{note}");
         // Without the worker login only the instructions of the folder were used.
         let call = WorkerCall {
