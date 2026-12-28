@@ -84,9 +84,6 @@ mod words {
         .replace("{total}", &total.to_string())
         .replace("{busy}", &busy.to_string())
     }
-    pub fn chairs_in_gate(count: usize) -> String {
-        t("center.chairs_in_gate", ", {count} in gate").replace("{count}", &count.to_string())
-    }
     pub fn chairs_waiting_review(count: usize) -> String {
         t(
             "center.chairs_waiting_review",
@@ -96,14 +93,6 @@ mod words {
     }
     pub fn chairs_testing(count: usize) -> String {
         t("center.chairs_testing", "{count} testing").replace("{count}", &count.to_string())
-    }
-    pub fn gate_testing(job_id: &str, minutes: i64) -> String {
-        t("center.gate_testing", "gate: {job_id} testing {minutes}m")
-            .replace("{job_id}", job_id)
-            .replace("{minutes}", &minutes.to_string())
-    }
-    pub fn gate_blocked(job_id: &str) -> String {
-        t("center.gate_blocked", "blocked: {job_id}").replace("{job_id}", job_id)
     }
     pub fn drop_open_room() -> &'static str {
         t("center.drop_open_room", "Open room")
@@ -457,20 +446,16 @@ fn pane_close_warning(busy: usize) -> Option<String> {
     Some(words::end_session_warning(&chairs))
 }
 
-/// The Chairs card title. Every held chair counts as working, and those in the check gate are
-/// named: `sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)`.
+/// The Chairs card title. Every held chair counts as working, and those waiting for review or
+/// testing are named: `sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)`.
 fn chairs_meta(
     name: &str,
     chairs_total: usize,
     chairs_busy: usize,
     testing: usize,
     review: usize,
-    gate: usize,
 ) -> String {
-    let mut meta = words::chairs_meta(name, chairs_total, chairs_busy);
-    if gate > 0 {
-        meta.push_str(&words::chairs_in_gate(gate));
-    }
+    let meta = words::chairs_meta(name, chairs_total, chairs_busy);
     let mut phases = Vec::new();
     if review > 0 {
         phases.push(words::chairs_waiting_review(review));
@@ -496,28 +481,6 @@ struct BusyChair {
     job_id: String,
     number: usize,
     agent: String,
-}
-
-/// A chair-less row of the Chairs card; the job id stays so the row can open the job's chat.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum GateRow {
-    Testing { job_id: String, minutes: i64 },
-    Blocked { job_id: String },
-}
-
-impl GateRow {
-    fn job_id(&self) -> &str {
-        match self {
-            Self::Testing { job_id, .. } | Self::Blocked { job_id } => job_id,
-        }
-    }
-
-    fn text(&self) -> String {
-        match self {
-            Self::Testing { job_id, minutes } => words::gate_testing(job_id, *minutes),
-            Self::Blocked { job_id } => words::gate_blocked(job_id),
-        }
-    }
 }
 
 impl Center {
@@ -2880,7 +2843,6 @@ impl RoomiaApp {
                     details.chairs_busy,
                     testing,
                     review,
-                    details.gate_jobs().count(),
                 );
                 if details.unread > 0 {
                     meta.push_str(&words::unread_suffix(details.unread));
@@ -2895,17 +2857,7 @@ impl RoomiaApp {
                     .busy_elsewhere
                     .iter()
                     .filter(|chair| chair.room != details.room);
-                let gate_rows: Vec<GateRow> = details
-                    .gate_jobs()
-                    .map(|job| GateRow::Testing {
-                        job_id: job.id.clone(),
-                        minutes: job.elapsed_seconds.max(0) / 60,
-                    })
-                    .chain(details.blocked_merges().map(|entry| GateRow::Blocked {
-                        job_id: entry.id.clone(),
-                    }))
-                    .collect();
-                let tile_count = details.chairs.len() + foreign.clone().count() + gate_rows.len();
+                let tile_count = details.chairs.len() + foreign.clone().count();
                 let body = if tile_count == 0 {
                     self.chairs_note(words::no_chairs_configured())
                 } else {
@@ -2938,10 +2890,7 @@ impl RoomiaApp {
                                 .children(
                                     foreign
                                         .map(|chair| tile().child(self.foreign_chair(chair, cx))),
-                                )
-                                .children(gate_rows.into_iter().map(|row| {
-                                    tile().child(self.gate_row(&details.room, row, cx))
-                                })),
+                                ),
                         )
                         .into_any_element()
                 };
@@ -2999,41 +2948,6 @@ impl RoomiaApp {
         // `body_height` is the most it grows before the body scrolls.
         .flex_none()
         .max_h(px(s.card_height_with_body(body_height)))
-    }
-
-    /// A chair-less row: a job in the check gate, or a merge blocked until a retry.
-    fn gate_row(&self, room: &Path, row: GateRow, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = &self.theme;
-        let s = &theme.sizes;
-        let label = row.text();
-        let messages = self.chat_recent(room, row.job_id(), chat_preview::HOVER_MESSAGES);
-        let (room, job_id) = (room.to_owned(), row.job_id().to_owned());
-        let origin = self.shown_tab();
-        div()
-            .id(SharedString::from(format!("gate-row-{job_id}")))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_chat(room.clone(), job_id.clone(), origin, cx);
-            }))
-            .h(px(s.free_chair_height()))
-            .px(px(s.pad_small))
-            .rounded(px(theme.radii.chair))
-            .border_1()
-            .border_color(hsla(theme.colors.line))
-            .bg(hsla(theme.colors.raised))
-            .line_height(px(s.chair_line_height()))
-            .text_size(px(s.text_label))
-            .text_color(hsla(theme.colors.muted))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .tooltip(chat_preview::balloon(
-                label.clone(),
-                messages,
-                theme.clone(),
-                self.fonts.ui.clone(),
-            ))
-            .child(label)
     }
 
     fn foreign_chair(&self, chair: &BusyChair, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3626,21 +3540,21 @@ mod pane_tests {
 
     #[test]
     fn chairs_title_names_how_many_chairs_are_testing() {
-        // Without a gate job the text is what it always was.
+        // Without a testing or review chair the title has no suffix.
         assert_eq!(
-            chairs_meta("sala", 4, 0, 0, 0, 0),
+            chairs_meta("sala", 4, 0, 0, 0),
             "sala · 4 chairs · 0 working"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 0, 0, 0),
+            chairs_meta("sala", 4, 2, 0, 0),
             "sala · 4 chairs · 2 working"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 1, 0, 0),
+            chairs_meta("sala", 4, 2, 1, 0),
             "sala · 4 chairs · 2 working (1 testing)"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 1, 1, 0),
+            chairs_meta("sala", 4, 2, 1, 1),
             "sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)"
         );
     }

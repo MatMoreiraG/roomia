@@ -839,26 +839,6 @@ fn row_blocks(row: &QuotaRow, named: bool) -> Vec<QuotaBlock> {
 }
 
 impl RoomDetails {
-    /// Jobs the check gate tests that hold no chair: chair-less rows of the Chairs card.
-    pub fn gate_jobs(&self) -> impl Iterator<Item = &JobLine> {
-        self.jobs.iter().filter(|job| {
-            job.state == JobState::Merging
-                && !job.holds_chair()
-                && job
-                    .phase
-                    .as_deref()
-                    .is_some_and(|phase| phase.starts_with("testing"))
-        })
-    }
-
-    /// This room's merges parked until a retry: blocked, holding no chair.
-    pub fn blocked_merges(&self) -> impl Iterator<Item = &super::merge::MergeEntry> {
-        self.merge
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.state, super::merge::QueueState::Parked(_)))
-    }
-
     pub fn from_view(view: &RoomView, now: DateTime<Utc>) -> Self {
         let profile = view.profile.as_ref().map(|profile| match profile {
             Ok(profile) => profile.label.clone(),
@@ -1389,7 +1369,6 @@ mod tests {
         let shown = room.chairs[0].job.as_ref().unwrap();
         assert!(shown.testing());
         assert_eq!(shown.state_text(), "testing");
-        assert_eq!(room.gate_jobs().count(), 0);
         // Once the user frees the chair, it shows free and no longer counts as busy.
         let mut freed = blocked;
         freed.chair_freed = true;
