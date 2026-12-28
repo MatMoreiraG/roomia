@@ -289,7 +289,7 @@ Delegated calls run inside [roomwrap](https://github.com/MatMoreiraG/roomwrap), 
    sh packaging/macos/install.sh
    ```
 
-   It builds and installs `roomia` and `roomwrap` into cargo's bin folder (usually `~/.cargo/bin`). roomia looks for `roomwrap` next to its own executable, then in the system's program folders (such as `/opt/homebrew/bin` and `/usr/local/bin`), never on `PATH`. If you move `roomia`, move `roomwrap` with it. roomwrap is built from a fixed commit; `ROOMWRAP_REV` takes another full commit hash.
+   It builds and installs `roomia`, `roomia-plugin-host`, the desktop app `roomia-app` and `roomwrap` into cargo's bin folder (usually `~/.cargo/bin`), and adds `~/Applications/roomia.app`, which starts that `roomia-app` from Finder, Launchpad or Spotlight. `--skip-app` leaves the app and `roomia.app` out; the app takes the longest to build. Running the script again upgrades all of them and replaces `roomia.app`, but never a `roomia.app` it did not make. The app on macOS is early and has not been tried on a real Mac yet. roomia looks for `roomwrap` next to its own executable, then in the system's program folders (such as `/opt/homebrew/bin` and `/usr/local/bin`), never on `PATH`. If you move `roomia`, move `roomwrap` with it. roomwrap is built from a fixed commit; `ROOMWRAP_REV` takes another full commit hash.
 
 3. Check that it works:
 

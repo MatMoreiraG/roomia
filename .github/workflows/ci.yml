@@ -255,3 +255,71 @@ jobs:
           for r in "$WINDOWS" "$MACOS"; do
             case "$r" in success | skipped) ;; *) exit 1 ;; esac
           done
+
+  # Runs the macOS installer from a clean folder, as a user would, then again as an upgrade over
+  # a changed roomia.app: roomia, the plugin host and the app from this checkout, roomwrap from
+  # its public repository with no GitHub login. Not a required check; on a pull request it runs
+  # only when the installer or this workflow changed.
+  macos-install:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Decide
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          run=true
+          if [ "$EVENT" = pull_request ] &&
+            ! git diff --name-only "$BASE" HEAD | grep -qE '^(packaging/macos/|\.github/workflows/ci\.yml$)'; then
+            run=false
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.decide.outputs.run == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.decide.outputs.run == 'true'
+        with:
+          key: macos-install
+          workspaces: |
+            . -> target-install
+            app -> target-install
+      - name: Install twice and check what it left
+        if: steps.decide.outputs.run == 'true'
+        run: |
+          set -eu
+          root=$RUNNER_TEMP/roomia-root
+          export CARGO_INSTALL_ROOT=$root
+          # One build folder for both runs and the cache, so the second run is an upgrade build.
+          export CARGO_TARGET_DIR=$PWD/target-install
+          # No GitHub login: roomwrap must come from its public repository.
+          unset GITHUB_TOKEN
+          bin=$root/bin
+          bundle=$HOME/Applications/roomia.app
+          for run in 1 2; do
+            sh packaging/macos/install.sh
+            for name in roomia roomwrap roomia-plugin-host roomia-app; do
+              [ -x "$bin/$name" ] || { echo "run $run left no $name"; exit 1; }
+            done
+            "$bin/roomia" --version
+            plutil -lint "$bundle/Contents/Info.plist"
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist")" = dev.roomia.app ]
+            [ "$(ls "$bundle/Contents/MacOS")" = roomia ]
+            # The bundle's program runs the installed app, which prints its theme and quits.
+            "$bundle/Contents/MacOS/roomia" --print-theme >/dev/null
+            grep -qxF "exec '$bin/roomia-app' \"\$@\"" "$bundle/Contents/MacOS/roomia"
+            # The second run must replace a launcher that starts something else.
+            printf '#!/bin/sh\nexec /usr/bin/false\n' >"$bundle/Contents/MacOS/roomia"
+          done
+          # Someone else's roomia.app is left alone and stops the install.
+          rm -rf "$bundle"
+          mkdir -p "$bundle"
+          if sh packaging/macos/install.sh; then echo "it replaced a roomia.app it did not make"; exit 1; fi
+          [ -d "$bundle" ] && [ -z "$(ls -A "$bundle")" ]
+          rm -rf "$bundle"
