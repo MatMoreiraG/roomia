@@ -23,6 +23,7 @@ use crate::{
         graph_filter::hidden_neighbors,
         graph_importance::world_radius,
         graph_lens::Lens,
+        graph_map::SPARSE_RADIUS,
         graph_sim::{Camera, Vec2},
         map_level::{Level, MAP_ZOOM, MapLevel},
         memory::{self, Drag, GraphState, MemoryNote, screen_radius},
@@ -538,6 +539,10 @@ const LAND_HOVER_COAST_ALPHA: f32 = 0.95;
 const LAND_HOVER_TINT: f32 = 0.10;
 /// The other lands' coast and dot alpha while one is hovered.
 const LAND_DIM: f32 = 0.4;
+/// Coast strength of a sparse room's lands with no note.
+const LAND_EMPTY_COAST: f32 = 0.6;
+/// Largest name, in pixels, of a sparse room's smallest lands.
+const SPARSE_LAND_NAME: f32 = 16.0;
 /// How much border and region names grow when zoomed out past the Map level, at most.
 const MAP_ZOOM_BOOST: f32 = 2.0;
 
@@ -1416,7 +1421,14 @@ fn map_scene(
         let color =
             (region_colors.get(id).copied()).unwrap_or_else(|| c.folder_color(&region.name));
         let hovered = hover == Some(id as u8);
-        let strength = if has_notes(id) { 1.0 } else { LAND_DIM };
+        // A sparse room's smallest lands keep their full fill, so they read as places.
+        let (fill_strength, coast_strength) = if has_notes(id) {
+            (1.0, 1.0)
+        } else if region.radius == SPARSE_RADIUS {
+            (1.0, LAND_EMPTY_COAST)
+        } else {
+            (LAND_DIM, LAND_DIM)
+        };
         let fill_alpha = if hovered {
             LAND_HOVER_TINT.max(theme.graph.land_fill_alpha)
         } else if hover.is_some() {
@@ -1424,7 +1436,7 @@ fn map_scene(
         } else {
             theme.graph.land_fill_alpha
         };
-        let fill = Some(color.alpha(fill_alpha * strength));
+        let fill = Some(color.alpha(fill_alpha * fill_strength));
         let coast_alpha = if hovered {
             LAND_HOVER_COAST_ALPHA
         } else if hover.is_some() {
@@ -1432,7 +1444,7 @@ fn map_scene(
         } else {
             LAND_COAST_ALPHA
         };
-        let stroke = Some(color.alpha(coast_alpha * strength));
+        let stroke = Some(color.alpha(coast_alpha * coast_strength));
         lands.push(LandDraw {
             region: id as u8,
             contours: region
@@ -1582,7 +1594,11 @@ fn map_scene(
         );
         // Steps of 4 px: each size adds to the GPU glyph atlas, which only grows.
         let scale = theme.graph.region_name_size * map_zoom_boost(zoom);
-        let size = (base_size * scale / 4.0).round() * 4.0;
+        let mut size = (base_size * scale / 4.0).round() * 4.0;
+        // A bigger name would hide a smallest land's outline or push out its neighbour's name.
+        if region.radius == SPARSE_RADIUS {
+            size = size.min(SPARSE_LAND_NAME * theme.graph.region_name_size);
+        }
         let label = LabelDraw {
             text: region.label.clone().into(),
             at: [at[0], at[1] - size * LABEL_LINE_HEIGHT * 0.5],

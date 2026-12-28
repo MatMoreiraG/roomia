@@ -34,6 +34,11 @@ pub const GRID: u16 = 256;
 pub const OCEAN: u8 = 255;
 /// Smallest continent radius, in world units (snug fit for 1–4 note folders).
 pub const MIN_RADIUS: f32 = 46.0;
+/// Smallest continent radius while the room has few notes: each land, empty or not, is then as
+/// wide as its name on the first view, and still clear of its neighbours.
+pub const SPARSE_RADIUS: f32 = 140.0;
+/// Most notes a room can have and still count as having few.
+const SPARSE_NOTES: f32 = 200.0;
 /// A region never grows past this many times [`R0`]'s area.
 pub const MAX_GROWTH: f32 = 2.6;
 /// Domain-warp amplitude, in world units.
@@ -508,7 +513,7 @@ fn build_sites(seed: u64, sites: &[Site], links: &[(String, String, u32)], key: 
             let target_area = site.notes() * 680.0 + site.weight() * 110.0;
             (target_area / std::f32::consts::PI)
                 .sqrt()
-                .clamp(MIN_RADIUS, max_radius)
+                .clamp(smallest_radius(sites), max_radius)
         })
         .collect();
     let anchors: Vec<Vec2> = live.iter().map(|site| site.anchor).collect();
@@ -605,6 +610,15 @@ fn build_sites(seed: u64, sites: &[Site], links: &[(String, String, u32)], key: 
     map
 }
 
+/// [`SPARSE_RADIUS`] for a room with few notes, else [`MIN_RADIUS`].
+fn smallest_radius(sites: &[Site]) -> f32 {
+    if sites.iter().map(Site::notes).sum::<f32>() <= SPARSE_NOTES {
+        SPARSE_RADIUS
+    } else {
+        MIN_RADIUS
+    }
+}
+
 /// The known folders with no note, and the wiki's land when it has no page. Each is the smallest
 /// land, cut wherever `land` (the categories with notes) already is. `sites` is [`resolve`]'s.
 fn blank_regions(
@@ -634,7 +648,8 @@ fn blank_regions(
     }
     let names: Vec<String> = places.iter().map(|(name, ..)| (*name).to_owned()).collect();
     let anchors: Vec<Vec2> = places.iter().map(|&(.., at)| at).collect();
-    let radii = vec![MIN_RADIUS; places.len()];
+    let radius = smallest_radius(sites);
+    let radii = vec![radius; places.len()];
     let shapes: Vec<ContinentShape> = names
         .iter()
         .map(|name| ContinentShape::new(seed, name, Vec::new()))
@@ -644,6 +659,11 @@ fn blank_regions(
         if with_notes != OCEAN {
             *cell = OCEAN;
         }
+    }
+    // One outline each: drop the pieces the warp or the cut split off.
+    if radius == SPARSE_RADIUS {
+        let seeds: Vec<usize> = anchors.iter().map(|at| grid.index_of(*at)).collect();
+        clean_fragments(&mut owner, grid.size, &seeds);
     }
     let mut regions = finalize_map(grid, owner, &names, &anchors, &radii, &[], 1.0, 0).regions;
     for (region, (_, label, _)) in regions.iter_mut().zip(&places) {
