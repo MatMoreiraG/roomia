@@ -5,7 +5,7 @@
 //! nothing in the vault is ever touched. `index.md` and `log/` count for the link graph.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
@@ -14,7 +14,7 @@ use std::{
 use anyhow::Result;
 
 use super::{
-    Vault,
+    Names, Vault,
     coverage::{Finding, native_kind, scan_secrets},
     note::{Note, SUMMARY_CHARS, frontmatter_range},
     schema::{Kind, Ownership},
@@ -136,34 +136,19 @@ impl Vault {
             );
         }
 
-        // Link targets resolve like Obsidian: by vault-relative path without `.md`, by file
-        // stem or by an `aliases:` entry, all case-insensitive.
-        let mut paths: HashMap<String, String> = HashMap::new();
-        let mut names: HashMap<String, BTreeSet<String>> = HashMap::new();
-        for (rel, scanned) in &notes {
-            let bare = rel.strip_suffix(".md").unwrap_or(rel);
-            paths.insert(bare.to_lowercase(), rel.clone());
-            if let Some(stem) = Path::new(rel)
-                .file_stem()
-                .and_then(OsStr::to_str)
-                .map(str::to_lowercase)
-                .filter(|stem| !stem.is_empty())
-            {
-                names.entry(stem).or_default().insert(rel.clone());
-            }
-            for alias in scanned.note.list("aliases") {
-                let alias = alias.trim().to_lowercase();
-                if !alias.is_empty() {
-                    names.entry(alias).or_default().insert(rel.clone());
-                }
-            }
-        }
+        // Link targets resolve as the linker and the app resolve them.
+        let names = Names::new(
+            notes
+                .iter()
+                .map(|(rel, scanned)| (rel.as_str(), scanned.note.list("aliases"))),
+        );
+        let rels: Vec<&String> = notes.keys().collect();
 
         let mut broken_links = Vec::new();
         let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (rel, scanned) in &notes {
             for target in &scanned.targets {
-                match resolve(target, &paths, &names) {
+                match names.named(target).map(|at| rels[at].clone()) {
                     Some(other) if other != *rel => {
                         edges.entry(rel.clone()).or_default().insert(other);
                     }
@@ -429,37 +414,6 @@ fn has_bare_link(value: &str) -> bool {
         }
     }
     false
-}
-
-/// The note `target` points at: a vault-relative path without `.md` first, then a file stem or
-/// `aliases:` entry; the shallowest match, then the alphabetically first, wins.
-fn resolve(
-    target: &str,
-    paths: &HashMap<String, String>,
-    names: &HashMap<String, BTreeSet<String>>,
-) -> Option<String> {
-    let key = target.trim().to_lowercase();
-    let bare = key.strip_suffix(".md").unwrap_or(&key);
-    if let Some(rel) = paths.get(bare) {
-        return Some(rel.clone());
-    }
-    let shallowest = |name: &str| {
-        names.get(name).and_then(|candidates| {
-            candidates
-                .iter()
-                .min_by_key(|rel| (rel.matches('/').count(), rel.as_str()))
-                .cloned()
-        })
-    };
-    // A file note for `notes.md` is `files/notes.md.md` with stem `notes.md`, so the full target
-    // is tried last, after the usual `.md`-less lookups.
-    shallowest(bare).or_else(|| {
-        if bare.len() == key.len() {
-            None
-        } else {
-            shallowest(&key).or_else(|| paths.get(&key).cloned())
-        }
-    })
 }
 
 /// The `[[wikilink]]` targets in `body`, in order and without repeats, skipping fenced code
