@@ -281,6 +281,14 @@ pub fn canonicalize_routing(routing: &mut dyn toml_edit::TableLike) {
     }
 }
 
+/// Removes the role keys of older files from one agent's routing table, so a `role` saved there is
+/// the agent's highest role: `roles` would outrank it.
+pub fn drop_legacy_role_keys(agent: &mut dyn toml_edit::TableLike) {
+    for key in ["default_role", "max_role", "lock_role", "roles"] {
+        agent.remove(key);
+    }
+}
+
 /// The boolean switch can share a table with obsolete senior settings when both were present.
 pub(crate) fn canonicalize_room(document: &mut toml_edit::DocumentMut) {
     let Some(roles) = document
