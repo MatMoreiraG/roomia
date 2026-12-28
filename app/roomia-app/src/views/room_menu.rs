@@ -164,7 +164,7 @@ fn typed(event: &KeyDownEvent) -> Option<&str> {
 }
 
 /// A checkbox: ticked, clear, or (`None`) partly ticked for a group's select-all box.
-fn check_box(theme: &Theme, state: Option<bool>) -> gpui::Div {
+pub(super) fn check_box(theme: &Theme, state: Option<bool>) -> gpui::Div {
     let c = &theme.colors;
     let s = &theme.sizes;
     div()
@@ -489,10 +489,12 @@ impl RoomiaApp {
         if dialog.busy || dialog.renamed {
             return;
         }
-        if self
-            .leaders
-            .get(&dialog.room)
-            .is_some_and(|leader| leader.live())
+        // On Windows `rename` refuses anyway, so never ask to end a leader for it.
+        if !cfg!(windows)
+            && self
+                .leaders
+                .get(&dialog.room)
+                .is_some_and(|leader| leader.live())
         {
             dialog.error = Some(words::active_leader().into());
             cx.notify();

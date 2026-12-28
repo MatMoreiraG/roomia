@@ -332,6 +332,31 @@ impl Note {
         self.field("checked")
     }
 
+    /// A note roomia made and nobody has filled in: the summary is still the placeholder and
+    /// the body holds only headings, that line and generated regions. Screens hide it; the file
+    /// stays, and links from generated lists do not count as content.
+    pub fn is_unfilled(&self) -> bool {
+        let Some(summary) = self.summary() else {
+            return false;
+        };
+        if self.writer() != Some(super::CODE_WRITER) || !summary.ends_with("not described yet") {
+            return false;
+        }
+        let mut generated = false;
+        self.body.lines().map(str::trim).all(|line| {
+            if line.starts_with("<!-- roomia:gen ") {
+                generated = true;
+            } else if line.starts_with("<!-- roomia:end ") {
+                generated = false;
+            } else if !generated && !line.is_empty() && line != summary {
+                return line
+                    .split_once(' ')
+                    .is_some_and(|(marks, _)| marks.bytes().all(|mark| mark == b'#'));
+            }
+            true
+        })
+    }
+
     /// A note without `writer` belongs to the user: code reads it but never writes into it.
     pub fn belongs_to_user(&self) -> bool {
         self.writer().is_none()
@@ -560,4 +585,30 @@ fn quote(text: &str, in_list: bool) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_roomia_stub_nobody_filled_in_is_unfilled() {
+        let note = |writer: &str, summary: &str, body: &str| {
+            Note::parse(&format!(
+                "---\n{writer}summary: \"{summary}\"\nstatus: stub\n---\n{body}"
+            ))
+        };
+        let empty = "a.rs: not described yet";
+        let template = "a.rs: not described yet\n\n## What it does\n\n## Sessions\n\n\
+                        <!-- roomia:gen sessions -->\n- [[Job x]] done\n<!-- roomia:end sessions -->\n";
+        let by_code = "writer: roomia\n";
+
+        assert!(note(by_code, empty, template).is_unfilled());
+        assert!(!note("", empty, template).is_unfilled());
+        assert!(!note("writer: codex\n", empty, template).is_unfilled());
+        assert!(!note(by_code, "Reads the settings.", template).is_unfilled());
+        let filled = format!("{template}## Cautions\n\nHolds a lock.\n");
+        assert!(!note(by_code, empty, &filled).is_unfilled());
+        assert!(!note(by_code, empty, "#tag kept by a person\n").is_unfilled());
+    }
 }

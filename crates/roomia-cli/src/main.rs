@@ -16,13 +16,14 @@ use roomia_core::{
     call_approval,
     call_policy::{Continue, RoomPolicy, parse_duration},
     instances as core_instances,
-    jobs::{Dismissal, Jobs},
+    jobs::{Dismissal, Jobs, Reviewer, Status as JobStatus},
     leader_switch,
     names::Names,
     quota::Budgets,
     registry::RoomPaths,
     roles,
     room::Room,
+    room_data,
     route::{Decision, Settings, Tier, register_instance, unlink_instance},
     settings::{ApprovalTimeout, Approvals, SettingsFile},
     trust,
@@ -68,6 +69,39 @@ struct Cli {
     room: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
+}
+
+// The optional fields of `roomia call`; each one is added to the prompt under its own label.
+// Not a doc comment: clap could take it as the help of the command that flattens this.
+#[derive(clap::Args)]
+struct BriefArgs {
+    /// What the job must achieve. Can stand in for the task.
+    #[arg(long, value_name = "TEXT")]
+    goal: Option<String>,
+    /// Something already decided, a rejected alternative included. Repeatable.
+    #[arg(long, value_name = "TEXT")]
+    decided: Vec<String>,
+    /// Restrictions on this job.
+    #[arg(long, value_name = "TEXT")]
+    limits: Option<String>,
+    /// The files or places that matter and why.
+    #[arg(long = "where", value_name = "TEXT")]
+    location: Option<String>,
+    /// What must be true when the job is finished.
+    #[arg(long, value_name = "TEXT")]
+    done: Option<String>,
+}
+
+impl From<BriefArgs> for roomia_core::jobs::Brief {
+    fn from(args: BriefArgs) -> Self {
+        Self {
+            goal: args.goal,
+            decided: args.decided,
+            limits: args.limits,
+            location: args.location,
+            done: args.done,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -201,8 +235,7 @@ enum Action {
         #[command(subcommand)]
         action: sandbox_cmd::Action,
     },
-    /// List the calls waiting for your approval, and approve or deny one. Reads every registered
-    /// room, or only the one given with --room.
+    /// List waiting calls, answer a request or set a standing policy for an account.
     Approvals {
         #[command(subcommand)]
         action: ApprovalsAction,
@@ -225,9 +258,11 @@ enum Action {
         /// Agent or account to call; auto picks one.
         #[arg(value_parser = parse_agent_name)]
         agent: String,
-        /// Task text passed to the agent.
-        #[arg(allow_hyphen_values = true)]
-        task: String,
+        /// Task text passed to the agent. Required unless --goal is given.
+        #[arg(allow_hyphen_values = true, required_unless_present = "goal")]
+        task: Option<String>,
+        #[command(flatten)]
+        brief: BriefArgs,
         /// Model to use instead of the account's default model.
         #[arg(long)]
         model: Option<String>,
@@ -451,9 +486,13 @@ enum Action {
         /// job still shows in; an unread result stays unread for the leader.
         #[arg(
             value_name = "CHAIR|ID",
-            required_if_eq_any([("id", "cancel"), ("id", "wait"), ("id", "dismiss")])
+            required_if_eq_any([("id", "wait"), ("id", "dismiss")])
         )]
         target: Option<String>,
+        /// With `cancel`, instead of an id: cancel every running, waiting and queued job of this
+        /// room.
+        #[arg(long, conflicts_with_all = ["target", "recover", "timeout", "until"])]
+        all: bool,
         /// More jobs to wait for (wait only).
         #[arg(value_name = "ID")]
         more: Vec<String>,
@@ -568,7 +607,7 @@ enum Action {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Print or run an interactive session for an agent.
+    /// Print or run an interactive session for an agent. For Claude and Codex use call --continue.
     Open {
         /// Agent or account to open.
         #[arg(value_parser = parse_agent_name)]
@@ -579,17 +618,44 @@ enum Action {
     },
 }
 
+// What `roomia rooms delete` removes. Not a doc comment, as on `BriefArgs`.
+#[derive(clap::Args)]
+struct DeleteArgs {
+    /// Only remove the room from the list, at once; its folder and all its data stay.
+    #[arg(long, conflicts_with_all = ["list_entry", "settings", "sessions", "jobs", "vault"])]
+    forget_only: bool,
+    /// Remove the room's entry in the rooms list.
+    #[arg(long)]
+    list_entry: bool,
+    /// Reset room settings: room.toml (all but where the project is), routing.toml, the
+    /// profile difference and log, the trust record and the usage history.
+    #[arg(long)]
+    settings: bool,
+    /// Delete the saved leader sessions and leader history.
+    #[arg(long)]
+    sessions: bool,
+    /// Delete job records, logs and kept job checkouts.
+    #[arg(long)]
+    jobs: bool,
+    /// Delete vault notes, memory graph, minutes and deliverables.
+    #[arg(long)]
+    vault: bool,
+    /// Remove the chosen parts. Without it they are only printed.
+    #[arg(long)]
+    yes: bool,
+}
+
 #[derive(Subcommand)]
 enum RoomsAction {
     /// Rename this room's project folder in place. Jobs, retained checkouts, the merge queue,
     /// trust and saved leader sessions follow it. A running leader or job defers the rename.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     Rename {
         /// New folder name, in the same parent folder.
         name: String,
     },
     /// Resume an interrupted rename by its journal operation ID.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     #[command(hide = true)]
     RecoverRename { operation: String },
     /// Check this room at its current folder against its registered identity and move saved
@@ -598,6 +664,22 @@ enum RoomsAction {
         /// The room's project folder, when discovery cannot find it next to the room.
         #[arg(long)]
         workspace: Option<PathBuf>,
+    },
+    /// Add an existing room to the rooms list without `init`: the room in DIR, DIR/room or
+    /// DIR/.roomia. Creates no room.
+    Add {
+        /// The room folder, or the project folder that holds it.
+        dir: PathBuf,
+    },
+    /// Remove the room in DIR from the rooms list, or delete its data. Each part has its own
+    /// flag, as each has a checkbox in the app's Delete dialog. Without --yes it prints what
+    /// would be removed and changes nothing; --forget-only needs no --yes. Refused while a leader
+    /// of the room runs or a job of it runs, waits or is queued. The project's files stay.
+    Delete {
+        /// The room folder, or the project folder that holds it.
+        dir: PathBuf,
+        #[command(flatten)]
+        parts: DeleteArgs,
     },
     /// Preview which registry entries have missing folders.
     Prune {
@@ -768,6 +850,11 @@ enum VaultAction {
         /// workspace.
         path: PathBuf,
     },
+    /// Statements about the code, each stored with the lines that prove it. No model call.
+    Claim {
+        #[command(subcommand)]
+        action: ClaimAction,
+    },
     /// Show vault pointer and draft metrics and whether any threshold is crossed.
     Stats,
     /// Check the vault's notes for broken links, orphans and duplicates. Read-only;
@@ -864,6 +951,35 @@ enum VaultAction {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Write the wiki pages of chosen parts of the project: one read-only job per planned call,
+    /// claims filed from the replies, going on from where an earlier run ended. Refused while the
+    /// wiki is off. Without `--apply` only the calls left are shown.
+    Explain {
+        /// A part as the app lists it: a crate folder, a top folder, or `.` for the files at the
+        /// root. May be repeated.
+        #[arg(long = "part", value_name = "PART", required_unless_present = "auto")]
+        parts: Vec<String>,
+        /// Call the agent and write the pages.
+        #[arg(long, requires = "agent")]
+        apply: bool,
+        /// Agent or account that writes.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Language of the pages instead of the app's language setting.
+        #[arg(long)]
+        language: Option<String>,
+        /// Stop after the running call once a line or the end arrives on standard input.
+        #[arg(long = "stop-on-stdin", hide = true)]
+        stop_on_stdin: bool,
+        /// Refresh the parts queued by landed jobs, using `[vault] wiki_agent` (or the default
+        /// cheap agent). Does nothing while `[vault] wiki` or `[vault] wiki_auto_update` is off.
+        #[arg(
+            long,
+            hide = true,
+            conflicts_with_all = ["parts", "apply", "agent", "stop_on_stdin"]
+        )]
+        auto: bool,
+    },
     /// Look a term up in the vault: up to 5 notes with path, type, status, staleness, markers,
     /// summary and the start of their first section, at most 600 bytes. Notes the term names
     /// come first, then notes containing it.
@@ -886,6 +1002,32 @@ enum VaultAction {
         /// Only sessions started on or after this date (`YYYY-MM-DD`).
         #[arg(long, value_name = "DATE")]
         since: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClaimAction {
+    /// File a claim that quotes workspace lines and print its id. For the leader or user.
+    Add {
+        /// The statement, in one line.
+        text: String,
+        /// Lines that prove it, as FILE:FIRST or FILE:FIRST-LAST; repeat for more.
+        #[arg(long, value_name = "FILE:FIRST[-LAST]", required = true)]
+        lines: Vec<String>,
+    },
+    /// List the stored claims, without checking them.
+    List,
+    /// Say for each claim whether it is current or needs a look, with the reason.
+    Check {
+        /// Claim ids; all claims when omitted.
+        #[arg(value_name = "ID")]
+        ids: Vec<String>,
+    },
+    /// Show the claims that quote a line, also after the line moved.
+    At {
+        /// The line, as FILE:LINE.
+        #[arg(value_name = "FILE:LINE")]
+        place: String,
     },
 }
 
@@ -1004,8 +1146,16 @@ enum WorktreesAction {
 
 #[derive(Subcommand)]
 enum MergeAction {
-    /// Read the diff and approval receipt for a job waiting for leader review.
+    /// Read the diff and receipt of a job waiting for leader review, or of a landed one.
     Review { id: String },
+    /// Mark a job reviewed, before or after it landed. The mark is the user's when run from
+    /// their own terminal, else the leader's. It approves and lands nothing.
+    MarkReviewed {
+        id: String,
+        /// The receipt that merge review printed.
+        #[arg(long)]
+        receipt: String,
+    },
     /// Approve the commit shown by merge review.
     Approve {
         id: String,
@@ -1013,18 +1163,47 @@ enum MergeAction {
         receipt: String,
         #[arg(long)]
         reason: String,
+        /// Changes to leave out, by the numbers merge review lists (`--drop 2,3`). The rest
+        /// goes through the merge queue; the whole work stays saved on a branch.
+        #[arg(long = "drop", value_delimiter = ',', value_name = "N")]
+        dropped: Vec<usize>,
     },
     /// Resume the job in the same chair, checkout and session with a review note.
     SendBack {
         id: String,
-        #[arg(long)]
-        note: String,
+        #[arg(long, required_unless_present = "line")]
+        note: Option<String>,
+        /// A note on one line of the diff; FILE:-LINE names a removed line. Repeatable.
+        #[arg(long, num_args = 2, value_names = ["FILE:LINE", "NOTE"])]
+        line: Vec<String>,
     },
     /// Free the chair and preserve the changes as saved work.
     Reject {
         id: String,
         #[arg(long)]
         reason: String,
+    },
+    /// Send a job waiting for your review to the leader's mailbox. Only from your own terminal.
+    AskLeader {
+        id: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Choose what to do with a rejected job. Only from your own terminal.
+    NextStep {
+        id: String,
+        /// redo, stronger, effort, later or leader (let the leader decide).
+        step: roomia_core::jobs::NextStep,
+    },
+    /// Revert a landed job: a new commit that takes back only that job's changes, through the
+    /// merge queue like any change. Refused when later changes overlap them. Leader or user.
+    Revert {
+        /// Landed job id to revert.
+        id: String,
+        /// Revert only these changes, by the numbers merge review lists (`--only 2,3`). The rest
+        /// of the job stays.
+        #[arg(long, value_delimiter = ',', value_name = "N")]
+        only: Option<Vec<usize>>,
     },
     /// Re-queue a parked or blocked merge.
     Retry {
@@ -1054,7 +1233,7 @@ enum MergeAction {
         reason: String,
     },
     /// Save the work of a job that failed, timed out or hit a limit: seal its kept checkout
-    /// and send it through the gate and the merge queue (MCP `job_salvage`).
+    /// and send it through the merge queue (MCP `job_salvage`).
     Salvage {
         /// Job id to salvage.
         id: String,
@@ -1070,7 +1249,22 @@ enum EstimatesAction {
 
 #[derive(Subcommand)]
 enum ApprovalsAction {
-    /// List the waiting requests: what is asked, the reason given and the time left.
+    /// Answer a pending request from your own terminal outside agent sessions.
+    Answer {
+        id: String,
+        #[arg(value_enum)]
+        decision: ApprovalAnswer,
+    },
+    /// Always allow or deny one kind for an account, or restore prompts with ask.
+    Policy {
+        /// Account id, as shown by roomia approvals list.
+        account: String,
+        #[arg(value_parser = ["quota-ask", "role", "caps", "effort", "call-default", "conversation-limit"])]
+        kind: String,
+        #[arg(value_enum)]
+        decision: ApprovalPolicy,
+    },
+    /// List the waiting requests, reasons and time left.
     List,
     /// Show a request, ask for confirmation and approve it. Only works in your own terminal,
     /// outside agent sessions.
@@ -1086,6 +1280,19 @@ enum ApprovalsAction {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ApprovalAnswer {
+    Approve,
+    Deny,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ApprovalPolicy {
+    Allow,
+    Deny,
+    Ask,
+}
+
 #[derive(Subcommand)]
 enum LimitsAction {
     /// Set the 5 h and weekly caps for an account.
@@ -1099,8 +1306,8 @@ enum LimitsAction {
         /// Weekly usage cap in percent.
         #[arg(long, value_name = "CAP")]
         weekly: u8,
-        /// From this 5 h usage a leader's call waits for approval in the Roomia app. Kept when
-        /// omitted; must be below the cap. General budgets.toml only.
+        /// From this 5 h usage a leader's call needs approval. Kept when
+        /// omitted. Set a level below the cap in the general budgets.toml.
         #[arg(long, value_name = "ASK", conflicts_with = "room")]
         five_hour_ask: Option<u8>,
         /// The weekly ask level, as --five-hour-ask.
@@ -1311,7 +1518,9 @@ enum AccountAction {
     },
     /// Show account NAME (its id or current name, the primary included: claude, codex) as NEW in
     /// every room. Jobs and costs keep the id, so history stays with the account. NEW equal to
-    /// the id goes back to the id.
+    /// the id goes back to the id. `label` is the same command: it sets the display name of the
+    /// app's Settings, not the per-room label that `account add --label` writes.
+    #[command(visible_alias = "label")]
     Rename {
         /// Account name or id to rename.
         name: String,
@@ -1527,10 +1736,31 @@ fn human_command() -> Result<()> {
     Ok(())
 }
 
+/// Refuses a command that speaks for the user anywhere but their own terminal.
+fn user_command() -> Result<()> {
+    anyhow::ensure!(
+        reviewer() == Reviewer::User,
+        "only the user can run this, from their own terminal"
+    );
+    Ok(())
+}
+
+/// The party a review command runs as: the user only from their own terminal, outside called
+/// jobs and leader sessions, as for approval requests; else the leader.
+fn reviewer() -> Reviewer {
+    let user = call_approval::ensure_user(|key| env::var_os(key).is_some()).is_ok()
+        && roomia_core::platform::user_terminal().is_ok();
+    if user {
+        Reviewer::User
+    } else {
+        Reviewer::Leader
+    }
+}
+
 /// `roomia rooms rename NAME`. The core journal moves the project folder and repairs the stores
 /// it covers; the saved leader sessions are staged before it and moved once it commits. A saved
 /// leader folder outside the project (the shell's folder) is kept as it is.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn rename_room(room: &Room, name: &str) -> Result<()> {
     use roomia_core::{leaders, room_locator};
 
@@ -1684,6 +1914,33 @@ fn approvals_command(
         }
         ApprovalsAction::Approve { id } => (id, call_approval::Answer::Approve),
         ApprovalsAction::Deny { id } => (id, call_approval::Answer::Deny),
+        ApprovalsAction::Answer { id, decision } => (
+            id,
+            match decision {
+                ApprovalAnswer::Approve => call_approval::Answer::Approve,
+                ApprovalAnswer::Deny => call_approval::Answer::Deny,
+            },
+        ),
+        ApprovalsAction::Policy {
+            account,
+            kind,
+            decision,
+        } => {
+            call_approval::ensure_user(|key| env::var_os(key).is_some())?;
+            roomia_core::platform::user_terminal().context(
+                "Only the user can change approval policies from their own terminal outside agent sessions",
+            )?;
+            let kind: call_approval::Kind =
+                serde_json::from_value(serde_json::Value::String(kind))?;
+            let decision = match decision {
+                ApprovalPolicy::Allow => Some(ApprovalTimeout::Allow),
+                ApprovalPolicy::Deny => Some(ApprovalTimeout::Deny),
+                ApprovalPolicy::Ask => None,
+            };
+            SettingsFile::load_default()?.set_approval_policy(&account, kind, decision)?;
+            println!("Updated the {} policy for {account}.", kind.name());
+            return Ok(());
+        }
     };
     call_approval::ensure_user(|key| env::var_os(key).is_some())?;
     let mut terminal = roomia_core::platform::user_terminal().context(
@@ -1746,7 +2003,7 @@ fn list_approvals(
     }
     writeln!(
         out,
-        "Answer in your own terminal with `roomia approvals approve ID` or `roomia approvals deny ID`."
+        "Answer in your own terminal with `roomia approvals answer ID approve` or `roomia approvals answer ID deny`."
     )?;
     Ok(())
 }
@@ -1760,6 +2017,11 @@ fn approval_card(
 ) -> String {
     let mut lines = vec![
         format!("Request {}", request.id),
+        format!(
+            "  Account: {}. Kind: {}",
+            request.account,
+            request.kind.name()
+        ),
         format!("  Room: {}", room.display()),
         format!("  Asks: {}", request.question(names)),
         format!("  Detail: {}", request.detail),
@@ -2027,12 +2289,12 @@ fn run(
 ) -> Result<()> {
     match command {
         Action::Status { json, all } => status_command(json, all, room_path)?,
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         Action::Rooms {
             action: Some(RoomsAction::Rename { name }),
             ..
         } => rooms_rename(name, room_path)?,
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         Action::Rooms {
             action: Some(RoomsAction::RecoverRename { operation }),
             ..
@@ -2041,6 +2303,14 @@ fn run(
             action: Some(RoomsAction::Relink { workspace }),
             ..
         } => rooms_relink(workspace, room_path)?,
+        Action::Rooms {
+            action: Some(RoomsAction::Add { dir }),
+            ..
+        } => rooms_add(&dir)?,
+        Action::Rooms {
+            action: Some(RoomsAction::Delete { dir, parts }),
+            ..
+        } => rooms_delete(&dir, &parts)?,
         Action::Rooms {
             action: Some(RoomsAction::Prune { confirm }),
             ..
@@ -2127,6 +2397,7 @@ fn run(
         Action::Call {
             agent,
             task,
+            brief,
             model,
             model_reason,
             role_reason,
@@ -2160,7 +2431,7 @@ fn run(
             dry_run,
         } => call_command(
             agent,
-            task,
+            (task.unwrap_or_default(), brief.into()),
             model,
             model_reason,
             role_reason,
@@ -2202,6 +2473,7 @@ fn run(
             provisional,
             timeout,
         } => jobs_command(json, wait_finish, provisional, timeout, room_path)?,
+        Action::Job { id, all: true, .. } => cancel_all_jobs(&id, room_path)?,
         Action::Job {
             id,
             target,
@@ -2209,6 +2481,7 @@ fn run(
             timeout,
             until,
             recover,
+            ..
         } => job_command(id, target, more, timeout, until, recover, room_path)?,
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
         Action::Tests {
@@ -2236,7 +2509,7 @@ fn run(
 
             human_command()?;
             let room = Room::open(room_path)?;
-            let review = Jobs::new(&room).review_diff(&room, &id)?;
+            let review = Jobs::new(&room).show_diff(&room, &id)?;
             let mut out = io::stdout().lock();
             writeln!(
                 out,
@@ -2244,12 +2517,66 @@ fn run(
                 review["commit"].as_str().unwrap_or_default()
             )?;
             writeln!(out, "{}", review["diff"].as_str().unwrap_or_default())?;
+            let jobs = Jobs::new(&room);
+            let selector = format!("id {}", review["id"].as_str().unwrap_or_default());
+            let (units, choice) = if review["waiting"] == true {
+                let commit = review["commit"].as_str().unwrap_or_default();
+                (
+                    jobs.review_units(&room, &selector, commit),
+                    "`merge approve --drop N,N` can leave out",
+                )
+            } else {
+                (
+                    jobs.landed_units(&room, &selector),
+                    "`merge revert --only N,N` can take back",
+                )
+            };
+            match units {
+                Ok(units) if !units.is_empty() => {
+                    writeln!(out, "Changes {choice}:")?;
+                    for unit in units {
+                        writeln!(out, "  {}  {}", unit.id, unit.label())?;
+                    }
+                    writeln!(out)?;
+                }
+                Ok(_) => {}
+                Err(error) => writeln!(out, "Changes cannot be listed: {error:#}\n")?,
+            }
+            let auto = &review["auto_review"];
+            if let Some(cleared) = auto["cleared"].as_bool() {
+                writeln!(
+                    out,
+                    "Automatic reviewer ({}): {}: {}",
+                    auto["reviewer"].as_str().unwrap_or("not called"),
+                    if cleared {
+                        "no problem found"
+                    } else {
+                        "escalated"
+                    },
+                    auto["reason"].as_str().unwrap_or_default()
+                )?;
+            }
+            let kind = if review["waiting"] == true {
+                "Approval"
+            } else {
+                "Review"
+            };
             writeln!(
                 out,
-                "Approval receipt {}",
+                "{kind} receipt {}",
                 review["receipt"].as_str().unwrap_or_default()
             )?;
             out.flush()?;
+        }
+        Action::Merge {
+            action: MergeAction::MarkReviewed { id, receipt },
+        } => {
+            human_command()?;
+            let room = Room::open(room_path)?;
+            println!(
+                "{}",
+                Jobs::new(&room).mark_reviewed(&room, &id, reviewer(), &receipt)?
+            );
         }
         Action::Merge {
             action:
@@ -2257,29 +2584,60 @@ fn run(
                     id,
                     receipt,
                     reason,
+                    dropped,
                 },
         } => {
             human_command()?;
+            let room = Room::open(room_path)?;
             println!(
                 "{}",
-                calls::approve_review(&Room::open(room_path)?, &id, &receipt, &reason)?
+                calls::approve_review(&room, reviewer(), &id, &receipt, &reason, &dropped)?
             );
         }
         Action::Merge {
-            action: MergeAction::SendBack { id, note },
+            action: MergeAction::SendBack { id, note, line },
         } => {
             human_command()?;
-            println!(
-                "{}",
-                calls::send_back_review(&Room::open(room_path)?, &id, &note)?
-            );
+            let room = Room::open(room_path)?;
+            let note =
+                calls::send_back_note(&room, &id, note.as_deref().unwrap_or_default(), &line)?;
+            println!("{}", calls::send_back_review(&room, &id, &note)?);
         }
         Action::Merge {
             action: MergeAction::Reject { id, reason },
         } => {
             human_command()?;
             let room = Room::open(room_path)?;
-            println!("{}", Jobs::new(&room).reject_review(&room, &id, &reason)?);
+            println!(
+                "{}",
+                Jobs::new(&room).reject_review_by(&room, reviewer(), &id, &reason)?
+            );
+        }
+        Action::Merge {
+            action: MergeAction::AskLeader { id, reason },
+        } => {
+            user_command()?;
+            let room = Room::open(room_path)?;
+            println!(
+                "{}",
+                Jobs::new(&room).ask_leader_review(&room, &id, &reason)?
+            );
+        }
+        Action::Merge {
+            action: MergeAction::NextStep { id, step },
+        } => {
+            user_command()?;
+            let room = Room::open(room_path)?;
+            println!("{}", Jobs::new(&room).choose_next_step(&room, &id, step)?);
+        }
+        Action::Merge {
+            action: MergeAction::Revert { id, only },
+        } => {
+            human_command()?;
+            println!(
+                "{}",
+                calls::revert_job(&Room::open(room_path)?, reviewer(), &id, only.as_deref())?
+            );
         }
         Action::Merge {
             action: MergeAction::Retry { id },
@@ -2439,6 +2797,17 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
             "{} ({}/{} chairs busy)",
             view.project, view.chairs.busy, view.chairs.total
         );
+        if let Some(usage) = view.leader_usage {
+            println!("{}", usage.session_summary());
+            println!(
+                "Leader tokens, sessions active today (UTC): {}",
+                usage.today.summary()
+            );
+            println!(
+                "Leader tokens, sessions active in 7 days: {}",
+                usage.week.summary()
+            );
+        }
         for (agent, reservation) in roomia_core::pin::reservations(&room) {
             println!("{agent}: {}", reservation.reason);
         }
@@ -2461,14 +2830,14 @@ fn status_command(json: bool, all: bool, room_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn rooms_rename(name: String, room_path: &Path) -> Result<()> {
     human_command()?;
     rename_room(&Room::open(room_path)?, &name)?;
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn rooms_recover_rename(operation: String) -> Result<()> {
     human_command()?;
     let outcome = roomia_core::room_locator::recover_rename_with(
@@ -2501,6 +2870,249 @@ fn rooms_recover_rename(operation: String) -> Result<()> {
 fn rooms_relink(workspace: Option<PathBuf>, room_path: &Path) -> Result<()> {
     human_command()?;
     relink_room(&Room::open(room_path)?, workspace.as_deref())?;
+    Ok(())
+}
+
+/// The room in `dir`, `dir/room` or `dir/.roomia`: the first holding a `sessions.json`, as the
+/// app's Open room finds it.
+fn room_in(dir: &Path) -> Result<Room> {
+    let dir = roomia_platform::fs::canonicalize(dir)
+        .with_context(|| format!("could not open folder {}", dir.display()))?;
+    let found = [dir.clone(), dir.join("room"), dir.join(".roomia")]
+        .into_iter()
+        .find(|candidate| candidate.join("sessions.json").is_file())
+        .with_context(|| format!("no room in {}", dir.display()))?;
+    Room::open(found)
+}
+
+/// `roomia rooms add DIR`: the app's Open room.
+fn rooms_add(dir: &Path) -> Result<()> {
+    human_command()?;
+    let room = room_in(dir)?;
+    roomia_core::registry::register_room(room.path(), Utc::now())?;
+    println!("Added {} to the rooms list", room.path().display());
+    Ok(())
+}
+
+/// `roomia rooms delete DIR`: the app's Delete dialog, one flag per checkbox, refused for the
+/// same reasons. --forget-only removes the list entry at once. The other parts are all checked
+/// first, and removed only with --yes. The path checks are core's `room_data`.
+fn rooms_delete(dir: &Path, parts: &DeleteArgs) -> Result<()> {
+    human_command()?;
+    // The app's order: data first and the list entry last, so a failure leaves the room listed.
+    let chosen: Vec<RoomPart> = [
+        (parts.sessions, RoomPart::Sessions),
+        (parts.jobs, RoomPart::Jobs),
+        (parts.vault, RoomPart::Vault),
+        (parts.settings, RoomPart::Settings),
+        (parts.list_entry, RoomPart::ListEntry),
+    ]
+    .into_iter()
+    .filter_map(|(picked, part)| picked.then_some(part))
+    .collect();
+    anyhow::ensure!(
+        parts.forget_only || !chosen.is_empty(),
+        "nothing chosen: pass --forget-only to only remove the room from the list, or name each \
+         part to remove with --list-entry, --settings, --sessions, --jobs or --vault"
+    );
+    let room = room_in(dir)?;
+    ensure_room_idle(&room)?;
+    ensure_room_not_moved(&room)?;
+    let path = room.path().display();
+    if parts.forget_only {
+        if roomia_core::registry::forget_room(&room)? {
+            println!("Removed {path} from the rooms list; its folder and data stay");
+        } else {
+            println!("{path} was not in the rooms list");
+        }
+        return Ok(());
+    }
+    let project = room_data::project_of(&room).map_err(anyhow::Error::msg)?;
+    // Every chosen part passes its checks before any is removed.
+    let mut planned = Vec::new();
+    for part in &chosen {
+        planned.extend(part.plan(&room, &project)?);
+    }
+    if !parts.yes {
+        println!("Would remove from the room {path}:");
+        for line in planned {
+            println!("  {line}");
+        }
+        println!("Nothing was changed. Run again with --yes to remove it.");
+        return Ok(());
+    }
+    for part in chosen {
+        println!("{}", part.remove(&room, &project)?);
+    }
+    Ok(())
+}
+
+/// One part of a room that `roomia rooms delete` can remove.
+#[derive(Clone, Copy)]
+enum RoomPart {
+    Sessions,
+    Jobs,
+    Vault,
+    Settings,
+    ListEntry,
+}
+
+impl RoomPart {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Sessions => "--sessions",
+            Self::Jobs => "--jobs",
+            Self::Vault => "--vault",
+            Self::Settings => "--settings",
+            Self::ListEntry => "--list-entry",
+        }
+    }
+
+    /// What removing this part takes away, one line each, after its checks. Changes nothing in
+    /// the room or the project.
+    fn plan(self, room: &Room, project: &Path) -> Result<Vec<String>> {
+        use roomia_core::leaders;
+
+        let flag = self.flag();
+        let lines = match self {
+            Self::Sessions => {
+                let id = room.id()?.map(|id| id.to_string());
+                let saved = leaders::sessions_for_located(
+                    &leaders::directory()?,
+                    room.path(),
+                    id.as_deref(),
+                    &RoomPaths::read(),
+                );
+                let line = format!("saved leader sessions ({}) and history", saved.len());
+                vec![line]
+            }
+            Self::Jobs => entry_lines(room_data::jobs_targets(room, project))?,
+            Self::Vault => entry_lines(room_data::vault_targets(room, project))?,
+            Self::Settings => {
+                let mut lines = entry_lines(room_data::settings_targets(room, project))?;
+                for line in &mut lines {
+                    if line.ends_with("room.toml") {
+                        line.push_str(" (all but where the project is)");
+                    }
+                }
+                if trust::entries()?.contains(project) {
+                    lines.push(format!("the trust record of {}", project.display()));
+                }
+                lines
+            }
+            Self::ListEntry => vec!["the room's entry in the rooms list".to_owned()],
+        };
+        if lines.is_empty() {
+            return Ok(vec![format!("{flag}: nothing to remove")]);
+        }
+        Ok(lines
+            .into_iter()
+            .map(|line| format!("{flag}: {line}"))
+            .collect())
+    }
+
+    /// Removes this part and says what went.
+    fn remove(self, room: &Room, project: &Path) -> Result<String> {
+        use roomia_core::leaders;
+
+        Ok(match self {
+            Self::Sessions => {
+                let dir = leaders::directory()?;
+                let removed = leaders::forget_history_located(&dir, room, &RoomPaths::read())?;
+                format!("{removed} saved leader session(s) removed")
+            }
+            Self::Jobs => {
+                let removed = room_data::remove_jobs(room, project).map_err(anyhow::Error::msg)?;
+                format!("Job records removed; {removed} kept checkout(s) removed")
+            }
+            Self::Vault => {
+                room_data::remove_vault(room, project).map_err(anyhow::Error::msg)?;
+                "Vault notes, memory graph, minutes and deliverables removed".to_owned()
+            }
+            Self::Settings => {
+                room_data::reset_settings(room, project).map_err(anyhow::Error::msg)?;
+                "Settings reset; trust record and usage history removed".to_owned()
+            }
+            Self::ListEntry => {
+                if roomia_core::registry::forget_room(room)? {
+                    "Removed from the rooms list".to_owned()
+                } else {
+                    "It was not in the rooms list".to_owned()
+                }
+            }
+        })
+    }
+}
+
+/// The paths a `room_data` check found, for printing. A link says that only it goes.
+fn entry_lines(targets: Result<Vec<PathBuf>, String>) -> Result<Vec<String>> {
+    Ok(targets
+        .map_err(anyhow::Error::msg)?
+        .into_iter()
+        .map(|target| {
+            if target.is_symlink() {
+                format!("{} (a link; what it points to stays)", target.display())
+            } else {
+                target.display().to_string()
+            }
+        })
+        .collect())
+}
+
+/// Refuses while a leader of the room runs, or one of its jobs runs, waits or is queued.
+fn ensure_room_idle(room: &Room) -> Result<()> {
+    use roomia_core::leaders;
+
+    let id = room.id()?.map(|id| id.to_string());
+    let blocking = leaders::blocking_for(
+        &leaders::directory()?,
+        room.path(),
+        id.as_deref(),
+        &RoomPaths::read(),
+    );
+    if !blocking.is_empty() {
+        let list: Vec<String> = blocking
+            .iter()
+            .map(|leader| format!("PID {} ({})", leader.pid, leader.program))
+            .collect();
+        anyhow::bail!(
+            "a leader of this room runs: {}; end it first",
+            list.join(", ")
+        );
+    }
+    if room.path().join("jobs").is_dir() {
+        let pending = roomia_core::view::job_history(room, Utc::now())?
+            .iter()
+            .filter(|job| job.status.pending())
+            .count();
+        anyhow::ensure!(
+            pending == 0,
+            "{pending} job(s) of this room run, wait or are queued; let them finish or cancel them first"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a room whose project folder is gone, or that moved since it was recorded.
+fn ensure_room_not_moved(room: &Room) -> Result<()> {
+    use roomia_core::room_locator;
+
+    let workspace = room.workspace();
+    let workspace = roomia_platform::fs::canonicalize(&workspace)
+        .with_context(|| format!("could not resolve project folder {}", workspace.display()))?;
+    if let Some(id) = room.id()? {
+        let location = room_locator::locate(
+            &id,
+            room_locator::Candidates {
+                room: Some(room.path()),
+                workspace: Some(&workspace),
+            },
+        )?;
+        anyhow::ensure!(
+            !location.moved(),
+            "the room or project moved; run `roomia rooms relink` first"
+        );
+    }
     Ok(())
 }
 
@@ -3000,6 +3612,12 @@ fn jobs_command(
 ) -> Result<()> {
     let room = Room::open(room_path)?;
     let jobs = Jobs::new(&room);
+    // Not from a called agent: `[merge] unanswered_review` is the leader's and the user's.
+    if human_command().is_ok()
+        && let Err(error) = jobs.answer_unanswered(&room, chrono::Utc::now(), None)
+    {
+        eprintln!("roomia: unanswered reviews were left waiting: {error:#}");
+    }
     if let Some(id) = wait_finish {
         let reply = if provisional {
             jobs.wait_provisional(&id, timeout)?
@@ -3015,14 +3633,18 @@ fn jobs_command(
         println!("{status}");
     } else {
         for job in jobs.overview()? {
+            let suffix = |key: &str| {
+                job[key]
+                    .as_str()
+                    .map_or_else(String::new, |text| format!(" · {text}"))
+            };
             println!(
-                "{}  {}  {}{}",
+                "{}  {}  {}{}{}",
                 job["label"].as_str().unwrap_or_default(),
                 job["agent"].as_str().unwrap_or_default(),
                 job["task"].as_str().unwrap_or_default(),
-                job["phase"]
-                    .as_str()
-                    .map_or_else(String::new, |phase| format!(" · {phase}"))
+                suffix("phase"),
+                suffix("auto_review")
             );
             // C13: the full ask of a job stopped at a limit, indented under its line.
             if let Some(message) = job["message"].as_str() {
@@ -3071,7 +3693,11 @@ fn job_command(
     match id.as_str() {
         "cancel" => println!(
             "{}",
-            jobs.cancel(target.as_deref().context("missing job id to cancel")?)?
+            jobs.cancel(
+                target
+                    .as_deref()
+                    .context("missing job id to cancel (or pass --all)")?
+            )?
         ),
         "dismiss" => {
             human_command()?;
@@ -3103,6 +3729,48 @@ fn job_command(
         }
     }
     Ok(())
+}
+
+/// `roomia job cancel --all`: the app's "Cancel jobs and close", for this room only.
+fn cancel_all_jobs(id: &str, room_path: &Path) -> Result<()> {
+    anyhow::ensure!(id == "cancel", "--all requires job cancel");
+    human_command()?;
+    let room = Room::open(room_path)?;
+    let jobs = Jobs::new(&room);
+    let mut found = cancellable_jobs(&room)?;
+    if found.is_empty() {
+        println!("No running, waiting or queued jobs to cancel.");
+        return Ok(());
+    }
+    // Running jobs go last, so a chair one of them frees cannot start a queued job.
+    found.sort_by_key(|(_, status)| *status == JobStatus::Running);
+    for (id, _) in &found {
+        match jobs.cancel(&format!("id {id}")) {
+            Ok(reply) => println!("{reply}"),
+            Err(error) => eprintln!("{id}: {error:#}"),
+        }
+    }
+    // A job that ended on its own meanwhile is no failure; one still listed here is.
+    let left: Vec<String> = cancellable_jobs(&room)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    anyhow::ensure!(left.is_empty(), "still not cancelled: {}", left.join(", "));
+    Ok(())
+}
+
+/// The running, waiting and queued jobs of the room, the ones the app's close dialog cancels.
+fn cancellable_jobs(room: &Room) -> Result<Vec<(String, JobStatus)>> {
+    Ok(roomia_core::view::job_history(room, Utc::now())?
+        .into_iter()
+        .filter(|job| {
+            matches!(
+                job.status,
+                JobStatus::Running | JobStatus::Waiting | JobStatus::Queued
+            )
+        })
+        .map(|job| (job.id, job.status))
+        .collect())
 }
 
 fn languages_command(action: Option<LanguagesAction>, room_path: &Path) -> Result<()> {
@@ -3267,6 +3935,7 @@ fn plan_command(action: PlanAction, room_path: &Path) -> Result<()> {
                     agents: agents.into_iter().collect(),
                     mcp: false,
                     unattended: false,
+                    approval_prompt: None,
                 },
             )?;
             plan::print_status(&reply);
@@ -3286,6 +3955,14 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
             print!("{}", vault::init(&room, !no_instructions)?);
         }
         VaultAction::Notes { path } => print!("{}", vault::notes(&room, cwd, &path)?),
+        VaultAction::Claim { action } => match action {
+            ClaimAction::Add { text, lines } => {
+                print!("{}", vault::add_claim(&room, cwd, &text, &lines)?);
+            }
+            ClaimAction::List => print!("{}", vault::list_claims(&room)?),
+            ClaimAction::Check { ids } => print!("{}", vault::check_claims(&room, &ids)?),
+            ClaimAction::At { place } => print!("{}", vault::claims_at(&room, cwd, &place)?),
+        },
         VaultAction::Stats => print!("{}", vault::stats(&room)?),
         VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
         VaultAction::Scaffold { apply } => print!("{}", vault::scaffold(&room, apply)?),
@@ -3293,6 +3970,27 @@ fn vault_command(action: VaultAction, cwd: &Path, room_path: &Path) -> Result<()
         VaultAction::Rebuild => print!("{}", vault::rebuild(&room)?),
         VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
         VaultAction::Find { term } => print!("{}", vault::find(&room, &term.join(" "))?),
+        VaultAction::Explain {
+            parts,
+            apply,
+            agent,
+            language,
+            stop_on_stdin,
+            auto,
+        } => {
+            if auto {
+                vault::explain_auto(&room, language.as_deref())?;
+            } else {
+                vault::explain(
+                    &room,
+                    &parts,
+                    agent.as_deref(),
+                    language.as_deref(),
+                    apply,
+                    stop_on_stdin,
+                )?;
+            }
+        }
         VaultAction::Garden {
             plan: _,
             apply,
@@ -3466,7 +4164,7 @@ fn settings_command(action: SettingsAction) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn call_command(
     agent: String,
-    task: String,
+    (task, brief): (String, roomia_core::jobs::Brief),
     model: Option<String>,
     model_reason: Option<String>,
     role_reason: Option<String>,
@@ -3531,6 +4229,7 @@ fn call_command(
         &agent,
         &task,
         calls::Options {
+            brief,
             model,
             model_reason,
             role_reason,
@@ -3974,14 +4673,6 @@ fn open_command_run(agent: String, run: bool, room_path: &Path) -> Result<()> {
         user_terminal()?;
         let (instance, mut config) = interactive_instance(&agent, &room)?;
         instance.bind_login(&mut config)?;
-        let adapter = instance.adapter().name();
-        // Only the login folder a call saved its session in can resume it (#330).
-        if roomia_core::worker_folders::supports(adapter)
-            && let Some(session) = config.interactive_session(&room, adapter)
-            && let Some(login) = Jobs::new(&room).session_login(&session)?
-        {
-            config.worker = Some(roomia_core::worker_folders::WorkerCall::login_only(login));
-        }
         let mut command = interactive_command(&instance, &config, &room)?;
         config.env_args(&mut command, instance.adapter().name());
         command.env(core_instances::LEADER_VAR, instance.account_name());
@@ -4113,6 +4804,15 @@ fn link_account(room: &Room, name: &str, label: Option<&str>) -> Result<()> {
 fn interactive_instance(agent: &str, room: &Room) -> Result<(core_instances::Instance, Config)> {
     let settings = Settings::load(room.path())?;
     let instance = core_instances::Instance::resolve(room, &settings, agent)?;
+    // Claude and Codex agents can write to their session folders. An interactive launch
+    // could run commands they left there outside the sandbox.
+    anyhow::ensure!(
+        !roomia_core::worker_folders::supports(instance.adapter().name()),
+        "{}: an agent's session runs only in the sandbox, so it does not open interactively; \
+         continue it with `roomia call {} \"...\" --continue JOB`",
+        instance.name(),
+        shell_quote(instance.name())
+    );
     let mut config = Config {
         args: if trust::is_trusted(room)? {
             settings.args(agent).to_vec()
@@ -4152,9 +4852,12 @@ fn interactive_command(
 fn open_command(agent: &str, room: &Room) -> Result<String> {
     let (instance, config) = interactive_instance(agent, room)?;
     interactive_command(&instance, &config, room)?;
+    let program =
+        roomia_core::jobs::runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH"))
+            .context("could not find the roomia program")?;
     Ok(format!(
         "{} --room {} open {} --run",
-        shell_quote(&env::current_exe()?.to_string_lossy()),
+        shell_quote(&program.to_string_lossy()),
         shell_quote(&room.path().to_string_lossy()),
         shell_quote(instance.name()),
     ))
@@ -4174,6 +4877,7 @@ fn tests_detect_previews_then_writes_without_replacing_existing_settings() -> Re
         sub.join("package.json"),
         r#"{"scripts":{"test":"echo ok"}}"#,
     )?;
+    let _state = temp_state();
     let room = Room::init_with_workspace(dir.path().join("room"), Some(&project))?;
     let path = room.path().join("room.toml");
     let original = fs::read_to_string(&path)?
@@ -4217,6 +4921,19 @@ fn tests_detect_previews_then_writes_without_replacing_existing_settings() -> Re
 }
 
 #[cfg(test)]
+#[test]
+fn account_label_is_account_rename() -> Result<()> {
+    let Action::Account {
+        action: AccountAction::Rename { name, new },
+    } = Cli::try_parse_from(["roomia", "account", "label", "claude2", "work"])?.command
+    else {
+        unreachable!()
+    };
+    assert_eq!((name.as_str(), new.as_str()), ("claude2", "work"));
+    Ok(())
+}
+
+#[cfg(test)]
 fn with_test_home(test: &str, run: impl FnOnce(&std::path::Path)) {
     const CHILD: &str = "ROOMIA_UNIT_TEST_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(test) {
@@ -4247,6 +4964,15 @@ fn with_test_home(test: &str, run: impl FnOnce(&std::path::Path)) {
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Sends this thread's state records to a temp folder of their own, outside every fixture room.
+/// Keep both halves for as long as the room is in use.
+#[cfg(test)]
+fn temp_state() -> (tempfile::TempDir, roomia_core::TestStateHome) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = roomia_core::TestStateHome::set(dir.path().join("state"));
+    (dir, state)
 }
 
 #[cfg(test)]
@@ -4400,6 +5126,15 @@ fn approvals_refuse_an_answer_from_outside_a_user_terminal() {
                 },
                 ApprovalsAction::Deny {
                     id: request.id.clone(),
+                },
+                ApprovalsAction::Answer {
+                    id: request.id.clone(),
+                    decision: ApprovalAnswer::Approve,
+                },
+                ApprovalsAction::Policy {
+                    account: "claude2".into(),
+                    kind: "role".into(),
+                    decision: ApprovalPolicy::Allow,
                 },
             ] {
                 let error = approvals_command(action, room.path(), Some(room.path())).unwrap_err();

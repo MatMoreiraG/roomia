@@ -37,27 +37,19 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         // feeds account NAME), so its quota and the leader briefing see the reading.
         let (_, dir) = session_account("claude");
         let base = home.as_deref().unwrap_or_else(|| Path::new(""));
-        if cache_claude_status(
+        let _ = cache_claude_status(
             base,
             dir.as_deref(),
             session_id,
             total_api_duration_ms,
             limits,
             now,
-        )
-        .unwrap_or(false)
-        {
-            // And in the account's reading history, for the leader's burn rate.
-            let saved = roomia_core::quota::read_claude_saved(base, dir.as_deref(), now);
-            let _ = roomia_core::burn::record(
-                &roomia_core::burn::path(base, "claude", dir.as_deref()),
-                &saved,
-            );
-        }
+        );
     }
     report_session(&input);
-    record_leader_usage(&input, home.as_deref(), now);
-    let Some(room) = discover(explicit, &input) else {
+    let room = discover(explicit, &input);
+    record_leader_usage(&input, home.as_deref(), room.as_deref(), now);
+    let Some(room) = room else {
         return;
     };
     let settings = Settings::load(&room).unwrap_or_default();
@@ -160,7 +152,12 @@ fn report_session(input: &Value) {
     }
 }
 
-fn record_leader_usage(input: &Value, home: Option<&Path>, now: DateTime<Utc>) {
+fn record_leader_usage(
+    input: &Value,
+    home: Option<&Path>,
+    room: Option<&Path>,
+    now: DateTime<Utc>,
+) {
     if home.is_none()
         && !env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute())
     {
@@ -185,6 +182,7 @@ fn record_leader_usage(input: &Value, home: Option<&Path>, now: DateTime<Utc>) {
         session_id,
         "claude",
         &account_key,
+        room.map(roomia_core::leader_usage::room_key).as_deref(),
         now.timestamp(),
     );
 }

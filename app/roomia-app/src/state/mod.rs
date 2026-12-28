@@ -37,6 +37,7 @@ pub mod last_crash;
 pub mod leader;
 pub mod leader_chat;
 pub mod leader_status;
+pub mod line_claims;
 pub mod line_input;
 pub mod login;
 pub mod map_level;
@@ -80,6 +81,7 @@ pub mod updates;
 pub mod vault_index;
 pub mod vault_index_sync;
 pub mod wake;
+pub mod wiki_parts;
 
 use std::{
     collections::HashMap,

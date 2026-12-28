@@ -1,8 +1,11 @@
-//! The Jobs tab's reads and its one command. Like `read`, each is a plain blocking function the
-//! views run on background threads. Reads go through core's read-only job history: no lock, no
-//! writes, no child processes. Cancelling runs the `roomia` binary and never edits job files.
+//! The Jobs tab's reads and commands. Like `read`, each is a plain blocking function the views
+//! run on background threads. List and panel reads go through core's read-only job history: no
+//! lock and no writes; only the panel's changed files run Git (`jobs::findings`). Cancelling runs
+//! the `roomia` binary and never edits job files. Showing a diff and the review commands call core as the user: the app is the user's own
+//! screen, and core records the receipt and the decision.
 
 use std::{
+    collections::HashSet,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -11,9 +14,18 @@ use std::{
 };
 
 use chrono::Utc;
-use roomia_core::{adapter::capture, registry::RoomPaths, room::Room, view};
+use roomia_core::{
+    adapter::{self, capture},
+    jobs::{self, Jobs, NextStep, Reviewer},
+    registry::RoomPaths,
+    room::Room,
+    view,
+};
 
-use super::jobs::{JobDetail, JobRow, Stage};
+use super::{
+    jobs::{Cost, DiffDoc, JobDetail, JobRow, Report, Stage, is_gardener},
+    merge::Diff,
+};
 
 mod chat_tail;
 #[allow(unused_imports)]
@@ -27,18 +39,143 @@ fn open(path: &Path) -> Result<Room, String> {
 pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
     let room = open(path)?;
     let jobs = view::job_history(&room, Utc::now()).map_err(|error| format!("{error:#}"))?;
-    Ok(jobs
+    let mut reverted = HashSet::new();
+    let mut rows: Vec<JobRow> = jobs
         .iter()
-        .map(|job| JobRow {
-            stage: stage(&room, job),
-            ..JobRow::from_view(job)
+        .map(|job| {
+            let record = view::job_file(&room, &job.id, "json")
+                .ok()
+                .and_then(|path| std::fs::read(path).ok());
+            let record = record.as_deref();
+            reverted.extend(record.and_then(|record| jobs::standing_revert(record, job.status)));
+            JobRow {
+                stage: record.and_then(|record| Stage::of(job.status, record)),
+                review: record.and_then(|record| jobs::review_state(record, job.status)),
+                gardener: record.is_some_and(is_gardener),
+                ..JobRow::from_view(job)
+            }
         })
-        .collect())
+        .collect();
+    for row in &mut rows {
+        if let Some(review) = &mut row.review
+            && reverted.contains(&row.id)
+        {
+            review.revertible = false;
+        }
+    }
+    Ok(rows)
 }
 
-fn stage(room: &Room, job: &view::JobView) -> Option<Stage> {
-    let record = view::job_file(room, &job.id, "json").ok()?;
-    Stage::of(job.status, &std::fs::read(record).ok()?)
+/// Applies `[merge] unanswered_review` to the room at `path` as the app sees time pass. A landing
+/// runs in a `job-run` process of `binary`, never of the app itself, so without one it waits.
+pub fn answer_unanswered(binary: Result<PathBuf, String>, path: &Path) {
+    let Some(binary) = binary.ok().and_then(|path| std::path::absolute(path).ok()) else {
+        return;
+    };
+    if let Ok(room) = Room::open(path) {
+        // A job that could not be answered keeps waiting, and the list shows it.
+        let _ = Jobs::new(&room).answer_unanswered(&room, Utc::now(), Some(&binary));
+    }
+}
+
+/// The diff of job `id`, waiting for review or landed, split into lines. Core records its
+/// receipt, so this is only for "Open diff".
+pub fn diff(path: &Path, id: &str) -> Result<DiffDoc, String> {
+    let room = Room::open(path).map_err(|error| format!("{error:#}"))?;
+    let jobs = Jobs::new(&room);
+    let selector = format!("id {id}");
+    let mut shown = jobs
+        .show_diff(&room, &selector)
+        .map_err(|error| format!("{error:#}"))?;
+    let waiting = shown["waiting"] == true;
+    let mut take = |key: &str| match shown[key].take() {
+        serde_json::Value::String(text) => text,
+        _ => String::new(),
+    };
+    let (commit, receipt, text) = (take("commit"), take("receipt"), take("diff"));
+    // Only a waiting job's changes can be picked. A diff they cannot be read for is still shown,
+    // and is then approved or rejected whole.
+    let units = if waiting {
+        jobs.review_units(&room, &selector, &commit)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(DiffDoc::new(commit, receipt, text).with_units(units))
+}
+
+/// What the user does to a job from the Jobs tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewCommand {
+    Mark {
+        receipt: String,
+    },
+    /// `dropped` names the changes of the diff to leave out.
+    Approve {
+        receipt: String,
+        reason: String,
+        dropped: Vec<usize>,
+    },
+    SendBack {
+        note: String,
+    },
+    Reject {
+        reason: String,
+    },
+    AskLeader {
+        reason: String,
+    },
+    Next {
+        step: NextStep,
+    },
+    Revert,
+}
+
+/// Runs `command` on job `id` as the user. An approval or send-back returns once core has handed
+/// it to a `roomia job-run` process of the `binary`.
+pub fn review(
+    binary: Result<PathBuf, String>,
+    path: &Path,
+    id: &str,
+    command: ReviewCommand,
+) -> Result<(), String> {
+    let room = Room::open(path).map_err(|error| format!("{error:#}"))?;
+    let jobs = Jobs::new(&room);
+    let selector = format!("id {id}");
+    let program = || -> Result<PathBuf, String> {
+        let binary = binary.map_err(|error| format!("No roomia binary\n{error}"))?;
+        std::path::absolute(binary).map_err(|error| error.to_string())
+    };
+    let done = match command {
+        ReviewCommand::Mark { receipt } => {
+            jobs.mark_reviewed(&room, &selector, Reviewer::User, &receipt)
+        }
+        ReviewCommand::Approve {
+            receipt,
+            reason,
+            dropped,
+        } => jobs.hand_off_approval_by(
+            &room,
+            Reviewer::User,
+            &selector,
+            &receipt,
+            &reason,
+            &dropped,
+            Some(&program()?),
+        ),
+        ReviewCommand::SendBack { note } => {
+            adapter::hand_off_send_back_by(&room, &selector, &note, &program()?)
+        }
+        ReviewCommand::Reject { reason } => {
+            jobs.reject_review_by(&room, Reviewer::User, &selector, &reason)
+        }
+        ReviewCommand::AskLeader { reason } => jobs.ask_leader_review(&room, &selector, &reason),
+        ReviewCommand::Next { step } => jobs.choose_next_step(&room, &selector, step),
+        ReviewCommand::Revert => {
+            jobs.hand_off_revert(&room, &selector, Reviewer::User, Some(&program()?))
+        }
+    };
+    done.map(drop).map_err(|error| format!("{error:#}"))
 }
 
 /// One job's record, its final reply when there is one, and its raw log's path. At most
@@ -46,19 +183,51 @@ fn stage(room: &Room, job: &view::JobView) -> Option<Stage> {
 /// is.
 pub fn detail(path: &Path, id: &str, reply_bytes: u64) -> Result<JobDetail, String> {
     let room = open(path)?;
-    let job = view::job_view(&room, id, Utc::now()).map_err(|error| format!("{error:#}"))?;
+    let mut job = view::job_view(&room, id, Utc::now()).map_err(|error| format!("{error:#}"))?;
     let file = |extension| view::job_file(&room, id, extension).map_err(|error| error.to_string());
     let (reply, reply_cut) = match read_capped(&file("md")?, reply_bytes) {
         Some((text, cut)) => (Some(text), cut),
         None => (None, false),
     };
     let log = Some(file("log")?).filter(|log| log.is_file());
+    // The record `job_view` already parsed carries the prompt provenance; the app does not
+    // read the record a second time for it.
+    let prompt_parts = job.prompt_parts.take();
     Ok(JobDetail {
+        report: report(&room, id),
         job,
         reply,
         reply_cut,
         log,
+        prompt_parts,
     })
+}
+
+/// The changed files, review verdict and tokens of job `id`; a part that cannot be read is left
+/// out, and the rest of the panel still shows.
+fn report(room: &Room, id: &str) -> Report {
+    let cost = room.cost_history().ok().and_then(|history| {
+        Cost::total(
+            history
+                .iter()
+                .filter(|call| call.job.as_deref() == Some(id))
+                .map(|call| (call.input_tokens, call.cached_tokens, call.output_tokens)),
+        )
+    });
+    match jobs::findings(room, id, Utc::now()) {
+        Ok(found) => Report {
+            changes: found.changes.map(|changes| match changes {
+                Ok(files) => Diff::Ready(files),
+                Err(error) => Diff::Failed(error),
+            }),
+            verdict: found.verdict,
+            cost,
+        },
+        Err(_) => Report {
+            cost,
+            ..Report::default()
+        },
+    }
 }
 
 /// Up to `limit` bytes of a text file and whether there was more; `None` when it cannot be read.
@@ -137,6 +306,7 @@ mod tests {
     use std::{ffi::OsStr, fs};
 
     use super::*;
+    use crate::state::jobs::PromptPart;
 
     #[test]
     fn cancel_passes_room_and_id_as_separate_arguments() {
@@ -196,7 +366,12 @@ mod tests {
         let new_record = jobs.join("new.json");
         let merged = fs::read_to_string(&new_record).unwrap().replacen(
             '{',
-            r#"{"merge":{"state":"accepted"},"#,
+            r#"{"merge":{"state":"accepted"},"prompt_parts":[
+                {"name":"task","author":"caller","start":0,"end":10},
+                {"name":"brief_goal","author":"caller","start":10,"end":30},
+                {"name":"vault_draft","author":"vault","start":30,"end":55},
+                {"name":"odd","author":"roomia","start":9,"end":4},
+                {"name":"capabilities","author":"roomia","start":55,"end":90}],"#,
             1,
         );
         fs::write(new_record, merged).unwrap();
@@ -218,8 +393,93 @@ mod tests {
         assert_eq!(old.log, Some(jobs.join("old.log")));
         let new = detail(&room, "new", 256 * 1024).unwrap();
         assert_eq!((new.reply, new.log), (None, None));
+        // The saved prompt provenance: byte lengths and a backwards range read as zero.
+        // (Core writes only well-formed entries; a malformed one fails the record read
+        // itself, so the detail read fails with it.)
+        assert_eq!(
+            new.prompt_parts,
+            Some(vec![
+                PromptPart {
+                    name: "task".into(),
+                    author: "caller".into(),
+                    bytes: 10,
+                },
+                PromptPart {
+                    name: "brief_goal".into(),
+                    author: "caller".into(),
+                    bytes: 20,
+                },
+                PromptPart {
+                    name: "vault_draft".into(),
+                    author: "vault".into(),
+                    bytes: 25,
+                },
+                PromptPart {
+                    name: "odd".into(),
+                    author: "roomia".into(),
+                    bytes: 0,
+                },
+                PromptPart {
+                    name: "capabilities".into(),
+                    author: "roomia".into(),
+                    bytes: 35,
+                },
+            ])
+        );
+        // A job recorded before Memory 3.6 has no provenance.
+        assert_eq!(old.prompt_parts, None);
         assert!(detail(&room, "../old", 256 * 1024).is_err());
         assert!(history(&dir.path().join("gone")).is_err());
+    }
+
+    #[test]
+    fn prompt_parts_cover_missing_empty_and_malformed_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = roomia_platform::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("project");
+        let room = project.join(".roomia");
+        let jobs = room.join("jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::write(room.join("sessions.json"), "{}").unwrap();
+        fs::write(
+            room.join("room.toml"),
+            format!("workspace = {project:?}\n[room]\nchairs = 1\n"),
+        )
+        .unwrap();
+        let record = |prompt_parts: &str| {
+            format!(
+                r#"{{"id":"job","status":"done","agent":"codex","model":null,
+                   "effort":null,"task":"task","started":"2026-12-01T10:00:00Z",
+                   "finished":"2026-12-01T10:00:00Z","pid":0,"session":null,"error":null{prompt_parts}}}"#
+            )
+        };
+        // Missing: a record from before Memory 3.6 has no provenance, and neither does
+        // one that stores an explicit null.
+        for missing in ["", r#","prompt_parts":null"#] {
+            fs::write(jobs.join("job.json"), record(missing)).unwrap();
+            assert_eq!(
+                detail(&room, "job", 256 * 1024).unwrap().prompt_parts,
+                None,
+                "{missing}"
+            );
+        }
+        // Empty: the field is there but lists no parts.
+        fs::write(jobs.join("job.json"), record(r#","prompt_parts":[]"#)).unwrap();
+        assert_eq!(
+            detail(&room, "job", 256 * 1024).unwrap().prompt_parts,
+            Some(Vec::new())
+        );
+        // Malformed: a part without its fields, or a field that is not a list, makes the
+        // record unreadable, so the detail read fails instead of showing partial data.
+        for bad in [
+            r#","prompt_parts":[{"name":"task"}]"#,
+            r#","prompt_parts":{"name":"task"}"#,
+            r#","prompt_parts":[{"name":"task","author":"caller","start":"x","end":4}]"#,
+        ] {
+            fs::write(jobs.join("job.json"), record(bad)).unwrap();
+            assert!(detail(&room, "job", 256 * 1024).is_err(), "{bad}");
+        }
     }
 
     #[test]

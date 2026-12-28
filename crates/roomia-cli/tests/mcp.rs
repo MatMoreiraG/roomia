@@ -215,12 +215,17 @@ fn write_fixture_script(path: &Path, script: &str) -> Result<()> {
 }
 
 fn mcp(room: &Room, fixture: &Path) -> std::io::Result<std::process::Child> {
-    cli(room, fixture)
+    mcp_command(room, fixture).spawn()
+}
+
+fn mcp_command(room: &Room, fixture: &Path) -> Command {
+    let mut command = cli(room, fixture);
+    command
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    command
 }
 
 fn cli(room: &Room, fixture: &Path) -> Command {
@@ -512,6 +517,62 @@ fn unread_mail_blocks_every_tool_but_readmail_and_job_cancel() -> Result<()> {
     );
     assert!(awaited.contains("job b finished"), "{awaited}");
     assert_eq!(content(&replies[1]), "no mail");
+    Ok(())
+}
+
+#[test]
+fn provisional_mail_comes_with_the_reply_and_other_mail_still_blocks() -> Result<()> {
+    use roomia_core::{leader_mail, mailbox::Envelope};
+
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(dir.path().join("mail-gate-on"), "")?;
+    let mailbox = leader_mail::open(room.path())?;
+    let mut provisional = Envelope::new("1 provisional result");
+    provisional
+        .provisional
+        .push("j1 provisional: add docs".into());
+    assert_eq!(mailbox.deliver(provisional.clone())?, 1);
+
+    // The call runs, its reply carries the mail, and the mail counts as read.
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "room_status", json!({"compact": true}))],
+        false,
+    )?;
+    let status = data(&replies[0]);
+    assert!(status["merge_queue"].is_object(), "{status}");
+    assert!(
+        status["unread_mail"]
+            .as_str()
+            .is_some_and(|mail| mail.contains("j1 provisional: add docs")),
+        "{status}"
+    );
+    // The server marks the mail after writing the reply, so it is checked once it has exited.
+    assert_eq!(mailbox.mark()?, 1);
+
+    // One finished job among the unread mail keeps the refusal, with all of it.
+    assert_eq!(mailbox.deliver(provisional)?, 2);
+    let mut finished = Envelope::new("1 job finished");
+    finished.jobs.push("j2 finished".into());
+    assert_eq!(mailbox.deliver(finished)?, 3);
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "room_status", json!({"compact": true}))],
+        false,
+    )?;
+    let text = content(&replies[0]);
+    assert!(
+        text.starts_with("Your call to room_status was not run because you had unread mail."),
+        "{text}"
+    );
+    assert!(
+        text.contains("j1 provisional") && text.contains("j2 finished"),
+        "{text}"
+    );
+    assert_eq!(mailbox.mark()?, 3);
     Ok(())
 }
 
@@ -1514,20 +1575,19 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     );
     assert_eq!(event["kind"], "finished");
 
-    // A server shows the event in its footer, on every reply, then stops before the leader
-    // reads it.
+    // A server shows the event in its footer, once while nothing changes, then stops before
+    // the leader reads it.
     let replies = mcp(&[
         tool(2, "room_status", json!({"compact":true})),
         tool(3, "job_status", json!({})),
     ])?;
-    for reply in &replies {
-        let footer = data(reply)["inbox"].as_str().unwrap().to_owned();
-        assert!(
-            footer.starts_with(&format!("1 unread ({id} done)")),
-            "{footer}"
-        );
-        assert!(footer.ends_with("last seq 1. Call inbox."), "{footer}");
-    }
+    let footer = data(&replies[0])["inbox"].as_str().unwrap().to_owned();
+    assert!(
+        footer.starts_with(&format!("1 unread ({id} done)")),
+        "{footer}"
+    );
+    assert!(footer.ends_with("last seq 1. Call inbox."), "{footer}");
+    assert!(!content(&replies[1]).contains("Call inbox."));
     assert!(!room.path().join("leader-inbox.json").exists());
 
     // The restarted server delivers it, once.
@@ -1892,7 +1952,8 @@ fn scripted_conversation() -> Result<()> {
         .iter()
         .find(|tool| tool["name"] == "call_agent")
         .unwrap();
-    assert_eq!(call["inputSchema"]["required"], json!(["task"]));
+    // `task` or `goal`, which the call checks itself.
+    assert_eq!(call["inputSchema"]["required"], json!([]));
     assert!(call["inputSchema"].get("then").is_none());
     assert!(
         call["inputSchema"]["properties"]
@@ -1939,7 +2000,8 @@ fn scripted_conversation() -> Result<()> {
     assert!(!minutes.contains("Earlier entry"));
     assert_eq!(response[7]["error"]["code"], -32601);
     assert_eq!(response[8]["result"], json!({}));
-    assert!(content(&response[9]).ends_with(" open codex --run"));
+    assert_eq!(response[9]["result"]["isError"], true);
+    assert!(content(&response[9]).contains("roomia call codex \"...\" --continue JOB"));
     assert_eq!(response[10]["result"]["isError"], true);
     assert_eq!(response[11]["error"]["code"], -32700);
     assert!(response[11]["id"].is_null());
@@ -2168,7 +2230,7 @@ fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()
     not(target_os = "linux"),
     ignore = "the role sandbox is Linux-only (bubblewrap) for now"
 )]
-fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role() -> Result<()> {
+fn call_agent_refuses_test_requests_only_with_check_enabled_and_a_writing_role() -> Result<()> {
     skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -2186,7 +2248,7 @@ fn call_agent_refuses_test_requests_only_with_the_check_gate_and_a_writing_role(
         }
         Ok(transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?.remove(0))
     };
-    let refusal = "The merge queue check gate runs this room's tests when the job finishes and \
+    let refusal = "The merge queue runs this room's tests when the job finishes and \
                    sends failures back to the agent. Remove the request to run tests or clippy \
                    from the task. Ask for cargo fmt only. Test counts come from the merge record \
                    in job_result.\nThe offending line is \"Run `cargo test --workspace`.\"";
@@ -3278,9 +3340,21 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             .args(args)
             .output()
     };
+    // Under load the server has been killed by SIGKILL (issue 355; inferred: the kernel's
+    // out-of-memory killer). `job_status` only reads, so it is safe to ask a new server.
     let status = |id: &str| -> Result<Value> {
-        let response = mcp("job_status", json!({"id": id}))?;
-        Ok(data(&response))
+        let mut kills = 0;
+        loop {
+            match mcp("job_status", json!({"id": id})) {
+                Ok(response) => return Ok(data(&response)),
+                Err(error) if kills < 3 && error.to_string().contains("(SIGKILL)") => {
+                    kills += 1;
+                    eprintln!("retrying job_status: {error:#}");
+                    thread::sleep(Wait::from_secs(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     };
     // A finished job cannot change state, so that fails at once; the deadline is only a backstop
     // for a loaded machine.
@@ -3830,7 +3904,7 @@ fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
         let card = data(reply);
         let card = card["card"].as_str().unwrap();
         if name != "leader" {
-            assert!(card.contains("The check gate runs the tests."), "{card}");
+            assert!(card.contains("The merge queue runs the tests."), "{card}");
             assert!(card.contains("the merge record of job_result"), "{card}");
         }
         rest = rest.strip_prefix(card).unwrap();
@@ -3889,7 +3963,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     ]);
     let replies = transcript(&room, dir.path(), &requests, false)?;
     let test_rule = "Never ask a called agent to run the test suite or clippy because the merge \
-                     queue check gate runs them and sends failures back.";
+                     queue runs them and sends failures back.";
     for (version, reply) in versions.iter().zip(&replies) {
         assert_eq!(reply["result"]["protocolVersion"], *version);
         let instructions = reply["result"]["instructions"].as_str().unwrap();
@@ -3908,7 +3982,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "gemini_handoff",
             "verbatim",
             "report unread finishes together.",
-            "The merge queue check gate runs the checks.",
+            "The merge queue runs the checks.",
             test_rule,
         ] {
             assert!(instructions.contains(fragment));
@@ -3925,15 +3999,19 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     assert!(description.contains("gemini_handoff"));
     assert!(description.contains(test_rule));
     let message = content(&replies[5]);
-    let paste = message.strip_prefix("Open agy and paste: ").unwrap();
+    // An installed clipboard tool may fail here (no display), and the reply says so.
+    let (_, paste) = message.split_once("paste: ").unwrap();
     assert!(!paste.contains('\n'));
-    // Only where no installed wl-copy comes before the fixture's (and Windows has none).
+    // Only where no installed wl-copy comes before the fixture's (and Windows has none), and
+    // there is no pbcopy, which roomia tries first on macOS.
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let installed = roomia_core::platform::os::programs::helper_dirs()
         .into_iter()
         .filter(|dir| home.as_ref().is_none_or(|home| !dir.starts_with(home)))
-        .any(|dir| dir.join("wl-copy").exists());
-    if cfg!(unix) && !installed {
+        .any(|dir| dir.join("wl-copy").exists() || dir.join("pbcopy").exists());
+    let fixture_copies = cfg!(unix) && !installed;
+    if fixture_copies {
+        assert!(message.starts_with("Open agy and paste: "), "{message}");
         assert_eq!(fs::read_to_string(clipboard)?, paste);
     }
 
@@ -4000,7 +4078,13 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     );
     let cli = run(&["handoff", "gemini", "Second task"])?.wait_with_output()?;
     assert!(cli.status.success());
-    assert!(String::from_utf8(cli.stdout)?.starts_with("Open agy and paste: "));
+    // An installed clipboard tool may fail here, and then the output must say so.
+    let stdout = String::from_utf8(cli.stdout)?;
+    assert!(
+        stdout.starts_with("Open agy and paste: ")
+            || !fixture_copies && stdout.starts_with("Nothing was copied to the clipboard."),
+        "{stdout}"
+    );
     Ok(())
 }
 
@@ -5833,6 +5917,69 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
     Ok(())
 }
 
+/// The optional fields only add their own text: a call without them, or with blank ones, sends
+/// the prompt it always did. No vault, so earlier jobs add no pointers between the calls.
+#[test]
+fn call_agent_optional_fields_extend_the_task_and_nothing_else() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\n",
+    )?;
+    let last_prompt = dir.path().join("last-prompt");
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+for prompt do :; done
+printf '%s' "$prompt" > '{}'
+echo '{{"type":"thread.started","thread_id":"fixture"}}'
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+"#,
+            last_prompt.display()
+        ),
+    )?;
+    roomia_core::make_test_program(&fake)?;
+    let prompt_of = |args: Value| -> Result<String> {
+        let mut call = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex"});
+        call.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let reply = transcript(&room, dir.path(), &[tool(1, "call_agent", call)], false)?;
+        assert_eq!(data(&reply[0])["text"], "done");
+        Ok(fs::read_to_string(&last_prompt)?)
+    };
+    let plain = prompt_of(json!({"task": "Answer"}))?;
+    let blank = prompt_of(json!({"task": "Answer", "goal": "", "decided": []}))?;
+    assert_eq!(blank.as_bytes(), plain.as_bytes());
+    assert!(!plain.contains("Goal:"), "{plain}");
+    let full = prompt_of(json!({
+        "task": "Answer", "goal": "Be brief", "decided": ["No tables"],
+        "limits": "Read nothing", "where": "No file", "done": "One line"
+    }))?;
+    let added = "Answer\n\nGoal: Be brief\nDecided:\n- No tables\nLimits: Read nothing\n\
+                 Where: No file\nDone when: One line";
+    assert!(full.contains(added), "{full}");
+    let goal_only = prompt_of(json!({"goal": "Be brief"}))?;
+    assert!(goal_only.contains("Goal: Be brief"), "{goal_only}");
+    let neither = transcript(
+        &room,
+        dir.path(),
+        &[tool(
+            1,
+            "call_agent",
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","done":"One line"}),
+        )],
+        false,
+    )?;
+    assert!(content(&neither[0]).contains("call_agent needs a task or a goal"));
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -6903,6 +7050,10 @@ fn leader_review_send_back_reuses_the_job_and_rejection_keeps_saved_work() -> Re
     );
     let rejected: Value = serde_json::from_slice(&rejected.stdout)?;
     assert_eq!(rejected["verdict"], "rejected");
+    // Run from no terminal, so the leader's options: no "let the leader decide".
+    let steps = rejected["next_steps"].as_array().context("next steps")?;
+    assert_eq!(steps.len(), 4, "{rejected}");
+    assert!(steps[0].as_str().unwrap().contains("from_saved"));
     assert_eq!(rejected["work"]["commit"], diff["commit"]);
     assert!(Path::new(rejected["work"]["patch"].as_str().unwrap()).is_file());
     assert_eq!(
@@ -8240,17 +8391,17 @@ fn a_renamed_account_links_and_unlinks_by_its_id() -> Result<()> {
 fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path())?;
-    room.set_session("codex", "fixture")?;
+    room.set_session("opencode", "fixture")?;
     let output = roomia_command(dir.path())
         .arg("--room")
         .arg(room.path())
-        .args(["open", "codex"])
+        .args(["open", "opencode"])
         .output()?;
     assert!(output.status.success());
     assert!(
         String::from_utf8(output.stdout)?
             .trim()
-            .ends_with(" open codex --run")
+            .ends_with(" open opencode --run")
     );
     assert!(
         String::from_utf8(output.stderr)?
@@ -10028,12 +10179,82 @@ fn background_calls_below_cap_need_no_terminal() -> Result<()> {
         .output()?;
     assert!(!blocked.status.success());
     assert!(String::from_utf8(blocked.stderr)?.contains("cap reached"));
-    let own_session = terminal_output(cli(&room, home).args(["open", "codex", "--run"]))?;
-    assert!(
-        own_session.status.success(),
-        "{}",
-        String::from_utf8_lossy(&own_session.stderr)
-    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_deadline_forces_background_calls_and_explains_each_one() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 50)?;
+    fs::write(room.path().join("room.toml"), "[calls]\nmode = 'sync'\n")?;
+    let call = |seconds: &str, background: Value, dry_run: bool| -> Result<Value> {
+        let mut child = mcp_command(&room, home)
+            .env("ROOMIA_CLIENT_CALL_SECONDS", seconds)
+            .spawn()?;
+        let request = tool(
+            1,
+            "call_agent",
+            json!({
+                "plan": "none", "reason": OUTSIDE_REASON, "agent": "codex", "task": "Review",
+                "background": background, "dry_run": dry_run,
+            }),
+        );
+        writeln!(child.stdin.take().unwrap(), "{request}")?;
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(data(&serde_json::from_slice(&output.stdout)?))
+    };
+
+    let dry = call("30", Value::Null, true)?;
+    assert_eq!(dry["background"], false, "{dry}");
+    let dry = call("180", json!(false), true)?;
+    assert_eq!(dry["background"], true, "{dry}");
+    assert!(dry["note"].as_str().unwrap().contains("Dry run"));
+
+    for background in [json!(false), Value::Null] {
+        let started = call("180", background, false)?;
+        let note = started["note"]
+            .as_str()
+            .context("missing client deadline note")?;
+        assert!(
+            note.contains("180 seconds") && note.contains("awaitmail"),
+            "{started}"
+        );
+        assert!(started["text"].is_null(), "{started}");
+        let id = started["id"].as_str().context("missing job ID")?;
+        wait_for_job_status(&room, id, "done")?;
+        // Read the finished job before the next call meets the leader's unread-result lock.
+        let result = tool(2, "job_result", json!({"id": format!("id {id}")}));
+        let replies = transcript(&room, home, &[result], false)?;
+        assert_eq!(data(&replies[0])["text"], "codex reply");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_refuses_claude_and_codex_agent_sessions_in_a_user_terminal() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 50)?;
+    for agent in ["claude", "codex"] {
+        room.set_session(agent, "fixture")?;
+        let output = terminal_output(cli(&room, home).args(["open", agent, "--run"]))?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains(&format!("roomia call {agent} \"...\" --continue JOB")),
+            "{stderr}"
+        );
+    }
     Ok(())
 }
 
@@ -11109,8 +11330,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 }
 
 #[test]
-fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_results() -> Result<()>
-{
+fn the_inbox_footer_shows_on_change_and_status_still_shows_the_unread_results() -> Result<()> {
     let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
@@ -11183,8 +11403,8 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
         response(&mut output)
     };
     // The records were written behind Roomia's back, as by an older binary: the first reply
-    // logs them, oldest finish first. The footer then stays on every reply, not only when a
-    // new finish arrives, until the inbox delivers the events.
+    // logs them, oldest finish first. The footer then returns only when the unread set
+    // changes.
     let inbox = format!(
         "3 unread ({old} done, {fresh} done, {failed} failed), oldest 8m, 1 failed, last seq 3. \
          Call inbox."
@@ -11194,11 +11414,11 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
         inbox
     );
     let status = data(&call(2, "room_status", json!({"compact":true}))?);
-    assert_eq!(status["inbox"], inbox);
+    assert!(status.get("inbox").is_none(), "{status}");
     assert!(status.get("owed").is_none());
     assert!(status.get("board").is_none());
-    assert!(content(&call(3, "cost", json!({}))?).ends_with(&format!("\ninbox: {inbox}")));
-    assert!(content(&call(4, "missing_tool", json!({}))?).ends_with(&format!("\ninbox: {inbox}")));
+    assert!(!content(&call(3, "cost", json!({}))?).contains("\ninbox: "));
+    assert!(!content(&call(4, "missing_tool", json!({}))?).contains("\ninbox: "));
     // A reply that delivers a result leaves it out of its own footer.
     assert_eq!(
         data(&call(5, "job_result", json!({"id":old}))?)["inbox"],
@@ -11217,24 +11437,26 @@ fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_resu
             result["partial_reply"],
             json!(room.path().join("jobs").join(format!("{failed}.md")))
         );
-        assert_eq!(
-            result["inbox"],
-            format!("1 unread ({fresh} done), oldest 1m, last seq 3. Call inbox.")
-        );
+        // Reading the failed job changes the set once; reading it again changes nothing.
+        if id == 6 {
+            assert_eq!(
+                result["inbox"],
+                format!("1 unread ({fresh} done), oldest 1m, last seq 3. Call inbox.")
+            );
+        } else {
+            assert!(result.get("inbox").is_none(), "{result}");
+        }
     }
     assert!(bar()?.contains("1 unread"));
     let status = data(&call(8, "room_status", json!({"compact":true}))?);
-    assert_eq!(
-        status["inbox"],
-        format!("1 unread ({fresh} done), oldest 1m, last seq 3. Call inbox.")
-    );
+    assert!(status.get("inbox").is_none(), "{status}");
     assert_eq!(status["unread_jobs"][0]["id"], fresh);
     let later = fixture("later", "done", 0)?;
-    let notice = data(&call(9, "agent_manual", json!({"agent":"codex"}))?);
-    assert_eq!(
-        notice["inbox"],
-        format!("2 unread ({fresh} done, {later} done), oldest 1m, last seq 4. Call inbox.")
+    // A new finish brings the footer back, here on a text reply.
+    let notice = format!(
+        "\ninbox: 2 unread ({fresh} done, {later} done), oldest 1m, last seq 4. Call inbox."
     );
+    assert!(content(&call(9, "cost", json!({}))?).ends_with(&notice));
     let delivered = data(&call(10, "inbox", json!({}))?);
     let events: Vec<_> = delivered["events"]
         .as_array()

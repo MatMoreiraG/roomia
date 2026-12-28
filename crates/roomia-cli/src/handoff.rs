@@ -1,44 +1,33 @@
-use std::{
-    io::Write,
-    process::Stdio,
-    thread,
-    time::{Duration, Instant},
-};
-
 use anyhow::Result;
 use roomia_core::{jobs::Jobs, room::Room};
+use roomia_platform::desktop;
 
 pub fn gemini(room: &Room, task: &str) -> Result<String> {
     let instruction = Jobs::new(room).gemini_handoff(room, task)?;
-    if !copy("wl-copy", &[], &instruction) {
-        copy("xclip", &["-selection", "clipboard"], &instruction);
-    }
-    Ok(format!("Open agy and paste: {instruction}"))
+    let copied = desktop::copy_text(&instruction);
+    Ok(message(&instruction, copied))
 }
 
-fn copy(program: &str, args: &[&str], text: &str) -> bool {
-    let Ok(mut child) = roomia_core::platform::os::programs::named(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let written = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-    let started = Instant::now();
-    while written && started.elapsed() < Duration::from_millis(250) {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => break,
-        }
+fn message(instruction: &str, copied: bool) -> String {
+    if copied {
+        format!("Open agy and paste: {instruction}")
+    } else {
+        format!(
+            "Nothing was copied to the clipboard. Copy this yourself, open agy and paste: \
+             {instruction}"
+        )
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_when_nothing_was_copied() {
+        assert_eq!(message("do it", true), "Open agy and paste: do it");
+        let failed = message("do it", false);
+        assert!(failed.starts_with("Nothing was copied"), "{failed}");
+        assert!(failed.ends_with("paste: do it"), "{failed}");
+    }
 }

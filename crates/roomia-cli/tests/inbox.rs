@@ -4,6 +4,7 @@ use std::{fs, process::Command};
 
 use anyhow::{Result, ensure};
 use roomia_core::{
+    TestStateHome,
     events::{self, Event, Kind},
     leader_mail,
     room::Room,
@@ -49,6 +50,7 @@ fn event(key: &str) -> Event {
 #[test]
 fn inbox_clear_drops_the_unread_events() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let _state = TestStateHome::set(root.path().join("state"));
     let project = root.path().join("project");
     fs::create_dir(&project)?;
     let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
@@ -71,6 +73,7 @@ fn inbox_clear_drops_the_unread_events() -> Result<()> {
 #[test]
 fn mail_status_reports_watermarks_without_marking_read() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let _state = TestStateHome::set(root.path().join("state"));
     let project = root.path().join("project");
     fs::create_dir(&project)?;
     let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;

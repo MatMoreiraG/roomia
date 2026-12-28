@@ -17,7 +17,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    jobs::{JobSummary, Jobs, Status, runner_alive},
+    jobs::{JobSummary, Jobs, Status, birth_here, runner_alive},
     room::Room,
     room_identity::{Binding, DirectoryId, RoomId},
     room_locator::{self, Candidates, RoomLocation},
@@ -47,12 +47,16 @@ pub(crate) struct Entry {
 pub(crate) struct Process {
     pub(crate) pid: u32,
     pub(crate) birth: Option<u64>,
+    /// The boot `birth` counts from; entries of older versions do not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boot: Option<u64>,
 }
 
 impl Process {
     /// Alive as a runner of job `id` in `room`, which also covers a pid this process cannot see.
     pub(crate) fn alive(self, room: &Path, id: &str) -> bool {
-        self.pid != 0 && runner_alive(&room.join("jobs"), id, self.pid, self.birth)
+        let birth = birth_here(self.birth, self.boot);
+        self.pid != 0 && runner_alive(&room.join("jobs"), id, self.pid, birth)
     }
 }
 
@@ -80,14 +84,26 @@ impl<'a> Event<'a> {
         birth: Option<u64>,
         finished: Option<DateTime<Utc>>,
     ) -> Self {
-        let process = ((status.seated() || status == Status::Queued) && pid != 0)
-            .then_some(Process { pid, birth });
+        let process =
+            ((status.seated() || status == Status::Queued) && pid != 0).then_some(Process {
+                pid,
+                birth,
+                boot: None,
+            });
         Self {
             id,
             seated: process.and(Some(agent)).filter(|_| status.seated()),
             process,
             finished,
         }
+    }
+
+    /// Names the boot the process's start time counts from.
+    pub(crate) fn in_boot(mut self, boot: Option<u64>) -> Self {
+        if let Some(process) = &mut self.process {
+            process.boot = boot;
+        }
+        self
     }
 
     fn changes(&self, entry: &Entry) -> bool {
@@ -229,12 +245,44 @@ pub(crate) fn binding_key(dir: &Path, key: &str, id: &RoomId) -> Result<String> 
     Ok(separate)
 }
 
-pub(crate) fn unbound_room_key(legacy: &str, directory: &DirectoryId) -> Result<String> {
-    Ok(state::digest(&serde_json::to_vec(&(
-        "unbound room",
-        legacy,
-        directory,
-    ))?))
+/// The key of an unenrolled directory at a spelling another room owns. `dir` is the registry.
+pub(crate) fn unbound_room_key(
+    dir: &Path,
+    legacy: &str,
+    directory: &DirectoryId,
+) -> Result<String> {
+    let base = dir.parent().context("registry has no state directory")?;
+    let checkouts = std::cell::OnceCell::new();
+    directory.saved_digest(
+        |directory| {
+            Ok(state::digest(&serde_json::to_vec(&(
+                "unbound room",
+                legacy,
+                directory,
+            ))?))
+        },
+        |key| {
+            for path in [
+                keyed_entry(dir, key),
+                base.join("sandbox-ack").join(format!("{key}.json")),
+                base.join("approved").join(format!("{key}.jsonl")),
+            ] {
+                if path.try_exists()? {
+                    return Ok(true);
+                }
+            }
+            // Job checkouts are named `<room key>-<job id>`.
+            let checkouts = checkouts.get_or_init(|| {
+                fs::read_dir(base.join("worktrees"))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .collect::<Vec<_>>()
+            });
+            let prefix = format!("{key}-");
+            Ok(checkouts.iter().any(|name| name.starts_with(&prefix)))
+        },
+    )
 }
 
 fn key_for_path(dir: &Path, room: &Path) -> Result<String> {
@@ -254,7 +302,7 @@ pub(crate) fn storage_key(dir: &Path, room: &Room) -> Result<String> {
             // Legacy enrollment looks up the key this spelling used before the rename.
             // An unbound replacement uses its own directory identity for these stores.
             let directory = DirectoryId::of_path(room.path())?;
-            return unbound_room_key(&legacy, &directory);
+            return unbound_room_key(dir, &legacy, &directory);
         }
         return Ok(legacy);
     };
@@ -341,7 +389,11 @@ fn lock_updates(dir: &Path) -> Result<state::UnlockOnDrop> {
     Ok(state::UnlockOnDrop(file))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn check_target(dir: &Path, key: &str, target: &Path) -> Result<()> {
     let path = keyed_entry(dir, &state::path_digest(target));
     if path == keyed_entry(dir, key) {
@@ -357,7 +409,11 @@ pub(crate) fn check_target(dir: &Path, key: &str, target: &Path) -> Result<()> {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn prepare_rename(
     dir: &Path,
     key: &str,
@@ -559,7 +615,11 @@ fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Pruned> {
                     pruned.moved.push((entry.room, location.room));
                     continue;
                 }
-                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                #[cfg(any(
+                    windows,
+                    target_os = "macos",
+                    all(target_os = "linux", target_env = "gnu")
+                ))]
                 Err(_) if room_locator::check_pending(id).is_err() => {
                     pruned.pending.push(entry.room);
                     continue;
@@ -845,6 +905,29 @@ mod tests {
     use super::*;
     use crate::jobs::process_birth;
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_unbound_room_key_survives_a_new_anonymous_device_number() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let dir = base.path().join("rooms");
+        let on = |device: u64| -> Result<DirectoryId> {
+            Ok(serde_json::from_value(
+                serde_json::json!({ "device": device, "inode": 7 }),
+            )?)
+        };
+        let legacy = state::path_digest(Path::new("/project/.roomia"));
+        let key = |device| unbound_room_key(&dir, &legacy, &on(device)?);
+        assert_eq!(key(49)?, key(50)?);
+
+        // A key saved with the device number in it, by an earlier version.
+        let saved = state::digest(&serde_json::to_vec(&("unbound room", &legacy, on(49)?))?);
+        fs::create_dir_all(base.path().join("approved"))?;
+        fs::write(base.path().join(format!("approved/{saved}.jsonl")), "")?;
+        assert_eq!(key(49)?, saved);
+        assert_eq!(key(50)?, saved);
+        Ok(())
+    }
+
     fn now() -> DateTime<Utc> {
         DateTime::from_timestamp_secs(1_800_000_000).unwrap()
     }
@@ -859,6 +942,7 @@ mod tests {
         Process {
             pid: process::id(),
             birth: process_birth(process::id()),
+            boot: None,
         }
     }
 
@@ -1123,6 +1207,7 @@ mod tests {
         let dead_process = Process {
             pid: u32::MAX - 1,
             birth: None,
+            boot: None,
         };
         for (room, updated, jobs) in [
             (&own, now(), vec![me()]),
@@ -1191,6 +1276,7 @@ mod tests {
         let dead = Process {
             pid: u32::MAX - 1,
             birth: None,
+            boot: None,
         };
         let entry = |room: &PathBuf, jobs: Vec<(&str, Process, Option<&str>)>| Entry {
             room: room.clone(),
@@ -1349,6 +1435,7 @@ mod tests {
         let dead = Process {
             pid: u32::MAX - 1,
             birth: None,
+            boot: None,
         };
         let mut stored = Entry {
             room: room.clone(),

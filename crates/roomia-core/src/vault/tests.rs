@@ -452,6 +452,194 @@ fn filing_stamps_the_note_and_never_takes_a_name() {
 }
 
 #[test]
+fn inferred_decisions_stay_proposed_on_repeated_writes() -> Result<()> {
+    let fixture = Fixture::git();
+    let stamp = Stamp {
+        writer: "leader",
+        job: None,
+        created: "2026-12-27",
+        checked: None,
+    };
+    let candidate = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\nstatus: accepted\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse alpha.\n",
+    );
+    let first = fixture
+        .vault
+        .record_decision(&candidate, &stamp, DecisionProvenance::Inferred)?
+        .expect("record candidate");
+    let repeated = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\nstatus: accepted\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse beta.\n",
+    );
+    let second = fixture
+        .vault
+        .record_decision(&repeated, &stamp, DecisionProvenance::Inferred)?
+        .expect("record repeated candidate");
+
+    assert_eq!(first, second);
+    let stored = fs::read_to_string(first)?;
+    let stored_note = Note::parse(&stored);
+    assert_eq!(stored_note.status(), Some("proposed"));
+    assert!(stored_note.body.contains("Use alpha."));
+    assert!(!stored_note.body.contains("Use beta."));
+    Ok(())
+}
+
+#[test]
+fn owner_confirmed_decisions_are_accepted_when_filed() -> Result<()> {
+    let fixture = Fixture::git();
+    let stamp = Stamp {
+        writer: "leader",
+        job: None,
+        created: "2026-12-27",
+        checked: None,
+    };
+    let confirmed = Note::parse(
+        "---\ntype: decision\nsummary: Keep beta\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nKeep beta.\n",
+    );
+    let path = fixture
+        .vault
+        .record_decision(&confirmed, &stamp, DecisionProvenance::OwnerConfirmed)?
+        .expect("record confirmed decision");
+
+    assert_eq!(
+        Note::parse(&fs::read_to_string(path)?).status(),
+        Some("accepted")
+    );
+    Ok(())
+}
+
+#[test]
+fn owner_confirmation_rejects_same_summary_with_different_body() -> Result<()> {
+    let fixture = Fixture::git();
+    let stamp = Stamp {
+        writer: "leader",
+        job: None,
+        created: "2026-12-27",
+        checked: None,
+    };
+    let proposed = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse alpha.\n",
+    );
+    let path = fixture
+        .vault
+        .record_decision(&proposed, &stamp, DecisionProvenance::Inferred)?
+        .expect("record candidate");
+    let before = fs::read_to_string(&path)?;
+    let different = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse beta instead.\n",
+    );
+
+    let error = fixture
+        .vault
+        .record_decision(&different, &stamp, DecisionProvenance::OwnerConfirmed)
+        .expect_err("different decision must not be confirmed");
+
+    assert!(error.to_string().contains("decision conflict"), "{error}");
+    assert_eq!(fs::read_to_string(&path)?, before);
+    assert_eq!(
+        Note::parse(&fs::read_to_string(path)?).status(),
+        Some("proposed")
+    );
+    Ok(())
+}
+
+#[test]
+fn owner_confirmation_rejects_same_summary_with_different_scope() -> Result<()> {
+    let fixture = Fixture::git();
+    let stamp = Stamp {
+        writer: "leader",
+        job: None,
+        created: "2026-12-27",
+        checked: None,
+    };
+    let proposed = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse alpha.\n",
+    );
+    let path = fixture
+        .vault
+        .record_decision(&proposed, &stamp, DecisionProvenance::Inferred)?
+        .expect("record candidate");
+    let before = fs::read_to_string(&path)?;
+    let different_scope = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\nscope: room\n---\n\
+         ## Decision\nUse alpha.\n",
+    );
+
+    let error = fixture
+        .vault
+        .record_decision(&different_scope, &stamp, DecisionProvenance::OwnerConfirmed)
+        .expect_err("different scope must not be confirmed");
+
+    assert!(error.to_string().contains("decision conflict"), "{error}");
+    assert_eq!(fs::read_to_string(&path)?, before);
+    assert_eq!(
+        Note::parse(&fs::read_to_string(path)?).status(),
+        Some("proposed")
+    );
+    Ok(())
+}
+
+#[test]
+fn inferred_decisions_do_not_replace_owner_confirmed_decisions() -> Result<()> {
+    let fixture = Fixture::git();
+    let stamp = Stamp {
+        writer: "leader",
+        job: None,
+        created: "2026-12-27",
+        checked: None,
+    };
+    let inferred = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse alpha.\n",
+    );
+    let path = fixture
+        .vault
+        .record_decision(&inferred, &stamp, DecisionProvenance::Inferred)?
+        .expect("record candidate");
+    let proposed = fs::read_to_string(&path)?;
+    fixture
+        .vault
+        .record_decision(&inferred, &stamp, DecisionProvenance::OwnerConfirmed)?
+        .expect("confirm candidate");
+
+    let later_inference = Note::parse(
+        "---\ntype: decision\nsummary: Use alpha\n\
+         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
+         ## Decision\nUse beta instead.\n",
+    );
+    let repeated = fixture
+        .vault
+        .record_decision(&later_inference, &stamp, DecisionProvenance::Inferred)?
+        .expect("record later inference");
+
+    assert_eq!(path, repeated);
+    let stored = fs::read_to_string(path)?;
+    let stored_note = Note::parse(&stored);
+    assert_eq!(stored_note.status(), Some("accepted"));
+    assert!(stored_note.body.contains("Use alpha."));
+    assert!(!stored_note.body.contains("Use beta instead."));
+    assert_eq!(
+        stored,
+        proposed.replacen("\nstatus: proposed\n", "\nstatus: accepted\n", 1)
+    );
+    Ok(())
+}
+
+#[test]
 fn code_never_writes_into_a_note_without_writer() {
     let fixture = Fixture::git();
     let user_plain = "lembrar: ver depois\n";
@@ -1475,6 +1663,26 @@ fn lint_resolves_aliases_case_insensitively() {
     assert!(report.broken_links.is_empty(), "{:?}", report.broken_links);
     assert!(!report.uncited.contains(&"knowledge/b.md".to_owned()));
     assert_eq!(report.components, 1);
+}
+
+#[test]
+fn lint_prefers_titles_and_keeps_paths_in_their_folder() {
+    let fixture = Fixture::plain();
+    fixture.write_note(
+        "index.md",
+        "# Vault\n\n[[Chair]] [[knowledge/Chair\\|seat]] [[files/Chair]]\n",
+    );
+    fixture.write_note("archive.md", "---\naliases: [Chair]\n---\nNothing.\n");
+    fixture.write_note("concepts/Chair.md", "Nothing.\n");
+    fixture.write_note("knowledge/Chair.md", "Nothing.\n");
+    let report = fixture.vault.lint().expect("lint");
+    assert_eq!(
+        report.broken_links,
+        [("index.md".to_owned(), "files/Chair".to_owned())]
+    );
+    assert!(!report.uncited.contains(&"concepts/Chair.md".to_owned()));
+    assert!(!report.uncited.contains(&"knowledge/Chair.md".to_owned()));
+    assert!(report.uncited.contains(&"archive.md".to_owned()));
 }
 
 #[test]

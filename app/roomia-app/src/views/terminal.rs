@@ -35,10 +35,10 @@ use crate::{
         leader::{
             self, Launch, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching, WakeSetup,
         },
-        leader_status::LeaderStatus,
+        leader_status::{IdleMail, LeaderStatus},
         room::{Leader, RoomDetails},
         settings::ms,
-        wake::BindState,
+        wake::{BindState, DeliveryStage},
     },
     theme::{Color, CursorShape, Theme},
 };
@@ -195,8 +195,13 @@ pub struct LeaderPane {
     pub wake_pending: bool,
     /// Why the wake for the unread mail was given up on; shown until the mail is read.
     pub wake_failure: Option<String>,
+    /// How far the newest wake got, for the status tooltip.
+    pub wake_delivery: Option<DeliveryStage>,
     /// Why this launch cannot be watched at all, such as a private OpenCode server failure.
     pub wake_unavailable: Option<String>,
+    pub idle_mail: IdleMail,
+    /// The leader has been idle with unread mail for `leader.idle_mail_s`.
+    pub idle_mail_shown: bool,
     pub status_record: Option<StatusRecord>,
     pub status: Option<LeaderStatus>,
     _events: Subscription,
@@ -577,7 +582,10 @@ impl RoomiaApp {
                 wake_generation: None,
                 wake_pending,
                 wake_failure: None,
+                wake_delivery: None,
                 wake_unavailable,
+                idle_mail: IdleMail::default(),
+                idle_mail_shown: false,
                 status_record: Some(status_record),
                 status: None,
                 _events: events,
@@ -676,12 +684,13 @@ impl RoomiaApp {
         }
     }
 
-    /// Shows on the pane why its wake was given up on, or clears that.
-    pub(super) fn set_wake_failure(
+    /// Shows on the pane why its wake was given up on (or clears that) and how far it got.
+    pub(super) fn set_wake_report(
         &mut self,
         room: &Path,
         pid: u32,
         failure: Option<String>,
+        delivery: Option<DeliveryStage>,
         cx: &mut Context<Self>,
     ) {
         if let Some(pane) = self.leaders.get_mut(room)
@@ -689,7 +698,33 @@ impl RoomiaApp {
             && pane.pid == Some(pid)
         {
             pane.wake_failure = failure;
+            pane.wake_delivery = delivery;
             cx.notify();
+        }
+    }
+
+    /// Applies one wake poll's reading to the pane's idle-mail notice. `reads` is the terminal's
+    /// output counter taken before `waiting` was read.
+    pub(super) fn observe_idle_mail(
+        &mut self,
+        room: &Path,
+        pid: Option<u32>,
+        reads: u64,
+        waiting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let delay = Duration::from_secs(self.settings.leader.idle_mail_s);
+        if let Some(pane) = self.leaders.get_mut(room)
+            && pane.live()
+            && pane.pid == pid
+        {
+            let shown = pane
+                .idle_mail
+                .observe(reads, waiting, Instant::now(), delay);
+            if shown != pane.idle_mail_shown {
+                pane.idle_mail_shown = shown;
+                cx.notify();
+            }
         }
     }
 

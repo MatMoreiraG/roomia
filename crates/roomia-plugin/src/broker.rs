@@ -1185,19 +1185,38 @@ fn supervise(
     }
 }
 
+/// Check again after setup, as a ban can arrive while the broker is preparing the runtime.
+fn spawn_runtime(
+    common: &mut CommonCapabilities,
+    command: &mut Command,
+    load: impl FnOnce(&Paths) -> Result<Option<Revocations>>,
+) -> Result<std::process::Child> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    common.revocations = revocations_before_launch(
+        &common.paths,
+        &common.manifest,
+        common.revocations.take(),
+        load,
+    )?;
+    command
+        .spawn()
+        .with_context(|| format!("starting {}", command.get_program().to_string_lossy()))
+}
+
 /// Start one runtime process and drive it from load to shutdown.
 fn run_process(
     broker: &mut Broker,
     launch: &mut RuntimeLaunch,
     report: &mut impl FnMut(RuntimeNotice),
 ) -> Result<Exit> {
-    let command = &mut launch.command;
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("starting {}", command.get_program().to_string_lossy()))?;
+    let mut child = spawn_runtime(
+        &mut broker.common,
+        &mut launch.command,
+        crate::market::client::revocations_for,
+    )?;
     let mut output = child.stdin.take().expect("child stdin is piped");
     let mut input = child.stdout.take().expect("child stdout is piped");
     let stderr = child.stderr.take().expect("child stderr is piped");
@@ -1649,6 +1668,29 @@ mod tests {
         common.manifest.module = Some("plugin.wasm".into());
         common.manifest.module_sha256 = Some(sha256_hex(module));
         package
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ban_after_launch_checks_prevents_the_runtime_from_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut broker = broker(dir.path());
+        let package = package(dir.path(), &mut broker.common);
+        check_launch(&mut broker.common, &package, |_| Ok(None)).unwrap();
+
+        let marker = dir.path().join("started");
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("touch started")
+            .current_dir(dir.path());
+        let error = spawn_runtime(&mut broker.common, &mut command, |_| {
+            Ok(Some(revoked_index(dir.path())))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("does not load: withdrawn"));
+        assert!(!marker.exists());
+        broker.log.close().unwrap();
     }
 
     #[cfg(unix)]
@@ -2380,6 +2422,7 @@ mod tests {
             "common = [\"storage\", \"room-status\"]",
         );
         broker.common.manifest = Manifest::parse(Path::new("manifest.toml"), &text).unwrap();
+        let _state = roomia_core::TestStateHome::set(dir.path().join("state"));
         broker.common.room = Some(Room::init(dir.path().join("room"))?);
 
         for import in [
@@ -2549,6 +2592,7 @@ mod tests {
             &format!("{text}\n[settings]\nsize = 2\n"),
         )
         .unwrap();
+        let _state = roomia_core::TestStateHome::set(dir.path().join("state"));
         let room = Room::init(dir.path().join("room"))?;
         let mut common = CommonCapabilities::open(&paths, manifest, Some(room))?;
         for call in [

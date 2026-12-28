@@ -14,7 +14,7 @@
 //! ask for a role above it: the leader's call waits while the user approves or denies it in the
 //! app or with `roomia approvals` in their own terminal ([`crate::call_approval`]), and nothing
 //! else answers. A denial refuses the
-//! call and no answer follows the `approvals.role` setting (`deny` by default); roomia never
+//! call, as does no answer, unless a standing `approvals.accounts` policy decides; roomia never
 //! picks another role or agent in its place. In a folder that is not trusted,
 //! routing.toml cannot raise an agent's ceiling above its built-in one, but the user can still
 //! approve one call above it.
@@ -52,6 +52,12 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # default_senior = "shared"  # lock for senior jobs when worktrees are off
 # worktrees = true  # each writing job gets its own Git checkout; false shares this one under locks
 # [merge]
+# approver = "any"  # user: only the user can approve a job that waits for review
+# unanswered_review = "wait"  # nobody answers a review: wait, land (tagged not reviewed) or park
+# unanswered_after = "30m"  # how long it waits before land or park; unset applies it at once
+# auto_review = false  # true: a cheap model of another provider reads the diff of risky jobs first
+# auto_review_agent = ""  # who reads; empty picks a light agent with quota left
+# auto_review_model = ""  # its model; only with auto_review_agent
 # on_conflict = "ask_leader"  # park, resume the job's session (same_agent), or call resolver_agent (resolver) once
 # resolver_agent = ""  # required when on_conflict = "resolver"
 # test_timeout = "10m"  # per command

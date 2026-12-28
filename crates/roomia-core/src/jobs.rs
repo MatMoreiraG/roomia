@@ -1,5 +1,6 @@
 use roomia_platform::fs::FileLock as _;
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
@@ -9,7 +10,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{LazyLock, Mutex, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -19,12 +20,22 @@ use chrono::{DateTime, FixedOffset, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod auto_review;
+mod reviewed;
+
+pub use auto_review::AutoReview;
+pub use reviewed::{
+    Decision, Findings, NextStep, NoDiff, ReviewState, ReviewTags, Reviewer, Verdict, findings,
+    review_state, standing_revert,
+};
+
 use crate::{
     access::{FileWait, JobAccess},
     adapter::{Config, Effort, ModelRow, Usage, provider_refusal},
     adapters::{agy, claude, codex, opencode},
     call_policy::{
-        CheckPolicy, Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode, RoomPolicy,
+        Approver, CheckPolicy, Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, ReviewMode,
+        RoomPolicy, UnansweredReview,
     },
     check::{CheckRun, GateOutcome, GateState, Limits, Next, Rounds, fix_allowance},
     cost_summary::{self, Comparison},
@@ -42,7 +53,7 @@ use crate::{
     },
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
-    view::{JobView, Options},
+    view::{JobView, Options, PromptPartView},
     worker_folders::WorkerCall,
     workspace::{Parent, SavedStart, SavedWork},
 };
@@ -156,6 +167,10 @@ impl Status {
 
 pub const REVIEW_PHASE: &str = "waiting for leader review";
 pub(crate) const REVIEW_HINT: &str = "Read the diff with job_review_diff or roomia merge review.";
+/// Why anyone but the user is refused an approval with `[merge] approver = "user"`.
+const USER_ONLY: &str = "this room lets only the user approve a job before it lands \
+    ([merge] approver = \"user\"). Ask the user to approve it in the Jobs tab of the Roomia app, \
+    or with roomia merge review and roomia merge approve in their own terminal";
 
 #[derive(Clone, Deserialize, Serialize)]
 struct ReviewRequest {
@@ -165,6 +180,12 @@ struct ReviewRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt: Option<String>,
     verdict: Option<ReviewVerdict>,
+    /// The approval left changes out (#170): which, and where the whole work is saved. `commit`
+    /// is then the commit built with the kept ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped: Option<String>,
+    #[serde(flatten)]
+    followup: reviewed::Followup,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -271,16 +292,39 @@ pub struct StageTimes {
     pub agent_started: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_finished: Option<DateTime<Utc>>,
+    /// Only in records written when a finished job was also tested in its own checkout; kept so
+    /// that they read and show as before. Nothing sets it now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_gate_finished: Option<DateTime<Utc>>,
+    /// The first commit of what the agent left in its own checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sealed: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for_review: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_approved: Option<DateTime<Utc>>,
+    /// The first entry in the merge queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entered_merge_queue: Option<DateTime<Utc>>,
+    /// When admission first let a merge gate command of the job start. `None` without admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_memory_granted: Option<DateTime<Utc>>,
+    /// Every merge gate test command, in the order they started; a later gate run adds to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_commands: Vec<TestCommandTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<DateTime<Utc>>,
+}
+
+/// When one run of a merge gate test command started and ended, retries included.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TestCommandTime {
+    pub folder: PathBuf,
+    pub command: String,
+    pub started: DateTime<Utc>,
+    /// `None` while it runs, and for good when its process died.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<DateTime<Utc>>,
 }
 
 impl StageTimes {
@@ -296,9 +340,12 @@ impl StageTimes {
             && self.agent_started.is_none()
             && self.agent_finished.is_none()
             && self.check_gate_finished.is_none()
+            && self.commit_sealed.is_none()
             && self.waiting_for_review.is_none()
             && self.review_approved.is_none()
             && self.entered_merge_queue.is_none()
+            && self.gate_memory_granted.is_none()
+            && self.test_commands.is_empty()
             && self.ended.is_none()
     }
 
@@ -318,8 +365,12 @@ impl StageTimes {
         Self::set_once(&mut self.agent_finished, at)
     }
 
-    fn record_check_gate_finished(&mut self, at: DateTime<Utc>) -> bool {
-        Self::set_once(&mut self.check_gate_finished, at)
+    fn record_commit_sealed(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.commit_sealed, at)
+    }
+
+    fn record_gate_memory_granted(&mut self, at: DateTime<Utc>) -> bool {
+        Self::set_once(&mut self.gate_memory_granted, at)
     }
 
     fn record_waiting_for_review(&mut self, at: DateTime<Utc>) -> bool {
@@ -409,6 +460,12 @@ pub(crate) struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chair_freed: Option<DateTime<Utc>>,
     task: String,
+    /// The optional fields the call gave, kept apart from the text `task` carries them in.
+    #[serde(default, skip_serializing_if = "Brief::is_empty")]
+    brief: Brief,
+    /// Optional byte provenance for the final prompt sent to the adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_parts: Option<Vec<PromptPart>>,
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
     status: Status,
@@ -435,6 +492,9 @@ pub(crate) struct Job {
     warnings: Vec<String>,
     #[serde(default)]
     birth: Option<u64>,
+    /// The boot `birth` counts from, see [`current_boot`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<u64>,
     #[serde(default)]
     handoff: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -502,6 +562,12 @@ pub(crate) struct Job {
     fresh_session: Option<FreshSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reviews: Vec<ReviewRequest>,
+    /// Who reviewed the job's work, the leader and the user each with their own mark.
+    #[serde(default, skip_serializing_if = "reviewed::Marks::is_empty")]
+    marks: reviewed::Marks,
+    /// The receipt of the diff last shown for a job that is not waiting for review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shown: Option<reviewed::ShownDiff>,
     /// The merge queue's serialized outcome (see `Jobs::record_merge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge: Option<Value>,
@@ -570,6 +636,9 @@ pub(crate) struct Job {
     /// Why the job waits, or last waited, for leader review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_reason: Option<String>,
+    /// What the automatic reviewer said about the newest sealed commit it read (#226).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_review: Option<AutoReview>,
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation: Option<Conversation>,
@@ -582,6 +651,17 @@ pub(crate) struct Job {
     /// callers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     leader_call: Option<(u32, Option<u64>)>,
+    /// The landed job this one takes back (#170): roomia wrote its commit, no agent ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverts: Option<String>,
+    /// The only changes of `reverts` this job takes back, by their [`Jobs::landed_units`] ids.
+    /// Empty when it takes back the whole job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reverts_only: Vec<usize>,
+    /// The newest job made to revert this one, whole or in part. It holds back another revert
+    /// while that one is on its way; [`standing_revert`] says whether the whole job is reverted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverted_by: Option<String>,
 }
 
 // C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
@@ -948,8 +1028,8 @@ impl Job {
             || (self.dismissed.is_some() && !self.status.pending())
     }
 
-    /// Whether the record ended (not queued, running, in the gate) more than `days` days before
-    /// `now`. Always false for `days == 0`.
+    /// Whether the record ended (not queued, running, in review or merging) more than `days`
+    /// days before `now`. Always false for `days == 0`.
     fn ended_before_retention(&self, days: u32, now: DateTime<Utc>) -> bool {
         days > 0
             && !self.status.pending()
@@ -984,6 +1064,8 @@ impl Job {
             dismissed: None,
             chair_freed: None,
             task: task.into(),
+            brief: Brief::default(),
+            prompt_parts: None,
             started: now,
             finished: None,
             status: Status::Running,
@@ -1000,6 +1082,7 @@ impl Job {
             error: None,
             warnings: Vec::new(),
             birth: process_birth(pid),
+            boot: current_boot(),
             handoff: false,
             plan: None,
             plan_id: None,
@@ -1022,6 +1105,8 @@ impl Job {
             continues: config.sessions.continuation != Continue::Latest(false),
             fresh_session: None,
             reviews: Vec::new(),
+            marks: Default::default(),
+            shown: None,
             merge: None,
             merge_started: None,
             merge_seconds: None,
@@ -1044,10 +1129,14 @@ impl Job {
             shell_seen: false,
             fix_head: None,
             review_reason: None,
+            auto_review: None,
             conversation: None,
             conversation_end: None,
             worker: used_worker(config),
             leader_call: None,
+            reverts: None,
+            reverts_only: Vec::new(),
+            reverted_by: None,
         }
     }
 
@@ -1069,10 +1158,11 @@ impl Job {
     /// ended blocked or parked while
     /// its session can still be resumed and nobody dismissed it or freed the chair.
     fn holds_merge_chair(&self) -> bool {
-        self.holds_gate_chair() || self.holds_blocked_chair()
+        self.holds_unlanded_chair() || self.holds_blocked_chair()
     }
 
-    fn holds_gate_chair(&self) -> bool {
+    /// The chair of a job in review or merging that has not given it up.
+    fn holds_unlanded_chair(&self) -> bool {
         // Older merging records could still name a chair that had already been released.
         matches!(self.status, Status::Review | Status::Merging)
             && self.chair.is_some()
@@ -1103,15 +1193,29 @@ impl Job {
     /// the chair of a job that runs or resolves a conflict, this one never comes free by itself.
     fn holds_chair_for_leader(&self) -> bool {
         !self.stopping
-            && ((self.status == Status::Review && self.holds_gate_chair())
+            && ((self.status == Status::Review && self.holds_unlanded_chair())
                 || self.holds_blocked_chair()
                 || (!self.status.pending() && self.holds_conversation_chair()))
     }
 
     /// A leader's foreground call waits for this job, so the leader can do nothing else (#359).
     fn blocks_leader(&self) -> bool {
-        self.leader_call
-            .is_some_and(|(pid, birth)| same_process(pid, birth))
+        // `boot` was saved with `leader_call` or after it.
+        !from_earlier_boot(self.boot)
+            && self
+                .leader_call
+                .is_some_and(|(pid, birth)| same_process(pid, birth))
+    }
+
+    /// `birth` as this boot reads it.
+    fn birth_here(&self) -> Option<u64> {
+        birth_here(self.birth, self.boot)
+    }
+
+    /// Saves which process `pid` is: its start time and the boot that counts from.
+    fn stamp_process(&mut self) {
+        self.birth = process_birth(self.pid);
+        self.boot = current_boot();
     }
 
     /// A job that only waits to merge keeps no chair from queued jobs (#318). The number is
@@ -1134,7 +1238,7 @@ impl Job {
     fn awaits_chair(&self) -> bool {
         self.wants_chair_since.is_some()
             && self.merges_without_chair()
-            && same_process(self.pid, self.birth)
+            && same_process(self.pid, self.birth_here())
     }
 
     /// Counts towards [`MAX_UNFINISHED`]: running, in a fix round, or in or on its way to the
@@ -1343,7 +1447,7 @@ impl Job {
         // Keep reporting the runner while a cancelled adapter exits or the merge queue works.
         // Seat caps check `owns_chair`, so a job that gave up its chair is not counted there.
         let status = if self.stopping
-            || self.holds_gate_chair()
+            || self.holds_unlanded_chair()
             || (self.status == Status::Merging && self.phase.is_some())
         {
             Status::Running
@@ -1358,6 +1462,7 @@ impl Job {
             self.birth,
             self.finished,
         )
+        .in_boot(self.boot)
     }
 
     fn label(&self) -> String {
@@ -1499,6 +1604,8 @@ pub struct JobSummary {
     pub(crate) pid: Option<u32>,
     pub(crate) birth: Option<u64>,
     #[serde(default)]
+    pub(crate) boot: Option<u64>,
+    #[serde(default)]
     pub(crate) handoff: bool,
     #[serde(default)]
     pub(crate) merge_started: Option<DateTime<Utc>>,
@@ -1616,6 +1723,11 @@ fn active_phase(status: Status, phase: Option<&str>) -> Option<&str> {
 }
 
 impl JobSummary {
+    /// `birth` as this boot reads it.
+    fn birth_here(&self) -> Option<u64> {
+        birth_here(self.birth, self.boot)
+    }
+
     pub fn phase(&self) -> Option<&str> {
         active_phase(self.status, self.phase.as_deref())
     }
@@ -1812,7 +1924,7 @@ fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
     } else if (job.status.seated() || job.status == Status::Queued)
         && job
             .pid
-            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
+            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth_here()))
     {
         let now = Utc::now();
         if job.waiting_on.take().is_some() || job.status == Status::Queued {
@@ -1823,7 +1935,7 @@ fn statusline_job(room: &Path, path: &Path) -> Option<JobSummary> {
     } else if job.status == Status::Merging
         && job
             .pid
-            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
+            .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth_here()))
     {
         // Same rule as `project`: the merging process died.
         let now = Utc::now();
@@ -1923,7 +2035,7 @@ struct InboxStamp {
 }
 
 impl Inbox {
-    /// One footer line for every tool reply while events are unread: how many, the first few,
+    /// One footer line for a tool reply while events are unread: how many, the first few,
     /// the oldest age and the last `seq`.
     pub fn footer(&self, now: DateTime<Utc>) -> Option<String> {
         let oldest = self
@@ -1974,8 +2086,161 @@ pub(crate) struct JobSnapshot {
     pub merges: crate::merge_queue::MergeRecords,
 }
 
+/// A metadata-only description of text in the final prompt sent for a job.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub(crate) struct PromptPart {
+    pub name: String,
+    pub author: String,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// The optional fields of a call, beside or instead of its free-text task. Each holds only what
+/// the caller wrote: an absent one means "none supplied", never "none exist".
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Brief {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// What is already decided, rejected alternatives included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decided: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<String>,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<String>,
+}
+
+impl Brief {
+    /// Whether the call supplied a goal that says something.
+    pub fn has_goal(&self) -> bool {
+        supplied(&self.goal).is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sections().is_empty()
+    }
+
+    /// The task the agent gets: the free text as written, then one section per supplied field.
+    /// With no field supplied it is the free text, byte for byte.
+    pub fn prompt<'a>(&self, task: &'a str) -> Cow<'a, str> {
+        let sections = self.sections();
+        if sections.is_empty() {
+            Cow::Borrowed(task)
+        } else if task.is_empty() {
+            Cow::Owned(sections.join("\n"))
+        } else {
+            Cow::Owned(format!("{task}\n\n{}", sections.join("\n")))
+        }
+    }
+
+    pub(crate) fn prompt_parts(&self, final_prompt: &str) -> Vec<PromptPart> {
+        let sections = self.sections();
+        if sections.is_empty() {
+            return vec![PromptPart {
+                name: "task".into(),
+                author: "caller".into(),
+                start: 0,
+                end: final_prompt.len() as u64,
+            }];
+        }
+
+        let names = [
+            supplied(&self.goal).map(|_| "goal"),
+            (!self
+                .decided
+                .iter()
+                .filter(|item| !item.trim().is_empty())
+                .collect::<Vec<_>>()
+                .is_empty())
+            .then_some("decided"),
+            supplied(&self.limits).map(|_| "limits"),
+            supplied(&self.location).map(|_| "where"),
+            supplied(&self.done).map(|_| "done"),
+        ];
+        let names = names.into_iter().flatten().collect::<Vec<_>>();
+
+        let suffix = sections.join("\n");
+        let (free_len, separated) = if final_prompt == suffix {
+            (0usize, false)
+        } else if let Some(free) = final_prompt.strip_suffix(&format!("\n\n{suffix}")) {
+            (free.len(), true)
+        } else {
+            (0usize, false)
+        };
+
+        let mut result = Vec::new();
+        if separated {
+            if free_len > 0 {
+                result.push(PromptPart {
+                    name: "task".into(),
+                    author: "caller".into(),
+                    start: 0,
+                    end: free_len as u64,
+                });
+            }
+        } else if final_prompt != suffix {
+            result.push(PromptPart {
+                name: "task".into(),
+                author: "caller".into(),
+                start: 0,
+                end: 0,
+            });
+            result.last_mut().unwrap().end = final_prompt.len() as u64;
+        }
+
+        let mut current = free_len;
+        for (index, (name, text)) in names.into_iter().zip(sections).enumerate() {
+            let start = current;
+            let separator = if index == 0 && separated {
+                2
+            } else if index > 0 {
+                1
+            } else {
+                0
+            };
+            let end = start + separator + text.len();
+            result.push(PromptPart {
+                name: format!("brief_{name}"),
+                author: "caller".into(),
+                start: start as u64,
+                end: end as u64,
+            });
+            current = end;
+        }
+        result
+    }
+
+    fn sections(&self) -> Vec<String> {
+        let decided: String = self
+            .decided
+            .iter()
+            .filter(|item| !item.trim().is_empty())
+            .map(|item| format!("\n- {item}"))
+            .collect();
+        [
+            supplied(&self.goal).map(|text| format!("Goal: {text}")),
+            (!decided.is_empty()).then(|| format!("Decided:{decided}")),
+            supplied(&self.limits).map(|text| format!("Limits: {text}")),
+            supplied(&self.location).map(|text| format!("Where: {text}")),
+            supplied(&self.done).map(|text| format!("Done when: {text}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+/// A blank field counts as not supplied.
+fn supplied(field: &Option<String>) -> Option<&str> {
+    field.as_deref().filter(|text| !text.trim().is_empty())
+}
+
 #[derive(Default)]
 pub struct Submission {
+    /// The call's optional fields; the task already carries their text.
+    pub brief: Brief,
     pub plan_task: Option<TaskRef>,
     pub outside_plan_reason: Option<String>,
     pub model_reason: Option<String>,
@@ -2261,7 +2526,7 @@ impl Jobs {
     /// Open (creating it if needed) the jobs directory. A fenced handle opens it relative to
     /// the verified room directory, so the lock it takes is always the fenced room's.
     fn open_directory(&self) -> Result<File> {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         if let (Some(room), Some(name)) = (self.0.parent(), self.0.file_name())
             && let Some(handle) = self.1.open(room)?
         {
@@ -2305,6 +2570,18 @@ impl Jobs {
         Ok(job)
     }
 
+    pub(crate) fn prompt_parts(&self, id: &str, final_prompt: &str) -> Result<Vec<PromptPart>> {
+        let job = self.read(id)?;
+        Ok(job.brief.prompt_parts(final_prompt))
+    }
+
+    pub(crate) fn record_prompt_parts(&self, id: &str, parts: Vec<PromptPart>) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.prompt_parts = Some(parts);
+        self.save(&job)
+    }
+
     fn save(&self, job: &Job) -> Result<()> {
         self.check_fence()?;
         atomic_write_private(
@@ -2329,6 +2606,24 @@ impl Jobs {
                 && cleanup.kind() != io::ErrorKind::NotFound
             {
                 error = error.context(format!("could not remove {id}.{extension}: {cleanup:#}"));
+            }
+        }
+        // A handed-off runner's scoped liveness file is named `<id>.handoff-<pid>`.
+        if let Ok(entries) = fs::read_dir(&self.0) {
+            let prefix = format!("{id}.handoff-");
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&prefix))
+                    && let Err(cleanup) = fs::remove_file(entry.path())
+                    && cleanup.kind() != io::ErrorKind::NotFound
+                {
+                    error = error.context(format!(
+                        "could not remove {}: {cleanup:#}",
+                        entry.path().display()
+                    ));
+                }
             }
         }
         if let Some(room) = self.0.parent() {
@@ -2475,7 +2770,7 @@ impl Jobs {
             .filter(|job| {
                 Some(job.id.as_str()) != excluding
                     && (job.status == Status::Running || job.stopping)
-                    && runner_alive(&jobs.0, &job.id, job.pid, job.birth)
+                    && runner_alive(&jobs.0, &job.id, job.pid, job.birth_here())
             })
             .map(|job| job.id)
             .collect();
@@ -2560,7 +2855,7 @@ impl Jobs {
         ensure!(
             job.status == Status::Running
                 && job.vault.as_ref().is_some_and(|run| run.had_draft)
-                && runner_alive(&self.0, &job.id, job.pid, job.birth),
+                && runner_alive(&self.0, &job.id, job.pid, job.birth_here()),
             "this call has no writable draft"
         );
         Ok(job.account.unwrap_or(job.agent))
@@ -2996,6 +3291,14 @@ impl Jobs {
                         for warning in &done.warnings {
                             eprintln!("Warning: vault after job {}: {warning}", job.id);
                         }
+                        if !done.stale_claims.is_empty() {
+                            eprintln!(
+                                "Note: after job {}, claims that need a look: {}; see \
+                                 `roomia vault claim check`.",
+                                job.id,
+                                done.stale_claims.join(", ")
+                            );
+                        }
                         if done.commands_stale {
                             eprintln!(
                                 "Note: job {} changed the CLI commands or MCP tools; run \
@@ -3013,6 +3316,21 @@ impl Jobs {
                 // 184). Nothing is spawned while gardening is off.
                 if vault.garden_daily_tokens() > 0 {
                     kick_auto_garden(room.path());
+                }
+                // A job declared read-only landed nothing of its own. The wiki writers are
+                // such jobs: edits made while one ran must not start the next refresh.
+                let read_only = job.access.as_ref().is_some_and(|access| {
+                    access.edit.is_empty() && access.moved.is_empty() && access.shared.is_empty()
+                });
+                if landed.is_some() || !read_only {
+                    match vault.queue_wiki_auto(&paths) {
+                        Ok(queued) if !queued.is_empty() => kick_auto_wiki(room.path()),
+                        Ok(_) => {}
+                        Err(error) => eprintln!(
+                            "Warning: could not queue the wiki refresh after job {}: {error:#}",
+                            job.id
+                        ),
+                    }
                 }
             }
             if let Some(run_mut) = job.vault.as_mut() {
@@ -3544,7 +3862,7 @@ impl Jobs {
                     waits = true;
                     job.wants_chair_since = Some(Utc::now());
                     job.pid = process::id();
-                    job.birth = process_birth(job.pid);
+                    job.stamp_process();
                     if status == Status::Merging {
                         job.phase = Some("waiting for a chair".into());
                     }
@@ -3622,16 +3940,22 @@ impl Jobs {
 
     /// Seats a merging job before its conflict is resolved: the resolver borrows the chair.
     pub(crate) fn seat_resolver(&self, id: &str) -> Result<()> {
+        self.seat_helper(id, "resolving merge conflict")
+    }
+
+    /// Seats a merging job for a call that works for it (the resolver, the automatic reviewer),
+    /// showing `phase`.
+    pub(crate) fn seat_helper(&self, id: &str, phase: &str) -> Result<()> {
         if !self.read(id).is_ok_and(|job| job.status == Status::Merging) {
             return Ok(());
         }
         self.take_chair(id, Status::Merging, |job| {
-            job.phase = Some("resolving merge conflict".into());
+            job.phase = Some(phase.into());
             Ok(())
         })
     }
 
-    /// Frees the chair again once the resolver returned it.
+    /// Frees the chair again once the resolver or reviewer returned it.
     pub(crate) fn unseat_resolver(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
@@ -3730,6 +4054,8 @@ impl Jobs {
             dismissed: None,
             chair_freed: None,
             task: task.into(),
+            brief: Brief::default(),
+            prompt_parts: None,
             started,
             finished: None,
             status: Status::Handoff,
@@ -3746,6 +4072,7 @@ impl Jobs {
             error: None,
             warnings: Vec::new(),
             birth: None,
+            boot: None,
             handoff: true,
             plan: None,
             plan_id: None,
@@ -3768,6 +4095,8 @@ impl Jobs {
             continues: false,
             fresh_session: None,
             reviews: Vec::new(),
+            marks: Default::default(),
+            shown: None,
             merge: None,
             merge_started: None,
             merge_seconds: None,
@@ -3790,10 +4119,14 @@ impl Jobs {
             shell_seen: false,
             fix_head: None,
             review_reason: None,
+            auto_review: None,
             conversation: None,
             conversation_end: None,
             worker: None,
             leader_call: None,
+            reverts: None,
+            reverts_only: Vec::new(),
+            reverted_by: None,
         })?;
         Ok(instruction)
     }
@@ -3880,6 +4213,7 @@ impl Jobs {
     }
 
     fn apply_submission(job: &mut Job, submission: Submission, link: Option<&PlanLink>) {
+        job.brief = submission.brief;
         job.paths = submission.paths;
         job.access = submission.access;
         job.decision = submission.decision;
@@ -4761,8 +5095,10 @@ impl Jobs {
         // Copies: a fix round replaces `ID.md` before its changes are sealed.
         atomic_write_private(&self.path(id, "provisional.md")?, reply.as_bytes())?;
         atomic_write_private(&self.path(id, "provisional.diff")?, diff.as_bytes())?;
+        let now = Utc::now();
+        job.stages.record_commit_sealed(now);
         job.provisional = Some(Provisional {
-            at: Utc::now(),
+            at: now,
             base: base.into(),
             commit: commit.into(),
         });
@@ -5376,6 +5712,9 @@ impl Jobs {
             file_wait: job.file_wait,
             parents: job.parents,
             conversation: job.conversation,
+            prompt_parts: job
+                .prompt_parts
+                .map(|parts| parts.into_iter().map(PromptPartView::from).collect()),
             shell_deviations: job.shell_deviations.clone().filter(|found| found.count > 0),
             quota_attempts: job
                 .quota_attempts
@@ -5668,7 +6007,7 @@ impl Jobs {
         self.read(id).is_ok_and(|job| {
             job.status == Status::Merging
                 && (job.pid, job.birth) != (pid, birth)
-                && same_process(job.pid, job.birth)
+                && same_process(job.pid, job.birth_here())
         })
     }
 
@@ -5854,6 +6193,15 @@ impl Jobs {
         }
         if !job.parents.is_empty() {
             entry["parents"] = json!(job.parents);
+        }
+        if job.review_tags().auto_cleared {
+            entry["auto_review"] = "cleared by a model, not reviewed by a person".into();
+        } else if let Some(auto) = job.waiting_auto_review() {
+            entry["auto_review"] = if auto.cleared {
+                "automatic reviewer: no problem found".into()
+            } else {
+                format!("automatic reviewer escalated: {}", auto.reason).into()
+            };
         }
         entry
     }
@@ -6482,6 +6830,53 @@ impl Jobs {
         Ok(())
     }
 
+    /// Records that a merge gate test command of the job starts now; `admitted` says that
+    /// admission let it, so its memory was granted.
+    pub(crate) fn record_test_command_started(
+        &self,
+        id: &str,
+        folder: &Path,
+        command: &str,
+        admitted: bool,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.status != Status::Merging {
+            return Ok(());
+        }
+        let now = Utc::now();
+        if admitted {
+            job.stages.record_gate_memory_granted(now);
+        }
+        job.stages.test_commands.push(TestCommandTime {
+            folder: folder.to_owned(),
+            command: command.into(),
+            started: now,
+            finished: None,
+        });
+        self.save(&job)
+    }
+
+    /// Records that the merge gate test command started last as `command` in `folder` ended.
+    pub(crate) fn record_test_command_finished(
+        &self,
+        id: &str,
+        folder: &Path,
+        command: &str,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        let Some(run) =
+            job.stages.test_commands.iter_mut().rev().find(|run| {
+                run.finished.is_none() && run.folder == folder && run.command == command
+            })
+        else {
+            return Ok(());
+        };
+        run.finished = Some(Utc::now());
+        self.save(&job)
+    }
+
     /// Whether `job` may still wait for leader review, so it has not entered the merge queue
     /// yet. [`Jobs::review_reason`] decides once its commit is sealed.
     fn may_wait_for_review(&self, job: &Job, head: Option<&str>) -> bool {
@@ -6500,14 +6895,27 @@ impl Jobs {
                 .0
                 .parent()
                 .and_then(|room| RoomPolicy::load(room).ok())
-                .is_some_and(|policy| policy.merge.review != ReviewMode::None)
+                .is_some_and(|policy| {
+                    policy.merge.review != ReviewMode::None || policy.merge.auto_review
+                })
     }
 
     /// The one place that decides whether a sealed job waits for leader review before the merge
-    /// queue, and why, in one short line. `from` is the room head a conflict was resolved on;
+    /// queue, and why, in one short line: the room's review rule, then the automatic reviewer.
+    fn review_reason(
+        &self,
+        job: &Job,
+        pending: &PendingMerge,
+        from: Option<&str>,
+    ) -> Result<Option<String>> {
+        let held = self.rule_reason(job, pending, from)?;
+        self.with_auto_review(job, pending, from, held)
+    }
+
+    /// The room's review rule alone. `from` is the room head a conflict was resolved on;
     /// without it the job's changes are read from the one its checkout recorded
     /// ([`crate::workspace::Worktree::resolved_on`]), else from its starting commit.
-    fn review_reason(
+    fn rule_reason(
         &self,
         job: &Job,
         pending: &PendingMerge,
@@ -6538,7 +6946,12 @@ impl Jobs {
             if review.commit == pending.head {
                 return Ok(None);
             }
-            if mode == ReviewMode::Leader && job.fix_head.as_ref() == Some(&pending.head) {
+            // After a partial approval a fix round could bring the dropped work back inside
+            // the declaration, so its commit is always reviewed.
+            if mode == ReviewMode::Leader
+                && review.dropped.is_none()
+                && job.fix_head.as_ref() == Some(&pending.head)
+            {
                 let changed = worktree.paths_between(&review.commit, &pending.head)?;
                 let mut outside = worktree.undeclared(&job.paths, changed);
                 outside.extend(worktree.left_out_files(&job.paths)?);
@@ -6717,7 +7130,7 @@ impl Jobs {
                 job.plan = None;
             }
             job.pid = process::id();
-            job.birth = process_birth(job.pid);
+            job.stamp_process();
             Ok(())
         })
     }
@@ -6811,6 +7224,10 @@ impl Jobs {
         pending: &PendingMerge,
         base: Option<&str>,
     ) -> Result<bool> {
+        // Before the lock: the reviewer's call takes a chair and can take minutes.
+        self.auto_review_with(id, pending, base, &|room, instance, config, prompt| {
+            instance.adapter().adapter(config).call(room, prompt)
+        })?;
         let _lock = self.lock()?;
         let mut job = match self.read(id) {
             Ok(job) => job,
@@ -6834,7 +7251,13 @@ impl Jobs {
             job.label()
         );
         if job.status != Status::Review {
-            job.review_reason = Some(reason);
+            let room = self.0.parent().context("missing room")?;
+            let user_only = RoomPolicy::load(room)?.merge.approver == Approver::User;
+            job.review_reason = Some(if user_only {
+                format!("{reason}; only the user can approve it")
+            } else {
+                reason
+            });
             self.open_review(&mut job, pending, base)?;
         }
         Ok(true)
@@ -6867,7 +7290,10 @@ impl Jobs {
             requested: now,
             receipt: None,
             verdict: None,
+            dropped: None,
+            followup: Default::default(),
         });
+        job.marks.keep(&pending.head);
         job.status = Status::Review;
         job.stages.record_waiting_for_review(now);
         // A review waits for the leader, who may send it back: it holds its chair if it can.
@@ -6911,13 +7337,41 @@ impl Jobs {
             .get_or_insert_with(crate::leaders::new_run_id);
         let mut result = json!({"id": job.id, "commit": review.commit, "base": review.base,
                                 "diff": null, "receipt": receipt});
+        // A file list that cannot be read only drops the note.
+        if let Ok(files) = pending.worktree.paths_between(&review.base, &review.commit) {
+            auto_review::note_risk(&mut result, &files, &diff);
+        }
         // Moved in afterwards: `json!` would copy it.
         result["diff"] = diff.into();
+        if let Some(auto) = job.waiting_auto_review() {
+            result["auto_review"] = json!(auto);
+        }
         self.save(&job)?;
         Ok(result)
     }
 
-    /// Records the approval for a merge this process runs.
+    /// The changes of the diff in review that can be dropped from it or take a line note (#170).
+    /// `commit` is the one the diff showed; another one in review by now is an error.
+    pub fn review_units(
+        &self,
+        room: &Room,
+        selector: &str,
+        commit: &str,
+    ) -> Result<Vec<crate::workspace::hunks::Unit>> {
+        let _lock = self.lock()?;
+        let job = self.review_job(selector)?;
+        let review = job.reviews.last().context("missing review request")?;
+        ensure!(review.commit == commit, "job commit changed. {REVIEW_HINT}");
+        crate::workspace::Worktree::load(room, &job.id)?.units(&review.base, commit)
+    }
+
+    /// What the last approval of the job left out, when it left anything out.
+    pub(crate) fn dropped_note(&self, id: &str) -> Option<String> {
+        self.read(id).ok()?.reviews.pop()?.dropped
+    }
+
+    /// Records the leader's approval for a merge this process runs.
+    #[cfg(test)]
     pub(crate) fn approve_review(
         &self,
         room: &Room,
@@ -6925,9 +7379,23 @@ impl Jobs {
         receipt: &str,
         reason: &str,
     ) -> Result<(String, PendingMerge, String)> {
+        self.approve_review_by(room, Reviewer::Leader, selector, receipt, reason, &[])
+    }
+
+    /// Records the approval of `by` for a merge this process runs. `drop` names the changes of
+    /// the diff to leave out, by their [`Jobs::review_units`] ids.
+    pub(crate) fn approve_review_by(
+        &self,
+        room: &Room,
+        by: Reviewer,
+        selector: &str,
+        receipt: &str,
+        reason: &str,
+        drop: &[usize],
+    ) -> Result<(String, PendingMerge, String)> {
         let _lock = self.lock()?;
         let (job, pending, diff) =
-            self.record_approval(room, selector, receipt, reason, |job, pending| {
+            self.record_approval(room, by, selector, receipt, reason, drop, |job, pending| {
                 job.pid = process::id();
                 job.leader_call = Some(this_process());
                 let review = job.reviews.last().context("missing review request")?;
@@ -6936,8 +7404,8 @@ impl Jobs {
         Ok((job.id, pending, diff))
     }
 
-    /// Records the approval and leaves the merge to a detached runner (#326). Returns the job's
-    /// state without waiting for the queue or the tests.
+    /// Records the leader's approval and leaves the merge to a detached runner (#326). Returns
+    /// the job's state without waiting for the queue or the tests.
     pub fn hand_off_approval(
         &self,
         room: &Room,
@@ -6945,12 +7413,29 @@ impl Jobs {
         receipt: &str,
         reason: &str,
     ) -> Result<Value> {
+        self.hand_off_approval_by(room, Reviewer::Leader, selector, receipt, reason, &[], None)
+    }
+
+    /// As [`Jobs::hand_off_approval`], for the party `by`, leaving out the changes `drop` (ids
+    /// of [`Jobs::review_units`]). A caller that is not roomia itself (the app) names the
+    /// `roomia` program to run as `program`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hand_off_approval_by(
+        &self,
+        room: &Room,
+        by: Reviewer,
+        selector: &str,
+        receipt: &str,
+        reason: &str,
+        drop: &[usize],
+        program: Option<&Path>,
+    ) -> Result<Value> {
         let _lock = self.lock()?;
         // Dropped before the jobs lock on any error, so an unrecorded runner never starts work.
         let mut runner = None;
         let (job, pending, ()) =
-            self.record_approval(room, selector, receipt, reason, |job, _| {
-                let spawned = self.spawn_review_runner(room, &job.id)?;
+            self.record_approval(room, by, selector, receipt, reason, drop, |job, _| {
+                let spawned = self.spawn_review_runner(room, &job.id, program)?;
                 job.pid = runner.insert(spawned).id();
                 // Nobody waits for this merge, so its end must reach the leader as a notice.
                 job.background = Some(true);
@@ -6960,49 +7445,85 @@ impl Jobs {
         if let Some(runner) = runner {
             runner.release();
         }
-        Ok(json!({
+        let mut result = json!({
             "id": job.id,
             "status": job.status,
             "phase": job.phase(),
             "approved_commit": pending.head,
             "next": "The merge runs in the background. A notice follows when it lands or stops; job_status shows its progress.",
-        }))
+        });
+        if let Some(note) = job
+            .reviews
+            .last()
+            .and_then(|review| review.dropped.as_deref())
+        {
+            result["dropped"] = note.into();
+        }
+        Ok(result)
     }
 
     /// Checks the receipt and records the approval. Once every check has passed, `assign` sets
     /// the `pid` of the process that will merge and returns what its caller needs; an error there
     /// records nothing. The caller holds the jobs lock.
+    #[allow(clippy::too_many_arguments)]
     fn record_approval<T>(
         &self,
         room: &Room,
+        by: Reviewer,
         selector: &str,
         receipt: &str,
         reason: &str,
+        drop: &[usize],
         assign: impl FnOnce(&mut Job, &PendingMerge) -> Result<T>,
     ) -> Result<(Job, PendingMerge, T)> {
+        ensure!(
+            by == Reviewer::User || RoomPolicy::load(room.path())?.merge.approver != Approver::User,
+            USER_ONLY
+        );
         let verdict = review_verdict(ReviewAction::Approved, reason)?;
         let mut job = self.review_job(selector)?;
-        let (pending, changed) = self.review_checkout(room, &mut job)?;
+        let (mut pending, changed) = self.review_checkout(room, &mut job)?;
         ensure!(!changed, "job commit changed. {REVIEW_HINT}");
         let review = job.reviews.last_mut().context("missing review request")?;
         ensure!(
             review.receipt.as_deref() == Some(receipt),
             "supply the receipt from the current diff. {REVIEW_HINT}"
         );
+        // With changes left out, another commit is approved: built now, and the checkout moves
+        // to it only once nothing else can refuse the approval.
+        let mut partial = None;
+        if !drop.is_empty() {
+            let ids: std::collections::BTreeSet<usize> = drop.iter().copied().collect();
+            let (kept, names) =
+                pending
+                    .worktree
+                    .commit_without(&review.base, &pending.head, &ids)?;
+            review.commit.clone_from(&kept);
+            partial = Some((std::mem::replace(&mut pending.head, kept), names));
+        }
         let approved_at = verdict.at;
         review.receipt = None;
         review.verdict = Some(verdict);
-        let now = Utc::now();
-        if let Some(finished) = job.finished.take() {
-            job.started += (now - finished).max(chrono::Duration::zero());
-        }
-        job.merge_started = Some(now);
-        job.status = Status::Merging;
-        job.phase = Some("queued".into());
-        job.stages.record_review_approved(approved_at);
-        job.stages.record_entered_merge_queue(now);
+        // An approval is a review of the diff whose receipt it gave.
+        job.marks.set(by, &review.commit, approved_at);
+        start_approved_merge(&mut job, approved_at);
         let assigned = assign(&mut job, &pending)?;
-        job.birth = process_birth(job.pid);
+        if let Some((whole, names)) = partial {
+            let worktree = &pending.worktree;
+            let (branch, patch) = worktree.save_dropped(room, &whole, &pending.head)?;
+            worktree.take_commit(&whole, &pending.head)?;
+            let count = names.len();
+            let note = format!(
+                "the approval dropped {count} change(s): {}. The whole work is on branch \
+                 {branch}; the dropped part alone is in {}",
+                first_few(names.into_iter(), count),
+                patch.display()
+            );
+            job.warnings.push(note.clone());
+            let review = job.reviews.last_mut().context("missing review request")?;
+            review.dropped = Some(note);
+        }
+        job.stamp_process();
         job.seen_at = None;
         job.yield_chair();
         self.save(&job)?;
@@ -7011,28 +7532,43 @@ impl Jobs {
 
     /// Starts `job-run` for a recorded review decision. The caller holds the jobs lock, which
     /// the runner needs before it can read the record, and saves the runner's PID there.
-    fn spawn_review_runner(&self, room: &Room, id: &str) -> Result<SpawnedRunner> {
-        let current = env::current_exe().ok();
+    fn spawn_review_runner(
+        &self,
+        room: &Room,
+        id: &str,
+        program: Option<&Path>,
+    ) -> Result<SpawnedRunner> {
+        let current = program
+            .map(Path::to_owned)
+            .or_else(|| env::current_exe().ok());
         let runner = runner_path(current.as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, true)?;
         let child = runner_command(&runner, room, id, log)?
             .spawn()
             .context("could not start job runner")?;
-        Ok(SpawnedRunner(Some(child)))
+        let spawned = SpawnedRunner(Some(child));
+        // The record names this pid next; its scoped lock must exist first so a status reader
+        // in another PID namespace sees the startup grace rather than a dead runner.
+        create_handoff_lock(&self.0, id, spawned.id())?;
+        Ok(spawned)
     }
 
     /// The review decision this process was started for, or `None` for an ordinary job run. Only
     /// the process the record names may act on it.
     pub fn review_work(&self, id: &str) -> Result<Option<ReviewWork>> {
         // A new job's runner must take its runner lock at once, not wait here for the jobs lock.
-        if !self.has_review(id) {
+        if !self.has_review(id) && !self.is_revert(id) {
             return Ok(None);
         }
         let _lock = self.lock()?;
         let job = self.read(id)?;
         if job.pid != process::id() || job.birth != process_birth(job.pid) {
             return Ok(None);
+        }
+        // A revert has no agent to run: its runner only merges it.
+        if job.reverts.is_some() && job.reviews.is_empty() {
+            return Ok((job.status == Status::Merging).then_some(ReviewWork::Merge));
         }
         let in_revision = job.in_revision();
         let verdict = job
@@ -7050,7 +7586,19 @@ impl Jobs {
         })
     }
 
+    /// The leader's rejection; see [`Jobs::reject_review_by`].
     pub fn reject_review(&self, room: &Room, selector: &str, reason: &str) -> Result<Value> {
+        self.reject_review_by(room, Reviewer::Leader, selector, reason)
+    }
+
+    /// Rejects the work and saves it. The reply's `next_steps` lists what `by` can do next.
+    pub fn reject_review_by(
+        &self,
+        room: &Room,
+        by: Reviewer,
+        selector: &str,
+        reason: &str,
+    ) -> Result<Value> {
         let verdict = review_verdict(ReviewAction::Rejected, reason)?;
         let lock = self.lock()?;
         let mut job = self.review_job(selector)?;
@@ -7062,8 +7610,13 @@ impl Jobs {
         review.commit = pending.head;
         review.receipt = None;
         let rejected_at = verdict.at;
-        job.error = Some(format!("Leader rejected the changes: {}", verdict.reason));
+        let who = match by {
+            Reviewer::Leader => "Leader",
+            Reviewer::User => "User",
+        };
+        job.error = Some(format!("{who} rejected the changes: {}", verdict.reason));
         review.verdict = Some(verdict);
+        review.followup.rejected_by = Some(by);
         job.status = Status::Blocked;
         job.stages.record_ended(rejected_at);
         job.phase = None;
@@ -7080,7 +7633,10 @@ impl Jobs {
         drop(lock);
         // The work is saved as commits; the job will not return to build in its checkout.
         crate::workspace::build_cache::release_at(self.0.parent().unwrap_or(&self.0), &job.id);
-        Ok(json!({"id": job.id, "verdict": "rejected", "work": job.work}))
+        Ok(
+            json!({"id": job.id, "verdict": "rejected", "work": job.work,
+                  "next_steps": reviewed::next_steps(&job.id, &job.agent, by)}),
+        )
     }
 
     pub(crate) fn run_review_revision(
@@ -7094,6 +7650,9 @@ impl Jobs {
             let _lock = self.lock()?;
             self.revisable_job(selector)?.id
         };
+        // Scoped liveness for the revision runner: `.run` stays free, as the merge queue reads
+        // it as every entry of the job being alive.
+        let _handoff = hold_handoff_lock(&self.0, &id, process::id())?;
         // The agent resumes only in a chair, which a review may have to wait for (#318).
         let log = self.take_chair(&id, Status::Review, |job| {
             let log = roomia_platform::fs::open_private_append(&self.path(&job.id, "log")?, false)?;
@@ -7101,6 +7660,9 @@ impl Jobs {
             let review = job.reviews.last_mut().context("missing review request")?;
             review.receipt = None;
             review.verdict = Some(verdict);
+            // The agent works again: what was reviewed is not what comes back.
+            job.marks = Default::default();
+            job.shown = None;
             job.status = Status::Running;
             // As when a queued revision is seated: the wait for this chair is not runtime.
             job.started = Utc::now();
@@ -7110,7 +7672,7 @@ impl Jobs {
             job.provisional = None;
             job.fix_rounds = None;
             job.pid = process::id();
-            job.birth = process_birth(job.pid);
+            job.stamp_process();
             job.leader_call = Some(this_process());
             Ok(log)
         })?;
@@ -7136,6 +7698,7 @@ impl Jobs {
         room: &Room,
         selector: &str,
         note: &str,
+        program: Option<&Path>,
     ) -> Result<Value> {
         let mut verdict = review_verdict(ReviewAction::SentBack, note)?;
         let _lock = self.lock()?;
@@ -7149,6 +7712,8 @@ impl Jobs {
         let review = job.reviews.last_mut().context("missing review request")?;
         review.receipt = None;
         review.verdict = Some(verdict);
+        job.marks = Default::default();
+        job.shown = None;
         job.status = if chair.is_some() {
             Status::Running
         } else {
@@ -7165,9 +7730,9 @@ impl Jobs {
         // Nobody waits for this run, so its end must reach the leader as a notice.
         job.background = Some(true);
         job.leader_call = None;
-        let runner = self.spawn_review_runner(room, &job.id)?;
+        let runner = self.spawn_review_runner(room, &job.id, program)?;
         job.pid = runner.id();
-        job.birth = process_birth(job.pid);
+        job.stamp_process();
         self.save(&job)?;
         runner.release();
         Ok(json!({
@@ -7187,6 +7752,9 @@ impl Jobs {
         run: impl FnOnce(&str) -> Result<Value>,
     ) -> Result<()> {
         install_cancel_handler()?;
+        // The record already names this pid; hold its scoped liveness lock, not `.run`, which
+        // the merge queue reads as every entry of the job being alive.
+        let _handoff = hold_handoff_lock(&self.0, id, process::id())?;
         let log = roomia_platform::fs::open_private_append(&self.path(id, "log")?, false)?;
         let result = with_output(id, log, true, || {
             if let Err(error) = self.await_chair(id) {
@@ -7256,7 +7824,7 @@ impl Jobs {
     }
 
     /// `job_salvage` (comms C12): a job that died mid-work (failed, timed out or hit a limit)
-    /// and kept its checkout seals that checkout and sends it through the gate and the merge
+    /// and kept its checkout seals that checkout and sends it through the merge
     /// queue, as a finished job would, instead of leaving the leader Git commands to run. Its
     /// partial reply, or a line saying there was none, becomes the job's reply.
     /// `job_continue` (comms C12): the ID and the brief that resume the session of a job that
@@ -7373,7 +7941,7 @@ impl Jobs {
             "checkout": checkout,
             "job_salvage": job.id,
             "continue": job.session.is_some().then_some(&job.id),
-            "hint": "job_salvage lands the kept checkout through the test gate and merge queue. \
+            "hint": "job_salvage lands the kept checkout through the merge queue and its tests. \
                      call_agent with continue set to this job ID resumes the agent's session \
                      instead; its new checkout starts from the room branch, so salvage first if \
                      the agent should see its earlier edits.",
@@ -7453,7 +8021,7 @@ impl Jobs {
             job.stages.record_entered_merge_queue(now);
         }
         job.pid = process::id();
-        job.birth = process_birth(job.pid);
+        job.stamp_process();
         job.leader_call = Some(this_process());
         job.error = None;
         job.seen_at = None;
@@ -7469,18 +8037,11 @@ impl Jobs {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status.seated() && !job.stopping, "job cancelled");
-        let check_ran = result
-            .get("check")
-            .and_then(|check| check["state"].as_str())
-            .is_some_and(|state| state != "skipped");
         // The reply was already saved by the adapter.
         let object = result.as_object_mut().context("missing job result")?;
         object.remove("text");
         object.insert("id".into(), id.into());
         job.result = Some(result);
-        if check_ran {
-            job.stages.record_check_gate_finished(Utc::now());
-        }
         self.save(&job)
     }
 
@@ -7853,7 +8414,7 @@ impl Jobs {
             job.plan = None;
             job.phase = None;
             job.pid = process::id();
-            job.birth = process_birth(job.pid);
+            job.stamp_process();
             job.seen_at = None;
             job.error = None;
             self.save(&job)?;
@@ -7967,6 +8528,13 @@ impl Jobs {
         if let Some(review) = job.reviews.last() {
             view["review"] = json!({"commit": review.commit, "verdict": review.verdict});
         }
+        let tags = job.review_tags();
+        if !tags.is_empty() {
+            view["reviewed"] = json!(tags);
+        }
+        if let Some(auto) = &job.auto_review {
+            view["auto_review"] = json!(auto);
+        }
         if job.status == Status::Review
             && let Some(reason) = &job.review_reason
         {
@@ -8038,6 +8606,20 @@ fn first_few(items: impl Iterator<Item = String>, total: usize) -> String {
         0 => shown.join(", "),
         more => format!("{} and {more} more", shown.join(", ")),
     }
+}
+
+/// Moves an approved job from review into the merge queue. The wait for the review is not
+/// runtime.
+fn start_approved_merge(job: &mut Job, approved_at: DateTime<Utc>) {
+    let now = Utc::now();
+    if let Some(finished) = job.finished.take() {
+        job.started += (now - finished).max(chrono::Duration::zero());
+    }
+    job.merge_started = Some(now);
+    job.status = Status::Merging;
+    job.phase = Some("queued".into());
+    job.stages.record_review_approved(approved_at);
+    job.stages.record_entered_merge_queue(now);
 }
 
 fn review_verdict(action: ReviewAction, reason: &str) -> Result<ReviewVerdict> {
@@ -8114,7 +8696,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
         changed = true;
     }
     if (job.status.seated() || job.stopping || job.status == Status::Queued)
-        && !runner_alive(jobs_dir, &job.id, job.pid, job.birth)
+        && !runner_alive(jobs_dir, &job.id, job.pid, job.birth_here())
     {
         if job.stopping {
             job.stopping = false;
@@ -8135,7 +8717,8 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     // The process that merges (the runner, or `roomia merge retry`, which takes over `pid`) died.
     // Without this the job stays `merging` until another merge happens to recover its queue
     // entry, and `wait`, plan dispatch and `merge retry` all stall on it.
-    if job.status == Status::Merging && !runner_alive(jobs_dir, &job.id, job.pid, job.birth) {
+    if job.status == Status::Merging && !runner_alive(jobs_dir, &job.id, job.pid, job.birth_here())
+    {
         job.status = Status::Blocked;
         job.error = Some(MERGE_INTERRUPTED_ERROR.into());
         finish_merge_timing_at(job, now);
@@ -8445,6 +9028,35 @@ fn kick_auto_garden(room: &Path) {
     }
 }
 
+/// Starts `roomia vault explain --auto` detached after a landing queued changed wiki parts.
+/// The landing never waits on it and never fails when it cannot run.
+fn kick_auto_wiki(room: &Path) {
+    let Some(runner) = runner_path(env::current_exe().ok().as_deref(), env::var_os("PATH")) else {
+        return;
+    };
+    let log = || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(room.join("vault-wiki-auto.log"))
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null())
+    };
+    let mut command = Command::new(runner);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["vault", "explain", "--auto"])
+        .stdin(Stdio::null())
+        .stdout(log())
+        .stderr(log());
+    if let Err(error) =
+        detach(&mut command).and_then(|()| command.spawn().map(|_| ()).map_err(anyhow::Error::from))
+    {
+        eprintln!("Warning: could not start the wiki refresh after a landing: {error:#}");
+    }
+}
+
 /// `roomia job-run ID` in a session of its own, with its errors in the job log.
 fn runner_command(runner: &Path, room: &Room, id: &str, log: File) -> Result<Command> {
     let mut command = Command::new(runner);
@@ -8486,7 +9098,10 @@ impl Drop for SpawnedRunner {
     }
 }
 
-fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
+/// The roomia program to run again. `current_exe` ends in ` (deleted)` once the binary has been
+/// replaced; the file now at that path is used, else `roomia` on `path`.
+#[doc(hidden)]
+pub fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
     let executable = |path: &Path| {
         path.metadata()
             .is_ok_and(|meta| roomia_platform::fs::is_executable(path, &meta))
@@ -8875,8 +9490,13 @@ fn runner_lock_held(file: &File) -> bool {
 }
 
 /// `PID 12 (codex)`: a process named for a message that says what blocks an operation.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn process_name(pid: u32) -> String {
+    #[cfg(target_os = "linux")]
     if let Some(name) = roomia_platform::process::exe_name(pid) {
         return format!("PID {pid} ({})", name.trim());
     }
@@ -8885,7 +9505,11 @@ pub(crate) fn process_name(pid: u32) -> String {
 
 /// `PID 12 (roomia), PID 40 (git)`: the processes holding a lock on `file`, or `None` when
 /// none can be seen.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn lock_holder_names(file: &File) -> Option<String> {
     let names: Vec<String> = roomia_platform::lock::holders(file)
         .into_iter()
@@ -8894,13 +9518,18 @@ pub(crate) fn lock_holder_names(file: &File) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn check_rename(room: &Path) -> Result<()> {
     #[derive(Deserialize)]
     struct Runner {
         status: Status,
         pid: u32,
         birth: Option<u64>,
+        boot: Option<u64>,
     }
 
     let directory = room.join("jobs");
@@ -8944,10 +9573,11 @@ pub(crate) fn check_rename(room: &Path) -> Result<()> {
                     "rename job {id} is still live: deferred while its handoff waits for a \
                      result file in the room"
                 );
+                let birth = birth_here(runner.birth, runner.boot);
                 let live = runner.status.pending()
                     && runner.pid != 0
-                    && (runner_alive(&directory, id, runner.pid, runner.birth)
-                        || (runner.birth.is_none() && same_process(runner.pid, None)));
+                    && (runner_alive(&directory, id, runner.pid, birth)
+                        || (birth.is_none() && same_process(runner.pid, None)));
                 ensure!(
                     !live,
                     "rename job {id} is still live: deferred while its runner {} works",
@@ -8962,7 +9592,11 @@ pub(crate) fn check_rename(room: &Path) -> Result<()> {
 
 /// Recovery output should link to the patch at the new room path. The external checkout and
 /// the job's branch keep their original names.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn prepare_rename(
     location: &crate::room_locator::RoomLocation,
 ) -> Result<Vec<crate::room_locator::journal::FileEdit>> {
@@ -8993,8 +9627,87 @@ pub(crate) fn prepare_rename(
     Ok(edits)
 }
 
+/// The scoped liveness lock of a handed-off runner — a review revision
+/// ([`Jobs::run_handed_off_revision`]) or an approved merge
+/// (`merge_queue::run_handed_off_approval`) — at `<id>.handoff-<pid>` in the jobs directory.
+/// It is named for the runner's pid so an earlier dead runner's queue entry still reads dead,
+/// and it is distinct from `<id>.run`, which the merge queue reads as the sign that every entry
+/// of the job is alive.
+pub(crate) fn handoff_lock_path(jobs_dir: &Path, id: &str, pid: u32) -> PathBuf {
+    jobs_dir.join(format!("{id}.handoff-{pid}"))
+}
+
+/// Creates the scoped liveness file before the record names the runner's pid, so a reader in
+/// another PID namespace sees the startup grace rather than a dead runner.
+fn create_handoff_lock(jobs_dir: &Path, id: &str, pid: u32) -> Result<()> {
+    roomia_platform::fs::write_private(&handoff_lock_path(jobs_dir, id, pid), RUNNER_LOCK_FORMAT)
+        .context("could not create the handoff liveness lock")
+}
+
+/// Marks the handed-off runner `pid` alive on its scoped lock until the file is dropped (or the
+/// process exits). `jobs_dir` is the room's `jobs` directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn hold_handoff_lock(jobs_dir: &Path, id: &str, pid: u32) -> Result<File> {
+    use nix::{
+        errno::Errno,
+        fcntl::{FcntlArg, fcntl},
+    };
+
+    let file =
+        roomia_platform::fs::open_private_append(&handoff_lock_path(jobs_dir, id, pid), true)?;
+    match fcntl(&file, FcntlArg::F_OFD_SETLK(&runner_lock_request())) {
+        Ok(_) => Ok(file),
+        Err(Errno::EACCES | Errno::EAGAIN) => bail!("job {id} already has a handed-off runner"),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Elsewhere an advisory lock on the same file marks the handed-off runner alive.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn hold_handoff_lock(jobs_dir: &Path, id: &str, pid: u32) -> Result<File> {
+    let file = roomia_platform::fs::create_private(
+        OpenOptions::new().create(true).read(true).append(true),
+    )
+    .open(handoff_lock_path(jobs_dir, id, pid))?;
+    match file.try_lock_file() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => bail!("job {id} already has a handed-off runner"),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Waits until no open file description holds the runner lock at `path`. A process that a
+/// concurrent test spawns while the lock is held inherits the descriptor (fork copies the fd
+/// table) and keeps the lock until it execs or closes it, so the lock can outlive the `File`
+/// for a moment.
+#[cfg(test)]
+pub(crate) fn wait_until_unlocked(path: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runner_lock_held(&File::open(path)?) {
+        ensure!(
+            Instant::now() < deadline,
+            "{} is still locked",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// Whether a runner lock file is held, or young enough to belong to a runner still starting.
+fn runner_file_alive(file: &File) -> bool {
+    runner_lock_held(file)
+        || file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < RUNNER_START_GRACE)
+}
+
 /// Whether the runner of job `id` (records in `jobs_dir`) is alive. On Linux, an observer in another
-/// PID namespace can use `<id>.run` when it cannot verify the runner's PID and birth time.
+/// PID namespace can use `<id>.run` — or the scoped `<id>.handoff-<pid>` of a handed-off runner —
+/// when it cannot verify the runner's PID and birth time.
 pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u64>) -> bool {
     #[cfg(target_os = "linux")]
     if birth.is_some_and(|birth| process_birth(pid) == Some(birth)) {
@@ -9004,16 +9717,13 @@ pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u6
     if same_process(pid, birth) {
         return true;
     }
-    let Ok(file) = File::open(jobs_dir.join(format!("{id}.run"))) else {
-        return false;
-    };
-    runner_lock_held(&file)
-        || file
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age < RUNNER_START_GRACE)
+    [
+        jobs_dir.join(format!("{id}.run")),
+        handoff_lock_path(jobs_dir, id, pid),
+    ]
+    .into_iter()
+    .filter_map(|path| File::open(path).ok())
+    .any(|file| runner_file_alive(&file))
 }
 
 /// This process, as `Job::leader_call` names it.
@@ -9022,7 +9732,47 @@ fn this_process() -> (u32, Option<u64>) {
     (pid, process_birth(pid))
 }
 
+/// The start time that stands for a process of an earlier boot: no process has it.
+const EARLIER_BOOT: u64 = u64::MAX;
+
+/// This boot, as records save it beside a pid and its start time, which repeat after a reboot.
+/// `None` where the system names no boot.
+pub(crate) fn current_boot() -> Option<u64> {
+    static BOOT: OnceLock<Option<u64>> = OnceLock::new();
+    *BOOT.get_or_init(|| roomia_platform::crash::boot_id().and_then(|id| parse_boot(&id)))
+}
+
+/// The first 64 bits of a boot id written as a UUID.
+fn parse_boot(id: &str) -> Option<u64> {
+    let digits: String = id
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(16)
+        .collect();
+    u64::from_str_radix(&digits, 16).ok()
+}
+
+/// Whether a record saved in `boot` is from before the last reboot. Records of older versions
+/// name no boot and never are.
+pub(crate) fn from_earlier_boot(boot: Option<u64>) -> bool {
+    boot.zip(current_boot())
+        .is_some_and(|(saved, current)| saved != current)
+}
+
+/// The saved start time `birth` as this boot reads it, for [`same_process`] and
+/// [`runner_alive`].
+pub(crate) fn birth_here(birth: Option<u64>, boot: Option<u64>) -> Option<u64> {
+    if from_earlier_boot(boot) {
+        Some(EARLIER_BOOT)
+    } else {
+        birth
+    }
+}
+
 pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
+    if birth == Some(EARLIER_BOOT) {
+        return false;
+    }
     if let Some(current) = process_birth(pid) {
         return birth.is_none_or(|birth| birth == current);
     }
@@ -9093,7 +9843,7 @@ fn interrupt(job: &Job) -> Result<()> {
     ensure!(
         args.next() == Some(job.id.as_bytes())
             && args.next() == Some(b"job-run")
-            && process_birth(pid) == job.birth,
+            && process_birth(pid) == job.birth_here(),
         "job runner identity changed"
     );
     // The runner interrupts its active adapter, which kills and reaps the CLI group.
@@ -9108,7 +9858,7 @@ fn interrupt(job: &Job) -> Result<()> {
     let pid = job.pid;
     ensure!(pid > 1, "invalid job process group");
     ensure!(
-        job.birth.is_some() && process_birth(pid) == job.birth,
+        job.birth.is_some() && process_birth(pid) == job.birth_here(),
         "job runner identity changed"
     );
     // Where the arguments can be read, they must still name this job's runner.
@@ -9135,6 +9885,101 @@ fn interrupt(job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_pid_of_an_earlier_boot_is_not_the_saved_process() {
+        let pid = process::id();
+        let birth = process_birth(pid);
+        let current = current_boot().unwrap();
+        // The same pid and start time, as a reused id can have after a reboot.
+        assert!(same_process(pid, birth_here(birth, Some(current))));
+        assert!(!same_process(pid, birth_here(birth, Some(current ^ 1))));
+        assert!(!same_process(pid, birth_here(None, Some(current ^ 1))));
+        // Records of older versions name no boot and are read as before.
+        assert!(same_process(pid, birth_here(birth, None)));
+        assert!(same_process(pid, birth_here(None, None)));
+    }
+
+    #[test]
+    fn a_boot_id_is_saved_as_its_first_64_bits() {
+        assert_eq!(
+            parse_boot("01234567-89ab-4def-8123-456789abcdef"),
+            Some(0x0123_4567_89ab_4def)
+        );
+        assert_eq!(parse_boot(""), None);
+    }
+
+    #[test]
+    fn a_brief_adds_only_what_the_call_supplied() {
+        let task = "  Fix it.\nKeep the spacing.  \n";
+        assert_eq!(Brief::default().prompt(task).as_bytes(), task.as_bytes());
+        let blank = Brief {
+            goal: Some(" ".into()),
+            decided: vec![String::new()],
+            done: Some("\n".into()),
+            ..Brief::default()
+        };
+        assert!(blank.is_empty() && !blank.has_goal());
+        assert_eq!(blank.prompt(task).as_bytes(), task.as_bytes());
+
+        let brief = Brief {
+            goal: Some("Cap the gates".into()),
+            decided: vec!["Default 2".into(), "Rejected: a file lock".into()],
+            limits: Some("No new files".into()),
+            location: Some("merge_queue.rs".into()),
+            done: Some("Zero is refused".into()),
+        };
+        let sections = "Goal: Cap the gates\nDecided:\n- Default 2\n- Rejected: a file lock\n\
+                        Limits: No new files\nWhere: merge_queue.rs\nDone when: Zero is refused";
+        assert_eq!(brief.prompt(""), sections);
+        assert_eq!(
+            brief.prompt("Free text"),
+            format!("Free text\n\n{sections}")
+        );
+    }
+
+    #[test]
+    fn prompt_parts_partition_unicode_and_legacy_records() -> Result<()> {
+        let brief = Brief {
+            goal: Some("São Paulo".into()),
+            decided: vec!["日本語".into()],
+            limits: Some("No secrets".into()),
+            ..Brief::default()
+        };
+        let task = "Tarefa — café";
+        let final_prompt = brief.prompt(task);
+        let parts = brief.prompt_parts(&final_prompt);
+        let mut cursor = 0usize;
+        for part in &parts {
+            assert_eq!(part.start as usize, cursor, "{part:?}");
+            assert!(part.end as usize <= final_prompt.len());
+            cursor = part.end as usize;
+        }
+        assert_eq!(cursor, final_prompt.len());
+        assert_eq!(
+            &final_prompt.as_bytes()[parts[0].start as usize..parts[0].end as usize],
+            "Tarefa — café".as_bytes()
+        );
+
+        let mut job = Job::running(
+            "legacy".into(),
+            "codex",
+            &Config::default(),
+            "legacy task",
+            process::id(),
+        );
+        let mut value = serde_json::to_value(&job)?;
+        value.as_object_mut().unwrap().remove("prompt_parts");
+        let legacy: Job = serde_json::from_value(value)?;
+        assert_eq!(legacy.task, "legacy task");
+        assert!(legacy.prompt_parts.is_none());
+        job.prompt_parts = Some(parts);
+        let encoded = serde_json::to_string(&job)?;
+        assert!(encoded.contains("\"prompt_parts\""));
+        assert!(!encoded.contains("São Paulo"));
+        Ok(())
+    }
 
     #[test]
     fn job_logs_hide_credentials() {
@@ -9244,6 +10089,8 @@ mod tests {
             requested: Utc::now(),
             receipt: None,
             verdict: Some(verdict),
+            dropped: None,
+            followup: Default::default(),
         });
         jobs.save(&job)?;
         for tokens in [10, 5] {
@@ -10610,6 +11457,8 @@ mod tests {
                 at: Utc::now(),
                 log_offset: None,
             }),
+            dropped: None,
+            followup: Default::default(),
         });
         assert!(!refused.holds_merge_chair());
         Ok(())
@@ -11839,22 +12688,6 @@ mod tests {
         jobs.save(&job)
     }
 
-    /// Waits until no open file description holds the runner lock at `path`. A process that a
-    /// concurrent test spawns while the lock is held inherits the descriptor (fork copies the fd
-    /// table) and keeps the lock until it execs, so the lock can outlive the `File` for a moment.
-    fn wait_until_unlocked(path: &Path) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while runner_lock_held(&File::open(path)?) {
-            ensure!(
-                Instant::now() < deadline,
-                "{} is still locked",
-                path.display()
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        Ok(())
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn a_liveness_probe_cannot_exclude_the_starting_runner() -> Result<()> {
@@ -11919,6 +12752,57 @@ mod tests {
             jobs.read("live1")?.error.as_deref(),
             Some("stale job: runner exited without recording a result")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_handed_off_runner_in_another_pid_namespace_is_not_marked_stale() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        // A revision runner and an approved-merge runner whose pids this observer cannot
+        // verify, as from inside another PID namespace. Neither holds `.run`.
+        let (revision_pid, merge_pid) = (u32::MAX - 1, u32::MAX - 2);
+        decided(
+            &jobs,
+            "rev",
+            ReviewAction::SentBack,
+            Status::Running,
+            revision_pid,
+        )?;
+        decided(
+            &jobs,
+            "appr",
+            ReviewAction::Approved,
+            Status::Merging,
+            merge_pid,
+        )?;
+        let revision = hold_handoff_lock(&jobs.0, "rev", revision_pid)?;
+        let approval = hold_handoff_lock(&jobs.0, "appr", merge_pid)?;
+        for (id, status) in [("rev", Status::Running), ("appr", Status::Merging)] {
+            let mut job = jobs.read(id)?;
+            jobs.refresh(&mut job)?;
+            assert_eq!(job.status, status, "{id}");
+        }
+        // The runners die: the locks go, and past the start grace both read dead again.
+        drop(revision);
+        drop(approval);
+        for (id, pid, error) in [
+            ("rev", revision_pid, REVISION_INTERRUPTED_ERROR),
+            ("appr", merge_pid, MERGE_INTERRUPTED_ERROR),
+        ] {
+            let path = handoff_lock_path(&jobs.0, id, pid);
+            wait_until_unlocked(&path)?;
+            File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(SystemTime::now() - Duration::from_secs(60))?;
+            let mut job = jobs.read(id)?;
+            jobs.refresh(&mut job)?;
+            assert_eq!(job.status, Status::Blocked, "{id}");
+            assert_eq!(jobs.read(id)?.error.as_deref(), Some(error), "{id}");
+        }
         Ok(())
     }
 
@@ -12231,6 +13115,8 @@ mod tests {
             requested: Utc::now() - chrono::TimeDelta::minutes(1),
             receipt: None,
             verdict: Some(review_verdict(action, "tighten it")?),
+            dropped: None,
+            followup: Default::default(),
         });
         jobs.save(&job)
     }
@@ -13666,6 +14552,107 @@ mod tests {
         Ok(())
     }
 
+    /// A child of two pending jobs starts from a merge of their commits that the room branch
+    /// never gets, so the fork from the room branch alone would count a parent's file as its own.
+    #[test]
+    fn each_landed_job_lists_only_its_own_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+
+        let first = sealed_job(&room, "first", &["seed.txt"], |_| {})?;
+        let second = sealed_job(&room, "second", &["extra.txt"], |job| {
+            job.access = Some(JobAccess {
+                edit: vec!["extra.txt".into()],
+                ..JobAccess::default()
+            });
+        })?;
+        seated(&jobs, "child", 2)?;
+        let mut job = jobs.read("child")?;
+        job.role = Some("junior".into());
+        job.access = Some(JobAccess {
+            edit: vec!["seed.txt".into(), "extra.txt".into(), "own.txt".into()],
+            ..JobAccess::default()
+        });
+        jobs.save(&job)?;
+        let parents = jobs.pin_parents(&room, "child")?;
+        assert_eq!(parents.len(), 2);
+        let worktree = crate::workspace::Worktree::create_with(&room, "child", None, &parents)?;
+        jobs.record_parents("child", worktree.parents())?;
+        fs::write(worktree.path.join("own.txt"), "child\n")?;
+        let head = worktree.seal("child", &[])?;
+        jobs.enter_merge("child")?;
+        let child = PendingMerge::new(worktree, head);
+
+        for (id, pending) in [("first", first), ("second", second), ("child", child)] {
+            let outcome = crate::merge_queue::process(&room, &jobs, id, pending);
+            assert!(outcome.state.landed(), "{id}: {outcome:?}");
+        }
+
+        for (id, own) in [
+            ("first", "seed.txt"),
+            ("second", "extra.txt"),
+            ("child", "own.txt"),
+        ] {
+            let changes = reviewed::findings(&room, id, Utc::now())?
+                .changes
+                .context("changes")?
+                .map_err(anyhow::Error::msg)?;
+            let paths: Vec<&str> = changes.iter().map(|file| file.path.as_str()).collect();
+            assert_eq!(paths, [own], "{id}");
+
+            let shown = jobs.show_diff(&room, &format!("id {id}"))?;
+            let diff = shown["diff"].as_str().context("diff")?;
+            for file in ["seed.txt", "extra.txt", "own.txt"] {
+                assert_eq!(diff.contains(file), file == own, "{id}: {diff}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_diff_reply_names_the_risk_before_the_diff() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        crate::trust::set(&room.workspace(), true)?;
+        set_review_mode(&room, "always")?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        // A new file is sealed only when the job declared it.
+        let risky = sealed_job(&room, "risky", &["app.toml"], |job| {
+            job.access = Some(JobAccess {
+                edit: vec!["app.toml".into()],
+                ..JobAccess::default()
+            });
+        })?;
+        let plain = sealed_job(&room, "plain", &["seed.txt"], |_| {})?;
+        for (id, pending) in [("risky", &risky), ("plain", &plain)] {
+            assert!(waits(&jobs, id, pending)?.is_some(), "{id}");
+        }
+
+        let shown = jobs.show_diff(&room, "id risky")?;
+        assert_eq!(shown["change_risk"], "configuration: app.toml");
+        let text = serde_json::to_string(&shown)?;
+        assert!(
+            text.find("\"change_risk\"") < text.find("\"diff\""),
+            "{text}"
+        );
+        let other = jobs.show_diff(&room, "id plain")?;
+        assert!(other.get("change_risk").is_none(), "{other}");
+
+        // A landed job's diff comes from the project and says the same.
+        let receipt = shown["receipt"].as_str().context("receipt")?;
+        let (_, pending, _) = jobs.approve_review(&room, "risky", receipt, "fine")?;
+        let (outcome, ()) = merge_while(&room, "risky", pending, || Ok(()))?;
+        assert!(outcome.state.landed(), "{outcome:?}");
+        let landed = jobs.show_diff(&room, "id risky")?;
+        assert_eq!(landed["waiting"], false);
+        assert_eq!(landed["change_risk"], "configuration: app.toml");
+        Ok(())
+    }
+
     fn set_review_mode(room: &Room, mode: &str) -> Result<()> {
         let path = room.path().join("room.toml");
         let mut table: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
@@ -13947,18 +14934,8 @@ mod tests {
             .agent_finished
             .context("agent_finished")?;
         assert!(agent_finished >= agent_started);
-        assert!(after_reply.stages.check_gate_finished.is_none());
 
-        jobs.save_merge_result(
-            id,
-            json!({"text": "done", "agent": "codex", "check": {"state": "passed"}}),
-        )?;
-        let after_check = jobs.read(id)?;
-        let check_gate_finished = after_check
-            .stages
-            .check_gate_finished
-            .context("check_gate_finished")?;
-        assert!(check_gate_finished >= agent_finished);
+        jobs.save_merge_result(id, json!({"text": "done", "agent": "codex"}))?;
 
         // Default room policy requires leader review, so `enter_merge` does not mark the merge
         // queue entered before review approval.
@@ -13972,7 +14949,7 @@ mod tests {
             .stages
             .waiting_for_review
             .context("waiting_for_review")?;
-        assert!(waiting_for_review >= check_gate_finished);
+        assert!(waiting_for_review >= agent_finished);
         assert!(in_review.stages.review_approved.is_none());
         assert!(in_review.stages.entered_merge_queue.is_none());
         assert!(in_review.stages.ended.is_none());
@@ -13997,7 +14974,6 @@ mod tests {
         assert_eq!(done.stages.called, Some(called));
         assert_eq!(done.stages.agent_started, Some(agent_started));
         assert_eq!(done.stages.agent_finished, Some(agent_finished));
-        assert_eq!(done.stages.check_gate_finished, Some(check_gate_finished));
         assert_eq!(done.stages.waiting_for_review, Some(waiting_for_review));
         assert_eq!(done.stages.review_approved, Some(review_approved));
         assert_eq!(done.stages.entered_merge_queue, Some(entered_merge_queue));
@@ -14006,10 +14982,6 @@ mod tests {
         assert_eq!(view["stages"]["called"], json!(called));
         assert_eq!(view["stages"]["agent_started"], json!(agent_started));
         assert_eq!(view["stages"]["agent_finished"], json!(agent_finished));
-        assert_eq!(
-            view["stages"]["check_gate_finished"],
-            json!(check_gate_finished)
-        );
         assert_eq!(
             view["stages"]["waiting_for_review"],
             json!(waiting_for_review)
@@ -14047,6 +15019,54 @@ mod tests {
 
     fn kinds(inbox: &Inbox) -> Vec<events::Kind> {
         inbox.unread.iter().map(|event| event.kind).collect()
+    }
+
+    #[test]
+    fn a_review_goes_to_the_leader_and_a_rejection_offers_next_steps() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        let id = "nx001";
+        let pending = stopped_agent(&room, &jobs, id, true)?;
+        jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+        jobs.enter_merge(id)?;
+        assert!(jobs.request_merge_review(id, &pending, None)?);
+        crate::leader_mail::read_text(room.path())?;
+        let state = |jobs: &Jobs| -> Result<ReviewState> {
+            let record = fs::read(jobs.path(id, "json")?)?;
+            review_state(&record, jobs.read(id)?.status).context("state")
+        };
+
+        assert!(
+            jobs.choose_next_step(&room, id, NextStep::Redo).is_err(),
+            "nothing was rejected yet"
+        );
+        jobs.ask_leader_review(&room, id, "check the\nseed")?;
+        let mail = crate::leader_mail::read_text(room.path())?;
+        assert!(
+            mail.contains("The user asks you to review job nx001"),
+            "{mail}"
+        );
+        assert!(mail.contains("Their reason: check the seed"), "{mail}");
+        assert!(state(&jobs)?.asked_leader);
+        assert!(jobs.ask_leader_review(&room, id, "").is_err());
+
+        let reply = jobs.reject_review_by(&room, Reviewer::User, id, "no tests")?;
+        assert_eq!(reply["next_steps"].as_array().context("steps")?.len(), 5);
+        assert_eq!(state(&jobs)?.rejected_by, Some(Reviewer::User));
+        crate::leader_mail::read_text(room.path())?;
+
+        jobs.choose_next_step(&room, id, NextStep::Later)?;
+        assert!(!crate::leader_mail::has_unread(room.path()));
+        jobs.choose_next_step(&room, id, NextStep::Redo)?;
+        let mail = crate::leader_mail::read_text(room.path())?;
+        assert!(mail.contains("call_agent codex with from_saved"), "{mail}");
+        assert!(mail.contains("Notes: no tests"), "{mail}");
+        assert_eq!(state(&jobs)?.next_step, Some(NextStep::Redo));
+        assert!(jobs.choose_next_step(&room, id, NextStep::Effort).is_err());
+
+        assert_eq!(reviewed::next_steps(id, "codex", Reviewer::Leader).len(), 4);
+        Ok(())
     }
 
     #[test]
@@ -14117,6 +15137,63 @@ mod tests {
     }
 
     #[test]
+    fn stage_timestamps_record_the_seal_and_the_merge_gate_commands() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (room, _state) = review_room(&temp)?;
+        let jobs = Jobs::new(&room);
+        let id = "st010";
+        let pending = stopped_agent(&room, &jobs, id, true)?;
+        let sealed = jobs.read(id)?.stages.commit_sealed.context("sealed")?;
+        // A fix round seals again; the first time stays.
+        jobs.record_provisional(id, "again", "base", &pending.head, "")?;
+        assert_eq!(jobs.read(id)?.stages.commit_sealed, Some(sealed));
+
+        // Not merging yet: a command is no merge gate command.
+        let here = Path::new("");
+        jobs.record_test_command_started(id, here, "cargo test", true)?;
+        assert!(jobs.read(id)?.stages.test_commands.is_empty());
+
+        jobs.enter_merge(id)?;
+        jobs.record_test_command_started(id, here, "cargo test", false)?;
+        assert!(jobs.read(id)?.stages.gate_memory_granted.is_none());
+        jobs.record_test_command_finished(id, here, "cargo test")?;
+        jobs.record_test_command_started(id, here, "cargo clippy", true)?;
+        let granted = jobs.read(id)?.stages.gate_memory_granted;
+        assert!(granted.is_some());
+        jobs.record_test_command_started(id, here, "cargo test", true)?;
+        jobs.record_test_command_finished(id, here, "cargo test")?;
+
+        let job = jobs.read(id)?;
+        assert_eq!(job.stages.gate_memory_granted, granted);
+        let runs = &job.stages.test_commands;
+        let commands: Vec<_> = runs.iter().map(|run| run.command.as_str()).collect();
+        assert_eq!(commands, ["cargo test", "cargo clippy", "cargo test"]);
+        assert!(runs[0].finished.is_some_and(|end| end >= runs[0].started));
+        assert!(runs[1].finished.is_none());
+        assert!(runs[2].finished.is_some());
+
+        let view = jobs.view(&job, 100)?;
+        assert_eq!(view["stages"]["commit_sealed"], json!(sealed));
+        assert_eq!(view["stages"]["gate_memory_granted"], json!(granted));
+        assert_eq!(view["stages"]["test_commands"], json!(runs));
+        Ok(())
+    }
+
+    #[test]
+    fn stage_times_of_an_older_record_still_load() -> Result<()> {
+        let stages: StageTimes = serde_json::from_value(json!({
+            "called": "2026-12-01T10:00:00Z",
+            "check_gate_finished": "2026-12-01T10:05:00Z",
+        }))?;
+        assert!(stages.called.is_some());
+        assert!(stages.check_gate_finished.is_some());
+        assert!(stages.commit_sealed.is_none());
+        assert!(stages.gate_memory_granted.is_none());
+        assert!(stages.test_commands.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn stage_timestamps_never_move_on_repeats_or_merge_timing() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
@@ -14136,6 +15213,9 @@ mod tests {
             waiting_for_review: Some(base + chrono::TimeDelta::seconds(30)),
             review_approved: Some(base + chrono::TimeDelta::seconds(90)),
             entered_merge_queue: Some(base + chrono::TimeDelta::seconds(91)),
+            commit_sealed: Some(base + chrono::TimeDelta::seconds(25)),
+            gate_memory_granted: Some(base + chrono::TimeDelta::seconds(92)),
+            test_commands: Vec::new(),
             ended: None,
         };
         let original = job.stages.clone();
@@ -14145,10 +15225,7 @@ mod tests {
         jobs.start_workspace_run(id)?;
         jobs.save_reply(id, "second reply")?;
         jobs.record_call(id, Some("s1"), None, None, None)?;
-        jobs.save_merge_result(
-            id,
-            json!({"text": "second reply", "agent": "codex", "check": {"state": "passed"}}),
-        )?;
+        jobs.save_merge_result(id, json!({"text": "second reply", "agent": "codex"}))?;
         let after_repeats = jobs.read(id)?;
         assert_eq!(after_repeats.stages, original);
 
@@ -14199,7 +15276,6 @@ mod tests {
         assert!(cancelled.stages.ended.is_some());
         assert!(cancelled.stages.agent_started.is_none());
         assert!(cancelled.stages.agent_finished.is_none());
-        assert!(cancelled.stages.check_gate_finished.is_none());
         assert!(cancelled.stages.waiting_for_review.is_none());
         assert!(cancelled.stages.review_approved.is_none());
         assert!(cancelled.stages.entered_merge_queue.is_none());
@@ -14211,7 +15287,7 @@ mod tests {
                 .is_none()
         );
 
-        // 2. Read-only job: no check gate, review, or merge queue.
+        // 2. Read-only job: no review or merge queue.
         seated(&jobs, "st004", 1)?;
         jobs.start_workspace_run("st004")?;
         jobs.save_reply("st004", "answer")?;
@@ -14221,7 +15297,6 @@ mod tests {
         assert!(read_only.stages.agent_started.is_some());
         assert!(read_only.stages.agent_finished.is_some());
         assert!(read_only.stages.ended.is_some());
-        assert!(read_only.stages.check_gate_finished.is_none());
         assert!(read_only.stages.waiting_for_review.is_none());
         assert!(read_only.stages.review_approved.is_none());
         assert!(read_only.stages.entered_merge_queue.is_none());
@@ -14241,18 +15316,14 @@ mod tests {
         assert!(rejected.stages.entered_merge_queue.is_none());
 
         // 4. Leader-review room skipping review (no edits): `set_phase` while merging marks the
-        // merge queue entered without review timestamps; skipped check gate stays empty.
+        // merge queue entered without review timestamps.
         seated(&jobs, "st006", 1)?;
-        jobs.save_merge_result(
-            "st006",
-            json!({"text": "ok", "agent": "codex", "check": {"state": "skipped"}}),
-        )?;
+        jobs.save_merge_result("st006", json!({"text": "ok", "agent": "codex"}))?;
         jobs.enter_merge("st006")?;
         assert!(jobs.read("st006")?.stages.entered_merge_queue.is_none());
         jobs.set_phase("st006", "merging")?;
         jobs.finish_merge("st006", true, None)?;
         let skipped_review = jobs.read("st006")?;
-        assert!(skipped_review.stages.check_gate_finished.is_none());
         assert!(skipped_review.stages.waiting_for_review.is_none());
         assert!(skipped_review.stages.review_approved.is_none());
         assert!(skipped_review.stages.entered_merge_queue.is_some());

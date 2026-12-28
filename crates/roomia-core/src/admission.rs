@@ -9,6 +9,7 @@ use std::{
 
 use roomia_platform::process::{birth, pid_is_running};
 
+use crate::jobs::{current_boot, from_earlier_boot};
 use crate::state::UnlockOnDrop;
 
 #[derive(Debug, PartialEq)]
@@ -210,7 +211,8 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(100);
 
 /// One running gate's entry in the ledger. The file `<pid>` holds
-/// `RESERVED_MB START_UNIX_SECS PROCESS_BIRTH`. A dash means the birth time was unavailable.
+/// `RESERVED_MB START_UNIX_SECS PROCESS_BIRTH boot=BOOT`. A dash means the birth time was
+/// unavailable. Entries of older versions, and of systems that name no boot, have no `boot=`.
 /// Dropping it removes the file.
 #[derive(Debug)]
 pub struct Reservation {
@@ -232,11 +234,11 @@ pub enum Admission {
 }
 
 /// The extension of the file `<pid>.waiting`, by which a gate that does not yield says it
-/// waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH`, like a ledger entry.
+/// waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH boot=BOOT`, like a ledger entry.
 const WAITING: &str = "waiting";
 
 /// The extension of the file `<pid>.queued`, by which a gate that yields keeps its place while
-/// it waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH ARRIVAL_NANOS`.
+/// it waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH ARRIVAL_NANOS boot=BOOT`.
 const QUEUED: &str = "queued";
 
 /// A mark not rewritten for this long no longer counts, so a waiter that stopped asking without
@@ -270,11 +272,31 @@ fn unix_secs() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// The text of this process's ledger entry or waiting mark.
-fn own_record(mb: u64) -> String {
+/// The text of this process's ledger entry or waiting mark; a queue mark also says when it
+/// arrived. The boot comes last, where older versions do not look.
+fn own_record(mb: u64, arrived: Option<u64>) -> String {
     let process_birth =
         birth(std::process::id()).map_or_else(|| "-".to_owned(), |value| value.to_string());
-    format!("{mb} {} {process_birth}\n", unix_secs())
+    let mut record = format!("{mb} {} {process_birth}", unix_secs());
+    if let Some(arrived) = arrived {
+        record.push_str(&format!(" {arrived}"));
+    }
+    if let Some(boot) = current_boot() {
+        record.push_str(&format!(" {BOOT_FIELD}{boot}"));
+    }
+    record.push('\n');
+    record
+}
+
+const BOOT_FIELD: &str = "boot=";
+
+/// Whether a ledger entry or mark was written before the last reboot.
+fn written_before_reboot(text: &str) -> bool {
+    let boot = text
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix(BOOT_FIELD))
+        .and_then(|boot| boot.parse().ok());
+    from_earlier_boot(boot)
 }
 
 /// A live, fresh mark of another process.
@@ -307,7 +329,9 @@ fn live_marks(
         }
         let text = fs::read_to_string(&path).ok();
         if let (Some(pid), Some(text)) = (pid, text) {
-            let mut fields = text.split_whitespace();
+            let mut fields = text
+                .split_whitespace()
+                .filter(|field| !field.starts_with(BOOT_FIELD));
             let mut number = || fields.next().map(|field| field.parse::<u64>().ok());
             let (mb, written, recorded_birth, arrived) = (
                 number().flatten(),
@@ -317,6 +341,7 @@ fn live_marks(
             );
             if let (Some(peak_mb), Some(written)) = (mb, written)
                 && unix_secs().abs_diff(written) < MARK_STALE.as_secs()
+                && !written_before_reboot(&text)
                 && pid_is_running(pid)
                 && recorded_birth.is_none_or(|recorded| {
                     process_birth(pid).is_none_or(|current| current == recorded)
@@ -408,7 +433,7 @@ fn turn_refusal(
     let ahead_slots = older.len() + usize::from(merge_mb.is_some());
     delays(ahead_mb, ahead_slots).then(|| {
         format!(
-            "waiting for its turn: {} older job gates wait to start",
+            "waiting for its turn: {} older `roomia check` runs wait to start",
             older.len()
         )
     })
@@ -439,6 +464,7 @@ fn live_entries(
             let mb = fields.next().and_then(|field| field.parse::<u64>().ok());
             let recorded_birth = fields.nth(1).and_then(|field| field.parse::<u64>().ok());
             if let Some(mb) = mb
+                && !written_before_reboot(&text)
                 && pid_is_running(pid)
                 && recorded_birth.is_none_or(|recorded| {
                     process_birth(pid).is_none_or(|current| current == recorded)
@@ -467,8 +493,20 @@ pub fn running_gates(gate: &Gate) -> usize {
         let _lock = UnlockOnDrop(lock);
         if !gate.yields {
             let mark = mark_path(&gate.dir, std::process::id());
-            let _ = fs::write(mark, own_record(UNKNOWN_PEAK));
+            let _ = fs::write(mark, own_record(UNKNOWN_PEAK, None));
         }
+        Ok(live_entries(&gate.dir, birth)?.1)
+    };
+    count().unwrap_or(0)
+}
+
+/// The gate commands admitted now, the caller's own included. Unlike [`running_gates`] it
+/// leaves no waiting mark. A ledger that cannot be used counts as none.
+pub(crate) fn admitted_gates(gate: &Gate) -> usize {
+    let count = || -> io::Result<usize> {
+        let lock = roomia_platform::fs::open_dir_lock(&gate.dir)?;
+        lock.lock_file()?;
+        let _lock = UnlockOnDrop(lock);
         Ok(live_entries(&gate.dir, birth)?.1)
     };
     count().unwrap_or(0)
@@ -520,18 +558,17 @@ fn try_admit(
     };
     let pid = std::process::id();
     if let Some(reason) = refusal {
-        let record = own_record(cost.peak_mb);
         // Best effort: an error here would read as an unusable ledger and admit the gate.
         let _ = if *yields {
-            let record = format!("{} {arrived}\n", record.trim_end());
+            let record = own_record(cost.peak_mb, Some(arrived));
             fs::write(queued_path(dir, pid), record)
         } else {
-            fs::write(mark_path(dir, pid), record)
+            fs::write(mark_path(dir, pid), own_record(cost.peak_mb, None))
         };
         return Ok(Err(reason));
     }
     let path = dir.join(pid.to_string());
-    fs::write(&path, own_record(cost.peak_mb))?;
+    fs::write(&path, own_record(cost.peak_mb, None))?;
     let _ = fs::remove_file(if *yields {
         queued_path(dir, pid)
     } else {
@@ -833,7 +870,7 @@ mod tests {
         }
     }
 
-    fn check_gate(dir: &Path) -> Gate {
+    fn roomia_check(dir: &Path) -> Gate {
         Gate {
             yields: true,
             ..gate(dir)
@@ -873,9 +910,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_gate_waits_behind_an_older_one_that_needs_more() {
+    fn a_roomia_check_waits_behind_an_older_one_that_needs_more() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (child, mark) = other_queued(&check, 7400, 1);
         // 3072 for the desktop, 7400 for the older one and 4096 for this one.
         let refused = ask(&check, 14_567);
@@ -884,9 +921,14 @@ mod tests {
         let admitted = ask(&check, 14_568);
         end(child);
         let reason = refused.unwrap_err();
-        assert!(reason.contains("1 older job gates"), "{reason}");
+        assert!(reason.contains("1 older `roomia check` runs"), "{reason}");
         assert!(queued.starts_with("4096 "), "{queued}");
-        assert!(queued.ends_with(" 100\n"), "{queued}");
+        // The arrival stays the fourth field, where older versions read it; the boot follows.
+        let fields: Vec<&str> = queued.split_whitespace().collect();
+        let boot = current_boot().map(|boot| format!("{BOOT_FIELD}{boot}"));
+        assert_eq!(fields.get(3), Some(&"100"), "{queued}");
+        assert_eq!(fields.get(4).copied(), boot.as_deref(), "{queued}");
+        assert!(fields.len() <= 5 && queued.ends_with('\n'), "{queued}");
         assert!(admitted.is_ok());
         assert!(!own.exists());
         assert!(mark.exists());
@@ -895,7 +937,7 @@ mod tests {
     #[test]
     fn every_older_waiter_counts_and_younger_ones_do_not() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (first, _) = other_queued(&check, 4096, 1);
         let (second, _) = other_queued(&check, 4096, 2);
         let (younger, _) = other_queued(&check, 50_000, 200);
@@ -914,7 +956,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let check = Gate {
             max_parallel: 1,
-            ..check_gate(dir.path())
+            ..roomia_check(dir.path())
         };
         let (child, _mark) = other_queued(&check, 1024, 1);
         let refused = ask(&check, 64_000);
@@ -925,7 +967,7 @@ mod tests {
     #[test]
     fn a_dead_waiter_does_not_hold_the_queue() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (child, mark) = other_queued(&check, 50_000, 1);
         end(child);
         assert!(ask(&check, 8192).is_ok());
@@ -933,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_gate_ignores_and_keeps_queued_check_gates() {
+    fn a_merge_gate_ignores_and_keeps_queued_roomia_checks() {
         let dir = tempfile::tempdir().unwrap();
         let merge = gate(dir.path());
         let (child, mark) = other_queued(&merge, 50_000, 1);
@@ -945,9 +987,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_gate_keeps_its_place_while_it_waits_and_not_after() {
+    fn a_roomia_check_keeps_its_place_while_it_waits_and_not_after() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (child, _entry) = other_gate(&check, 4096);
         let own = queued_path(&check.dir, std::process::id());
         let places = Mutex::new(Vec::new());
@@ -973,9 +1015,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_gate_waits_when_it_would_delay_a_waiting_merge_gate() {
+    fn a_roomia_check_waits_when_it_would_delay_a_waiting_merge_gate() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (child, mark) = other_waiter(&check, 7400, 0);
         // 3072 for the desktop, 7400 for the merge and 4096 for the check.
         let refused = ask(&check, 14_567);
@@ -988,11 +1030,11 @@ mod tests {
     }
 
     #[test]
-    fn a_check_gate_leaves_the_last_slot_to_a_waiting_merge_gate() {
+    fn a_roomia_check_leaves_the_last_slot_to_a_waiting_merge_gate() {
         let dir = tempfile::tempdir().unwrap();
         let check = Gate {
             max_parallel: 1,
-            ..check_gate(dir.path())
+            ..roomia_check(dir.path())
         };
         let (child, _mark) = other_waiter(&check, 1024, 0);
         let refused = ask(&check, 64_000);
@@ -1013,7 +1055,7 @@ mod tests {
     #[test]
     fn marks_of_dead_or_silent_waiters_are_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let check = check_gate(dir.path());
+        let check = roomia_check(dir.path());
         let (dead, dead_mark) = other_waiter(&check, UNKNOWN_PEAK, 0);
         end(dead);
         let (silent, silent_mark) = other_waiter(&check, UNKNOWN_PEAK, MARK_STALE.as_secs());
@@ -1060,7 +1102,7 @@ mod tests {
     fn counting_gates_marks_only_a_merge_gate() {
         let dir = tempfile::tempdir().unwrap();
         let mark = mark_path(&gate(dir.path()).dir, std::process::id());
-        assert_eq!(running_gates(&check_gate(dir.path())), 0);
+        assert_eq!(running_gates(&roomia_check(dir.path())), 0);
         assert!(!mark.exists());
         assert_eq!(running_gates(&gate(dir.path())), 0);
         let text = fs::read_to_string(&mark).unwrap();
@@ -1100,7 +1142,7 @@ mod tests {
         assert!(!mark.exists());
         drop(reservation);
 
-        assert!(waiting_guard(&check_gate(dir.path())).is_none());
+        assert!(waiting_guard(&roomia_check(dir.path())).is_none());
     }
 
     /// A folder where the mark would be written makes the write fail; the gate stays refused.
@@ -1174,6 +1216,8 @@ mod tests {
         assert!(fields.next().unwrap().parse::<u64>().is_ok());
         let expected_birth = birth(pid).map_or_else(|| "-".to_owned(), |value| value.to_string());
         assert_eq!(fields.next(), Some(expected_birth.as_str()));
+        let expected_boot = current_boot().map(|boot| format!("{BOOT_FIELD}{boot}"));
+        assert_eq!(fields.next(), expected_boot.as_deref());
         assert_eq!(fields.next(), None);
         assert!(waits.lock().unwrap().is_empty());
         drop(reservation);
@@ -1202,6 +1246,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let entry = write_own_entry(dir.path(), "4096 0 123\n");
         assert_eq!(live_entries(dir.path(), |_| Some(124)).unwrap(), (0, 0));
+        assert!(!entry.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removes_entries_of_an_earlier_boot_even_with_a_matching_birth() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = current_boot().unwrap();
+        let entry = write_own_entry(dir.path(), &format!("4096 0 123 boot={current}\n"));
+        assert_eq!(live_entries(dir.path(), |_| Some(123)).unwrap(), (4096, 1));
+        let earlier = current ^ 1;
+        fs::write(&entry, format!("4096 0 123 boot={earlier}\n")).unwrap();
+        assert_eq!(live_entries(dir.path(), |_| Some(123)).unwrap(), (0, 0));
         assert!(!entry.exists());
     }
 

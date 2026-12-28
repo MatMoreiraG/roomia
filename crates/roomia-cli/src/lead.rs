@@ -123,7 +123,7 @@ fn base(lead: &Lead) -> Command {
             "devin" => roomia_core::adapters::devin::CLI.to_owned(),
             _ => service.to_owned(),
         });
-    let mut cmd = Command::new(program);
+    let mut cmd = roomia_platform::cli::command(program);
     // Only Claude and Codex have accounts in their own config dir; the others keep theirs.
     if let Some(variable) = quota::dir_variable(service) {
         for variable in account::AUTH_VARS {
@@ -149,7 +149,7 @@ fn base(lead: &Lead) -> Command {
 }
 
 /// `run` is this leader run's id; `None` for an entry that outlives the run (Claude's channel
-/// entry, agy's config file).
+/// entry).
 fn mcp_server(lead: &Lead, room: &Path, exe: &Path, run: Option<&str>) -> McpServer {
     let mut env = json!({LEADER_VAR: lead.name});
     if let Some(run) = run {
@@ -1007,6 +1007,7 @@ mod tests {
     #[test]
     fn room_only_move_and_unverified_workspace_enforce_verified_cwd() {
         let dir = tempfile::tempdir().unwrap();
+        let _state = crate::temp_state();
         let room = Room::init(dir.path().join("room")).unwrap();
         let root = roomia_core::platform::os::fs::canonicalize(room.path()).unwrap();
         let inside = root.join("sub");

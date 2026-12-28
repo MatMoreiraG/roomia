@@ -1,8 +1,8 @@
 //! Starting a room's leader in the app's terminal, and ending it. No GPUI types.
 //!
 //! The app runs `roomia --room ROOM lead ACCOUNT` on a PTY in the room's project folder, with
-//! `ROOMIA_APP=1` and a status record path for that run. The `/bin/sh` stays session leader so
-//! `lead` sees a user terminal.
+//! `ROOMIA_APP=1` and a status record path for that run. A shell (`/bin/sh`, on Windows
+//! `cmd.exe`) stays its parent so `lead` sees a user terminal.
 
 use std::{
     collections::BTreeSet,
@@ -331,10 +331,56 @@ impl Launch {
         })
     }
 
+    /// The program of the leader's terminal: `ROOMIA --room ROOM lead ACCOUNT ARGS` under a
+    /// shell that stays its parent. See [`Launch::sh_program`] and [`Launch::cmd_program`].
+    pub fn program(&self) -> Program {
+        if cfg!(windows) {
+            self.cmd_program().0
+        } else {
+            self.sh_program()
+        }
+    }
+
+    /// Windows has no POSIX shell to count on, and `roomia lead` needs a parent attached to the
+    /// terminal's console, so `cmd.exe` is that parent. `cmd.exe` reads its command line with its
+    /// own rules, so nothing the user chose goes on it: the line holds only `!VARIABLE!` names,
+    /// expanded (`/v:on`) after `cmd.exe` has parsed the line, and each variable holds one
+    /// argument, quoted for `roomia`. Returns the program and those variables.
+    fn cmd_program(&self) -> (Program, Vec<(OsString, OsString)>) {
+        let system = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let values = [
+            self.roomia.as_os_str(),
+            "--room".as_ref(),
+            self.room.as_os_str(),
+            "lead".as_ref(),
+            self.account.as_ref(),
+        ]
+        .into_iter()
+        .chain(self.args.iter().map(AsRef::as_ref));
+        let mut args: Vec<OsString> = vec!["/d".into(), "/v:on".into(), "/c".into()];
+        let mut variables = Vec::new();
+        for (index, value) in values.enumerate() {
+            let name = format!("ROOMIA_APP_ARG{index}");
+            args.push(format!("!{name}!").into());
+            variables.push((
+                name.into(),
+                quoted_argument(&value.to_string_lossy()).into(),
+            ));
+        }
+        let program = PathBuf::from(system).join("System32").join("cmd.exe");
+        (
+            Program::Exec {
+                program: program.into_os_string(),
+                args,
+            },
+            variables,
+        )
+    }
+
     /// `/bin/sh -c 'trap : INT; ...; exit $?' ROOMIA ROOM ACCOUNT [ARGS]`, running `ROOMIA --room
     /// ROOM lead ACCOUNT ARGS`. The paths, the name and the arguments go in as arguments, never
     /// into the script, so nothing needs quoting.
-    pub fn program(&self) -> Program {
+    fn sh_program(&self) -> Program {
         let script = Program::shell_script(
             r#"roomia=$0 room=$1 account=$2
 shift 2
@@ -397,6 +443,9 @@ shift 2
                 ),
             ]);
         }
+        if cfg!(windows) {
+            env.extend(self.cmd_program().1);
+        }
         SpawnOptions {
             cwd: Some(self.workspace.clone()),
             env,
@@ -457,6 +506,23 @@ shift 2
         )?;
         Ok((session, updates, status, setup))
     }
+}
+
+/// `value` as one argument of a Windows command line, by the rules programs split it with:
+/// quoted, with a `"` escaped and the backslashes before a `"` doubled.
+fn quoted_argument(value: &str) -> String {
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for c in value.chars() {
+        if c == '"' {
+            quoted.extend(std::iter::repeat_n('\\', backslashes + 1));
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        quoted.push(c);
+    }
+    quoted.extend(std::iter::repeat_n('\\', backslashes));
+    quoted.push('"');
+    quoted
 }
 
 /// End every process the leaders started (see [`roomia_term::reap::end`]). Returns those still
@@ -545,6 +611,74 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             "--room /tmp/a room's \"folder\" lead claude2 --resume abc 123\n"
+        );
+    }
+
+    /// The `cmd.exe` line holds nothing the user chose: each argument waits, quoted, in its own
+    /// variable.
+    #[test]
+    fn windows_launch_keeps_arguments_off_the_cmd_line() {
+        let launch = Launch {
+            roomia: r"C:\Program Files\roomia.exe".into(),
+            room: r"C:\a & b %PATH%\.roomia".into(),
+            workspace: r"C:\a & b %PATH%".into(),
+            account: "claude2".into(),
+            args: vec!["--resume".into(), "say \"hi\" \\".into()],
+        };
+        let (Program::Exec { program, args }, variables) = launch.cmd_program() else {
+            panic!("expected Program::Exec");
+        };
+        assert!(Path::new(&program).ends_with(Path::new("System32").join("cmd.exe")));
+        assert_eq!(args[..3], ["/d", "/v:on", "/c"].map(OsString::from));
+        let names: Vec<OsString> = variables
+            .iter()
+            .map(|(name, _)| format!("!{}!", name.to_string_lossy()).into())
+            .collect();
+        assert_eq!(args[3..], names);
+        let values: Vec<_> = variables
+            .iter()
+            .map(|(_, value)| value.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                r#""C:\Program Files\roomia.exe""#,
+                r#""--room""#,
+                r#""C:\a & b %PATH%\.roomia""#,
+                r#""lead""#,
+                r#""claude2""#,
+                r#""--resume""#,
+                r#""say \"hi\" \\""#,
+            ]
+        );
+    }
+
+    /// `cmd.exe` really starts the program with the arguments the variables hold.
+    #[cfg(windows)]
+    #[test]
+    fn windows_launch_runs_through_cmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let roomia = dir.path().join("a fake.cmd");
+        std::fs::write(&roomia, "@echo off\r\necho %*\r\n").unwrap();
+        let launch = Launch {
+            roomia,
+            room: r"C:\a room".into(),
+            workspace: dir.path().into(),
+            account: "claude2".into(),
+            args: vec!["--resume".into(), "abc 123".into()],
+        };
+        let (Program::Exec { program, args }, variables) = launch.cmd_program() else {
+            panic!("expected Program::Exec");
+        };
+        let output = std::process::Command::new(program)
+            .args(args)
+            .envs(variables)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            r#""--room" "C:\a room" "lead" "claude2" "--resume" "abc 123""#
         );
     }
 

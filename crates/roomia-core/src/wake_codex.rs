@@ -84,7 +84,7 @@ impl Transport for CodexTransport {
             ));
         };
 
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = roomia_platform::cli::command(&self.program);
         cmd.args([
             "queue",
             "--resume",

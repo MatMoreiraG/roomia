@@ -1,6 +1,7 @@
 //! Terminal commands for installing and managing plugins.
 
 use std::{
+    collections::BTreeSet,
     env,
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Write},
@@ -16,6 +17,7 @@ use crate::{
     export,
     grants::{self, By},
     install::{self, AdoptionInfo, InstallOutcome, OriginDisplay, Package, Paths},
+    list_file,
     market::{
         Channel, Entry,
         client::{self, Config},
@@ -29,6 +31,9 @@ pub enum Action {
     Install { source: OsString },
     /// List installed plugins.
     List,
+    /// Install the plugins of a plugin list that are not installed here, asking what a normal
+    /// install asks. Without FILE, reads the list Roomia keeps (my_plugins.toml).
+    Restore { file: Option<PathBuf> },
     /// Remove a plugin and everything it owns: its installed versions, plugin-data, settings
     /// file and grants. Asks first, after naming what will be deleted.
     Remove {
@@ -64,6 +69,15 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
             )? {
                 println!("{}", dir.display());
             }
+        }
+        Action::Restore { file } => {
+            require_terminal()?;
+            restore_interactive(
+                paths,
+                &file.unwrap_or_else(|| list_file::path(paths)),
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+            )?;
         }
         Action::List => write_list(
             &install::list(paths)?,
@@ -327,6 +341,52 @@ fn install_interactive(
             Ok(Some(adoption.adopt(paths, By::Terminal, &reconfirmed)?))
         }
     }
+}
+
+/// Install every plugin of `file` whose ID is not installed, each through
+/// `install_interactive`. One that fails does not stop the others.
+fn restore_interactive(
+    paths: &Paths,
+    file: &Path,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<()> {
+    let listed = list_file::read(file)?;
+    let listing = install::list(paths)?;
+    // A broken plugin is installed too: restoring over it is not this command's decision.
+    let installed: BTreeSet<&str> = listing
+        .plugins
+        .iter()
+        .map(|plugin| plugin.id.as_str())
+        .chain(listing.broken.iter().map(|plugin| plugin.id.as_str()))
+        .collect();
+    let mut failures = 0;
+    for (id, source) in &listed {
+        if installed.contains(id.as_str()) {
+            continue;
+        }
+        // A URL's query may hold a token; show it no more than the install header does.
+        let shown = match source.split_once('?') {
+            Some((start, _)) if source.contains("://") => start,
+            _ => source,
+        };
+        writeln!(output, "Installing {id:?} from {shown:?}")?;
+        let result = Package::open(source.as_ref()).and_then(|package| {
+            let found = &package.manifest().id;
+            ensure!(found == id, "the source holds {found:?}, not {id:?}");
+            install_interactive(package, paths, input, output)
+        });
+        match result {
+            Ok(Some(dir)) => writeln!(output, "Installed {}", dir.display())?,
+            Ok(None) => writeln!(output, "Skipped {id:?}.")?,
+            Err(error) => {
+                failures += 1;
+                writeln!(output, "Could not install {id:?}: {error:#}")?;
+            }
+        }
+    }
+    ensure!(failures == 0, "{failures} plugin(s) could not be installed");
+    Ok(())
 }
 
 /// Show what removing `id` deletes, ask unless `yes`, then delete it. `Ok(false)` means the
@@ -772,6 +832,8 @@ mod tests {
         for arguments in [
             &["install", "https://example.test/plugin.tar"][..],
             &["list"],
+            &["restore"],
+            &["restore", "my_plugins.toml"],
             &["remove", "hello"],
             &["remove", "hello", "--yes"],
             &["export", "hello"],
@@ -1045,6 +1107,90 @@ mod tests {
                 && errors.contains("could not read the manifest"),
             "{errors}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_installs_the_listed_plugins_only_after_the_usual_confirmations() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let first = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        Package::open(source.path().as_os_str())?
+            .install(&first, By::Terminal, &["net".into()])?
+            .installed_path()
+            .unwrap();
+        let file = list_file::path(&first);
+        let listed = list_file::read(&file)?;
+        assert_eq!(listed.keys().collect::<Vec<_>>(), ["hello"]);
+
+        // Another machine: a no installs and grants nothing.
+        let other = Paths::from_roots(&temp.path().join("data2"), &temp.path().join("config2"));
+        let mut output = Vec::new();
+        restore_interactive(&other, &file, &mut &b"n\n"[..], &mut output)?;
+        let shown = String::from_utf8(output)?;
+        assert!(shown.contains("Install and grant"), "{shown}");
+        assert!(shown.contains("Skipped \"hello\"."), "{shown}");
+        assert!(install::list(&other)?.plugins.is_empty());
+        assert!(!other.grants().exists());
+        assert!(!list_file::path(&other).exists());
+
+        // A yes to the install is not a yes to the dangerous permission of the first machine.
+        let mut output = Vec::new();
+        restore_interactive(&other, &file, &mut &b"y\nn\n"[..], &mut output)?;
+        let shown = String::from_utf8(output)?;
+        assert!(shown.contains("Grant net at your own risk?"), "{shown}");
+        let (_, manifest) = broker::installed(&other.plugins, "hello")?;
+        let grants = grants::Grants::read(&other.grants())?;
+        assert!(!grants.is_granted(&manifest, "net", Utc::now()));
+        assert_eq!(list_file::read(&list_file::path(&other))?, listed);
+
+        // Nothing is missing now, so nothing is asked.
+        let mut output = Vec::new();
+        restore_interactive(&other, &file, &mut &b""[..], &mut output)?;
+        assert!(output.is_empty());
+
+        assert!(remove_interactive(
+            &other,
+            "hello",
+            true,
+            &mut &b""[..],
+            &mut Vec::new()
+        )?);
+        assert!(list_file::read(&list_file::path(&other))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_asks_before_adopting_and_one_bad_entry_does_not_stop_the_rest() -> Result<()> {
+        let source = folder()?;
+        let temp = tempfile::tempdir()?;
+        let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+        // State that no installed pin owns, under the key this source would use.
+        let package = Package::open(source.path().as_os_str())?;
+        let state = paths
+            .config
+            .join(format!("{}.toml", package.manifest().state_key()));
+        std::fs::create_dir_all(&paths.config)?;
+        std::fs::write(&state, "")?;
+        let file = temp.path().join("list.toml");
+        let path = source.path().to_str().unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                "[plugins]\ngone = {:?}\nhello = {path:?}\nwrong = {path:?}\n",
+                temp.path().join("nowhere")
+            ),
+        )?;
+
+        let mut output = Vec::new();
+        let error = restore_interactive(&paths, &file, &mut &b"n\n"[..], &mut output).unwrap_err();
+        assert!(error.to_string().starts_with("2 plugin(s)"), "{error}");
+        let shown = String::from_utf8(output)?;
+        assert!(shown.contains("Could not install \"gone\""), "{shown}");
+        assert!(shown.contains("Adopt existing data and install"), "{shown}");
+        assert!(shown.contains("not \"wrong\""), "{shown}");
+        assert!(install::list(&paths)?.plugins.is_empty());
+        assert!(!paths.grants().exists());
         Ok(())
     }
 

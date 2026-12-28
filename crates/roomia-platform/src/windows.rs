@@ -27,7 +27,10 @@ fn unsupported<T>(what: &str) -> io::Result<T> {
 
 mod win32 {
     pub(super) use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+        Foundation::{
+            CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+            WAIT_TIMEOUT,
+        },
         System::{
             Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
             Diagnostics::ToolHelp::{
@@ -59,7 +62,8 @@ fn open_process(pid: u32, access: u32) -> Option<ProcessHandle> {
     }
     // SAFETY: plain call; a null handle means failure.
     let handle = unsafe { win32::OpenProcess(access, 0, pid) };
-    (!handle.is_null()).then_some(ProcessHandle(handle))
+    // Lazy, so a failed open drops nothing and its error stays readable.
+    (!handle.is_null()).then(|| ProcessHandle(handle))
 }
 
 /// The creation time (FILETIME ticks) of a live `pid`. Exited processes whose handles are
@@ -69,10 +73,20 @@ pub(crate) fn birth(pid: u32) -> Option<u64> {
         pid,
         win32::PROCESS_QUERY_LIMITED_INFORMATION | win32::PROCESS_SYNCHRONIZE,
     )?;
-    // SAFETY: the handle is open; a zero wait only polls whether the process has exited.
-    if unsafe { win32::WaitForSingleObject(process.0, 0) } != win32::WAIT_TIMEOUT {
+    if !is_live(&process) {
         return None;
     }
+    created(&process)
+}
+
+/// Whether the process of an open handle (with `PROCESS_SYNCHRONIZE`) has not exited.
+fn is_live(process: &ProcessHandle) -> bool {
+    // SAFETY: the handle is open; a zero wait only polls whether the process has exited.
+    unsafe { win32::WaitForSingleObject(process.0, 0) == win32::WAIT_TIMEOUT }
+}
+
+/// The creation time of the process of an open handle.
+fn created(process: &ProcessHandle) -> Option<u64> {
     let zero = win32::FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -157,6 +171,155 @@ fn terminate(pid: u32) -> bool {
     };
     // SAFETY: the handle is open with PROCESS_TERMINATE. 1 is the exit code it gets.
     unsafe { win32::TerminateProcess(process.0, 1) != 0 }
+}
+
+/// Open `pid` with `access`; `Ok(None)` when no process has that id, an error when the
+/// system refuses to open it.
+fn open_existing(pid: u32, access: u32) -> io::Result<Option<ProcessHandle>> {
+    if pid == 0 {
+        return Ok(None);
+    }
+    if let Some(process) = open_process(pid, access) {
+        return Ok(Some(process));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(win32::ERROR_INVALID_PARAMETER as i32) {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
+/// Whether the process exited or (given `birth`) is a different process now. An error when
+/// that cannot be told.
+pub fn exited(pid: u32, birth: Option<u64>) -> io::Result<bool> {
+    let access = win32::PROCESS_QUERY_LIMITED_INFORMATION | win32::PROCESS_SYNCHRONIZE;
+    let Some(process) = open_existing(pid, access)? else {
+        return Ok(true);
+    };
+    if !is_live(&process) {
+        return Ok(true);
+    }
+    let current = created(&process).ok_or_else(io::Error::last_os_error)?;
+    Ok(birth.is_some_and(|birth| birth != current))
+}
+
+/// A process held open, so its id cannot be given to another one.
+struct Held {
+    pid: u32,
+    birth: u64,
+    process: ProcessHandle,
+}
+
+impl Held {
+    /// Ask the process to end; `false` when it still runs and the system refused.
+    fn terminate(&self) -> bool {
+        // SAFETY: the handle is open with PROCESS_TERMINATE. 1 is the exit code it gets.
+        !is_live(&self.process) || unsafe { win32::TerminateProcess(self.process.0, 1) != 0 }
+    }
+}
+
+/// Add to `held` every process started under one already in it, apart from `spare` and what
+/// is under those.
+fn hold_children(held: &mut Vec<Held>, spare: &[u32], access: u32) {
+    loop {
+        let opened: Vec<(u32, ProcessHandle)> = list()
+            .into_iter()
+            .filter(|entry| entry.pid != entry.parent && !spare.contains(&entry.pid))
+            .filter(|entry| held.iter().any(|item| item.pid == entry.parent))
+            .filter(|entry| held.iter().all(|item| item.pid != entry.pid))
+            .filter_map(|entry| Some((entry.pid, open_process(entry.pid, access)?)))
+            .collect();
+        // An id can be reused between the listing and the open. The handles now pin the ids,
+        // so a second listing gives the parents of the processes actually held.
+        let confirmed = list();
+        let before = held.len();
+        for (pid, process) in opened {
+            let parent = confirmed
+                .iter()
+                .find(|entry| entry.pid == pid)
+                .and_then(|entry| held.iter().find(|item| item.pid == entry.parent))
+                .map(|item| item.birth);
+            // A parent id can name an earlier process: a child is never older than its parent.
+            if let Some((parent, birth)) = parent.zip(created(&process))
+                && birth >= parent
+            {
+                held.push(Held {
+                    pid,
+                    birth,
+                    process,
+                });
+            }
+        }
+        if held.len() == before {
+            break;
+        }
+    }
+}
+
+/// End the process `pid` that was created at `birth`, and everything started under it, apart
+/// from this process, the processes in `spare` and what is under those. Every process is
+/// checked and ended through the same open handle, so a reused id is never reached.
+/// `Ok(false)` when that process is gone.
+pub fn end_tree(pid: u32, birth: u64, spare: &[u32]) -> io::Result<bool> {
+    if pid == std::process::id() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to end this process",
+        ));
+    }
+    let access = win32::PROCESS_TERMINATE
+        | win32::PROCESS_QUERY_LIMITED_INFORMATION
+        | win32::PROCESS_SYNCHRONIZE;
+    let Some(process) = open_existing(pid, access)? else {
+        return Ok(false);
+    };
+    if !is_live(&process) {
+        return Ok(false);
+    }
+    if created(&process).ok_or_else(io::Error::last_os_error)? != birth {
+        return Ok(false);
+    }
+    let mut spare = spare.to_vec();
+    spare.push(std::process::id());
+    let mut held = vec![Held {
+        pid,
+        birth,
+        process,
+    }];
+    // Collected before anything ends, while the processes in between still run.
+    hold_children(&mut held, &spare, access);
+    if !held[0].terminate() {
+        return Err(io::Error::last_os_error());
+    }
+    // Again after ending them, for what was started meanwhile. Bounded, in case something
+    // that could not be ended keeps starting processes.
+    for _ in 0..8 {
+        for item in &held {
+            item.terminate();
+        }
+        let before = held.len();
+        hold_children(&mut held, &spare, access);
+        if held.len() == before {
+            break;
+        }
+    }
+    let left: Vec<String> = held
+        .iter()
+        // SAFETY: the handle is open; this waits up to two seconds for the exit.
+        .filter(|item| unsafe {
+            win32::WaitForSingleObject(item.process.0, 2000) == win32::WAIT_TIMEOUT
+        })
+        .map(|item| item.pid.to_string())
+        .collect();
+    if left.is_empty() {
+        Ok(true)
+    } else {
+        Err(io::Error::other(format!(
+            "could not end process {}",
+            left.join(", ")
+        )))
+    }
 }
 
 /// Windows has no signals: every kind of stop terminates the process and all it started.
@@ -296,6 +459,104 @@ pub(crate) fn open_pty(_rows: u16, _cols: u16) -> io::Result<crate::pty::Pty> {
 }
 
 // ---- crash ----
+
+/// The boot identifier: the System process's creation time as 16 hex digits. The kernel
+/// stores it once per boot, so setting the clock does not move it, unlike a boot time worked
+/// out from the uptime.
+pub(crate) fn boot_id() -> Option<String> {
+    static CREATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let created = match CREATED.get() {
+        Some(&created) => created,
+        None => {
+            let created = system_process_created()?;
+            *CREATED.get_or_init(|| created)
+        }
+    };
+    Some(format!("{created:016x}"))
+}
+
+// Declared here: windows-sys has it only behind a feature this crate does not enable.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        class: i32,
+        information: *mut std::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// The start of a `SYSTEM_PROCESS_INFORMATION` entry, up to the process id.
+#[repr(C)]
+struct ProcessEntry {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    reserved: [i64; 3],
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name_lengths: [u16; 2],
+    image_name_buffer: *const u16,
+    base_priority: i32,
+    unique_process_id: usize,
+}
+
+/// The creation time (FILETIME ticks) of the System process, pid 4. Any user may list it,
+/// though only privileged ones may open it.
+fn system_process_created() -> Option<u64> {
+    const SYSTEM_PROCESS_INFORMATION: i32 = 5;
+    const INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    const SYSTEM_PID: usize = 4;
+    // u64 elements keep the entries aligned.
+    let mut buffer = vec![0u64; 64 * 1024];
+    let mut attempts = 0;
+    loop {
+        let length = u32::try_from(buffer.len() * 8).ok()?;
+        let mut needed = 0;
+        // SAFETY: the buffer holds `length` writable bytes and `needed` is a live u32.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &mut needed,
+            )
+        };
+        if status >= 0 {
+            break;
+        }
+        attempts += 1;
+        if status != INFO_LENGTH_MISMATCH || attempts > 8 {
+            return None;
+        }
+        // Room for processes started before the next call.
+        buffer.resize((needed as usize).max(buffer.len() * 8) / 8 + 8 * 1024, 0);
+    }
+    let mut offset = 0;
+    loop {
+        if offset + std::mem::size_of::<ProcessEntry>() > buffer.len() * 8 {
+            return None;
+        }
+        // SAFETY: the range was just checked to lie in the buffer, and every field is plain
+        // data for which any bit pattern is valid.
+        let entry = unsafe {
+            buffer
+                .as_ptr()
+                .byte_add(offset)
+                .cast::<ProcessEntry>()
+                .read_unaligned()
+        };
+        if entry.unique_process_id == SYSTEM_PID {
+            return u64::try_from(entry.create_time)
+                .ok()
+                .filter(|&time| time > 0);
+        }
+        if entry.next_entry_offset == 0 {
+            return None;
+        }
+        offset += entry.next_entry_offset as usize;
+    }
+}
 
 pub(crate) fn page_bytes() -> io::Result<u64> {
     unsupported("process page size")
@@ -551,6 +812,35 @@ pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn rename_noreplace(parent: &File, source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        Ok(name)
+    }
+
+    // MoveFileExW takes paths. Check that the parent still names the directory we opened.
+    let current = open_dir_nofollow(source.parent().unwrap())?;
+    if handle_key(parent)? != handle_key(&current)? {
+        return Err(io::Error::other("rename parent changed"));
+    }
+    let old = wide(source)?;
+    let new = wide(target)?;
+    // SAFETY: both buffers are NUL-terminated UTF-16 and live through the call.
+    // Zero flags forbid both replacement and copy/delete across volumes.
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 0) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Rename over `dest`, retrying a few times while another process holds it open.
 pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
     let mut attempt = 0;
@@ -565,9 +855,29 @@ pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-/// Free space is not read on Windows; callers show no low-space warning.
-pub(crate) fn available_space(_path: &Path) -> Option<u64> {
-    None
+/// Bytes this user can still write on the volume holding the folder `path`; `None` when
+/// unknown.
+pub(crate) fn available_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return None;
+    }
+    name.push(0);
+    let mut free = 0u64;
+    // SAFETY: `name` is NUL-terminated UTF-16 and `free` is a valid out pointer, both live
+    // through the call; the two totals are optional and not asked for.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
 }
 
 pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
@@ -634,9 +944,52 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
 
 /// `clip.exe` reads UTF-16 with a byte order mark.
 pub(crate) fn copy_text(text: &str) -> bool {
-    let mut bytes = vec![0xFF, 0xFE];
-    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-    crate::desktop::pipe_to("clip", &[], &bytes)
+    crate::desktop::pipe_to("clip", &[], &crate::desktop::utf16_with_bom(text))
+}
+
+// ---- load ----
+
+/// CPU time and working set of this process, and the free physical memory.
+pub(crate) fn load() -> crate::load::Load {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+
+    // SAFETY: the call has no preconditions; the pseudo handle needs no closing.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: all-zero FILETIMEs are valid.
+    let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the handle is this process and every out pointer is a live FILETIME.
+    let timed = unsafe { GetProcessTimes(process, created, exited, kernel, user) } != 0;
+    // A FILETIME span counts 100 ns steps.
+    let ticks =
+        |time: &FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let cpu_time = timed.then(|| Duration::from_nanos((ticks(kernel) + ticks(user)) * 100));
+
+    // SAFETY: all-zero counters are valid.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: `counters` is live and `cb` is its size.
+    let counted = unsafe { K32GetProcessMemoryInfo(process, &mut counters, counters.cb) } != 0;
+
+    // SAFETY: an all-zero status is valid.
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `memory` is live and `dwLength` is its size.
+    let known = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
+
+    crate::load::Load {
+        cpu_time,
+        rss_bytes: counted.then_some(counters.WorkingSetSize as u64),
+        available_bytes: known.then_some(memory.ullAvailPhys),
+        load_average: None,
+    }
 }
 
 pub(crate) fn open(_target: &OsStr) -> io::Result<()> {
@@ -709,5 +1062,23 @@ pub(crate) fn unlock_byte(file: &File) -> io::Result<()> {
         Ok(())
     } else {
         Err(error)
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    #[test]
+    fn available_space_reads_an_existing_folder_only() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(super::available_space(temp.path()).is_some());
+        assert_eq!(super::available_space(&temp.path().join("missing")), None);
+    }
+
+    #[test]
+    fn the_system_process_keeps_its_creation_time() {
+        // Read twice from the system, not through the cache of `boot_id`.
+        let first = super::system_process_created().expect("the System process has a time");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(super::system_process_created(), Some(first));
     }
 }

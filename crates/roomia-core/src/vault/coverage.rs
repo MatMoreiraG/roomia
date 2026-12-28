@@ -935,4 +935,36 @@ mod tests {
         let report = coverage(&inv, &notes);
         assert!(report.meets(0.95), "{report:?}");
     }
+
+    #[test]
+    fn coverage_counts_each_source_once_and_ignores_unlisted_files() {
+        let mut inv = inventory();
+        let repeated = inv.files[0].clone();
+        inv.files.push(repeated);
+        let file_note = |rel: &str, path: &str, status: &str| {
+            let extra = format!("path: {path}\nstatus: {status}\n");
+            (rel.to_owned(), note("file", &extra))
+        };
+        // Several notes of one source: the best status counts, whatever the order.
+        let mut notes = vec![
+            file_note("a.md", "crates/core/src/lint.rs", "stub"),
+            file_note("b.md", "crates/core/src/lint.rs", "written"),
+            file_note("c.md", "crates/core/src/lint.rs", "brief"),
+            file_note("d.md", "crates/core/src/coverage.rs", "removed"),
+            file_note("e.md", "crates/core/src/coverage.rs", "brief"),
+            // Not in the inventory, as a skipped file: it adds nothing.
+            file_note("f.md", "crates/core/src/skipped.bin", "written"),
+        ];
+        for _ in 0..2 {
+            let report = coverage(&inv, &notes);
+            let files = &report.kinds[0];
+            assert_eq!(
+                (files.expected, files.written, files.brief, files.stub),
+                (3, 1, 1, 0)
+            );
+            assert_eq!(files.missing, ["crates/core/src/extra.rs"]);
+            assert_eq!(files.covered(), 2);
+            notes.reverse();
+        }
+    }
 }

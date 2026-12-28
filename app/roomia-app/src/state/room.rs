@@ -11,6 +11,7 @@ use roomia_core::{
     adapters::opencode::ProviderClass,
     instances::Agent,
     jobs::Status,
+    leader_usage::RoomUsage,
     leaders::LastSession,
     quota::{FreeAllowance, Limit, ProviderState, Reading, Window},
     settings::LeaderViewMode,
@@ -103,6 +104,8 @@ pub struct RoomDetails {
     pub trusted: bool,
     pub profile: Option<String>,
     pub leader: Leader,
+    /// The leader's own recorded tokens in this room, when any were recorded.
+    pub leader_usage: Option<RoomUsage>,
     pub chairs_total: usize,
     pub chairs_busy: usize,
     /// Finished job results nobody has seen. Spend notices live in the event log, not here.
@@ -836,26 +839,6 @@ fn row_blocks(row: &QuotaRow, named: bool) -> Vec<QuotaBlock> {
 }
 
 impl RoomDetails {
-    /// Jobs the check gate tests that hold no chair: chair-less rows of the Chairs card.
-    pub fn gate_jobs(&self) -> impl Iterator<Item = &JobLine> {
-        self.jobs.iter().filter(|job| {
-            job.state == JobState::Merging
-                && !job.holds_chair()
-                && job
-                    .phase
-                    .as_deref()
-                    .is_some_and(|phase| phase.starts_with("testing"))
-        })
-    }
-
-    /// This room's merges parked until a retry: blocked, holding no chair.
-    pub fn blocked_merges(&self) -> impl Iterator<Item = &super::merge::MergeEntry> {
-        self.merge
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.state, super::merge::QueueState::Parked(_)))
-    }
-
     pub fn from_view(view: &RoomView, now: DateTime<Utc>) -> Self {
         let profile = view.profile.as_ref().map(|profile| match profile {
             Ok(profile) => profile.label.clone(),
@@ -900,6 +883,7 @@ impl RoomDetails {
         );
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
         details.unread = view.unread.len();
+        details.leader_usage = view.leader_usage;
         details
     }
 
@@ -1000,6 +984,7 @@ impl RoomDetails {
             trusted,
             profile,
             leader,
+            leader_usage: None,
             chairs_total,
             chairs_busy,
             unread: 0,
@@ -1172,6 +1157,7 @@ mod tests {
             file_wait: None,
             parents: Vec::new(),
             conversation: None,
+            prompt_parts: None,
         }
     }
 
@@ -1383,7 +1369,6 @@ mod tests {
         let shown = room.chairs[0].job.as_ref().unwrap();
         assert!(shown.testing());
         assert_eq!(shown.state_text(), "testing");
-        assert_eq!(room.gate_jobs().count(), 0);
         // Once the user frees the chair, it shows free and no longer counts as busy.
         let mut freed = blocked;
         freed.chair_freed = true;

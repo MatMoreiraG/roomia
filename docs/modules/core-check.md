@@ -47,7 +47,7 @@ This module reads test results and decides what follows a failure (issues 88 and
 
 ## What It Refuses & Why
 
-- Untrusted workspace → `Skipped` with trust notice (gate does not run).
+- Untrusted workspace → `Skipped` with trust notice (the check does not run).
 - Test sandbox unavailable & `policy.merge.sandbox_tests` → `Skipped`.
 - No test commands configured → `Unverified` → `Skipped`.
 - `Killed` (SIGKILL twice) → blocks without resume (memory pressure, not code failure).

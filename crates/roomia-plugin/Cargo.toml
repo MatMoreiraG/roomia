@@ -30,6 +30,7 @@ webpki-roots = "1"
 zeroize = "1.8"
 
 [dev-dependencies]
+roomia-core = { path = "../roomia-core", features = ["test-support"] }
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -693,7 +693,7 @@ fn refresh_picker(config: &Config) -> Models {
     })
 }
 
-/// What one `opencode api GET /api/model` answer gives: the picker's models and efforts, and the
+/// What one answer of the server's `/api/model` gives: the picker's models and efforts, and the
 /// model list with its prices. A half is `None` when the answer lacks what it needs.
 struct ApiData {
     picker: Option<Catalog>,
@@ -774,6 +774,9 @@ pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tem
 /// and `opencode api --standalone` doesn't wait for that (2.5.0), so this asks until two answers
 /// in a row are the same.
 fn fetch_api(config: &Config) -> Option<ApiData> {
+    if !crate::instances::executable(&config.home, "curl".as_ref()) {
+        return None;
+    }
     let password = wake_opencode::new_password();
     let mut cmd = models::catalog_command("opencode", config);
     cmd.args(["serve", "--port", "0"])
@@ -1062,9 +1065,9 @@ fn models_with(
 
 /// Session support of `roomia lead opencode` (`leaders::support`). Checked against OpenCode
 /// 2.2.6's `--help`: `--session ID` continues a session ("or creates it if it does not exist"),
-/// `--continue` takes the last one; no fork option, and its CLI docs list none. The accepted id
-/// format is not documented, so roomia does not set one and the running session's id stays
-/// unknown: resuming it is not offered.
+/// `--continue` takes the last one; no fork option, and its CLI docs list none. The arguments alone
+/// set no id (`sets_session_id` is false). `roomia lead` picks a `ses_` id only for a launch with
+/// its private server, after creating that session there, so only a recorded id can be resumed.
 pub const LEAD_SESSIONS: crate::leaders::SessionSupport = crate::leaders::SessionSupport {
     sets_session_id: false,
     resume_by_id: true,

@@ -103,7 +103,48 @@ fn anonymous_device(device: u64) -> bool {
     cfg!(target_os = "linux") && device & 0xffff_f000_000f_ff00 == 0
 }
 
+/// Anonymous minor numbers searched for a key saved before digests ignored them.
+const ANONYMOUS_MINORS: u64 = 4096;
+
+/// The Linux device number with major 0 and this minor.
+fn anonymous_number(minor: u64) -> u64 {
+    (minor & 0xff) | ((minor & !0xff) << 12)
+}
+
 impl DirectoryId {
+    /// The key `hash` makes of this directory. An anonymous device number is hashed as 0, since it
+    /// can change at every mount. Earlier versions hashed the number itself, so while nothing is
+    /// stored under the stable key, a key with such a number that `stored` finds stays in use.
+    pub(crate) fn saved_digest(
+        &self,
+        hash: impl Fn(&Self) -> Result<String>,
+        stored: impl Fn(&str) -> Result<bool>,
+    ) -> Result<String> {
+        if !anonymous_device(self.device) {
+            return hash(self);
+        }
+        let on = |device| {
+            hash(&Self {
+                device,
+                inode: self.inode,
+            })
+        };
+        let stable = on(0)?;
+        if stored(&stable)? {
+            return Ok(stable);
+        }
+        // The current number first: it is the one saved since the last mount.
+        for device in
+            std::iter::once(self.device).chain((1..ANONYMOUS_MINORS).map(anonymous_number))
+        {
+            let key = on(device)?;
+            if stored(&key)? {
+                return Ok(key);
+            }
+        }
+        Ok(stable)
+    }
+
     fn from_key(metadata: &fs::Metadata, key: roomia_platform::fs::FileKey) -> Result<Self> {
         ensure!(metadata.is_dir(), "expected a room or workspace directory");
         Ok(Self {
@@ -367,7 +408,11 @@ fn enroll_locked(room: &Path, dir: &Path) -> Result<(RoomId, bool)> {
         };
         let workspace = roomia_platform::fs::canonicalize(configured.workspace())?;
         let workspace_directory = DirectoryId::of_path(&workspace)?;
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         let workspace_key = crate::room_locator::workspace_key(
             dir.parent()
                 .and_then(Path::parent)
@@ -375,12 +420,16 @@ fn enroll_locked(room: &Path, dir: &Path) -> Result<(RoomId, bool)> {
             &workspace,
             &workspace_directory,
         )?;
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        )))]
         let workspace_key = state::path_digest(&workspace);
         let room_key = if crate::registry::key_owner(registry, &room_key)?
             .is_some_and(|owner| owner != id.to_string())
         {
-            let replacement = crate::registry::unbound_room_key(&room_key, &directory)?;
+            let replacement = crate::registry::unbound_room_key(registry, &room_key, &directory)?;
             crate::registry::binding_key(registry, &replacement, &id)?
         } else {
             room_key

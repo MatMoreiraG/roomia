@@ -33,7 +33,7 @@ use roomia_core::vault::{note::Note, stale::Staleness};
 use super::memory::{GraphFacts, GraphNote, MemoryNote};
 
 /// Bump on any change to the layout or to what a record means; an older file is rebuilt.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 const MAGIC: [u8; 8] = *b"RMVXIDX\0";
 /// "No string" in an optional string slot.
 const NONE: u32 = u32::MAX;
@@ -47,7 +47,8 @@ const FLAG_ENTRY: u8 = 1;
 const FLAG_FADED: u8 = 2;
 const FLAG_THICK: u8 = 4;
 const FLAG_REBUILT: u8 = 8;
-const FLAGS_ALL: u8 = FLAG_ENTRY | FLAG_FADED | FLAG_THICK | FLAG_REBUILT;
+const FLAG_UNFILLED: u8 = 16;
+const FLAGS_ALL: u8 = FLAG_ENTRY | FLAG_FADED | FLAG_THICK | FLAG_REBUILT | FLAG_UNFILLED;
 
 /// Why a file on disk cannot be used. Every case means: delete and rebuild.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -653,7 +654,13 @@ impl<'a> NoteRef<'a> {
             faded: self.faded(),
             thick: self.thick(),
             rebuilt: self.rebuilt(),
+            unfilled: self.unfilled(),
         }
+    }
+
+    /// [`GraphNote::unfilled`].
+    pub fn unfilled(&self) -> bool {
+        self.flag(FLAG_UNFILLED)
     }
 }
 
@@ -998,6 +1005,7 @@ fn encode(meta: &BuildMeta, entries: &[IndexEntry]) -> Result<Vec<u8>, Invalid> 
             (note.faded, FLAG_FADED),
             (note.thick, FLAG_THICK),
             (note.rebuilt, FLAG_REBUILT),
+            (note.unfilled, FLAG_UNFILLED),
         ]
         .into_iter()
         .filter(|(on, _)| *on)

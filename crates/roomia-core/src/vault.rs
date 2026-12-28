@@ -11,6 +11,8 @@
 //!                 jobs/YYYY-MM/<id>.md here; nothing writes them any more (the job record is
 //!                 `sessions/`, `bulletin/` and `agents/`)
 //!   user/         the user's notes, no schema
+//!   claims/       one TOML record per claim about the code, made on first use (`claims.rs`)
+//!   wiki/         pages for the person, written by code; not notes (`pages.rs`)
 //!   .drafts/<job>/  per-job outbox (not tracked)
 //!   .trash/       deletes made in the app
 //! ```
@@ -18,9 +20,16 @@
 //! A note without `writer` belongs to the user: code reads it and never writes into it. Notes
 //! code files are named by a slug of their summary and never renamed afterwards.
 
+pub mod affects;
 mod audit;
+pub mod claims;
 mod config;
 pub(crate) mod coverage;
+pub mod explain;
+pub mod explain_log;
+pub mod explain_reply;
+pub mod explain_review;
+pub mod explain_run;
 pub mod garden;
 mod generated;
 pub mod index;
@@ -33,10 +42,14 @@ pub mod metrics;
 pub mod note;
 pub mod obsidian;
 mod outbox;
+pub mod pages;
+pub mod parts;
+pub mod ranges;
 pub mod retrieve;
 mod route;
 mod scaffold;
 pub mod schema;
+pub mod select;
 mod session;
 pub mod stale;
 mod template;
@@ -44,7 +57,7 @@ mod write;
 
 pub use install::install_block;
 pub(crate) use job::{ChangedPath, JobNote, active_draft, changed_paths};
-pub use link::LinkRun;
+pub use link::{LinkRun, Names};
 pub use scaffold::{MigrateReport, RebuildReport};
 pub(crate) use session::declared_unfinished;
 pub use session::{LeaderJob, LeaderNote, LeaderSections, NO_SUMMARY};
@@ -144,6 +157,13 @@ pub struct Stamp<'a> {
     pub checked: Option<&'a str>,
 }
 
+/// Whether a recorded decision was confirmed by its owner or inferred as a candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionProvenance {
+    OwnerConfirmed,
+    Inferred,
+}
+
 /// The inventory `roomia vault inventory` writes in the room folder.
 pub const INVENTORY_FILE: &str = "vault-inventory.json";
 
@@ -162,6 +182,8 @@ pub(crate) struct Landed {
     pub scaffold: Option<crate::scaffold::Report>,
     /// Notes found stale, by vault path.
     pub stale: Vec<String>,
+    /// Ids of the claims that need a look, whether this landing or an earlier change did it.
+    pub stale_claims: Vec<String>,
     /// Queue entries that were new or moved up.
     pub queued: usize,
     /// `main.rs` or `mcp.rs` changed: the commands in the inventory are only refreshed by
@@ -594,12 +616,31 @@ impl Vault {
     ///    outdated` or `anchor lost` are queued as stale.
     /// 3. Notes the person or the leader marked wrong or outdated since the last landing are
     ///    queued first.
+    /// 4. Claims that need a look are listed ([`Vault::stale_claims`]); none is rewritten.
     pub(crate) fn after_landing(&self, landing: &Landing<'_>) -> Result<Landed> {
         let mut landed = Landed::default();
         if !self.exists() {
             return Ok(landed);
         }
         let room = self.root.parent().context("missing room directory")?;
+        // Before the lock below: checking claims takes it.
+        match self.stale_claims() {
+            Ok(found) => {
+                landed.stale_claims = found
+                    .claims
+                    .into_iter()
+                    .map(|(claim, _)| claim.id)
+                    .collect();
+                for (id, why) in found.unreadable {
+                    landed
+                        .warnings
+                        .push(format!("could not read claim {id}: {why}"));
+                }
+            }
+            Err(error) => landed
+                .warnings
+                .push(format!("could not check the claims: {error:#}")),
+        }
         let _lock = self.lock()?;
         let at = landing.at.to_rfc3339();
         let job = Some(landing.job);
@@ -1274,8 +1315,8 @@ fn under(path: &str, folder: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Note files below `dir`, relative to `root`: markdown outside dot folders and `log/`, and not
-/// `index.md` at the top.
+/// Note files below `dir`, relative to `root`: markdown outside dot folders, `log/` and the
+/// wiki's pages, and not `index.md` at the top.
 fn list_notes(root: &Path, dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1291,7 +1332,12 @@ fn list_notes(root: &Path, dir: &Path, out: &mut Vec<String>) {
         if entry.file_name().to_string_lossy().starts_with('.')
             || matches!(
                 rel.as_str(),
-                "log" | "index.md" | "Guide.md" | "Start.md" | schema::TEMPLATES_FOLDER
+                "log"
+                    | "index.md"
+                    | "Guide.md"
+                    | "Start.md"
+                    | schema::TEMPLATES_FOLDER
+                    | pages::WIKI_FOLDER
             )
         {
             continue;

@@ -15,12 +15,14 @@
 //! `verified_by`. A title with no letter or digit or one that looks like a path, a likely
 //! secret, and a title naming a note the gardener does not write are rejected. The outcome is
 //! kept in `.drafts/<id>/outbox.json` and the drafts outbox is removed, so a note is filed
-//! once.
+//! once. An ingest that stopped before that removal is replayed: a draft that a commit of this
+//! job's outbox already holds, made since the draft was harvested, is not applied again.
 
 use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -269,10 +271,28 @@ impl Vault {
         let mut reply = String::new();
         let mut unknown = Vec::new();
         let mut new = Vec::new();
+        let commits = self.outbox_commits(id)?;
+        // Notes an interrupted ingest of these drafts already committed.
+        let mut replayed: Vec<String> = Vec::new();
         for (title, path) in &files {
             let text = fs::read_to_string(path)
                 .with_context(|| format!("could not read {}", path.display()))?;
-            match known.item(title) {
+            let harvested = fs::metadata(path)?
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let item = known.item(title);
+            if let Some(rel) =
+                self.applied_note(&commits, harvested, title, &text, item.map(|i| &*i.note))
+            {
+                replayed.push(rel);
+                continue;
+            }
+            match item {
+                Some(item) if replayed.contains(&item.note) => unknown.push(Rejection {
+                    note: format!("{title}.md"),
+                    reasons: vec![format!("a second outbox note for {}", item.note)],
+                }),
                 Some(item) if !chosen.iter().any(|seen| seen.note == item.note) => {
                     reply.push_str(&reply_block(&item.title, &text));
                     chosen.push(item.clone());
@@ -307,14 +327,122 @@ impl Vault {
         if !new.is_empty() {
             self.file_outbox_notes(id, account, &new, &mut done)?;
         }
+        let record = dir.with_file_name(RESULT_FILE);
+        if !replayed.is_empty() {
+            // The interrupted ingest may have saved its record and removed some drafts.
+            if let Ok(saved) = fs::read_to_string(&record)
+                && let Ok(saved) = serde_json::from_str::<OutboxResult>(&saved)
+            {
+                replayed.extend(saved.filed);
+            }
+            replayed.append(&mut done.filed);
+            replayed.sort();
+            replayed.dedup();
+            done.filed = replayed;
+        }
         let result = OutboxResult {
             filed: done.filed.clone(),
             rejected: done.rejected.clone(),
         };
-        let record = dir.with_file_name(RESULT_FILE);
         super::atomic_write(&record, serde_json::to_string_pretty(&result)?.as_bytes())?;
         fs::remove_dir_all(&dir).with_context(|| format!("could not remove {}", dir.display()))?;
         Ok(Some(done))
+    }
+
+    /// The `(seconds, commit, path, is a new note)` of every note an outbox ingest of job `id`
+    /// committed.
+    fn outbox_commits(&self, id: &str) -> Result<Vec<(u64, String, String, bool)>> {
+        let out = self
+            .vault_git()
+            .args(["log", "--no-renames", "--name-only", "--fixed-strings"])
+            .arg(format!("--grep=(job {id})"))
+            .arg("--format=%x01%H %ct %s")
+            .output()
+            .context("could not run git")?;
+        ensure!(
+            out.status.success(),
+            "git failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        let gardened = format!("Garden outbox {id} (job {id})");
+        let filed = format!("File a vault note from the outbox (job {id})");
+        let mut commits = Vec::new();
+        for entry in String::from_utf8_lossy(&out.stdout).split('\u{1}') {
+            let mut lines = entry.lines();
+            let mut head = lines.next().unwrap_or_default().splitn(3, ' ');
+            let (Some(hash), Some(seconds), Some(subject)) =
+                (head.next(), head.next(), head.next())
+            else {
+                continue;
+            };
+            let new = subject == filed;
+            if !new && subject != gardened {
+                continue;
+            }
+            let seconds: u64 = seconds.parse().context("invalid commit time")?;
+            commits.extend(
+                lines
+                    .filter(|line| !line.is_empty())
+                    .map(|path| (seconds, hash.to_owned(), path.to_owned(), new)),
+            );
+        }
+        Ok(commits)
+    }
+
+    /// The vault note the draft `text` was already committed to since it was harvested, if
+    /// any. A later outbox of the same job is harvested after those commits, so it applies.
+    /// `item` is the gardened note the draft's title names now.
+    fn applied_note(
+        &self,
+        commits: &[(u64, String, String, bool)],
+        harvested: u64,
+        title: &str,
+        text: &str,
+        item: Option<&str>,
+    ) -> Option<String> {
+        let mut draft = Note::parse(text);
+        draft
+            .frontmatter
+            .get_or_insert_with(Frontmatter::default)
+            .set("title", Value::Text(title.to_owned()));
+        commits
+            .iter()
+            .filter(|(seconds, ..)| *seconds >= harvested)
+            .find(|(_, hash, rel, new)| {
+                let Ok(out) = self
+                    .vault_git()
+                    .arg("show")
+                    .arg(format!("{hash}:{rel}"))
+                    .output()
+                else {
+                    return false;
+                };
+                if !out.status.success() {
+                    return false;
+                }
+                let filed = Note::parse(&String::from_utf8_lossy(&out.stdout));
+                // A gardened note the validator filed, not one it marked as rejected.
+                if !*new {
+                    return item == Some(rel.as_str())
+                        && filed.status() == Some("written")
+                        && !filed.body.contains("<!-- garden: not filed");
+                }
+                // A new note: the same text, under the name the draft would get.
+                let Ok((kind, summary)) = filing_fields(&draft) else {
+                    return false;
+                };
+                let stem = rel
+                    .rsplit('/')
+                    .next()
+                    .and_then(|file| file.strip_suffix(".md"))
+                    .unwrap_or_default();
+                filed.note_type() == draft.note_type()
+                    && filed.summary() == Some(summary)
+                    && filed.body.trim() == draft.body.trim()
+                    && note_title(&draft, kind, summary)
+                        .is_none_or(|name| stem == name || stem.starts_with(&format!("{name} (")))
+            })
+            .map(|(_, _, rel, _)| rel.clone())
     }
 
     /// Files each `(title, text)` of `new`, whose title names no vault note, as a new note of
@@ -697,6 +825,82 @@ The queue holds finished jobs.
             ["no vault note the gardener writes is named Mine"]
         );
         assert_eq!(fs::read_to_string(&mine)?, "my own note\n");
+        Ok(())
+    }
+
+    /// Runs an ingest of job `id` and then puts its drafts back, as if it had stopped before
+    /// removing them (their times kept).
+    fn interrupted(fx: &Fixture, id: &str, notes: &[(&str, &str)]) -> Result<Ingested> {
+        let checkout = fx.workspace.join("checkout");
+        fs::create_dir_all(checkout.join(OUTBOX))?;
+        for (name, text) in notes {
+            fs::write(checkout.join(OUTBOX).join(name), text)?;
+        }
+        fx.vault.harvest_outbox(id, &checkout)?;
+        let drafts = fx.vault.outbox_dir(id)?;
+        let kept = fx.workspace.join("kept");
+        fs::create_dir_all(&kept)?;
+        for (name, _) in notes {
+            fs::hard_link(drafts.join(name), kept.join(name))?;
+        }
+        let done = fx.vault.ingest_outbox(id, "codex")?.expect("an outbox");
+        fs::create_dir_all(&drafts)?;
+        for (name, _) in notes {
+            fs::rename(kept.join(name), drafts.join(name))?;
+        }
+        Ok(done)
+    }
+
+    #[test]
+    fn a_replayed_ingest_applies_nothing_twice_and_keeps_its_record() -> Result<()> {
+        let fx = Fixture::new();
+        // A legacy type is filed under a summary slug, so its title never names it.
+        let legacy = NEW.replace("type: concept", "type: trap");
+        let notes = [
+            ("Landing order.md", NEW),
+            ("Branch trap.md", legacy.as_str()),
+            ("merge_queue.rs.md", NOTE),
+        ];
+        let first = interrupted(&fx, "job7", &notes)?;
+        assert_eq!(first.filed.len(), 3, "{first:?}");
+        let head = git(fx.vault.root(), &["rev-parse", "HEAD"]);
+
+        let again = fx.vault.ingest_outbox("job7", "codex")?.expect("an outbox");
+        let mut expected = first.filed;
+        expected.sort();
+        assert_eq!(again.filed, expected, "{again:?}");
+        assert!(again.rejected.is_empty(), "{:?}", again.rejected);
+        assert_eq!(git(fx.vault.root(), &["rev-parse", "HEAD"]), head);
+        assert!(!fx.vault.outbox_dir("job7")?.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_replay_files_the_drafts_the_interrupted_ingest_never_reached() -> Result<()> {
+        let fx = Fixture::new();
+        interrupted(&fx, "job8", &[("Landing order.md", NEW)])?;
+        let other = NEW.replace("The queue holds", "The room keeps");
+        fs::write(fx.vault.outbox_dir("job8")?.join("Room queue.md"), other)?;
+        let done = fx.vault.ingest_outbox("job8", "codex")?.expect("an outbox");
+        assert_eq!(
+            done.filed,
+            ["concepts/Landing order.md", "concepts/Room queue.md"],
+            "{done:?}"
+        );
+        assert!(done.rejected.is_empty(), "{:?}", done.rejected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_outbox_of_the_same_job_is_still_applied() -> Result<()> {
+        let fx = Fixture::new();
+        ingest(&fx, "job9", &[("merge_queue.rs.md", NOTE)])?;
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let changed = NOTE.replace("one after another", "strictly in turn");
+        let done = ingest(&fx, "job9", &[("merge_queue.rs.md", &changed)])?;
+        assert_eq!(done.filed, ["files/merge_queue.rs.md"], "{done:?}");
+        let text = fs::read_to_string(fx.vault.root().join(&done.filed[0]))?;
+        assert!(text.contains("strictly in turn"), "{text}");
         Ok(())
     }
 

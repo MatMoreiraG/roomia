@@ -1,7 +1,6 @@
 use roomia_platform::fs::FileLock as _;
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -332,7 +331,7 @@ fn day(now: DateTime<Utc>) -> NaiveDate {
 fn stats(config: &Config, since: NaiveDate, now: DateTime<Utc>) -> Option<u64> {
     // Keep the start day fixed so differences cancel usage preceding each hit.
     let days = (day(now) - since).num_days().saturating_add(1).max(1);
-    let mut cmd = Command::new("opencode");
+    let mut cmd = roomia_platform::cli::command("opencode");
     cmd.args([
         "stats",
         "--json",

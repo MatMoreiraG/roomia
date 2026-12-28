@@ -289,6 +289,18 @@ pub fn estimate_inputs(room: &Room, client: Option<&str>) -> Result<(Setup, Vec<
     let home = env::var_os("HOME").map(PathBuf::from);
     let rules = Rules::load(home.as_deref(), room.path());
     let (mut setup, _) = setup(room, client, &rules, false)?;
+    if let Some(leader) = setup.leader()
+        && setup.leader_adapter.as_deref() == Some("claude")
+        && let Some(home) = home.as_deref()
+    {
+        let key = roomia_core::leader_usage::account_key(leader.config_dir.as_deref());
+        setup.leader_usage = roomia_core::leader_usage::for_room(
+            home,
+            room.path(),
+            Utc::now(),
+            Some((&key, &setup.leader_readings)),
+        );
+    }
     setup.quota_history = roomia_core::jobs::Jobs::new(room).quota_history()?;
     Ok((setup, room.cost_history()?))
 }

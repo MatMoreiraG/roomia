@@ -8,9 +8,15 @@ use gpui::{
 };
 use roomia_term::element::CellMetrics;
 
-use super::{project::ProjectView, widgets::hsla};
+use super::{
+    project::{ProjectView, render_claims_panel},
+    widgets::hsla,
+};
 use crate::{
-    state::project_file::{Preview, load_preview, row_spans},
+    state::{
+        line_claims::LineClaimsState,
+        project_file::{Preview, load_preview, row_spans},
+    },
     theme::Theme,
 };
 
@@ -43,9 +49,20 @@ pub(super) struct ProjectPreview {
     result: Option<Result<Preview, String>>,
     loading: Option<Task<()>>,
     scroll: UniformListScrollHandle,
+    pub(super) claims: LineClaimsState,
+    pub(super) claims_task: Option<Task<()>>,
 }
 
 impl ProjectPreview {
+    pub(super) fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    pub(super) fn clear_claims(&mut self) {
+        self.claims.clear();
+        self.claims_task = None;
+    }
+
     pub(super) fn select(
         &mut self,
         root: &Path,
@@ -74,22 +91,46 @@ impl ProjectPreview {
         }));
     }
 
-    fn rows(&self, range: Range<usize>, cell: CellMetrics, pad: f32) -> Vec<AnyElement> {
-        let Some(Ok(Preview::Text { rows, max_cols, .. })) = &self.result else {
+    fn rows(
+        &self,
+        range: Range<usize>,
+        cell: CellMetrics,
+        pad: f32,
+        raised: gpui::Hsla,
+        hover: gpui::Hsla,
+        cx: &mut Context<ProjectView>,
+    ) -> Vec<AnyElement> {
+        let Some(Ok(Preview::Text {
+            rows,
+            line_numbers,
+            max_cols,
+            ..
+        })) = &self.result
+        else {
             return Vec::new();
         };
+        let selected_line = self.claims.target().map(|(_, line)| line);
         let width = *max_cols as f32 * cell.width + 2. * pad;
         range
-            .filter_map(|ix| rows.get(ix))
-            .map(|line| {
+            .filter_map(|ix| rows.get(ix).map(|line| (ix, line)))
+            .map(|(ix, line)| {
+                let line_number = line_numbers.get(ix).copied().unwrap_or(ix + 1);
+                let active = selected_line == Some(line_number);
                 div()
+                    .id(("project-preview-line", ix))
                     .flex()
                     .items_center()
                     .h(px(cell.height))
                     .w(px(width))
                     .px(px(pad))
                     .whitespace_nowrap()
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(raised))
+                    .hover(move |style| style.bg(hover))
                     .child(row_spans(line, &[]).text)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.select_preview_line(line_number, window, cx);
+                    }))
                     .into_any_element()
             })
             .collect()
@@ -106,6 +147,8 @@ impl ProjectPreview {
         let s = &theme.sizes;
         let c = &theme.colors;
         let pad = s.pad;
+        let raised = hsla(c.raised);
+        let hover = hsla(c.hover);
         let message = |text: SharedString| {
             div()
                 .flex_none()
@@ -168,8 +211,8 @@ impl ProjectPreview {
                             uniform_list(
                                 "project-preview-lines",
                                 rows.len(),
-                                cx.processor(move |view, range, _, _| {
-                                    view.preview.rows(range, cell, pad)
+                                cx.processor(move |view, range, _, cx| {
+                                    view.preview.rows(range, cell, pad, raised, hover, cx)
                                 }),
                             )
                             .with_horizontal_sizing_behavior(
@@ -179,7 +222,18 @@ impl ProjectPreview {
                             .flex_1()
                             .min_h_0(),
                         ),
-                ),
+                )
+                .children(render_claims_panel(
+                    &self.claims,
+                    theme,
+                    font,
+                    "project-preview-claims",
+                    |view, window, cx| {
+                        view.focus(window, cx);
+                        view.clear_preview_claims(cx);
+                    },
+                    cx,
+                )),
         }
     }
 }

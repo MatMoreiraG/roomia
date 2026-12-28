@@ -1,11 +1,13 @@
 //! `roomia job dismiss ID`, which the app's chair tile runs: it frees the chair a finished job
-//! still shows in and leaves an unread result unread for the leader.
+//! still shows in and leaves an unread result unread for the leader. Also `roomia job cancel
+//! --all`, the CLI side of the app's "Cancel jobs and close".
 
 use std::{fs, process::Command};
 
 use anyhow::{Result, ensure};
 use chrono::{TimeDelta, Utc};
 use roomia_core::{
+    TestStateHome,
     room::Room,
     view::{self, Mode, Options, RoomView},
 };
@@ -37,6 +39,7 @@ fn roomia(root: &std::path::Path, room: &Room, args: &[&str]) -> Result<std::pro
 #[test]
 fn job_dismiss_frees_the_chair_and_keeps_the_result_unread() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let _state = TestStateHome::set(root.path().join("state"));
     let project = root.path().join("project");
     fs::create_dir(&project)?;
     let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
@@ -79,8 +82,72 @@ fn job_dismiss_frees_the_chair_and_keeps_the_result_unread() -> Result<()> {
 }
 
 #[test]
+fn job_cancel_all_cancels_queued_jobs_and_keeps_finished_ones() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let _state = TestStateHome::set(root.path().join("state"));
+    let project = root.path().join("project");
+    fs::create_dir(&project)?;
+    let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+    let jobs = room.path().join("jobs");
+    fs::create_dir_all(&jobs)?;
+    let now = Utc::now();
+    let write = |id: &str, status: &str| -> Result<()> {
+        let record = json!({
+            "id": id, "status": status, "agent": "codex", "task": "Work",
+            "started": now, "pid": 0,
+        });
+        fs::write(
+            jobs.join(format!("{id}.json")),
+            serde_json::to_vec(&record)?,
+        )?;
+        Ok(())
+    };
+    // Held locks stand for the runners of the queued jobs, so they do not read as stale.
+    let mut runners = Vec::new();
+    for id in ["qa12b", "qc34d"] {
+        write(id, "queued")?;
+        let runner = fs::File::create(jobs.join(format!("{id}.run")))?;
+        roomia_platform::fs::FileLock::lock_file(&runner)?;
+        runners.push(runner);
+    }
+    write("dn56e", "done")?;
+    let status = |id: &str| -> Result<serde_json::Value> {
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(jobs.join(format!("{id}.json")))?)?;
+        Ok(record["status"].clone())
+    };
+
+    // `--all` belongs to `cancel` and takes no id; `cancel` alone still needs one.
+    for args in [
+        &["job", "cancel"][..],
+        &["job", "cancel", "qa12b", "--all"],
+        &["job", "qa12b", "--all"],
+    ] {
+        let output = roomia(root.path(), &room, args)?;
+        assert!(!output.status.success(), "{args:?}");
+    }
+    assert_eq!(status("qa12b")?, "queued");
+
+    let output = roomia(root.path(), &room, &["job", "cancel", "--all"])?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(status("qa12b")?, "failed");
+    assert_eq!(status("qc34d")?, "failed");
+    assert_eq!(status("dn56e")?, "done");
+
+    let output = roomia(root.path(), &room, &["job", "cancel", "--all"])?;
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No running"));
+    Ok(())
+}
+
+#[test]
 fn job_dismiss_needs_an_id() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let _state = TestStateHome::set(root.path().join("state"));
     let project = root.path().join("project");
     fs::create_dir(&project)?;
     let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;

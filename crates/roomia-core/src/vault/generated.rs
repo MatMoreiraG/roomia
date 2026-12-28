@@ -1021,6 +1021,33 @@ valid
     }
 
     #[test]
+    fn hand_edits_survive_later_generations_without_front_matter_or_an_end_marker() {
+        // No front matter, and prose edited by hand on both sides of the region.
+        let first = set_region("Summary.\n\n## Related\n- [[a]]\n", "sessions", "- old");
+        let edited = first
+            .replace("Summary.", "My summary.")
+            .replace("- [[a]]", "- [[mine]]")
+            + "My last line.";
+        assert_eq!(
+            set_region(&edited, "sessions", "- new"),
+            edited.replace("- old", "- new")
+        );
+
+        // A write cut off inside the end marker: what is left of the old region stays.
+        let cut = "Mine above.\n<!-- roomia:gen sessions -->\n- old\n<!-- roomia:end sess";
+        let repaired = set_region(cut, "sessions", "- new");
+        assert_eq!(
+            repaired,
+            "Mine above.\n<!-- roomia:gen sessions -->\n- new\n<!-- roomia:end sessions -->\n\
+             - old\n<!-- roomia:end sess"
+        );
+        assert_eq!(
+            set_region(&repaired, "sessions", "- newer"),
+            repaired.replace("- new\n", "- newer\n")
+        );
+    }
+
+    #[test]
     fn region_only_edit_detection_accepts_regions_and_rejects_prose_changes() {
         let base = "---\nwriter: codex\n---\nProse.\n## Related\n- [[a]]\n";
         let inserted = set_region(base, "sessions", "- [[Job 1]]");

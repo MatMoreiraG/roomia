@@ -694,10 +694,77 @@ impl FromStr for ReviewMode {
     }
 }
 
+/// `[merge] approver`: who may approve a job that waits for review before it lands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approver {
+    /// The leader or the user.
+    #[default]
+    Any,
+    /// Only the user.
+    User,
+}
+
+impl FromStr for Approver {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "any" => Ok(Self::Any),
+            "user" => Ok(Self::User),
+            _ => bail!("approver must be any or user"),
+        }
+    }
+}
+
+/// `[merge] unanswered_review`: what happens to a job that waits for review when nobody answers
+/// within `unanswered_after` (#226).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnansweredReview {
+    /// It keeps waiting.
+    #[default]
+    Wait,
+    /// It goes to the merge queue, and stays tagged not reviewed.
+    Land,
+    /// It leaves review as a parked merge and frees its chair.
+    Park,
+}
+
+impl FromStr for UnansweredReview {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "wait" => Ok(Self::Wait),
+            "land" => Ok(Self::Land),
+            "park" => Ok(Self::Park),
+            _ => bail!("unanswered_review must be wait, land or park"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePolicy {
     #[serde(default)]
     pub review: ReviewMode,
+    #[serde(default)]
+    pub approver: Approver,
+    #[serde(default)]
+    pub unanswered_review: UnansweredReview,
+    /// How long a review waits before `unanswered_review` applies; zero is at once.
+    #[serde(default)]
+    pub unanswered_after: Duration,
+    /// `[merge] auto_review`: a cheap model of another provider reads the diff of a risky job
+    /// before a person does (#226). Off unless room.toml turns it on: it spends tokens.
+    #[serde(default)]
+    pub auto_review: bool,
+    /// `[merge] auto_review_agent`: who reads; empty picks a light agent.
+    #[serde(default)]
+    pub auto_review_agent: String,
+    /// `[merge] auto_review_model`: the model of `auto_review_agent`.
+    #[serde(default)]
+    pub auto_review_model: String,
     pub on_conflict: OnConflict,
     pub resolver_agent: String,
     pub test_timeout: Duration,
@@ -732,6 +799,12 @@ impl Default for MergePolicy {
     fn default() -> Self {
         Self {
             review: ReviewMode::default(),
+            approver: Approver::default(),
+            unanswered_review: UnansweredReview::default(),
+            unanswered_after: Duration::ZERO,
+            auto_review: false,
+            auto_review_agent: String::new(),
+            auto_review_model: String::new(),
             on_conflict: OnConflict::AskLeader,
             resolver_agent: String::new(),
             test_timeout: Duration::from_secs(600),
@@ -752,6 +825,16 @@ impl MergePolicy {
     fn take(table: &mut toml::Table) -> Result<Self> {
         let mut policy = Self::default();
         policy.review = parsed(table, "review")?.unwrap_or(policy.review);
+        policy.approver = parsed(table, "approver")?.unwrap_or(policy.approver);
+        policy.unanswered_review =
+            parsed(table, "unanswered_review")?.unwrap_or(policy.unanswered_review);
+        policy.unanswered_after =
+            duration(table, "unanswered_after")?.unwrap_or(policy.unanswered_after);
+        policy.auto_review = field(table, "auto_review")?.unwrap_or(policy.auto_review);
+        policy.auto_review_agent =
+            field(table, "auto_review_agent")?.unwrap_or(policy.auto_review_agent);
+        policy.auto_review_model =
+            field(table, "auto_review_model")?.unwrap_or(policy.auto_review_model);
         policy.on_conflict = parsed(table, "on_conflict")?.unwrap_or(policy.on_conflict);
         policy.resolver_agent = field(table, "resolver_agent")?.unwrap_or(policy.resolver_agent);
         policy.test_timeout = duration(table, "test_timeout")?.unwrap_or(policy.test_timeout);
@@ -2043,7 +2126,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
     }
 
     #[test]
-    fn parses_the_check_gate_limits() -> Result<()> {
+    fn parses_the_check_limits() -> Result<()> {
         let policy = RoomPolicy::parse("")?;
         assert_eq!(policy.check, CheckPolicy::default());
         assert!(!policy.check.enabled);
@@ -2098,6 +2181,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
             policy.merge,
             MergePolicy {
                 gate_test_threads: Some(2),
+                unanswered_after: Duration::from_secs(30 * 60),
                 ..MergePolicy::default()
             }
         );

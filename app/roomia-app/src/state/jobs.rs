@@ -3,19 +3,27 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
 use chrono::{DateTime, Local, Utc};
 use roomia_core::{
-    jobs::{Status, elapsed},
+    jobs::{Decision, NoDiff, ReviewState, ReviewTags, Status, Verdict, elapsed},
     models::display_name,
+    vault::garden::{BATCH_REASON_PREFIX, PENDING_REVIEW_REASON_PREFIX, REVIEW_REASON_PREFIX},
     view::{JobView, QuotaAttemptView, UsageChange},
+    workspace::hunks::{LineNote, Unit, line_anchor},
 };
 
-use super::room::JobState;
+use super::{
+    line_input::{LineInput, Outcome},
+    merge::Diff,
+    room::JobState,
+};
 use crate::theme::{Color, Theme};
 
 mod words {
@@ -23,6 +31,9 @@ mod words {
 
     pub fn untitled_job() -> &'static str {
         t("room_state.untitled_job", "Untitled job")
+    }
+    pub fn choice_all() -> &'static str {
+        t("jobs_state.choice_all", "all")
     }
     pub fn against_estimate(real: &str, estimate: &str, percent: f64) -> String {
         t(
@@ -85,6 +96,63 @@ mod words {
         )
         .replace("{count}", &count.to_string())
     }
+    pub fn prompt_part_task() -> &'static str {
+        t("jobs_state.prompt_part.task", "Task")
+    }
+    pub fn prompt_part_brief_goal() -> &'static str {
+        t("jobs_state.prompt_part.brief_goal", "Goal")
+    }
+    pub fn prompt_part_brief_decided() -> &'static str {
+        t("jobs_state.prompt_part.brief_decided", "Decided")
+    }
+    pub fn prompt_part_brief_limits() -> &'static str {
+        t("jobs_state.prompt_part.brief_limits", "Limits")
+    }
+    pub fn prompt_part_brief_where() -> &'static str {
+        t("jobs_state.prompt_part.brief_where", "Where")
+    }
+    pub fn prompt_part_brief_done() -> &'static str {
+        t("jobs_state.prompt_part.brief_done", "Done when")
+    }
+    pub fn prompt_part_call_options() -> &'static str {
+        t("jobs_state.prompt_part.call_options", "Call options")
+    }
+    pub fn prompt_part_worktree() -> &'static str {
+        t("jobs_state.prompt_part.worktree", "Worktree")
+    }
+    pub fn prompt_part_saved_work() -> &'static str {
+        t("jobs_state.prompt_part.saved_work", "Saved work")
+    }
+    pub fn prompt_part_pending_work() -> &'static str {
+        t("jobs_state.prompt_part.pending_work", "Pending work")
+    }
+    pub fn prompt_part_previous_session() -> &'static str {
+        t(
+            "jobs_state.prompt_part.previous_session",
+            "Previous session",
+        )
+    }
+    pub fn prompt_part_interruption() -> &'static str {
+        t("jobs_state.prompt_part.interruption", "Interruption")
+    }
+    pub fn prompt_part_vault_pointers() -> &'static str {
+        t("jobs_state.prompt_part.vault_pointers", "Vault pointers")
+    }
+    pub fn prompt_part_vault_draft() -> &'static str {
+        t("jobs_state.prompt_part.vault_draft", "Vault draft")
+    }
+    pub fn prompt_part_stored_facts() -> &'static str {
+        t("jobs_state.prompt_part.stored_facts", "Stored facts")
+    }
+    pub fn prompt_part_automatic_gate() -> &'static str {
+        t("jobs_state.prompt_part.automatic_gate", "Automatic gate")
+    }
+    pub fn prompt_part_report() -> &'static str {
+        t("jobs_state.prompt_part.report", "Report")
+    }
+    pub fn prompt_part_capabilities() -> &'static str {
+        t("jobs_state.prompt_part.capabilities", "Capabilities")
+    }
     pub fn quota_five_hour() -> &'static str {
         t("jobs_state.quota_five_hour", "5 h")
     }
@@ -99,6 +167,389 @@ mod words {
     pub fn quota_no_reading() -> &'static str {
         t("jobs_state.quota_no_reading", "no reading")
     }
+    pub fn cost_line(input: &str, cached: &str, output: &str) -> String {
+        t(
+            "jobs_state.cost_line",
+            "Tokens: {input} in · {cached} cached · {output} out",
+        )
+        .replace("{input}", input)
+        .replace("{cached}", cached)
+        .replace("{output}", output)
+    }
+    pub fn verdict_approved() -> &'static str {
+        t("jobs_state.verdict_approved", "approved")
+    }
+    pub fn verdict_sent_back() -> &'static str {
+        t("jobs_state.verdict_sent_back", "sent back")
+    }
+    pub fn verdict_rejected() -> &'static str {
+        t("jobs_state.verdict_rejected", "rejected")
+    }
+    pub fn tag_leader_reviewed() -> &'static str {
+        t("jobs_state.tag_leader_reviewed", "leader reviewed")
+    }
+    pub fn tag_user_reviewed() -> &'static str {
+        t("jobs_state.tag_user_reviewed", "user reviewed")
+    }
+    pub fn tag_not_reviewed() -> &'static str {
+        t("jobs_state.tag_not_reviewed", "not reviewed")
+    }
+    pub fn tag_auto_cleared() -> &'static str {
+        t("jobs_state.tag_auto_cleared", "model checked, no person")
+    }
+    pub fn tag_gardener() -> &'static str {
+        t("jobs_state.tag_gardener", "gardener")
+    }
+    pub fn no_diff_running() -> &'static str {
+        t(
+            "jobs_state.no_diff_running",
+            "No diff yet: the job is still running.",
+        )
+    }
+    pub fn no_diff_unchanged() -> &'static str {
+        t(
+            "jobs_state.no_diff_unchanged",
+            "No diff: the job changed no files.",
+        )
+    }
+    pub fn no_diff_not_kept() -> &'static str {
+        t(
+            "jobs_state.no_diff_not_kept",
+            "No diff: roomia kept none for this job.",
+        )
+    }
+}
+
+/// The colour role of a review tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagKind {
+    Leader,
+    User,
+    NotReviewed,
+    /// Not reviewed by a person; the automatic reviewer cleared it (#226).
+    AutoCleared,
+}
+
+impl TagKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Leader => words::tag_leader_reviewed(),
+            Self::User => words::tag_user_reviewed(),
+            Self::NotReviewed => words::tag_not_reviewed(),
+            Self::AutoCleared => words::tag_auto_cleared(),
+        }
+    }
+
+    pub fn color(self, theme: &Theme) -> Color {
+        let c = &theme.colors;
+        match self {
+            Self::Leader => c.accent_3,
+            Self::User => c.good,
+            Self::NotReviewed => c.warn,
+            Self::AutoCleared => c.faint,
+        }
+    }
+
+    /// The tags to draw, the leader's before the user's.
+    pub fn list(tags: ReviewTags) -> impl Iterator<Item = Self> {
+        [
+            (tags.leader, Self::Leader),
+            (tags.user, Self::User),
+            (tags.not_reviewed && !tags.auto_cleared, Self::NotReviewed),
+            (tags.auto_cleared, Self::AutoCleared),
+        ]
+        .into_iter()
+        .filter_map(|(on, tag)| on.then_some(tag))
+    }
+}
+
+/// The tag of a job the gardener started (#255).
+pub fn gardener_label() -> &'static str {
+    words::tag_gardener()
+}
+
+/// Whether the job record (`jobs/ID.json`) gives a gardener's reason for the job; the job view
+/// does not carry it.
+pub fn is_gardener(record: &[u8]) -> bool {
+    let Ok(record) = serde_json::from_slice::<serde_json::Value>(record) else {
+        return false;
+    };
+    record["outside_plan_reason"]
+        .as_str()
+        .is_some_and(|reason| {
+            [
+                BATCH_REASON_PREFIX,
+                REVIEW_REASON_PREFIX,
+                PENDING_REVIEW_REASON_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| reason.starts_with(prefix))
+        })
+}
+
+/// Why "Open diff" is disabled.
+pub fn no_diff_reason(why: NoDiff) -> &'static str {
+    match why {
+        NoDiff::StillRunning => words::no_diff_running(),
+        NoDiff::NothingChanged => words::no_diff_unchanged(),
+        NoDiff::NotKept => words::no_diff_not_kept(),
+    }
+}
+
+/// The longest line drawn, in characters: a minified file would stall the text layout.
+const DIFF_LINE_CHARS: usize = 4_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// A file header line.
+    File,
+    Hunk,
+    Added,
+    Removed,
+    Plain,
+}
+
+/// A diff split into lines once, off the UI thread, so that only visible rows cost anything.
+#[derive(Debug, PartialEq)]
+pub struct DiffDoc {
+    pub commit: String,
+    /// What Mark as reviewed and Approve hand back to core.
+    pub receipt: String,
+    text: String,
+    lines: Vec<(Range<usize>, LineKind)>,
+    /// The longest line's position, which sets the width the list scrolls sideways.
+    pub longest: usize,
+    /// The changes of a waiting job that can be kept or dropped (#170); none for another job.
+    pub units: Vec<Unit>,
+}
+
+impl DiffDoc {
+    /// This diff with the changes of it that can be dropped.
+    pub fn with_units(mut self, units: Vec<Unit>) -> Self {
+        self.units = units;
+        self
+    }
+
+    /// The change line `ix` belongs to.
+    pub fn unit_at(&self, ix: usize) -> Option<&Unit> {
+        self.units.iter().find(|unit| unit.covers(ix))
+    }
+
+    /// The change line `ix` is the first line of, where its keep or drop control goes.
+    pub fn unit_from(&self, ix: usize) -> Option<&Unit> {
+        self.units
+            .iter()
+            .find(|unit| unit.spans.first().is_some_and(|span| span.start == ix))
+    }
+
+    /// Line `ix` as it is in the diff, without its line end; empty past the last one.
+    fn raw(&self, ix: usize) -> &str {
+        self.lines
+            .get(ix)
+            .map_or("", |(range, _)| &self.text[range.clone()])
+    }
+
+    /// The file and line a note on line `ix` names, without the note's text.
+    pub fn place(&self, ix: usize) -> Option<LineNote> {
+        let anchor = line_anchor(|line| self.raw(line), ix)?;
+        let span = self
+            .unit_at(ix)?
+            .spans
+            .iter()
+            .find(|span| (span.start..span.end).contains(&ix))?;
+        Some(LineNote {
+            path: span.path.clone(),
+            line: anchor.line,
+            removed: anchor.removed,
+            text: String::new(),
+        })
+    }
+
+    pub fn new(commit: String, receipt: String, text: String) -> Self {
+        let mut lines = Vec::new();
+        let (mut start, mut in_hunk) = (0, false);
+        let (mut longest, mut longest_len) = (0, 0);
+        for raw in text.split_inclusive('\n') {
+            let line = raw.trim_end_matches(['\n', '\r']);
+            let kind = if line.starts_with("diff --git ") {
+                in_hunk = false;
+                LineKind::File
+            } else if line.starts_with("@@") {
+                in_hunk = true;
+                LineKind::Hunk
+            } else if !in_hunk {
+                LineKind::File
+            } else if line.starts_with('+') {
+                LineKind::Added
+            } else if line.starts_with('-') {
+                LineKind::Removed
+            } else {
+                LineKind::Plain
+            };
+            if line.len() > longest_len {
+                (longest, longest_len) = (lines.len(), line.len());
+            }
+            lines.push((start..start + line.len(), kind));
+            start += raw.len();
+        }
+        Self {
+            commit,
+            receipt,
+            text,
+            lines,
+            longest,
+            units: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Line `ix` as drawn: tabs widened, and cut past [`DIFF_LINE_CHARS`].
+    pub fn line(&self, ix: usize) -> Option<(String, LineKind)> {
+        let (range, kind) = self.lines.get(ix)?;
+        let line = &self.text[range.clone()];
+        let mut shown = match line.char_indices().nth(DIFF_LINE_CHARS) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line.to_owned(),
+        };
+        if shown.contains('\t') {
+            shown = shown.replace('\t', "    ");
+        }
+        Some((shown, *kind))
+    }
+}
+
+/// What the user picked on one commit of one job's diff: the changes to drop and the notes on
+/// its lines. It outlives the diff view, so closing it loses nothing.
+#[derive(Debug, Default)]
+pub struct Marks {
+    commit: String,
+    dropped: BTreeSet<usize>,
+    /// How many changes the diff has.
+    units: usize,
+    /// By line of the diff, so they are read in the diff's order.
+    notes: BTreeMap<usize, LineNote>,
+    /// The line whose note is being typed.
+    editing: Option<(usize, LineNote)>,
+    pub input: LineInput,
+}
+
+impl Marks {
+    fn of(doc: &DiffDoc) -> Self {
+        Self {
+            commit: doc.commit.clone(),
+            units: doc.units.len(),
+            ..Self::default()
+        }
+    }
+
+    /// The ids of the changes to drop, as an approval takes them.
+    pub fn dropped(&self) -> Vec<usize> {
+        self.dropped.iter().copied().collect()
+    }
+
+    pub fn is_dropped(&self, unit: usize) -> bool {
+        self.dropped.contains(&unit)
+    }
+
+    /// Nothing would land, so only a rejection makes sense.
+    pub fn drops_everything(&self) -> bool {
+        self.units > 0 && self.dropped.len() >= self.units
+    }
+
+    pub fn toggle_drop(&mut self, unit: usize) {
+        if !self.dropped.remove(&unit) {
+            self.dropped.insert(unit);
+        }
+    }
+
+    /// The line notes, in the diff's order, with the one being typed as it reads now, so what
+    /// is on screen is what gets sent.
+    pub fn notes(&self) -> Vec<LineNote> {
+        let mut notes = self.notes.clone();
+        if let Some((line, note)) = &self.editing {
+            let text = self.input.text().trim().to_owned();
+            if text.is_empty() {
+                notes.remove(line);
+            } else {
+                notes.insert(
+                    *line,
+                    LineNote {
+                        text,
+                        ..note.clone()
+                    },
+                );
+            }
+        }
+        notes.into_values().collect()
+    }
+
+    pub fn has_note(&self, line: usize) -> bool {
+        self.notes.contains_key(&line)
+    }
+
+    /// The line being written on and its `FILE:LINE`.
+    pub fn editing(&self) -> Option<(usize, String)> {
+        self.editing
+            .as_ref()
+            .map(|(line, note)| (*line, note.place()))
+    }
+
+    /// Opens the note of line `ix`, keeping what was typed on the line left behind. Returns
+    /// whether the line can take a note.
+    pub fn edit(&mut self, doc: &DiffDoc, ix: usize) -> bool {
+        let Some(place) = doc.place(ix) else {
+            return false;
+        };
+        if self.editing.as_ref().is_some_and(|(line, _)| *line == ix) {
+            return true;
+        }
+        self.save_note();
+        self.input = LineInput::new(self.notes.get(&ix).map_or("", |note| &note.text));
+        self.editing = Some((ix, place));
+        true
+    }
+
+    /// Keeps the typed note; an empty one removes the line's note.
+    pub fn save_note(&mut self) {
+        let Some((line, mut note)) = self.editing.take() else {
+            return;
+        };
+        note.text = self.input.text().trim().to_owned();
+        if note.text.is_empty() {
+            self.notes.remove(&line);
+        } else {
+            self.notes.insert(line, note);
+        }
+        self.input = LineInput::default();
+    }
+
+    /// Leaves the line's note as it was.
+    pub fn cancel_note(&mut self) {
+        self.editing = None;
+        self.input = LineInput::default();
+    }
+}
+
+/// The diff view over the history list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DiffLoad {
+    Loading,
+    Ready(Arc<DiffDoc>),
+    Failed(String),
+}
+
+/// A diff that was on screen, and the job's status then.
+#[derive(Debug)]
+struct Shown {
+    receipt: String,
+    status: Option<Status>,
 }
 
 /// Where a job's work is, when the status word does not say it (#350).
@@ -156,6 +607,10 @@ pub struct JobRow {
     pub phase: Option<String>,
     /// Set by `job_read::history` from the job record.
     pub stage: Option<Stage>,
+    /// Set like `stage`: the review tags and whether there is a diff to open.
+    pub review: Option<ReviewState>,
+    /// Set like `stage`: see [`is_gardener`].
+    pub gardener: bool,
 }
 
 impl JobRow {
@@ -172,7 +627,16 @@ impl JobRow {
             merge_started: job.merge_started,
             phase: job.phase.clone(),
             stage: None,
+            review: None,
+            gardener: false,
         }
+    }
+
+    pub fn tags(&self) -> ReviewTags {
+        self.review
+            .as_ref()
+            .map(|review| review.tags)
+            .unwrap_or_default()
     }
 
     pub fn seconds(&self, now: DateTime<Utc>) -> i64 {
@@ -244,6 +708,238 @@ pub fn local_time(time: DateTime<Utc>) -> String {
     time.with_timezone(&Local)
         .format("%Y-%m-%d %H:%M:%S")
         .to_string()
+}
+
+/// A list row's moment in local time: `12-01 14:05`.
+pub fn short_time(time: DateTime<Utc>) -> String {
+    time.with_timezone(&Local).format("%m-%d %H:%M").to_string()
+}
+
+/// The report's first line: the result and, when the job did not end well, why.
+pub fn outcome_line(
+    status: Status,
+    stage: Option<Stage>,
+    landed_outside: bool,
+    error: Option<&str>,
+) -> String {
+    let result = match stage {
+        _ if landed_outside => return result_label(Status::Done).to_owned(),
+        Some(Stage::Landed) => format!("{} · {}", result_label(status), Stage::Landed.label()),
+        Some(stage) => stage.label().to_owned(),
+        None => result_label(status).to_owned(),
+    };
+    let why = error.and_then(|error| error.lines().map(str::trim).find(|line| !line.is_empty()));
+    match why {
+        Some(why) => format!("{result}: {why}"),
+        None => result,
+    }
+}
+
+/// The labels of an agent's report.
+const REPORT_LABELS: [&str; 5] = ["done", "left", "went wrong", "learned", "decisions"];
+
+/// The label a line of a reply opens, with the text after it: `Done: x`, `- **Left:** y`,
+/// `## Done`.
+fn report_label(line: &str) -> Option<(usize, &str)> {
+    let heading = line.trim_start().starts_with('#');
+    let line = line.trim_start_matches(['#', '-', '*', ' ', '\t']);
+    REPORT_LABELS.iter().enumerate().find_map(|(ix, label)| {
+        let head = line.get(..label.len())?;
+        if !head.eq_ignore_ascii_case(label) {
+            return None;
+        }
+        let rest = line[label.len()..].trim_start_matches('*');
+        match rest.strip_prefix(':') {
+            Some(rest) => Some((ix, rest.trim_start_matches('*').trim())),
+            None => (heading && rest.trim().is_empty()).then_some((ix, "")),
+        }
+    })
+}
+
+/// The agent's own Done and Left text from its final reply.
+pub fn done_and_left(reply: &str) -> (Option<String>, Option<String>) {
+    let mut found: [Vec<&str>; 2] = Default::default();
+    let mut current = None;
+    for line in reply.lines() {
+        let text = if let Some((label, rest)) = report_label(line) {
+            current = Some(label);
+            rest
+        } else if line.starts_with('#') {
+            current = None;
+            continue;
+        } else {
+            line.trim_end()
+        };
+        if let Some(lines) = current.and_then(|label| found.get_mut(label))
+            && !text.is_empty()
+        {
+            lines.push(text);
+        }
+    }
+    let [done, left] = found.map(|lines| (!lines.is_empty()).then(|| lines.join("\n")));
+    (done, left)
+}
+
+/// The tokens every call of a job used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+}
+
+impl Cost {
+    /// The sum of `(input, cached, output)` per call; `None` when there was no call.
+    pub fn total(calls: impl IntoIterator<Item = (u64, u64, u64)>) -> Option<Self> {
+        calls
+            .into_iter()
+            .fold(None, |sum, (input, cached, output)| {
+                let sum: Self = sum.unwrap_or_default();
+                Some(Self {
+                    input: sum.input.saturating_add(input),
+                    cached: sum.cached.saturating_add(cached),
+                    output: sum.output.saturating_add(output),
+                })
+            })
+    }
+
+    pub fn line(self) -> String {
+        words::cost_line(
+            &tokens(self.input),
+            &tokens(self.cached),
+            &tokens(self.output),
+        )
+    }
+}
+
+/// `950`, `12.3k`, `1.2M`.
+fn tokens(count: u64) -> String {
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", count as f64 / 1e3),
+        _ => format!("{:.1}M", count as f64 / 1e6),
+    }
+}
+
+/// The review verdict as a line: `sent back: add a test`.
+pub fn verdict_line(verdict: &Verdict) -> String {
+    let decision = match verdict.decision {
+        Decision::Approved => words::verdict_approved(),
+        Decision::SentBack => words::verdict_sent_back(),
+        Decision::Rejected => words::verdict_rejected(),
+    };
+    match verdict.reason.trim() {
+        "" => decision.to_owned(),
+        reason => format!("{decision}: {reason}"),
+    }
+}
+
+/// What the report shows beyond the job's record view.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    /// The changed files; `None` when roomia has no diff for the job.
+    pub changes: Option<Diff>,
+    pub verdict: Option<Verdict>,
+    pub cost: Option<Cost>,
+}
+
+/// A filter of the history list that picks from a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Facet {
+    State,
+    Agent,
+    Reviewer,
+}
+
+/// One line of a filter's list; `None` is "all".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    State(Option<Status>),
+    Agent(Option<String>),
+    Reviewer(Option<TagKind>),
+}
+
+impl Choice {
+    pub fn label(&self) -> String {
+        match self {
+            Self::State(status) => status.map(result_label),
+            Self::Agent(agent) => agent.as_deref(),
+            Self::Reviewer(tag) => tag.map(TagKind::label),
+        }
+        .unwrap_or(words::choice_all())
+        .to_owned()
+    }
+}
+
+/// The order of the State filter's list: live jobs first, then results.
+const STATE_ORDER: [Status; 12] = [
+    Status::Queued,
+    Status::Running,
+    Status::Waiting,
+    Status::Handoff,
+    Status::Merging,
+    Status::Review,
+    Status::Done,
+    Status::Blocked,
+    Status::Failed,
+    Status::Timeout,
+    Status::LimitHit,
+    Status::StoppedAtLimit,
+];
+
+/// The order of the Reviewer filter's list.
+const REVIEW_ORDER: [TagKind; 4] = [
+    TagKind::Leader,
+    TagKind::User,
+    TagKind::NotReviewed,
+    TagKind::AutoCleared,
+];
+
+/// Whether `tags` pass the Reviewer filter. A job the automatic reviewer cleared counts as not
+/// reviewed too: no person looked at it.
+fn reviewed_as(tags: ReviewTags, tag: TagKind) -> bool {
+    match tag {
+        TagKind::Leader => tags.leader,
+        TagKind::User => tags.user,
+        TagKind::NotReviewed => tags.not_reviewed,
+        TagKind::AutoCleared => tags.auto_cleared,
+    }
+}
+
+/// What the history list is narrowed to. A row has to pass every filter that is set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobFilters {
+    pub state: Option<Status>,
+    pub agent: Option<String>,
+    pub reviewer: Option<TagKind>,
+    /// Part of the title or the job id, in any case.
+    pub text: String,
+}
+
+impl JobFilters {
+    /// The positions of the rows that pass, in the list's order.
+    pub fn apply(&self, rows: &[JobRow]) -> Vec<usize> {
+        let text = self.text.trim().to_lowercase();
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                self.state.is_none_or(|status| row.status == status)
+                    && self.agent.as_ref().is_none_or(|agent| row.agent == *agent)
+                    && self.reviewer.is_none_or(|tag| reviewed_as(row.tags(), tag))
+                    && (text.is_empty()
+                        || row.title.to_lowercase().contains(&text)
+                        || row.id.to_lowercase().contains(&text))
+            })
+            .map(|(at, _)| at)
+            .collect()
+    }
+}
+
+/// A part of the report that starts collapsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fold {
+    Task,
+    Quota,
 }
 
 /// The word the panel uses for a job's result or state.
@@ -364,6 +1060,54 @@ pub fn quota_line(attempt: &QuotaAttemptView) -> String {
     parts.join(" · ")
 }
 
+/// One part of the prompt a job was sent, as its record keeps it (Memory 3.6): which
+/// section it was and who wrote it. The text itself is never stored, so none is shown.
+pub use roomia_core::view::PromptPartView as PromptPart;
+
+/// The label of one prompt part; a name roomia does not know is shown as written.
+pub fn prompt_part_label(name: &str) -> String {
+    match name {
+        "task" => words::prompt_part_task().into(),
+        "brief_goal" => words::prompt_part_brief_goal().into(),
+        "brief_decided" => words::prompt_part_brief_decided().into(),
+        "brief_limits" => words::prompt_part_brief_limits().into(),
+        "brief_where" => words::prompt_part_brief_where().into(),
+        "brief_done" => words::prompt_part_brief_done().into(),
+        "call_options" => words::prompt_part_call_options().into(),
+        "worktree" => words::prompt_part_worktree().into(),
+        "saved_work" => words::prompt_part_saved_work().into(),
+        "pending_work" => words::prompt_part_pending_work().into(),
+        "previous_session" => words::prompt_part_previous_session().into(),
+        "interruption" => words::prompt_part_interruption().into(),
+        "vault_pointers" => words::prompt_part_vault_pointers().into(),
+        "vault_draft" => words::prompt_part_vault_draft().into(),
+        "stored_facts" => words::prompt_part_stored_facts().into(),
+        "automatic_gate" => words::prompt_part_automatic_gate().into(),
+        "report" => words::prompt_part_report().into(),
+        "capabilities" => words::prompt_part_capabilities().into(),
+        _ => name.to_owned(),
+    }
+}
+
+/// One prompt part as the panel shows it: `Goal · caller · 120 B`.
+pub fn prompt_part_line(part: &PromptPart) -> String {
+    format!(
+        "{} · {} · {}",
+        prompt_part_label(&part.name),
+        part.author,
+        prompt_bytes(part.bytes)
+    )
+}
+
+/// `120 B`, `4.0 KiB`, `1.2 MiB`.
+fn prompt_bytes(count: u64) -> String {
+    match count {
+        0..1_024 => format!("{count} B"),
+        1_024..1_048_576 => format!("{:.1} KiB", count as f64 / 1024.0),
+        _ => format!("{:.1} MiB", count as f64 / 1_048_576.0),
+    }
+}
+
 /// What the panel shows of one job: its record, its final reply and where its raw log is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobDetail {
@@ -374,6 +1118,10 @@ pub struct JobDetail {
     pub reply_cut: bool,
     /// The raw log (`<id>.log`), when it exists.
     pub log: Option<PathBuf>,
+    pub report: Report,
+    /// The prompt provenance the job's record kept; `None` for a job recorded before
+    /// Memory 3.6 or a record without it.
+    pub prompt_parts: Option<Vec<PromptPart>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -390,9 +1138,25 @@ pub struct JobsTab {
     rows: Option<Result<Vec<JobRow>, String>>,
     open: Option<String>,
     details: HashMap<String, Loaded>,
-    /// A cancel (Jobs panel or chair X) or a chair dismiss in progress, by job id.
+    /// A cancel (Jobs panel or chair X), a chair dismiss or a review command in progress, by
+    /// job id.
     pub running: Option<String>,
     command_error: Option<(String, String, Instant)>,
+    /// The job whose diff covers the list, with what was read of it.
+    diff: Option<(String, DiffLoad)>,
+    /// The diffs that were on screen, by job id: the receipt rule.
+    shown: HashMap<String, Shown>,
+    /// The reason or note typed for approve, send back and reject, for the open job.
+    pub note: LineInput,
+    /// The dropped changes and line notes of each job's diff, by job id (#170).
+    marks: HashMap<String, Marks>,
+    /// The collapsed parts of the open report that were expanded.
+    expanded: Vec<Fold>,
+    filters: JobFilters,
+    /// The box the text filter is typed in.
+    filter_input: LineInput,
+    /// The positions in the rows that pass the filters.
+    visible: Vec<usize>,
 }
 
 impl JobsTab {
@@ -429,7 +1193,190 @@ impl JobsTab {
             return false;
         }
         self.rows = Some(rows);
+        self.refilter();
+        // A job that moved on (sent back, landed) needs its diff shown again.
+        let mut shown = std::mem::take(&mut self.shown);
+        shown.retain(|id, shown| shown.status == self.status_of(id));
+        self.shown = shown;
         true
+    }
+
+    fn refilter(&mut self) {
+        self.visible = self.filters.apply(self.row_list());
+    }
+
+    /// How many rows pass the filters.
+    pub fn visible_len(&self) -> usize {
+        self.visible.len()
+    }
+
+    /// The row drawn at position `ix` of the filtered list.
+    pub fn visible_row(&self, ix: usize) -> Option<&JobRow> {
+        self.row_list().get(*self.visible.get(ix)?)
+    }
+
+    /// What a filter is set to.
+    pub fn chosen(&self, facet: Facet) -> Choice {
+        match facet {
+            Facet::State => Choice::State(self.filters.state),
+            Facet::Agent => Choice::Agent(self.filters.agent.clone()),
+            Facet::Reviewer => Choice::Reviewer(self.filters.reviewer),
+        }
+    }
+
+    /// A filter's list: "all", then what the room's jobs have, and the picked value even when
+    /// no job has it any more.
+    pub fn choices(&self, facet: Facet) -> Vec<Choice> {
+        let rows = self.row_list();
+        match facet {
+            Facet::State => std::iter::once(None)
+                .chain(
+                    STATE_ORDER
+                        .into_iter()
+                        .filter(|status| {
+                            self.filters.state == Some(*status)
+                                || rows.iter().any(|row| row.status == *status)
+                        })
+                        .map(Some),
+                )
+                .map(Choice::State)
+                .collect(),
+            Facet::Agent => {
+                let agents: BTreeSet<&str> = rows
+                    .iter()
+                    .map(|row| row.agent.as_str())
+                    .chain(self.filters.agent.as_deref())
+                    .filter(|agent| !agent.is_empty())
+                    .collect();
+                std::iter::once(None)
+                    .chain(agents.into_iter().map(|agent| Some(agent.to_owned())))
+                    .map(Choice::Agent)
+                    .collect()
+            }
+            Facet::Reviewer => std::iter::once(None)
+                .chain(
+                    REVIEW_ORDER
+                        .into_iter()
+                        .filter(|tag| {
+                            self.filters.reviewer == Some(*tag)
+                                || rows.iter().any(|row| reviewed_as(row.tags(), *tag))
+                        })
+                        .map(Some),
+                )
+                .map(Choice::Reviewer)
+                .collect(),
+        }
+    }
+
+    /// Sets the filter a line of its list stands for. The open panel stays open, also when its
+    /// row no longer passes.
+    pub fn choose(&mut self, choice: Choice) {
+        match choice {
+            Choice::State(status) => self.filters.state = status,
+            Choice::Agent(agent) => self.filters.agent = agent,
+            Choice::Reviewer(tag) => self.filters.reviewer = tag,
+        }
+        self.refilter();
+    }
+
+    pub fn filter_input(&self) -> &LineInput {
+        &self.filter_input
+    }
+
+    /// A key in the text filter's box: Enter keeps the text, Escape clears it, and both leave
+    /// the box. Returns what was done and whether the text filter changed.
+    pub fn type_filter(&mut self, key: &str, typed: Option<&str>) -> (Outcome, bool) {
+        let outcome = self.filter_input.key(key, typed);
+        if outcome == Outcome::Cancel {
+            self.filter_input = LineInput::default();
+        }
+        let text = self.filter_input.text();
+        let changed = self.filters.text != text;
+        if changed {
+            self.filters.text = text;
+            self.refilter();
+        }
+        (outcome, changed)
+    }
+
+    fn status_of(&self, id: &str) -> Option<Status> {
+        self.row_list()
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.status)
+    }
+
+    /// "Open diff" on the open job. Returns its id to read.
+    pub fn open_diff(&mut self) -> Option<String> {
+        let id = self.open.clone()?;
+        self.diff = Some((id.clone(), DiffLoad::Loading));
+        Some(id)
+    }
+
+    /// The open job's diff view, while it is up.
+    pub fn diff(&self) -> Option<&DiffLoad> {
+        match &self.diff {
+            Some((id, load)) if self.open.as_deref() == Some(id.as_str()) => Some(load),
+            _ => None,
+        }
+    }
+
+    /// Applies a diff read. One for another room, job or a closed view is dropped, so its
+    /// receipt counts for nothing: nobody saw it.
+    pub fn set_diff(&mut self, room: &Path, id: &str, doc: Result<DiffDoc, String>) -> bool {
+        if self.room.as_deref() != Some(room)
+            || self.diff.as_ref().is_none_or(|(open, _)| open != id)
+        {
+            return false;
+        }
+        let load = match doc {
+            Ok(doc) => {
+                let shown = Shown {
+                    receipt: doc.receipt.clone(),
+                    status: self.status_of(id),
+                };
+                self.shown.insert(id.to_owned(), shown);
+                // What was picked names lines and changes of one commit only.
+                let marks = self.marks.entry(id.to_owned()).or_default();
+                if marks.commit != doc.commit || marks.units != doc.units.len() {
+                    *marks = Marks::of(&doc);
+                }
+                DiffLoad::Ready(Arc::new(doc))
+            }
+            Err(error) => DiffLoad::Failed(error),
+        };
+        self.diff = Some((id.to_owned(), load));
+        true
+    }
+
+    /// Back to the list. Returns whether the diff view was up.
+    pub fn close_diff(&mut self) -> bool {
+        self.diff.take().is_some()
+    }
+
+    /// The receipt of the diff of `id` that was on screen.
+    pub fn receipt(&self, id: &str) -> Option<&str> {
+        self.shown.get(id).map(|shown| shown.receipt.as_str())
+    }
+
+    /// What was picked on the diff of `id`.
+    pub fn marks(&self, id: &str) -> Option<&Marks> {
+        self.marks.get(id)
+    }
+
+    /// The diff on screen, once read, and what was picked on it.
+    pub fn marked_diff(&mut self) -> Option<(Arc<DiffDoc>, &mut Marks)> {
+        let id = self.open.as_deref()?;
+        let doc = match &self.diff {
+            Some((diff, DiffLoad::Ready(doc))) if diff == id => doc.clone(),
+            _ => return None,
+        };
+        Some((doc, self.marks.get_mut(id)?))
+    }
+
+    /// Forgets what was picked, after a decision used it.
+    pub fn clear_marks(&mut self, id: &str) {
+        self.marks.remove(id);
     }
 
     pub fn open(&self) -> Option<&str> {
@@ -439,6 +1386,9 @@ impl JobsTab {
     /// A click on a row: opens its panel, or closes it when it is already open. Returns the id
     /// to load when the panel needs a read.
     pub fn toggle(&mut self, id: &str) -> Option<String> {
+        self.diff = None;
+        self.note = LineInput::default();
+        self.expanded.clear();
         if self.open.as_deref() == Some(id) {
             self.open = None;
             return None;
@@ -453,6 +1403,22 @@ impl JobsTab {
 
     pub fn close(&mut self) {
         self.open = None;
+        self.diff = None;
+        self.note = LineInput::default();
+        self.expanded.clear();
+    }
+
+    pub fn expanded(&self, fold: Fold) -> bool {
+        self.expanded.contains(&fold)
+    }
+
+    /// A click on a collapsed part's heading.
+    pub fn toggle_fold(&mut self, fold: Fold) {
+        if self.expanded(fold) {
+            self.expanded.retain(|open| *open != fold);
+        } else {
+            self.expanded.push(fold);
+        }
     }
 
     /// The open job's id when its detail is missing or older than its row (a running job that
@@ -532,7 +1498,7 @@ impl JobsTab {
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
-    use roomia_core::adapter::Effort;
+    use roomia_core::{adapter::Effort, workspace::hunks::Span};
 
     use super::*;
 
@@ -575,6 +1541,7 @@ mod tests {
             file_wait: None,
             parents: Vec::new(),
             conversation: None,
+            prompt_parts: None,
         }
     }
 
@@ -584,7 +1551,83 @@ mod tests {
             reply: None,
             reply_cut: false,
             log: None,
+            report: Report::default(),
+            prompt_parts: None,
         }
+    }
+
+    #[test]
+    fn the_outcome_line_says_why_a_job_did_not_end_well() {
+        assert_eq!(outcome_line(Status::Done, None, false, None), "done");
+        assert_eq!(
+            outcome_line(Status::Done, Some(Stage::Landed), false, None),
+            "done · landed"
+        );
+        assert_eq!(
+            outcome_line(
+                Status::Failed,
+                None,
+                false,
+                Some("\n tests failed \nlong log")
+            ),
+            "failed: tests failed"
+        );
+        assert_eq!(
+            outcome_line(Status::Blocked, None, true, Some("conflict")),
+            "done"
+        );
+    }
+
+    #[test]
+    fn done_and_left_come_from_the_agents_own_report() {
+        let reply = "Intro\nDone: added the row.\nsecond line\n\n- **Done:** the test\n\
+                     Went wrong: no shell\nLeft: run the tests";
+        assert_eq!(
+            done_and_left(reply),
+            (
+                Some("added the row.\nsecond line\nthe test".into()),
+                Some("run the tests".into())
+            )
+        );
+        assert_eq!(
+            done_and_left("## Done\n- a\n## Other\nb"),
+            (Some("- a".into()), None)
+        );
+        assert_eq!(done_and_left("Doneness is high. é"), (None, None));
+    }
+
+    #[test]
+    fn cost_and_verdict_read_as_lines() {
+        assert_eq!(Cost::total([]), None);
+        let cost = Cost::total([(900, 1_000_000, 10), (400, 200_000, 2_000)]).unwrap();
+        assert_eq!(cost.line(), "Tokens: 1.3k in · 1.2M cached · 2.0k out");
+        let mut verdict = Verdict {
+            decision: Decision::SentBack,
+            reason: "add a test".into(),
+        };
+        assert_eq!(verdict_line(&verdict), "sent back: add a test");
+        verdict = Verdict {
+            decision: Decision::Approved,
+            reason: " ".into(),
+        };
+        assert_eq!(verdict_line(&verdict), "approved");
+    }
+
+    #[test]
+    fn folded_parts_start_closed_for_every_job() {
+        let mut tab = JobsTab::default();
+        tab.toggle("a1");
+        assert!(!tab.expanded(Fold::Task) && !tab.expanded(Fold::Quota));
+        tab.toggle_fold(Fold::Task);
+        assert!(tab.expanded(Fold::Task) && !tab.expanded(Fold::Quota));
+        tab.toggle_fold(Fold::Task);
+        assert!(!tab.expanded(Fold::Task));
+        tab.toggle_fold(Fold::Quota);
+        tab.toggle("a2");
+        assert!(!tab.expanded(Fold::Quota));
+        tab.toggle_fold(Fold::Quota);
+        tab.close();
+        assert!(!tab.expanded(Fold::Quota));
     }
 
     #[test]
@@ -602,6 +1645,23 @@ mod tests {
         ));
         assert_eq!(duration(done.seconds(now)), "42s");
         assert_eq!(title("  \n\n"), "Untitled job");
+    }
+
+    #[test]
+    fn gardener_jobs_are_told_by_their_reason_prefix() {
+        let record = |reason: String| {
+            serde_json::to_vec(&serde_json::json!({ "outside_plan_reason": reason })).unwrap()
+        };
+        for prefix in [
+            BATCH_REASON_PREFIX,
+            REVIEW_REASON_PREFIX,
+            PENDING_REVIEW_REASON_PREFIX,
+        ] {
+            assert!(is_gardener(&record(format!("{prefix}x"))), "{prefix}");
+        }
+        assert!(!is_gardener(&record("standalone: fix a typo".into())));
+        assert!(!is_gardener(b"{}"));
+        assert!(!is_gardener(b"not json"));
     }
 
     #[test]
@@ -809,6 +1869,186 @@ mod tests {
         assert!(tab.row_list().is_empty());
     }
 
+    fn filter_row(id: &str, status: Status, agent: &str, task: &str, tags: ReviewTags) -> JobRow {
+        let mut job = view(id, status, None);
+        job.agent = agent.into();
+        job.full_task = task.into();
+        let mut row = JobRow::from_view(&job);
+        row.review = Some(ReviewState {
+            tags,
+            auto: None,
+            no_diff: None,
+            asked_leader: false,
+            rejected_by: None,
+            next_step: None,
+            revertible: false,
+        });
+        row
+    }
+
+    fn filter_rows() -> Vec<JobRow> {
+        let leader = ReviewTags {
+            leader: true,
+            ..ReviewTags::default()
+        };
+        let both = ReviewTags {
+            user: true,
+            ..leader
+        };
+        let nobody = ReviewTags {
+            not_reviewed: true,
+            ..ReviewTags::default()
+        };
+        let model = ReviewTags {
+            auto_cleared: true,
+            ..nobody
+        };
+        vec![
+            filter_row("ab1", Status::Done, "codex", "Fix the panel", leader),
+            filter_row("cd2", Status::Done, "claude", "Draw the PANEL", both),
+            filter_row("ef3", Status::Failed, "codex", "Read the log", nobody),
+            filter_row("gh4", Status::Done, "codex", "Sort rows", model),
+            filter_row(
+                "ij5",
+                Status::Running,
+                "claude",
+                "Tidy up",
+                ReviewTags::default(),
+            ),
+        ]
+    }
+
+    fn shown(tab: &JobsTab) -> Vec<&str> {
+        (0..tab.visible_len())
+            .filter_map(|ix| tab.visible_row(ix))
+            .map(|row| row.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn each_filter_narrows_the_list_and_together_they_all_apply() {
+        let list = filter_rows();
+        let pass = |filters: JobFilters| -> Vec<&str> {
+            filters
+                .apply(&list)
+                .into_iter()
+                .map(|at| list[at].id.as_str())
+                .collect()
+        };
+        let none = JobFilters::default();
+        assert_eq!(pass(none.clone()), ["ab1", "cd2", "ef3", "gh4", "ij5"]);
+        let state = |status| JobFilters {
+            state: Some(status),
+            ..none.clone()
+        };
+        assert_eq!(pass(state(Status::Done)), ["ab1", "cd2", "gh4"]);
+        assert_eq!(pass(state(Status::Queued)), Vec::<&str>::new());
+        let agent = JobFilters {
+            agent: Some("claude".into()),
+            ..none.clone()
+        };
+        assert_eq!(pass(agent), ["cd2", "ij5"]);
+        let reviewer = |tag| JobFilters {
+            reviewer: Some(tag),
+            ..none.clone()
+        };
+        assert_eq!(pass(reviewer(TagKind::Leader)), ["ab1", "cd2"]);
+        assert_eq!(pass(reviewer(TagKind::User)), ["cd2"]);
+        assert_eq!(pass(reviewer(TagKind::NotReviewed)), ["ef3", "gh4"]);
+        assert_eq!(pass(reviewer(TagKind::AutoCleared)), ["gh4"]);
+        let text = |text: &str| JobFilters {
+            text: text.into(),
+            ..none.clone()
+        };
+        assert_eq!(pass(text("  panel ")), ["ab1", "cd2"]);
+        assert_eq!(pass(text("EF3")), ["ef3"]);
+        assert_eq!(pass(text("   ")).len(), 5);
+        let all = JobFilters {
+            state: Some(Status::Done),
+            agent: Some("codex".into()),
+            reviewer: Some(TagKind::Leader),
+            text: "fix".into(),
+        };
+        assert_eq!(pass(all.clone()), ["ab1"]);
+        let miss = JobFilters {
+            text: "draw".into(),
+            ..all
+        };
+        assert_eq!(pass(miss), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn filter_lists_offer_what_the_jobs_have_and_keep_the_picked_value() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(room, rows(filter_rows()));
+        let labels = |tab: &JobsTab, facet| -> Vec<String> {
+            tab.choices(facet).iter().map(Choice::label).collect()
+        };
+        assert_eq!(
+            labels(&tab, Facet::State),
+            ["all", "running", "done", "failed"]
+        );
+        assert_eq!(labels(&tab, Facet::Agent), ["all", "claude", "codex"]);
+        assert_eq!(
+            labels(&tab, Facet::Reviewer),
+            [
+                "all",
+                "leader reviewed",
+                "user reviewed",
+                "not reviewed",
+                "model checked, no person"
+            ]
+        );
+        assert_eq!(tab.chosen(Facet::State).label(), "all");
+
+        tab.choose(Choice::State(Some(Status::Running)));
+        assert_eq!(tab.chosen(Facet::State).label(), "running");
+        assert_eq!(shown(&tab), ["ij5"]);
+
+        // The job finished: the list is filtered again, and the picked state stays on offer.
+        let mut finished = filter_rows();
+        finished[4].status = Status::Done;
+        assert!(tab.set_rows(room, rows(finished)));
+        assert!(shown(&tab).is_empty());
+        assert_eq!(
+            labels(&tab, Facet::State),
+            ["all", "running", "done", "failed"]
+        );
+        tab.choose(Choice::State(None));
+        assert_eq!(tab.visible_len(), 5);
+        assert_eq!(labels(&tab, Facet::State), ["all", "done", "failed"]);
+    }
+
+    #[test]
+    fn typing_filters_the_list_and_escape_clears_the_text() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(room, rows(filter_rows()));
+        tab.toggle("ab1");
+        assert_eq!(tab.type_filter("l", Some("l")), (Outcome::Edited, true));
+        tab.type_filter("o", Some("o"));
+        tab.type_filter("g", Some("g"));
+        assert_eq!(shown(&tab), ["ef3"]);
+        // The open panel stays when its row is filtered out.
+        assert_eq!(tab.open(), Some("ab1"));
+        assert_eq!(tab.row_list().len(), 5);
+        assert_eq!(tab.type_filter("left", None), (Outcome::Edited, false));
+        assert_eq!(tab.type_filter("enter", None), (Outcome::Submit, false));
+        assert_eq!(shown(&tab), ["ef3"]);
+        assert_eq!(tab.type_filter("escape", None), (Outcome::Cancel, true));
+        assert_eq!(tab.filter_input().text(), "");
+        assert_eq!(tab.visible_len(), 5);
+
+        // Another room starts with no filters.
+        tab.choose(Choice::Agent(Some("claude".into())));
+        tab.show_room(Path::new("/b"));
+        assert_eq!(tab.chosen(Facet::Agent), Choice::Agent(None));
+        assert_eq!(tab.visible_len(), 0);
+    }
+
     #[test]
     fn the_panel_toggles_loads_once_and_reloads_a_finished_job() {
         let room = Path::new("/room");
@@ -849,6 +2089,164 @@ mod tests {
         tab.show_room(Path::new("/b"));
         assert!(tab.rows().is_none());
         assert!(tab.detail("a1").is_none());
+    }
+
+    #[test]
+    fn prompt_parts_map_to_labels_and_lines() {
+        for (name, label) in [
+            ("task", "Task"),
+            ("brief_goal", "Goal"),
+            ("brief_decided", "Decided"),
+            ("brief_limits", "Limits"),
+            ("brief_where", "Where"),
+            ("brief_done", "Done when"),
+            ("call_options", "Call options"),
+            ("worktree", "Worktree"),
+            ("saved_work", "Saved work"),
+            ("pending_work", "Pending work"),
+            ("previous_session", "Previous session"),
+            ("interruption", "Interruption"),
+            ("vault_pointers", "Vault pointers"),
+            ("vault_draft", "Vault draft"),
+            ("stored_facts", "Stored facts"),
+            ("automatic_gate", "Automatic gate"),
+            ("report", "Report"),
+            ("capabilities", "Capabilities"),
+        ] {
+            assert_eq!(prompt_part_label(name), label, "{name}");
+        }
+        assert_eq!(prompt_part_label("something_new"), "something_new");
+        let part = PromptPart {
+            name: "brief_goal".into(),
+            author: "caller".into(),
+            bytes: 120,
+        };
+        assert_eq!(prompt_part_line(&part), "Goal · caller · 120 B");
+        assert_eq!(
+            prompt_part_line(&PromptPart {
+                name: "task".into(),
+                author: "job".into(),
+                bytes: 5 * 1024,
+            }),
+            "Task · job · 5.0 KiB"
+        );
+    }
+
+    #[test]
+    fn a_receipt_counts_only_for_a_diff_on_screen_and_until_the_job_moves_on() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        let waiting = JobRow::from_view(&view("a1", Status::Review, None));
+        tab.set_rows(room, rows(vec![waiting.clone()]));
+        tab.toggle("a1");
+        let doc = || {
+            Ok(DiffDoc::new(
+                "c1".into(),
+                "r1".into(),
+                "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-\told\n+new\n".into(),
+            ))
+        };
+
+        // A read that ends after the view closed gives nothing.
+        assert_eq!(tab.open_diff().as_deref(), Some("a1"));
+        assert!(tab.close_diff());
+        assert!(!tab.set_diff(room, "a1", doc()));
+        assert_eq!(tab.receipt("a1"), None);
+
+        tab.open_diff();
+        assert!(tab.set_diff(room, "a1", doc()));
+        assert_eq!(tab.receipt("a1"), Some("r1"));
+        let Some(DiffLoad::Ready(diff)) = tab.diff() else {
+            panic!("no diff");
+        };
+        let kinds: Vec<_> = (0..diff.len())
+            .filter_map(|ix| diff.line(ix))
+            .map(|(_, kind)| kind)
+            .collect();
+        use LineKind::{Added, File, Hunk, Removed};
+        assert_eq!(kinds, [File, File, File, Hunk, Removed, Added]);
+        assert_eq!(diff.line(4).unwrap().0, "-    old");
+
+        let running = JobRow {
+            status: Status::Running,
+            ..waiting
+        };
+        tab.set_rows(room, rows(vec![running]));
+        assert_eq!(tab.receipt("a1"), None);
+    }
+
+    #[test]
+    fn dropped_changes_and_line_notes_stay_with_the_commit_they_were_picked_on() {
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        tab.set_rows(
+            room,
+            rows(vec![JobRow::from_view(&view("a1", Status::Review, None))]),
+        );
+        tab.toggle("a1");
+        let unit = |id, start, end| Unit {
+            id,
+            header: Some("@@".into()),
+            whole: None,
+            spans: vec![Span {
+                path: "x".into(),
+                start,
+                end,
+            }],
+        };
+        let doc = |commit: &str| {
+            let text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n\
+                        @@ -9 +9 @@\n-nine\n+9\n";
+            Ok(DiffDoc::new(commit.into(), "r1".into(), text.into())
+                .with_units(vec![unit(1, 3, 6), unit(2, 6, 9)]))
+        };
+        tab.open_diff();
+        assert!(tab.set_diff(room, "a1", doc("c1")));
+
+        let (diff, marks) = tab.marked_diff().unwrap();
+        assert_eq!(diff.unit_from(6).map(|unit| unit.id), Some(2));
+        assert_eq!(diff.unit_from(4), None);
+        // A header line takes no note.
+        assert!(!marks.edit(&diff, 3));
+        assert!(marks.edit(&diff, 5));
+        assert_eq!(marks.editing(), Some((5, "x:1".into())));
+        marks.input = LineInput::new(" keep the old name ");
+        // Moving to another line keeps what was typed.
+        assert!(marks.edit(&diff, 7));
+        assert!(marks.has_note(5));
+        // The line being typed counts as it reads now.
+        marks.input = LineInput::new("why?");
+        assert_eq!(marks.notes().len(), 2);
+        marks.cancel_note();
+        assert_eq!(marks.notes().len(), 1);
+        assert_eq!(marks.notes()[0].text, "keep the old name");
+        marks.toggle_drop(2);
+        assert_eq!(marks.dropped(), [2]);
+        assert!(!marks.drops_everything());
+        marks.toggle_drop(1);
+        assert!(marks.drops_everything());
+        marks.toggle_drop(1);
+
+        // The same commit shown again keeps them.
+        assert!(tab.close_diff());
+        tab.open_diff();
+        assert!(tab.set_diff(room, "a1", doc("c1")));
+        assert_eq!(tab.marks("a1").unwrap().dropped(), [2]);
+        assert_eq!(tab.marks("a1").unwrap().notes().len(), 1);
+        // An emptied note goes away.
+        let (diff, marks) = tab.marked_diff().unwrap();
+        assert!(marks.edit(&diff, 5));
+        marks.input = LineInput::default();
+        marks.save_note();
+        assert!(marks.notes().is_empty());
+
+        // Another commit starts clean: its lines and changes are others.
+        assert!(tab.set_diff(room, "a1", doc("c2")));
+        assert_eq!(tab.marks("a1").unwrap().dropped(), Vec::<usize>::new());
+        tab.clear_marks("a1");
+        assert!(tab.marks("a1").is_none());
     }
 
     #[test]

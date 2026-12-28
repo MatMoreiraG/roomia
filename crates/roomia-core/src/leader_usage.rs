@@ -5,6 +5,7 @@
 //! `$XDG_CACHE_HOME/roomia/leader-usage.jsonl`. Prompt text, transcript file paths and credentials
 //! are never stored.
 
+use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use roomia_platform::fs::FileLock as _;
 use std::{
     collections::HashSet,
@@ -38,6 +39,38 @@ impl TokenTotals {
             && self.cache_creation_input_tokens == 0
             && self.output_tokens == 0
     }
+
+    fn saturating_add(self, other: Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            cache_read_input_tokens: self
+                .cache_read_input_tokens
+                .saturating_add(other.cache_read_input_tokens),
+            cache_creation_input_tokens: self
+                .cache_creation_input_tokens
+                .saturating_add(other.cache_creation_input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+        }
+    }
+
+    /// `12k in · 340k cached · 8k out`. "In" is what was not read from the cache, so it
+    /// includes cache writes.
+    pub fn summary(&self) -> String {
+        use crate::cost_summary::tokens;
+        roomia_i18n::t(
+            "center.leader_tokens",
+            "{input} in · {cached} cached · {output} out",
+        )
+        .replace(
+            "{input}",
+            &tokens(
+                self.input_tokens
+                    .saturating_add(self.cache_creation_input_tokens),
+            ),
+        )
+        .replace("{cached}", &tokens(self.cache_read_input_tokens))
+        .replace("{output}", &tokens(self.output_tokens))
+    }
 }
 
 /// One session's latest recorded token totals in `leader-usage.jsonl`.
@@ -46,6 +79,10 @@ pub struct Entry {
     pub session_id: String,
     pub adapter: String,
     pub account_key: String,
+    /// [`room_key`] of the room the session was last seen in. Absent outside a room and in
+    /// entries written before rooms were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_key: Option<String>,
     #[serde(flatten)]
     pub tokens: TokenTotals,
     pub updated_at: i64,
@@ -136,6 +173,172 @@ pub fn path(home: &Path) -> PathBuf {
     crate::quota::cache_dir(home).join("leader-usage.jsonl")
 }
 
+/// Stable, path-free key for a room folder.
+pub fn room_key(room: &Path) -> String {
+    account_key(Some(room))
+}
+
+/// Observed percentage points of the current windows since the session's first reading.
+/// The provider reports account usage, so other work between readings can affect the delta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct SessionShare {
+    pub five_hour: Option<f32>,
+    pub weekly: Option<f32>,
+}
+
+impl SessionShare {
+    pub fn summary(self) -> String {
+        use roomia_i18n::t;
+        let percent = |value: Option<f32>| match value {
+            Some(value) => format!("{value:.1}%"),
+            None => t("leader_usage.unknown", "unknown").to_owned(),
+        };
+        t("leader_usage.windows", "5 h {five_hour} · weekly {weekly}")
+            .replace("{five_hour}", &percent(self.five_hour))
+            .replace("{weekly}", &percent(self.weekly))
+    }
+}
+
+fn session_share(
+    samples: &[crate::burn::Sample],
+    session_id: &str,
+    now: DateTime<Utc>,
+) -> SessionShare {
+    let session = crate::state::digest(session_id.as_bytes());
+    let points = |window: &str| {
+        let mut readings = samples
+            .iter()
+            .filter(|sample| sample.window == window)
+            .rev();
+        let last = readings.next()?;
+        let reset = last.resets_at?;
+        if reset <= now || last.at > now || session_id.is_empty() {
+            return None;
+        }
+        let mut first = last;
+        loop {
+            let leader = first.leader.as_ref()?;
+            if leader.session != session || !(0.0..=100.0).contains(&first.used) {
+                return None;
+            }
+            if !leader.activity {
+                break;
+            }
+            // A trimmed history cannot establish where this session began.
+            let previous = readings.next()?;
+            if previous.resets_at? != reset {
+                break;
+            }
+            if previous.at >= first.at || previous.used > first.used {
+                return None;
+            }
+            first = previous;
+        }
+        (first.at < last.at).then_some(last.used - first.used)
+    };
+    SessionShare {
+        five_hour: points("5 h"),
+        weekly: points("Weekly"),
+    }
+}
+
+/// The leader tokens of one room. Each total covers whole sessions: `today` (since 00:00 UTC) and
+/// `week` count every token of the sessions last recorded in that window. Sessions recorded after
+/// `now` are left out.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct RoomUsage {
+    /// The most recently recorded session.
+    pub session: TokenTotals,
+    pub session_share: SessionShare,
+    pub session_updated_at: i64,
+    pub today: TokenTotals,
+    pub week: TokenTotals,
+}
+
+impl RoomUsage {
+    pub fn session_summary(self) -> String {
+        roomia_i18n::t(
+            "leader_usage.session",
+            "Leader session {tokens} · observed quota use {windows}",
+        )
+        .replace("{tokens}", &self.session.summary())
+        .replace("{windows}", &self.session_share.summary())
+    }
+}
+
+/// `None` when no session was recorded for the room up to `now`.
+pub fn room_usage(entries: &[Entry], room_key: &str, now: DateTime<Utc>) -> Option<RoomUsage> {
+    let room = entries
+        .iter()
+        .filter(|entry| entry.room_key.as_deref() == Some(room_key));
+    totals(room, now).map(|(usage, _)| usage)
+}
+
+fn totals<'a>(
+    room: impl Iterator<Item = &'a Entry> + Clone,
+    now: DateTime<Utc>,
+) -> Option<(RoomUsage, &'a Entry)> {
+    let room = room.filter(|entry| entry.updated_at <= now.timestamp());
+    let latest = room.clone().max_by_key(|entry| entry.updated_at)?;
+    let today = now.date_naive().and_time(NaiveTime::MIN).and_utc();
+    let since = |start: DateTime<Utc>| {
+        room.clone()
+            .filter(|entry| entry.updated_at >= start.timestamp())
+            .fold(TokenTotals::default(), |sum, entry| {
+                sum.saturating_add(entry.tokens)
+            })
+    };
+    let usage = RoomUsage {
+        session: latest.tokens,
+        session_share: SessionShare::default(),
+        session_updated_at: latest.updated_at,
+        today: since(today),
+        week: since(now - TimeDelta::days(7)),
+    };
+    Some((usage, latest))
+}
+
+/// The room's totals, narrowed to one Claude account when `account` is given.
+fn account_totals<'a>(
+    entries: &'a [Entry],
+    room_key: &str,
+    account: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<(RoomUsage, &'a Entry)> {
+    let matching = entries.iter().filter(|entry| {
+        entry.room_key.as_deref() == Some(room_key)
+            && account.is_none_or(|id| entry.adapter == "claude" && entry.account_key == id)
+    });
+    totals(matching, now)
+}
+
+/// Match the latest room session to its own account's history. An estimate already
+/// has the selected account's readings, so it can pass them along with its key.
+pub fn for_room(
+    home: &Path,
+    room: &Path,
+    now: DateTime<Utc>,
+    account: Option<(&str, &[crate::burn::Sample])>,
+) -> Option<RoomUsage> {
+    let file = path(home);
+    if !file.is_absolute() {
+        return None;
+    }
+    let entries = load(&file);
+    let key = room_key(room);
+    let (mut usage, latest) = account_totals(&entries, &key, account.map(|(id, _)| id), now)?;
+    let id = &latest.account_key;
+    if let Some((_, samples)) = account {
+        usage.session_share = session_share(samples, &latest.session_id, now);
+    } else if latest.adapter == "claude"
+        && (id == "default" || (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())))
+    {
+        let history = crate::burn::path_for_key(home, "claude", id);
+        usage.session_share = session_share(&crate::burn::load(&history), &latest.session_id, now);
+    }
+    Some(usage)
+}
+
 pub fn load(path: &Path) -> Vec<Entry> {
     fs::read_to_string(path)
         .unwrap_or_default()
@@ -172,7 +375,14 @@ pub fn record(path: &Path, entry: &Entry) -> anyhow::Result<bool> {
         if is_throttled(&entries[pos], entry.updated_at) {
             return Ok(false);
         }
-        entries[pos] = entry.clone();
+        let room_key = entry
+            .room_key
+            .clone()
+            .or_else(|| entries[pos].room_key.take());
+        entries[pos] = Entry {
+            room_key,
+            ..entry.clone()
+        };
         let mut kept_one = false;
         entries.retain(|existing| {
             if existing.session_id != entry.session_id {
@@ -223,6 +433,7 @@ pub fn record_transcript(
     session_id: &str,
     adapter: &str,
     account_key: &str,
+    room_key: Option<&str>,
     now_unix: i64,
 ) -> anyhow::Result<bool> {
     if session_id.is_empty() {
@@ -244,6 +455,7 @@ pub fn record_transcript(
             session_id: session_id.to_owned(),
             adapter: adapter.to_owned(),
             account_key: account_key.to_owned(),
+            room_key: room_key.map(str::to_owned),
             tokens,
             updated_at: now_unix,
         },
@@ -368,6 +580,7 @@ mod tests {
             session_id: "sess-1".into(),
             adapter: "claude".into(),
             account_key: "default".into(),
+            room_key: None,
             tokens: TokenTotals {
                 input_tokens: 10,
                 cache_read_input_tokens: 20,
@@ -419,6 +632,125 @@ mod tests {
     }
 
     #[test]
+    fn session_share_needs_two_matching_readings_in_a_live_period() {
+        use crate::burn::{LeaderReading, Sample};
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let sample = |minutes, used, window: &str| Sample {
+            at: now - TimeDelta::minutes(minutes),
+            window: window.into(),
+            used,
+            resets_at: Some(now + TimeDelta::hours(1)),
+            captured: None,
+            leader: Some(LeaderReading {
+                session: crate::state::digest(b"one"),
+                activity: minutes != 20,
+            }),
+        };
+        let mut samples = [
+            sample(20, 12.0, "5 h"),
+            sample(10, 15.0, "5 h"),
+            sample(5, 17.0, "5 h"),
+            sample(5, 60.0, "Weekly"),
+        ];
+        let share = session_share(&samples, "one", now);
+        assert_eq!(share.five_hour, Some(5.0));
+        assert_eq!(share.weekly, None);
+        assert_eq!(session_share(&samples[1..], "one", now).five_hour, None);
+        assert_eq!(session_share(&samples, "two", now), SessionShare::default());
+        assert_eq!(
+            session_share(&samples, "one", now + TimeDelta::hours(1)),
+            SessionShare::default()
+        );
+        samples[2].resets_at = Some(now + TimeDelta::hours(4));
+        assert_eq!(session_share(&samples, "one", now).five_hour, None);
+        samples[2].resets_at = samples[1].resets_at;
+        samples[1].leader = None;
+        assert_eq!(session_share(&samples, "one", now).five_hour, None);
+    }
+
+    #[test]
+    fn room_usage_counts_only_the_rooms_sessions_by_window() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        let entry = |session: &str, room: Option<&str>, input, age: TimeDelta| Entry {
+            session_id: session.into(),
+            adapter: "claude".into(),
+            account_key: "default".into(),
+            room_key: room.map(Into::into),
+            tokens: TokenTotals {
+                input_tokens: input,
+                ..TokenTotals::default()
+            },
+            updated_at: (now - age).timestamp(),
+        };
+        let entries = [
+            entry("latest", Some("a"), 1, TimeDelta::zero()),
+            entry("this week", Some("a"), 2, TimeDelta::days(2)),
+            entry("older", Some("a"), 4, TimeDelta::days(8)),
+            entry("other room", Some("b"), 8, TimeDelta::zero()),
+            entry("no room", None, 16, TimeDelta::zero()),
+        ];
+        let usage = room_usage(&entries, "a", now).map(|usage| {
+            (
+                usage.session.input_tokens,
+                usage.today.input_tokens,
+                usage.week.input_tokens,
+            )
+        });
+        assert_eq!(usage, Some((1, 1, 3)));
+        assert_eq!(room_usage(&entries, "c", now), None);
+    }
+
+    fn room_entry(session: &str, input: u64, updated_at: i64) -> Entry {
+        Entry {
+            session_id: session.into(),
+            adapter: "claude".into(),
+            account_key: "default".into(),
+            room_key: Some("a".into()),
+            tokens: TokenTotals {
+                input_tokens: input,
+                ..TokenTotals::default()
+            },
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn future_sessions_are_neither_latest_nor_counted() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        let entries = [
+            room_entry("next second", 1, now.timestamp() + 1),
+            room_entry("current", 2, now.timestamp()),
+            room_entry("earlier", 4, (now - TimeDelta::days(2)).timestamp()),
+            room_entry("next week", 8, (now + TimeDelta::days(7)).timestamp()),
+        ];
+        for account in [None, Some("default")] {
+            let found = account_totals(&entries, "a", account, now).map(|(usage, latest)| {
+                (
+                    latest.session_id.as_str(),
+                    usage.session.input_tokens,
+                    usage.session_updated_at,
+                    usage.today.input_tokens,
+                    usage.week.input_tokens,
+                )
+            });
+            assert_eq!(found, Some(("current", 2, now.timestamp(), 2, 6)));
+        }
+    }
+
+    #[test]
+    fn a_room_with_only_future_sessions_has_no_usage() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        let entries = [
+            room_entry("next second", 1, now.timestamp() + 1),
+            room_entry("next week", 2, (now + TimeDelta::days(7)).timestamp()),
+        ];
+        for account in [None, Some("default")] {
+            assert!(account_totals(&entries, "a", account, now).is_none());
+        }
+        assert_eq!(room_usage(&entries, "a", now), None);
+    }
+
+    #[test]
     fn record_transcript_reads_file_and_skips_when_throttled() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let usage_file = dir.path().join("leader-usage.jsonl");
@@ -445,6 +777,7 @@ mod tests {
             "sess-a",
             "claude",
             "default",
+            None,
             1_800_000_000
         )?);
         // Throttled: even if the transcript path is gone, it returns Ok(false) without reading.
@@ -455,6 +788,7 @@ mod tests {
             "sess-a",
             "claude",
             "default",
+            None,
             1_800_000_045
         )?);
         let entries = load(&usage_file);

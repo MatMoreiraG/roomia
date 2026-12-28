@@ -13,7 +13,8 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 ## How the parts fit together
 
 - `call` is the orchestrator. It loads a `CallContext` once (room policy, roles policy,
-  jobs, check-gate state, whether the runner is `detached`), then runs the steps below.
+  jobs, the task's request to run tests when `[check]` is on, whether the runner is `detached`),
+  then runs the steps below.
 - `choose_agents` picks the candidates: the session of a continued job (`Continue::Job`),
   the ranked list from `route_task` for `auto`, or the single named instance.
 - `plan_attempts` builds one `Attempt` per qualifying agent — a resolved adapter `Config`
@@ -58,7 +59,9 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
   quota check.
 - `DryRun`, `ShellNote` — the preview path and the expected-shell downgrade record.
 - Approval helpers `approve_at_ask`, `approve_role`, `approve_call_default` file a
-  `call_approval` request and wait up to `call_approval::WAIT`.
+  `call_approval` request and wait up to `call_approval::WAIT`. A standing
+  `approvals.accounts` policy decides first. From the leader's MCP connection,
+  `Options::approval_prompt` also asks inline. No answer refuses.
 - Merge helpers after the job: `retry_merge`, `salvage`, `close_merge`, `approve_review`,
   `send_back_review`, plus `worktrees` / `remove_worktree`. The two review helpers wait in the
   foreground for the CLI; the MCP tools hand the work to a detached runner instead.
@@ -80,12 +83,12 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
   front; a locked role never generates an approval request.
 - A model the account's plan cannot use (`refuse_model_above_plan`) — refused before a
   chair or worktree is taken.
-- A prompt that asks to run tests while the check gate is on and the role is Operator or
+- A prompt that asks to run tests while `[check]` is on and the role is Operator or
   Contributor — the merge queue runs tests itself; the task must not ask the agent to.
 - Primary agent at a quota cap or limit (`check_primary_quota`) — explicit calls are
   refused; auto routing skips refused candidates.
 - Quota ask level or role above ceiling on an unattended call (`interactive` false) —
-  approval only exists while a leader's call waits in the app; nothing substitutes another
+  approval only exists while a leader's call waits; nothing substitutes another
   agent or role.
 - `Local` agent unavailable now (battery, lid, heat) — refused before a job record exists
   so it never shows as a failed job.

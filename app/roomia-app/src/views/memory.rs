@@ -1,6 +1,6 @@
 //! The room vault's notes, backlinks, search, graph and plain user-note editor.
 
-use std::{ops::Range, path::Path, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc, time::Instant};
 
 type RunOutcome = Arc<std::sync::Mutex<Option<Result<(usize, usize), String>>>>;
 
@@ -10,8 +10,10 @@ use gpui::{
     StyledText, Window, deferred, div, prelude::*, px, uniform_list,
 };
 use roomia_core::vault::{
+    affects::Look,
     note::Value,
     obsidian::{self, ObsidianVault},
+    schema::Kind,
     stale::Staleness,
 };
 
@@ -24,11 +26,12 @@ use crate::state::line_input::{edit_chars, typed};
 use crate::{
     state::dropdown::TopCard,
     state::memory::{
-        self, BodyRequest, BodyView, MemoryNote, MemoryView, NoteRefresh, NoteReview, OutcomeTone,
-        VaultResultKind, is_proposed, is_unverified, note_title, outcome_tone, resolve_link,
-        thousands,
+        self, AffectsRequest, AffectsView, BodyRequest, BodyView, MemoryNote, MemoryView,
+        NoteRefresh, NoteReview, OutcomeTone, VaultResultKind, is_proposed, is_unverified,
+        note_title, outcome_tone, thousands,
     },
     state::memory_index::Backlinks,
+    state::memory_read,
     state::note_blocks::{Block, Span},
     state::note_body::{self, SearchJob},
     theme::Color,
@@ -37,10 +40,10 @@ use crate::{
 /// Width of the "Refresh notes with AI" card.
 const NOTE_REFRESH_CARD_WIDTH: f32 = 340.;
 /// How often a running refresh reads the garden log for its progress.
-const NOTE_REFRESH_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const NOTE_REFRESH_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// User-facing strings for the Memory view, routed through `roomia_i18n::t`.
-mod words {
+pub(super) mod words {
     use roomia_i18n::t;
 
     pub fn title() -> &'static str {
@@ -54,6 +57,9 @@ mod words {
     }
     pub fn view_graph() -> &'static str {
         t("memory.view_graph", "Graph")
+    }
+    pub fn view_wiki() -> &'static str {
+        t("memory.view_wiki", "Wiki")
     }
     pub fn list() -> &'static str {
         t("memory.list", "List")
@@ -168,6 +174,24 @@ mod words {
         )
         .replace("{section}", section)
         .replace("{count}", count)
+    }
+    pub fn anchor_lost() -> &'static str {
+        t(
+            "memory.stale_anchor_lost",
+            "anchor lost: the code it points to is gone",
+        )
+    }
+    pub fn staleness_unknown() -> &'static str {
+        t(
+            "memory.stale_unknown",
+            "unknown: nothing to compare its code with",
+        )
+    }
+    pub fn not_tied_to_code() -> &'static str {
+        t(
+            "memory.not_tied_to_code",
+            "not tied to code, nothing checks it",
+        )
     }
     pub fn rebuild_local() -> &'static str {
         t(
@@ -325,6 +349,116 @@ mod words {
     pub fn linked_from() -> &'static str {
         t("memory.linked_from", "Linked from")
     }
+    pub fn affects_title() -> &'static str {
+        t("memory.affects_title", "What this affects")
+    }
+    pub fn affects_title_of(file: &str) -> String {
+        t("memory.affects_title_of", "What this affects: {file}").replace("{file}", file)
+    }
+    pub fn affects_reading() -> &'static str {
+        t("memory.affects_reading", "Reading the project…")
+    }
+    pub fn affects_failed(error: &str) -> String {
+        t("memory.affects_failed", "Could not be read: {error}").replace("{error}", error)
+    }
+    pub fn affects_untied() -> &'static str {
+        t(
+            "memory.affects_untied",
+            "Not tied to code, nothing checks it",
+        )
+    }
+    pub fn affects_little(lines: Option<usize>) -> String {
+        match lines {
+            Some(1) => t("memory.affects_little_line", "Changed a little: 1 line").to_owned(),
+            Some(count) => t(
+                "memory.affects_little_lines",
+                "Changed a little: {count} lines",
+            )
+            .replace("{count}", &count.to_string()),
+            None => t("memory.affects_little", "Changed a little").to_owned(),
+        }
+    }
+    pub fn affects_needs_look(reason: &str) -> String {
+        t("memory.affects_needs_look", "Needs a look: {reason}").replace("{reason}", reason)
+    }
+    pub fn affects_changed(path: &str, lines: Option<usize>) -> String {
+        match lines {
+            Some(1) => t("memory.affects_changed_line", "1 line of {path} changed").to_owned(),
+            Some(count) => t(
+                "memory.affects_changed_lines",
+                "{count} lines of {path} changed",
+            )
+            .replace("{count}", &count.to_string()),
+            None => t("memory.affects_changed", "{path} changed").to_owned(),
+        }
+        .replace("{path}", path)
+    }
+    pub fn affects_gone(path: &str) -> String {
+        t("memory.affects_gone", "{path} is gone").replace("{path}", path)
+    }
+    pub fn affects_unknown(path: &str) -> String {
+        t(
+            "memory.affects_unknown",
+            "nothing to compare {path} with, so changes are not seen",
+        )
+        .replace("{path}", path)
+    }
+    pub fn affects_used_by() -> &'static str {
+        t(
+            "memory.affects_used_by",
+            "Used by (imports only; other kinds of use are not seen)",
+        )
+    }
+    pub fn affects_further(count: usize) -> String {
+        match count {
+            1 => t("memory.affects_further_one", "and 1 more file uses those").to_owned(),
+            _ => t("memory.affects_further", "and {count} more files use those")
+                .replace("{count}", &count.to_string()),
+        }
+    }
+    pub fn affects_tests() -> &'static str {
+        t(
+            "memory.affects_tests",
+            "Tests that use it (not a coverage measure)",
+        )
+    }
+    pub fn affects_inside() -> &'static str {
+        t("memory.affects_inside", "Inside this file")
+    }
+    pub fn affects_command(command: &str) -> String {
+        t(
+            "memory.affects_command",
+            "A job that changes this file is tested with: {command}",
+        )
+        .replace("{command}", command)
+    }
+    pub fn affects_no_command() -> &'static str {
+        t(
+            "memory.affects_no_command",
+            "Test command for a job that changes this file: none found",
+        )
+    }
+    pub fn affects_untrusted() -> &'static str {
+        t(
+            "memory.affects_untrusted",
+            "The workspace is not trusted, so jobs land without running it",
+        )
+    }
+    pub fn affects_decisions() -> &'static str {
+        t("memory.affects_decisions", "Decisions, rules and problems")
+    }
+    pub fn affects_tied() -> &'static str {
+        t("memory.affects_tied", "Tied to or linking to this file")
+    }
+    pub fn affects_room_rules() -> &'static str {
+        t("memory.affects_room_rules", "Room rules (apply everywhere)")
+    }
+    pub fn affects_none(what: &str) -> String {
+        t("memory.affects_none", "{what}: none found").replace("{what}", what)
+    }
+    pub fn affects_none_found() -> &'static str {
+        t("memory.affects_none_found", "none found")
+    }
     pub fn saving() -> &'static str {
         t("memory.saving", "Saving…")
     }
@@ -389,6 +523,16 @@ impl RoomiaApp {
                     .text_size(px(s.text_title))
                     .child(words::title()),
             )
+            // Right after the title, which takes the free space, so no other button moves.
+            .child(
+                button(
+                    &theme,
+                    "memory-view-wiki",
+                    words::view_wiki(),
+                    view == MemoryView::Wiki,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_wiki_parts(cx))),
+            )
             .child(
                 button(
                     &theme,
@@ -452,6 +596,8 @@ impl RoomiaApp {
         let tree_view = list_open.then(|| self.memory_tree_view(cx));
         let center = if let Some(graph_view) = graph_view {
             graph_view
+        } else if view == MemoryView::Wiki {
+            self.wiki_parts_view(cx)
         } else if editor_open {
             self.memory_editor_view(cx)
         } else if view == MemoryView::Bulletin {
@@ -2051,7 +2197,14 @@ impl RoomiaApp {
                     } else {
                         entry.outcome.clone()
                     };
-                    let summary_el = linked_inline(&entry.summary, entry.index, notes, &theme, cx);
+                    let summary_el = linked_inline(
+                        &entry.summary,
+                        entry.index,
+                        self.memory.note_links(),
+                        notes,
+                        &theme,
+                        cx,
+                    );
                     div()
                         .id(ElementId::NamedInteger(
                             "memory-bulletin-row".into(),
@@ -2169,7 +2322,7 @@ impl RoomiaApp {
         let can_back = self.memory.can_go_back();
         let backlinks = links.to(&selected.path);
         let status = selected.note.status();
-        let show_outdated = selected.state == Staleness::MaybeOutdated;
+        let mark = staleness_mark(selected.state, !loaded.note.paths().is_empty());
         let show_unverified = is_unverified(selected);
         let mut actions = div()
             .flex()
@@ -2272,40 +2425,43 @@ impl RoomiaApp {
                             .child(note_title(selected)),
                     ),
             )
-            .when(status.is_some() || show_outdated || show_unverified, |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(s.small))
-                        .when_some(status, |row, status| {
-                            let (text, background) = if is_proposed(selected) {
-                                (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
-                            } else {
-                                (c.muted, c.raised)
-                            };
-                            row.child(pill(&theme, status.to_owned(), text, background))
-                        })
-                        .when(show_outdated, |row| {
-                            let color = staleness_color(selected.state, &theme);
-                            row.child(pill(
-                                &theme,
-                                selected.state.label(),
-                                color,
-                                color.alpha(theme.opacity.pill_soft),
-                            ))
-                        })
-                        .when(show_unverified, |el| {
-                            el.child(pill(
-                                &theme,
-                                words::unverified(),
-                                c.warn,
-                                c.warn.alpha(theme.opacity.pill_soft),
-                            ))
-                        }),
-                )
-            })
+            .when(
+                status.is_some() || mark.is_some() || show_unverified,
+                |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(s.small))
+                            .when_some(status, |row, status| {
+                                let (text, background) = if is_proposed(selected) {
+                                    (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
+                                } else {
+                                    (c.muted, c.raised)
+                                };
+                                row.child(pill(&theme, status.to_owned(), text, background))
+                            })
+                            .when_some(mark, |row, mark| {
+                                let color = mark.color(&theme);
+                                row.child(pill(
+                                    &theme,
+                                    mark.text(),
+                                    color,
+                                    color.alpha(theme.opacity.pill_soft),
+                                ))
+                            })
+                            .when(show_unverified, |el| {
+                                el.child(pill(
+                                    &theme,
+                                    words::unverified(),
+                                    c.warn,
+                                    c.warn.alpha(theme.opacity.pill_soft),
+                                ))
+                            }),
+                    )
+                },
+            )
             .child(actions)
             .child(
                 div()
@@ -2317,6 +2473,9 @@ impl RoomiaApp {
                     .child(note_metadata(selected)),
             )
             .child(body)
+            .when_some(self.memory_affects_section(selected, cx), |el, section| {
+                el.child(section)
+            })
             .child(
                 div()
                     .flex_none()
@@ -2346,6 +2505,180 @@ impl RoomiaApp {
             .flex_col()
             .child(body_el)
             .into_any_element()
+    }
+
+    /// "What this affects", above "Linked from" on a file note: who uses the file, its tests,
+    /// and the decisions, rules and problems about it. `None` for any other note.
+    fn memory_affects_section(
+        &self,
+        selected: &MemoryNote,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if selected.note.kind() != Some(Kind::File) {
+            return None;
+        }
+        if let Some(request) = self.memory.request_affects(&selected.path, Instant::now()) {
+            Self::load_affects(request, cx);
+        }
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let line = |text: String, color: Color| {
+            div()
+                .flex_none()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(hsla(color))
+                .child(text)
+                .into_any_element()
+        };
+        let heading = |text: String| {
+            div()
+                .flex_none()
+                .min_w_0()
+                .whitespace_normal()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(c.muted))
+                .child(text)
+                .into_any_element()
+        };
+        let section = div()
+            .flex_none()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .pt(px(s.pad_small))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(s.text_small));
+        let found = match self.memory.affects_view(&selected.path) {
+            AffectsView::Nothing => return None,
+            AffectsView::Ready(found) => found,
+            AffectsView::Reading => {
+                return Some(
+                    section
+                        .child(heading(words::affects_title().to_owned()))
+                        .child(line(words::affects_reading().to_owned(), c.faint))
+                        .into_any_element(),
+                );
+            }
+            AffectsView::Failed(error) => {
+                return Some(
+                    section
+                        .child(heading(words::affects_title().to_owned()))
+                        .child(line(words::affects_failed(&error), c.bad))
+                        .into_any_element(),
+                );
+            }
+        };
+
+        let mut rows = vec![heading(words::affects_title_of(&found.file))];
+        let look = match &found.look {
+            Look::Fresh => None,
+            Look::Untied => Some((words::affects_untied().to_owned(), c.faint)),
+            Look::Little { lines } => Some((words::affects_little(*lines), c.muted)),
+            Look::Changed { path, lines } => Some((
+                words::affects_needs_look(&words::affects_changed(path, *lines)),
+                c.warn,
+            )),
+            Look::Gone { path } => {
+                Some((words::affects_needs_look(&words::affects_gone(path)), c.bad))
+            }
+            Look::Unknown { path } => Some((
+                words::affects_needs_look(&words::affects_unknown(path)),
+                c.warn,
+            )),
+        };
+        if let Some((text, color)) = look {
+            rows.push(line(text, color));
+        }
+
+        rows.push(heading(words::affects_used_by().to_owned()));
+        for user in &found.users {
+            rows.push(affects_row(
+                "affects-user",
+                user.file.clone(),
+                user.note.clone(),
+                &theme,
+                cx,
+            ));
+        }
+        if found.users.is_empty() {
+            rows.push(line(words::affects_none_found().to_owned(), c.faint));
+        }
+        if found.further > 0 {
+            rows.push(line(words::affects_further(found.further), c.muted));
+        }
+
+        rows.push(heading(words::affects_tests().to_owned()));
+        if found.tested_inside {
+            rows.push(line(words::affects_inside().to_owned(), c.text));
+        }
+        for test in &found.tests {
+            rows.push(affects_row(
+                "affects-test",
+                test.file.clone(),
+                test.note.clone(),
+                &theme,
+                cx,
+            ));
+        }
+        if !found.tested_inside && found.tests.is_empty() {
+            rows.push(line(words::affects_none_found().to_owned(), c.faint));
+        }
+        if found.commands.is_empty() {
+            rows.push(line(words::affects_no_command().to_owned(), c.faint));
+        } else {
+            for command in &found.commands {
+                rows.push(line(words::affects_command(command), c.muted));
+            }
+            if !found.trusted {
+                rows.push(line(words::affects_untrusted().to_owned(), c.warn));
+            }
+        }
+
+        rows.push(heading(words::affects_decisions().to_owned()));
+        for (id, title, notes) in [
+            ("affects-tied", words::affects_tied(), &found.tied),
+            (
+                "affects-rule",
+                words::affects_room_rules(),
+                &found.room_rules,
+            ),
+        ] {
+            if notes.is_empty() {
+                rows.push(line(words::affects_none(title), c.faint));
+                continue;
+            }
+            rows.push(line(title.to_owned(), c.muted));
+            for path in notes {
+                let label = self
+                    .memory
+                    .notes()
+                    .iter()
+                    .find(|note| note.path == *path)
+                    .map_or_else(|| path.clone(), note_title);
+                rows.push(affects_row(id, label, Some(path.clone()), &theme, cx));
+            }
+        }
+        Some(section.children(rows).into_any_element())
+    }
+
+    /// Reads what a file note's file affects off the UI thread.
+    fn load_affects(request: AffectsRequest, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let (room, path) = (request.room.clone(), request.path.clone());
+            let found = cx
+                .background_executor()
+                .spawn(async move { memory_read::affects(&room, &path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.memory.finish_affects(&request, found);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn memory_editor_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2730,6 +3063,34 @@ impl RoomiaApp {
     }
 }
 
+/// One row of "What this affects". Opens `note` on a click; plain text for a file with none.
+fn affects_row(
+    kind: &str,
+    label: String,
+    note: Option<String>,
+    theme: &crate::theme::Theme,
+    cx: &mut Context<RoomiaApp>,
+) -> AnyElement {
+    let s = &theme.sizes;
+    let c = &theme.colors;
+    let row = div().flex_none().min_w_0().pl(px(s.pad_small));
+    let Some(path) = note else {
+        return row.text_color(hsla(c.text)).child(label).into_any_element();
+    };
+    let hover = c.text;
+    row.id(SharedString::from(format!("{kind}-{path}")))
+        .cursor_pointer()
+        .text_color(hsla(c.accent_2))
+        .hover(move |style| style.text_color(hsla(hover)))
+        .child(label)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.memory.open_link(&path);
+            this.memory_input = super::MemoryInput::None;
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
 fn note_metadata(note: &MemoryNote) -> String {
     let mut fields = Vec::new();
     for field in ["type", "writer", "created", "checked"] {
@@ -2759,6 +3120,7 @@ fn note_metadata(note: &MemoryNote) -> String {
 fn linked_inline(
     text: &str,
     row_id: usize,
+    links: Option<&Backlinks>,
     notes: &[MemoryNote],
     theme: &crate::theme::Theme,
     cx: &mut Context<RoomiaApp>,
@@ -2790,7 +3152,9 @@ fn linked_inline(
             .split_once('|')
             .map(|(_, label)| label)
             .unwrap_or_else(|| target.split('#').next().unwrap_or(target));
-        let resolved = resolve_link(notes, target).and_then(|index| notes.get(index));
+        let resolved = links
+            .and_then(|links| links.resolve(target))
+            .and_then(|index| notes.get(index));
         if let Some(resolved) = resolved {
             let path = resolved.path.clone();
             let id = link_index;
@@ -3030,6 +3394,49 @@ fn staleness_color(state: Staleness, theme: &crate::theme::Theme) -> Color {
     }
 }
 
+/// What the note view says about whether the note still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StalenessMark {
+    MaybeOutdated,
+    AnchorLost,
+    Unknown,
+    /// No `paths`: core counts such a note as fresh, but nothing ever checks it.
+    NotTiedToCode,
+}
+
+impl StalenessMark {
+    fn text(self) -> &'static str {
+        match self {
+            Self::MaybeOutdated => Staleness::MaybeOutdated.label(),
+            Self::AnchorLost => words::anchor_lost(),
+            Self::Unknown => words::staleness_unknown(),
+            Self::NotTiedToCode => words::not_tied_to_code(),
+        }
+    }
+
+    fn color(self, theme: &crate::theme::Theme) -> Color {
+        match self {
+            Self::MaybeOutdated => staleness_color(Staleness::MaybeOutdated, theme),
+            Self::AnchorLost => staleness_color(Staleness::AnchorLost, theme),
+            // `faint`, the list's color for unknown, is too weak for a mark with a reason.
+            Self::Unknown | Self::NotTiedToCode => theme.colors.muted,
+        }
+    }
+}
+
+/// The mark for a note in `state`; `has_paths` is whether its `paths` names any code.
+fn staleness_mark(state: Staleness, has_paths: bool) -> Option<StalenessMark> {
+    if !has_paths {
+        return Some(StalenessMark::NotTiedToCode);
+    }
+    match state {
+        Staleness::Fresh | Staleness::Drift => None,
+        Staleness::Unknown => Some(StalenessMark::Unknown),
+        Staleness::MaybeOutdated => Some(StalenessMark::MaybeOutdated),
+        Staleness::AnchorLost => Some(StalenessMark::AnchorLost),
+    }
+}
+
 fn outcome_color(tone: OutcomeTone, theme: &crate::theme::Theme) -> Color {
     match tone {
         OutcomeTone::Good => theme.colors.good,
@@ -3062,4 +3469,39 @@ fn encode_uri_path(path: &Path) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod staleness_mark_tests {
+    use super::{Staleness, StalenessMark, staleness_mark};
+
+    #[test]
+    fn anchor_lost_and_unknown_are_marked_with_their_reason() {
+        let lost = staleness_mark(Staleness::AnchorLost, true);
+        assert_eq!(lost, Some(StalenessMark::AnchorLost));
+        assert!(lost.is_some_and(|mark| mark.text().contains(':')));
+        let unknown = staleness_mark(Staleness::Unknown, true);
+        assert_eq!(unknown, Some(StalenessMark::Unknown));
+        assert!(unknown.is_some_and(|mark| mark.text().contains(':')));
+        assert_eq!(
+            staleness_mark(Staleness::MaybeOutdated, true),
+            Some(StalenessMark::MaybeOutdated)
+        );
+    }
+
+    #[test]
+    fn a_note_without_paths_is_marked_whatever_its_state() {
+        for state in [Staleness::Fresh, Staleness::Unknown] {
+            assert_eq!(
+                staleness_mark(state, false),
+                Some(StalenessMark::NotTiedToCode)
+            );
+        }
+    }
+
+    #[test]
+    fn a_checked_note_that_holds_has_no_mark() {
+        assert_eq!(staleness_mark(Staleness::Fresh, true), None);
+        assert_eq!(staleness_mark(Staleness::Drift, true), None);
+    }
 }

@@ -200,7 +200,8 @@ pub fn status(room: &Room, plan: &Plan) -> Result<Value> {
 
 /// Which tasks to dispatch and on which agents.
 #[derive(Default)]
-pub struct Dispatch {
+pub struct Dispatch<'a> {
+    pub approval_prompt: Option<&'a calls::ApprovalPrompt<'a>>,
     /// Task numbers; `None` means every task that is ready.
     pub tasks: Option<Vec<usize>>,
     /// Task number to agent, replacing the proposal.
@@ -215,7 +216,7 @@ pub struct Dispatch {
 /// task landed. Each starts as an ordinary background call in its own checkout; one refused
 /// call is reported and the others still start. Run again after earlier tasks land to start
 /// the ones waiting on them; tasks already started are left alone.
-pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
+pub fn dispatch(room: &Room, id: &str, request: Dispatch<'_>) -> Result<Value> {
     let plan = Plan::load(room.path(), id)?;
     let count = plan.tasks.len();
     let selected: Option<BTreeSet<usize>> = request.tasks.map(|tasks| tasks.into_iter().collect());
@@ -249,6 +250,7 @@ pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
                 &agent,
                 &task.prompt,
                 calls::Options {
+                    approval_prompt: request.approval_prompt,
                     access,
                     background: Some(true),
                     worktree: Some(true),

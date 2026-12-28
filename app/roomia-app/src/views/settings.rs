@@ -1557,6 +1557,14 @@ impl SettingsWindow {
                 self.fonts.ui.clone(),
                 360.,
             ));
+        let download = div()
+            .id("download-page")
+            .cursor_pointer()
+            .text_size(px(s.text_small))
+            .text_color(hsla(c.accent_2))
+            .hover(|style| style.underline())
+            .child(updates::download_page_label())
+            .on_click(cx.listener(|_, _, _, cx| cx.open_url(updates::DOWNLOAD_PAGE_URL)));
         let result = if checking {
             Some((words::checking().to_owned(), c.muted))
         } else {
@@ -1626,7 +1634,8 @@ impl SettingsWindow {
                     .items_center()
                     .gap(px(s.pad_small))
                     .child(check)
-                    .child(update),
+                    .child(update)
+                    .child(download),
             )
             .when_some(result, |el, (text, color)| {
                 el.child(

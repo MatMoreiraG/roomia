@@ -61,8 +61,8 @@ is the saved record of a batch, while there is one.
   be detached.
 - `run_batch` tests and lands the head entry together with up to three entries behind it (#350 slices
   5b and 6b), when `[merge] batch` is on; it is off by default. `find_batch` collects them in queue order and stops at the first that does not fit
-  (`next_member`, `fits_a_batch`: same room, same branch, a clean merge); it changes nothing about
-  them. `test_and_land` runs the tests and moves the branch. `record_batch` gives every job its
+  (`next_member`, `unfit_for_batch`: same room, same branch, a clean merge); it changes nothing about
+  them, and with the setting on it writes to the merge log why no batch, or no larger one, forms. `test_and_land` runs the tests and moves the branch. `record_batch` gives every job its
   outcome; `MergeOutcome::batch` names the other jobs. `Batched` says whether there was a batch,
   whether it landed, or whether its jobs went back to the queue.
 - `name_culprit` gives the job a failed batch's test output points to, and writes that, or why it

@@ -302,7 +302,7 @@ struct Models {
 /// `None` when the CLI never gave a list (not installed, logged out).
 pub fn models(home: &Path) -> Option<Vec<String>> {
     models_with(&cache_dir(home).join(MODELS_FILE), Utc::now(), || {
-        let mut cmd = Command::new(CLI);
+        let mut cmd = roomia_platform::cli::command(CLI);
         cmd.arg("--list-models")
             .env("NO_COLOR", "1")
             .env_remove("CURSOR_API_KEY");

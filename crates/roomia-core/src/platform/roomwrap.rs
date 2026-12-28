@@ -40,6 +40,8 @@ mod os {
 
     pub const BINARY: &str = "roomwrap.exe";
 
+    pub const INSTALL_HINT: &str = r"to install it, run `powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1` in a clone of the roomia repository (see INSTALL.md)";
+
     /// Secrets that only exist under these names on Windows, hidden besides
     /// [`super::super::SECRET_PATHS`].
     pub const SECRET_PATHS: &[&str] = &[
@@ -63,6 +65,10 @@ mod os {
         ("APPDATA", "AppData/Roaming"),
         ("LOCALAPPDATA", "AppData/Local"),
     ];
+
+    /// Whether Claude Code needs a temporary folder named for it: no, it uses the app
+    /// container's own TEMP.
+    pub const CLAUDE_TEMP: bool = false;
 
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
@@ -93,6 +99,8 @@ mod os {
 
     pub const BINARY: &str = "roomwrap";
 
+    pub const INSTALL_HINT: &str = "to install it, run `sh packaging/macos/install.sh` in a clone of the roomia repository (see INSTALL.md)";
+
     /// Secrets that only exist under these names on macOS, hidden besides
     /// [`super::super::SECRET_PATHS`].
     pub const SECRET_PATHS: &[&str] = &[
@@ -107,6 +115,11 @@ mod os {
     pub const HOME_VARS: &[&str] = &["HOME"];
 
     pub const HOME_DIR_VARS: &[(&str, &str)] = &[];
+
+    /// Whether Claude Code needs a temporary folder named for it: yes, it makes its own under
+    /// `/tmp` whatever TMPDIR says, outside the sandbox, unless CLAUDE_CODE_TMPDIR names another.
+    /// roomwrap's own per-run TMPDIR is not known before the run.
+    pub const CLAUDE_TEMP: bool = true;
 
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
@@ -146,8 +159,9 @@ pub fn find_roomwrap() -> Option<PathBuf> {
 fn roomwrap() -> Result<PathBuf> {
     find_roomwrap().with_context(|| {
         format!(
-            "{}, roomia's sandbox, was not found next to roomia or in the system's program folders (see INSTALL.md)",
-            os::BINARY
+            "{}, roomia's sandbox, was not found next to roomia or in the system's program folders; {}",
+            os::BINARY,
+            os::INSTALL_HINT
         )
     })
 }
@@ -391,16 +405,29 @@ fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>) -> Result<(PathBuf, Op
 
 /// Where private homes live: under roomia's state.
 fn private_homes_root() -> Result<PathBuf> {
-    let root = crate::state::base()?.join("private-homes");
+    state_folder("private-homes")
+}
+
+/// Where each Claude Code run's temporary folder lives: under roomia's state.
+fn claude_temps_root() -> Result<PathBuf> {
+    state_folder("claude-temps")
+}
+
+fn state_folder(name: &str) -> Result<PathBuf> {
+    let root = crate::state::base()?.join(name);
     fs::create_dir_all(&root)?;
     Ok(roomia_platform::fs::canonicalize(&root)?)
 }
 
-/// A fresh empty directory under roomia's state for a private home. Homes older than a week are
-/// removed first: a run never lasts that long.
+/// A fresh empty directory under roomia's state for a private home.
 fn private_home() -> Result<PathBuf> {
-    let root = private_homes_root()?;
-    if let Ok(entries) = fs::read_dir(&root) {
+    fresh_dir(&private_homes_root()?)
+}
+
+/// A fresh empty directory in `root`, for one run. Those older than a week are removed first: a
+/// run never lasts that long.
+fn fresh_dir(root: &Path) -> Result<PathBuf> {
+    if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let old = entry
                 .metadata()
@@ -428,6 +455,7 @@ fn hidden_paths(
     home: &HomeMounts<'_>,
     required: &[&Path],
     agent_dirs: &[PathBuf],
+    cli: Option<&str>,
 ) -> Result<BTreeSet<PathBuf>> {
     let base = roomia_platform::fs::canonicalize(home.home)?;
     // Compared with resolved paths below, as in `linux::hidden_paths`.
@@ -440,7 +468,7 @@ fn hidden_paths(
         .iter()
         .chain(os::SECRET_PATHS)
         .map(|path| base.join(path))
-        .chain(super::extra_secret_paths())
+        .chain(super::extra_secret_paths(cli))
         .chain(home.hide.iter().map(|path| match path.strip_prefix("~") {
             Ok(relative) => base.join(relative),
             Err(_) => base.join(path),
@@ -480,7 +508,7 @@ pub(crate) fn test_sandbox_args(checkout: &Path, home: HomeMounts<'_>) -> Result
     valid_mount(checkout)?;
     let mut mounts = Mounts::new();
     mounts.flag("--unshare-net");
-    let (base, _) = mount_home(&mut mounts, &home)?;
+    let (base, own_home) = mount_home(&mut mounts, &home)?;
     if home.mode == SandboxHome::Private {
         ensure!(
             !base.starts_with(checkout),
@@ -488,12 +516,30 @@ pub(crate) fn test_sandbox_args(checkout: &Path, home: HomeMounts<'_>) -> Result
         );
     }
     mounts.bind("--bind", checkout);
-    if home.mode == SandboxHome::HideSecrets {
-        for path in hidden_paths(&home, &[checkout], &[])? {
-            mounts.hide(&path);
+    if home.mode != SandboxHome::Real {
+        for path in hidden_paths(&home, &[checkout], &[], None)? {
+            if needs_mask(&base, own_home.as_deref(), &mounts, &path) {
+                mounts.hide(&path);
+            }
         }
     }
     Ok(mounts)
+}
+
+/// Whether the sandbox has to hide `path`, one of [`hidden_paths`]. A private home leaves the
+/// real one, `base`, unbound, so inside it only what a bind shows again, whole or in part, needs
+/// a rule; a rule for the rest would break the private home's own promise of an empty home.
+fn needs_mask(base: &Path, own_home: Option<&Path>, mounts: &Mounts, path: &Path) -> bool {
+    own_home.is_none_or(|own| {
+        !path.starts_with(base)
+            || program_folders::mount_rules(mounts.options())
+                .iter()
+                .any(|(rule, target)| {
+                    *rule != "hidden"
+                        && target != own
+                        && (path.starts_with(target) || target.starts_with(path))
+                })
+    })
 }
 
 /// The same rules as the Linux role sandbox (`linux::sandbox_command`), as roomwrap options.
@@ -601,13 +647,15 @@ pub(crate) fn sandbox_args(
         }
     }
 
-    let hidden = if home.mode == SandboxHome::HideSecrets {
-        hidden_paths(&home, &[room, workspace], writable_dirs)?
+    let hidden = if home.mode != SandboxHome::Real {
+        hidden_paths(&home, &[room, workspace], writable_dirs, policy.cli)?
     } else {
         BTreeSet::new()
     };
     for path in &hidden {
-        mounts.hide(path);
+        if needs_mask(&base, own_home.as_deref(), &mounts, path) {
+            mounts.hide(path);
+        }
     }
 
     for dir in writable_dirs {
@@ -680,6 +728,13 @@ pub(crate) fn sandbox_args(
     if let Some(own) = &own_home {
         mounts.hide(&private_homes_root()?);
         mounts.bind("--bind", own);
+    }
+    // Claude Code's temporary folder, of the run's own; every other run's stays hidden.
+    if os::CLAUDE_TEMP && policy.cli == Some("claude") {
+        let temp = fresh_dir(&claude_temps_root()?)?;
+        mounts.hide(&claude_temps_root()?);
+        mounts.bind("--bind", &temp);
+        mounts.env.push(("CLAUDE_CODE_TMPDIR".into(), temp.into()));
     }
     for path in budgets {
         if !covered(&path) {
@@ -878,7 +933,7 @@ mod tests {
             mode: SandboxHome::HideSecrets,
             hide: &[],
         };
-        let hidden = hidden_paths(&mounts, &[], &[])?;
+        let hidden = hidden_paths(&mounts, &[], &[], None)?;
         assert!(
             !hidden.iter().any(|path| path.ends_with(".npmrc")),
             "{hidden:?}"
@@ -1060,7 +1115,8 @@ mod tests {
     }
 
     #[test]
-    fn a_private_home_stays_writable_and_others_stay_hidden() -> Result<()> {
+    fn a_private_home_and_claudes_temporary_folder_stay_writable_and_others_stay_hidden()
+    -> Result<()> {
         use crate::{room::Room, route::Settings};
 
         let fixture = crate::sandbox_fixture_dir()?;
@@ -1093,7 +1149,7 @@ mod tests {
                 hooks: Some(&hooks),
                 native: false,
                 keyring: false,
-                cli: None,
+                cli: Some("claude"),
             },
             HomeMounts {
                 home: &home,
@@ -1123,6 +1179,19 @@ mod tests {
             Some("hidden"),
             "another run's home readable"
         );
+
+        let temp = mounts
+            .env
+            .iter()
+            .find(|(key, _)| key.as_os_str() == OsStr::new("CLAUDE_CODE_TMPDIR"))
+            .map(|(_, value)| PathBuf::from(value));
+        assert_eq!(temp.is_some(), os::CLAUDE_TEMP);
+        if let Some(temp) = temp {
+            assert!(temp.starts_with(state.path().canonicalize()?));
+            assert_eq!(rule_at(&mounts.args, &temp.join("x")), Some("rw"));
+            let other = temp.parent().unwrap().join("another-run");
+            assert_eq!(rule_at(&mounts.args, &other), Some("hidden"));
+        }
         Ok(())
     }
 }

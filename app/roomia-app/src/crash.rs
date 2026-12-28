@@ -1,8 +1,12 @@
 //! Crash evidence at near-zero cost: a panic hook, a run marker, a heartbeat, a rotated log,
-//! signal handlers and an exit hook. Everything lands in `$XDG_STATE_HOME/roomia` (default
-//! `~/.local/state/roomia`). See `docs/crash-report.md` for the report format.
+//! signal handlers, an exit hook and a parent that waits for the app. Everything lands in `$XDG_STATE_HOME/roomia` (default
+//! `~/.local/state/roomia`, or `%LOCALAPPDATA%\roomia\state` on Windows without `HOME`). See
+//! `docs/crash-report.md` for the report format.
 //!
-//! Call [`init`] once from `main`, after `gpu::prepare` (which must run before any thread
+//! The heartbeat also reads the free space of the crash folder's volume; [`low_disk`] hands a
+//! low reading to the UI, which never touches the disk for it.
+//!
+//! Call [`supervise`] first in `main`, then [`init`] once, after `gpu::prepare` (which must run before any thread
 //! starts), and [`finish`] on a clean exit. Other code calls [`event`], [`set_room`], [`frame`],
 //! [`tick`] and [`watch_window`].
 
@@ -11,16 +15,18 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, ExitStatus, Stdio},
     sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use gpui::{Context, DisplayEvent, Window};
+use roomia_core::workspace;
 use roomia_platform::crash as platform_crash;
 use serde_json::Value;
 
@@ -257,6 +263,7 @@ pub fn render_heartbeat(beat: &Value) -> String {
         ("Time", "time", ""),
         ("Uptime", "uptime_s", " s"),
         ("RSS", "rss_kib", " KiB"),
+        ("Free disk space", "disk_free_kib", " KiB"),
         ("CPU", "cpu_pct", " %"),
         ("Load average", "loadavg", ""),
         ("AC online", "ac", ""),
@@ -329,6 +336,15 @@ pub fn check_stale_marker(
         .map(Path::new)
         .and_then(|p| read_capped(p, 64 * 1024));
     let exit_path = json_str(&run, "exit_report").filter(|p| Path::new(p).exists());
+    // Added by the waiting parent ([`supervise`]) once it saw the run die.
+    let end_path = json_str(&run, "end_report");
+    let ended = end_path
+        .and_then(|p| read_capped(Path::new(p), 64 * 1024))
+        .and_then(|text| {
+            text.lines()
+                .find_map(|l| l.strip_prefix("- Ended: "))
+                .map(str::to_owned)
+        });
 
     let mut body =
         String::from("# roomia-app crash report: previous run ended without a clean exit\n\n");
@@ -355,13 +371,28 @@ pub fn check_stale_marker(
     if let Some(path) = exit_path {
         body.push_str(&format!("- Exit report: {path}\n"));
     }
+    if let Some((ended, path)) = ended.as_ref().zip(end_path) {
+        body.push_str(&format!("- Ended: {ended}\n- End report: {path}\n"));
+    }
     body.push_str("\n## Likely cause\n\n");
-    for line in verdict(
+    let mut causes = verdict(
         signal_text.as_deref(),
         exit_path.is_some(),
         rebooted,
         beat.as_ref().and_then(ui_quiet_s),
-    ) {
+    );
+    // A known ending replaces the guess made when no handler left anything.
+    if let Some(ended) = &ended
+        && signal_text.is_none()
+        && exit_path.is_none()
+        && rebooted != Some(true)
+        && let Some(first) = causes.first_mut()
+    {
+        *first = format!(
+            "No signal, panic or exit report. The run ended with {ended}. The kernel and journal lines below may name the killer."
+        );
+    }
+    for line in causes {
         body.push_str(&format!("- {line}\n"));
     }
     body.push_str("\n## Last heartbeat\n\n");
@@ -783,13 +814,55 @@ static LAST_CRASH: OnceLock<Option<LastCrash>> = OnceLock::new();
 /// Unix milliseconds of the last UI render and the last UI poll tick; 0 for none yet.
 static LAST_FRAME_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_TICK_MS: AtomicI64 = AtomicI64::new(0);
+/// Free bytes at the last heartbeat when they were low, else [`DISK_NOT_LOW`].
+static LOW_DISK_FREE: AtomicU64 = AtomicU64::new(DISK_NOT_LOW);
+const DISK_NOT_LOW: u64 = u64::MAX;
 
 pub(crate) fn state_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME")?).join(".local/state"),
-    };
-    Some(base.join("roomia"))
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("roomia"));
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => Some(PathBuf::from(home).join(".local/state/roomia")),
+        // Windows usually has no HOME.
+        None => roomia_platform::dirs::state_root(),
+    }
+}
+
+/// The free bytes on the crash folder's volume when the last heartbeat found them low. Never
+/// blocks: it reads what the heartbeat thread stored.
+pub fn low_disk() -> Option<u64> {
+    let free = LOW_DISK_FREE.load(Ordering::Relaxed);
+    (free != DISK_NOT_LOW).then_some(free)
+}
+
+/// The low-space notice: the last low reading and whether the user dismissed it.
+#[derive(Debug, Default)]
+pub struct LowDiskNotice {
+    free: Option<u64>,
+    dismissed: bool,
+}
+
+impl LowDiskNotice {
+    /// Takes the newest [`low_disk`] reading; true when what is shown changed. A dismissal
+    /// lasts until the space is no longer low.
+    pub fn update(&mut self, low: Option<u64>) -> bool {
+        let before = self.shown();
+        self.free = low;
+        self.dismissed &= low.is_some();
+        self.shown() != before
+    }
+
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
+    }
+
+    /// The free space to show, as text; `None` while there is nothing to show.
+    pub fn shown(&self) -> Option<String> {
+        self.free
+            .filter(|_| !self.dismissed)
+            .map(workspace::human_bytes)
+    }
 }
 
 /// Records what the app is doing. Cheap; never blocks (an event is dropped if the ring is busy).
@@ -1018,6 +1091,10 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
         ),
         Err(_) => (None, Vec::new()),
     };
+    let disk_free = roomia_platform::fs::available_space(&global.dir.join("crashes"));
+    let off = workspace::disk_warning_off();
+    let low = workspace::low_disk(disk_free).filter(|_| !off);
+    LOW_DISK_FREE.store(low.unwrap_or(DISK_NOT_LOW), Ordering::Relaxed);
     let json = serde_json::json!({
         "pid": std::process::id(),
         "time": Utc::now().to_rfc3339(),
@@ -1026,6 +1103,7 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
         "rss_anon_kb": rss_anon_kb,
         "rss_file_kb": rss_file_kb,
         "rss_shmem_kb": rss_shmem_kb,
+        "disk_free_kib": disk_free.map(|bytes| bytes / 1024),
         "cpu_pct": cpu_pct,
         "app_cpu_pct": app_cpu_pct,
         "children_cpu_pct": children_cpu_pct,
@@ -1056,6 +1134,170 @@ fn heartbeat_json(global: &Global, beat: &mut Beat) -> String {
 
 fn pid_alive(pid: u32) -> bool {
     pid != std::process::id() && Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// Set by the parent on the child it starts, so the child runs the app.
+const SUPERVISED: &str = "ROOMIA_APP_SUPERVISED";
+/// How much of the child's stderr the parent keeps.
+const STDERR_TAIL: usize = 8 * 1024;
+/// How long the parent waits for the rest of stderr after the child ended. A process the app
+/// started may hold the pipe open, and the parent must not stay for it.
+const STDERR_DRAIN: Duration = Duration::from_millis(500);
+
+/// Runs the app in a child process and waits for it, so that an end no handler sees (SIGKILL,
+/// `_exit`) is still recorded. In the child this returns at once; in the parent it never
+/// returns, and exits as the child did (128 + the signal for a signal). If the child cannot be
+/// started, this returns and the app runs unwatched.
+///
+/// Call from `main` before anything starts a thread.
+pub fn supervise() {
+    if std::env::var_os(SUPERVISED).is_some() {
+        // SAFETY: `main` calls this before any thread starts. Removed, so that a roomia-app
+        // started by this one is watched too.
+        unsafe { std::env::remove_var(SUPERVISED) };
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = Command::new(exe);
+    command
+        .args(std::env::args_os().skip(1))
+        .env(SUPERVISED, "1");
+    // A stop sent to this process alone must reach the app, not orphan it.
+    if let Err(error) = roomia_platform::process::install_forwarding() {
+        eprintln!("Could not forward stop signals to the app: {error}");
+    }
+    match watch(command, state_dir().as_deref()) {
+        Ok(code) => std::process::exit(code),
+        // With the handlers above still installed, SIGTERM would be swallowed: give up.
+        Err(error) => {
+            eprintln!("Could not start roomia-app: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Starts `command`, copies its stderr through, waits for it and records a failed end under
+/// `dir`. Returns the exit code to pass on.
+fn watch(mut command: Command, dir: Option<&Path>) -> std::io::Result<i32> {
+    let started = Instant::now();
+    let mut child = command.stderr(Stdio::piped()).spawn()?;
+    let pid = child.id();
+    let _ = roomia_platform::process::forward_stop_to(pid);
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    let (done, drained) = mpsc::channel();
+    if let Some(mut pipe) = child.stderr.take() {
+        let tail = tail.clone();
+        let _ = std::thread::Builder::new()
+            .name("app-stderr".into())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut tail) = tail.lock() {
+                        keep_tail(&mut tail, &buf[..n], STDERR_TAIL);
+                    }
+                    let _ = std::io::stderr().write_all(&buf[..n]);
+                }
+                let _ = done.send(());
+            });
+    }
+    let status = child.wait();
+    let _ = roomia_platform::process::forward_stop_to(0);
+    let status = status?;
+    let _ = drained.recv_timeout(STDERR_DRAIN);
+    if !status.success()
+        && let Some(dir) = dir
+    {
+        let text = tail
+            .lock()
+            .map(|t| String::from_utf8_lossy(&t).into_owned())
+            .unwrap_or_default();
+        record_end(dir, pid, &describe_end(&status), started.elapsed(), &text);
+    }
+    Ok(roomia_platform::process::exit_code(&status))
+}
+
+/// Appends `bytes` and keeps only the last `limit`.
+fn keep_tail(tail: &mut Vec<u8>, bytes: &[u8], limit: usize) {
+    tail.extend_from_slice(bytes);
+    let extra = tail.len().saturating_sub(limit);
+    tail.drain(..extra);
+}
+
+/// `signal SIGKILL (9)` or `exit code 101`.
+fn describe_end(status: &ExitStatus) -> String {
+    if let Some(signal) = roomia_platform::process::exit_signal(status) {
+        return format!("signal {} ({signal})", signal_name(signal));
+    }
+    match status.code() {
+        // Windows reports a fault as an NTSTATUS, which is read in hex.
+        Some(code) if cfg!(windows) => format!("exit code {code} (0x{:08X})", code as u32),
+        Some(code) => format!("exit code {code}"),
+        None => "an unknown status".to_owned(),
+    }
+}
+
+#[cfg(unix)]
+fn signal_name(signal: i32) -> &'static str {
+    match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGTERM => "SIGTERM",
+        _ => "unnamed",
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_name(_signal: i32) -> &'static str {
+    "unnamed"
+}
+
+/// Writes `crashes/<timestamp>-end.md` and, when the run marker is still that of `pid`, names
+/// the report in it for the next start's stale report.
+fn record_end(dir: &Path, pid: u32, ended: &str, uptime: Duration, stderr: &str) {
+    let crashes = dir.join("crashes");
+    let _ = fs::create_dir_all(&crashes);
+    let now = Local::now();
+    let path = crashes.join(format!("{}-end.md", stamp(now)));
+    let body = format!(
+        "# roomia-app crash report: the process ended with a failure\n\n\
+         - When: {}\n\
+         - Ended: {ended}\n\
+         - Run: pid {pid}, version {}\n\
+         - Uptime: {} s\n\n\
+         ## Last stderr\n\n```\n{}\n```\n",
+        now.to_rfc3339(),
+        env!("CARGO_PKG_VERSION"),
+        uptime.as_secs(),
+        stderr.trim_end(),
+    );
+    if fs::write(&path, body).is_err() {
+        return;
+    }
+    prune(&crashes, KEEP_CRASHES);
+    let marker = dir.join("app-run.json");
+    let run = fs::read_to_string(&marker)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if let Some(mut run) = run
+        && marker_pid(&run) == Some(pid)
+    {
+        run["end_report"] = Value::String(path.to_string_lossy().into_owned());
+        let _ = fs::write(&marker, run.to_string());
+    }
 }
 
 /// Installs everything. Does nothing on a second call or without a state folder.
@@ -1285,7 +1527,7 @@ mod tests {
         .unwrap();
         fs::write(
             &beat,
-            r#"{"pid":4242,"time":"2026-12-12T10:05:00+00:00","last_event":"room reload","ac":false,"nvidia":{"0000:01:00.0":"suspended"},"events":["+5 ms: start"]}"#,
+            r#"{"pid":4242,"time":"2026-12-12T10:05:00+00:00","last_event":"room reload","ac":false,"disk_free_kib":12,"nvidia":{"0000:01:00.0":"suspended"},"events":["+5 ms: start"]}"#,
         )
         .unwrap();
         let stale = check_stale_marker(
@@ -1301,6 +1543,7 @@ mod tests {
         assert!(text.contains("previous run ended without a clean exit"));
         assert!(text.contains("- Last event: room reload"));
         assert!(text.contains("- AC online: no"));
+        assert!(text.contains("- Free disk space: 12 KiB"));
         assert!(text.contains("- NVIDIA runtime_status: 0000:01:00.0 suspended"));
         assert!(text.contains("- +5 ms: start"));
         assert!(text.contains("- Boot: same boot as now"));
@@ -1415,6 +1658,7 @@ mod tests {
         for want in [
             "- Time: t",
             "- RSS: 10 KiB",
+            "- Free disk space: unknown\n",
             "- CPU: 12.5 %",
             "- Battery: unknown\n",
             "- AC online: yes",
@@ -1424,6 +1668,45 @@ mod tests {
         ] {
             assert!(text.contains(want), "missing {want:?} in\n{text}");
         }
+    }
+
+    #[test]
+    fn the_heartbeat_records_the_free_space_of_the_crash_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("crashes")).unwrap();
+        let global = Global {
+            dir: dir.path().to_owned(),
+            start: Instant::now(),
+            ring: Mutex::new(Ring::new(1)),
+            room: Mutex::new(String::new()),
+        };
+        let mut beat = Beat {
+            sensors: Sensors::default(),
+            cpu: None,
+            process_cpu: None,
+            clock_ticks_per_second: 0.0,
+            power: (None, Vec::new()),
+        };
+        let text = heartbeat_json(&global, &mut beat);
+        let json: Value = serde_json::from_str(&text).unwrap();
+        assert!(json["disk_free_kib"].as_u64().is_some(), "{json}");
+    }
+
+    #[test]
+    fn a_dismissed_low_disk_notice_returns_only_after_space_was_fine() {
+        let gib = 1024 * 1024 * 1024;
+        let mut notice = LowDiskNotice::default();
+        assert!(!notice.update(None));
+        assert!(notice.update(Some(3 * gib)));
+        assert_eq!(notice.shown().as_deref(), Some("3.0 GiB"));
+        // A change too small to read does not repaint.
+        assert!(!notice.update(Some(3 * gib + 1)));
+        notice.dismiss();
+        assert_eq!(notice.shown(), None);
+        assert!(!notice.update(Some(gib)));
+        assert!(!notice.update(None));
+        assert!(notice.update(Some(gib)));
+        assert_eq!(notice.shown().as_deref(), Some("1.0 GiB"));
     }
 
     #[test]
@@ -1590,6 +1873,73 @@ mod tests {
             describe_display(DisplayEvent::Removed(gpui::DisplayId::new(3))),
             "display 3 removed"
         );
+    }
+
+    #[test]
+    fn a_failed_child_is_recorded_with_its_code_and_stderr_and_a_clean_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = |text| roomia_platform::shell::script(text).unwrap();
+        assert_eq!(watch(script("exit 0"), Some(dir.path())).unwrap(), 0);
+        assert!(!dir.path().join("crashes").exists());
+        let failing = script("echo boom >&2; exit 3");
+        assert_eq!(watch(failing, Some(dir.path())).unwrap(), 3);
+        let entry = fs::read_dir(dir.path().join("crashes"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let text = fs::read_to_string(entry.path()).unwrap();
+        assert!(text.contains("- Ended: exit code 3"), "{text}");
+        assert!(text.contains("boom"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sigkill_is_recorded_and_reaches_the_stale_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("app-run.json");
+        let mut command = roomia_platform::shell::script(
+            r#"printf '{"pid":%s}' $$ > "$1"; echo last words >&2; kill -9 $$"#,
+        )
+        .unwrap();
+        command.arg("sh").arg(&marker);
+        assert_eq!(watch(command, Some(dir.path())).unwrap(), 128 + 9);
+        let run: Value = serde_json::from_str(&fs::read_to_string(&marker).unwrap()).unwrap();
+        let end = fs::read_to_string(json_str(&run, "end_report").unwrap()).unwrap();
+        assert!(end.contains("- Ended: signal SIGKILL (9)"), "{end}");
+        assert!(end.contains("last words"), "{end}");
+        let stale = check_stale_marker(
+            &marker,
+            &dir.path().join("none.json"),
+            &dir.path().join("crashes"),
+            |_| false,
+            Local::now(),
+            None,
+        )
+        .unwrap();
+        let text = fs::read_to_string(stale.path).unwrap();
+        assert!(text.contains("- Ended: signal SIGKILL (9)"), "{text}");
+        assert!(
+            text.contains("The run ended with signal SIGKILL (9)"),
+            "{text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_parent_does_not_stay_for_a_process_that_holds_stderr() {
+        let started = Instant::now();
+        let command = roomia_platform::shell::script("sleep 20 >/dev/null & exit 0").unwrap();
+        assert_eq!(watch(command, None).unwrap(), 0);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_stderr_tail_keeps_the_last_bytes() {
+        let mut tail = Vec::new();
+        keep_tail(&mut tail, b"abc", 4);
+        keep_tail(&mut tail, b"defgh", 4);
+        assert_eq!(tail, b"efgh");
     }
 
     #[test]

@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     adapter::{
-        self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, SessionRun, Turn, Usage,
-        command, json_lines, spawn, tokens, turn,
+        self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, SessionRun, StreamLine,
+        Turn, Usage, command, json_lines, spawn, tokens, turn,
     },
     platform,
     quota::{Quota, claude_cache_dir, claude_info, read_claude_account, write_claude_cache},
@@ -254,8 +254,8 @@ impl Adapter for Claude {
 const REFRESH_PROMPT: &str = "ok";
 
 /// The cheapest bare call: no tools, MCP servers, user settings, slash commands or saved session.
-fn refresh_cmd(config: &Config, cwd: &Path) -> Command {
-    let mut cmd = command("claude", cwd);
+fn refresh_cmd(config: &Config) -> Command {
+    let mut cmd = roomia_platform::cli::command("claude");
     for (key, _) in env::vars_os() {
         if claude_session_var(&key) {
             cmd.env_remove(key);
@@ -274,23 +274,13 @@ fn refresh_cmd(config: &Config, cwd: &Path) -> Command {
 /// Make the account's provider send a fresh rate-limit event and cache it. The call runs in an
 /// empty temporary directory and only starts the CLI; no stored credential is read here.
 pub fn refresh_quota(config: &Config) -> Result<()> {
-    let cwd = env::temp_dir().join(format!(
-        "roomia-quota-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    std::fs::create_dir(&cwd)?;
-    let result = refresh_in(config, &cwd);
-    let _ = std::fs::remove_dir(&cwd);
-    result
-}
-
-fn refresh_in(config: &Config, cwd: &Path) -> Result<()> {
+    let mut cmd = refresh_cmd(config);
+    let _probe = adapter::probe_directory(&mut cmd)?;
     let cache = claude_cache_dir(&config.home, config.config_dir.as_deref());
     let mut seen = false;
     let mut rejected_five_hour = None;
     let mut error = None;
-    let output = spawn(refresh_cmd(config, cwd), Duration::from_secs(60), |line| {
+    let output = spawn(cmd, Duration::from_secs(60), |line| {
         if let Ok(event) = serde_json::from_slice(line) {
             seen |= claude_info(&event).is_some();
             if let Some(state) = five_hour_limit_state(&event) {
@@ -425,6 +415,11 @@ fn bash_commands(event: &Value) -> impl Iterator<Item = &str> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Turn> {
+    parse_with_reply(bytes, None)
+}
+
+/// `reply` stands in for the `result` event of a CLI that was stopped before it printed one.
+fn parse_with_reply(bytes: &[u8], reply: Option<&str>) -> Result<Turn> {
     let mut session = None;
     let mut result = None;
     let mut requests = Requests::default();
@@ -440,7 +435,9 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
             _ => {}
         }
     }
-    let result = result.ok_or_else(|| anyhow::anyhow!("Claude did not return a result"))?;
+    let result = result
+        .or_else(|| reply.map(|text| json!({"type": "result", "result": text})))
+        .ok_or_else(|| anyhow::anyhow!("Claude did not return a result"))?;
     if result["is_error"].as_bool() == Some(true) {
         match result["result"].as_str().map(str::trim) {
             Some(text) if !text.is_empty() => bail!("Claude reported a failed turn: {text}"),
@@ -558,6 +555,10 @@ fn five_hour_limit_state(event: &Value) -> Option<Option<DateTime<Utc>>> {
 /// Run a headless Claude command and turn its stream into the reply. The `result` event ends the
 /// call: a CLI still running `RESULT_EXIT_GRACE` after it (a background task it started, say)
 /// is stopped and the job finishes with that result, not as a timeout (T45, job `eytp1`).
+/// While a user's `Stop` hook runs, Claude Code holds the `result` event back and prints only
+/// heartbeats. When one shows the hook past `stop_hook_grace` after a final reply, the CLI is
+/// stopped and the job finishes with that reply and a warning (#372). The heartbeat itself is the
+/// clock: silence proves nothing, since a hook that ended may have sent the agent back to work.
 /// `on_event` sees each event with the usage measured so far.
 fn run_headless(
     cmd: Command,
@@ -566,18 +567,119 @@ fn run_headless(
     mut on_event: impl FnMut(&mut SessionRun, &Value, Option<MeasuredUsage>) -> Result<()>,
 ) -> Result<Turn> {
     let mut requests = Requests::default();
+    let mut last = LastMessage::default();
+    let mut result_seen = false;
     let output = adapter::spawn_until_final(cmd, limits, |line| {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            return Ok(false);
+            return Ok(StreamLine::Output);
         };
         session.observe(&event, "session_id");
         requests.observe(&event);
+        last.observe(&event);
         on_event(session, &event, requests.measurement())?;
-        Ok(event["type"] == "result")
+        if event["type"] == "result" {
+            result_seen = true;
+            return Ok(StreamLine::Final);
+        }
+        let Some(hook) = hook_heartbeat(&event) else {
+            return Ok(StreamLine::Output);
+        };
+        let overdue = hook == "Stop"
+            && event["elapsed_time_seconds"]
+                .as_f64()
+                .is_some_and(|ran| ran >= limits.stop_hook_grace.as_secs_f64());
+        Ok(if overdue && !result_seen && last.reply().is_some() {
+            StreamLine::Stop
+        } else {
+            StreamLine::Quiet
+        })
     });
     session.measured = requests.measurement();
     let (output, stopped) = output?;
+    if stopped
+        && !result_seen
+        && let Some(text) = last.reply()
+    {
+        let turn = parse_with_reply(&output.stdout, Some(text))?;
+        if let Some((jobs, job)) = &session.save_to
+            && let Err(error) = jobs.append_warning(job, STOP_HOOK_CUT.to_owned())
+        {
+            session.bookkeeping_error.get_or_insert(error);
+        }
+        return Ok(turn);
+    }
     finish_output(&output, requests.rejected_five_hour, stopped)
+}
+
+const STOP_HOOK_CUT: &str = "A Stop hook of this Claude account was still running after the \
+     agent's final reply, so roomia cut it off and finished the job with that reply. Whatever the \
+     hook had left to do was not done.";
+
+/// The hook event (`Stop`, say) whose heartbeat this is. Claude Code prints one every 30 s while
+/// a hook runs: a `tool_progress` line whose tool use id is `hook-<event>-<uuid>-heartbeat-<n>`.
+/// The heartbeat of a real tool has the id of its tool call.
+fn hook_heartbeat(event: &Value) -> Option<&str> {
+    (event["type"] == "tool_progress"
+        && event["heartbeat"] == true
+        && event["tool_use_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("hook-")))
+    .then(|| event["tool_name"].as_str().unwrap_or_default())
+}
+
+/// The agent's last message, to tell a final reply from one that goes on with a tool call.
+/// Claude Code prints each content block as an `assistant` event of its own, with the id of
+/// the message.
+#[derive(Default)]
+struct LastMessage {
+    id: Option<String>,
+    text: String,
+    pending: HashSet<String>,
+}
+
+impl LastMessage {
+    fn observe(&mut self, event: &Value) {
+        // A subagent's messages carry the id of the tool call that started it.
+        if event["parent_tool_use_id"].is_string() {
+            return;
+        }
+        let message = &event["message"];
+        let blocks = message["content"].as_array().into_iter().flatten();
+        if event["type"] == "assistant" {
+            let id = message["id"].as_str();
+            if id.is_none() || id != self.id.as_deref() {
+                self.id = id.map(str::to_owned);
+                self.text.clear();
+            }
+            // The CLI writes synthetic messages itself, for an API error say.
+            if message["model"] != "<synthetic>" {
+                for text in assistant_text(event) {
+                    if !self.text.is_empty() {
+                        self.text.push_str("\n\n");
+                    }
+                    self.text.push_str(text);
+                }
+            }
+            for block in blocks.filter(|block| block["type"] == "tool_use") {
+                let id = block["id"].as_str().unwrap_or_default();
+                self.pending.insert(id.to_owned());
+            }
+        } else if event["type"] == "user" {
+            // A tool result or a hook's feedback: the agent has to answer it.
+            self.id = None;
+            self.text.clear();
+            for block in blocks.filter(|block| block["type"] == "tool_result") {
+                let id = block["tool_use_id"].as_str().unwrap_or_default();
+                self.pending.remove(id);
+            }
+        }
+    }
+
+    /// The text of the last message if it is a final reply.
+    fn reply(&self) -> Option<&str> {
+        let complete = self.pending.is_empty() && !self.text.trim().is_empty();
+        complete.then_some(self.text.as_str())
+    }
 }
 
 /// `stopped_after_result`: roomia stopped the CLI after its `result` event, so its exit status
@@ -1093,7 +1195,8 @@ mod tests {
             config_dir: Some(dir.path().join("account")),
             ..Config::default()
         };
-        let cmd = refresh_cmd(&config, dir.path());
+        let mut cmd = refresh_cmd(&config);
+        let probe = adapter::probe_directory(&mut cmd).unwrap();
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         for pair in [
             ["--model", "haiku"],
@@ -1113,7 +1216,7 @@ mod tests {
         assert!(!args.contains(&"--mcp-config") && !args.contains(&"--add-dir"));
         assert_eq!(args.iter().filter(|arg| **arg == "-p").count(), 1);
         assert_eq!(args.last(), Some(&"ok"));
-        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+        assert_eq!(cmd.get_current_dir(), Some(probe.path()));
         let account = Some(dir.path().join("account").into_os_string());
         assert!(
             cmd.get_envs()
@@ -1339,13 +1442,23 @@ mod tests {
                 let limits = ProcessLimits::from(Duration::from_secs(60))
                     .with_grace(idle, grace)
                     .for_cli();
-                let mut session = SessionRun::default();
+                let mut session = SessionRun {
+                    save_to: Some((crate::jobs::Jobs::new(&room), job.to_owned())),
+                    ..SessionRun::default()
+                };
                 let started = std::time::Instant::now();
                 let turn = run_headless(cmd, limits, &mut session, |_, _, _| Ok(()));
                 elapsed = started.elapsed();
                 turn
             },
-            |turn| json!({"text": turn.text, "session_id": turn.session_id}),
+            |turn| {
+                json!({
+                    "text": turn.text,
+                    "session_id": turn.session_id,
+                    "input_tokens": turn.usage.input_tokens,
+                    "output_tokens": turn.usage.output_tokens,
+                })
+            },
         );
         let mut result = jobs.result_with_note(&id, None)?;
         result["status"] = jobs.status(Some(&format!("id {id}")))?["status"].clone();
@@ -1413,6 +1526,136 @@ mod tests {
         let (result, log, _) = fake_claude_job(&format!("{init}; /bin/sleep 30"), short, short)?;
         assert_eq!(result["status"], "timeout", "{result}");
         assert!(!log.contains(STOPPED), "{log}");
+        Ok(())
+    }
+
+    /// A shell command that prints `event` as one stream line.
+    #[cfg(target_os = "linux")]
+    fn print_line(event: Value) -> String {
+        format!("printf '%s\\n' '{event}'")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn heartbeat(id: &str, tool: &str, elapsed: u64) -> String {
+        print_line(json!({
+            "type": "tool_progress",
+            "tool_use_id": id,
+            "tool_name": tool,
+            "parent_tool_use_id": "u-1",
+            "elapsed_time_seconds": elapsed,
+            "heartbeat": true,
+        }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn message(id: &str, block: Value) -> String {
+        print_line(json!({
+            "type": "assistant",
+            "message": {
+                "id": id,
+                "content": [block],
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+            },
+        }))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_hook_that_keeps_running_does_not_hold_the_job() -> Result<()> {
+        let grace = Duration::from_secs(3);
+        let long = Duration::from_secs(20);
+        let init = print_line(json!({"type": "system", "subtype": "init", "session_id": "s-1"}));
+        let bash = message(
+            "m-1",
+            json!({"type": "tool_use", "id": "t-1", "name": "Bash", "input": {"command": "ls"}}),
+        );
+        let bash_done = print_line(json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t-1", "content": "ok"}]},
+        }));
+        let answer = message("m-2", json!({"type": "text", "text": "The answer."}));
+        let early = heartbeat("hook-Stop-u-1-heartbeat-0", "Stop", 1);
+        let late = heartbeat("hook-Stop-u-1-heartbeat-1", "Stop", 30);
+        let endless = |line: &str| format!("while :; do {line}; /bin/sleep 0.1; done");
+
+        // A final reply, then only Stop heartbeats: done with the reply, its usage and a warning.
+        let (result, log, elapsed) = fake_claude_job(
+            &format!(
+                "{init}; {bash}; {bash_done}; {answer}; {early}; {}",
+                endless(&late)
+            ),
+            long,
+            grace,
+        )?;
+        assert_eq!(result["status"], "done", "{result}");
+        assert_eq!(result["text"], "The answer.");
+        assert_eq!(result["session_id"], "s-1");
+        assert_eq!(result["input_tokens"], 10);
+        assert_eq!(result["output_tokens"], 4);
+        assert_eq!(result["warnings"], json!([STOP_HOOK_CUT]));
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        assert!(log.contains("a Stop hook was still running"), "{log}");
+
+        // A tool call is pending, so there is no final reply. The heartbeats are not output
+        // either: the idle limit ends the job.
+        let idle = Duration::from_secs(1);
+        let (result, _, elapsed) =
+            fake_claude_job(&format!("{init}; {bash}; {}", endless(&late)), idle, grace)?;
+        assert_eq!(result["status"], "timeout", "{result}");
+        assert!(result.get("warnings").is_none(), "{result}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_hook_that_ends_may_send_the_agent_back_to_work() -> Result<()> {
+        let init = print_line(json!({"type": "system", "subtype": "init", "session_id": "s-1"}));
+        let first = message("m-1", json!({"type": "text", "text": "Too early."}));
+        let hook = heartbeat("hook-Stop-u-1-heartbeat-0", "Stop", 0);
+        let second = message("m-2", json!({"type": "text", "text": "The answer."}));
+        let result = print_line(json!({
+            "type": "result",
+            "is_error": false,
+            "result": "The answer.",
+            "session_id": "s-1",
+            "usage": {"input_tokens": 10, "output_tokens": 4},
+        }));
+        // The agent stays silent for longer than the grace after the hook ended.
+        let (result, log, _) = fake_claude_job(
+            &format!("{init}; {first}; {hook}; /bin/sleep 1; {second}; {hook}; {result}"),
+            Duration::from_secs(20),
+            Duration::from_millis(500),
+        )?;
+        assert_eq!(result["status"], "done", "{result}");
+        assert_eq!(result["text"], "The answer.");
+        assert!(result.get("warnings").is_none(), "{result}");
+        assert!(!log.contains("a Stop hook was still running"), "{log}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn heartbeats_of_a_tool_still_count_as_output() -> Result<()> {
+        let init = print_line(json!({"type": "system", "subtype": "init", "session_id": "s-1"}));
+        let bash = message(
+            "m-1",
+            json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "x"}}),
+        );
+        let beat = heartbeat("toolu_1", "Bash", 30);
+        let result = print_line(json!({
+            "type": "result", "is_error": false, "result": "The answer.", "session_id": "s-1",
+        }));
+        // Three seconds of heartbeats, twice the idle limit.
+        let beats = format!("for i in 1 2 3 4 5 6; do {beat}; /bin/sleep 0.5; done");
+        let (result, _, _) = fake_claude_job(
+            &format!("{init}; {bash}; {beats}; {result}"),
+            Duration::from_millis(1500),
+            Duration::from_millis(300),
+        )?;
+        assert_eq!(result["status"], "done", "{result}");
+        assert_eq!(result["text"], "The answer.");
+        assert!(result.get("warnings").is_none(), "{result}");
         Ok(())
     }
 }

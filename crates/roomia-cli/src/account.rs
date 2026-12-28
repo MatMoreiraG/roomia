@@ -247,7 +247,7 @@ fn login_command(account: &Account, dir: PathBuf) -> Command {
 fn cli_login(service: &str, mut config: Config) -> Command {
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
         .unwrap_or_else(|_| service.to_owned());
-    let mut cmd = Command::new(program);
+    let mut cmd = roomia_platform::cli::command(program);
     match service {
         "codex" => cmd.args(codex::account::LOGIN_ARGS),
         // Claude Code and OpenCode.

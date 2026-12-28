@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     hash::{Hash, Hasher},
+    io::{BufRead, BufReader, Read},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -11,12 +12,15 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     room::Room,
+    settings::TomlFile,
     vault::{
         NoteActor, RebuildReport, Vault,
-        garden::{self, GardenPlan, GardenRun, ReviewPlan},
+        affects::Affects,
+        garden::{self, GardenPlan, GardenRun, ReviewAgent, ReviewPlan},
         inventory,
         metrics::{self, ReviewRecord},
         note::Note,
+        parts,
         stale::Staleness,
     },
 };
@@ -30,6 +34,7 @@ use super::vault_index_sync::{
     DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan, stat_walk,
     stat_walk_periodic,
 };
+use super::wiki_parts::{ExplainDone, ExplainRequest, WikiChange, WikiRead};
 
 /// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.
 const ROOT_MAPS: [&str; 2] = ["Start.md", "Guide.md"];
@@ -118,6 +123,8 @@ pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
         .into_iter()
         .map(MemoryNote::from)
         .filter(|note| include_logs || !is_log_path(&note.path))
+        // Empty notes are hidden from the tab and stay on disk.
+        .filter(|note| !note.note.is_unfilled())
         .collect();
     if vault.exists() {
         for name in ROOT_MAPS {
@@ -310,6 +317,7 @@ fn snapshot_from_index(
     for note in index
         .notes()
         .filter(|note| include_logs || !is_log_path(note.path()))
+        .filter(|note| !note.unfilled())
     {
         indexed.notes.push(stub_of(&note));
         indexed.facts.push(note.graph_note());
@@ -463,6 +471,15 @@ pub fn staleness(room_path: &Path) -> Result<HashMap<String, Staleness>, String>
         .into_iter()
         .map(|note| (note.path, note.state))
         .collect())
+}
+
+/// What the file of the file note at `note` affects; `None` when it names no file. The first
+/// call reads the whole project: run it off the UI thread.
+pub fn affects(room_path: &Path, note: &str) -> Result<Option<Affects>, String> {
+    let room = open_room(room_path)?;
+    Vault::at(room.path(), &room.workspace())
+        .affects(note)
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// Brings the disk index up to date (see [`refresh`]); the tests' entry point.
@@ -624,16 +641,68 @@ pub fn review_plan(room_path: &Path) -> Result<ReviewPlan, String> {
     let error = |error: anyhow::Error| format!("{error:#}");
     let mut plan = vault.review_plan().map_err(error)?;
     plan.agents = garden::review_agents(&room).map_err(error)?;
-    // The leader's account is never the default reviewer.
+    mark_leader(&mut plan.agents);
+    Ok(plan)
+}
+
+/// Marks the account the leader session runs on, which is never the default pick.
+fn mark_leader(agents: &mut [ReviewAgent]) {
     if let Some(leader) = std::env::var(roomia_core::instances::LEADER_VAR)
         .ok()
         .filter(|name| !name.is_empty())
     {
-        for agent in plan.agents.iter_mut().filter(|agent| agent.agent == leader) {
+        for agent in agents.iter_mut().filter(|agent| agent.agent == leader) {
             agent.leader = true;
         }
     }
-    Ok(plan)
+}
+
+/// The Memory tab's wiki parts screen: the parts with their estimates and states, and the agents
+/// to pick from. With the wiki off nothing is listed. Calls no agent. Blocking: call it off the
+/// UI thread.
+pub fn wiki_parts(room_path: &Path) -> Result<WikiRead, String> {
+    let room = open_room(room_path)?;
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.wiki() {
+        return Ok(WikiRead::Off);
+    }
+    let error = |error: anyhow::Error| format!("{error:#}");
+    let options = inventory::Options {
+        room: Some(room.path().to_owned()),
+        ..Default::default()
+    };
+    // The record of what was written lies beside `vault-index.json`.
+    let records = room.path().join(parts::RECORDS_FILE);
+    let listing = parts::list(&workspace, &records, &options).map_err(error)?;
+    let mut agents = garden::review_agents(&room).map_err(error)?;
+    mark_leader(&mut agents);
+    Ok(WikiRead::On {
+        listing,
+        agents,
+        auto_update: vault.wiki_auto_update(),
+        saved_agent: vault.wiki_agent(),
+    })
+}
+
+/// Writes one wiki setting of the room, under `[vault]` in its room.toml. Memory is not
+/// affected. Blocking: call it off the UI thread.
+pub fn set_wiki(room_path: &Path, change: &WikiChange) -> Result<(), String> {
+    let (key, value) = match change {
+        WikiChange::Wiki(on) => ("vault.wiki", toml_edit::Value::from(*on)),
+        WikiChange::AutoUpdate(on) => ("vault.wiki_auto_update", toml_edit::Value::from(*on)),
+        WikiChange::Agent(name) => ("vault.wiki_agent", toml_edit::Value::from(name.as_str())),
+    };
+    let room = open_room(room_path)?;
+    let config = room.path().join("room.toml");
+    let mut file = TomlFile::load(&config).map_err(|error| format!("{error:#}"))?;
+    let check = |text: &str| {
+        toml::from_str::<toml::Table>(text)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    };
+    file.set(key, value, check)
+        .map_err(|error| error.to_string())
 }
 
 /// Lines in the room's `vault-reviews.jsonl` now, so a review run reads only what it appends.
@@ -706,17 +775,103 @@ fn run_cli(mut command: std::process::Command, what: &str) -> Result<String, Str
         .output()
         .map_err(|error| words::could_not_run(&error.to_string()))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let error = stderr
-            .lines()
-            .rev()
-            .find(|line| line.starts_with("Error"))
-            .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
-            .map(|line| line.trim_start_matches("Error: ").to_owned())
-            .unwrap_or_else(|| words::command_failed(what));
-        return Err(error);
+        return Err(error_line(&String::from_utf8_lossy(&output.stderr), what));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The last `Error` line of a failed command, or its last line with text.
+fn error_line(stderr: &str, what: &str) -> String {
+    stderr
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("Error"))
+        .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
+        .map(|line| line.trim_start_matches("Error: ").to_owned())
+        .unwrap_or_else(|| words::command_failed(what))
+}
+
+fn explain_command(
+    binary: &Path,
+    room: &Path,
+    agent: &str,
+    parts: &[String],
+) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .args(["vault", "explain", "--apply", "--stop-on-stdin", "--agent"])
+        .arg(agent)
+        .args(parts.iter().map(|part| format!("--part={part}")))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    command
+}
+
+/// The last line of `roomia vault explain --apply`: `Explain done|stopped: A calls made, B left,
+/// C pages written, D claims filed`.
+fn explain_done(line: &str) -> Option<ExplainDone> {
+    let (stopped, rest) = match line.strip_prefix("Explain done: ") {
+        Some(rest) => (false, rest),
+        None => (true, line.strip_prefix("Explain stopped: ")?),
+    };
+    let mut counts = rest.split(", ").map(|count| {
+        count
+            .split_whitespace()
+            .next()
+            .and_then(|number| number.parse::<usize>().ok())
+    });
+    Some(ExplainDone {
+        stopped,
+        made: counts.next()??,
+        left: counts.next()??,
+        pages: counts.next()??,
+        claims: counts.next()??,
+    })
+}
+
+/// `roomia vault explain --apply` for Generate. The request's control gets each printed line and
+/// holds the command's standard input, which a stop closes. Blocking for the whole run: call it
+/// off the UI thread.
+pub fn run_explain(
+    binary: Result<PathBuf, String>,
+    room_path: &Path,
+    request: &ExplainRequest,
+) -> Result<ExplainDone, String> {
+    const WHAT: &str = "roomia vault explain";
+    let binary = binary.map_err(|error| words::no_binary(&error))?;
+    let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+    let mut child = explain_command(&binary, room_path, &request.agent, &request.parts)
+        .spawn()
+        .map_err(|error| words::could_not_run(&error.to_string()))?;
+    if let Some(stdin) = child.stdin.take() {
+        request.control.hold(stdin);
+    }
+    // Read aside, so a command that writes much of it cannot block on a full pipe.
+    let errors = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    });
+    let mut done = None;
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            request.control.line(&line);
+            done = explain_done(&line).or(done);
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|error| words::could_not_run(&error.to_string()))?;
+    if !status.success() {
+        let errors = errors.and_then(|thread| thread.join().ok());
+        return Err(error_line(&errors.unwrap_or_default(), WHAT));
+    }
+    done.ok_or_else(|| words::command_failed(WHAT))
 }
 
 /// Lines in the room's garden log now, so a refresh reads only the runs it appends.
@@ -900,6 +1055,46 @@ mod tests {
                 "1000"
             ]
         );
+    }
+
+    #[test]
+    fn explain_command_runs_the_cli_apply_path_for_the_parts() {
+        let command = super::explain_command(
+            std::path::Path::new("/opt/roomia"),
+            std::path::Path::new("/work/room"),
+            "codex",
+            &["crates/core".to_owned(), ".".to_owned()],
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--room",
+                "/work/room",
+                "vault",
+                "explain",
+                "--apply",
+                "--stop-on-stdin",
+                "--agent",
+                "codex",
+                "--part=crates/core",
+                "--part=."
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_explain_line_gives_the_counts() {
+        let line = "Explain stopped: 2 calls made, 3 left, 4 pages written, 5 claims filed";
+        let done = super::ExplainDone {
+            stopped: true,
+            made: 2,
+            left: 3,
+            pages: 4,
+            claims: 5,
+        };
+        assert_eq!(super::explain_done(line), Some(done));
+        assert_eq!(super::explain_done("Explain call 1 of 2: 3 files"), None);
     }
 
     #[test]
@@ -1292,6 +1487,32 @@ mod tests {
         };
         assert_eq!(stats.removed, 1);
         assert_eq!(stats.reparsed, 0);
+    }
+
+    #[test]
+    fn an_empty_stub_is_hidden_from_both_reads_and_stays_on_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let (room_path, root) = indexed_vault(temp.path());
+        let empty = root.join("knowledge/empty.md");
+        let text = "---\ntype: concept\nsummary: \"empty: not described yet\"\nwriter: roomia\n\
+                    status: stub\n---\nempty: not described yet\n\n## What it is\n";
+        fs::write(&empty, text).unwrap();
+
+        let full = read(&room_path, true).unwrap();
+        let indexed = refresh_in(&room_path, true, None, None, &cache, HardwareLevel::Auto)
+            .unwrap()
+            .expect("a first snapshot");
+        for snapshot in [&full, &indexed] {
+            assert!(!snapshot.notes.is_empty());
+            assert!(
+                snapshot
+                    .notes
+                    .iter()
+                    .all(|note| note.path != "knowledge/empty.md")
+            );
+        }
+        assert_eq!(fs::read_to_string(&empty).unwrap(), text);
     }
 
     /// Acceptance (H13): the periodic refresh keeps stubs only, reads no `.md` when nothing

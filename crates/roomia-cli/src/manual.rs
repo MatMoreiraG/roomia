@@ -29,7 +29,7 @@ const LEADER: &str = "leader";
 const LEADER_CARD: &str = include_str!("../../roomia-core/agents/leader.md");
 const OWN_ACCOUNTS: &str =
     "Use accounts you own. Each instance with a separate login is for one of your own accounts.";
-const TEST_COUNTS: &str = "The check gate runs the tests. Do not ask the agent to run tests or \
+const TEST_COUNTS: &str = "The merge queue runs the tests. Do not ask the agent to run tests or \
      report counts. The counts are in the merge record of job_result.";
 
 fn card(adapter: &str) -> Option<&'static str> {
@@ -239,18 +239,7 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         .as_ref()
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
-    let quota_unanswered = general
-        .as_ref()
-        .map(|file| file.settings().approvals.quota_ask)
-        .unwrap_or_default();
-    let quota_policy = match quota_unanswered {
-        roomia_core::settings::ApprovalTimeout::Allow => {
-            "At an ask level the call waits up to 60 s for the user's approval, in the Roomia app or with `roomia approvals` in the user's own terminal (never yours); a denial refuses it (do not repeat it, choose another agent or account) and no answer approves it. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
-        }
-        roomia_core::settings::ApprovalTimeout::Deny => {
-            "At an ask level the call waits up to 60 s for the user's approval, in the Roomia app or with `roomia approvals` in the user's own terminal (never yours); if the user denies it or nobody answers, it is refused: do not repeat it, choose another agent or account. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels."
-        }
-    };
+    let quota_policy = "At an ask level a standing policy for this account decides, or the user has 60 s to answer in the leader terminal, the Roomia app or another terminal with `roomia approvals answer`. A denial or silence refuses the call. At the cap Roomia refuses or stops calls. Run roomia limits for effective levels.";
     let model = settings.default_model(agent.account_name(), &call_defaults);
     let providers = (agent.adapter() == Agent::Opencode).then(|| {
         let mut config = Config::default();
@@ -403,7 +392,7 @@ mod tests {
         fs::create_dir_all(&room).unwrap();
         let card = compose("summary: test", Some(&user), &room, "codex", true);
         assert!(!card.contains("notes"), "{card}");
-        assert!(card.contains("The check gate runs the tests."), "{card}");
+        assert!(card.contains("The merge queue runs the tests."), "{card}");
         assert!(card.contains("the merge record of job_result"), "{card}");
         write_notes(&user, "codex", &"line\n".repeat(100));
         write_notes(&room, "codex", "room line");

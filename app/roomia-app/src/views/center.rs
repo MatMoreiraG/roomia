@@ -20,7 +20,7 @@ use gpui::{
 
 mod chat_preview;
 
-use roomia_core::models::display_name;
+use roomia_core::{cost_summary::tokens, leader_usage::TokenTotals, models::display_name};
 
 use super::{
     MOTION_FRAME, RoomiaApp, Tab, marquee,
@@ -50,7 +50,10 @@ use crate::{
 };
 
 mod words {
+    use roomia_core::leaders::{WakeClass, wake_class};
     use roomia_i18n::t;
+
+    use crate::state::wake::DeliveryStage;
 
     pub fn remove_from_layout() -> &'static str {
         t("center.remove_from_layout", "Remove from layout")
@@ -81,9 +84,6 @@ mod words {
         .replace("{total}", &total.to_string())
         .replace("{busy}", &busy.to_string())
     }
-    pub fn chairs_in_gate(count: usize) -> String {
-        t("center.chairs_in_gate", ", {count} in gate").replace("{count}", &count.to_string())
-    }
     pub fn chairs_waiting_review(count: usize) -> String {
         t(
             "center.chairs_waiting_review",
@@ -93,14 +93,6 @@ mod words {
     }
     pub fn chairs_testing(count: usize) -> String {
         t("center.chairs_testing", "{count} testing").replace("{count}", &count.to_string())
-    }
-    pub fn gate_testing(job_id: &str, minutes: i64) -> String {
-        t("center.gate_testing", "gate: {job_id} testing {minutes}m")
-            .replace("{job_id}", job_id)
-            .replace("{minutes}", &minutes.to_string())
-    }
-    pub fn gate_blocked(job_id: &str) -> String {
-        t("center.gate_blocked", "blocked: {job_id}").replace("{job_id}", job_id)
     }
     pub fn drop_open_room() -> &'static str {
         t("center.drop_open_room", "Open room")
@@ -163,6 +155,15 @@ mod words {
             "leader running elsewhere",
         )
     }
+    pub fn idle_mail() -> &'static str {
+        t("center.idle_mail", "idle, unread mail")
+    }
+    pub fn idle_mail_tip() -> &'static str {
+        t(
+            "center.idle_mail_tip",
+            "The leader’s terminal is quiet and its mail is unread. Type in the terminal to ask it to read the mail.",
+        )
+    }
     pub fn wake_pending() -> &'static str {
         t("center.wake_pending", "wake pending")
     }
@@ -178,6 +179,57 @@ mod words {
             "Mail is waiting and the leader could not be woken: {reason}",
         )
         .replace("{reason}", reason)
+    }
+    /// Tooltip of the leader's status line: how this leader is woken and how far the newest
+    /// wake got. Only Codex and OpenCode wakes are sent, and so tracked, by the app.
+    pub fn wake_tip(program: &str, unavailable: bool, delivery: Option<DeliveryStage>) -> String {
+        let (mechanism, tracked) = match (program, wake_class(program)) {
+            _ if unavailable => (t("center.wake_via_none", "none"), false),
+            ("codex", _) => (t("center.wake_via_codex", "codex queue"), true),
+            ("opencode", _) => (t("center.wake_via_opencode", "OpenCode server"), true),
+            ("claude", _) => (
+                t(
+                    "center.wake_via_claude",
+                    "Claude Code job channel, if enabled",
+                ),
+                false,
+            ),
+            (_, WakeClass::Recurring) => (
+                t("center.wake_via_shell", "the leader’s background mail wait"),
+                false,
+            ),
+            (_, WakeClass::CompletionBased) => (
+                t(
+                    "center.wake_via_subagent",
+                    "the leader’s background subagent",
+                ),
+                false,
+            ),
+            _ => (t("center.wake_via_none", "none"), false),
+        };
+        if !tracked {
+            return t(
+                "center.wake_tip_untracked",
+                "Wake: {mechanism}. The app does not track its delivery.",
+            )
+            .replace("{mechanism}", mechanism);
+        }
+        let state = match delivery {
+            None => t("center.wake_delivery_none", "nothing sent yet"),
+            Some(DeliveryStage::Queued) => t("center.wake_delivery_queued", "queued, not sent"),
+            Some(DeliveryStage::Requested) => {
+                t("center.wake_delivery_requested", "requested, not confirmed")
+            }
+            Some(DeliveryStage::Confirmed) => t("center.wake_delivery_confirmed", "confirmed"),
+            Some(DeliveryStage::Consumed) => t("center.wake_delivery_consumed", "consumed"),
+            Some(DeliveryStage::Failed) => t("center.wake_delivery_failed", "failed"),
+        };
+        t(
+            "center.wake_tip",
+            "Wake: {mechanism}. Last delivery: {state}.",
+        )
+        .replace("{mechanism}", mechanism)
+        .replace("{state}", state)
     }
     pub fn leader_exit(exit: &str) -> String {
         t("center.leader_exit", "leader {exit}").replace("{exit}", exit)
@@ -293,6 +345,30 @@ mod words {
     pub fn fact_chairs() -> &'static str {
         t("center.fact_chairs", "Chairs")
     }
+    pub fn fact_leader_session() -> &'static str {
+        t("center.fact_leader_session", "Leader session")
+    }
+    pub fn fact_leader_today() -> &'static str {
+        t("center.fact_leader_today", "Active today")
+    }
+    pub fn fact_leader_week() -> &'static str {
+        t("center.fact_leader_week", "Active 7 days")
+    }
+    pub fn fact_leader_tokens() -> &'static str {
+        t("center.fact_leader_tokens", "Leader tokens")
+    }
+    pub fn claude_code_only() -> &'static str {
+        t("center.claude_code_only", "Claude Code only")
+    }
+    pub fn leader_tokens(input: &str, cached: &str, output: &str) -> String {
+        t(
+            "center.leader_tokens",
+            "{input} in · {cached} cached · {output} out",
+        )
+        .replace("{input}", input)
+        .replace("{cached}", cached)
+        .replace("{output}", output)
+    }
     pub fn chairs_busy_of_total(busy: usize, total: usize) -> String {
         t("center.chairs_busy_of_total", "{busy} of {total} busy")
             .replace("{busy}", &busy.to_string())
@@ -385,20 +461,16 @@ fn pane_close_warning(busy: usize) -> Option<String> {
     Some(words::end_session_warning(&chairs))
 }
 
-/// The Chairs card title. Every held chair counts as working, and those in the check gate are
-/// named: `sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)`.
+/// The Chairs card title. Every held chair counts as working, and those waiting for review or
+/// testing are named: `sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)`.
 fn chairs_meta(
     name: &str,
     chairs_total: usize,
     chairs_busy: usize,
     testing: usize,
     review: usize,
-    gate: usize,
 ) -> String {
-    let mut meta = words::chairs_meta(name, chairs_total, chairs_busy);
-    if gate > 0 {
-        meta.push_str(&words::chairs_in_gate(gate));
-    }
+    let meta = words::chairs_meta(name, chairs_total, chairs_busy);
     let mut phases = Vec::new();
     if review > 0 {
         phases.push(words::chairs_waiting_review(review));
@@ -426,31 +498,12 @@ struct BusyChair {
     agent: String,
 }
 
-/// A chair-less row of the Chairs card; the job id stays so the row can open the job's chat.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum GateRow {
-    Testing { job_id: String, minutes: i64 },
-    Blocked { job_id: String },
-}
-
-impl GateRow {
-    fn job_id(&self) -> &str {
-        match self {
-            Self::Testing { job_id, .. } | Self::Blocked { job_id } => job_id,
-        }
-    }
-
-    fn text(&self) -> String {
-        match self {
-            Self::Testing { job_id, minutes } => words::gate_testing(job_id, *minutes),
-            Self::Blocked { job_id } => words::gate_blocked(job_id),
-        }
-    }
-}
-
 impl Center {
     pub(super) fn new(prefer_saved_focus: bool, cx: &mut Context<RoomiaApp>) -> Self {
-        let layout_path = std::env::var_os("XDG_STATE_HOME")
+        let layout_path =
+            roomia_core::quota::config_root().map(|config| config.join("layout.toml"));
+        // Where older versions kept it.
+        let old_path = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .or_else(|| {
@@ -458,7 +511,9 @@ impl Center {
             })
             .map(|state| state.join("roomia/layout.toml"));
         Self {
-            layout: layout_path.as_deref().and_then(panes::load),
+            layout: layout_path
+                .as_deref()
+                .and_then(|path| panes::load_or_adopt(path, old_path.as_deref())),
             prefer_saved_focus,
             layout_path,
             save: Arc::default(),
@@ -1466,6 +1521,7 @@ impl RoomiaApp {
             TopCard::SwitchLeader
             | TopCard::Rooms
             | TopCard::VaultActions
+            | TopCard::JobsFilter(_)
             | TopCard::Setting(_) => (words::switch_leader(), "switch-leader-card"),
         };
         let (line, line_color, has_items) = match (which, details) {
@@ -1483,6 +1539,7 @@ impl RoomiaApp {
                 TopCard::SwitchLeader
                 | TopCard::Rooms
                 | TopCard::VaultActions
+                | TopCard::JobsFilter(_)
                 | TopCard::Setting(_),
                 Some(details),
             ) => (details.name.clone(), c.muted, false),
@@ -1651,6 +1708,7 @@ impl RoomiaApp {
             TopCard::SwitchLeader
             | TopCard::Rooms
             | TopCard::VaultActions
+            | TopCard::JobsFilter(_)
             | TopCard::Setting(_) => (words::switch_leader().to_owned(), Vec::new(), None),
         };
         let caption = |text: String| {
@@ -2011,34 +2069,60 @@ impl RoomiaApp {
             .child(leader_control)
             .map(|el| {
                 if let Some(pane) = terminal.filter(|pane| pane.live()) {
-                    el.child(leader_status(&theme, pane.status.as_ref()))
-                        .when(pane.wake_pending, |el| {
-                            el.child(pill(
+                    let wake_tip = words::wake_tip(
+                        &pane.program,
+                        pane.wake_unavailable.is_some(),
+                        pane.wake_delivery,
+                    );
+                    let wake_id = format!("wake-state-{}", selected.display());
+                    el.child(
+                        leader_status(&theme, pane.status.as_ref())
+                            .id(SharedString::from(wake_id))
+                            .tooltip(wrapped_tip(
+                                wake_tip.into(),
+                                theme.clone(),
+                                self.fonts.ui.clone(),
+                                s.chair_tooltip_width,
+                            )),
+                    )
+                    .when(pane.idle_mail_shown, |el| {
+                        let id = format!("idle-mail-{}", selected.display());
+                        el.child(
+                            pill(
                                 &theme,
-                                words::wake_pending(),
-                                c.muted,
-                                c.muted.alpha(theme.opacity.pill_soft),
-                            ))
-                        })
-                        .when_some(
-                            match (&pane.wake_unavailable, &pane.wake_failure) {
-                                (Some(reason), _) => {
-                                    Some((words::wake_unavailable(), reason.clone()))
-                                }
-                                (None, Some(reason)) => {
-                                    Some((words::wake_failed(), words::wake_failed_tip(reason)))
-                                }
-                                (None, None) => None,
-                            },
-                            |el, (label, tip)| {
-                                let id = format!("wake-failed-{}", selected.display());
-                                el.child(
-                                    pill(
-                                        &theme,
-                                        label,
-                                        c.bad,
-                                        c.bad.alpha(theme.opacity.pill_soft),
-                                    )
+                                words::idle_mail(),
+                                c.warn,
+                                c.warn.alpha(theme.opacity.pill_soft),
+                            )
+                            .id(SharedString::from(id))
+                            .tooltip(wrapped_tip(
+                                words::idle_mail_tip().into(),
+                                theme.clone(),
+                                self.fonts.ui.clone(),
+                                s.chair_tooltip_width,
+                            )),
+                        )
+                    })
+                    .when(pane.wake_pending, |el| {
+                        el.child(pill(
+                            &theme,
+                            words::wake_pending(),
+                            c.muted,
+                            c.muted.alpha(theme.opacity.pill_soft),
+                        ))
+                    })
+                    .when_some(
+                        match (&pane.wake_unavailable, &pane.wake_failure) {
+                            (Some(reason), _) => Some((words::wake_unavailable(), reason.clone())),
+                            (None, Some(reason)) => {
+                                Some((words::wake_failed(), words::wake_failed_tip(reason)))
+                            }
+                            (None, None) => None,
+                        },
+                        |el, (label, tip)| {
+                            let id = format!("wake-failed-{}", selected.display());
+                            el.child(
+                                pill(&theme, label, c.bad, c.bad.alpha(theme.opacity.pill_soft))
                                     .id(SharedString::from(id))
                                     .tooltip(wrapped_tip(
                                         tip.into(),
@@ -2046,9 +2130,9 @@ impl RoomiaApp {
                                         self.fonts.ui.clone(),
                                         s.chair_tooltip_width,
                                     )),
-                                )
-                            },
-                        )
+                            )
+                        },
+                    )
                 } else if elsewhere {
                     el.child(pill(
                         &theme,
@@ -2576,6 +2660,33 @@ impl RoomiaApp {
                 words::chairs_busy_of_total(details.chairs_busy, details.chairs_total),
             ),
         ];
+        let leader_tokens = details.leader_usage.map(|usage| {
+            let value = |totals: TokenTotals| {
+                words::leader_tokens(
+                    &tokens(
+                        totals
+                            .input_tokens
+                            .saturating_add(totals.cache_creation_input_tokens),
+                    ),
+                    &tokens(totals.cache_read_input_tokens),
+                    &tokens(totals.output_tokens),
+                )
+            };
+            [
+                // Only the Claude Code status line records them; another CLI may be leading.
+                (
+                    words::fact_leader_tokens(),
+                    words::claude_code_only().to_owned(),
+                ),
+                (words::fact_leader_session(), value(usage.session)),
+                (
+                    roomia_i18n::t("center.fact_leader_quota", "Session quota use"),
+                    usage.session_share.summary(),
+                ),
+                (words::fact_leader_today(), value(usage.today)),
+                (words::fact_leader_week(), value(usage.week)),
+            ]
+        });
         let label_width = s.sidebar_width * 0.36;
         let issues = details
             .account_issues
@@ -2583,12 +2694,12 @@ impl RoomiaApp {
             .map(|(account, error)| format!("{account}: {error}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let facts =
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(s.tiny))
-                .children(facts.into_iter().chain(skipped).map(|(label, value)| {
+        let facts = div().flex().flex_col().gap(px(s.tiny)).children(
+            facts
+                .into_iter()
+                .chain(leader_tokens.into_iter().flatten())
+                .chain(skipped)
+                .map(|(label, value)| {
                     div()
                         .flex()
                         .gap(px(s.pad_small))
@@ -2609,7 +2720,8 @@ impl RoomiaApp {
                                 .text_ellipsis()
                                 .child(value),
                         )
-                }));
+                }),
+        );
 
         let jobs_title = if details.jobs.is_empty() {
             words::no_unfinished_jobs().to_owned()
@@ -2749,7 +2861,6 @@ impl RoomiaApp {
                     details.chairs_busy,
                     testing,
                     review,
-                    details.gate_jobs().count(),
                 );
                 if details.unread > 0 {
                     meta.push_str(&words::unread_suffix(details.unread));
@@ -2764,17 +2875,7 @@ impl RoomiaApp {
                     .busy_elsewhere
                     .iter()
                     .filter(|chair| chair.room != details.room);
-                let gate_rows: Vec<GateRow> = details
-                    .gate_jobs()
-                    .map(|job| GateRow::Testing {
-                        job_id: job.id.clone(),
-                        minutes: job.elapsed_seconds.max(0) / 60,
-                    })
-                    .chain(details.blocked_merges().map(|entry| GateRow::Blocked {
-                        job_id: entry.id.clone(),
-                    }))
-                    .collect();
-                let tile_count = details.chairs.len() + foreign.clone().count() + gate_rows.len();
+                let tile_count = details.chairs.len() + foreign.clone().count();
                 let body = if tile_count == 0 {
                     self.chairs_note(words::no_chairs_configured())
                 } else {
@@ -2807,10 +2908,7 @@ impl RoomiaApp {
                                 .children(
                                     foreign
                                         .map(|chair| tile().child(self.foreign_chair(chair, cx))),
-                                )
-                                .children(gate_rows.into_iter().map(|row| {
-                                    tile().child(self.gate_row(&details.room, row, cx))
-                                })),
+                                ),
                         )
                         .into_any_element()
                 };
@@ -2868,41 +2966,6 @@ impl RoomiaApp {
         // `body_height` is the most it grows before the body scrolls.
         .flex_none()
         .max_h(px(s.card_height_with_body(body_height)))
-    }
-
-    /// A chair-less row: a job in the check gate, or a merge blocked until a retry.
-    fn gate_row(&self, room: &Path, row: GateRow, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = &self.theme;
-        let s = &theme.sizes;
-        let label = row.text();
-        let messages = self.chat_recent(room, row.job_id(), chat_preview::HOVER_MESSAGES);
-        let (room, job_id) = (room.to_owned(), row.job_id().to_owned());
-        let origin = self.shown_tab();
-        div()
-            .id(SharedString::from(format!("gate-row-{job_id}")))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_chat(room.clone(), job_id.clone(), origin, cx);
-            }))
-            .h(px(s.free_chair_height()))
-            .px(px(s.pad_small))
-            .rounded(px(theme.radii.chair))
-            .border_1()
-            .border_color(hsla(theme.colors.line))
-            .bg(hsla(theme.colors.raised))
-            .line_height(px(s.chair_line_height()))
-            .text_size(px(s.text_label))
-            .text_color(hsla(theme.colors.muted))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .tooltip(chat_preview::balloon(
-                label.clone(),
-                messages,
-                theme.clone(),
-                self.fonts.ui.clone(),
-            ))
-            .child(label)
     }
 
     fn foreign_chair(&self, chair: &BusyChair, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3463,25 +3526,53 @@ fn usage_colour(theme: &Theme, usage: Usage) -> Color {
 mod pane_tests {
     use super::{
         DropEdge, Split, chairs_meta, pane_close_choices, pane_close_warning, pixel_delta_to_ratio,
+        words,
     };
+    use crate::state::wake::DeliveryStage;
+
+    #[test]
+    fn wake_tip_names_the_mechanism_and_only_the_states_the_app_tracks() {
+        assert_eq!(
+            words::wake_tip("codex", false, None),
+            "Wake: codex queue. Last delivery: nothing sent yet."
+        );
+        for (stage, state) in [
+            (DeliveryStage::Requested, "requested, not confirmed"),
+            (DeliveryStage::Confirmed, "confirmed"),
+            (DeliveryStage::Consumed, "consumed"),
+        ] {
+            assert_eq!(
+                words::wake_tip("opencode", false, Some(stage)),
+                format!("Wake: OpenCode server. Last delivery: {state}.")
+            );
+        }
+        assert_eq!(
+            words::wake_tip("claude", false, None),
+            "Wake: Claude Code job channel, if enabled. The app does not track its delivery."
+        );
+        assert_eq!(
+            words::wake_tip("opencode", true, None),
+            "Wake: none. The app does not track its delivery."
+        );
+    }
 
     #[test]
     fn chairs_title_names_how_many_chairs_are_testing() {
-        // Without a gate job the text is what it always was.
+        // Without a testing or review chair the title has no suffix.
         assert_eq!(
-            chairs_meta("sala", 4, 0, 0, 0, 0),
+            chairs_meta("sala", 4, 0, 0, 0),
             "sala · 4 chairs · 0 working"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 0, 0, 0),
+            chairs_meta("sala", 4, 2, 0, 0),
             "sala · 4 chairs · 2 working"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 1, 0, 0),
+            chairs_meta("sala", 4, 2, 1, 0),
             "sala · 4 chairs · 2 working (1 testing)"
         );
         assert_eq!(
-            chairs_meta("sala", 4, 2, 1, 1, 0),
+            chairs_meta("sala", 4, 2, 1, 1),
             "sala · 4 chairs · 2 working (1 waiting for leader review, 1 testing)"
         );
     }

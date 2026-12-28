@@ -47,7 +47,7 @@ The shortest path on Ubuntu or Debian, reusing the README's commands. The full g
 
 roomia runs several AI coding CLIs on one project at once: one leader delegates jobs to the others, each in its own checkout. This guide takes you from a fresh machine to a first delegated call. Pick the path for your system, follow its steps in order, then continue with "First run".
 
-Linux is the main platform for now. It is tested on Arch Linux with Hyprland, and about 90% of the testing uses Claude Code as the leader. Other distributions and other leaders should work but have had much less use. Windows support is new and checked only in CI so far (see "Path C: Windows"). macOS is not supported yet.
+Linux is the main platform for now. It is tested on Arch Linux with Hyprland, and about 90% of the testing uses Claude Code as the leader. Other distributions and other leaders should work but have had much less use. Windows support is new and checked only in CI so far (see "Path C: Windows"). macOS is not supported yet; "Path D: macOS" installs what is there.
 
 What you are setting up:
 
@@ -273,6 +273,34 @@ On Windows the senior role runs inside [roomwrap](https://github.com/MatMoreiraG
 
 The first senior call, or OpenCode model list or usage reading, on a machine can take a while, because roomwrap grants its sandbox read access to your profile once. Programs installed outside your home and Windows' own folders are not visible inside the sandbox.
 
+## Path D: macOS
+
+macOS is not supported yet. CI builds and tests roomia there, but runs no test with the real sandbox.
+
+Delegated calls run inside [roomwrap](https://github.com/MatMoreiraG/roomwrap), which uses a macOS Seatbelt profile. It is required, and without it every delegated call fails.
+
+1. Install the command line tools (`xcode-select --install`) and Rust with rustup (https://rustup.rs). Open a new terminal afterwards.
+
+2. Clone the repo and run the installer from it:
+
+   ```sh
+   git clone https://github.com/MatMoreiraG/roomia.git
+   cd roomia
+   sh packaging/macos/install.sh
+   ```
+
+   It builds and installs `roomia` and `roomwrap` into cargo's bin folder (usually `~/.cargo/bin`). roomia looks for `roomwrap` next to its own executable, then in the system's program folders (such as `/opt/homebrew/bin` and `/usr/local/bin`), never on `PATH`. If you move `roomia`, move `roomwrap` with it. roomwrap is built from a fixed commit; `ROOMWRAP_REV` takes another full commit hash.
+
+3. Check that it works:
+
+   ```sh
+   roomia --version
+   ```
+
+4. Install and sign in to at least one agent CLI (see "The agent CLIs"), then go to "First run".
+
+Known limit: the sandbox has no access to the Keychain. A CLI that keeps its login only there, which includes Claude Code by default, is expected to report that it is logged out when roomia calls it (not verified on a Mac). Leading with it through `roomia lead` is not sandboxed and is not affected.
+
 ## Running the app
 
 Point it at your project:
@@ -359,7 +387,7 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
    tool_timeout_sec = 660
    ```
 
-   For Antigravity and Copilot, `roomia lead agy` and `roomia lead copilot` register the MCP server and load the room’s startup cards through session-local rules. For Devin, register the roomia MCP server with `devin mcp add` and start the leader with `roomia lead devin`; a Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin. The [MCP notes](crates/NOTES.md#mcp) cover Claude Code’s instruction length setting and the Codex startup and compaction hook.
+   For Antigravity and Copilot, `roomia lead agy` and `roomia lead copilot` register the MCP server and load the room’s startup cards through session-local rules. agy stops a tool call after three minutes, so `roomia lead agy` registers the server with a 180 s call limit: `call_agent` and `job_continue` then start jobs in the background even when asked to wait. For Devin, register the roomia MCP server with `devin mcp add` and start the leader with `roomia lead devin`; a Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin. The [MCP notes](crates/NOTES.md#mcp) cover Claude Code’s instruction length setting and the Codex startup and compaction hook.
 
 4. Make a first call. From your shell:
 

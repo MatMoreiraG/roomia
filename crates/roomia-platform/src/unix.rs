@@ -557,6 +557,40 @@ pub(crate) fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> io::R
     File::open(dir)?.set_modified(time)
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn rename_noreplace(parent: &File, source: &Path, target: &Path) -> io::Result<()> {
+    use nix::fcntl::{RenameFlags, renameat2};
+
+    renameat2(
+        parent,
+        source.file_name().unwrap(),
+        parent,
+        target.file_name().unwrap(),
+        RenameFlags::RENAME_NOREPLACE,
+    )
+    .map_err(io::Error::from)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn rename_noreplace(parent: &File, source: &Path, target: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::fd::AsRawFd};
+
+    let old = CString::new(source.file_name().unwrap().as_bytes())?;
+    let new = CString::new(target.file_name().unwrap().as_bytes())?;
+    let fd = parent.as_raw_fd();
+    // SAFETY: parent keeps fd open and both names are NUL-terminated for the call.
+    if unsafe { libc::renameatx_np(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+pub(crate) fn rename_noreplace(_parent: &File, _source: &Path, _target: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub(crate) fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
     fs::rename(tmp, dest)
 }
@@ -600,6 +634,16 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
 pub(crate) fn copy_text(text: &str) -> bool {
     use crate::desktop::pipe_to;
 
+    #[cfg(target_os = "macos")]
+    {
+        // pbcopy reads its input in the locale's encoding, and a C or unset locale garbles
+        // anything but ASCII.
+        let mut pbcopy = crate::programs::named("pbcopy");
+        pbcopy.env("LC_ALL", "en_US.UTF-8");
+        if crate::desktop::pipe_command(pbcopy, text.as_bytes()) {
+            return true;
+        }
+    }
     pipe_to("wl-copy", &[], text.as_bytes())
         || pipe_to("xclip", &["-selection", "clipboard"], text.as_bytes())
 }

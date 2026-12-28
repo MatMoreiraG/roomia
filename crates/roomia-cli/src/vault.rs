@@ -6,7 +6,7 @@ use std::{
     fs::{OpenOptions, TryLockError},
     path::{Component, Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -16,9 +16,12 @@ use roomia_core::{
     jobs::Jobs,
     leaders,
     platform::os::fs::FileLock as _,
+    roles::Role,
     room::Room,
     vault::{
         NewNote, NoteActor, NoteChange, Vault,
+        claims::{Claim, ClaimCheck},
+        explain_run::{Answer, Explained, Progress},
         garden::{self, Batch, GardenAuthor, GardenRun},
         install_block, inventory,
         lint::LintReport,
@@ -266,6 +269,145 @@ fn with_actor<T>(room: &Room, run: impl FnOnce(NoteActor<'_>) -> Result<T>) -> R
     run(writer.as_deref().map_or(NoteActor::User, NoteActor::Leader))
 }
 
+const NO_VAULT: &str = "This room has no vault yet; `roomia vault init` creates it.\n";
+
+/// `roomia vault claim add TEXT --lines FILE:FIRST[-LAST]`: quote the lines, file the claim and
+/// return its id. For the leader or user only: a claim is committed at once, not through a job's
+/// draft.
+pub fn add_claim(room: &Room, cwd: &Path, text: &str, lines: &[String]) -> Result<String> {
+    ensure!(
+        env::var_os("ROOMIA_JOB").is_none(),
+        "a job cannot add claims: this command requires the room leader or user"
+    );
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
+    with_actor(room, |actor| {
+        let evidence = lines
+            .iter()
+            .map(|value| {
+                let (file, first, last) = line_range(value)?;
+                let file = workspace_relative(&workspace, cwd, Path::new(file))?;
+                vault.quote(&file, first, last)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let claim = vault.file_claim(actor, text, evidence)?;
+        Ok(format!("{}\n", claim.id))
+    })
+}
+
+/// `FILE:FIRST` or `FILE:FIRST-LAST`.
+fn line_range(value: &str) -> Result<(&str, usize, usize)> {
+    let parsed = value.rsplit_once(':').and_then(|(file, range)| {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        Some((file, first.parse().ok()?, last.parse().ok()?))
+    });
+    parsed.with_context(|| format!("{value}: --lines takes FILE:FIRST or FILE:FIRST-LAST"))
+}
+
+/// `roomia vault claim list`: one line per stored claim, without checking it.
+pub fn list_claims(room: &Room) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let found = vault.claims()?;
+    let mut out = String::new();
+    for claim in &found.claims {
+        let places: Vec<String> = claim
+            .evidence
+            .iter()
+            .map(|evidence| format!("{}:{}", evidence.file, evidence.line))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}: {} ({}; {}, {})",
+            claim.id,
+            claim.text,
+            places.join(", "),
+            claim.writer,
+            claim.created
+        );
+    }
+    for (id, error) in &found.unreadable {
+        let _ = writeln!(out, "{id}: unreadable: {error}");
+    }
+    if out.is_empty() {
+        out.push_str("No claims.\n");
+    }
+    Ok(out)
+}
+
+/// The claim's label, id and text, then how each piece of its evidence stands.
+fn write_check(out: &mut String, claim: &Claim, check: &ClaimCheck) {
+    let _ = writeln!(out, "{}  {}: {}", check.label(), claim.id, claim.text);
+    for evidence in &check.evidence {
+        for line in evidence.describe().lines() {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
+}
+
+/// `roomia vault claim at FILE:LINE`: the claims that quote this line, wherever their lines were
+/// when they were written.
+pub fn claims_at(room: &Room, cwd: &Path, place: &str) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let (file, line) = place
+        .rsplit_once(':')
+        .and_then(|(file, line)| Some((file, line.parse::<usize>().ok()?)))
+        .filter(|(_, line)| *line > 0)
+        .with_context(|| format!("{place}: expected FILE:LINE"))?;
+    let file = workspace_relative(&workspace, cwd, Path::new(file))?;
+    let found = vault.claims_at(&file, line)?;
+    let mut out = String::new();
+    for (claim, check) in &found.claims {
+        write_check(&mut out, claim, check);
+    }
+    if out.is_empty() {
+        let _ = writeln!(out, "No claim quotes {file}:{line}.");
+    }
+    for (id, error) in &found.unreadable {
+        let _ = writeln!(out, "needs a look  {id}: unreadable: {error}");
+    }
+    Ok(out)
+}
+
+/// `roomia vault claim check [ID...]`: whether the quoted lines of each claim (all without ID)
+/// still hold in the workspace. No record changes.
+pub fn check_claims(room: &Room, ids: &[String]) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let mut found = vault.claims()?;
+    if !ids.is_empty() {
+        for id in ids {
+            ensure!(
+                found.claims.iter().any(|claim| claim.id == *id)
+                    || found.unreadable.iter().any(|(other, _)| other == id),
+                "no claim {id}"
+            );
+        }
+        found.claims.retain(|claim| ids.contains(&claim.id));
+        found.unreadable.retain(|(id, _)| ids.contains(id));
+    }
+    let mut out = String::new();
+    for (claim, check) in found.claims.iter().zip(vault.check_claims(&found.claims)) {
+        write_check(&mut out, claim, &check);
+    }
+    for (id, error) in &found.unreadable {
+        let _ = writeln!(out, "needs a look  {id}: unreadable: {error}");
+    }
+    if out.is_empty() {
+        out.push_str("No claims.\n");
+    }
+    Ok(out)
+}
+
 /// The lines `roomia vault stats` prints: totals and threshold checks from `vault-metrics.jsonl`.
 pub fn stats(room: &Room) -> Result<String> {
     let vault = Vault::at(room.path(), &room.workspace());
@@ -414,9 +556,14 @@ fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Resul
         (agent == "auto").then_some(garden::ROUTE_KIND),
         format!("{}{}", garden::BATCH_REASON_PREFIX, batch.id),
         None,
+        false,
+        None,
     )
 }
 
+/// With `alone` the packet is all the call gets: a fresh session, and
+/// [`crate::calls::Options::packet`]. Without a `role` the call gets the usual one.
+#[allow(clippy::too_many_arguments)]
 fn call_garden_job(
     room: &Room,
     agent: &str,
@@ -424,6 +571,8 @@ fn call_garden_job(
     kind: Option<&str>,
     reason: String,
     model: Option<&str>,
+    alone: bool,
+    role: Option<Role>,
 ) -> Result<GardenCall> {
     let started = crate::calls::call(
         room,
@@ -436,12 +585,15 @@ fn call_garden_job(
             }),
             kind: kind.map(str::to_owned),
             read_only: true,
+            role: role.map(|role| role.name().to_owned()),
             // Garden and review jobs only read, anywhere the packet points (#227).
             access: Some(roomia_core::access::JobAccess {
                 read: vec![".".to_owned()],
                 ..Default::default()
             }),
             no_report: true,
+            packet: alone,
+            continuation: alone.then_some(roomia_core::call_policy::Continue::Latest(false)),
             background: Some(true),
             interactive: false,
             plan: Some(crate::calls::PlanMembership::Outside(reason)),
@@ -514,6 +666,8 @@ fn call_reviewer(room: &Room, packet: &str, note: &str) -> Result<GardenCall> {
         Some("review"),
         format!("{}{note}", garden::REVIEW_REASON_PREFIX),
         None,
+        false,
+        None,
     )
 }
 
@@ -576,6 +730,8 @@ pub fn review(
                 (agent == "auto").then_some("review"),
                 format!("{}{}", garden::PENDING_REVIEW_REASON_PREFIX, note.note),
                 model,
+                false,
+                None,
             )?;
             let tokens = if call.tokens == 0 {
                 note.tokens
@@ -618,6 +774,258 @@ pub fn review(
         plan.limit
     );
     Ok(out)
+}
+
+/// Why the jobs of an explain run belong to no plan.
+const EXPLAIN_REASON: &str = "roomia vault explain: one writer call of the wiki";
+const AUTO_EXPLAIN_REASON: &str = "roomia vault explain --auto: refresh wiki after a job landed";
+
+/// `roomia vault explain --auto`: refreshes the wiki pages of parts queued by landed jobs, using
+/// `[vault] wiki_agent` (or the cheap default agent when unset). Failures are logged without
+/// failing the landing that spawned it.
+pub fn explain_auto(room: &Room, language: Option<&str>) -> Result<()> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() || !vault.wiki() || !vault.wiki_auto_update() {
+        say("Auto wiki: wiki or wiki_auto_update is off.");
+        return Ok(());
+    }
+    // A landing may queue parts while a pass is ending, and its own pass finds the lock held:
+    // so the queue is looked at again after the lock is let go.
+    loop {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(room.path().join(".vault-wiki-auto.lock"))
+            .context("could not open the auto-wiki lock")?;
+        match lock.try_lock_file() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                say("Auto wiki: a pass is already running.");
+                return Ok(());
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error).context("could not lock the auto-wiki pass");
+            }
+        }
+        let drained = drain_wiki_queue(room, &vault, language)?;
+        drop(lock);
+        let on = vault.wiki() && vault.wiki_auto_update();
+        if !drained || !on || !vault.wiki_auto_pending() {
+            return Ok(());
+        }
+    }
+}
+
+/// Refreshes the queued parts until none is left (`true`), or until the pass has to end; what
+/// was not written then stays queued for the next landing.
+fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Result<bool> {
+    let agent = match vault.wiki_agent() {
+        Some(agent) => agent,
+        None => {
+            let agents = garden::review_agents(room)?;
+            let Some(index) = garden::cheap_reviewer(&agents) else {
+                say("Auto wiki: no installed, enabled agent.");
+                return Ok(false);
+            };
+            agents[index].agent.clone()
+        }
+    };
+    let language = language.map_or_else(app_language, str::to_owned);
+    while vault.wiki() && vault.wiki_auto_update() {
+        let Some((parts, files)) = vault.take_wiki_auto()? else {
+            break;
+        };
+        let outcome = vault.refresh_wiki_parts(
+            &parts,
+            &files,
+            &language,
+            |prompt| {
+                let reason = AUTO_EXPLAIN_REASON.to_owned();
+                // A writer only reads, as in `explain`.
+                let role = Some(roomia_core::roles::Role::Viewer);
+                let call = call_garden_job(room, &agent, prompt, None, reason, None, true, role)?;
+                Ok(Answer {
+                    text: call.text,
+                    writer: call.account,
+                    job: call.job.unwrap_or_default(),
+                })
+            },
+            || !vault.wiki_auto_update(),
+            explain_step,
+        );
+        match outcome {
+            Ok(Some(done)) => {
+                let end = if done.stopped || done.failed.is_some() {
+                    "stopped"
+                } else {
+                    "done"
+                };
+                say(&format!(
+                    "Explain {end}: {} calls made, {} left, {} pages written, {} claims filed",
+                    done.made, done.left, done.pages, done.claims
+                ));
+                say_review(&done);
+                if done.stopped || done.failed.is_some() {
+                    // The changed files were already forgotten from the run log: naming them
+                    // again would pay twice for the calls that were answered.
+                    vault.requeue_wiki_auto(&parts, &Default::default())?;
+                    if let Some(error) = done.failed {
+                        say(&format!("Auto wiki stopped: {error}"));
+                    }
+                    return Ok(false);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                vault.requeue_wiki_auto(&parts, &files)?;
+                let message = format!("{error:#}");
+                if message.contains("already going") {
+                    say("Auto wiki: an explain run is already going.");
+                } else {
+                    say(&format!("Auto wiki stopped: {message}"));
+                }
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// `roomia vault explain --part NAME... [--apply --agent A]`: the wiki pages of the chosen
+/// parts, from one read-only job per planned call, going on from the run log. Without `--apply`
+/// only what is left is shown. Lines are printed as things happen; the app reads them. With
+/// `stop_on_stdin`, a line or the end of standard input stops the run once the call that is out
+/// has its reply.
+pub fn explain(
+    room: &Room,
+    parts: &[String],
+    agent: Option<&str>,
+    language: Option<&str>,
+    apply: bool,
+    stop_on_stdin: bool,
+) -> Result<()> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    let planned = vault.explain_plan(&parts.iter().cloned().collect())?;
+    let language = language.map_or_else(app_language, str::to_owned);
+    if !apply {
+        let calls = planned.remaining()?.len();
+        let estimate = planned.estimate();
+        say(&format!(
+            "Explain: {calls} calls to make, of {} for these parts; about {} tokens from \
+             nothing; pages in {language}.",
+            estimate.writer_calls,
+            estimate.writing.read + estimate.writing.written,
+        ));
+        say("Nothing sent; run again with `--apply --agent NAME`.");
+        return Ok(());
+    }
+    let agent = agent.context("name the agent to call with --agent")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    if stop_on_stdin {
+        stop_on_input(stop.clone());
+    }
+    let done = vault.run_explain(
+        &planned,
+        &language,
+        |prompt| {
+            let reason = EXPLAIN_REASON.to_owned();
+            let role = Some(Role::Viewer);
+            let call = call_garden_job(room, agent, prompt, None, reason, None, true, role)?;
+            Ok(Answer {
+                text: call.text,
+                writer: call.account,
+                job: call.job.unwrap_or_default(),
+            })
+        },
+        || stop.load(Ordering::Relaxed),
+        explain_step,
+    )?;
+    if !done.kept.is_empty() {
+        say(&format!(
+            "Kept as a person left them: {}",
+            done.kept.join(", ")
+        ));
+    }
+    let end = if done.stopped || done.failed.is_some() {
+        "stopped"
+    } else {
+        "done"
+    };
+    say(&format!(
+        "Explain {end}: {} calls made, {} left, {} pages written, {} claims filed",
+        done.made, done.left, done.pages, done.claims
+    ));
+    say_review(&done);
+    if let Some(error) = done.failed {
+        bail!(
+            "explaining stopped at a failed call (what was answered is saved; run it again to \
+             go on): {error}"
+        );
+    }
+    Ok(())
+}
+
+/// The app's language setting, which the pages follow.
+fn app_language() -> String {
+    roomia_core::settings::SettingsFile::load_default()
+        .ok()
+        .map(|file| file.settings().language.clone())
+        .filter(|language| !language.is_empty())
+        .unwrap_or_else(|| "en".to_owned())
+}
+
+fn stop_on_input(stop: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        // A line or the end of input: the app closes its end to stop, and also when it quits.
+        let _ = std::io::stdin().read_line(&mut String::new());
+        stop.store(true, Ordering::Relaxed);
+    });
+}
+
+/// Prints a line. A reader that went away must not end a run with a paid reply in hand.
+fn say(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// The size of the review packet a run prepared, when there are claims to review.
+fn say_review(done: &Explained) {
+    if let Some(review) = &done.review
+        && review.claims > 0
+    {
+        say(&format!(
+            "  review packet: {} need a look, {} sampled of {} claims, about {} tokens",
+            review.risky, review.sampled, review.claims, review.tokens
+        ));
+    }
+}
+
+fn explain_step(step: Progress<'_>) {
+    match step {
+        Progress::Calls(total) => say(&format!("Explain: {total} calls to make.")),
+        Progress::LeftOut { file, reason } => say(&format!("  left out {file}: {reason}")),
+        Progress::Calling {
+            number,
+            total,
+            files,
+        } => say(&format!("Explain call {number} of {total}: {files} files")),
+        Progress::Answered {
+            notes,
+            claims,
+            rejected,
+        } => {
+            say(&format!("  {notes} notes, {claims} claims"));
+            for refused in rejected {
+                let file = refused.file.as_deref().unwrap_or("the reply");
+                let line = refused
+                    .line
+                    .map_or_else(String::new, |line| format!(" (reply line {line})"));
+                say(&format!("  refused {file}{line}: {}", refused.reason));
+            }
+        }
+    }
 }
 
 /// The day's garden spending and limit, for the budget check before each call.

@@ -262,11 +262,13 @@ fn state_mounts(
     program: &Command,
     writable: &[PathBuf],
 ) -> Result<super::StateMounts> {
-    // With the whole root writable, the provider's own sandbox keeps the CLI in check, and
-    // these would only stop its own writes. Not so for a Codex worker login: its instructions and
-    // rules must not pass from one call to the next (#330), and its sessions stay writable.
+    // A native workspace still needs to protect the files that the next CLI run
+    // will obey, even when the provider handles its own program and session state.
     if native_workspace(policy) && policy.cli != Some("codex-worker") {
-        return Ok(super::StateMounts::default());
+        return Ok(super::StateMounts {
+            read_only: super::cli_input_mounts(policy.cli, writable).map_err(super::refused)?,
+            ..Default::default()
+        });
     }
     super::program_mounts(policy.cli, program, writable)
 }
@@ -548,7 +550,7 @@ pub(super) fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Res
     valid_mount(checkout)?;
     let mut wrapper = sandbox_root(false, false, BuildScratch::Disk);
     wrapper.arg("--unshare-net");
-    if home.mode == SandboxHome::Private {
+    let private = if home.mode == SandboxHome::Private {
         let home = roomia_platform::fs::canonicalize(home.home)?;
         valid_mount(&home)?;
         ensure!(
@@ -558,14 +560,35 @@ pub(super) fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Res
         wrapper
             .args(["--perms", "0700", "--tmpfs"])
             .arg(&home)
-            .env("HOME", home);
-    }
+            .env("HOME", &home);
+        Some(home)
+    } else {
+        None
+    };
     wrapper.arg("--bind").arg(checkout).arg(checkout);
     mount_test_fixture_cache(&mut wrapper, &home, &[checkout]);
-    if home.mode == SandboxHome::HideSecrets {
-        mount_hidden(&mut wrapper, &hidden_paths(home, &[checkout], &[])?);
+    if home.mode != SandboxHome::Real {
+        let hidden = hidden_paths(home, &[checkout], &[], None)?;
+        let masks: Vec<_> = hidden
+            .iter()
+            .filter(|(path, _)| needs_mask(private.as_deref(), &wrapper, path))
+            .collect();
+        mount_hidden(&mut wrapper, masks);
     }
     Ok(wrapper)
+}
+
+/// Whether the role or test sandbox has to mount `mask`. The empty private HOME already hides
+/// what is in it, and a mount there would recreate the host path, so there only a mask that a
+/// bind shows again, whole or in part, is needed.
+fn needs_mask(private: Option<&Path>, mounts: &Command, mask: &Path) -> bool {
+    private.is_none_or(|home| {
+        !mask.starts_with(home)
+            || git_config::shows(mounts.get_args(), mask)
+            || program_folders::mount_rules(mounts.get_args())
+                .iter()
+                .any(|(rule, target)| *rule != "hidden" && target.starts_with(mask))
+    })
 }
 
 fn wrap_test(mounts: &Command, cmd: Command) -> Command {
@@ -721,21 +744,22 @@ pub(crate) fn sandbox_command(
     // `EditScope::Deliverables` `delivery_dirs`) and `--ro-bind` mounts would re-expose earlier
     // masks beneath them, so masks that do not contain a `writable_dir` are emitted last.
     let mut hidden = std::collections::BTreeMap::new();
-    let canonical_writable: Vec<_> = if home.mode == SandboxHome::HideSecrets {
+    let canonical_writable: Vec<_> = if home.mode != SandboxHome::Real {
         writable_dirs.iter().map(canonical_or_self).collect()
     } else {
         Vec::new()
     };
     let contains_writable =
         |mask: &Path| canonical_writable.iter().any(|dir| dir.starts_with(mask));
-    if home.mode == SandboxHome::HideSecrets {
-        hidden = hidden_paths(home, &[room, workspace], writable_dirs)?;
-        mount_hidden(
-            &mut wrapper,
-            hidden
-                .iter()
-                .filter(|(path, _)| contains_writable(path.as_path())),
-        );
+    if home.mode != SandboxHome::Real {
+        hidden = hidden_paths(home, &[room, workspace], writable_dirs, policy.cli)?;
+        let masks: Vec<_> = hidden
+            .iter()
+            .filter(|(path, _)| {
+                contains_writable(path) && needs_mask(private.as_deref(), &wrapper, path)
+            })
+            .collect();
+        mount_hidden(&mut wrapper, masks);
     }
     for dir in writable_dirs {
         valid_mount(dir)?;
@@ -818,12 +842,13 @@ pub(crate) fn sandbox_command(
         .arg("--ro-bind")
         .arg(policy.routing)
         .arg(policy.routing);
-    mount_hidden(
-        &mut wrapper,
-        hidden
-            .iter()
-            .filter(|(path, _)| !contains_writable(path.as_path())),
-    );
+    let masks: Vec<_> = hidden
+        .iter()
+        .filter(|(path, _)| {
+            !contains_writable(path) && needs_mask(private.as_deref(), &wrapper, path)
+        })
+        .collect();
+    mount_hidden(&mut wrapper, masks);
     wrapper.arg("--chdir").arg(workspace).env("PWD", workspace);
     Ok(wrapper)
 }
@@ -1115,7 +1140,7 @@ fn codex_review_mounts(
         binary.to_owned(),
         room.join("routing.toml"),
     ]);
-    let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[])?;
+    let mut hidden = hidden_paths(home, &[room, workspace, hooks, binary], &[], None)?;
     // Masked below only where the review could see it, such as in the workspace.
     for (socket, directory) in bus_masks(super::keyring::bus_sockets()) {
         if !hidden.keys().any(|mask| socket.starts_with(mask)) {
@@ -1475,6 +1500,7 @@ fn hidden_paths(
     home: HomeMounts<'_>,
     required: &[&Path],
     agent_dirs: &[PathBuf],
+    cli: Option<&str>,
 ) -> Result<std::collections::BTreeMap<PathBuf, bool>> {
     let base = roomia_platform::fs::canonicalize(home.home)?;
     let required: Vec<_> = required.iter().map(canonical_or_self).collect();
@@ -1483,7 +1509,7 @@ fn hidden_paths(
     for path in super::SECRET_PATHS
         .iter()
         .map(|path| base.join(path))
-        .chain(super::extra_secret_paths())
+        .chain(super::extra_secret_paths(cli))
         .chain(home.hide.iter().map(|path| {
             if let Ok(relative) = path.strip_prefix("~") {
                 base.join(relative)
@@ -3615,7 +3641,16 @@ mod tests {
                 assert!(matches!(found, Some("ro" | "hidden")), "{name}: {found:?}");
             }
             assert_eq!(rule(home.join(".agents/skills/x")), Some("ro"));
-            for name in ["AGENTS.md", "AGENTS.override.md", "rules/new"] {
+            for name in [
+                ".env",
+                "AGENTS.md",
+                "AGENTS.override.md",
+                "config.toml",
+                "hooks.json",
+                "hooks/new",
+                "rules/new",
+                "skills/new",
+            ] {
                 assert_eq!(rule(login.join(name)), Some("ro"), "{name}");
             }
             for name in ["sessions/new", "auth.json"] {
@@ -3909,6 +3944,9 @@ exec "$@""#,
                 .env("HOME", home.path())
                 // Without this the daemon opens the real keyring and takes `pw` as its password.
                 .env("XDG_DATA_HOME", home.path().join("share"))
+                .env("XDG_CONFIG_HOME", home.path().join(".config"))
+                .env("XDG_STATE_HOME", home.path().join(".local/state"))
+                .env("XDG_CACHE_HOME", home.path().join(".cache"))
                 .env("XDG_RUNTIME_DIR", &runtime)
                 // Tokens in the caller's environment, which must not reach Copilot.
                 .env("COPILOT_GITHUB_TOKEN", "gho_callerstoken")

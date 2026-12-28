@@ -5,7 +5,8 @@
 //! or dismissed after ending), [`release`] deletes them. Sources, commits, saved work and the
 //! job record stay. `roomia worktrees --clean` runs [`sweep`] over checkouts left by earlier
 //! versions. Only this job's own checkout under the worktrees folder is touched, so the merge
-//! queue's integration checkout (`<key>.integration`) keeps its build for later merges.
+//! queue's integration checkout (`<key>.integration`) keeps its build for later merges, up to
+//! [`INTEGRATION_BUILD_CAP`] ([`prune_integration`]).
 //! [`sweep`] also frees a job that ended blocked, failed or cancelled more than `[workspace]
 //! build_retention_days` days ago (default 7, 0 is off) and is not queued or running; it goes
 //! through the same [`release`] checks.
@@ -384,6 +385,116 @@ fn build_lock_held(target: &Path) -> bool {
     })
 }
 
+/// Most the integration checkout's build folders may hold before [`prune_integration`] frees
+/// them (#339).
+pub(crate) const INTEGRATION_BUILD_CAP: u64 = 30 * 1024 * 1024 * 1024;
+
+/// Keeps the build folders of the integration checkout under `cap` bytes: over it, their
+/// `incremental` folders go first, and the whole folders when that is not enough. The caller
+/// holds the checkout's lock, so no gate builds there; a process or Cargo lock left there also
+/// keeps everything. `tracked` says whether Git tracks files in a folder, which keeps it.
+/// Folders are moved to `trash` before they are deleted, so a build never sees half of one.
+/// Returns the lines for the merge log; never fails.
+pub(super) fn prune_integration(
+    checkout: &Path,
+    trash: &Path,
+    cap: u64,
+    tracked: impl Fn(&Path) -> Result<bool>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    // What an earlier attempt could not delete.
+    empty_trash(trash, &mut lines);
+    let mut folders = build_folders(checkout);
+    // A folder Git cannot be asked about stays.
+    folders.retain(|folder| matches!(tracked(folder), Ok(false)));
+    // A folder too large to measure in full counts as over the cap.
+    let size = |folders: &[PathBuf]| {
+        folders.iter().fold((0_u64, true), |(total, complete), at| {
+            let (bytes, all) = disk_use(&checkout.join(at), BUILD_SCAN_LIMIT);
+            (total.saturating_add(bytes), complete && all)
+        })
+    };
+    let over = |(bytes, complete): (u64, bool)| bytes > cap || !complete;
+    let before = size(&folders);
+    if !over(before) {
+        return lines;
+    }
+    if let Some(reason) = busy(checkout, &folders) {
+        lines.push(format!("build cache: kept: {reason}"));
+        return lines;
+    }
+    let incremental: Vec<_> = folders
+        .iter()
+        .flat_map(|folder| incremental_folders(checkout, folder))
+        .collect();
+    discard(checkout, &incremental, trash, &mut lines);
+    if over(size(&folders)) {
+        discard(checkout, &folders, trash, &mut lines);
+    }
+    lines.push(format!(
+        "build cache: pruned the integration checkout from {} to {} (limit {})",
+        human_bytes(before.0),
+        human_bytes(size(&folders).0),
+        human_bytes(cap)
+    ));
+    lines
+}
+
+/// The `incremental` folders of `target`: `<profile>/incremental` and
+/// `<triple>/<profile>/incremental`. Symlinks are not followed.
+fn incremental_folders(checkout: &Path, target: &Path) -> Vec<PathBuf> {
+    let subfolders = |relative: &Path| -> Vec<PathBuf> {
+        fs::read_dir(checkout.join(relative))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| relative.join(entry.file_name()))
+            .collect()
+    };
+    let outer = subfolders(target);
+    let inner: Vec<_> = outer.iter().flat_map(|folder| subfolders(folder)).collect();
+    outer
+        .into_iter()
+        .chain(inner)
+        .flat_map(|profile| subfolders(&profile))
+        .filter(|folder| folder.file_name() == Some(OsStr::new("incremental")))
+        .collect()
+}
+
+/// Moves `folders` of the checkout into `trash` and deletes them there.
+fn discard(checkout: &Path, folders: &[PathBuf], trash: &Path, lines: &mut Vec<String>) {
+    if folders.is_empty() {
+        return;
+    }
+    if let Err(error) = fs::create_dir_all(trash) {
+        lines.push(format!("build cache: could not delete: {error}"));
+        return;
+    }
+    let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    for (index, folder) in folders.iter().enumerate() {
+        let to = trash.join(format!("{stamp}-{index}"));
+        if let Err(error) = fs::rename(checkout.join(folder), to) {
+            lines.push(format!(
+                "build cache: could not move {} out of the checkout: {error}",
+                folder.display()
+            ));
+        }
+    }
+    empty_trash(trash, lines);
+}
+
+fn empty_trash(trash: &Path, lines: &mut Vec<String>) {
+    if fs::symlink_metadata(trash).is_ok_and(|meta| meta.is_dir())
+        && let Err(error) = fs::remove_dir_all(trash)
+    {
+        lines.push(format!(
+            "build cache: could not delete {}: {error}",
+            trash.display()
+        ));
+    }
+}
+
 /// Appends what happened to the job's merge log, and a failure to stderr too. Quiet when the
 /// job simply may still return or had no build output.
 fn log(room: &Room, release: &Release) {
@@ -660,6 +771,53 @@ mod tests {
         assert!(integration.join("debug/deps/libbig.rlib").is_file());
         // An id that leaves the job's folder is refused.
         assert!(release(&room, "../x").error.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn the_integration_build_is_pruned_only_over_its_cap_and_never_while_locked() -> Result<()> {
+        let (_dir, room) = project()?;
+        let head = worktree_git(&room.workspace(), ["rev-parse", "HEAD"])?;
+        let checkout = super::super::integration_checkout(&room)?;
+        checkout.checkout(String::from_utf8(head.stdout)?.trim())?;
+        let target = build(checkout.path(), "target")?;
+        let incremental = [
+            target.join("debug/incremental"),
+            target.join("x86_64-unknown-linux-gnu/release/incremental"),
+        ];
+        for folder in &incremental {
+            fs::create_dir_all(folder)?;
+            fs::write(folder.join("state"), vec![7u8; 1024 * 1024])?;
+        }
+        let library = target.join("debug/deps/libbig.rlib");
+
+        assert!(checkout.prune_build(u64::MAX).is_empty());
+        assert!(incremental.iter().all(|folder| folder.is_dir()));
+
+        // Dropping the incremental state is enough.
+        let lines = checkout.prune_build(1024 * 1024);
+        assert!(
+            lines.iter().any(|line| line.contains("pruned")),
+            "{lines:?}"
+        );
+        assert!(incremental.iter().all(|folder| !folder.exists()));
+        assert!(library.is_file());
+
+        // Not enough: the whole folder goes. Tracked files stay.
+        checkout.prune_build(0);
+        assert!(!target.exists());
+        assert!(checkout.path().join("fixtures/target/debug/keep").is_file());
+
+        // A build that holds its Cargo lock keeps everything.
+        build(checkout.path(), "target")?;
+        let lock = File::create(target.join("debug/.cargo-lock"))?;
+        lock.lock_file()?;
+        let lines = checkout.prune_build(0);
+        assert!(
+            lines.iter().any(|line| line.contains("Cargo lock")),
+            "{lines:?}"
+        );
+        assert!(library.is_file());
         Ok(())
     }
 

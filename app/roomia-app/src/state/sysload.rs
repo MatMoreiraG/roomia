@@ -2,18 +2,19 @@
 //! System load snapshots for hardware sizing (H4a; wired into the app in H4b).
 //!
 //! On Linux the sampler reads the small `/proc` files of its own process and of the
-//! system. On other platforms it samples nothing and returns a default sample, so
-//! callers stay platform-agnostic. The `parse_*` functions take `&str`, so tests run
-//! on fixture text and never touch live `/proc` files.
+//! system. On macOS and Windows it reads through `roomia_platform::load`, so callers
+//! stay platform-agnostic. The `parse_*` functions take `&str`, so tests run on
+//! fixture text and never touch live `/proc` files.
 //!
-//! Memory is reported in MiB (1024 KiB each, truncated). CPU time is in clock
-//! ticks from `/proc/self/stat` (utime + stime), converted with the rate from
+//! Memory is reported in MiB (1024 KiB each, truncated). On Linux, CPU time is in
+//! clock ticks from `/proc/self/stat` (utime + stime), converted with the rate from
 //! `sysconf(_SC_CLK_TCK)`.
 
-use std::time::Duration;
-
 #[cfg(target_os = "linux")]
-use std::{fs, time::Instant};
+use std::fs;
+use std::time::{Duration, Instant};
+
+use roomia_platform::load::{self, Load};
 
 /// One snapshot of process and system load. A field is `None` when it could not
 /// be read; `cpu_pct` is also `None` on the first sample (see its field doc).
@@ -23,11 +24,11 @@ pub struct SysSample {
     /// of one core: 100.0 means one core was busy for the whole interval.
     pub cpu_pct: Option<f32>,
     /// The 1-minute load average divided by the logical core count, so 1.0 means
-    /// one runnable task per core on average.
+    /// one runnable task per core on average. Always `None` on Windows.
     pub load_ratio: Option<f32>,
-    /// System memory available, in MiB (`MemAvailable` from `/proc/meminfo`).
+    /// System memory available, in MiB (`MemAvailable` on Linux).
     pub mem_available_mb: Option<u64>,
-    /// Resident set size of this process, in MiB (`VmRSS` from `/proc/self/status`).
+    /// Resident set size of this process, in MiB (the working set on Windows).
     pub rss_mb: Option<u64>,
 }
 
@@ -127,7 +128,7 @@ pub fn first_start_probe() -> SysSample {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        SysSample::default()
+        sample_from_load(None, load::read(), logical_cores())
     }
 }
 
@@ -210,22 +211,54 @@ fn clock_ticks_per_second() -> u64 {
     u64::try_from(hz).ok().filter(|hz| *hz > 0).unwrap_or(100)
 }
 
-/// The sampler on other platforms: samples nothing.
-#[cfg(not(target_os = "linux"))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NoOpSampler;
+/// CPU percent of one core between two readings of the process's CPU time. `None` for a
+/// zero interval or a time that went backwards.
+fn cpu_time_pct(prev: Duration, curr: Duration, elapsed: Duration) -> Option<f32> {
+    if elapsed.is_zero() {
+        return None;
+    }
+    let used = curr.checked_sub(prev)?;
+    Some(used.as_secs_f32() / elapsed.as_secs_f32() * 100.0)
+}
 
-#[cfg(not(target_os = "linux"))]
-impl NoOpSampler {
-    pub fn new() -> Self {
-        Self
+fn sample_from_load(cpu_pct: Option<f32>, load: Load, cores: Option<usize>) -> SysSample {
+    const MIB: u64 = 1024 * 1024;
+    SysSample {
+        cpu_pct,
+        load_ratio: load
+            .load_average
+            .and_then(|average| cores.and_then(|n| load_ratio(average, n))),
+        mem_available_mb: load.available_bytes.map(|bytes| bytes / MIB),
+        rss_mb: load.rss_bytes.map(|bytes| bytes / MIB),
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-impl SysSampler for NoOpSampler {
+/// The sampler outside Linux: reads through `roomia_platform::load`, which knows macOS and
+/// Windows. On other systems every field stays `None`.
+#[derive(Debug, Default)]
+pub struct OsSampler {
+    prev: Option<(Duration, Instant)>,
+}
+
+impl OsSampler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SysSampler for OsSampler {
     fn sample(&mut self) -> SysSample {
-        SysSample::default()
+        let now = Instant::now();
+        let load = load::read();
+        let cpu = self.prev.and_then(|(prev, at)| {
+            load.cpu_time
+                .and_then(|curr| cpu_time_pct(prev, curr, now.duration_since(at)))
+        });
+        // As on Linux, a failed read keeps the old baseline.
+        if let Some(curr) = load.cpu_time {
+            self.prev = Some((curr, now));
+        }
+        sample_from_load(cpu, load, logical_cores())
     }
 }
 
@@ -235,7 +268,7 @@ pub type PlatformSampler = LinuxSampler;
 
 /// The sampler for this platform; callers need no `cfg` of their own.
 #[cfg(not(target_os = "linux"))]
-pub type PlatformSampler = NoOpSampler;
+pub type PlatformSampler = OsSampler;
 
 #[cfg(test)]
 mod tests {
@@ -391,11 +424,46 @@ mod tests {
         assert!(logical_cores().is_none_or(|n| n > 0));
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn the_no_op_sampler_returns_a_default_sample() {
-        let mut sampler = NoOpSampler::new();
-        assert_eq!(sampler.sample(), SysSample::default());
-        assert_eq!(sampler.sample(), SysSample::default());
+    fn a_sample_comes_from_an_os_reading() {
+        let load = Load {
+            cpu_time: Some(Duration::from_secs(9)),
+            rss_bytes: Some(20 * 1024 * 1024 + 1),
+            available_bytes: Some(12 * 1024 * 1024),
+            load_average: Some(2.0),
+        };
+        assert_eq!(
+            sample_from_load(Some(12.5), load, Some(4)),
+            SysSample {
+                cpu_pct: Some(12.5),
+                load_ratio: Some(0.5),
+                mem_available_mb: Some(12),
+                rss_mb: Some(20),
+            }
+        );
+        assert_eq!(
+            sample_from_load(None, Load::default(), Some(4)),
+            SysSample::default()
+        );
+    }
+
+    #[test]
+    fn cpu_time_pct_measures_the_delta_over_the_interval() {
+        let secs = Duration::from_secs;
+        assert_eq!(cpu_time_pct(secs(1), secs(2), secs(2)), Some(50.0));
+        assert_eq!(cpu_time_pct(secs(1), secs(1), Duration::ZERO), None);
+        assert_eq!(cpu_time_pct(secs(2), secs(1), secs(1)), None);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn the_os_sampler_has_memory_at_once_and_cpu_from_the_second_sample() {
+        let mut sampler = OsSampler::new();
+        let first = sampler.sample();
+        assert_eq!(first.cpu_pct, None);
+        assert!(first.mem_available_mb.is_some());
+        assert!(first.rss_mb.is_some());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(sampler.sample().cpu_pct.is_some());
     }
 }

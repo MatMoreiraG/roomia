@@ -23,11 +23,8 @@ use crate::{
     workspace::{self, describe_workspace_holders, git_command, rename as worktree_rename},
 };
 use anyhow::{Context, Result, bail, ensure};
-use nix::{
-    fcntl::{OFlag, RenameFlags, open, renameat2},
-    sys::stat::Mode,
-    unistd::{AccessFlags, access},
-};
+#[cfg(unix)]
+use nix::unistd::{AccessFlags, access};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 4;
@@ -210,7 +207,11 @@ impl FileEdit {
         after: Vec<u8>,
     ) -> Result<Self> {
         let parent = path.parent().context("repair file has no parent")?;
+        #[cfg(unix)]
         access(parent, AccessFlags::W_OK | AccessFlags::X_OK)
+            .with_context(|| format!("rename repair needs write access to {}", parent.display()))?;
+        #[cfg(windows)]
+        tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("rename repair needs write access to {}", parent.display()))?;
         Ok(Self {
             path: location.remap_path(path),
@@ -441,10 +442,10 @@ impl Store {
             .try_lock_file()
             .context("rename registry updates are busy")?;
         let updates = UnlockOnDrop(updates);
-        let prune = open_directory(dir)?;
+        let prune = roomia_platform::fs::open_dir_lock(dir)?;
         prune.try_lock_file().context("rename registry is busy")?;
         let prune = UnlockOnDrop(prune);
-        let identities = open_directory(&self.identities)?;
+        let identities = roomia_platform::fs::open_dir_lock(&self.identities)?;
         identities
             .try_lock_file()
             .context("room identity registry is busy")?;
@@ -723,6 +724,11 @@ pub fn rename_with(
     name: &str,
     participant: Option<&dyn RenameParticipant>,
 ) -> Result<RenameOutcome> {
+    // The rename holds locks on folders inside the project, and NTFS refuses to rename a folder
+    // with open handles inside. Refuse before any marker or trust change, so no room is left fenced.
+    if cfg!(windows) {
+        bail!("renaming a room is not available on Windows yet; nothing was changed");
+    }
     room.verify_directory()?;
     let id = room.id()?.context("room must be enrolled before rename")?;
     start(
@@ -1137,19 +1143,16 @@ fn replay_steps(
             if let Some(snapshot) = &journal.participant {
                 clear(snapshot)?;
             }
-            let old = location
-                .recorded_workspace
-                .file_name()
-                .context("workspace source has no name")?;
-            let new = location
-                .workspace
-                .file_name()
-                .context("workspace target has no name")?;
-            renameat2(parent, old, parent, new, RenameFlags::RENAME_NOREPLACE)
-                .context("atomic workspace rename failed")?;
+            roomia_platform::fs::rename_noreplace(
+                parent,
+                &location.recorded_workspace,
+                &location.workspace,
+            )
+            .context("atomic workspace rename failed")?;
             checkpoint(Checkpoint::Renamed);
         }
         // Sync even on replay, when the previous process may have died right after the syscall.
+        #[cfg(unix)]
         parent.sync_all()?;
         ensure!(
             matches_workspace(&location.workspace, journal)?,
@@ -1474,7 +1477,7 @@ fn guard_members(
 fn guard_jobs(room: &Path) -> Result<UnlockOnDrop> {
     let path = room.join("jobs");
     create_directory(&path)?;
-    let jobs = open_directory(&path)?;
+    let jobs = roomia_platform::fs::open_dir_lock(&path)?;
     jobs.try_lock_file().with_context(|| {
         format!(
             "rename jobs directory is busy at {}{}",
@@ -1498,21 +1501,22 @@ fn matches_workspace(path: &Path, journal: &Journal) -> Result<bool> {
 }
 
 fn guard_room(binding: &Binding, path: &Path) -> Result<UnlockOnDrop> {
-    let room = open_directory(path)?;
+    let directory = open_directory(path)?;
     ensure!(
-        DirectoryId::of_file(&room)? == binding.room_directory,
+        DirectoryId::of_file(&directory)? == binding.room_directory,
         "rename room identity changed"
     );
-    room.try_lock_file().with_context(|| {
+    let lock = roomia_platform::fs::open_dir_lock(path)?;
+    lock.try_lock_file().with_context(|| {
         format!(
             "rename room is busy at {}{}",
             path.display(),
-            holder_processes(&room)
+            holder_processes(&lock)
         )
     })?;
-    let room = UnlockOnDrop(room);
+    let lock = UnlockOnDrop(lock);
     verify_room(path, binding)?;
-    Ok(room)
+    Ok(lock)
 }
 
 fn verify_room(path: &Path, binding: &Binding) -> Result<()> {
@@ -1552,13 +1556,8 @@ fn read_marker_value(path: &Path) -> Result<Option<String>> {
 }
 
 fn open_directory(path: &Path) -> Result<File> {
-    Ok(open(
-        path,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening directory {}", path.display()))?
-    .into())
+    roomia_platform::fs::open_dir_nofollow(path)
+        .with_context(|| format!("opening directory {}", path.display()))
 }
 
 fn create_directory(path: &Path) -> Result<()> {
@@ -1859,7 +1858,7 @@ mod tests {
 
     #[test]
     fn shared_rename_keeps_the_lease_holders_ledger_approvals_and_trust() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         ensure!(
             child(root.path(), "shared-state")?.wait()?.success(),
             "shared state fixture failed"
@@ -2027,7 +2026,7 @@ mod tests {
     #[test]
     fn shared_workspace_repairs_replay_after_each_new_write() -> Result<()> {
         for stage in 0..5 {
-            let root = tempfile::tempdir()?;
+            let root = crate::canonical_tempdir()?;
             let action = format!("shared-replay-{stage}");
             ensure!(
                 child(root.path(), &action)?.wait()?.success(),
@@ -2132,7 +2131,7 @@ mod tests {
 
     #[test]
     fn recovers_a_partial_batch_of_two_hundred_retained_worktrees() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         assert!(child(root.path(), "init-many")?.wait()?.success());
         let _state = StateHome::set(root.path().join("state"));
         let store = Store::new(registry::identity_directory()?)?;
@@ -2215,7 +2214,7 @@ mod tests {
 
     #[test]
     fn renames_a_linked_project_and_keeps_retry_cleanup_and_pin_only_records() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         assert!(child(root.path(), "init-linked")?.wait()?.success());
         let _state = StateHome::set(root.path().join("state"));
         let old = root.path().join("old");
@@ -2296,7 +2295,7 @@ mod tests {
 
     #[test]
     fn keeps_fifo_sequence_and_candidates_across_a_managed_rename() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         assert!(child(root.path(), "init-git")?.wait()?.success());
         let _state = StateHome::set(root.path().join("state"));
         let room = Room::open(root.path().join("old/.roomia"))?;
@@ -2342,7 +2341,7 @@ mod tests {
 
     #[test]
     fn resolves_legacy_fifo_room_paths_by_id_after_the_old_path_is_reused() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         assert!(child(root.path(), "init-git")?.wait()?.success());
         let _state = StateHome::set(root.path().join("state"));
         let old = root.path().join("old");
@@ -2387,7 +2386,7 @@ mod tests {
 
     #[test]
     fn repairs_integration_git_dependencies_during_rename_recovery() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         assert!(child(root.path(), "init-git")?.wait()?.success());
         let _state = StateHome::set(root.path().join("state"));
         let store = Store::new(registry::identity_directory()?)?;
@@ -2427,7 +2426,7 @@ mod tests {
 
     #[test]
     fn an_active_landing_defers_rename_and_names_the_queue_process() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         assert!(child(root.path(), "init-git")?.wait()?.success());
         let _state = StateHome::set(root.path().join("state"));
         let store = Store::new(registry::identity_directory()?)?;
@@ -2499,7 +2498,7 @@ mod tests {
     #[test]
     fn clean_dirty_and_saved_worktrees_survive_retry_salvage_and_cleanup() -> Result<()> {
         for action in ["init-retained", "init-retained-linked"] {
-            let root = tempfile::tempdir()?;
+            let root = crate::canonical_tempdir()?;
             assert!(child(root.path(), action)?.wait()?.success());
             let _state = StateHome::set(root.path().join("state"));
             let old = root.path().join("old");
@@ -2596,7 +2595,7 @@ mod tests {
                 .into_iter()
                 .chain((0..writes).map(Checkpoint::WorktreeFileRepaired));
             for checkpoint in checkpoints {
-                let root = tempfile::tempdir()?;
+                let root = crate::canonical_tempdir()?;
                 assert!(child(root.path(), action)?.wait()?.success());
                 let _state = StateHome::set(root.path().join("state"));
                 let store = Store::new(registry::identity_directory()?)?;
@@ -2627,7 +2626,7 @@ mod tests {
 
     #[test]
     fn refuses_a_live_or_unverified_checkout_before_intent() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         assert!(child(root.path(), "init-retained")?.wait()?.success());
         let _state = StateHome::set(root.path().join("state"));
         let store = Store::new(registry::identity_directory()?)?;
@@ -2672,7 +2671,7 @@ mod tests {
 
     #[test]
     fn replay_refuses_changed_admin_pointers_before_writing_any_checkout() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         assert!(child(root.path(), "init-retained")?.wait()?.success());
         let _state = StateHome::set(root.path().join("state"));
         let store = Store::new(registry::identity_directory()?)?;
@@ -2712,7 +2711,7 @@ mod tests {
             Checkpoint::Published,
             Checkpoint::Committed,
         ] {
-            let root = tempfile::tempdir()?;
+            let root = crate::canonical_tempdir()?;
             let (store, id) = fixture(root.path())?;
             let original = locate_in(&store.identities, &id, Candidates::default())?;
             let old = root.path().join("old");
@@ -2789,7 +2788,7 @@ mod tests {
     #[test]
     fn late_collision_never_overwrites_an_occupied_entry() -> Result<()> {
         for dangling in [false, true] {
-            let root = tempfile::tempdir()?;
+            let root = crate::canonical_tempdir()?;
             let (store, id) = fixture(root.path())?;
             let old = root.path().join("old");
             let new = root.path().join("new");
@@ -2828,7 +2827,7 @@ mod tests {
 
     #[test]
     fn missing_or_corrupt_intent_keeps_the_room_fenced() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let (store, id) = fixture(root.path())?;
         kill_at(root.path(), Checkpoint::Renamed)?;
         let operation = operation(&store)?;
@@ -2858,7 +2857,7 @@ mod tests {
 
     #[test]
     fn registry_and_approvals_follow_the_room_after_the_original_name_is_reused() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let _state = StateHome::set(root.path().join("state"));
         let old = root.path().join("old");
         fs::create_dir(&old)?;
@@ -2898,7 +2897,7 @@ mod tests {
 
     #[test]
     fn defers_busy_rooms_and_routing_repairs_before_intent() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::canonical_tempdir()?;
         let (store, id) = fixture(root.path())?;
         let old = root.path().join("old");
         let room = old.join(".roomia");
@@ -2908,19 +2907,24 @@ mod tests {
         let lease = store.workspace_lease(&binding.workspace_key)?;
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename lock is busy"));
-        assert!(
-            format!("{error:#}").contains(&format!("process PID {pid} (")),
-            "{error:#}"
-        );
+        // Only Linux can list a lock's holders.
+        if cfg!(target_os = "linux") {
+            assert!(
+                format!("{error:#}").contains(&format!("process PID {pid} (")),
+                "{error:#}"
+            );
+        }
         drop(lease);
         let guard = open_directory(&room)?;
         guard.try_lock_file()?;
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("rename room is busy"));
-        assert!(
-            format!("{error:#}").contains(&format!("PID {pid}")),
-            "{error:#}"
-        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                format!("{error:#}").contains(&format!("PID {pid}")),
+                "{error:#}"
+            );
+        }
         // Unlock before closing: a child that a parallel test forked may still share the file.
         guard.unlock_file()?;
         drop(guard);
@@ -2950,9 +2954,15 @@ mod tests {
         let error = start(&store, &id, &room, "new", |_| {}, None).unwrap_err();
         assert!(format!("{error:#}").contains("is still live"));
         assert!(
-            format!("{error:#}").contains(&format!("legacy runner PID {pid} (")),
+            format!("{error:#}").contains("deferred while legacy runner "),
             "{error:#}"
         );
+        if cfg!(target_os = "linux") {
+            assert!(
+                format!("{error:#}").contains(&format!("legacy runner PID {pid} (")),
+                "{error:#}"
+            );
+        }
         runner.unlock_file()?;
         drop(runner);
         fs::remove_file(runner_path)?;

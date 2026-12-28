@@ -42,7 +42,10 @@ when memory is tight.
 in order, acquire an `admission::Gate` reservation (wait or give up on cancel), call
 `starting`, run `run_one`, and stop early on cancel. `run_one` runs `execute` once; if the
 command was killed by a signal it sleeps `kill_pause` and runs it once more without marking
-a retry; then, on a plain nonzero exit, retries once when `retry_failed` is set. The overall
+a retry; then, on a plain nonzero exit, retries once when `retry_failed` is set. With it, a
+plain `cargo test` command runs with `--no-fail-fast`, and the retry runs only the failed tests
+(`-- --exact`) when `FailedTests::retryable` reads a name for every failure; a compile error, a
+target that stopped, a doctest or more than 50 failures rerun the whole command. The overall
 state is the worst of any timeout, then any failure, then `Unverified` if commands were
 skipped by a cancel, then `PassedOnRetry`, then `Passed`.
 
@@ -81,7 +84,8 @@ under a directory lock.
   `RUSTUP_*` prefixes) and passes only toolchain variables plus the room's `opts.env`, so
   merge tests do not see the caller's secrets. When `opts.gate_test_threads` is set,
   `execute` also sets `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` to that number unless the
-  command environment already sets them.
+  command environment already sets them. When it is unset and other gates run under
+  `admission`, each command gets its share of the cores instead.
 - `detect_config` refuses malformed config: a non-table `tests` or `tests.folders` section
   in `room.toml` is an error, and a non-UTF-8 folder path is refused.
 

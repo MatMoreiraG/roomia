@@ -53,7 +53,8 @@ pub struct RunOpts {
     /// Wait for memory and CPU before each command starts. `None` skips the check.
     pub admission: Option<admission::Gate>,
     /// Optional thread limit (`[merge] gate_test_threads`): adds `RUST_TEST_THREADS` and
-    /// `CARGO_BUILD_JOBS` to each command unless already set.
+    /// `CARGO_BUILD_JOBS` to each command unless already set. When `None` and other gates run
+    /// under `admission`, the limit is this gate's share of the cores.
     pub gate_test_threads: Option<usize>,
 }
 
@@ -1104,6 +1105,9 @@ fn makefile_has_test(text: &str) -> bool {
 /// A failing command is retried once when [`RunOpts::retry_failed`] is set; a pass on the retry
 /// gives [`TestState::PassedOnRetry`]. A timeout is never retried. No commands gives
 /// [`TestState::Unverified`].
+///
+/// A plain `cargo test` command then runs with `--no-fail-fast`, so that every target runs, and
+/// its retry runs only the failed tests when the output names each of them.
 pub fn run(checkout: &Path, cmds: &[TestCmd], opts: &RunOpts) -> TestOutcome {
     run_cancellable(checkout, cmds, opts, None, || false)
 }
@@ -1115,9 +1119,19 @@ pub(crate) fn run_cancellable(
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: impl Fn() -> bool,
 ) -> TestOutcome {
-    run_with_progress(checkout, cmds, opts, sandbox, cancelled, |_| {}, |_| {})
+    run_with_progress(
+        checkout,
+        cmds,
+        opts,
+        sandbox,
+        cancelled,
+        |_| {},
+        |_| {},
+        |_| {},
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_progress(
     checkout: &Path,
     cmds: &[TestCmd],
@@ -1125,6 +1139,7 @@ pub(crate) fn run_with_progress(
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: impl Fn() -> bool,
     starting: impl Fn(&TestCmd),
+    finished: impl Fn(&TestCmd),
     waiting: impl Fn(&str),
 ) -> TestOutcome {
     // Remove any waiting mark left before the run (e.g. by `hold_gate_slot`) even when the run
@@ -1157,7 +1172,18 @@ pub(crate) fn run_with_progress(
                 None => None,
             };
             starting(cmd);
-            Some(run_one(checkout, cmd, opts, sandbox, &cancelled))
+            // Counted as the command starts; a gate already running keeps what it started with.
+            let share = opts.admission.as_ref().and_then(|gate| {
+                let cores = std::thread::available_parallelism().ok()?;
+                core_share(cores.get(), admission::admitted_gates(gate))
+            });
+            let opts = RunOpts {
+                gate_test_threads: opts.gate_test_threads.or(share),
+                ..opts.clone()
+            };
+            let outcome = run_one(checkout, cmd, &opts, sandbox, &cancelled);
+            finished(cmd);
+            Some(outcome)
         })
         .collect();
     // A cancel that skipped commands must not read as a pass for the ones that never ran.
@@ -1260,15 +1286,26 @@ fn run_one(
             folder: &cmd.folder,
         });
 
-    let mut execution = execute(&folder, &cmd.command, opts, sandbox, cancelled, learn);
+    let learn = learn.map(|learn| (learn, cmd.command.as_str()));
+    // A retry of only the failed tests needs a first run that ran every test target, so that
+    // none goes untested: cargo stops at the first failing one without `--no-fail-fast`.
+    let targeted = opts.retry_failed && cargo_test_step(&cmd.command).is_some();
+    let script = if targeted && !cmd.command.split_whitespace().any(|w| w == NO_FAIL_FAST) {
+        format!("{} {NO_FAIL_FAST}", cmd.command.trim_end())
+    } else {
+        cmd.command.clone()
+    };
+
+    let mut execution = execute(&folder, &script, opts, sandbox, cancelled, learn);
     // A command the kernel killed did not fail a test: run it once more after a pause, without
     // marking it as a retry. A second kill leaves `killed` set for the caller to block on.
     if execution.killed && !execution.timed_out && !cancelled() {
         std::thread::sleep(opts.kill_pause);
-        execution = execute(&folder, &cmd.command, opts, sandbox, cancelled, learn);
+        execution = execute(&folder, &script, opts, sandbox, cancelled, learn);
     }
     let mut retried = false;
     let mut first_failure: Option<String> = None;
+    let mut counts = None;
     if !execution.success
         && !execution.timed_out
         && !execution.killed
@@ -1276,8 +1313,44 @@ fn run_one(
         && !cancelled()
     {
         retried = true;
-        first_failure = Some(failure_excerpt(cargo, &execution));
-        execution = execute(&folder, &cmd.command, opts, sandbox, cancelled, learn);
+        let mut first = failure_excerpt(cargo, &execution);
+        let mut rerun = None;
+        if targeted && let Some(names) = execution.tests.retryable() {
+            let only = format!("{script} -- --exact {}", names.join(" "));
+            // Not learned from: a few tests need less than the whole command.
+            let again = execute(&folder, &only, opts, sandbox, cancelled, None);
+            // A pass counts only when at least as many tests passed as had failed. A failure
+            // that names no test (a harness that rejects the filter) says nothing either.
+            let usable = if again.success {
+                again.tests.passed >= names.len() as u64
+            } else {
+                again.timed_out || again.killed || again.tests.retryable().is_some()
+            };
+            if usable {
+                if !first.ends_with('\n') {
+                    first.push('\n');
+                }
+                first.push_str(&format!(
+                    "retried only the failed tests: {}\n",
+                    names.join(", ")
+                ));
+                // The totals of the whole run, with the retried tests moved over.
+                counts =
+                    crate::test_output::counts(&cmd.command, &execution.tail).map(|mut all| {
+                        let recovered = all.failed.min(again.tests.passed);
+                        all.passed += recovered;
+                        all.failed -= recovered;
+                        all
+                    });
+                rerun = Some(again);
+            }
+        }
+        first_failure = Some(first);
+        execution = match rerun {
+            Some(again) => again,
+            None if !cancelled() => execute(&folder, &cmd.command, opts, sandbox, cancelled, learn),
+            None => execution,
+        };
     }
 
     let state = if execution.timed_out {
@@ -1292,7 +1365,7 @@ fn run_one(
         TestState::Failed
     };
 
-    let counts = crate::test_output::counts(&cmd.command, &execution.tail);
+    let counts = counts.or_else(|| crate::test_output::counts(&cmd.command, &execution.tail));
     let excerpt = failure_excerpt(cargo, &execution);
 
     TestCommandOutcome {
@@ -1342,6 +1415,111 @@ struct Execution {
     low_memory: bool,
     tail: String,
     failures: Option<String>,
+    tests: FailedTests,
+}
+
+const NO_FAIL_FAST: &str = "--no-fail-fast";
+
+/// The most failed tests retried by name; more than this reruns the whole command.
+const MAX_RETRIED_TESTS: usize = 50;
+
+/// What `cargo test` said about its failed tests, read line by line from the whole output.
+#[derive(Default)]
+struct FailedTests {
+    /// The names listed under `failures:`.
+    names: Vec<String>,
+    listing: bool,
+    /// Passed and failed totals of the `test result:` lines.
+    passed: u64,
+    failed: u64,
+    failed_results: usize,
+    /// N of `error: N targets failed:`, which only a `--no-fail-fast` run prints.
+    failed_targets: usize,
+    /// A compile error or a test program that stopped: not every failure has a name.
+    unnamed: bool,
+    /// Cargo said that a test program was killed by SIGKILL.
+    signalled: bool,
+}
+
+impl FailedTests {
+    fn line(&mut self, line: &str) {
+        let line = crate::test_output::strip_ansi(line);
+        let line = line.trim_end();
+        if line == "failures:" {
+            self.listing = true;
+            return;
+        }
+        if self.listing {
+            if let Some(name) = line.strip_prefix("    ") {
+                self.names.push(name.to_owned());
+                return;
+            }
+            self.listing = false;
+        }
+        if let Some((_, summary)) = line.split_once("test result: ") {
+            let total = |label: &str| {
+                summary
+                    .split(';')
+                    .find_map(|part| part.trim().strip_suffix(label))
+                    .and_then(|part| part.split_whitespace().last()?.parse::<u64>().ok())
+                    .unwrap_or_default()
+            };
+            let failed = total(" failed");
+            self.passed += total(" passed");
+            self.failed += failed;
+            self.failed_results += usize::from(failed > 0);
+        } else if let Some((count, rest)) = line
+            .strip_prefix("error: ")
+            .and_then(|rest| rest.split_once(' '))
+            && rest.starts_with("target")
+            && rest.ends_with("failed:")
+        {
+            self.failed_targets = count.parse().unwrap_or_default();
+        } else if line.starts_with("error: could not compile") {
+            self.unnamed = true;
+        } else if line.contains("process didn't exit successfully") {
+            self.unnamed = true;
+            self.signalled |= is_sigkill(line);
+        }
+    }
+
+    /// The names to run again, only when they account for every failure of the run. Doctests
+    /// (their names hold spaces) and anything else a shell could misread give `None`.
+    fn retryable(&self) -> Option<Vec<String>> {
+        let complete = !self.unnamed
+            && self.failed_results > 0
+            && self.failed_targets == self.failed_results
+            && u64::try_from(self.names.len()) == Ok(self.failed)
+            && self.names.len() <= MAX_RETRIED_TESTS
+            && self.names.iter().all(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+            });
+        complete.then(|| {
+            let mut names = self.names.clone();
+            names.sort();
+            names.dedup();
+            names
+        })
+    }
+}
+
+/// How a gate command's output says a process ended by SIGKILL: cargo, Rust's `ExitStatus`
+/// (`{}`, then `{:?}`), roomia's own git errors, git, Go and Python's `subprocess`.
+const SIGKILL_FORMS: [&str; 7] = [
+    "signal: 9, SIGKILL",
+    "signal: 9 (SIGKILL)",
+    "unix_wait_status(9)",
+    "signal 9, SIGKILL",
+    "died of signal 9",
+    "signal: killed",
+    "<Signals.SIGKILL: 9>",
+];
+
+fn is_sigkill(text: &str) -> bool {
+    SIGKILL_FORMS.iter().any(|form| text.contains(form))
 }
 
 /// Keep from the caller's environment only the base allow list and the toolchain variables a
@@ -1379,12 +1557,20 @@ pub(crate) fn restrict_build_env(command: &mut Command) {
         "CARGO_HOME",
         "CARGO_TARGET_DIR",
         "CARGO_BUILD_JOBS",
+        "CARGO_INCREMENTAL",
+        "RUST_TEST_THREADS",
     ]
     .to_vec();
     crate::adapter::restrict_env(command, &[], &names);
 }
 
 const THREAD_LIMIT_VARS: [&str; 2] = ["RUST_TEST_THREADS", "CARGO_BUILD_JOBS"];
+
+/// The threads of one gate command when `gates` run at once, its own included: an equal share
+/// of `cores`, at least 1. `None` for a gate that runs alone, which keeps every core.
+fn core_share(cores: usize, gates: usize) -> Option<usize> {
+    (gates > 1).then(|| (cores / gates).max(1))
+}
 
 /// Adds `RUST_TEST_THREADS` and `CARGO_BUILD_JOBS` to `command` when `threads` is set,
 /// leaving any variable already set in `command`'s environment untouched (issue 268).
@@ -1393,19 +1579,24 @@ fn apply_thread_limit(command: &mut Command, threads: Option<usize>) {
         return;
     };
     let value = threads.to_string();
-    let windows = cfg!(windows);
     for var in THREAD_LIMIT_VARS {
-        let already_set = command.get_envs().any(|(key, val)| {
-            val.is_some()
-                && if windows {
-                    key.eq_ignore_ascii_case(var)
-                } else {
-                    key == var
-                }
-        });
-        if !already_set {
-            command.env(var, &value);
-        }
+        set_env_default(command, var, &value);
+    }
+}
+
+/// Sets `var` on `command` unless its environment already holds it.
+fn set_env_default(command: &mut Command, var: &str, value: &str) {
+    let windows = cfg!(windows);
+    let already_set = command.get_envs().any(|(key, val)| {
+        val.is_some()
+            && if windows {
+                key.eq_ignore_ascii_case(var)
+            } else {
+                key == var
+            }
+    });
+    if !already_set {
+        command.env(var, value);
     }
 }
 
@@ -1415,7 +1606,8 @@ fn execute(
     opts: &RunOpts,
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: &impl Fn() -> bool,
-    learn: Option<admission_costs::Learn<'_>>,
+    // With the command to learn under, which may differ from `script` by an added flag.
+    learn: Option<(admission_costs::Learn<'_>, &str)>,
 ) -> Execution {
     let mut command = roomia_platform::shell::posix();
     // Merge streams before executing so the output tail keeps its original order.
@@ -1429,18 +1621,21 @@ fn execute(
     command.envs(&opts.env);
     restrict_build_env(&mut command);
     apply_thread_limit(&mut command, opts.gate_test_threads);
+    // Incremental state slows a gate build and fills the target folder (#339).
+    set_env_default(&mut command, "CARGO_INCREMENTAL", "0");
     if let Some(sandbox) = sandbox {
         command = sandbox(command);
     }
 
     // Cold or warm is decided as the command starts: a rerun finds the build folder the first
     // run made and is warm.
-    let learn = learn.map(|learn| {
+    let learn = learn.map(|(learn, name)| {
         (
             learn.room_state,
-            admission_costs::key_for(learn.folder, dir, script, &opts.env),
+            admission_costs::key_for(learn.folder, dir, name, &opts.env),
         )
     });
+    let mut tests = FailedTests::default();
     let mut sampler = None;
     let limit = opts.tail_lines;
     let mut lines: VecDeque<String> = VecDeque::new();
@@ -1462,6 +1657,7 @@ fn execute(
                 lines.push_back(text.clone());
             }
             collect_failures(&mut failures, &text);
+            tests.line(&text);
             Ok(())
         },
         || {
@@ -1507,10 +1703,11 @@ fn execute(
         }
     };
     // A child killed under the shell (cargo's `signal: 9`, git's `died of signal 9`) leaves the
-    // shell alive, so the kill shows only in the output.
+    // shell alive, so the kill shows only in the output. The targets `--no-fail-fast` runs after
+    // a failure can push it out of the tail, so cargo's `failures:` block is read too.
     if !success
         && !timed_out
-        && (tail.contains("(signal: 9, SIGKILL") || tail.contains("died of signal 9"))
+        && (is_sigkill(&tail) || failures.as_deref().is_some_and(is_sigkill) || tests.signalled)
     {
         killed = true;
     }
@@ -1547,6 +1744,7 @@ fn execute(
         low_memory,
         tail,
         failures,
+        tests,
     }
 }
 
@@ -1557,6 +1755,11 @@ pub(crate) const FAILURES_BYTES: usize = 64 * 1024;
 /// Appends `line` to the `failures:` block once it has started, up to [`FAILURES_BYTES`].
 fn collect_failures(failures: &mut Option<String>, line: &str) {
     if failures.is_none() && !line.trim_start().starts_with("failures:") {
+        return;
+    }
+    // The targets that ran after the failing one (`--no-fail-fast`) must not fill the block.
+    let test = line.trim_end();
+    if test.starts_with("test ") && (test.ends_with(" ... ok") || test.ends_with(" ... ignored")) {
         return;
     }
     let block = failures.get_or_insert_with(String::new);
@@ -2125,6 +2328,7 @@ mod tests {
         let queued = gate.dir.join(format!("{}.queued", std::process::id()));
         let hold = || fs::write(&entry, "1 0\n").unwrap();
         let places = std::cell::RefCell::new(Vec::new());
+        let ended = std::cell::Cell::new(0);
         let mut options = opts(Duration::from_secs(5), false, 40);
         options.admission = Some(gate);
         hold();
@@ -2136,6 +2340,7 @@ mod tests {
             None,
             || false,
             |_| hold(),
+            |_| ended.set(ended.get() + 1),
             |_| {
                 let mark = fs::read_to_string(&queued).unwrap();
                 let arrived = mark.split_whitespace().nth(3).map(str::to_owned);
@@ -2151,6 +2356,7 @@ mod tests {
         assert_eq!(places.len(), 2);
         assert!(places[0].is_some());
         assert_eq!(places[0], places[1]);
+        assert_eq!(ended.get(), 2);
         Ok(())
     }
 
@@ -2495,16 +2701,193 @@ mod tests {
     #[test]
     fn a_child_killed_by_signal_9_is_told_from_a_failing_test() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let script =
-            "echo 'error: process exited unexpectedly (signal: 9, SIGKILL: kill)'; exit 101";
+        for line in [
+            "error: process exited unexpectedly (signal: 9, SIGKILL: kill)",
+            "git -c failed (signal: 9 (SIGKILL))",
+            "status: ExitStatus(unix_wait_status(9))",
+            "git was killed by a signal (signal 9, SIGKILL).",
+            "error: git-upload-pack died of signal 9",
+            "go: signal: killed",
+            "CalledProcessError: died with <Signals.SIGKILL: 9>.",
+        ] {
+            let script = format!("echo '{line}'; exit 101");
+            let outcome = run(
+                dir.path(),
+                &[cmd("", &script)],
+                &opts(Duration::from_secs(5), true, 40),
+            );
+            assert_eq!(outcome.state, TestState::Failed);
+            assert!(outcome.commands[0].killed && !outcome.commands[0].retried);
+            assert!(outcome.killed());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_kill_pushed_out_of_the_tail_is_read_from_the_failures_block() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = "echo 'failures:'; echo 'git failed (signal: 9 (SIGKILL))'; \
+                      echo one; echo two; echo three; exit 101";
         let outcome = run(
             dir.path(),
             &[cmd("", script)],
-            &opts(Duration::from_secs(5), true, 40),
+            &opts(Duration::from_secs(5), false, 2),
         );
+        assert!(outcome.commands[0].killed, "{}", outcome.excerpt);
+        Ok(())
+    }
+
+    #[test]
+    fn gates_side_by_side_share_the_cores() {
+        assert_eq!(core_share(16, 0), None);
+        assert_eq!(core_share(16, 1), None);
+        assert_eq!(core_share(16, 2), Some(8));
+        assert_eq!(core_share(16, 3), Some(5));
+        assert_eq!(core_share(1, 2), Some(1));
+    }
+
+    #[test]
+    fn a_gate_beside_another_limits_its_commands() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = tempfile::tempdir()?;
+        let mut options = gate_in(room.path());
+        let gate = options.admission.as_mut().unwrap();
+        gate.policy = admission::Policy {
+            reserve_desktop_mb: 0,
+            max_cpu_pressure: f64::INFINITY,
+            max_mem_pressure: f64::INFINITY,
+        };
+        // The ledger entry of another live gate.
+        fs::create_dir_all(&gate.dir)?;
+        let mut other = Command::new("sleep").arg("30").spawn()?;
+        fs::write(gate.dir.join(other.id().to_string()), "1 0\n")?;
+
+        let script =
+            "printf 'T=%s J=%s\\n' \"${RUST_TEST_THREADS-unset}\" \"${CARGO_BUILD_JOBS-unset}\"";
+        let outcome = run(dir.path(), &[cmd("", script)], &options);
+        other.kill()?;
+        other.wait()?;
+
+        let share = core_share(std::thread::available_parallelism()?.get(), 2)
+            .unwrap_or_default()
+            .to_string();
+        let expected = |name: &str| std::env::var(name).unwrap_or_else(|_| share.clone());
+        assert_eq!(
+            outcome.excerpt.trim(),
+            format!(
+                "T={} J={}",
+                expected("RUST_TEST_THREADS"),
+                expected("CARGO_BUILD_JOBS")
+            )
+        );
+        Ok(())
+    }
+
+    /// Runs `cargo test` with a fake cargo that logs its arguments to `args`. It fails with
+    /// `failure` unless the arguments filter by name, and then does `rerun`.
+    #[cfg(unix)]
+    fn retry_with_fake_cargo(
+        failure: &str,
+        rerun: &str,
+    ) -> std::io::Result<(TestOutcome, Vec<String>)> {
+        let dir = tempfile::tempdir()?;
+        let bin = tempfile::tempdir()?;
+        let cargo = bin.path().join("cargo");
+        fs::write(
+            &cargo,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> args\ncase \"$*\" in\n*--exact*)\n{rerun}\n;;\n\
+                 *)\ncat <<'END'\n{failure}\nEND\nexit 101\n;;\nesac\n"
+            ),
+        )?;
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+        let path = std::env::var("PATH").unwrap_or_default();
+        let mut options = opts(Duration::from_secs(5), true, 40);
+        options.env.insert(
+            "PATH".to_string(),
+            format!("{}:{path}", bin.path().display()),
+        );
+        let outcome = run(dir.path(), &[cmd("", "cargo test --workspace")], &options);
+        let args = fs::read_to_string(dir.path().join("args"))?;
+        Ok((outcome, args.lines().map(str::to_owned).collect()))
+    }
+
+    #[cfg(unix)]
+    const ONE_FAILED: &str = "failures:
+
+---- a::breaks stdout ----
+boom
+
+failures:
+    a::breaks
+
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+error: 1 target failed:
+    `--lib`";
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_failed_tests_are_retried() -> std::io::Result<()> {
+        let (outcome, args) = retry_with_fake_cargo(
+            ONE_FAILED,
+            "echo 'test result: ok. 1 passed; 0 failed; 0 ignored'",
+        )?;
+        assert_eq!(outcome.state, TestState::PassedOnRetry);
+        assert_eq!(
+            args,
+            [
+                "test --workspace --no-fail-fast",
+                "test --workspace --no-fail-fast -- --exact a::breaks"
+            ]
+        );
+        assert_eq!(
+            outcome.counts,
+            Some(TestCounts {
+                passed: 5,
+                failed: 0,
+                ignored: 0,
+            })
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_that_fails_again_stays_failed() -> std::io::Result<()> {
+        let (outcome, args) = retry_with_fake_cargo(
+            ONE_FAILED,
+            &format!("cat <<'END'\n{ONE_FAILED}\nEND\nexit 101"),
+        )?;
         assert_eq!(outcome.state, TestState::Failed);
-        assert!(outcome.commands[0].killed && !outcome.commands[0].retried);
-        assert!(outcome.killed());
+        assert_eq!(args.len(), 2);
+        Ok(())
+    }
+
+    /// A retry that ran no test is no pass, and a failure without names cannot be filtered:
+    /// both rerun the whole command.
+    #[cfg(unix)]
+    #[test]
+    fn the_whole_command_is_retried_when_the_names_do_not_do() -> std::io::Result<()> {
+        let (_, args) = retry_with_fake_cargo(
+            ONE_FAILED,
+            "echo 'test result: ok. 0 passed; 0 failed; 0 ignored'",
+        )?;
+        assert_eq!(args.last().map(String::as_str), Some("test --workspace"));
+        assert_eq!(args.len(), 3);
+
+        for failure in [
+            "error: could not compile `a` due to 1 previous error".to_owned(),
+            // A second target died without naming its tests.
+            ONE_FAILED.replace("1 target failed", "2 targets failed"),
+            ONE_FAILED.replace("a::breaks", "src/lib.rs - a (line 3)"),
+        ] {
+            let (_, args) = retry_with_fake_cargo(&failure, "exit 0")?;
+            assert_eq!(
+                args,
+                ["test --workspace --no-fail-fast", "test --workspace"],
+                "{failure}"
+            );
+        }
         Ok(())
     }
 
@@ -2838,23 +3221,58 @@ mod tests {
     }
 
     #[test]
+    fn gate_commands_build_without_incremental_unless_it_is_set() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = "printf 'I=%s\\n' \"${CARGO_INCREMENTAL-unset}\"";
+
+        // The user's own value wins; CI sets it to 0.
+        let inherited = std::env::var("CARGO_INCREMENTAL").ok();
+        let mut options = opts(Duration::from_secs(5), false, 40);
+        let outcome = run(dir.path(), &[cmd("", script)], &options);
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(
+            outcome.excerpt.trim(),
+            format!("I={}", inherited.as_deref().unwrap_or("0"))
+        );
+
+        // The room's value wins over both.
+        options
+            .env
+            .insert("CARGO_INCREMENTAL".to_string(), "1".to_string());
+        let outcome = run(dir.path(), &[cmd("", script)], &options);
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(outcome.excerpt.trim(), "I=1");
+        Ok(())
+    }
+
+    #[test]
     fn gate_test_threads_sets_child_env_unless_already_present() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let script =
             "printf 'T=%s J=%s\\n' \"${RUST_TEST_THREADS-unset}\" \"${CARGO_BUILD_JOBS-unset}\"";
+        // Set when the user sets them, or when this test runs in a gate beside another.
+        let inherited_threads = std::env::var("RUST_TEST_THREADS").ok();
         let inherited_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
 
         let unset = opts(Duration::from_secs(5), false, 40);
         let outcome = run(dir.path(), &[cmd("", script)], &unset);
         assert_eq!(outcome.state, TestState::Passed);
-        let expected_unset = format!("T=unset J={}", inherited_jobs.as_deref().unwrap_or("unset"));
+        let expected_unset = format!(
+            "T={} J={}",
+            inherited_threads.as_deref().unwrap_or("unset"),
+            inherited_jobs.as_deref().unwrap_or("unset")
+        );
         assert_eq!(outcome.excerpt.trim(), expected_unset);
 
         let mut capped = opts(Duration::from_secs(5), false, 40);
         capped.gate_test_threads = Some(3);
         let outcome = run(dir.path(), &[cmd("", script)], &capped);
         assert_eq!(outcome.state, TestState::Passed);
-        let expected_capped = format!("T=3 J={}", inherited_jobs.as_deref().unwrap_or("3"));
+        let expected_capped = format!(
+            "T={} J={}",
+            inherited_threads.as_deref().unwrap_or("3"),
+            inherited_jobs.as_deref().unwrap_or("3")
+        );
         assert_eq!(outcome.excerpt.trim(), expected_capped);
 
         let mut preset = opts(Duration::from_secs(5), false, 40);

@@ -13,6 +13,7 @@ use std::{
 use chrono::Utc;
 use roomia_core::vault::{
     Listed,
+    affects::Affects,
     garden::{
         GardenPlan, GardenRun, GardenSummary, ReviewAgent, ReviewPlan, ReviewSummary,
         cheap_reviewer, garden_summary, review_summary,
@@ -103,9 +104,10 @@ use super::hardware::Knobs;
 use super::map_level::{
     Level, MAP_ZOOM, MapLevel, MapNote, assigned_slots, ghost_spot, region_members,
 };
-use super::memory_index::{Backlinks, Derived};
+use super::memory_index::{Backlinks, Derived, ResolveIndex};
 use super::note_body::{self, BodyCache, BodySearch, LoadedBody, SearchJob, SearchKey};
 use super::note_tree;
+use super::wiki_parts::WikiParts;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
 pub const FOLDERS: [&str; 16] = [
@@ -226,6 +228,8 @@ pub struct GraphNote {
     pub faded: bool,
     pub thick: bool,
     pub rebuilt: bool,
+    /// [`Note::is_unfilled`], read while the body is at hand: a snapshot leaves such notes out.
+    pub unfilled: bool,
 }
 
 impl GraphNote {
@@ -243,6 +247,7 @@ impl GraphNote {
             faded: is_faded(note),
             thick: is_thick_border(note),
             rebuilt: is_rebuilt(note),
+            unfilled: note.note.is_unfilled(),
         }
     }
 
@@ -2420,6 +2425,8 @@ pub enum MemoryView {
     Notes,
     Bulletin,
     Graph,
+    /// The wiki parts screen.
+    Wiki,
 }
 
 /// What the sidebar's "Room vault" card previews. The arrow on the card steps through these.
@@ -3676,6 +3683,8 @@ pub struct MemoryTab {
     pub rebuild_choice: bool,
     /// The latest result for this room, in completion order.
     pub vault_result: Option<VaultResult>,
+    /// The wiki parts screen's read and picks. Not persisted.
+    pub wiki: WikiParts,
     pub error: Option<String>,
     pub graph: GraphState,
     /// The sidebar card's mode. A preference of the app: it survives a change of room.
@@ -3690,6 +3699,39 @@ pub struct MemoryTab {
     body_search: BodySearch,
     /// When this room's last staleness pass started (see [`MemoryTab::take_staleness_due`]).
     staleness_at: Option<Instant>,
+    /// What the file of the selected file note affects (see [`MemoryTab::request_affects`]).
+    affects: RefCell<AffectsSlot>,
+}
+
+/// The last file note asked about and its answer.
+#[derive(Debug, Default)]
+struct AffectsSlot {
+    path: String,
+    /// The `generation` and the time of the last request.
+    generation: u64,
+    asked: Option<Instant>,
+    loading: bool,
+    answer: Option<Result<Option<Arc<Affects>>, String>>,
+}
+
+/// An answer the note view needs, for the view to read off the UI thread with
+/// `memory_read::affects` and hand back to [`MemoryTab::finish_affects`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffectsRequest {
+    pub room: PathBuf,
+    pub path: String,
+    epoch: u64,
+}
+
+/// What the note view shows about what a file note's file affects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AffectsView {
+    /// Being read (or not asked yet).
+    Reading,
+    Ready(Arc<Affects>),
+    /// The note names no file.
+    Nothing,
+    Failed(String),
 }
 
 /// A body the note view needs, for the view to read off the UI thread with
@@ -3752,6 +3794,7 @@ impl Default for MemoryTab {
             note_review: NoteReview::Idle,
             rebuild_choice: false,
             vault_result: None,
+            wiki: WikiParts::default(),
             error: None,
             graph: GraphState::default(),
             preview: VaultPreview::default(),
@@ -3760,6 +3803,7 @@ impl Default for MemoryTab {
             bodies: RefCell::default(),
             body_search: BodySearch::default(),
             staleness_at: None,
+            affects: RefCell::default(),
         }
     }
 }
@@ -3840,11 +3884,67 @@ impl MemoryTab {
         self.note_refresh.clear();
         self.note_review.clear();
         self.vault_result = None;
+        self.wiki.clear();
         self.error = None;
         self.graph = GraphState::default();
         self.bodies.get_mut().clear();
         self.body_search.clear();
         self.staleness_at = None;
+        *self.affects.get_mut() = AffectsSlot::default();
+    }
+
+    /// A read of what the file of the file note at `path` affects, for the view to start: `None`
+    /// while one is running or the last answer still holds. An answer holds until the notes
+    /// change or [`STALENESS_EVERY`] passes, so edits made outside the app show.
+    pub fn request_affects(&self, path: &str, now: Instant) -> Option<AffectsRequest> {
+        let room = self.room.clone()?;
+        let mut slot = self.affects.borrow_mut();
+        if slot.path != path {
+            *slot = AffectsSlot {
+                path: path.to_owned(),
+                ..AffectsSlot::default()
+            };
+        } else if slot.loading
+            || (slot.generation == self.generation
+                && slot
+                    .asked
+                    .is_some_and(|at| now.saturating_duration_since(at) < STALENESS_EVERY))
+        {
+            return None;
+        }
+        slot.generation = self.generation;
+        slot.asked = Some(now);
+        slot.loading = true;
+        Some(AffectsRequest {
+            room,
+            path: path.to_owned(),
+            epoch: self.epoch,
+        })
+    }
+
+    /// Keeps a finished read. One for a room or a note that has been left is dropped.
+    pub fn finish_affects(
+        &mut self,
+        request: &AffectsRequest,
+        result: Result<Option<Affects>, String>,
+    ) {
+        let slot = self.affects.get_mut();
+        if request.epoch != self.epoch || slot.path != request.path {
+            return;
+        }
+        slot.loading = false;
+        slot.answer = Some(result.map(|found| found.map(Arc::new)));
+    }
+
+    /// The answer for `path`. The last one stays while a newer one is read.
+    pub fn affects_view(&self, path: &str) -> AffectsView {
+        let slot = self.affects.borrow();
+        match slot.answer.as_ref().filter(|_| slot.path == path) {
+            Some(Ok(Some(found))) => AffectsView::Ready(Arc::clone(found)),
+            Some(Ok(None)) => AffectsView::Nothing,
+            Some(Err(error)) => AffectsView::Failed(error.clone()),
+            None => AffectsView::Reading,
+        }
     }
 
     /// Whether the refresh about to start should also run the staleness pass: the room's first
@@ -4264,7 +4364,7 @@ impl MemoryTab {
         }
         let previous = match self.view {
             MemoryView::Bulletin => Some(NavTarget::Bulletin),
-            MemoryView::Notes | MemoryView::Graph => self
+            MemoryView::Notes | MemoryView::Graph | MemoryView::Wiki => self
                 .selected
                 .as_deref()
                 .filter(|current| *current != path)
@@ -4776,9 +4876,10 @@ pub fn bulletin_entries(
         .map(str::to_ascii_lowercase);
     let about_raw = filter.about.trim();
     let about_lower = about_raw.to_ascii_lowercase();
-    let about_target = (!about_raw.is_empty())
-        .then(|| resolve_link(notes, about_raw))
-        .flatten();
+    let links_index = (!about_raw.is_empty()).then(|| ResolveIndex::new(notes));
+    let about_target = links_index
+        .as_ref()
+        .and_then(|index| index.resolve(about_raw));
 
     let mut entries: Vec<BulletinEntry> = notes
         .iter()
@@ -4823,9 +4924,9 @@ pub fn bulletin_entries(
                         Some(fact) => fact.links.clone(),
                         None => note.note.links(),
                     };
-                    links
-                        .iter()
-                        .any(|link| resolve_link(notes, link) == Some(target))
+                    links.iter().any(|link| {
+                        links_index.as_ref().and_then(|index| index.resolve(link)) == Some(target)
+                    })
                 });
                 if !text_match && !link_match {
                     return false;
@@ -4865,58 +4966,37 @@ pub(super) fn md_stem(path: &str) -> &str {
     name.strip_suffix(".md").unwrap_or(name)
 }
 
-/// A link target without its `|alias` / `#heading` and `./`, and the same with `.md`.
-pub(super) fn link_target(target: &str) -> Option<(&str, String)> {
+/// A link target without its `|alias` / `#heading`, `./` and the `\` of a table's `\|`.
+pub(super) fn link_target(target: &str) -> Option<&str> {
     let target = target
         .split(['|', '#'])
         .next()
         .unwrap_or_default()
         .trim()
+        .trim_end_matches('\\')
+        .trim()
         .trim_start_matches("./");
-    if target.is_empty() {
-        return None;
-    }
-    let with_extension = if target.ends_with(".md") {
-        target.to_owned()
-    } else {
-        format!("{target}.md")
-    };
-    Some((target, with_extension))
+    (!target.is_empty()).then_some(target)
 }
 
+/// [`ResolveIndex`] built for one link: for tests only.
+#[cfg(test)]
 pub fn resolve_link(notes: &[MemoryNote], target: &str) -> Option<usize> {
-    let (target, with_extension) = link_target(target)?;
-    let stem = md_stem(target);
-    notes
-        .iter()
-        .position(|note| note.path == target || note.path == with_extension)
-        .or_else(|| {
-            notes.iter().position(|note| {
-                note.note
-                    .aliases()
-                    .iter()
-                    .any(|alias| alias.eq_ignore_ascii_case(target))
-            })
-        })
-        .or_else(|| notes.iter().position(|note| md_stem(&note.path) == stem))
-        .or_else(|| {
-            notes.iter().position(|note| {
-                note.note
-                    .summary()
-                    .is_some_and(|summary| summary.eq_ignore_ascii_case(target))
-            })
-        })
+    ResolveIndex::new(notes).resolve(target)
 }
 
 /// The plain O(n²·L) backlinks, kept as the reference the cached index is tested against.
 #[cfg(test)]
 pub fn backlinks(notes: &[MemoryNote], path: &str) -> Vec<usize> {
+    let index = ResolveIndex::new(notes);
     notes
         .iter()
         .enumerate()
         .filter(|(_, note)| {
             note.note.links().iter().any(|target| {
-                resolve_link(notes, target).is_some_and(|target| notes[target].path == path)
+                index
+                    .resolve(target)
+                    .is_some_and(|target| notes[target].path == path)
             })
         })
         .map(|(index, _)| index)
@@ -4973,56 +5053,14 @@ pub fn is_rebuilt(note: &MemoryNote) -> bool {
         .any(|tag| tag.trim().eq_ignore_ascii_case("rebuild"))
 }
 
-/// Every resolved link as `(source, target)`, once each, in note and link order. Resolves the
-/// way [`resolve_link`] does, through indexes, so thousands of notes stay fast.
+/// Every resolved link as `(source, target)`, once each, in note and link order.
 pub fn graph_edges<N: GraphFacts>(notes: &[N]) -> Vec<(usize, usize)> {
-    let mut by_path: HashMap<&str, usize> = HashMap::with_capacity(notes.len());
-    let mut by_stem: HashMap<&str, usize> = HashMap::with_capacity(notes.len());
-    let mut by_alias: HashMap<String, usize> = HashMap::new();
-    let mut by_summary: HashMap<String, usize> = HashMap::with_capacity(notes.len());
-    for (index, note) in notes.iter().enumerate() {
-        by_path.entry(note.path()).or_insert(index);
-        by_stem.entry(md_stem(note.path())).or_insert(index);
-        for alias in note.aliases() {
-            by_alias.entry(alias.to_ascii_lowercase()).or_insert(index);
-        }
-        if let Some(summary) = note.summary() {
-            by_summary
-                .entry(summary.to_ascii_lowercase())
-                .or_insert(index);
-        }
-    }
-    let resolve = |target: &str| -> Option<usize> {
-        let target = target
-            .split(['|', '#'])
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .trim_start_matches("./");
-        if target.is_empty() {
-            return None;
-        }
-        let with_extension = if target.ends_with(".md") {
-            target.to_owned()
-        } else {
-            format!("{target}.md")
-        };
-        let exact = [by_path.get(target), by_path.get(with_extension.as_str())]
-            .into_iter()
-            .flatten()
-            .min()
-            .copied();
-        let lower = target.to_ascii_lowercase();
-        exact
-            .or_else(|| by_alias.get(&lower).copied())
-            .or_else(|| by_stem.get(md_stem(target)).copied())
-            .or_else(|| by_summary.get(&lower).copied())
-    };
+    let index = ResolveIndex::new(notes);
     let mut seen = HashSet::new();
     let mut edges = Vec::new();
     for (source, note) in notes.iter().enumerate() {
         for target in note.links() {
-            if let Some(target) = resolve(&target)
+            if let Some(target) = index.resolve(&target)
                 && seen.insert((source, target))
             {
                 edges.push((source, target));
@@ -6799,6 +6837,38 @@ pub(crate) mod tests {
         tab.search.clear();
         assert!(tab.search_job().is_none());
         assert_eq!(tab.visible_indices().len(), full.len());
+    }
+
+    #[test]
+    fn what_a_file_affects_is_read_once_and_kept_while_read_again() {
+        let mut tab = MemoryTab::default();
+        let start = Instant::now();
+        tab.show_room(Path::new("/tmp/a"));
+        let first = tab.request_affects("files/a.rs.md", start).expect("a read");
+        assert_eq!(tab.request_affects("files/a.rs.md", start), None, "running");
+        assert_eq!(tab.affects_view("files/a.rs.md"), AffectsView::Reading);
+
+        tab.finish_affects(&first, Err("no".into()));
+        assert_eq!(
+            tab.affects_view("files/a.rs.md"),
+            AffectsView::Failed("no".into())
+        );
+        assert_eq!(tab.request_affects("files/a.rs.md", start), None, "holds");
+
+        let later = start + STALENESS_EVERY;
+        assert!(tab.request_affects("files/a.rs.md", later).is_some());
+        assert_eq!(
+            tab.affects_view("files/a.rs.md"),
+            AffectsView::Failed("no".into()),
+            "the last answer stays"
+        );
+
+        let other = tab.request_affects("files/b.rs.md", later).expect("a read");
+        tab.finish_affects(&first, Ok(None));
+        assert_eq!(tab.affects_view("files/b.rs.md"), AffectsView::Reading);
+        tab.show_room(Path::new("/tmp/b"));
+        tab.finish_affects(&other, Ok(None));
+        assert_eq!(tab.affects_view("files/b.rs.md"), AffectsView::Reading);
     }
 
     #[test]

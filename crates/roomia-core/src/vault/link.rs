@@ -11,7 +11,7 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     ops::Range,
 };
 
@@ -165,6 +165,7 @@ pub(crate) struct Terms {
     /// Case-folded first token to forms, longest first.
     by_token: HashMap<String, Vec<usize>>,
     by_path: HashMap<String, usize>,
+    names: Names,
     ambiguous: Vec<Ambiguous>,
 }
 
@@ -176,6 +177,21 @@ impl Terms {
 
     pub(crate) fn targets(&self) -> &[Target] {
         &self.targets
+    }
+
+    /// The note an explicit link names, see [`Names::named`].
+    pub(crate) fn named(&self, link: &str) -> Option<&Target> {
+        self.names.named(link).map(|at| &self.targets[at])
+    }
+
+    /// The notes the `[[links]]` already in `text` name, with each link's offset. Links in
+    /// headings, code and comments name nothing.
+    pub(crate) fn linked(&self, text: &str) -> Vec<(usize, &Target)> {
+        Layout::scan(text)
+            .links
+            .into_iter()
+            .filter_map(|link| Some((link.start, self.named(&text[link])?)))
+            .collect()
     }
 
     /// The note a whole `name` stands for, as the linker would link it: `None` when no note
@@ -229,13 +245,17 @@ struct Claim {
 
 /// Builds the term table over every note, user notes included.
 pub(crate) fn term_table(targets: Vec<Target>, exceptions: &Exceptions) -> Terms {
+    let names = Names::new(targets.iter().map(|target| {
+        let aliases = target.aliases.iter().map(String::as_str).collect();
+        (target.path.as_str(), aliases)
+    }));
     let mut groups: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
     for claim in claims(&targets) {
         groups.entry(fold(&claim.text)).or_default().push(claim);
     }
     for (folded, (form, rule)) in &exceptions.rules {
         if let Exception::Only(note) = rule
-            && let Some(target) = targets.iter().position(|t| &t.title == note)
+            && let Some(target) = names.named(note)
         {
             let claims = groups.entry(folded.clone()).or_default();
             if !claims.iter().any(|claim| claim.target == target) {
@@ -261,9 +281,8 @@ pub(crate) fn term_table(targets: Vec<Target>, exceptions: &Exceptions) -> Terms
         let owners: BTreeSet<usize> = claims.iter().map(|claim| claim.target).collect();
         let resolution = match exceptions.rules.get(&folded).map(|rule| &rule.1) {
             Some(Exception::Never) => Resolution::Blocked,
-            Some(Exception::Only(note)) => targets
-                .iter()
-                .position(|t| &t.title == note)
+            Some(Exception::Only(note)) => names
+                .named(note)
                 .map_or(Resolution::Blocked, Resolution::Note),
             None if owners.len() == 1 => Resolution::Note(claims[0].target),
             None => {
@@ -317,6 +336,7 @@ pub(crate) fn term_table(targets: Vec<Target>, exceptions: &Exceptions) -> Terms
         });
     }
     terms.targets = targets;
+    terms.names = names;
     terms
 }
 
@@ -411,11 +431,83 @@ fn in_test_folder(target: &Target) -> bool {
     })
 }
 
-/// The note title a `[[folder/title#heading|label]]` link points at.
-fn link_title(link: &str) -> &str {
+/// The folded name in `folder/title#heading|label`.
+fn link_name(link: &str) -> String {
     // A table cell escapes the pipe as `\|`.
     let name = link.split(['|', '#']).next().unwrap_or(link);
-    stem(name.trim().trim_end_matches('\\').trim())
+    fold(&normalize(name.trim().trim_end_matches('\\').trim()))
+}
+
+/// Notes by the names an explicit link can use, all folded. The linker, lint and the app resolve
+/// `[[links]]` through this, so a name opens the same note everywhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Names {
+    /// Vault paths without `.md`.
+    paths: HashMap<String, usize>,
+    titles: HashMap<String, usize>,
+    aliases: HashMap<String, usize>,
+    /// Titles that several notes have.
+    shared: BTreeSet<String>,
+}
+
+impl Names {
+    /// Indexes notes given as vault path (with `.md`) and aliases; [`Names::named`] answers with
+    /// a note's position in `notes`. Of several notes with one title (the file stem) or alias the
+    /// shallowest, then alphabetically first, wins.
+    pub fn new<'a>(notes: impl IntoIterator<Item = (&'a str, Vec<&'a str>)>) -> Self {
+        let notes: Vec<_> = notes.into_iter().collect();
+        let mut order: Vec<usize> = (0..notes.len()).collect();
+        order.sort_by_key(|&at| (notes[at].0.matches('/').count(), notes[at].0));
+        let mut names = Self::default();
+        for at in order {
+            let (path, aliases) = &notes[at];
+            let title = fold(stem(path));
+            let path = fold(&normalize(path));
+            if let Some(path) = path.strip_suffix(".md") {
+                names.paths.insert(path.to_owned(), at);
+            }
+            match names.titles.entry(title) {
+                Entry::Occupied(entry) => {
+                    names.shared.insert(entry.key().clone());
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(at);
+                }
+            }
+            for alias in aliases {
+                let alias = fold(alias.trim());
+                if !alias.is_empty() {
+                    names.aliases.entry(alias).or_insert(at);
+                }
+            }
+        }
+        names
+    }
+
+    /// The note a link (`folder/title#heading|label`, without the brackets) names: a vault path
+    /// first, then a title, then an alias, ignoring case. A path never falls back to a note in
+    /// another folder.
+    pub fn named(&self, link: &str) -> Option<usize> {
+        let name = link_name(link);
+        // A file note for `notes.md` has the stem `notes.md`, so the full name is tried last.
+        let bare = name.strip_suffix(".md").unwrap_or(&name);
+        [bare, name.as_str()].into_iter().find_map(|key| {
+            [&self.paths, &self.titles, &self.aliases]
+                .into_iter()
+                .find_map(|map| map.get(key).copied())
+        })
+    }
+
+    /// The note an existing link in a text already mentions. A path that is not a vault path
+    /// (such as a source path) still counts for its file name when only one note has it.
+    fn mentioned(&self, link: &str) -> Option<usize> {
+        self.named(link).or_else(|| {
+            let name = link_name(link);
+            let title = stem(&name);
+            let only = !self.shared.contains(title);
+            self.titles.get(title).copied().filter(|_| only)
+        })
+    }
 }
 
 fn forces_exact(target: &Target) -> bool {
@@ -518,6 +610,8 @@ fn plural(title: &str) -> String {
 pub(crate) struct Edit {
     pub range: Range<usize>,
     pub target: String,
+    /// The target's vault path; titles can be shared.
+    pub path: String,
     pub surface: String,
     pub replacement: String,
 }
@@ -602,11 +696,11 @@ pub(crate) fn plan(terms: &Terms, path: &str, text: &str) -> LinkPlan {
 
     found.sort_by_key(|(range, _)| range.start);
     // Only the first mention of a note is linked; notes the text already links count as seen.
-    let mut seen: BTreeSet<String> = wikilinks(text)
-        .into_iter()
-        .map(|link| link_title(&link).to_owned())
+    let mut seen: BTreeSet<usize> = wikilinks(text)
+        .iter()
+        .filter_map(|link| terms.names.mentioned(link))
         .collect();
-    found.retain(|&(_, target)| seen.insert(terms.targets[target].title.clone()));
+    found.retain(|&(_, target)| seen.insert(target));
     let edits = found
         .into_iter()
         .map(|(range, target)| {
@@ -615,16 +709,23 @@ pub(crate) fn plan(terms: &Terms, path: &str, text: &str) -> LinkPlan {
                 Some(code) => text[code.inner.clone()].to_owned(),
                 None => text[range.clone()].to_owned(),
             };
-            let replacement = if surface == title {
-                format!("[[{title}]]")
+            // A bare name shared by two notes would open the wrong one, so it gets its folder.
+            let shared = terms.names.shared.contains(&fold(&title));
+            let name = match terms.targets[target].path.strip_suffix(".md") {
+                Some(path) if shared => path,
+                _ => title.as_str(),
+            };
+            let replacement = if surface == name {
+                format!("[[{name}]]")
             } else if layout.in_table(range.start) {
-                format!("[[{title}\\|{surface}]]")
+                format!("[[{name}\\|{surface}]]")
             } else {
-                format!("[[{title}|{surface}]]")
+                format!("[[{name}|{surface}]]")
             };
             Edit {
                 range,
                 target: title,
+                path: terms.targets[target].path.clone(),
                 surface,
                 replacement,
             }
@@ -800,6 +901,8 @@ struct Layout {
     protected: Vec<bool>,
     code: Vec<CodeSpan>,
     tables: Vec<Range<usize>>,
+    /// The insides of the `[[links]]`.
+    links: Vec<Range<usize>>,
 }
 
 enum Block {
@@ -815,6 +918,7 @@ impl Layout {
             protected: vec![false; text.len()],
             code: Vec::new(),
             tables: Vec::new(),
+            links: Vec::new(),
         };
         let body = frontmatter_range(text).map_or(0, |(_, body)| body);
         layout.protect(0..body);
@@ -965,6 +1069,7 @@ impl Layout {
                             Some(close) => {
                                 let stop = open + 2 + close + 2;
                                 self.protect(at..stop);
+                                self.links.push(open + 2..stop - 2);
                                 at = stop;
                             }
                             None => at = open + 2,
@@ -1330,6 +1435,70 @@ mod tests {
             format!(
                 "{NOTE}The [[leader file]], a [[Chair|seat]], two chairs, a [[Plan]] to plan.\n"
             )
+        );
+    }
+
+    /// `concepts/Chair.md` and `knowledge/Chair.md`; only the second is also called `seat`.
+    fn same_named_terms(exceptions: &str) -> Terms {
+        let mut other = target("Chair", "knowledge");
+        other.path = "knowledge/Chair.md".to_owned();
+        other.aliases = vec!["seat".to_owned()];
+        let mut concept = target("Chair", "concept");
+        concept.path = "concepts/Chair.md".to_owned();
+        term_table(vec![concept, other], &Exceptions::parse(exceptions))
+    }
+
+    #[test]
+    fn same_named_notes_get_path_qualified_links() {
+        let terms = same_named_terms("");
+        let text = format!("{NOTE}A chair and a seat.\n\n| Role |\n|---|\n| none |\n");
+        let linked = link(&terms, "knowledge/n.md", &text);
+        assert_eq!(
+            linked,
+            format!(
+                "{NOTE}A [[concepts/Chair|chair]] and a [[knowledge/Chair|seat]].\n\n\
+                 | Role |\n|---|\n| none |\n"
+            )
+        );
+        assert_eq!(link(&terms, "knowledge/n.md", &linked), linked);
+        let table = format!("{NOTE}| Role |\n|---|\n| seat |\n");
+        let linked = link(&terms, "knowledge/n.md", &table);
+        assert_eq!(
+            linked,
+            format!("{NOTE}| Role |\n|---|\n| [[knowledge/Chair\\|seat]] |\n")
+        );
+        assert_eq!(link(&terms, "knowledge/n.md", &linked), linked);
+    }
+
+    #[test]
+    fn existing_links_count_only_for_the_note_they_name() {
+        let terms = same_named_terms("");
+        let concept = "[[concepts/Chair|chair]]";
+        let other = "[[knowledge/Chair|seat]]";
+        for (existing, chair, seat) in [
+            ("[[knowledge/Chair#Limits|here]]", concept, "seat"),
+            ("[[concepts/Chair.md]]", "chair", other),
+            ("[[Chair#Limits]]", "chair", other),
+            ("[[seat|here]]", concept, "seat"),
+            ("[[archive/Chair]]", concept, other),
+        ] {
+            let text = format!("{NOTE}{existing}: a chair and a seat.\n");
+            assert_eq!(
+                link(&terms, "knowledge/n.md", &text),
+                format!("{NOTE}{existing}: a {chair} and a {seat}.\n"),
+                "{existing}"
+            );
+        }
+    }
+
+    #[test]
+    fn exceptions_follow_an_explicit_path() {
+        let terms =
+            same_named_terms("bench -> [[knowledge/Chair#Limits]]\nstool -> archive/Chair\n");
+        let text = format!("{NOTE}A bench and a stool.\n");
+        assert_eq!(
+            link(&terms, "knowledge/n.md", &text),
+            format!("{NOTE}A [[knowledge/Chair|bench]] and a stool.\n")
         );
     }
 

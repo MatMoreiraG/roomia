@@ -93,11 +93,7 @@ impl From<bool> for Channel {
 /// entry of ours and disables the plugin in this folder, so neither can notify or name another
 /// room.
 pub(crate) fn prepare(base: &Command, server: &McpServer, wanted: bool, home: &Path) -> Channel {
-    let version = if wanted {
-        version(base.get_program())
-    } else {
-        None
-    };
+    let version = if wanted { version(base) } else { None };
     let Some(version) = version.filter(|version| *version >= SERVER_VERSION) else {
         if let Err(reason) = remove_leftover(base, server) {
             eprintln!("roomia: could not check for a leftover roomia channel entry: {reason}");
@@ -128,10 +124,11 @@ pub(crate) fn prepare(base: &Command, server: &McpServer, wanted: bool, home: &P
     }
 }
 
-fn version(program: &OsStr) -> Option<(u32, u32, u32)> {
+fn version(base: &Command) -> Option<(u32, u32, u32)> {
     // The research preview flags are deliberately hidden from Claude Code's help.
-    let mut probe = Command::new(program);
-    probe.arg("--version");
+    let mut probe = Command::new(base.get_program());
+    // `base` has no arguments of its own, only those that start the program (an npm shim's).
+    probe.args(base.get_args()).arg("--version");
     let output = capture(probe, Duration::from_secs(3)).ok()?;
     if !output.status.success() {
         return None;
@@ -166,7 +163,11 @@ struct Entry {
 
 impl Entry {
     /// The entry as `claude mcp add-json` takes it.
-    #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     fn config(&self) -> Option<Value> {
         if let Some(command) = &self.command {
             let env: serde_json::Map<String, Value> = self
@@ -339,7 +340,7 @@ fn parse_env(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod rename {
     use std::collections::BTreeSet;
 
@@ -626,7 +627,7 @@ mod rename {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) use rename::ClaudeChannelRename;
 
 /// Runs `claude mcp ARGS` like the leader; an error names the command and its first output line.
@@ -667,7 +668,7 @@ pub(crate) fn run_claude(
     if let Some(dir) = base.get_current_dir() {
         cmd.current_dir(dir);
     }
-    cmd.args(args);
+    cmd.args(base.get_args()).args(args);
     capture(cmd, MCP_COMMAND_TIMEOUT).map_err(|error| {
         format!(
             "`claude {}` did not run: {error}",
@@ -780,6 +781,8 @@ pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Val
                 "params": {"content": content},
             })));
         }
+        // `[merge] unanswered_review`; a failure leaves the reviews waiting for the next poll.
+        let _ = jobs.answer_unanswered(room, chrono::Utc::now(), None);
         if let Ok(inbox) = jobs.poll_inbox(&mut poll) {
             if let Some(inbox) = inbox {
                 unread = inbox.unread;
@@ -828,6 +831,7 @@ mod tests {
         use std::{fs, time::SystemTime};
 
         let temp = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(temp.path())?;
         let directory = room.path().join("jobs");
         fs::create_dir_all(&directory)?;
@@ -901,7 +905,7 @@ mod tests {
                 "env": {"ROOMIA_LEADER": "claude", "ROOMIA_APP_RECORD": "/a/b"},
             })
         );
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         {
             let moved = rename::repoint(
                 &config,
@@ -923,6 +927,7 @@ mod tests {
     #[test]
     fn compose_notice_formats_short_normal_and_full() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
+        let _state = crate::temp_state();
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
         std::fs::create_dir_all(room.path().join("jobs"))?;

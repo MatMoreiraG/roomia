@@ -18,7 +18,7 @@ use crate::{
     call_policy::RoomPolicy,
     instances::{self, Agent, Instance},
     jobs::{Jobs, Status},
-    merge_queue,
+    leader_usage, merge_queue,
     names::Names,
     posture::Rules,
     profile::{custom, leader},
@@ -89,6 +89,9 @@ pub struct RoomView {
     pub quotas: Vec<AccountQuota>,
     pub leader: Option<LeaderView>,
     pub leader_issue: Option<String>,
+    /// The leader's own recorded session tokens and observed quota use in this room.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leader_usage: Option<leader_usage::RoomUsage>,
     /// Accounts and instances a read-only view left out because they could not be resolved
     /// (for example, a config folder that is gone). Always empty in refresh mode, which fails
     /// instead.
@@ -182,6 +185,10 @@ pub struct JobView {
     /// Multi-turn conversation holding the job's chair between turns (#249).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,
+    /// The prompt provenance the job's record kept (Memory 3.6): one entry per part of the
+    /// prompt sent. For in-process readers; the text itself is never stored, so none is shown.
+    #[serde(skip)]
+    pub prompt_parts: Option<Vec<PromptPartView>>,
 }
 
 /// One job of a conversation: a session continued over several jobs reads as one history.
@@ -206,6 +213,28 @@ pub struct Revision {
     /// The log's byte length when the revision began, when it was recorded.
     pub at_offset: Option<u64>,
     pub reason: String,
+}
+
+/// One part of the prompt a job was sent, as its record keeps it: which section it was,
+/// who wrote it and how many bytes of prompt text it covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptPartView {
+    /// The section's name in the record, such as `brief_goal`.
+    pub name: String,
+    /// Who wrote it: `caller`, `room`, `roomia`, `job` or `vault`.
+    pub author: String,
+    /// Bytes of prompt text the part covers; a backwards range in the record reads as zero.
+    pub bytes: u64,
+}
+
+impl From<crate::jobs::PromptPart> for PromptPartView {
+    fn from(part: crate::jobs::PromptPart) -> Self {
+        Self {
+            name: part.name,
+            author: part.author,
+            bytes: part.end.saturating_sub(part.start),
+        }
+    }
 }
 
 /// One adapter attempt of a job with the account-wide usage read before and after it.
@@ -415,6 +444,13 @@ impl RoomView {
             ),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
+        // Without HOME, `path` still resolves an absolute XDG_CACHE_HOME.
+        let leader_usage = leader_usage::for_room(
+            home.as_deref().unwrap_or_else(|| Path::new("")),
+            path,
+            now,
+            None,
+        );
         let busy = jobs.iter().filter(|job| job.has_seat()).count();
         let project = project_name(&workspace);
         let outside_plan_reasons = jobs
@@ -449,6 +485,7 @@ impl RoomView {
             quotas,
             leader,
             leader_issue,
+            leader_usage,
             account_issues,
             local: local.map(LocalView::from),
             worker: worker.map(|status| WorkerView {

@@ -4387,9 +4387,9 @@ mod tests {
     #[test]
     fn the_default_row_counts_per_page() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        // General: 53 rows, 26 of them advanced; `render.gpu` lives on Performance.
-        assert_eq!(every_general_row().len(), 53);
-        assert_eq!(general_rows(None).len(), 27);
+        // General: 50 rows, 27 of them advanced; `render.gpu` lives on Performance.
+        assert_eq!(every_general_row().len(), 50);
+        assert_eq!(general_rows(None).len(), 23);
         // Appearance: 27 rows before (ten of them icon rows), the icons now one row.
         assert_eq!(APPEARANCE.len(), 18);
         assert_eq!(appearance_rows(None).len(), 16);
@@ -4409,7 +4409,9 @@ mod tests {
             })
             .sum();
         let after: usize = page.groups.iter().map(|group| group.rows.len()).sum();
-        assert_eq!(room.rows.len(), 57);
+        // 63 with `merge.unanswered_review`, `merge.unanswered_after` and the three
+        // `merge.auto_review` rows (#226), then 65 with the two wiki rows.
+        assert_eq!(room.rows.len(), 65);
         // 151 before the effort dropdown, which claude and codex now show without the key.
         // 316 = 8 accounts * (3 call_defaults rows + 4 above_default rows + routing rows);
         // approved_models is advanced.
@@ -4597,6 +4599,11 @@ mod tests {
 
     #[test]
     fn the_room_page_marks_a_changed_setting_and_writes_through_core() {
+        if isolated_profile_test(
+            "state::settings_view::tests::the_room_page_marks_a_changed_setting_and_writes_through_core",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let room = dir.path();
         let standard = Profile::load(profile::STANDARD).unwrap();

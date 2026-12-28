@@ -1,4 +1,4 @@
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
 
 use anyhow::{Result, ensure};
 use roomia_core::{TestStateHome, jobs::Jobs, lessons, room::Room};
@@ -34,6 +34,8 @@ fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result
     let root = roomia_core::canonical_tempdir()?;
     let project = root.path().join("project");
     fs::create_dir(&project)?;
+    let state = root.path().join("state");
+    let _state = TestStateHome::set(state.clone());
     let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
     let config = room.path().join("room.toml");
     let settings = fs::read_to_string(&config)?;
@@ -50,7 +52,6 @@ fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result
     )?;
     let log = room.path().join("agents/codex.lessons.log");
     let before = fs::read(&log)?;
-    let state = root.path().join("state");
     let registry = state.join("roomia/rooms");
     fs::create_dir_all(&registry)?;
     fs::write(
@@ -89,6 +90,280 @@ fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result
     assert!(output.stderr.is_empty());
     assert_eq!(fs::read(log)?, before);
     assert!(!room.path().join("jobs").exists());
+    Ok(())
+}
+
+#[test]
+fn rooms_add_lists_an_existing_room_and_delete_only_forgets_it() -> Result<()> {
+    let root = roomia_core::canonical_tempdir()?;
+    let state = root.path().join("state");
+    let _state = TestStateHome::set(state.clone());
+    let project = root.path().join("project");
+    fs::create_dir(&project)?;
+    let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+    let empty = root.path().join("empty");
+    fs::create_dir(&empty)?;
+    let run = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .args(args)
+            .current_dir(root.path())
+            .env_clear()
+            .env("HOME", root.path().join("home"))
+            .env("XDG_STATE_HOME", &state)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .output()?)
+    };
+    let listed = || -> Result<usize> {
+        let output = run(&["rooms", "--json", "--all"])?;
+        let index: Value = serde_json::from_slice(&output.stdout)?;
+        Ok(index["rooms"].as_array().unwrap().len())
+    };
+
+    assert!(!run(&["rooms", "add", "empty"])?.status.success());
+    assert_eq!(fs::read_dir(&empty)?.count(), 0);
+    let output = run(&["rooms", "add", "project"])?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(listed()?, 1);
+
+    // With no part named nothing happens.
+    let output = run(&["rooms", "delete", "project"])?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--forget-only"));
+    assert_eq!(listed()?, 1);
+
+    // A queued job, with a held lock standing for its runner, keeps the room listed.
+    let jobs = room.path().join("jobs");
+    fs::create_dir_all(&jobs)?;
+    let record = json!({
+        "id": "qa12b", "status": "queued", "agent": "codex", "task": "Work",
+        "started": chrono::Utc::now(), "pid": 0,
+    });
+    fs::write(jobs.join("qa12b.json"), serde_json::to_vec(&record)?)?;
+    let runner = fs::File::create(jobs.join("qa12b.run"))?;
+    roomia_platform::fs::FileLock::lock_file(&runner)?;
+    let output = run(&["rooms", "delete", "project", "--forget-only"])?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("job(s)"));
+    assert_eq!(listed()?, 1);
+    drop(runner);
+    fs::remove_file(jobs.join("qa12b.json"))?;
+
+    let output = run(&["rooms", "delete", "project", "--forget-only"])?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(listed()?, 0);
+    assert!(room.path().join("sessions.json").is_file());
+    Ok(())
+}
+
+/// Runs the CLI in `root` with its state in `root/state` and no user environment.
+fn roomia_in(root: &Path, args: &[&str]) -> Result<std::process::Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .args(args)
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()?)
+}
+
+fn succeed(root: &Path, args: &[&str]) -> Result<String> {
+    let output = roomia_in(root, args)?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn put(path: &Path, text: &str) -> Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, text)?;
+    Ok(())
+}
+
+#[test]
+fn rooms_delete_changes_nothing_without_yes_and_removes_only_the_named_parts() -> Result<()> {
+    let root = roomia_core::canonical_tempdir()?;
+    let root = root.path();
+    let _state = TestStateHome::set(root.join("state"));
+    let project = root.join("project");
+    put(&project.join("src/main.rs"), "code")?;
+    let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+    let inside = room.path();
+    succeed(root, &["rooms", "add", "project"])?;
+    let now = chrono::Utc::now();
+    let record = json!({
+        "id": "done1", "status": "done", "agent": "codex", "task": "Earlier",
+        "started": now, "finished": now, "pid": 0,
+    });
+    put(&inside.join("jobs/done1.json"), &record.to_string())?;
+    put(&inside.join("vault/notes/a.md"), "# a\n")?;
+    put(&inside.join("minutes.md"), "minutes\n")?;
+    put(&inside.join("deliverables/report.md"), "report\n")?;
+    put(&inside.join("routing.toml"), "")?;
+    let key = roomia_core::registry::RoomPaths::read()
+        .current(inside)
+        .expect("the added room has a location")
+        .room_key;
+    let worktrees = root.join("state").join("roomia").join("worktrees");
+    let checkout = worktrees.join(format!("{key}-done1"));
+    put(&checkout.join("src/main.rs"), "checkout")?;
+    let config = fs::read(inside.join("room.toml"))?;
+    let kept = [
+        inside.join("jobs/done1.json"),
+        inside.join("vault/notes/a.md"),
+        inside.join("minutes.md"),
+        inside.join("deliverables/report.md"),
+        inside.join("routing.toml"),
+        checkout.join("src/main.rs"),
+        project.join("src/main.rs"),
+    ];
+    let listed = || -> Result<usize> {
+        let index: Value = serde_json::from_str(&succeed(root, &["rooms", "--json", "--all"])?)?;
+        Ok(index["rooms"].as_array().unwrap().len())
+    };
+
+    // No --yes: every named part is printed and stays.
+    let printed = succeed(
+        root,
+        &[
+            "rooms",
+            "delete",
+            "project",
+            "--list-entry",
+            "--settings",
+            "--sessions",
+            "--jobs",
+            "--vault",
+        ],
+    )?;
+    for part in [
+        "--list-entry:",
+        "--settings:",
+        "--sessions:",
+        "--jobs:",
+        "--vault:",
+        "Nothing was changed",
+    ] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+    assert!(
+        printed.contains(&checkout.display().to_string()),
+        "{printed}"
+    );
+    for path in &kept {
+        assert!(path.is_file(), "{}", path.display());
+    }
+    assert_eq!(fs::read(inside.join("room.toml"))?, config);
+    assert_eq!(listed()?, 1);
+
+    // --forget-only never goes with a data flag, and a worker cannot delete.
+    let output = roomia_in(
+        root,
+        &[
+            "rooms",
+            "delete",
+            "project",
+            "--forget-only",
+            "--vault",
+            "--yes",
+        ],
+    )?;
+    assert!(!output.status.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .args(["rooms", "delete", "project", "--vault", "--yes"])
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("ROOMIA_ROLE", "worker")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(inside.join("vault/notes/a.md").is_file());
+
+    succeed(root, &["rooms", "delete", "project", "--vault", "--yes"])?;
+    for name in ["vault", "minutes.md", "deliverables"] {
+        assert!(!inside.join(name).exists(), "{name}");
+    }
+    assert!(inside.join("jobs/done1.json").is_file());
+    assert!(inside.join("routing.toml").is_file());
+    assert!(checkout.is_dir());
+
+    succeed(root, &["rooms", "delete", "project", "--jobs", "--yes"])?;
+    assert!(!inside.join("jobs").exists());
+    assert!(!checkout.exists());
+    assert!(inside.join("routing.toml").is_file());
+    assert_eq!(listed()?, 1);
+    assert_eq!(fs::read_to_string(project.join("src/main.rs"))?, "code");
+    Ok(())
+}
+
+#[test]
+fn rooms_delete_refuses_a_room_inside_the_project_outside_dot_roomia() -> Result<()> {
+    let root = roomia_core::canonical_tempdir()?;
+    let root = root.path();
+    let _state = TestStateHome::set(root.join("state"));
+    let project = root.join("project");
+    put(&project.join("src/main.rs"), "code")?;
+    let room = Room::init_with_workspace(project.join("room"), Some(&project))?;
+    let note = room.path().join("vault/note.md");
+    put(&note, "keep")?;
+    succeed(root, &["rooms", "add", "project"])?;
+
+    // Refused with and without --yes, and no part of the choice goes.
+    let args = [
+        "rooms",
+        "delete",
+        "project",
+        "--list-entry",
+        "--sessions",
+        "--vault",
+        "--yes",
+    ];
+    for args in [&args[..], &args[..args.len() - 1]] {
+        let output = roomia_in(root, args)?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("outside .roomia"));
+    }
+    assert!(note.is_file());
+    let index: Value = serde_json::from_str(&succeed(root, &["rooms", "--json", "--all"])?)?;
+    assert_eq!(index["rooms"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rooms_delete_removes_a_link_and_never_what_it_points_to() -> Result<()> {
+    let root = roomia_core::canonical_tempdir()?;
+    let root = root.path();
+    let _state = TestStateHome::set(root.join("state"));
+    let project = root.join("project");
+    put(&project.join("src/main.rs"), "code")?;
+    let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+    let outside = root.join("outside");
+    put(&outside.join("keep.md"), "keep")?;
+    let vault = room.path().join("vault");
+    if vault.exists() {
+        fs::remove_dir_all(&vault)?;
+    }
+    std::os::unix::fs::symlink(&outside, &vault)?;
+
+    let printed = succeed(root, &["rooms", "delete", "project", "--vault"])?;
+    assert!(printed.contains("(a link"), "{printed}");
+    assert!(vault.is_symlink());
+    succeed(root, &["rooms", "delete", "project", "--vault", "--yes"])?;
+    assert!(fs::symlink_metadata(&vault).is_err());
+    assert_eq!(fs::read_to_string(outside.join("keep.md"))?, "keep");
     Ok(())
 }
 

@@ -159,6 +159,9 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   (by finish time) whose record names that chair, until another job takes the chair; otherwise it
   is free. Reading or dismissing a result does not free it here. Core adds those results as
   `RoomView::chair_results` (left out of the JSON output), next to its visible jobs.
+- The card shows only chair occupants (this room's chairs, and busy chairs of other open rooms).
+  A job without a chair that is testing or blocked has no tile: see the Merge queue card and the
+  Jobs tab. A chair's own job keeps its state, including testing and waiting for leader review.
 - Occupied tiles show the agent (the chair number is the tile's place; free tiles say
   `chair N`), state, elapsed time, and available model, effort and role. The third line shows the first non-empty line of the job task and its working folder.
   The read-only snapshot looks for the job's checkout and uses the room workspace when there is
@@ -204,14 +207,20 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 - The history is read when the tab opens and every 2 s while it stays open, never on other tabs.
   A read that equals the previous one does not redraw. Selecting another room goes back to the
   Leader tab and drops the Jobs state of the previous room.
-- Row: result dot, agent, model, duration, first line of the task. Dots: done `good`, failed
-  `bad`, limit hit and timeout `warn`, blocked `neutral`; running, waiting, queued, handoff and
-  merging use the Chairs card colours. Column widths are theme sizes (`jobs_*`).
+- Row, two lines: result dot, first line of the task and review tags; then start time, state,
+  duration, agent and model. Dots: done `good`, failed `bad`, limit hit and timeout `warn`,
+  blocked `neutral`; running, waiting, queued, handoff and merging use the Chairs card colours.
+  Column widths are theme sizes (`jobs_*`).
 - A click opens the side panel (`sizes.jobs_panel_width`); the same row again or the X closes it.
-  The panel shows the result, agent (and account), model, effort, role, start and end in local
-  time, real duration against the estimate, error, the quota readings around each attempt, the
-  full task and the agent's final reply (`<id>.md`, first 256 KB). Actions: Copy id, Open log
-  (`<id>.log` with the system opener) and Cancel for running, waiting and queued jobs.
+  The panel is a report: the outcome line (with the first line of the error), actions, review,
+  changed files with their diff stat (`jobs::findings`, read-only, no receipt), tokens from
+  `costs.log`, the reply's own Done and Left (`<id>.md`, first 256 KB; a reply without them
+  shows its first lines), the review verdict, then agent, model, effort, role and times. When
+  the job record keeps `prompt_parts` (Memory 3.6), a Prompt section lists each part's label,
+  author and byte size — metadata only, never prompt text; jobs recorded before it show none.
+  The
+  full task and the quota readings start collapsed. Actions: Copy id, Open log (`<id>.log` with
+  the system opener) and Cancel for running, waiting and queued jobs.
 - Details are read off the UI thread through core's `view::job_view` and kept per job id. A
   cached detail is read again only when its row's status or finish time moved (a running job
   finished), or when reopening a panel whose read failed.
@@ -234,6 +243,13 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   shows its frontmatter fields as chips, readable text with clickable `[[wikilinks]]`, backlinks
   and staleness. The graph is a static folder-grouped layout with writer colours, a legend, link
   edges and visual flags for retired or stale notes and traps or rules.
+- **What this affects** (file notes, above "Linked from"): `Vault::affects`
+  (`roomia_core::vault::affects`) read on the background executor through `memory_read::affects`;
+  nothing is executed and no model is called. The tab keeps one answer and asks again when the
+  snapshot changes or after `STALENESS_EVERY`; core re-reads the project only when `HEAD` or the
+  uncommitted changes differ. It sees imports only (a Rust file whose imports of the file are all
+  in `#[cfg(test)]` code is listed under tests) and tracked files only, so an empty part says
+  "none found", never that nothing breaks.
 - **New note** creates an unstructured text file in `user/`, opens its editor and saves it to the
   vault repository as `user`. Agent notes are never editable. Obsidian opens the selected room's
   vault when its command is installed and its `obsidian.json` (read only, never written) lists the

@@ -58,7 +58,7 @@ Finds the room directory:
 - Else `./room` (legacy).
 
 ### `Room::open(path) -> Result<Self>`
-Opens an existing room, resolving workspace from `room.toml`. Verifies room identity marker and checks for pending renames on Linux.
+Opens an existing room, resolving workspace from `room.toml`. Verifies room identity marker and checks for pending renames on Linux (GNU libc), macOS and Windows.
 
 ### `Room::open_located(location) -> Result<Self>`
 Opens a room via a `RoomLocation` (from the registry), following a moved workspace if the on-disk setting still points to the recorded location.
@@ -189,7 +189,7 @@ Like `atomic_write` but creates the temp file mode 0600 (Unix) so it's never vis
 
 - `init_from_profile` refuses if `sessions.json`, `room.toml`, or `routing.toml` exist (profile only for new rooms).
 - `open` refuses if `sessions.json` missing (not initialized).
-- `open` refuses on Linux if a pending rename is detected for the room's identity.
+- `open` refuses on Linux (GNU libc), macOS and Windows if a pending rename is detected for the room's identity.
 - `verify_directory` / `verify_workspace` refuse if directory identity changed (room or workspace moved underneath).
 - `open_for_append` refuses with `RoomMoved` if the path now names a different directory or UUID.
 - `parse_workspace` refuses empty `workspace.path`.

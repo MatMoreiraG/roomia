@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`desktop`], [`memory`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`desktop`], [`memory`], [`load`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -163,6 +163,8 @@ pub mod process {
     pub use crate::linux::{
         ancestors, environ_has, exe_name, exited, process_gone, signal_checked, tree_cpu_ms,
     };
+    #[cfg(windows)]
+    pub use crate::windows::{end_tree, exited};
 
     /// A process id with its start time, so a reused pid is told apart.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,11 +470,26 @@ pub mod crash {
         read_proc("meminfo")
     }
 
-    /// The running system's boot identifier, if available.
+    /// The running system's boot identifier, if available: the same text in every process
+    /// until the machine boots again. It has no whitespace and at least 16 hex digits, which
+    /// readers may keep as a number. Linux `boot_id`, macOS `kern.bootsessionuuid`, on
+    /// Windows the creation time of the System process (so a Fast Startup shutdown, which
+    /// keeps the kernel session, is not a new boot). `None` on other systems.
     pub fn boot_id() -> Option<String> {
-        read_proc("sys/kernel/random/boot_id")
-            .map(|text| text.trim().to_owned())
-            .filter(|id| !id.is_empty())
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::boot_id()
+        }
+        #[cfg(windows)]
+        {
+            imp::boot_id()
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            read_proc("sys/kernel/random/boot_id")
+                .map(|text| text.trim().to_owned())
+                .filter(|id| !id.is_empty())
+        }
     }
 
     /// Linux system CPU counters, if available.
@@ -544,6 +561,24 @@ pub mod crash {
     /// Register a callback for process exit. Returns unsupported on Windows.
     pub fn register_exit(callback: extern "C" fn()) -> io::Result<()> {
         imp::register_exit(callback)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+    mod boot_tests {
+        #[test]
+        fn a_boot_id_is_stable_and_readable_as_a_number() {
+            let id = super::boot_id().expect("this system names its boot");
+            assert!(
+                !id.contains(|c: char| c.is_whitespace() || c == '\0'),
+                "{id:?}"
+            );
+            assert!(
+                id.chars().filter(char::is_ascii_hexdigit).count() >= 16,
+                "{id:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(super::boot_id(), Some(id));
+        }
     }
 }
 
@@ -844,14 +879,30 @@ pub mod fs {
         imp::set_dir_modified(dir, time)
     }
 
+    /// Rename siblings in the open directory, failing if the destination already exists.
+    /// The filesystem checks for a collision as part of the move.
+    pub fn rename_noreplace(parent: &File, source: &Path, target: &Path) -> io::Result<()> {
+        if !source.is_absolute()
+            || source.parent() != target.parent()
+            || source.file_name().is_none()
+            || target.file_name().is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected absolute sibling paths",
+            ));
+        }
+        imp::rename_noreplace(parent, source, target)
+    }
+
     /// Replace `dest` with `tmp`: a rename, retried where the platform reports a sharing
     /// violation.
     pub fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
         imp::replace(tmp, dest)
     }
 
-    /// Bytes still available to this user on the volume holding `path`; `None` when unknown
-    /// (always on Windows).
+    /// Bytes still available to this user on the volume holding the folder `path`; `None` when
+    /// unknown.
     pub fn available_space(path: &Path) -> Option<u64> {
         imp::available_space(path)
     }
@@ -963,6 +1014,13 @@ pub mod lock {
         Vec::new()
     }
 
+    /// Whether the kernel's lock table lists a BSD `flock` on `file`, without taking a lock;
+    /// `false` when the table cannot be read.
+    #[cfg(target_os = "linux")]
+    pub fn flock_listed(file: &File) -> io::Result<bool> {
+        crate::linux::flock_listed(file)
+    }
+
     /// Whether some other holder has the lock on `path`, without taking it. A missing or
     /// unreadable file is not held.
     pub fn is_held(path: &Path) -> bool {
@@ -1024,6 +1082,247 @@ pub mod shell {
         let mut command = imp::posix_shell()?;
         command.arg("-c").arg(script);
         Ok(command)
+    }
+}
+
+/// Agent CLIs, named by the user or found through `PATH`.
+///
+/// A CLI installed with npm on Windows is a `.cmd` file (`claude.cmd`). `Command::new("claude")`
+/// only completes `.exe`, and `cmd.exe` cannot pass on an argument with a line break, as a prompt
+/// has. So the full path is resolved here, and an npm shim is replaced by what it starts. Any
+/// other batch file is started as it is: std quotes its arguments for `cmd.exe`, and refuses
+/// the ones it cannot pass safely.
+pub mod cli {
+    use std::{
+        ffi::{OsStr, OsString},
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    /// A command for the CLI `program`, a bare name or a path. Unix runs it as given. The
+    /// command may already have arguments (a shim's script): whoever copies the program into
+    /// another command must copy those too.
+    pub fn command(program: impl AsRef<OsStr>) -> Command {
+        let program = program.as_ref();
+        if cfg!(windows) {
+            command_in(program, std::env::var_os("PATH").as_deref())
+        } else {
+            Command::new(program)
+        }
+    }
+
+    /// What [`command`] does on Windows, with `paths` as `PATH`. A name that is not found stays
+    /// as it is, so starting it reports the missing program.
+    pub fn command_in(program: &OsStr, paths: Option<&OsStr>) -> Command {
+        // A relative entry would be looked up in whatever folder roomia runs in.
+        let dirs: Vec<PathBuf> = paths
+            .map(|paths| {
+                std::env::split_paths(paths)
+                    .filter(|dir| dir.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bare = !program
+            .as_encoded_bytes()
+            .iter()
+            .any(|byte| matches!(byte, b'/' | b'\\'));
+        let path = if bare {
+            match dirs
+                .iter()
+                .find_map(|dir| crate::fs::program_in(dir, program))
+            {
+                Some(path) => path,
+                None => return Command::new(program),
+            }
+        } else {
+            PathBuf::from(program)
+        };
+        let batch = path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
+        if batch && let Some((target, args)) = npm_shim(&path, &dirs) {
+            let mut command = Command::new(target);
+            command.args(args);
+            return command;
+        }
+        Command::new(path)
+    }
+
+    /// The program and first arguments an npm (`cmd-shim`) batch file starts: `node` with the
+    /// package's script, or the package's own `.exe`. `None` for any other file.
+    fn npm_shim(shim: &Path, dirs: &[PathBuf]) -> Option<(PathBuf, Vec<OsString>)> {
+        let text = std::fs::read_to_string(shim).ok()?;
+        let dir = shim.parent()?;
+        let line = text
+            .lines()
+            .find_map(|line| line.trim_end().strip_suffix("%*"))?;
+        // `endLocal & ... || title %COMSPEC% & "%_prog%" "script" %*`
+        let mut words = words(line.rsplit(" & ").next()?).into_iter();
+        let first = words.next()?;
+        let first = first.trim_start_matches('@');
+        let local = beside(dir, first);
+        let node = (first == "%_prog%" && text.contains("_prog=node\""))
+            || first.eq_ignore_ascii_case("node")
+            || local.as_ref().is_some_and(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("node.exe"))
+            });
+        let mut script = false;
+        let mut args = Vec::new();
+        for word in words {
+            if word.contains('%') {
+                let path = beside(dir, &word).filter(|path| path.is_file())?;
+                script = true;
+                args.push(path.into_os_string());
+            } else {
+                args.push(word.into());
+            }
+        }
+        let program = if node {
+            if !script {
+                return None;
+            }
+            std::iter::once(dir)
+                .chain(dirs.iter().map(PathBuf::as_path))
+                .map(|dir| dir.join("node.exe"))
+                .find(|path| path.is_file())?
+        } else {
+            local.filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            })?
+        };
+        Some((program, args))
+    }
+
+    /// `%dp0%\a\b` (or `%~dp0\a\b`) as a path under the shim's folder `dir`.
+    fn beside(dir: &Path, word: &str) -> Option<PathBuf> {
+        let rest = word
+            .strip_prefix("%dp0%")
+            .or_else(|| word.strip_prefix("%~dp0"))?;
+        if rest.contains('%') {
+            return None;
+        }
+        let mut path = dir.to_owned();
+        path.extend(rest.split(['\\', '/']).filter(|part| !part.is_empty()));
+        Some(path)
+    }
+
+    /// The words of a batch line, split at blanks outside double quotes.
+    fn words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut quoted = false;
+        for c in line.chars() {
+            if c == '"' {
+                quoted = !quoted;
+            } else if c.is_whitespace() && !quoted {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            } else {
+                word.push(c);
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        words
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::fs;
+
+        use super::*;
+
+        const NODE_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n\
+            :start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  \
+            SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  \
+            SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || \
+            title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\pkg\\cli.js\" %*\r\n";
+
+        fn file(path: &Path, text: &str) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+
+        fn parts(command: &Command) -> (PathBuf, Vec<OsString>) {
+            (
+                command.get_program().into(),
+                command.get_args().map(OsStr::to_owned).collect(),
+            )
+        }
+
+        #[test]
+        fn an_npm_shim_becomes_node_and_its_script() {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("claude.cmd");
+            let script = dir.path().join("node_modules").join("pkg").join("cli.js");
+            file(&shim, NODE_SHIM);
+            file(&script, "");
+            // Without node the shim itself is started.
+            let found = command_in(shim.as_os_str(), None);
+            assert_eq!(parts(&found), (shim.clone(), Vec::new()));
+            // Node comes from PATH when none is beside the shim.
+            let other = dir.path().join("nodejs");
+            file(&other.join("node.exe"), "");
+            let paths = std::env::join_paths([&other]).unwrap();
+            let found = command_in(shim.as_os_str(), Some(&paths));
+            assert_eq!(
+                parts(&found),
+                (other.join("node.exe"), vec![script.clone().into()])
+            );
+            file(&dir.path().join("node.exe"), "");
+            let found = command_in(shim.as_os_str(), Some(&paths));
+            assert_eq!(
+                parts(&found),
+                (dir.path().join("node.exe"), vec![script.into()])
+            );
+        }
+
+        #[test]
+        fn an_npm_shim_of_a_native_program_becomes_that_program() {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("claude.cmd");
+            let exe = dir.path().join("node_modules").join("claude.exe");
+            file(
+                &shim,
+                "@ECHO off\r\n\"%dp0%\\node_modules\\claude.exe\"   %*\r\n",
+            );
+            file(&exe, "");
+            let found = command_in(shim.as_os_str(), None);
+            assert_eq!(parts(&found), (exe, Vec::new()));
+        }
+
+        #[test]
+        fn another_batch_file_is_started_as_it_is() {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("claude.cmd");
+            file(&shim, "@echo off\r\nsomething %*\r\n");
+            let found = command_in(shim.as_os_str(), None);
+            assert_eq!(parts(&found), (shim, Vec::new()));
+        }
+
+        #[test]
+        fn a_bare_name_is_resolved_through_path() {
+            let dir = tempfile::tempdir().unwrap();
+            let name = if cfg!(windows) {
+                "roomia-test-cli.cmd"
+            } else {
+                "roomia-test-cli"
+            };
+            let program = dir.path().join(name);
+            file(&program, "");
+            crate::fs::set_executable(&program).unwrap();
+            let paths = std::env::join_paths([dir.path()]).unwrap();
+            let found = command_in("roomia-test-cli".as_ref(), Some(&paths));
+            assert_eq!(parts(&found), (program, Vec::new()));
+            let missing = command_in("roomia-no-such-cli".as_ref(), Some(&paths));
+            assert_eq!(missing.get_program(), "roomia-no-such-cli");
+        }
     }
 }
 
@@ -1429,6 +1728,53 @@ pub mod memory {
     }
 }
 
+/// The load of this process and of the system, for the app's meters.
+pub mod load {
+    use std::time::Duration;
+
+    /// One reading. A field is `None` when it cannot be read.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Load {
+        /// User and kernel CPU time this process has used since it started.
+        pub cpu_time: Option<Duration>,
+        /// Resident memory (the working set on Windows) of this process, in bytes.
+        pub rss_bytes: Option<u64>,
+        /// Physical memory the system can give new work, in bytes.
+        pub available_bytes: Option<u64>,
+        /// The 1-minute load average. Windows has none.
+        pub load_average: Option<f32>,
+    }
+
+    /// Read the load on macOS and Windows. Every field is `None` elsewhere: Linux callers
+    /// read `/proc` themselves.
+    pub fn read() -> Load {
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::load()
+        }
+        #[cfg(windows)]
+        {
+            crate::windows::load()
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            Load::default()
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "macos", windows)))]
+    mod tests {
+        #[test]
+        fn reads_the_cpu_time_and_memory_of_this_process() {
+            let load = super::read();
+            assert!(load.cpu_time.is_some());
+            assert!(load.rss_bytes.is_some_and(|bytes| bytes > 0));
+            assert!(load.available_bytes.is_some_and(|bytes| bytes > 0));
+            assert_eq!(load.load_average.is_some(), cfg!(target_os = "macos"));
+        }
+    }
+}
+
 /// Pseudo-terminals, for driving a full-screen CLI.
 pub mod pty {
     use std::{fs::File, io};
@@ -1455,7 +1801,7 @@ pub mod desktop {
     use std::{
         ffi::OsStr,
         io::{self, Write},
-        process::Stdio,
+        process::{Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
@@ -1472,11 +1818,26 @@ pub mod desktop {
         imp::open(target)
     }
 
+    /// `text` as UTF-16LE after a byte order mark, which is how `clip.exe` takes any
+    /// character whatever the code page.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn utf16_with_bom(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    }
+
     /// Run `program`, write `input` to its stdin and report whether it exited successfully
-    /// within 250 ms.
+    /// within 2 s.
     pub(crate) fn pipe_to(program: &str, args: &[&str], input: &[u8]) -> bool {
-        let Ok(mut child) = crate::programs::named(program)
-            .args(args)
+        let mut command = crate::programs::named(program);
+        command.args(args);
+        pipe_command(command, input)
+    }
+
+    /// [`pipe_to`] for a command that is already set up.
+    pub(crate) fn pipe_command(mut command: Command, input: &[u8]) -> bool {
+        let Ok(mut child) = command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1489,7 +1850,7 @@ pub mod desktop {
             .take()
             .is_some_and(|mut stdin| stdin.write_all(input).is_ok());
         let started = Instant::now();
-        while written && started.elapsed() < Duration::from_millis(250) {
+        while written && started.elapsed() < Duration::from_secs(2) {
             match child.try_wait() {
                 Ok(Some(status)) => return status.success(),
                 Ok(None) => thread::sleep(Duration::from_millis(10)),
@@ -1523,6 +1884,46 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| OsString::from(*value))
         }
+    }
+
+    #[test]
+    fn clipboard_text_for_windows_is_utf16_after_a_byte_order_mark() {
+        assert_eq!(desktop::utf16_with_bom(""), [0xFF, 0xFE]);
+        assert_eq!(
+            desktop::utf16_with_bom("a\u{e9}\u{1F600}"),
+            [0xFF, 0xFE, 0x61, 0, 0xE9, 0, 0x3D, 0xD8, 0x00, 0xDE]
+        );
+    }
+
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
+    #[test]
+    fn exclusive_rename_preserves_existing_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let parent = fs::open_dir_nofollow(&root).unwrap();
+        let source = root.join("room");
+        let target = root.join("new room");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("marker"), b"original").unwrap();
+
+        std::fs::create_dir(&target).unwrap();
+        assert!(fs::rename_noreplace(&parent, &source, &target).is_err());
+        assert!(target.is_dir());
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+        std::fs::remove_dir(&target).unwrap();
+
+        std::fs::write(&target, b"occupied").unwrap();
+        assert!(fs::rename_noreplace(&parent, &source, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"occupied");
+        std::fs::remove_file(&target).unwrap();
+
+        fs::rename_noreplace(&parent, &source, &target).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"original");
     }
 
     // Windows paths need a drive, so "/c" there is not the absolute path the rule asks for.

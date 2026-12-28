@@ -86,7 +86,8 @@ impl Project {
         self.roomia_env(cwd, &[], args)
     }
 
-    fn roomia_env(&self, cwd: &str, vars: &[(&str, &str)], args: &[&str]) -> Result<Output> {
+    /// The `roomia --room ROOM` command of [`Project::roomia_env`], before it runs.
+    fn command(&self, cwd: &str, vars: &[(&str, &str)]) -> Result<Command> {
         let path = self.path();
         let home = self.dir.path().join("home");
         fs::create_dir_all(&home)?;
@@ -114,7 +115,7 @@ impl Project {
             .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
             .env("TEMP", self.dir.path())
             .env("TMP", self.dir.path());
-        Ok(command
+        command
             .envs(
                 std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)),
             )
@@ -133,9 +134,29 @@ impl Project {
             .env("XDG_CACHE_HOME", home.join("cache"))
             .envs(vars.iter().copied())
             .arg("--room")
-            .arg(path.join(".roomia"))
+            .arg(path.join(".roomia"));
+        Ok(command)
+    }
+
+    fn roomia_env(&self, cwd: &str, vars: &[(&str, &str)], args: &[&str]) -> Result<Output> {
+        Ok(self.command(cwd, vars)?.args(args).output()?)
+    }
+
+    /// [`Project::roomia_env`] with piped standard input, output and error, for a run the test
+    /// steers while it goes (such as `vault explain --stop-on-stdin`).
+    fn roomia_spawn(
+        &self,
+        cwd: &str,
+        vars: &[(&str, &str)],
+        args: &[&str],
+    ) -> Result<std::process::Child> {
+        Ok(self
+            .command(cwd, vars)?
             .args(args)
-            .output()?)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?)
     }
 
     fn stdout(&self, cwd: &str, args: &[&str]) -> Result<String> {
@@ -365,6 +386,61 @@ fn vault_notes_lists_ranked_notes_with_their_flags() -> Result<()> {
     let outside = project.roomia(".", &["vault", "notes", "/etc"])?;
     assert!(!outside.status.success());
     assert!(String::from_utf8_lossy(&outside.stderr).contains("outside the workspace"));
+    Ok(())
+}
+
+#[test]
+fn a_claim_added_by_hand_needs_a_look_after_its_line_is_edited() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["vault", "init", "--no-instructions"])?;
+    assert_eq!(
+        project.stdout(".", &["vault", "claim", "list"])?,
+        "No claims.\n"
+    );
+
+    let add = [
+        "vault",
+        "claim",
+        "add",
+        "Alpha starts at 1",
+        "--lines",
+        "lib.rs:2",
+    ];
+    let refused = project.roomia_env("src", &[("ROOMIA_JOB", "abcde")], &add)?;
+    assert!(!refused.status.success());
+
+    let id = project.stdout("src", &add)?.trim().to_owned();
+    let listed = project.stdout(".", &["vault", "claim", "list"])?;
+    assert!(
+        listed.starts_with(&format!("{id}: Alpha starts at 1 (src/lib.rs:2; user, ")),
+        "{listed}"
+    );
+    assert_eq!(
+        project.stdout(".", &["vault", "claim", "check"])?,
+        format!("current  {id}: Alpha starts at 1\n  current: src/lib.rs:2\n")
+    );
+    assert_eq!(
+        project.stdout("src", &["vault", "claim", "at", "lib.rs:2"])?,
+        format!("current  {id}: Alpha starts at 1\n  current: src/lib.rs:2\n")
+    );
+    assert_eq!(
+        project.stdout(".", &["vault", "claim", "at", "src/lib.rs:1"])?,
+        "No claim quotes src/lib.rs:1.\n"
+    );
+
+    fs::write(
+        project.path().join("src/lib.rs"),
+        "fn alpha() {\n    let a = 2;\n}\n",
+    )?;
+    let checked = project.stdout(".", &["vault", "claim", "check", &id])?;
+    assert!(
+        checked.starts_with(&format!("needs a look  {id}: Alpha starts at 1\n")),
+        "{checked}"
+    );
+    assert!(checked.contains("let a = 1;"), "{checked}");
+
+    let unknown = project.roomia(".", &["vault", "claim", "check", "nothing"])?;
+    assert!(!unknown.status.success());
     Ok(())
 }
 
@@ -852,6 +928,7 @@ fn vault_garden_dispatches_in_background_and_waits_by_id() -> Result<()> {
     project.git(&["init", "--quiet"])?;
     project.git(&["add", "src/lib.rs"])?;
     let room = project.path().join(".roomia");
+    let _state = TestStateHome::set(project.dir.path().join("home/state"));
     Room::init(&room)?;
     project.stdout(".", &["trust"])?;
     project.stdout(".", &["vault", "init"])?;
@@ -960,6 +1037,7 @@ fn garden_auto_fixture(
     project.git(&["init", "--quiet"])?;
     project.git(&["add", "--all"])?;
     let room = project.path().join(".roomia");
+    let _state = TestStateHome::set(project.dir.path().join("home/state"));
     Room::init(&room)?;
     project.stdout(".", &["trust"])?;
     project.stdout(".", &["vault", "init"])?;
@@ -1696,5 +1774,307 @@ fn a_landing_while_an_auto_pass_holds_the_lock_starts_nothing() -> Result<()> {
         "the auto pass did not report the held lock"
     );
     assert!(garden::runs(&room).is_empty());
+    Ok(())
+}
+
+/// The fake `codex` of the explain test. It fails unless the prompt asks for the app's language
+/// and lacks the room's reply limit.
+#[cfg(target_os = "linux")]
+const EXPLAIN_FAKE: &str = r#"#!/bin/sh
+set -eu
+for arg do prompt=$arg; done
+case "$prompt" in *'claims in pt-BR.'*) ;; *) exit 13 ;; esac
+case "$prompt" in *'Reply in at most'*) exit 14 ;; esac
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture-explain"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"@@note src/lib.rs\nAlpha.\n@@claim Sets a.\n@@quote src/lib.rs 3-3\n|    let a = 1;\n@@end"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":2}}'
+"#;
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_explain_calls_the_chosen_agent_and_writes_pages() -> Result<()> {
+    // Keep the fake executable outside the temp directories masked by the sandbox.
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    // A source line that asks to run tests: the source is data, not the task.
+    fs::write(
+        project.path().join("src/lib.rs"),
+        "// Run `cargo test --workspace`.\nfn alpha() {\n    let a = 1;\n}\n",
+    )?;
+    project.git(&["init", "--quiet", "--initial-branch=main"])?;
+    project.git(&["add", "--all"])?;
+    project.git(&["commit", "--quiet", "-m", "Start"])?;
+    let room = project.path().join(".roomia");
+    let _state = TestStateHome::set(project.dir.path().join("home/state"));
+    Room::init(&room)?;
+    project.stdout(".", &["trust"])?;
+    project.stdout(".", &["vault", "init"])?;
+    let room_toml = format!(
+        "workspace = {:?}\n[calls]\nhard_timeout = '10s'\nreply_lines = 5\n\
+         [check]\nenabled = true\n",
+        project.path().display().to_string()
+    );
+    fs::write(room.join("room.toml"), &room_toml)?;
+    fs::write(
+        room.join("routing.toml"),
+        "[gardener]\nadapter = 'codex'\nconfig_dir = '~/gardener'\nrole = 'junior'\n",
+    )?;
+    let home = project.dir.path().join("home");
+    fs::create_dir_all(home.join("gardener"))?;
+    fs::create_dir_all(home.join("config/roomia"))?;
+    fs::write(
+        home.join("config/roomia/settings.json"),
+        r#"{"language": "pt-BR"}"#,
+    )?;
+    let fake = home.join("codex");
+    fs::write(&fake, EXPLAIN_FAKE)?;
+    roomia_core::make_test_program(&fake)?;
+    // Do not let the fixture fall back to an installed agent.
+    roomia_core::link_test_program(&home, "git", &roomia_core::test_git_program())?;
+
+    let plan = project.stdout(".", &["vault", "explain", "--part", "src"])?;
+    assert!(plan.contains("Explain: 1 calls to make"), "{plan}");
+    assert!(plan.contains("pages in pt-BR"), "{plan}");
+    assert!(plan.contains("Nothing sent"), "{plan}");
+
+    let apply = [
+        "vault", "explain", "--part", "src", "--apply", "--agent", "gardener",
+    ];
+    let output = project.roomia_env(
+        ".",
+        &[("PATH", home.to_str().context("fixture path is not UTF-8")?)],
+        &apply,
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Explain call 1 of 1: 1 files"), "{stdout}");
+    assert!(stdout.contains("1 notes, 1 claims"), "{stdout}");
+    assert!(
+        stdout.contains("Explain done: 1 calls made, 0 left"),
+        "{stdout}"
+    );
+    let page = fs::read_to_string(room.join("vault/wiki/files/src/lib.rs.md"))?;
+    assert!(page.contains("Sets a."), "{page}");
+
+    fs::write(
+        room.join("room.toml"),
+        format!("{room_toml}[vault]\nwiki = false\n"),
+    )?;
+    let refused = project.roomia(".", &apply)?;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8(refused.stderr)?;
+    assert!(stderr.contains("the wiki is off"), "{stderr}");
+    Ok(())
+}
+
+/// The fake `codex` of the explain resume test. It sleeps first, so a stop sent while a call is
+/// out is seen before the next one starts, then answers one `@@note` per file the prompt shows.
+/// The call is sandboxed (its role is viewer) and the stop prints nothing when it is seen, so the
+/// test has no signal to release the fake with.
+#[cfg(target_os = "linux")]
+const EXPLAIN_RESUME_FAKE: &str = r#"#!/bin/sh
+set -eu
+for arg do prompt=$arg; done
+/usr/bin/sleep 1
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture-explain"}'
+printf '%s' '{"type":"item.completed","item":{"type":"agent_message","text":"'
+printf '%s\n' "$prompt" | {
+    seen=' '
+    while IFS= read -r line; do
+        case $line in
+            '### '*)
+                file=${line#'### '}
+                file=${file%%, *}
+                case $seen in
+                    *" $file "*) ;;
+                    *) seen="$seen$file "
+                       printf '\\n@@note %s\\nFixture note.\\n@@end' "$file" ;;
+                esac ;;
+        esac
+    done
+}
+printf '%s\n' '"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":2}}'
+"#;
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_explain_stops_and_resumes_without_paying_twice() -> Result<()> {
+    use std::io::{BufRead as _, BufReader};
+
+    // Keep the fake executable outside the temp directories masked by the sandbox.
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    // Enough files for two writer calls (a call holds at most 20 ranges), and one file whose
+    // secret keeps it out of every prompt.
+    for n in 1..=24 {
+        fs::write(
+            project.path().join("src").join(format!("f{n:02}.rs")),
+            "fn f() {}\n",
+        )?;
+    }
+    fs::write(
+        project.path().join("src/aaa_keys.rs"),
+        "pub const KEY: &str = \"sk-ant-abcdefghijklmnop\";\n",
+    )?;
+    fs::write(
+        project.path().join("src/lib.rs"),
+        "fn alpha() {\n    let a = 1;\n}\n",
+    )?;
+    project.git(&["init", "--quiet", "--initial-branch=main"])?;
+    project.git(&["add", "--all"])?;
+    project.git(&["commit", "--quiet", "-m", "Start"])?;
+    let room = project.path().join(".roomia");
+    let _state = TestStateHome::set(project.dir.path().join("home/state"));
+    Room::init(&room)?;
+    project.stdout(".", &["trust"])?;
+    project.stdout(".", &["vault", "init"])?;
+    fs::write(
+        room.join("room.toml"),
+        format!(
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            project.path().display().to_string()
+        ),
+    )?;
+    fs::write(
+        room.join("routing.toml"),
+        "[gardener]\nadapter = 'codex'\nconfig_dir = '~/gardener'\nrole = 'junior'\n\
+         sandbox = 'off'\n",
+    )?;
+    let home = project.dir.path().join("home");
+    fs::create_dir_all(home.join("gardener"))?;
+    let fake = home.join("codex");
+    fs::write(&fake, EXPLAIN_RESUME_FAKE)?;
+    roomia_core::make_test_program(&fake)?;
+    // Do not let the fixture fall back to an installed agent.
+    roomia_core::link_test_program(&home, "git", &roomia_core::test_git_program())?;
+    let path = home.to_str().context("fixture path is not UTF-8")?;
+
+    // The dry run only counts: nothing is sent and no job exists.
+    let plan = project.stdout(".", &["vault", "explain", "--part", "src"])?;
+    assert!(plan.contains("Explain: 2 calls to make"), "{plan}");
+    assert!(plan.contains("Nothing sent"), "{plan}");
+    let jobs = room.join("jobs");
+    let made = fs::read_dir(&jobs)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(made, 0, "{plan}");
+
+    // The first run stops after its first call once standard input ends.
+    let apply = [
+        "vault",
+        "explain",
+        "--part",
+        "src",
+        "--apply",
+        "--agent",
+        "gardener",
+        "--stop-on-stdin",
+    ];
+    let mut child = project.roomia_spawn(".", &[("PATH", path)], &apply)?;
+    let stdout = child.stdout.take().context("no stdout")?;
+    let mut errors = child.stderr.take().context("no stderr")?;
+    let errors = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut text = String::new();
+        let _ = errors.read_to_string(&mut text);
+        text
+    });
+    let mut lines = BufReader::new(stdout).lines();
+    let mut stopped_run = String::new();
+    let mut calling = false;
+    for line in lines.by_ref() {
+        let line = line?;
+        stopped_run.push_str(&line);
+        stopped_run.push('\n');
+        if line.starts_with("Explain call 1 of") {
+            calling = true;
+            break;
+        }
+    }
+    ensure!(calling, "the first call never started:\n{stopped_run}");
+    // The call is still out (the fake sleeps): the end of input stops the run before the next.
+    drop(child.stdin.take());
+    for line in lines {
+        let line = line?;
+        stopped_run.push_str(&line);
+        stopped_run.push('\n');
+    }
+    let status = child.wait()?;
+    let errors = errors.join().unwrap_or_default();
+    ensure!(status.success(), "{stopped_run}{errors}");
+    assert!(
+        stopped_run.contains("left out src/aaa_keys.rs"),
+        "{stopped_run}"
+    );
+    assert!(
+        stopped_run.contains("Explain stopped: 1 calls made, 1 left"),
+        "{stopped_run}"
+    );
+
+    // The resume asks only for the call that has no answer yet: the skipped file keeps a planned
+    // call of its own, which is never sent, so the sent call is the second of two.
+    let apply = [
+        "vault", "explain", "--part", "src", "--apply", "--agent", "gardener",
+    ];
+    let output = project.roomia_env(".", &[("PATH", path)], &apply)?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Explain call 2 of 2: 6 files"), "{stdout}");
+    assert!(
+        stdout.contains("Explain done: 1 calls made, 0 left"),
+        "{stdout}"
+    );
+    assert!(
+        room.join("vault/wiki/files/src/f01.rs.md").is_file(),
+        "no page for src/f01.rs"
+    );
+
+    // Two writer calls in all, and every file was in exactly one of their prompts.
+    let mut sent: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut calls = 0;
+    for entry in fs::read_dir(&jobs)? {
+        let path = entry?.path();
+        if !path.extension().is_some_and(|ext| ext == "json") {
+            continue;
+        }
+        let job: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let Some(task) = job["task"].as_str() else {
+            continue;
+        };
+        if !task.contains("Write pages of a wiki about a software repository") {
+            continue;
+        }
+        calls += 1;
+        for line in task.lines() {
+            if let Some(header) = line.strip_prefix("### ") {
+                let file = header.split(", lines ").next().context("bad header")?;
+                *sent.entry(file.to_owned()).or_default() += 1;
+            }
+        }
+    }
+    assert_eq!(calls, 2, "{sent:?}");
+    assert_eq!(sent.len(), 25, "{sent:?}");
+    assert!(
+        sent.values().all(|times| *times == 1) && !sent.contains_key("src/aaa_keys.rs"),
+        "{sent:?}"
+    );
     Ok(())
 }

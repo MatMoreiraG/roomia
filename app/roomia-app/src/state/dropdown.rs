@@ -1,6 +1,9 @@
 //! Shared dropdown state and the Leader tab's merge rows. At most one dropdown is open at a time.
 
-use super::merge::{Diff, MergeDiffs, MergeSummary, QueueState};
+use super::{
+    jobs::Facet,
+    merge::{Diff, MergeDiffs, MergeSummary, QueueState},
+};
 use crate::theme::{Color, Theme};
 use roomia_core::models::display_name;
 
@@ -11,6 +14,8 @@ pub enum TopCard {
     SwitchLeader,
     Rooms,
     VaultActions,
+    /// A filter's list on the Jobs tab.
+    JobsFilter(Facet),
     Setting(SettingCard),
 }
 

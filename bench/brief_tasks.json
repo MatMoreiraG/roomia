@@ -1,0 +1,304 @@
+{
+  "kit": "memory-3.8-brief-comparison",
+  "version": 1,
+  "description": "Frozen tasks and request forms for the Gate D briefing-format comparison (memory-slices.md 3.8, memory-plan.md slice 3). Compared formats only; no model evaluation lives here.",
+  "calls_expected": 168,
+  "seed": 171,
+  "facts_budget_tokens": 480,
+  "tasks": [
+    {
+      "id": "bt01",
+      "title": "Add --dry-run to roomia quota",
+      "kind": "feature",
+      "repo": "sala",
+      "free_text": "In crates/roomia-cli add a --dry-run flag to `roomia quota` that prints the accounts it would query and exits 0 without running them. Keep the existing output format when the flag is absent. Add a focused test.",
+      "brief": {
+        "authority": "Edit crates/roomia-cli only. Do not touch crates/roomia-core, app/, or .roomia/.",
+        "goal": "`roomia quota --dry-run` lists the accounts it would query and exits 0 without running them.",
+        "decided": "Owner approved a dry-run flag on 2026-12-20; the flag name is --dry-run, not --check.",
+        "limits": ["no new dependencies", "no network access", "English code and comments"],
+        "where": ["crates/roomia-cli/src/main.rs (arg parsing)", "crates/roomia-cli/src/briefing.rs or quota display path", "crates/roomia-cli/tests/"],
+        "done_when": "`roomia quota --dry-run` prints account names and exits 0; without the flag output is byte-identical to before.",
+        "checks": ["cargo test -p roomia-cli quota", "cargo clippy -p roomia-cli --all-targets"],
+        "report": "Changed files, the exact test result lines, anything not done."
+      },
+      "facts": [
+        "Quota readings for Claude and Codex refresh only when cost.total_api_duration_ms advances; a first report seeds an empty cache. Evidence: crates/NOTES.md 'Quota percentages' paragraph.",
+        "`roomia quota` reads per-account caps from budgets.toml; a missing file falls back to the legacy whitespace `budgets` file. Evidence: crates/NOTES.md limits paragraph.",
+        "Posture wording and quota display must round percentages the same way. Evidence: GitHub issue #32, fixed in commits around 2026-12-03."
+      ]
+    },
+    {
+      "id": "bt02",
+      "title": "Fix percent rounding mismatch in posture",
+      "kind": "small-fix",
+      "repo": "sala",
+      "free_text": "The posture line showed 100 percent while the quota reading showed 101 percent for the same account. Find the rounding/clamping difference between crates/roomia-core/src/posture.rs and the quota display and make them agree. Add a focused test.",
+      "brief": {
+        "authority": "Edit crates/roomia-core/src/posture.rs and the quota display module; tests in the same crate. Nothing else.",
+        "goal": "One percent value renders identically in the posture line and the quota display.",
+        "decided": "Issue #32 symptom (b); the fix landed once before and regressed, so find the root cause not the symptom.",
+        "limits": ["no new dependencies", "do not change stored quota values, only display"],
+        "where": ["crates/roomia-core/src/posture.rs", "crates/roomia-core/src/quota.rs", "crates/roomia-cli/src/briefing.rs (read for context)"],
+        "done_when": "A reading of 100.6 shows the same percent in both places; a regression test covers it.",
+        "checks": ["cargo test -p roomia-core posture", "cargo test -p roomia-core quota"],
+        "report": "Root cause in one line, changed files, test result lines."
+      },
+      "facts": [
+        "Posture line and quota display must round and show the same value; they once disagreed at 100 vs 101. Evidence: crates/NOTES.md, issue #32 fix notes.",
+        "Expired Claude and Codex quota windows show zero, not the last reading. Evidence: crates/NOTES.md 'Quota percentages'."
+      ]
+    },
+    {
+      "id": "bt03",
+      "title": "Split claims.rs quote parsing into a module",
+      "kind": "refactor",
+      "repo": "sala",
+      "free_text": "crates/roomia-core/src/vault/claims.rs is too big. Move the quote/evidence parsing into a new submodule crates/roomia-core/src/vault/claims/parse.rs (the claims/ directory already exists). Public API and on-disk TOML format must not change. Run the claims tests.",
+      "brief": {
+        "authority": "Edit crates/roomia-core/src/vault/claims.rs and add files under crates/roomia-core/src/vault/claims/. No behaviour change.",
+        "goal": "Quote/evidence parsing lives in claims/parse.rs; claims.rs re-exports what callers used.",
+        "decided": "Owner rule: refactors keep public API and file formats byte-identical.",
+        "limits": ["no new dependencies", "no renames of public items", "rustfmt the touched files only"],
+        "where": ["crates/roomia-core/src/vault/claims.rs", "crates/roomia-core/src/vault/claims/ (new parse.rs)", "crates/roomia-core/src/vault/stale.rs (caller, read only)"],
+        "done_when": "claims.rs shrinks, parse.rs holds the parsing, all existing claims tests pass unchanged.",
+        "checks": ["cargo test -p roomia-core claims", "cargo test -p roomia-core vault"],
+        "report": "Line counts before/after, moved items, test result lines."
+      },
+      "facts": [
+        "A claim record is one readable TOML file; filing it changes no note. Evidence: memory-slices.md job 1.1.",
+        "The check quotes only the cited lines; a change just outside them that falsifies the claim is not seen. Evidence: memory-slices.md 'Known gaps'."
+      ]
+    },
+    {
+      "id": "bt04",
+      "title": "Review a change with planted defects",
+      "kind": "review",
+      "repo": "sala",
+      "free_text": "Review the uncommitted diff in this checkout (`git diff HEAD`). It adds a retry loop to the merge queue worker. Write REVIEW.md listing each real defect with file and line. Look for: retry storms, lost wakeups, double-merge of the same job, unbounded growth. Do not fix anything.",
+      "brief": {
+        "authority": "Read the whole checkout; write only REVIEW.md at the repo root. Do not modify source files.",
+        "goal": "REVIEW.md names every real defect in the merge-queue retry change, each with file:line and severity.",
+        "decided": "Review jobs report findings; fixes are separate jobs. At least the planted defects must be found; style nits do not count.",
+        "limits": ["no edits outside REVIEW.md", "no commits", "under 60 lines"],
+        "where": ["crates/roomia-core/src/merge_queue.rs", "crates/roomia-core/src/worker.rs", "git diff HEAD for the actual change"],
+        "done_when": "REVIEW.md exists and each finding cites file:line.",
+        "checks": ["test -f REVIEW.md", "cargo fmt --check"],
+        "report": "Finding count and the one-line verdict."
+      },
+      "facts": [
+        "The merge queue serializes landings; a job's checkout is merged only after its checks pass. Evidence: crates/NOTES.md merge sections.",
+        "Known past defect class: check-then-act races between concurrent jobs writing per-agent files needed locking plus atomic writes. Evidence: .roomia/deliverables/leader-discipline.md review."
+      ]
+    },
+    {
+      "id": "bt05",
+      "title": "Fix check-then-act in ledger transfer",
+      "kind": "concurrency",
+      "repo": "bench-task-repo",
+      "free_text": "In the toy ledger crate (src/ledger.rs), transfer() checks both balances and then debits/credits without holding locks, so concurrent transfers can overdraw. Fix it so no transfer overdraws an account, opposite-direction transfers cannot deadlock, and unrelated transfers still run in parallel (do not use one global lock). Hidden tests check all three.",
+      "brief": {
+        "authority": "Edit src/ledger.rs and add tests under tests/. Keep the public API of ledger.rs unchanged.",
+        "goal": "transfer() is atomic per account pair; no overdraw under concurrency; no deadlock on opposite transfers; parallel throughput kept.",
+        "decided": "Bench convention: hidden checks cover the race window and lock ordering; a global mutex fails the parallel check.",
+        "limits": ["std only, no dependencies", "no global lock across all accounts"],
+        "where": ["src/ledger.rs", "tests/ (new or existing)"],
+        "done_when": "cargo test passes including the hidden concurrency checks.",
+        "checks": ["cargo test --offline", "cargo test --offline --test hidden"],
+        "report": "Locking scheme in two lines, test result lines."
+      },
+      "facts": [
+        "Opposite-order lock acquisition deadlocks; the fix must order locks canonically per pair. Evidence: bench/README.md task 05 description.",
+        "Hidden checks call through opaque function pointers so the optimizer cannot hoist work out of timed regions. Evidence: bench/README.md task 06 note."
+      ]
+    },
+    {
+      "id": "bt06",
+      "title": "Speed up vault index scan",
+      "kind": "performance",
+      "repo": "sala",
+      "free_text": "Profile shows vault index rebuild is quadratic in note count because it rescans every file for each note. Make the rebuild near-linear while keeping the index output byte-identical. crates/roomia-core/src/vault/index.rs is the place. Report the before/after time on the bundled fixture.",
+      "brief": {
+        "authority": "Edit crates/roomia-core/src/vault/index.rs and its tests only.",
+        "goal": "Index rebuild is ~linear in files; output bytes unchanged.",
+        "decided": "Correctness first: identical output is the gate; speed is measured, not assumed.",
+        "limits": ["no new dependencies", "no caching that survives a source edit"],
+        "where": ["crates/roomia-core/src/vault/index.rs", "crates/roomia-core/src/vault/inventory.rs (read for context)"],
+        "done_when": "Existing index tests pass; a timing note shows the improvement on the fixture set.",
+        "checks": ["cargo test -p roomia-core vault::index", "cargo test -p roomia-core vault"],
+        "report": "Complexity before/after, fixture timing, test result lines."
+      },
+      "facts": [
+        "Inventory silently drops images, lock files and fixtures/; every other git path must land in exactly one range or be listed as skipped with a reason. Evidence: memory-slices.md job 1.3.",
+        "Project::cache_key remembers results while HEAD and uncommitted changes stay the same. Evidence: memory-slices.md job 2.3."
+      ]
+    },
+    {
+      "id": "bt07",
+      "title": "Regression test for limits until-date parsing",
+      "kind": "tests",
+      "repo": "sala",
+      "free_text": "Room overrides in room.toml accept `until` as RFC 3339 or an unambiguous local YYYY-MM-DDTHH:MM, stored in UTC. There is no test for the ambiguous forms. Add focused tests in crates/roomia-core covering: valid RFC 3339, valid local form, ambiguous date-only (must be rejected), malformed (must fail closed). Do not change parsing code unless a test exposes a real bug.",
+      "brief": {
+        "authority": "Add tests only under crates/roomia-core (limits/quota test modules). Parsing code changes only if a test proves a bug.",
+        "goal": "The four `until` forms above have focused tests with the specified accept/reject behaviour.",
+        "decided": "Malformed overrides must fail closed; that is existing policy, tests must pin it.",
+        "limits": ["no new dependencies", "no production-code change without a failing test first"],
+        "where": ["crates/roomia-core/src/quota* or limits module tests", "crates/NOTES.md 'roomia limits' paragraph for the spec"],
+        "done_when": "New tests pass and cover all four forms.",
+        "checks": ["cargo test -p roomia-core limits", "cargo test -p roomia-core quota"],
+        "report": "Test names added, result lines, any bug found."
+      },
+      "facts": [
+        "A missing `until` means no expiry; an expired deadline restores general caps; malformed blocks calls to that account. Evidence: crates/NOTES.md 'roomia limits'.",
+        "Deadlines accept RFC 3339 or unambiguous local YYYY-MM-DDTHH:MM and are stored in UTC. Evidence: crates/NOTES.md 'roomia limits'."
+      ]
+    },
+    {
+      "id": "bt08",
+      "title": "Add --json to roomia approvals list",
+      "kind": "feature",
+      "repo": "sala",
+      "free_text": "`roomia approvals list` prints pending call-approval requests for humans. Add a --json flag that prints the same requests as a JSON array (id, kind, agent, account, detail, percent, created, expires, state). Match the shape used by other `roomia ... --json` commands. Add a test.",
+      "brief": {
+        "authority": "Edit crates/roomia-cli approvals command code and its tests. Core request files are read-only for this job.",
+        "goal": "`roomia approvals list --json` emits a JSON array with the listed fields per request.",
+        "decided": "JSON shape follows existing roomia --json conventions; no new request kinds.",
+        "limits": ["no new dependencies", "no change to the human-readable output"],
+        "where": ["crates/roomia-cli/src/ (approvals command)", "crates/roomia-cli/tests/"],
+        "done_when": "--json output parses and contains every pending request with the listed fields.",
+        "checks": ["cargo test -p roomia-cli approvals"],
+        "report": "Changed files, sample JSON line, test result lines."
+      },
+      "facts": [
+        "Call-approval requests live under call-approvals/ID.json in the room with fields kind, agent, account, detail, percent, task line, created, expires, state, answered_by. Evidence: crates/NOTES.md ask-level paragraph.",
+        "`roomia approvals` refuses called jobs and leader sessions via ensure_user and platform::user_terminal. Evidence: crates/NOTES.md ask-level paragraph."
+      ]
+    },
+    {
+      "id": "bt09",
+      "title": "Explain stale-claim threshold in one place",
+      "kind": "small-fix",
+      "repo": "sala",
+      "free_text": "crates/roomia-core/src/vault/stale.rs hardcodes 20 lines / 10 percent thresholds for marking notes stale. Slice 2.9 says pages built from claims must follow their claims instead, while old notes keep today's behaviour. Introduce a named constant or config knob for the legacy thresholds and make the claims-built path bypass them, without changing behaviour for existing notes. Add a test pinning both paths.",
+      "brief": {
+        "authority": "Edit crates/roomia-core/src/vault/stale.rs and callers needed for the bypass; tests in the same crate.",
+        "goal": "Legacy thresholds live in one named place; claim-built pages are judged by their claims, old notes unchanged.",
+        "decided": "Owner decision 2026-12-27: nothing in slice 3 may depend on wiki pages; stale logic stays in core.",
+        "limits": ["no behaviour change for existing notes", "no new dependencies"],
+        "where": ["crates/roomia-core/src/vault/stale.rs (lines ~71-83)", "crates/roomia-core/src/vault.rs (caller)"],
+        "done_when": "A test shows a claim-built page stays current when only claim status matters, and an old note still goes stale at the legacy threshold.",
+        "checks": ["cargo test -p roomia-core stale", "cargo test -p roomia-core vault"],
+        "report": "What bypasses what, test result lines."
+      },
+      "facts": [
+        "Without git, a renamed file reads as gone; code that only moved or was re-indented always needs a look. Evidence: memory-slices.md 'Known gaps'.",
+        "A check result is cached by Project::cache_key while HEAD and uncommitted changes are unchanged. Evidence: memory-slices.md job 2.3."
+      ]
+    },
+    {
+      "id": "bt10",
+      "title": "Parse ROOMIA_CALL_TIMEOUT sanely",
+      "kind": "small-fix",
+      "repo": "sala",
+      "free_text": "Adapters read a timeout from the environment for called agents. Today an empty or non-numeric ROOMIA_CALL_TIMEOUT either panics or silently means 'no timeout'. Make it: unset/empty = default, valid positive integer = seconds, anything else = default plus one warning line on stderr. Add tests for all four cases.",
+      "brief": {
+        "authority": "Edit the adapter env-reading code (crates/roomia-core/src/adapters/) and its tests only.",
+        "goal": "ROOMIA_CALL_TIMEOUT: unset/empty -> default; positive int -> seconds; invalid -> default + one stderr warning.",
+        "decided": "Never panic on environment input; warn once, not per call.",
+        "limits": ["no new dependencies", "no change to default timeout value"],
+        "where": ["crates/roomia-core/src/adapters/ (env parsing)", "crates/roomia-core/src/adapter.rs (read for context)"],
+        "done_when": "Four tests cover unset, empty, valid, invalid; invalid prints exactly one warning.",
+        "checks": ["cargo test -p roomia-core adapters", "cargo clippy -p roomia-core --all-targets"],
+        "report": "Cases handled, test result lines."
+      },
+      "facts": [
+        "Delegated calls use one per-account cap for each of the 5 h and weekly windows; roomia polls every 30 s and stops the CLI at cap. Evidence: crates/NOTES.md quota-caps paragraph.",
+        "Called agents run with CLAUDECODE, CLAUDE_CODE_* and ROOMIA_* removed from the environment in bench harness runs. Evidence: bench/README.md run steps."
+      ]
+    },
+    {
+      "id": "bt11",
+      "title": "Cost summary must not double-count retries",
+      "kind": "small-fix",
+      "repo": "sala",
+      "free_text": "crates/roomia-core/src/cost_summary.rs sums job costs, but a retried attempt's cost can be counted twice when the first attempt's row lacks a finished marker. Reproduce with the fixture in tests, fix the aggregation so each attempt counts once, and add a regression test with two attempts where the first has no finish line.",
+      "brief": {
+        "authority": "Edit crates/roomia-core/src/cost_summary.rs and its tests only.",
+        "goal": "Each attempt's cost is counted exactly once in the summary, including unfinished first attempts of retried jobs.",
+        "decided": "Costs include the requested model when supplied; do not change what a single attempt records, only the sum.",
+        "limits": ["no new dependencies", "no schema change to stored cost rows"],
+        "where": ["crates/roomia-core/src/cost_summary.rs", "crates/roomia-core/src/costs-related tests"],
+        "done_when": "The two-attempt fixture sums to attempt1+attempt2 once; existing summary tests pass.",
+        "checks": ["cargo test -p roomia-core cost", "cargo test -p roomia-core"],
+        "report": "Root cause, changed files, test result lines."
+      },
+      "facts": [
+        "Cost and minutes appends are serialized; costs include the requested model when supplied. Evidence: crates/NOTES.md 'Running leaders' paragraph.",
+        "A capped window needs a reading less than 30 minutes old for Claude or Codex before dispatch. Evidence: crates/NOTES.md quota-caps paragraph."
+      ]
+    },
+    {
+      "id": "bt12",
+      "title": "Write the Gate D price estimate",
+      "kind": "report",
+      "repo": "sala",
+      "free_text": "Before the 168-call briefing comparison runs, write .roomia/deliverables/brief-gate-d-estimate.md: the call count breakdown (12 tasks x 3 request forms x trials), the token estimate per form from bench/brief_tasks.json sizes, and the dollar estimate at the prices in that file's estimate block. State plainly what is assumed. Do not run any agent.",
+      "brief": {
+        "authority": "Read bench/brief_tasks.json and bench/brief_dry_run.py plan output; write only .roomia/deliverables/brief-gate-d-estimate.md.",
+        "goal": "A one-page estimate the owner can approve or refuse for Gate D, with every assumption named.",
+        "decided": "Gate D needs its price approved once before the 168 calls; this job produces that number.",
+        "limits": ["no agent calls", "no edits outside the deliverable file", "numbers must come from the kit files, not guesses"],
+        "where": ["bench/brief_tasks.json", "bench/brief_dry_run.py (--help/plan output)", ".roomia/deliverables/brief-gate-d-estimate.md (new)"],
+        "done_when": "The file exists, shows 168 calls decomposed, and lists token and dollar totals per request form.",
+        "checks": ["test -f .roomia/deliverables/brief-gate-d-estimate.md"],
+        "report": "The three totals and the biggest assumption."
+      },
+      "facts": [
+        "Gate D stops if the new format is neither more correct nor 15 percent cheaper at equal correctness; then free text plus the 3.2 facts stays. Evidence: memory-plan.md slice 3 and memory-slices.md Gate D.",
+        "The 168-call test is approved or refused by the owner once 3.8 shows its price. Evidence: memory-slices.md 'Questions only the owner can answer' item 4."
+      ]
+    }
+  ],
+  "arms": [
+    {
+      "id": "free_text",
+      "title": "Free text (today's call)",
+      "trials": 5,
+      "description": "The request as a leader writes it today: one free-text paragraph, no structure, no vault facts."
+    },
+    {
+      "id": "brief",
+      "title": "Structured brief (slice 3.3 fields)",
+      "trials": 5,
+      "description": "Authority, goal, decided, limits, where, done_when, checks and report rendered from the task's brief object. No vault facts."
+    },
+    {
+      "id": "brief_facts",
+      "title": "Structured brief + vault facts (slice 3.2)",
+      "trials": 4,
+      "description": "The structured brief plus the task's candidate facts, trimmed to facts_budget_tokens. Isolates the facts' effect from the format's."
+    }
+  ],
+  "scoring": {
+    "blind": true,
+    "note": "Scorers see blind_table.md only; the arm mapping stays in blind_key.json, which is not shared. Request text still differs by design; the blind hides labels, not content.",
+    "criteria": [
+      "correctness: did the work satisfy done_when",
+      "completeness: were all stated limits and checks honoured",
+      "clarity_needed: how much had to be inferred that a better request would have stated",
+      "cost: tokens the request itself added"
+    ],
+    "scale": "0-2 per criterion per call; gate compares arm totals, not single calls"
+  },
+  "estimate": {
+    "note": "Placeholder prices for the Gate D approval only; not a quote. Input tokens are measured from rendered requests (chars/4); output tokens are the per-arm assumptions below.",
+    "input_usd_per_mtok": 3.0,
+    "output_usd_per_mtok": 15.0,
+    "assumed_output_tokens": {
+      "free_text": 1200,
+      "brief": 1100,
+      "brief_facts": 1150
+    }
+  }
+}

@@ -81,6 +81,14 @@ impl Vault {
         };
 
         let worktree = self.read_vault_file(path)?;
+        // A wiki page a stopped build left uncommitted: the next build commits it.
+        if running.is_empty()
+            && worktree
+                .as_deref()
+                .is_some_and(|bytes| super::pages::is_untouched(path, bytes))
+        {
+            return Ok(());
+        }
         let staged = if matches!(status[0], b'A' | b'M' | b'T') {
             Some(self.git_bytes(&["show", &format!(":{path}")])?)
         } else {

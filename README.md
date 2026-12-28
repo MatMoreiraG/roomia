@@ -52,7 +52,8 @@ roomia limits set claude --five-hour 60 --weekly 80 --five-hour-ask 40 --weekly-
 ```
 
 - The cap is a hard stop. If the account's reading is at or past the cap, roomia refuses the call. There is no button to approve it anyway.
-- The ask level is optional and sits below the cap. Past it, a leader's call waits for you to press Approve or Deny in the desktop app. The wait is 60 seconds and is fixed on purpose. No answer, or a closed app, means the call is refused.
+- The ask level is optional and sits below the cap. Past it, a leader's call waits for you to approve or deny it. You answer in the leader's own terminal when its CLI can show the question, in the desktop app, or with `roomia approvals answer ID approve` (or `deny`) in another terminal. The wait is 60 seconds and is fixed on purpose. A denial or no answer refuses the call.
+- To decide ahead of time, run `roomia approvals policy ACCOUNT KIND allow` (or `deny`) in your own terminal. It sets a standing answer for one account and one kind of question: `quota-ask`, `role`, `effort`, `caps`, `call-default` or `conversation-limit`. `ask` brings the question back. The old `approvals.*` settings that could let an unanswered call through are gone, and roomia ignores them.
 - `roomia quota` shows one reading per account, `roomia limits` shows the caps and ask levels in force, and `roomia cost` prints tokens per call, job or agent.
 - `roomia limits set ACCOUNT ... --room --until DATETIME` writes a cap for one room only, with an expiry.
 
@@ -88,7 +89,7 @@ Each agent has one setting, its highest role (`role` in `routing.toml`). The def
 | Local model | `intern` |
 | agy | `intern`; `senior` runs tools headless with `--dangerously-skip-permissions`, only inside the sandbox, and `junior` is refused |
 
-A call can ask for a role above the agent's highest one. That call waits for your approval in the app, the same dialog and the same 60 seconds as the quota ask level. roomia never quietly picks a lower role or another agent instead.
+A call can ask for a role above the agent's highest one. That call waits for your approval, asked and answered the same way as at the quota ask level, with the same 60 seconds and the same standing policies. roomia never quietly picks a lower role or another agent instead.
 
 `[roles] senior = false` in `room.toml` turns the senior role off for every agent in the room. It is on by default on Linux (bubblewrap), where roomia's sandbox is tested end to end, and off elsewhere. On Windows and macOS, `[roles] senior = true` runs it inside [roomwrap](https://github.com/MatMoreiraG/roomwrap); roomwrap must sit next to roomia (the installer puts it there); roomia never takes it from PATH, where an agent's writable folder could hold another one. On macOS it is also found in Homebrew's and the system's program folders. It stays off by default there until roomwrap's end-to-end test runs in CI. Only you change it. The leader can't.
 
@@ -101,6 +102,8 @@ The leader does not keep the project in its own session. The state lives in plai
 Before you switch, the outgoing leader writes `.roomia/deliverables/handoff-leader.md` with your last messages, what to verify first, running jobs, mistakes not to repeat, open decisions and next steps. The next leader reads the handoff, then the board, the minutes and `room_status`, checks that each rule still holds and carries on. A Claude session, a Codex session and a second Claude account all start from the same place.
 
 `roomia lead claude --resume` continues the last session that account led, `--resume ID` names one, and `--fork` resumes a copy under a new id and leaves the original alone.
+
+The desktop app can end a leader that is still running, on Linux, macOS and Windows. On Windows that ends the leader's whole process tree at once, apart from the room's running jobs. `roomia rooms rename NAME` renames the project folder on macOS and Linux (on Linux it needs GNU libc), once no leader is running in the room. Renaming a room is not available on Windows yet.
 
 ## All your AIs, working at the same time
 
@@ -123,6 +126,10 @@ The Project tab of the desktop app does that lookup for you. It shows the reposi
 The merge queue tests every job on the commit that would land. There is one queue per workspace, first in, first out. When the first jobs in it, up to four, come from the same room and merge cleanly together, they share one test run and land as one merge commit, `Merge roomia chair jobs <id> and <id>`, with each job's own commit inside. If that run fails, none of them lands that way. When the output points to one job, the others are tested again without it, and then that job by itself: it only fails if its own run fails. When the output points to no single job, the batch is cut in half and each half is tested. If one of the jobs is cancelled, or the branch moves during the run, each is tested on its own.
 
 Before the queue, a job waits for leader review only when it left what it declared: it changed or left behind a file outside its declared paths, declared none, ran a shell command outside `expected_shell`, or had a shell whose commands roomia cannot tell (`shell_free`, or an agent whose commands it does not see). A job that already has a review stays in review. The job result and `job_status` say why in `review_reason`. Under `[merge]` in `room.toml`, `review = "always"` holds every job that changed something and `review = "none"` holds none, except a job whose starting work never landed (see below).
+
+You can also mark a job reviewed, before or after it lands: `roomia merge review ID` shows the diff and a receipt, and `roomia merge mark-reviewed ID --receipt RECEIPT` records the mark. The Jobs tab of the desktop app does the same, and can approve, send back or reject a job that waits for review. A mark approves and lands nothing, and the leader has its own. `approver = "user"` under `[merge]` lets only you approve.
+
+A landed job can be reverted with `roomia merge revert ID` or "Revert" in the Jobs tab: a new commit takes back that job's own changes through the same merge queue, and is refused if later changes overlap them. `unanswered_review` under `[merge]` says what happens when nobody answers a review: `wait` (the default), `land` (the job is tagged not reviewed) or `park`, optionally after `unanswered_after`.
 
 Jobs with their own checkout do not wait for each other when they declare the same files; a conflict at merge time follows `[merge] on_conflict`. A job that writes your checkout instead (worktrees off or unavailable, or a role limited to `deliverables/`) still waits for, and holds back, other jobs on its files.
 
@@ -360,6 +367,7 @@ Profiles and themes live in the roomia config folder, `$XDG_CONFIG_HOME/roomia` 
 | `theme.toml` | the default theme file the app reads |
 | `themes/NAME.toml` | extra themes offered in Settings > Appearance |
 | `settings.json` | user settings, including your default profile, posture, global chair caps, status line, job completion behavior and selected theme |
+| `layout.toml` | the app's pane layout. It names rooms by their full paths, so it does not carry over to a machine where the rooms are elsewhere |
 
 On load, Roomia copies any missing `profile`, `posture`, `chairs`, `statusline` and `on_finish`
 tables from legacy `config.toml` into `settings.json`, then renames the legacy file to
@@ -385,7 +393,7 @@ Settings shows a small set of rows by default. To see every Settings key with it
 
 The leader and the user are not restricted. Everything below applies to agents roomia calls.
 
-Folder trust. `roomia init` asks whether to trust the workspace. Existing rooms start untrusted. Use `roomia trust PATH`, `roomia untrust PATH` or `roomia trust --list`. An untrusted folder gets safe defaults, and roomia ignores extra CLI args, a `role` in `routing.toml` above the agent's built-in one, wider sandbox settings and removed protections. It may turn `[roles] senior` off, never on. You can still approve a single call above an agent's role in the app. `roomia agents` and MCP `room_status` list what was ignored.
+Folder trust. `roomia init` asks whether to trust the workspace. Existing rooms start untrusted. Use `roomia trust PATH`, `roomia untrust PATH` or `roomia trust --list`. An untrusted folder gets safe defaults, and roomia ignores extra CLI args, a `role` in `routing.toml` above the agent's built-in one, wider sandbox settings and removed protections. It may turn `[roles] senior` off, never on. You can still approve a single call above an agent's role. `roomia agents` and MCP `room_status` list what was ignored.
 
 Roles are separate from routing tiers:
 
@@ -395,7 +403,7 @@ Roles are separate from routing tiers:
 | `junior` | Edit its own copy of the workspace, including dependency files; no shell | Claude, Codex, Cursor, Devin, OpenCode, Copilot |
 | `intern` | Read the workspace and write its report under `deliverables/`; no shell, no room writes, no session continuation | local, agy |
 
-No role commits, pushes or lands. Set an agent's highest role with `role` in `routing.toml`. A call above it needs your approval in the app. `[protect].paths` in `room.toml` lists globs no called agent may change; `.env*` is protected by default.
+No role commits, pushes or lands. Set an agent's highest role with `role` in `routing.toml`. A call above it needs your approval. `[protect].paths` in `room.toml` lists globs no called agent may change; `.env*` is protected by default.
 
 Previous role spellings still load. The old `default_role`, `max_role` and `roles` keys give the highest role. Roomia reports the budgets and permissions in old `[roles.NAME]` tables as obsolete. If an old `[roles.senior]` table is present, the senior switch can be written as `enabled = false` within that table.
 

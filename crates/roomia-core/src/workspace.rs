@@ -24,7 +24,12 @@ use crate::{
 };
 
 pub mod build_cache;
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub mod hunks;
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) mod rename;
 
 /// File in the job's state directory (`<job_dir>`) that lets a later process reattach to
@@ -1447,7 +1452,6 @@ impl Worktree {
     }
 
     /// [`Worktree::cleanup_with_deliverables`] for the commit the job branch holds now.
-    #[cfg(test)]
     pub(crate) fn cleanup(&self) -> Option<String> {
         match self.branch_head() {
             Ok(head) => self.cleanup_with_deliverables(&head, &[]),
@@ -1888,6 +1892,34 @@ impl Worktree {
         Ok(nul_paths(&output.stdout))
     }
 
+    /// Commits in this fresh checkout the change from the landed commit `head` of the project
+    /// back to `target` (a commit or tree, see [`Worktree::revert_target`]), as a new commit on
+    /// the checkout's start, and returns the files it changes: none when that work is no longer
+    /// there. The inner error names the paths where the change does not apply, and then nothing
+    /// was committed.
+    pub(crate) fn commit_revert(
+        &self,
+        head: &str,
+        target: &str,
+        subject: &str,
+    ) -> Result<Result<Vec<PathBuf>, Vec<String>>> {
+        let current = git_text(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let tree = match replayed_tree(&self.path, head, target, &current)? {
+            Ok(tree) => tree,
+            Err(paths) => return Ok(Err(paths)),
+        };
+        if tree == git_text(&self.path, &["rev-parse", "--verify", "HEAD^{tree}"])? {
+            return Ok(Ok(Vec::new()));
+        }
+        let commit = git_text(
+            &self.path,
+            &["commit-tree", &tree, "-p", &current, "-m", subject],
+        )?;
+        // The checkout was just made, so it holds nothing to lose.
+        worktree_git(&self.path, ["reset", "-q", "--hard", &commit])?;
+        Ok(Ok(self.paths_between(&current, &commit)?))
+    }
+
     /// Those of `files` that neither `paths` nor the job's declared `access` covers.
     pub(crate) fn undeclared(&self, paths: &[String], mut files: Vec<PathBuf>) -> Vec<PathBuf> {
         let declared = self.declared(paths);
@@ -1918,20 +1950,7 @@ impl Worktree {
 
     /// The patch the leader reviews, followed by the untracked files it leaves out.
     pub(crate) fn review_diff(&self, base: &str, head: &str) -> Result<String> {
-        // A UTF-8 patch, the usual case, keeps git's buffer instead of being copied.
-        let mut diff = match String::from_utf8(self.review_patch(base, head)?) {
-            Ok(diff) => diff,
-            Err(error) => {
-                let mut diff = String::new();
-                for chunk in error.into_bytes().utf8_chunks() {
-                    diff.push_str(chunk.valid());
-                    for byte in chunk.invalid() {
-                        diff.extend(std::ascii::escape_default(*byte).map(char::from));
-                    }
-                }
-                diff
-            }
-        };
+        let mut diff = patch_text(self.review_patch(base, head)?);
         diff.push_str(&self.left_out_note()?);
         Ok(diff)
     }
@@ -1967,22 +1986,7 @@ impl Worktree {
     }
 
     fn review_patch(&self, base: &str, head: &str) -> Result<Vec<u8>> {
-        Ok(worktree_git(
-            &self.path,
-            [
-                "diff",
-                "--binary",
-                "--full-index",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                base,
-                head,
-                "--",
-            ],
-        )?
-        .stdout)
+        patch_between(&self.path, base, head)
     }
 
     /// Keep the sealed changes on the usual saved-work branch and leave the checkout intact.
@@ -2159,19 +2163,21 @@ impl Worktree {
         } else {
             Vec::new()
         };
-        self.land_with_deliverables(room, candidate, &deliverables, None)
+        self.land_with_deliverables(room, candidate, None, &deliverables, None)
     }
 
-    /// `turn` is the lock file of the merge queue's turn. The Git command that moves the branch
-    /// keeps it locked until it exits, also when this process is killed meanwhile.
+    /// `parent` is the room head `candidate` was tested on. `turn` is the lock file of the merge
+    /// queue's turn. The Git command that moves the branch keeps it locked until it exits, also
+    /// when this process is killed meanwhile.
     pub(crate) fn land_with_deliverables(
         &self,
         room: &Room,
         candidate: &Candidate,
+        parent: Option<&str>,
         deliverables: &[PathBuf],
         turn: Option<&File>,
     ) -> Result<Landed, LandError> {
-        self.land_members(room, candidate, deliverables, &[], turn)
+        self.land_members(room, candidate, parent, deliverables, &[], turn)
     }
 
     /// Lands `commit`, the [`batch_candidate`] of the sealed `members` (#350), as
@@ -2186,7 +2192,7 @@ impl Worktree {
     ) -> Result<Landed, LandError> {
         let (first, _) = members.first().context("a batch without jobs")?;
         let candidate = Candidate::Merge(commit.into());
-        first.land_members(room, &candidate, &[], members, Some(turn))
+        first.land_members(room, &candidate, None, &[], members, Some(turn))
     }
 
     /// `members` are the jobs of a batch, this one included, with their sealed commits.
@@ -2194,6 +2200,7 @@ impl Worktree {
         &self,
         room: &Room,
         candidate: &Candidate,
+        parent: Option<&str>,
         deliverables: &[PathBuf],
         members: &[(&Self, &str)],
         turn: Option<&File>,
@@ -2258,10 +2265,16 @@ impl Worktree {
             }
             // The landed tree is the candidate's tree, so a branch that only moved along the
             // candidate's history still lands exactly what was tested. A branch reset below
-            // the job's starting commit would bring dropped room commits back, so that counts
-            // as moved, and so does one that no longer holds a parent's work.
+            // the job's starting commit, or below the parent commit that was tested, would
+            // bring dropped room commits back, so that counts as moved, and so does one that
+            // no longer holds a parent's work.
             Candidate::FastForward(sha) => {
-                if !is_ancestor(project, self.room_start(), &current)?
+                let before_parent = match parent {
+                    Some(parent) if parent != current => !is_ancestor(project, parent, &current)?,
+                    _ => false,
+                };
+                if before_parent
+                    || !is_ancestor(project, self.room_start(), &current)?
                     || !is_ancestor(project, &current, sha)?
                     || !self.unlanded_parents(&current)?.is_empty()
                 {
@@ -3256,10 +3269,21 @@ pub fn first_checkout_notice(room: &Room) -> Result<Option<String>> {
 /// Free space on the worktrees volume below which a call warns before a job starts (#232).
 pub const LOW_DISK_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
+/// `free` when it is low enough to warn about: known and below [`LOW_DISK_BYTES`].
+pub fn low_disk(free: Option<u64>) -> Option<u64> {
+    free.filter(|free| *free < LOW_DISK_BYTES)
+}
+
+/// Whether `ROOMIA_MIN_FREE_DISK=0` turned the low-space warnings off (the CLI test fixtures
+/// run on a small tmpfs).
+pub fn disk_warning_off() -> bool {
+    std::env::var("ROOMIA_MIN_FREE_DISK").is_ok_and(|value| value.trim() == "0")
+}
+
 /// The warning for `free` bytes available on the worktrees volume: `None` when unknown or at
 /// least [`LOW_DISK_BYTES`].
 fn low_disk_warning(free: Option<u64>) -> Option<String> {
-    let free = free.filter(|free| *free < LOW_DISK_BYTES)?;
+    let free = low_disk(free)?;
     Some(format!(
         "free space on the worktrees disk is {}; stopped jobs keep build folders (roomia worktrees --clean frees them)",
         human_bytes(free)
@@ -3267,9 +3291,9 @@ fn low_disk_warning(free: Option<u64>) -> Option<String> {
 }
 
 /// A warning when the worktrees volume is low on space; `None` when it is fine or unknown.
-/// `ROOMIA_MIN_FREE_DISK=0` turns the warning off (the CLI test fixtures run on a small tmpfs).
+/// [`disk_warning_off`] turns it off.
 pub fn disk_warning() -> Option<String> {
-    if std::env::var("ROOMIA_MIN_FREE_DISK").is_ok_and(|value| value.trim() == "0") {
+    if disk_warning_off() {
         return None;
     }
     // Creates nothing: a call that ends up on the shared checkout leaves no worktrees folder.
@@ -3361,7 +3385,11 @@ fn integration_alternates(objects: &Path) -> Result<Vec<u8>> {
     Ok(format!("{text}\n").into_bytes())
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn prepare_integration_rename(
     base: &Path,
     location: &crate::room_locator::RoomLocation,
@@ -3385,7 +3413,11 @@ pub(crate) fn prepare_integration_rename(
     Ok(Some(FileEdit::new(location, &path, &before, after)?))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn verify_integration_rename(
     base: &Path,
     location: &crate::room_locator::RoomLocation,
@@ -3404,7 +3436,11 @@ pub(crate) fn verify_integration_rename(
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn integration_dependency(base: &Path, key: &str) -> Result<Option<PathBuf>> {
     let directory = base.join("worktrees");
     let path = integration_root(&directory, key).join("git/objects/info/alternates");
@@ -3438,6 +3474,17 @@ impl IntegrationCheckout {
             "the integration checkout did not reach {sha}"
         );
         Ok(())
+    }
+
+    /// Frees build output over `cap` bytes ([`build_cache::prune_integration`]) and returns
+    /// the lines for the merge log. This value holds the checkout's lock, so no gate builds here.
+    pub(crate) fn prune_build(&self, cap: u64) -> Vec<String> {
+        let trash = self.path.with_file_name("build-trash");
+        build_cache::prune_integration(&self.path, &trash, cap, |folder| {
+            let folder = folder.to_str().context("build folder path is not UTF-8")?;
+            let files = self.git(&["--literal-pathspecs", "ls-files", "-z", "--", folder])?;
+            Ok(!files.stdout.is_empty())
+        })
     }
 
     fn git(&self, args: &[&str]) -> Result<process::Output> {
@@ -4378,6 +4425,89 @@ fn git_text(path: &Path, args: &[&str]) -> Result<String> {
         .into())
 }
 
+/// The patch a review shows, from `base` to `head`.
+fn patch_between(path: &Path, base: &str, head: &str) -> Result<Vec<u8>> {
+    Ok(worktree_git(
+        path,
+        [
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            base,
+            head,
+            "--",
+        ],
+    )?
+    .stdout)
+}
+
+/// A patch as text, with the bytes that are not UTF-8 escaped.
+fn patch_text(patch: Vec<u8>) -> String {
+    // A UTF-8 patch, the usual case, keeps git's buffer instead of being copied.
+    match String::from_utf8(patch) {
+        Ok(patch) => patch,
+        Err(error) => {
+            let mut text = String::new();
+            for chunk in error.into_bytes().utf8_chunks() {
+                text.push_str(chunk.valid());
+                for byte in chunk.invalid() {
+                    text.extend(std::ascii::escape_default(*byte).map(char::from));
+                }
+            }
+            text
+        }
+    }
+}
+
+/// The commit the own changes of `head` start at. For a landed job `from` is the room branch
+/// before the landing and `base` the commit the job started from.
+///
+/// The fork of `head` from `from` alone is not enough: a job started from pending jobs has their
+/// commits, or a merge of them that the room branch never gets, in `base`, and the fork lies
+/// before some of that work. So the diff starts at `base`, unless the job took in newer room
+/// commits since (a conflict resolution or a rebase), which the fork then shows.
+fn own_start(project: &Path, from: &str, head: &str, base: Option<&str>) -> Result<String> {
+    let base =
+        base.filter(|base| is_commit_id(base) && is_ancestor(project, base, head).unwrap_or(false));
+    let Some(base) = base else {
+        return git_text(project, &["merge-base", from, head]);
+    };
+    for fork in git_text(project, &["merge-base", "--all", from, head])?.lines() {
+        if !is_ancestor(project, fork, base)? {
+            return Ok(fork.to_owned());
+        }
+    }
+    Ok(base.to_owned())
+}
+
+/// What the commit `head` of the project adds itself (see [`own_start`]), and the commit the
+/// diff starts at, so work of others that was already in `from` or in `base` is left out.
+pub(crate) fn diff_from(
+    project: &Path,
+    from: &str,
+    head: &str,
+    base: Option<&str>,
+) -> Result<(String, String)> {
+    let start = own_start(project, from, head, base)?;
+    let diff = patch_text(patch_between(project, &start, head)?);
+    Ok((start, diff))
+}
+
+/// The files `head` changes itself, as [`diff_from`] shows them.
+pub(crate) fn numstat_from(
+    project: &Path,
+    from: &str,
+    head: &str,
+    base: Option<&str>,
+) -> Result<Vec<ChangedFile>> {
+    let start = own_start(project, from, head, base)?;
+    merge_numstat(project, &start, head)
+}
+
 fn worktree_git(
     path: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -4598,7 +4728,11 @@ impl Holder {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub(crate) fn describe_workspace_holders(directory: &Path) -> Result<String> {
     Holder::active_in(directory, false)
 }
@@ -4763,6 +4897,7 @@ impl Workspace {
                     id: id.into(),
                     pid: process::id(),
                     birth: jobs::process_birth(process::id()),
+                    boot: jobs::current_boot(),
                     finished: false,
                     overlapped,
                     own: Paths::new(),
@@ -4821,18 +4956,30 @@ impl Workspace {
 
 /// The workspace namespace shared by the lease, merge queue, and integration checkout.
 pub(crate) fn storage_key(room: &Room, canonical: &Path) -> Result<String> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     {
         workspace_binding(room, canonical).map(|(key, _)| key)
     }
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    )))]
     {
         let _ = room;
         Ok(state::path_digest(canonical))
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+))]
 fn workspace_binding(
     room: &Room,
     canonical: &Path,
@@ -4846,7 +4993,11 @@ fn workspace_binding(
 struct WorkspaceState {
     root: PathBuf,
     path: PathBuf,
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     directory_id: crate::room_identity::DirectoryId,
 }
 
@@ -4859,7 +5010,11 @@ impl WorkspaceState {
             !directory.starts_with(room.path()),
             "workspace locks must be outside the room"
         );
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         {
             let (key, directory_id) = workspace_binding(room, &root)?;
             Ok(Self {
@@ -4868,7 +5023,11 @@ impl WorkspaceState {
                 directory_id,
             })
         }
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        )))]
         Ok(Self {
             path: directory.join(state::path_digest(&root)),
             root,
@@ -4876,7 +5035,11 @@ impl WorkspaceState {
     }
 
     fn verify_room(&self, _room: &Room) -> Result<()> {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         {
             _room.verify_directory()?;
             ensure!(
@@ -4889,7 +5052,11 @@ impl WorkspaceState {
     }
 
     fn is_current(&self) -> Result<bool> {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))]
         {
             let Some((root, id)) = crate::room_locator::directory_at(&self.root, false)? else {
                 return Ok(false);
@@ -4903,7 +5070,11 @@ impl WorkspaceState {
                 .file_name()
                 .is_some_and(|name| name == key.as_str()))
         }
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        )))]
         Ok(true)
     }
 }
@@ -4983,6 +5154,9 @@ struct Participant {
     id: String,
     pid: u32,
     birth: Option<u64>,
+    /// The boot `birth` counts from; ledgers of older versions do not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<u64>,
     finished: bool,
     #[serde(default)]
     overlapped: bool,
@@ -5004,7 +5178,7 @@ impl Ledger {
             if call.finished {
                 return false;
             }
-            if jobs::same_process(call.pid, call.birth) {
+            if jobs::same_process(call.pid, jobs::birth_here(call.birth, call.boot)) {
                 return true;
             }
             self.pending.insert(call.key.clone());
@@ -6265,6 +6439,41 @@ mod tests {
         }
         assert_eq!(room_head(&project)?, older);
         assert!(!project.join("room-result").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_forward_refuses_a_room_branch_reset_below_the_tested_parent() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "reset-parent")?;
+        let older = commit_file(&project, "first", "kept")?;
+        let tested = commit_file(&project, "second", "discarded")?;
+        let repo = project.to_str().context("utf-8 test path")?;
+        worktree_git(
+            &job.path,
+            ["fetch", "-q", "--no-write-fetch-head", "--", repo, &tested],
+        )?;
+        worktree_git(&job.path, ["merge", "-q", "--ff-only", &tested])?;
+        fs::write(job.path.join("result"), "job work")?;
+        let head = job.seal("reset-parent", &[".".into()])?;
+        let candidate = job.candidate(&tested)?;
+        assert_eq!(candidate, Candidate::FastForward(head.clone()));
+
+        worktree_git(&project, ["reset", "-q", "--hard", &older])?;
+        match job.land_with_deliverables(&room, &candidate, Some(&tested), &[], None) {
+            Err(LandError::HeadMoved(at)) => assert_eq!(at, older),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(room_head(&project)?, older);
+        assert!(!project.join("second").exists());
+        assert!(!project.join("result").exists());
+
+        worktree_git(&project, ["reset", "-q", "--hard", &tested])?;
+        let landed = job.land_with_deliverables(&room, &candidate, Some(&tested), &[], None)?;
+        assert_eq!(landed.from, tested);
+        assert_eq!(landed.to, head);
+        assert_eq!(room_head(&project)?, head);
         Ok(())
     }
 

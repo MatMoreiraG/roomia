@@ -27,13 +27,14 @@ use crate::{
         OnMaxContext, PromptOptions, ReportForm, RoomPolicy, SessionOptions,
     },
     instances::Instance,
-    jobs::{self, FreshSession, Jobs},
+    jobs::{self, FreshSession, Jobs, PromptPart},
     merge_queue::{self, MergeOutcome, PendingMerge, Settled},
     platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{self, Budgets, Quota},
     roles::{self, Audit, Resolved},
     room::{CostEntry, Room, atomic_write},
     route::Settings,
+    test_runner,
     vault::Vault,
     worker_folders::{self, WorkerCall},
     workspace::{self, Access, Workspace, Worktree},
@@ -1070,6 +1071,7 @@ impl Config {
             log: true,
             output_limit: None,
             result_grace: RESULT_EXIT_GRACE,
+            stop_hook_grace: STOP_HOOK_GRACE,
         }
     }
 
@@ -1525,7 +1527,19 @@ pub fn send_back_for_review(room: &Room, selector: &str, note: &str) -> Result<V
 /// the job's state at once.
 pub fn hand_off_send_back(room: &Room, selector: &str, note: &str) -> Result<Value> {
     check_send_back_note(room, note)?;
-    Jobs::new(room).hand_off_revision(room, selector, note)
+    Jobs::new(room).hand_off_revision(room, selector, note, None)
+}
+
+/// [`hand_off_send_back`] for a caller that is not roomia itself (the app): `program` is the
+/// `roomia` to run.
+pub fn hand_off_send_back_by(
+    room: &Room,
+    selector: &str,
+    note: &str,
+    program: &Path,
+) -> Result<Value> {
+    check_send_back_note(room, note)?;
+    Jobs::new(room).hand_off_revision(room, selector, note, Some(program))
 }
 
 /// The runner's part of [`hand_off_send_back`].
@@ -1647,6 +1661,46 @@ pub(crate) fn resolve_merge_conflict_with(
         result.with_context(|| format!("conflict resolution call to {agent} failed"))?;
         Ok(())
     })
+}
+
+/// The call of the automatic reviewer for `job` (#226), through the same path as any call: its
+/// role, quota and limit checks apply. It only reads and has no shell (the intern role), starts
+/// a fresh session and runs in a chair the job takes for it. Returns the reply.
+pub(crate) fn call_reviewer_with(
+    room: &Room,
+    job: &str,
+    agent: &str,
+    model: Option<String>,
+    prompt: &str,
+    run: &dyn Fn(&Instance, Config, &str) -> Result<Turn>,
+) -> Result<String> {
+    let config = Config {
+        role: Some("intern".into()),
+        read_only: true,
+        model,
+        effort: Some(Effort::Low),
+        ..Config::default()
+    };
+    let (instance, mut config) =
+        checkout_call_config(room, agent, config, Continue::Latest(false))?;
+    config.prompt = PromptOptions {
+        notes: Notes::None,
+        reply_lines: 0,
+        report: false,
+    };
+    let adapter = instance.adapter().name();
+    let jobs = Jobs::new(room);
+    jobs.seat_helper(job, "automatic review")?;
+    let result = jobs.run_in_chair_of(
+        job,
+        adapter,
+        &config,
+        prompt,
+        |_| run(&instance, config.clone(), prompt),
+        |turn| turn.result(adapter, &config),
+    );
+    jobs.unseat_resolver(job)?;
+    Ok(result?.text)
 }
 
 fn checkout_call_config(
@@ -2153,6 +2207,7 @@ fn run_call(
         None
     };
     let task = prompt;
+    let mut prompt_parts = jobs.prompt_parts(&job, prompt)?;
     let run_room = isolated_room.as_ref().unwrap_or(room);
     let project = room.workspace();
     let vault = Vault::at(room.path(), &project).fenced(room.fence());
@@ -2166,7 +2221,15 @@ fn run_call(
         policy.notes_path.as_deref(),
         report.is_some(),
     )?;
+    record_prompt_append(
+        &mut prompt_parts,
+        task.len(),
+        &prompt,
+        "call_options",
+        "room",
+    );
     if worktree.is_some() && !resolving {
+        let start = prompt.len();
         prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call: edits to tracked files, and new files inside the paths the call declared (`paths`, or access edit and move; end a folder with /). Any other new file holds the merge until the leader reviews it, so name the new files in your reply and remove your scratch files.");
         if vault.exists() && !config.read_only {
             prompt.to_mut().push_str(&format!(
@@ -2174,14 +2237,18 @@ fn run_call(
                 crate::workspace::OUTBOX
             ));
         }
+        record_prompt_append(&mut prompt_parts, start, &prompt, "worktree", "roomia");
     }
     if let Some(line) = &saved_line {
+        let start = prompt.len();
         prompt.to_mut().push_str("\n\n");
         prompt.to_mut().push_str(line);
+        record_prompt_append(&mut prompt_parts, start, &prompt, "saved_work", "job");
     }
     if let Some(worktree) = worktree.filter(|_| !resolving && !revising)
         && !worktree.parents().is_empty()
     {
+        let start = prompt.len();
         let pending: Vec<String> = worktree
             .parents()
             .iter()
@@ -2191,6 +2258,7 @@ fn run_call(
             "\n\nYour checkout starts from the room branch plus work on your files that is not on it yet: {}. Build on it and do not undo it. Your own change lands only after that work landed.",
             pending.join(", ")
         ));
+        record_prompt_append(&mut prompt_parts, start, &prompt, "pending_work", "room");
     }
     let last_context = previous().find_map(|entry| entry.metrics.context_end);
     let mut fresh_warning = None;
@@ -2217,7 +2285,9 @@ fn run_call(
             previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
         {
             let summary = jobs.previous_task(id, previous_session)?;
-            prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
+            let prefix = format!("{summary}\n\nCurrent task\n");
+            prepend_prompt_part(&mut prompt_parts, prefix.len(), "previous_session", "job");
+            prompt = format!("{prefix}{prompt}").into();
         }
     }
     let marker = room.path().join(format!(".{agent}.interrupted"));
@@ -2227,7 +2297,9 @@ fn run_call(
         .as_ref()
         .is_some_and(|id| interrupted.contains(id));
     let prompt = if had_interruption {
-        format!("Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n{prompt}").into()
+        let prefix = "Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n";
+        prepend_prompt_part(&mut prompt_parts, prefix.len(), "interruption", "roomia");
+        format!("{prefix}{prompt}").into()
     } else {
         prompt
     };
@@ -2281,8 +2353,10 @@ fn run_call(
         )?
     {
         if !prepared.pointers.block.is_empty() {
+            let start = prompt.len();
             prompt.to_mut().push_str("\n\n");
             prompt.to_mut().push_str(&prepared.pointers.block);
+            record_prompt_append(&mut prompt_parts, start, &prompt, "vault_pointers", "vault");
         }
         if report.is_none()
             && let Some(draft) = prepared.draft
@@ -2300,17 +2374,68 @@ fn run_call(
             } else {
                 "fill only if you learned something; empty is normal"
             };
+            let start = prompt.len();
             prompt
                 .to_mut()
                 .push_str(&format!("{sep}Draft: {} ({ask})", draft.display()));
+            record_prompt_append(&mut prompt_parts, start, &prompt, "vault_draft", "vault");
+        }
+    }
+    // Facts come from stored claims alone, so they do not depend on the wiki.
+    if !resolving {
+        let checkout = run_room.workspace();
+        let declared = jobs.declared_paths(&job);
+        match vault.select_facts(&checkout, task, &declared) {
+            Ok(selection) if !selection.text.is_empty() => {
+                let start = prompt.len();
+                prompt.to_mut().push_str("\n\n");
+                prompt.to_mut().push_str(&selection.text);
+                record_prompt_append(&mut prompt_parts, start, &prompt, "stored_facts", "vault");
+            }
+            Ok(_) => {}
+            Err(error) => jobs.append_warning(&job, format!("no facts given: {error:#}"))?,
+        }
+    }
+    // The checks the merge queue runs on this job's work, so the agent does not run them
+    // itself. The gate resolves its commands from the paths that changed; the call only knows
+    // the paths it declared, which is the closest plan available before the work exists.
+    if !resolving && writes_workspace {
+        let mut changed: Vec<PathBuf> = jobs
+            .declared_paths(&job)
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        if let Some(access) = jobs.declared_access(&job) {
+            changed.extend(
+                access
+                    .edit
+                    .iter()
+                    .chain(&access.moved)
+                    .chain(&access.shared)
+                    .map(PathBuf::from),
+            );
+        }
+        if let Some(block) = gate_commands_block(room, &policy, &run_room.workspace(), &changed) {
+            let start = prompt.len();
+            prompt.to_mut().push_str("\n\n");
+            prompt.to_mut().push_str(&block);
+            record_prompt_append(
+                &mut prompt_parts,
+                start,
+                &prompt,
+                "automatic_gate",
+                "roomia",
+            );
         }
     }
     if let Some(form) = report {
         // The report replaces the Draft line, the verification line and the footer.
+        let start = prompt.len();
         prompt.to_mut().push_str("\n\n");
         prompt
             .to_mut()
             .push_str(&form.suffix(config.prompt.reply_lines));
+        record_prompt_append(&mut prompt_parts, start, &prompt, "report", "roomia");
     }
     if config.prompt.notes != Notes::None
         || config.prompt.reply_lines > 0
@@ -2318,6 +2443,7 @@ fn run_call(
         || config.read_only
         || worktree.is_some()
     {
+        let start = prompt.len();
         prompt.to_mut().push_str("\n\n");
         prompt.to_mut().push_str(&capabilities_footer(
             &role.name,
@@ -2325,7 +2451,9 @@ fn run_call(
             worktree.is_some(),
             report.is_some(),
         ));
+        record_prompt_append(&mut prompt_parts, start, &prompt, "capabilities", "roomia");
     }
+    jobs.record_prompt_parts(&job, prompt_parts)?;
     jobs::update_cli(|cli| *cli = Default::default());
     if scope == roles::EditScope::Workspace || role.capabilities.room_writes {
         role.protection.reserve_worker_folders()?;
@@ -3026,7 +3154,7 @@ pub(crate) fn tokens(usage: &Value, key: &str) -> u64 {
 }
 
 pub(crate) fn command(agent: &str, workspace: &Path) -> Command {
-    let mut cmd = Command::new(agent);
+    let mut cmd = roomia_platform::cli::command(agent);
     cmd.current_dir(workspace);
     cmd
 }
@@ -3281,6 +3409,84 @@ fn report_form(config: &Config, policy: &RoomPolicy, vault: &Vault) -> Option<Re
         .then(|| policy.report_form(config.estimate))
 }
 
+fn record_prompt_append(
+    parts: &mut Vec<PromptPart>,
+    start: usize,
+    prompt: &str,
+    name: &str,
+    author: &str,
+) {
+    let end = prompt.len();
+    if end > start {
+        parts.push(PromptPart {
+            name: name.into(),
+            author: author.into(),
+            start: start as u64,
+            end: end as u64,
+        });
+    }
+}
+
+fn prepend_prompt_part(parts: &mut Vec<PromptPart>, prefix_len: usize, name: &str, author: &str) {
+    for part in parts.iter_mut() {
+        part.start += prefix_len as u64;
+        part.end += prefix_len as u64;
+    }
+    parts.insert(
+        0,
+        PromptPart {
+            name: name.into(),
+            author: author.into(),
+            start: 0,
+            end: prefix_len as u64,
+        },
+    );
+}
+
+/// The most tokens the gate-commands block of one prompt takes, header included.
+const GATE_TOKENS: u64 = 480;
+
+/// The checks the merge queue's gate runs on a job's work, as a prompt block, so the agent
+/// knows they run automatically and does not run them itself. The commands are the same plan
+/// the gate resolves ([`test_runner::plan_with_closure`], as in `check::run` and
+/// `merge_queue`'s `test`) for `changed`, the paths the call declared it may touch. `None`
+/// when the plan is empty — `[tests]` unconfigured or no command for these paths — and the
+/// prompt stays as it was. Commands past [`GATE_TOKENS`] are counted, not listed.
+fn gate_commands_block(
+    room: &Room,
+    policy: &RoomPolicy,
+    checkout: &Path,
+    changed: &[PathBuf],
+) -> Option<String> {
+    let (cmds, _, _) = test_runner::plan_with_closure(room, &policy.tests, checkout, changed);
+    if cmds.is_empty() {
+        return None;
+    }
+    let mut block = String::from(
+        "Checks that run automatically when your work lands; the merge queue runs them, so do \
+         not run them yourself:",
+    );
+    let mut shown = 0;
+    for cmd in &cmds {
+        let line = if cmd.folder.as_os_str().is_empty() {
+            format!("- `{}`", cmd.command)
+        } else {
+            format!("- `{}` (in {})", cmd.command, cmd.folder.display())
+        };
+        if crate::contract::prompt_tokens(&format!("{block}\n{line}")) > GATE_TOKENS {
+            break;
+        }
+        block.push('\n');
+        block.push_str(&line);
+        shown += 1;
+    }
+    let rest = cmds.len() - shown;
+    if rest > 0 {
+        block.push_str(&format!("\n- …and {rest} more in [tests]"));
+    }
+    Some(block)
+}
+
 /// One-line summary of the call's resolved capabilities, placed at the end of every worker prompt.
 fn capabilities_footer(role: &str, writable: bool, own_checkout: bool, report: bool) -> String {
     let scope = if writable { "writable" } else { "read-only" };
@@ -3447,6 +3653,10 @@ enum Message {
 /// roomia stops its process group and finishes the job with that result (T45, job `eytp1`).
 pub(crate) const RESULT_EXIT_GRACE: Duration = Duration::from_secs(30);
 
+/// How long a user's Claude `Stop` hook may run after the final reply before roomia stops the CLI
+/// and finishes the job with that reply (#372).
+const STOP_HOOK_GRACE: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy)]
 pub(crate) struct ProcessLimits {
     hard: Duration,
@@ -3457,6 +3667,8 @@ pub(crate) struct ProcessLimits {
     output_limit: Option<usize>,
     /// Time allowed to exit after the final event; only `spawn_until_final` reads it.
     result_grace: Duration,
+    /// How long a `Stop` hook may run after the final reply; only the Claude adapter reads it.
+    pub(crate) stop_hook_grace: Duration,
 }
 
 impl From<Duration> for ProcessLimits {
@@ -3469,6 +3681,7 @@ impl From<Duration> for ProcessLimits {
             log: true,
             output_limit: None,
             result_grace: RESULT_EXIT_GRACE,
+            stop_hook_grace: STOP_HOOK_GRACE,
         }
     }
 }
@@ -3482,12 +3695,14 @@ impl ProcessLimits {
         Self { log: false, ..self }
     }
 
-    /// Short idle and exit-grace limits for tests of the end-of-job paths.
+    /// Short idle and grace limits for tests of the end-of-job paths; `grace` is both the exit
+    /// grace and the Stop hook grace.
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn with_grace(self, idle: Duration, result_grace: Duration) -> Self {
+    pub(crate) fn with_grace(self, idle: Duration, grace: Duration) -> Self {
         Self {
             idle: Some(idle),
-            result_grace,
+            result_grace: grace,
+            stop_hook_grace: grace,
             ..self
         }
     }
@@ -3556,10 +3771,26 @@ pub(crate) fn watch_model_catalog(
     )
 }
 
+/// Keep the private, initially empty directory alive until the CLI exits. The account
+/// environment still selects the login, but the CLI must not discover a project in the
+/// caller's working directory or in a shared temporary directory.
+pub(crate) fn probe_directory(cmd: &mut Command) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("roomia-probe-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir()?;
+    cmd.current_dir(dir.path()).env("PWD", dir.path());
+    Ok(dir)
+}
+
 /// Starts a CLI login check with only [`BASE_ENV`] and the session bus, where a login may sit in
 /// the desktop keyring.
 pub(crate) fn login_check_command(program: &OsStr) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = roomia_platform::cli::command(program);
     cmd.env_clear();
     let names = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
     for (key, value) in env::vars_os() {
@@ -3625,7 +3856,7 @@ pub(crate) fn spawn_checked_observed(
         cmd,
         limits.into(),
         spawned,
-        |line| on_line(line).map(|()| false),
+        |line| on_line(line).map(|()| StreamLine::Output),
         |_| Ok(()),
         check,
     )
@@ -3644,22 +3875,36 @@ pub(crate) fn spawn_checked_stderr(
         cmd,
         limits.into(),
         |_| {},
-        |line| on_line(line).map(|()| false),
+        |line| on_line(line).map(|()| StreamLine::Output),
         on_stderr,
         || Ok(()),
     )
     .map(|(output, _)| output)
 }
 
-/// `spawn` for a CLI whose stream has a final event. `on_line` returns true on that event. From
-/// then on the process gets `result_grace` to exit; if it, or a background child it left in its
-/// process group, is still running, roomia stops the group and returns what was read, with
-/// `true`. The idle and hard limits no longer end the call with a timeout once the final event
-/// was seen. A call without a final event behaves as `spawn`.
+/// What one line of a CLI's stream means for the limits of the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamLine {
+    /// Output: the idle limit starts again.
+    Output,
+    /// A sign of life that is not the agent's work: the idle limit runs on.
+    Quiet,
+    /// The final event: the process now has `result_grace` to exit.
+    Final,
+    /// The reply is complete though no final event came: stop the process group now.
+    Stop,
+}
+
+/// `spawn` for a CLI whose stream has a final event. `on_line` returns [`StreamLine::Final`] on
+/// that event. From then on the process gets `result_grace` to exit; if it, or a background child
+/// it left in its process group, is still running, roomia stops the group and returns what was
+/// read, with `true`. The idle and hard limits no longer end the call with a timeout once the
+/// final event was seen. [`StreamLine::Stop`] ends the call the same way without a grace. A call
+/// with neither behaves as `spawn`.
 pub(crate) fn spawn_until_final(
     cmd: Command,
     limits: ProcessLimits,
-    on_line: impl FnMut(&[u8]) -> Result<bool>,
+    on_line: impl FnMut(&[u8]) -> Result<StreamLine>,
 ) -> Result<(Output, bool)> {
     spawn_watched(cmd, limits, |_| {}, on_line, |_| Ok(()), || Ok(()))
 }
@@ -3668,7 +3913,7 @@ fn spawn_watched(
     mut cmd: Command,
     limits: ProcessLimits,
     spawned: impl FnOnce(u32),
-    mut on_line: impl FnMut(&[u8]) -> Result<bool>,
+    mut on_line: impl FnMut(&[u8]) -> Result<StreamLine>,
     mut on_stderr: impl FnMut(&[u8]) -> Result<()>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<(Output, bool)> {
@@ -3767,6 +4012,11 @@ fn spawn_watched(
         };
         // When the final event arrived: the process then has `result_grace` to exit.
         let mut final_at: Option<Instant> = None;
+        // The last complete line that counts was `StreamLine::Stop`.
+        let mut stop = false;
+        // When the last bytes of a line that is not complete yet arrived. They count as output
+        // until the whole line can be judged.
+        let mut partial_at: Option<Instant> = None;
         loop {
             let status = child.try_wait()?;
             if limits.cli && status.is_some_and(|status| status.success()) {
@@ -3797,10 +4047,9 @@ fn spawn_watched(
                 ));
             }
             let now = Instant::now();
-            if let Some(at) = final_at
-                && now - at >= limits.result_grace
-            {
-                let output = stop_after_result(&mut child, stdout, stderr, log_output, now - at)?;
+            let waited = final_at.map(|at| now - at);
+            if stop || waited.is_some_and(|waited| waited >= limits.result_grace) {
+                let output = stop_after_result(&mut child, stdout, stderr, log_output, waited)?;
                 return Ok((output, true));
             }
             if files.as_mut().is_some_and(|files| files.active(now)) {
@@ -3809,9 +4058,10 @@ fn spawn_watched(
             let hard_left = limits
                 .hard
                 .saturating_sub(limits.spent.saturating_add(now - started));
+            let counted_output = partial_at.map_or(last_output, |at| at.max(last_output));
             let idle_left = limits
                 .idle
-                .map(|idle| idle.saturating_sub(now - last_output));
+                .map(|idle| idle.saturating_sub(now - counted_output));
             let timeout = if hard_left.is_zero() {
                 Some(CallTimeout::Hard(limits.hard))
             } else {
@@ -3824,14 +4074,16 @@ fn spawn_watched(
             if let Some(timeout) = timeout {
                 if final_at.is_none() && !stdout_done && line_start < stdout.len() {
                     // A final JSON event can arrive without a newline before the CLI stalls.
-                    if stdout_line(&stdout[line_start..]).unwrap_or(false) {
-                        final_at = Some(now);
+                    match stdout_line(&stdout[line_start..]) {
+                        Ok(StreamLine::Final) => final_at = Some(now),
+                        Ok(StreamLine::Stop) => stop = true,
+                        Ok(StreamLine::Output | StreamLine::Quiet) | Err(_) => {}
                     }
                 }
                 // After the final event the reply is complete: stop the CLI, not the job.
-                if let Some(at) = final_at {
-                    let output =
-                        stop_after_result(&mut child, stdout, stderr, log_output, now - at)?;
+                if stop || final_at.is_some() {
+                    let waited = final_at.map(|at| now - at);
+                    let output = stop_after_result(&mut child, stdout, stderr, log_output, waited)?;
                     return Ok((output, true));
                 }
                 return Err(timeout.into());
@@ -3849,21 +4101,42 @@ fn spawn_watched(
                             .is_none_or(|max| stdout.len() + stderr.len() + bytes.len() <= max),
                         "CLI output exceeded its limit"
                     );
-                    last_output = Instant::now();
+                    let read_at = Instant::now();
                     let offset = stdout.len();
                     stdout.extend(&bytes);
                     for (i, _) in bytes.iter().enumerate().filter(|(_, byte)| **byte == b'\n') {
                         let end = offset + i + 1;
-                        if stdout_line(&stdout[line_start..end])? {
-                            final_at.get_or_insert_with(Instant::now);
+                        let kind = stdout_line(&stdout[line_start..end])?;
+                        match kind {
+                            StreamLine::Output => {}
+                            StreamLine::Quiet => {
+                                line_start = end;
+                                continue;
+                            }
+                            StreamLine::Final => {
+                                final_at.get_or_insert(read_at);
+                            }
+                            StreamLine::Stop => {}
+                        }
+                        // A later line takes a stop back: the CLI went on.
+                        stop = kind == StreamLine::Stop;
+                        if !stop {
+                            last_output = read_at;
                         }
                         line_start = end;
                     }
+                    partial_at = (line_start < stdout.len()).then_some(read_at);
                 }
                 Ok(Message::StdoutDone(result)) => {
                     result?;
-                    if line_start < stdout.len() && stdout_line(&stdout[line_start..])? {
-                        final_at.get_or_insert_with(Instant::now);
+                    if line_start < stdout.len() {
+                        match stdout_line(&stdout[line_start..])? {
+                            StreamLine::Final => {
+                                final_at.get_or_insert_with(Instant::now);
+                            }
+                            StreamLine::Stop => stop = true,
+                            StreamLine::Output | StreamLine::Quiet => {}
+                        }
                     }
                     line_start = stdout.len();
                     stdout_done = true;
@@ -3905,13 +4178,14 @@ fn spawn_watched(
 }
 
 /// Stop a CLI that is still running, or whose process group still holds its output open,
-/// `waited` after its final event, and record that in the job log.
+/// `waited` after its final event, and record that in the job log. `waited` is `None` when the
+/// caller ended the call with [`StreamLine::Stop`], without a final event.
 fn stop_after_result(
     child: &mut Child,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     log: bool,
-    waited: Duration,
+    waited: Option<Duration>,
 ) -> Result<Output> {
     // The CLI itself may have exited while a background child in its group keeps the pipes
     // open; `terminate` skips an exited CLI, so signal the group here as well. The group still
@@ -3920,13 +4194,16 @@ fn stop_after_result(
     terminate(child);
     let status = child.wait()?;
     if log {
-        jobs::output(
-            format!(
+        let line = match waited {
+            Some(waited) => format!(
                 "\nroomia: the CLI was still running {:.0} s after its result event; stopped its process group and kept the result.\n",
                 waited.as_secs_f64()
-            )
-            .as_bytes(),
-        );
+            ),
+            None => "\nroomia: a Stop hook was still running after the final reply; stopped \
+                     the CLI's process group and kept the reply.\n"
+                .to_owned(),
+        };
+        jobs::output(line.as_bytes());
     }
     Ok(Output {
         status,
@@ -4017,6 +4294,27 @@ fn kill_groups(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probes_get_separate_private_directories_until_they_finish() -> Result<()> {
+        let mut cmd = Command::new("codex");
+        let first = probe_directory(&mut cmd)?;
+        let path = first.path().to_owned();
+        assert_eq!(cmd.get_current_dir(), Some(path.as_path()));
+        assert!(fs::read_dir(&path)?.next().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+        }
+        fs::write(path.join(".env"), "fixture")?;
+        let second = probe_directory(&mut cmd)?;
+        assert_ne!(second.path(), path);
+        assert!(fs::read_dir(second.path())?.next().is_none());
+        drop(first);
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn empty_turns_fail_and_timeout_context_keeps_the_error_type() {
@@ -4368,6 +4666,8 @@ mod tests {
             ("GITHUB_PAT", "secret-pat"),
             ("GITHUB_APP_PRIVATE_KEY", "secret-app-key"),
             ("GOOGLE_CLIENT_SECRET", "secret-google"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "secret-adc"),
+            ("COPILOT_GITHUB_TOKEN", "secret-copilot"),
             // Sign-in state for other agents: the SSH agent, GPG and Kerberos.
             ("SSH_AUTH_SOCK", "secret-ssh-auth-sock"),
             ("GPG_AGENT_INFO", "secret-gpg-agent"),
@@ -5099,6 +5399,177 @@ mod tests {
             "{seen}"
         );
         assert!(seen.contains("Your final reply is your report"), "{seen}");
+        Ok(())
+    }
+
+    const CLAIMED: &str = "pub fn hold_lock() {\n    let first = open();\n    wait(first);\n}\n";
+
+    /// Stores a claim on line 2 of `file`.
+    fn claim_line(vault: &Vault, text: &str, file: &str) -> Result<()> {
+        let actor = crate::vault::NoteActor::Agent {
+            writer: "claude2",
+            job: "j4x9z",
+        };
+        let evidence = vault.quote(file, 2, 2)?;
+        vault.file_claim(actor, text, vec![evidence])?;
+        Ok(())
+    }
+
+    /// The prompt of a call about `src/lock.rs` in a room with the wiki off and, if asked, one
+    /// claim on `claimed`.
+    fn prompt_with_claim(claimed: Option<&str>) -> Result<String> {
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path().join(".roomia"))?;
+        fs::write(room.path().join("room.toml"), "[vault]\nwiki = false\n")?;
+        let workspace = room.workspace();
+        let vault = Vault::init(room.path(), &workspace)?;
+        fs::create_dir(workspace.join("src"))?;
+        fs::write(workspace.join("src/lock.rs"), CLAIMED)?;
+        fs::write(workspace.join("src/other.rs"), CLAIMED)?;
+        if let Some(file) = claimed {
+            claim_line(&vault, "Opening comes first", file)?;
+        }
+        let config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        let mut seen = String::new();
+        call(
+            "codex",
+            &room,
+            &config,
+            "Fix src/lock.rs",
+            |_, _, _, _, prompt| {
+                seen = prompt.to_owned();
+                turn(Some("sess-facts"), Some("ok"), Usage::default())
+            },
+        )?;
+        let tmp = temp.path().to_str().context("temp path")?;
+        Ok(seen.replace(tmp, "$TMP"))
+    }
+
+    #[test]
+    fn facts_join_the_prompt_and_no_facts_leave_it_byte_identical() -> Result<()> {
+        let block = "\n\nFacts about this code, checked against your checkout:\n\
+                     - Opening comes first (src/lock.rs:2)";
+        let without = prompt_with_claim(None)?;
+        // A claim the task does not touch adds nothing.
+        assert_eq!(prompt_with_claim(Some("src/other.rs"))?, without);
+        let with = prompt_with_claim(Some("src/lock.rs"))?;
+        assert!(with.contains(block), "{with}");
+        assert_eq!(with.replacen(block, "", 1), without);
+        Ok(())
+    }
+
+    #[test]
+    fn facts_are_checked_in_the_jobs_own_checkout() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        let vault = Vault::init(room.path(), &project)?;
+        fs::create_dir(project.join("src"))?;
+        fs::write(project.join("src/lock.rs"), CLAIMED)?;
+        git_out(&project, &["add", "src/lock.rs"])?;
+        git_out(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-qm",
+                "lock",
+            ],
+        )?;
+        // Untracked, so current in the workspace and absent from the job's checkout.
+        fs::write(project.join("src/draft.rs"), CLAIMED)?;
+        claim_line(&vault, "Opening comes first", "src/lock.rs")?;
+        claim_line(&vault, "Only in the workspace", "src/draft.rs")?;
+
+        let mut seen = String::new();
+        call(
+            "codex",
+            &room,
+            &checkout_config(&temp),
+            "Fix src/lock.rs and src/draft.rs",
+            |_, _, _, _, prompt| {
+                seen = prompt.to_owned();
+                turn(Some("sess-own"), Some("ok"), Usage::default())
+            },
+        )?;
+        assert!(seen.contains("Checkout own."), "{seen}");
+        assert!(
+            seen.contains("\n- Opening comes first (src/lock.rs:2)"),
+            "{seen}"
+        );
+        assert!(!seen.contains("Only in the workspace"), "{seen}");
+        Ok(())
+    }
+
+    /// The prompt of a call in a room whose room.toml holds exactly `room_toml`.
+    fn prompt_in_room(room_toml: &str) -> Result<String> {
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path().join(".roomia"))?;
+        fs::write(room.path().join("room.toml"), room_toml)?;
+        let config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        let mut seen = String::new();
+        call("codex", &room, &config, "Fix it", |_, _, _, _, prompt| {
+            seen = prompt.to_owned();
+            turn(Some("sess-gate"), Some("ok"), Usage::default())
+        })?;
+        Ok(seen)
+    }
+
+    #[test]
+    fn gate_commands_join_the_prompt_only_when_tests_are_configured() -> Result<()> {
+        let configured = "[tests]\ncommand = \"cargo test --workspace\"\n";
+        let seen = prompt_in_room(configured)?;
+        let block = "Checks that run automatically when your work lands; the merge queue runs \
+                     them, so do not run them yourself:\n- `cargo test --workspace`";
+        assert!(seen.contains(block), "{seen}");
+
+        // No [tests]: the gate lands without tests, so the prompt stays as it was.
+        let seen = prompt_in_room("")?;
+        assert!(!seen.contains("Checks that run automatically"), "{seen}");
+        Ok(())
+    }
+
+    #[test]
+    fn gate_commands_match_the_plan_for_the_declared_paths() -> Result<()> {
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path().join(".roomia"))?;
+        fs::write(
+            room.path().join("room.toml"),
+            "[tests]\ncommand = \"cargo test --workspace\"\n\
+             [tests.folders]\n\"crates/app\" = \"cargo test -p app\"\n",
+        )?;
+        let policy = RoomPolicy::load(room.path())?;
+        let checkout = room.workspace();
+        // Nothing declared: the plan falls back to the root command, as the gate's does.
+        let block = gate_commands_block(&room, &policy, &checkout, &[]).context("block")?;
+        assert_eq!(
+            block,
+            "Checks that run automatically when your work lands; the merge queue runs them, \
+             so do not run them yourself:\n- `cargo test --workspace`"
+        );
+        // A change under the folder selects its command instead of the root one.
+        let block = gate_commands_block(
+            &room,
+            &policy,
+            &checkout,
+            &[PathBuf::from("crates/app/src/main.rs")],
+        )
+        .context("block")?;
+        let folder = Path::new("crates").join("app");
+        assert!(
+            block.contains(&format!("- `cargo test -p app` (in {})", folder.display())),
+            "{block}"
+        );
+        assert!(!block.contains("cargo test --workspace"), "{block}");
         Ok(())
     }
 

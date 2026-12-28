@@ -362,6 +362,8 @@ pub enum Preview {
     Binary,
     Text {
         rows: Vec<String>,
+        /// 1-based source line number of each row in `rows` (wrapped chunks share their line).
+        line_numbers: Vec<usize>,
         max_cols: usize,
         truncated: bool,
     },
@@ -395,18 +397,23 @@ pub fn load_preview(root: &Path, relative: &str) -> Result<Preview, String> {
     }
 
     let mut rows = Vec::new();
-    for mut line in source.lines() {
+    let mut line_numbers = Vec::new();
+    for (ix, mut line) in source.lines().enumerate() {
+        let line_number = ix + 1;
         // Keep very long lines cheap to shape while showing all bytes within the limit.
         while let Some((at, _)) = line.char_indices().nth(MAX_LINE_CHARS) {
             let (head, tail) = line.split_at(at);
             rows.push(head.to_owned());
+            line_numbers.push(line_number);
             line = tail;
         }
         rows.push(line.to_owned());
+        line_numbers.push(line_number);
     }
     let max_cols = rows.iter().map(|row| display_cols(row)).max().unwrap_or(0);
     Ok(Preview::Text {
         rows,
+        line_numbers,
         max_cols,
         truncated,
     })
@@ -857,6 +864,25 @@ mod tests {
             Ok(Preview::Text { rows, truncated: false, .. })
                 if rows == ["plain text", "\twith cafés"]
         ));
+    }
+
+    #[test]
+    fn preview_line_numbers_follow_source_lines_across_wrapped_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "x".repeat(MAX_LINE_CHARS + 5);
+        fs::write(
+            dir.path().join("wrapped.rs"),
+            format!("one\n{long}\nthree\n"),
+        )
+        .unwrap();
+        let Preview::Text {
+            rows, line_numbers, ..
+        } = load_preview(dir.path(), "wrapped.rs").unwrap()
+        else {
+            panic!("expected text");
+        };
+        assert_eq!(rows.len(), 4);
+        assert_eq!(line_numbers, [1, 2, 2, 3]);
     }
 
     #[test]

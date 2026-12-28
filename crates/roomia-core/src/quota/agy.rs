@@ -811,7 +811,7 @@ fn read_with(
 }
 
 fn usage() -> Result<Vec<FamilyReading>> {
-    let mut cmd = Command::new("agy");
+    let mut cmd = roomia_platform::cli::command("agy");
     cmd.current_dir(std::env::temp_dir());
     crate::adapter::restrict_for(&mut cmd, "agy");
     read_usage(cmd, Duration::from_secs(30))
@@ -888,7 +888,7 @@ fn parse_usage(bytes: &[u8]) -> Option<Vec<FamilyReading>> {
 const GEMINI: &str = "Gemini";
 
 fn probe() -> Result<Vec<FamilyReading>> {
-    let mut cmd = Command::new("agy");
+    let mut cmd = roomia_platform::cli::command("agy");
     cmd.current_dir(std::env::temp_dir())
         .args(["-p", PROMPT, "--effort", "low"]);
     crate::adapter::restrict_for(&mut cmd, "agy");

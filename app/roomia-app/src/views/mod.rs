@@ -33,6 +33,7 @@ mod settings_models;
 mod sidebar;
 mod terminal;
 mod widgets;
+mod wiki_parts;
 
 use std::{
     cell::Cell,
@@ -343,6 +344,15 @@ pub struct RoomiaApp {
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
+    /// Takes Escape while a job's diff covers the Jobs list.
+    jobs_diff_focus: gpui::FocusHandle,
+    /// Takes the keys of the Jobs panel's reason or note.
+    jobs_note_focus: gpui::FocusHandle,
+    /// Takes the keys of the note on a line of a job's diff.
+    jobs_line_focus: gpui::FocusHandle,
+    /// Takes the keys of the Jobs list's text filter.
+    jobs_filter_focus: gpui::FocusHandle,
+    jobs_diff_scroll: UniformListScrollHandle,
     project: gpui::Entity<ProjectView>,
     /// The Memory tab: notes, search, graph and user-note editor.
     memory: MemoryTab,
@@ -404,6 +414,8 @@ pub struct RoomiaApp {
     approvals: crate::state::approvals::Approvals,
     /// The previous run's crash to show on the first screen (`views::crash_notice`), if any.
     crash_notice: Option<LastCrash>,
+    /// The low disk space warning (`views::crash_notice`).
+    low_disk: crate::crash::LowDiskNotice,
     /// Move keyboard focus on the next frame, after a tab or room change.
     focus_pending: bool,
     /// The debug FPS overlay's numbers while it is on (`fps_overlay`); `None` costs nothing.
@@ -579,6 +591,11 @@ impl RoomiaApp {
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
+            jobs_diff_focus: cx.focus_handle(),
+            jobs_note_focus: cx.focus_handle(),
+            jobs_line_focus: cx.focus_handle(),
+            jobs_filter_focus: cx.focus_handle(),
+            jobs_diff_scroll: UniformListScrollHandle::new(),
             project,
             memory: MemoryTab::with_persisted_filter(),
             memory_scroll: UniformListScrollHandle::new(),
@@ -616,6 +633,7 @@ impl RoomiaApp {
             takeover: None,
             approvals: Default::default(),
             crash_notice,
+            low_disk: Default::default(),
             focus_pending: false,
             fps: fps_on.then(Default::default),
             fps_epoch: Instant::now(),
@@ -847,6 +865,13 @@ impl RoomiaApp {
                     });
                 }
                 if let Some(path) = selected {
+                    let Ok(binary) = this.read_with(cx, |app, _| app.roomia.clone()) else {
+                        break;
+                    };
+                    let swept = path.clone();
+                    cx.background_executor()
+                        .spawn(async move { job_read::answer_unanswered(binary, &swept) })
+                        .await;
                     Self::read_room(this.clone(), path, cx).await;
                 }
                 Self::read_other_panes(this.clone(), cx).await;
@@ -958,7 +983,8 @@ impl RoomiaApp {
     }
 
     /// Polls every room that has a live leader pane for wake registration updates and unread mail.
-    /// Returns before touching disk when no leader pane is live or nothing watchable is registered.
+    /// Touches no disk when no leader pane is live; wake ticks need a watchable registration, and
+    /// the idle-mail notice reads each live pane's mailbox unless it is turned off.
     fn watch_wake(wake: WakeHostHandle, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             let mut last_leaders_stamp = None::<std::time::SystemTime>;
@@ -970,6 +996,21 @@ impl RoomiaApp {
                     break;
                 };
                 cx.background_executor().timer(every).await;
+                // Output counters are read before the mailboxes, so later output is seen next poll.
+                let Ok((idle_on, terminals)) = this.read_with(cx, |app, cx| {
+                    let terminals = app
+                        .leaders
+                        .iter()
+                        .filter(|(_, pane)| pane.live())
+                        .map(|(room, pane)| {
+                            let reads = pane.view.read(cx).session().reads();
+                            (room.clone(), pane.pid, reads)
+                        })
+                        .collect::<Vec<_>>();
+                    (app.settings.leader.idle_mail_s > 0, terminals)
+                }) else {
+                    break;
+                };
                 let Ok(panes) = this.read_with(cx, |app, _| {
                     app.leaders
                         .iter()
@@ -980,7 +1021,7 @@ impl RoomiaApp {
                                 pane.pid,
                                 pane.wake_generation,
                                 pane.wake_pending,
-                                pane.wake_failure.clone(),
+                                (pane.wake_failure.clone(), pane.wake_delivery),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -992,109 +1033,129 @@ impl RoomiaApp {
                     continue;
                 }
                 let wake_bg = wake.clone();
-                let (next_stamp, next_checked, registered, pending, unavailable, failures) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let leaders_dir = leaders::directory().ok();
-                        let current_stamp = leaders_dir
-                            .as_deref()
-                            .and_then(|dir| std::fs::metadata(dir).ok()?.modified().ok());
-                        let dir_changed =
-                            current_stamp.is_some() && current_stamp != last_leaders_stamp;
-                        let live_keys: std::collections::HashSet<(PathBuf, u32)> = panes
-                            .iter()
-                            .filter_map(|(room, pid, ..)| Some((room.clone(), (*pid)?)))
-                            .collect();
-                        checked_panes.retain(|key| live_keys.contains(key));
+                let (next_stamp, next_checked, registered, pending, unavailable, reports, idle) =
+                    cx.background_executor()
+                        .spawn(async move {
+                            let idle: Vec<_> = terminals
+                                .into_iter()
+                                .map(|(room, pid, reads)| {
+                                    let waiting =
+                                        idle_on && crate::state::wake::mail_waiting(&room);
+                                    (room, pid, reads, waiting)
+                                })
+                                .collect();
+                            let leaders_dir = leaders::directory().ok();
+                            let current_stamp = leaders_dir
+                                .as_deref()
+                                .and_then(|dir| std::fs::metadata(dir).ok()?.modified().ok());
+                            let dir_changed =
+                                current_stamp.is_some() && current_stamp != last_leaders_stamp;
+                            let live_keys: std::collections::HashSet<(PathBuf, u32)> = panes
+                                .iter()
+                                .filter_map(|(room, pid, ..)| Some((room.clone(), (*pid)?)))
+                                .collect();
+                            checked_panes.retain(|key| live_keys.contains(key));
 
-                        let mut newly_registered = Vec::new();
-                        let mut pending_panes = Vec::new();
-                        let mut unavailable_panes = Vec::new();
-                        let mut tick_rooms = Vec::new();
-                        let mut shown_failures = Vec::new();
-                        for (room, pid, current_generation, was_pending, shown) in panes {
-                            let mut effective_generation = current_generation;
-                            if let Some(pid) = pid {
-                                shown_failures.push((room.clone(), pid, shown));
-                            }
-                            if let (Some(dir), Some(pid)) = (leaders_dir.as_deref(), pid) {
-                                let first_check = checked_panes.insert((room.clone(), pid));
-                                // A pane whose session id is still unbound (a Codex launch
-                                // before its first turn) retries every poll until it binds.
-                                if first_check || dir_changed || was_pending {
-                                    match wake_bg.register_for_pane(
-                                        &room,
-                                        dir,
-                                        pid,
-                                        current_generation,
-                                    ) {
-                                        Ok(crate::state::wake::BindState::Bound(generation)) => {
-                                            // Re-apply when the pane was pending so the marker
-                                            // clears even if the generation did not change.
-                                            if current_generation != Some(generation) || was_pending
-                                            {
-                                                newly_registered.push((
-                                                    room.clone(),
-                                                    pid,
-                                                    generation,
-                                                ));
+                            let mut newly_registered = Vec::new();
+                            let mut pending_panes = Vec::new();
+                            let mut unavailable_panes = Vec::new();
+                            let mut tick_rooms = Vec::new();
+                            let mut shown_reports = Vec::new();
+                            for (room, pid, current_generation, was_pending, shown) in panes {
+                                let mut effective_generation = current_generation;
+                                if let Some(pid) = pid {
+                                    shown_reports.push((room.clone(), pid, shown));
+                                }
+                                if let (Some(dir), Some(pid)) = (leaders_dir.as_deref(), pid) {
+                                    let first_check = checked_panes.insert((room.clone(), pid));
+                                    // A pane whose session id is still unbound (a Codex launch
+                                    // before its first turn) retries every poll until it binds.
+                                    if first_check || dir_changed || was_pending {
+                                        match wake_bg.register_for_pane(
+                                            &room,
+                                            dir,
+                                            pid,
+                                            current_generation,
+                                        ) {
+                                            Ok(crate::state::wake::BindState::Bound(
+                                                generation,
+                                            )) => {
+                                                // Re-apply when the pane was pending so the marker
+                                                // clears even if the generation did not change.
+                                                if current_generation != Some(generation)
+                                                    || was_pending
+                                                {
+                                                    newly_registered.push((
+                                                        room.clone(),
+                                                        pid,
+                                                        generation,
+                                                    ));
+                                                }
+                                                effective_generation = Some(generation);
                                             }
-                                            effective_generation = Some(generation);
-                                        }
-                                        Ok(crate::state::wake::BindState::Pending) => {
-                                            if !was_pending {
-                                                pending_panes.push((room.clone(), pid));
+                                            Ok(crate::state::wake::BindState::Pending) => {
+                                                if !was_pending {
+                                                    pending_panes.push((room.clone(), pid));
+                                                }
                                             }
-                                        }
-                                        Ok(crate::state::wake::BindState::Unavailable(reason)) => {
-                                            unavailable_panes.push((room.clone(), pid, reason));
-                                        }
-                                        Ok(crate::state::wake::BindState::Keep) => {}
-                                        Err(error) => {
-                                            eprintln!(
-                                                "wake register {}: {error:#}",
-                                                room.display()
-                                            );
+                                            Ok(crate::state::wake::BindState::Unavailable(
+                                                reason,
+                                            )) => {
+                                                unavailable_panes.push((room.clone(), pid, reason));
+                                            }
+                                            Ok(crate::state::wake::BindState::Keep) => {}
+                                            Err(error) => {
+                                                eprintln!(
+                                                    "wake register {}: {error:#}",
+                                                    room.display()
+                                                );
+                                            }
                                         }
                                     }
                                 }
+                                if effective_generation.is_some() {
+                                    tick_rooms.push(room);
+                                }
                             }
-                            if effective_generation.is_some() {
-                                tick_rooms.push(room);
+                            if !tick_rooms.is_empty() {
+                                for (room, error) in
+                                    wake_bg.tick_rooms(&tick_rooms, chrono::Utc::now())
+                                {
+                                    eprintln!("wake tick {}: {error:#}", room.display());
+                                }
                             }
-                        }
-                        if !tick_rooms.is_empty() {
-                            for (room, error) in wake_bg.tick_rooms(&tick_rooms, chrono::Utc::now())
-                            {
-                                eprintln!("wake tick {}: {error:#}", room.display());
-                            }
-                        }
-                        let mut failures = wake_bg.failures(&tick_rooms);
-                        let changed_failures: Vec<_> = shown_failures
-                            .into_iter()
-                            .filter_map(|(room, pid, shown)| {
-                                let failure = failures.remove(&room);
-                                (failure != shown).then_some((room, pid, failure))
-                            })
-                            .collect();
-                        (
-                            current_stamp,
-                            checked_panes,
-                            newly_registered,
-                            pending_panes,
-                            unavailable_panes,
-                            changed_failures,
-                        )
-                    })
-                    .await;
+                            let mut failures = wake_bg.failures(&tick_rooms);
+                            let mut deliveries = wake_bg.deliveries(&tick_rooms);
+                            let changed_reports: Vec<_> = shown_reports
+                                .into_iter()
+                                .filter_map(|(room, pid, shown)| {
+                                    let report = (failures.remove(&room), deliveries.remove(&room));
+                                    (report != shown).then_some((room, pid, report))
+                                })
+                                .collect();
+                            (
+                                current_stamp,
+                                checked_panes,
+                                newly_registered,
+                                pending_panes,
+                                unavailable_panes,
+                                changed_reports,
+                                idle,
+                            )
+                        })
+                        .await;
                 last_leaders_stamp = next_stamp;
                 checked_panes = next_checked;
-                if !registered.is_empty()
-                    || !pending.is_empty()
-                    || !unavailable.is_empty()
-                    || !failures.is_empty()
-                {
-                    let alive = this.update(cx, |app, cx| {
+                let alive = this.update(cx, |app, cx| {
+                    // Every poll, since time alone can bring the notice up.
+                    for (room, pid, reads, waiting) in idle {
+                        app.observe_idle_mail(&room, pid, reads, waiting, cx);
+                    }
+                    if !registered.is_empty()
+                        || !pending.is_empty()
+                        || !unavailable.is_empty()
+                        || !reports.is_empty()
+                    {
                         for (room, pid, generation) in registered {
                             app.apply_wake_generation(&room, pid, generation, cx);
                         }
@@ -1104,14 +1165,14 @@ impl RoomiaApp {
                         for (room, pid, reason) in unavailable {
                             app.mark_wake_unavailable(&room, pid, reason, cx);
                         }
-                        for (room, pid, failure) in failures {
-                            app.set_wake_failure(&room, pid, failure, cx);
+                        for (room, pid, (failure, delivery)) in reports {
+                            app.set_wake_report(&room, pid, failure, delivery, cx);
                         }
                         cx.notify();
-                    });
-                    if alive.is_err() {
-                        break;
                     }
+                });
+                if alive.is_err() {
+                    break;
                 }
             }
         })
@@ -1514,6 +1575,9 @@ impl RoomiaApp {
                         cx.notify();
                     }
                     crate::crash::tick();
+                    if app.low_disk.update(crate::crash::low_disk()) {
+                        cx.notify();
+                    }
                     app.auto_tick(sample, cx);
                     app.sync_project(cx);
                     app.poll_every(app.settings.poll.files_ms)
@@ -1720,7 +1784,7 @@ impl RoomiaApp {
     }
 
     /// Ends a render: feeds Auto the frame time and prints a statistics line when one is due.
-    fn finish_frame(&mut self, started: Instant) {
+    fn finish_frame(&mut self, started: Instant, low_power: bool) {
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         crate::crash::frame(ms);
         let now = self.auto_now();
@@ -1729,7 +1793,8 @@ impl RoomiaApp {
         let graph = &self.memory.graph;
         let requested = graph.frame_requested.take();
         let dragging = !matches!(graph.drag, crate::state::memory::Drag::None);
-        self.auto.note_continuing(requested || dragging);
+        let throttled = !self.window_active || low_power;
+        self.auto.note_continuing(requested, dragging, throttled);
         if let Some(line) = self.auto.finish_render(ms, now, &self.hardware) {
             eprintln!("{line}");
         }
@@ -1956,14 +2021,18 @@ impl RoomiaApp {
     }
 
     fn sync_project(&self, cx: &mut Context<Self>) {
-        let source = match self.shell.details() {
-            Some(Details::Ready(room)) => ProjectSource::Workspace(room.workspace.clone()),
-            Some(Details::Loading) => ProjectSource::Loading,
-            Some(Details::Failed(_)) => ProjectSource::Unavailable,
-            None => ProjectSource::NoRoom,
+        let (source, room) = match self.shell.details() {
+            Some(Details::Ready(room)) => (
+                ProjectSource::Workspace(room.workspace.clone()),
+                Some(room.room.clone()),
+            ),
+            Some(Details::Loading) => (ProjectSource::Loading, None),
+            Some(Details::Failed(_)) => (ProjectSource::Unavailable, None),
+            None => (ProjectSource::NoRoom, None),
         };
         let knobs = self.auto.knobs();
         let config = project::ProjectConfig {
+            room,
             every: self.poll_every(self.settings.poll.files_ms),
             file_cap: knobs.project_file_cap,
             editor: self.settings.editor.command.clone(),
@@ -2154,7 +2223,10 @@ impl Render for RoomiaApp {
             self.focus_pending = false;
             // An open chat keeps the keyboard, so keys never go to a terminal under it.
             if !self.focus_chat(window, cx) {
-                if shown.on_show().focus_project {
+                // A job's diff takes the keys, for Escape.
+                if shown == Tab::Jobs && self.jobs.diff().is_some() {
+                    self.jobs_diff_focus.focus(window, cx);
+                } else if shown.on_show().focus_project {
                     self.project
                         .update(cx, |project, cx| project.focus(window, cx));
                 } else {
@@ -2185,7 +2257,7 @@ impl Render for RoomiaApp {
                 Some(chat) => chat,
                 None => match shown {
                     Tab::Leader => self.leader_view(cx).into_any_element(),
-                    Tab::Jobs => self.jobs_view(cx).into_any_element(),
+                    Tab::Jobs => self.jobs_view(window, cx),
                     Tab::Memory => self.memory_view(cx).into_any_element(),
                     Tab::Project => self.project.clone().into_any_element(),
                 },
@@ -2222,6 +2294,7 @@ impl Render for RoomiaApp {
                     .flatten(),
             )
             .children(self.login_overlay(cx))
+            .children(self.low_disk_overlay(cx))
             .children(self.crash_notice_overlay(cx))
             .children(self.approval_overlay(cx))
             .children(self.takeover_overlay(cx))
@@ -2232,7 +2305,8 @@ impl Render for RoomiaApp {
             .children(self.fps_overlay(frame_started))
             .children({
                 // Last: the render's time is known once the tree is built.
-                self.finish_frame(render_started);
+                let low_power = cx.power_mode() == gpui::PowerMode::LowPower;
+                self.finish_frame(render_started, low_power);
                 None::<gpui::AnyElement>
             })
     }
