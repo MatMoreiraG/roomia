@@ -1413,8 +1413,8 @@ fn map_scene(
         if !box_shown(region.bbox) {
             continue;
         }
-        let color = (region_colors.get(id).copied())
-            .unwrap_or_else(|| c.folder_color(&region.name));
+        let color =
+            (region_colors.get(id).copied()).unwrap_or_else(|| c.folder_color(&region.name));
         let hovered = hover == Some(id as u8);
         let strength = if has_notes(id) { 1.0 } else { LAND_DIM };
         let fill_alpha = if hovered {
