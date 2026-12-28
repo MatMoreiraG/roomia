@@ -1873,19 +1873,15 @@ fn vault_explain_calls_the_chosen_agent_and_writes_pages() -> Result<()> {
     Ok(())
 }
 
-/// The fake `codex` of the explain resume test. It waits for the release file (up to 10 s), so a
-/// stop sent while a call is out is sent before that call can end, then answers one `@@note` per
-/// file the prompt shows.
+/// The fake `codex` of the explain resume test. It sleeps first, so a stop sent while a call is
+/// out is seen before the next one starts, then answers one `@@note` per file the prompt shows.
+/// The call is sandboxed (its role is viewer) and the stop prints nothing when it is seen, so the
+/// test has no signal to release the fake with.
 #[cfg(target_os = "linux")]
 const EXPLAIN_RESUME_FAKE: &str = r#"#!/bin/sh
 set -eu
 for arg do prompt=$arg; done
-tries=0
-while [ ! -f 'RELEASE_FILE' ]; do
-    tries=$((tries + 1))
-    [ "$tries" -le 200 ] || exit 15
-    /usr/bin/sleep 0.05
-done
+/usr/bin/sleep 1
 printf '%s\n' '{"type":"thread.started","thread_id":"fixture-explain"}'
 printf '%s' '{"type":"item.completed","item":{"type":"agent_message","text":"'
 printf '%s\n' "$prompt" | {
@@ -1955,15 +1951,8 @@ fn vault_explain_stops_and_resumes_without_paying_twice() -> Result<()> {
     )?;
     let home = project.dir.path().join("home");
     fs::create_dir_all(home.join("gardener"))?;
-    let release = home.join("release");
     let fake = home.join("codex");
-    fs::write(
-        &fake,
-        EXPLAIN_RESUME_FAKE.replace(
-            "RELEASE_FILE",
-            release.to_str().context("fixture path is not UTF-8")?,
-        ),
-    )?;
+    fs::write(&fake, EXPLAIN_RESUME_FAKE)?;
     roomia_core::make_test_program(&fake)?;
     // Do not let the fixture fall back to an installed agent.
     roomia_core::link_test_program(&home, "git", &roomia_core::test_git_program())?;
@@ -2017,9 +2006,8 @@ fn vault_explain_stops_and_resumes_without_paying_twice() -> Result<()> {
         }
     }
     ensure!(calling, "the first call never started:\n{stopped_run}");
-    // The call is still out (the fake waits): the end of input stops the run before the next.
+    // The call is still out (the fake sleeps): the end of input stops the run before the next.
     drop(child.stdin.take());
-    fs::write(&release, "")?;
     for line in lines {
         let line = line?;
         stopped_run.push_str(&line);
