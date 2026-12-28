@@ -246,7 +246,7 @@ fn setting_value(key: &str, text: &str) -> toml::Value {
 
 /// After a write of the user's: brings the difference file up to date and names the agents whose
 /// senior role now needs the user's confirmation. The write is done, so a failure here is quiet.
-fn after_write(room: &Room) {
+pub(crate) fn after_write(room: &Room) {
     let _ = difference(room);
     let unconfirmed = || -> Result<Vec<String>> {
         let routing = Settings::load(room.path())?;

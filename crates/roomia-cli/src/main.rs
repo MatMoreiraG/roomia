@@ -32,6 +32,8 @@ use roomia_core::{
 pub use roomia_core::instances::{Agent, executable};
 
 mod account;
+mod app_parity;
+mod blame_cmd;
 mod briefing;
 mod calls;
 mod choices;
@@ -39,6 +41,7 @@ mod cost;
 mod desktop;
 mod handoff;
 mod instances;
+mod jobs_history;
 mod languages;
 mod lead;
 mod lesson_log;
@@ -511,6 +514,14 @@ enum Action {
             value_parser = parse_cli_timeout
         )]
         timeout: Option<Duration>,
+        #[command(flatten)]
+        history: jobs_history::Filters,
+    },
+    /// Show who wrote each line of a file: git blame with the agent, model and job, as the app's
+    /// Project tab does. Lines without a Roomia mark show the git author.
+    Blame {
+        /// File in the room's workspace, from the current folder.
+        file: PathBuf,
     },
     /// Inspect a job, cancel it, wait for its result, print its log, or free the chair its
     /// result shows in.
@@ -654,7 +665,7 @@ enum Action {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// End a leader session of this room.
+    /// End or switch a leader session of this room.
     Leader {
         #[command(subcommand)]
         action: LeaderAction,
@@ -743,6 +754,18 @@ enum RoomsAction {
         #[command(flatten)]
         parts: DeleteArgs,
     },
+    /// Hide the room in DIR from the app's sidebar, as its Hide does (`sidebar.hidden_rooms`).
+    /// The room and its data stay. Only from your own terminal.
+    Hide {
+        /// The room folder, or the project folder that holds it.
+        dir: PathBuf,
+    },
+    /// Show a hidden room in the app's sidebar again. Only from your own terminal.
+    Show {
+        /// The room folder, the project folder that holds it, or its entry in
+        /// `sidebar.hidden_rooms`.
+        dir: PathBuf,
+    },
     /// Preview which registry entries have missing folders.
     Prune {
         /// Remove the matching entries from the registry.
@@ -813,6 +836,12 @@ enum RoomSettingAction {
         /// The new value as TOML (3, true, "10m"); a bare word is a string.
         #[arg(allow_hyphen_values = true)]
         value: String,
+    },
+    /// Remove one room or routing setting, so its default applies. Only from your own terminal.
+    /// Logged.
+    Unset {
+        /// Setting to remove, such as room.chairs or routing.claude.weight.
+        key: String,
     },
 }
 
@@ -1438,11 +1467,17 @@ enum EstimatesAction {
 
 #[derive(Subcommand)]
 enum ApprovalsAction {
-    /// Answer a pending request from your own terminal outside agent sessions.
+    /// Answer a pending request, or every one with --all, from your own terminal outside agent
+    /// sessions.
     Answer {
-        id: String,
-        #[arg(value_enum)]
-        decision: ApprovalAnswer,
+        /// Request id, as `roomia approvals list` prints it.
+        #[arg(required_unless_present = "all")]
+        id: Option<String>,
+        #[arg(value_enum, required_unless_present = "all")]
+        decision: Option<ApprovalAnswer>,
+        /// Show every waiting request and approve or deny them all; approving asks once.
+        #[arg(long, value_enum, value_name = "approve|deny", conflicts_with_all = ["id", "decision"])]
+        all: Option<ApprovalAnswer>,
     },
     /// Always allow or deny one kind for an account, or restore prompts with ask.
     Policy {
@@ -1509,13 +1544,15 @@ enum LimitsAction {
         #[arg(long, requires = "room", value_name = "DATETIME")]
         until: Option<String>,
     },
-    /// Remove the room's override for an account.
+    /// Remove an account's general budget, or with --room the room's override. Only from your
+    /// own terminal.
     Clear {
-        /// Account whose room override to remove.
+        /// Account whose limits to remove.
         #[arg(value_parser = parse_agent_name)]
         account: String,
-        /// Remove the room override (required).
-        #[arg(long, required = true)]
+        /// Remove the room override instead of the caps and ask levels in the general
+        /// budgets.toml.
+        #[arg(long)]
         room: bool,
     },
 }
@@ -1536,6 +1573,13 @@ enum LeaderAction {
         /// Process to end, when several leaders of the room run.
         #[arg(long)]
         pid: Option<u32>,
+    },
+    /// Ask the room's running leader to hand off to ACCOUNT, as the app's switcher does, and
+    /// print the steps left. Only the user, from their own terminal.
+    Switch {
+        /// Account to switch the leader to.
+        #[arg(value_parser = parse_agent_name)]
+        account: String,
     },
 }
 
@@ -2142,12 +2186,21 @@ fn approvals_command(
         }
         ApprovalsAction::Approve { id } => (id, call_approval::Answer::Approve),
         ApprovalsAction::Deny { id } => (id, call_approval::Answer::Deny),
-        ApprovalsAction::Answer { id, decision } => (
-            id,
-            match decision {
-                ApprovalAnswer::Approve => call_approval::Answer::Approve,
-                ApprovalAnswer::Deny => call_approval::Answer::Deny,
-            },
+        ApprovalsAction::Answer {
+            all: Some(decision),
+            ..
+        } => {
+            return app_parity::answer_all(
+                decision.into(),
+                room_path,
+                explicit_room,
+                &names,
+                &timeouts,
+            );
+        }
+        ApprovalsAction::Answer { id, decision, .. } => (
+            id.context("missing request id")?,
+            decision.context("missing decision: approve or deny")?.into(),
         ),
         ApprovalsAction::Policy {
             account,
@@ -2540,6 +2593,20 @@ fn run(
             ..
         } => rooms_delete(&dir, &parts)?,
         Action::Rooms {
+            action: Some(RoomsAction::Hide { dir }),
+            ..
+        } => {
+            user_command()?;
+            app_parity::set_room_hidden(&dir, true)?;
+        }
+        Action::Rooms {
+            action: Some(RoomsAction::Show { dir }),
+            ..
+        } => {
+            user_command()?;
+            app_parity::set_room_hidden(&dir, false)?;
+        }
+        Action::Rooms {
             action: Some(RoomsAction::Prune { confirm }),
             ..
         } => rooms_prune(confirm)?,
@@ -2595,6 +2662,12 @@ fn run(
             user_command()?;
             desktop::leader_stop(&Room::open(room_path)?, pid)?;
         }
+        Action::Leader {
+            action: LeaderAction::Switch { account },
+        } => {
+            user_command()?;
+            app_parity::leader_switch(&Room::open(room_path)?, &account)?;
+        }
         Action::Update {
             action: UpdateAction::Check,
         } => println!(
@@ -2649,8 +2722,8 @@ fn run(
             room_path,
         )?,
         Action::Limits {
-            action: Some(LimitsAction::Clear { account, room: _ }),
-        } => limits_clear(account, room_path)?,
+            action: Some(LimitsAction::Clear { account, room }),
+        } => limits_clear(account, room, room_path)?,
         Action::Limits { action: None } => limits_show(room_path, explicit_room)?,
         Action::Pin { agent, remove } => pin_command(agent, remove, room_path)?,
         Action::Call {
@@ -2736,12 +2809,17 @@ fn run(
             action: Some(EstimatesAction::Backtest),
         } => estimates_backtest(room_path)?,
         Action::Cost { since, by } => cost_command(since, by, room_path)?,
+        Action::Jobs { json, history, .. } if history.history => {
+            jobs_history::run(&history, json, room_path)?
+        }
         Action::Jobs {
             json,
             wait_finish,
             provisional,
             timeout,
+            ..
         } => jobs_command(json, wait_finish, provisional, timeout, room_path)?,
+        Action::Blame { file } => blame_cmd::run(&file, room_path)?,
         Action::Job { id, all: true, .. } => cancel_all_jobs(&id, room_path)?,
         Action::Job {
             id,
@@ -3858,9 +3936,13 @@ fn limits_set(
     Ok(())
 }
 
-fn limits_clear(account: String, room_path: &Path) -> Result<()> {
+fn limits_clear(account: String, room: bool, room_path: &Path) -> Result<()> {
     user_terminal()?;
-    Budgets::clear_room(Room::open(room_path)?.path(), &account)?;
+    if room {
+        Budgets::clear_room(Room::open(room_path)?.path(), &account)?;
+    } else {
+        app_parity::clear_general_budget(&account)?;
+    }
     Ok(())
 }
 
@@ -4514,6 +4596,10 @@ fn room_setting_command(action: RoomSettingAction, room_path: &Path) -> Result<(
         RoomSettingAction::Set { key, value } => {
             user_command()?;
             profiles::room_set(&Room::open(room_path)?, &key, &value)
+        }
+        RoomSettingAction::Unset { key } => {
+            user_command()?;
+            app_parity::room_unset(&Room::open(room_path)?, &key)
         }
     }
 }
@@ -5604,8 +5690,14 @@ fn approvals_refuse_an_answer_from_outside_a_user_terminal() {
                     id: request.id.clone(),
                 },
                 ApprovalsAction::Answer {
-                    id: request.id.clone(),
-                    decision: ApprovalAnswer::Approve,
+                    id: Some(request.id.clone()),
+                    decision: Some(ApprovalAnswer::Approve),
+                    all: None,
+                },
+                ApprovalsAction::Answer {
+                    id: None,
+                    decision: None,
+                    all: Some(ApprovalAnswer::Approve),
                 },
                 ApprovalsAction::Policy {
                     account: "claude2".into(),
