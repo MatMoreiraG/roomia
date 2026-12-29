@@ -372,14 +372,6 @@ mod tests {
     }
 
     #[test]
-    fn an_opencode_intern_call_without_effort_carries_none() -> Result<()> {
-        assert_eq!(intern_effort("opencode", None, None)?, None);
-        let default = crate::adapters::opencode::DEFAULT_FREE_MODEL;
-        assert_eq!(intern_effort("opencode", Some(default), None)?, None);
-        Ok(())
-    }
-
-    #[test]
     fn claude_and_codex_intern_calls_still_get_the_role_cap_effort() -> Result<()> {
         for adapter in ["claude", "codex"] {
             assert_eq!(
@@ -393,9 +385,11 @@ mod tests {
 
     #[test]
     fn agents_that_take_no_effort_get_none_from_the_intern_cap() -> Result<()> {
-        for adapter in ["devin", "cursor", "local", "copilot"] {
+        for adapter in ["devin", "cursor", "local", "copilot", "opencode"] {
             assert_eq!(intern_effort(adapter, None, None)?, None, "{adapter}");
         }
+        let default = crate::adapters::opencode::DEFAULT_FREE_MODEL;
+        assert_eq!(intern_effort("opencode", Some(default), None)?, None);
         assert_eq!(intern_effort("copilot", Some("auto"), None)?, None);
         assert_eq!(
             intern_effort("agy", Some("gemini-4-hydrogen-high"), None)?,

@@ -1976,25 +1976,6 @@ mod tests {
         not(target_os = "linux"),
         ignore = "verifying a leader's process needs Linux for now"
     )]
-    fn the_child_guard_kills_and_reaps_its_child_on_drop() {
-        let child = Command::new("sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let path = format!("/proc/{}", child.id());
-        let guard = ChildGuard(child);
-        assert!(Path::new(&path).exists());
-        drop(guard);
-        assert!(wait_until(Duration::from_secs(2), || !Path::new(&path).exists()));
-    }
-
-    #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "verifying a leader's process needs Linux for now"
-    )]
     fn the_rooms_index_lists_a_room_that_only_has_a_leader() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");

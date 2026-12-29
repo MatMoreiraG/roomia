@@ -310,10 +310,8 @@ fn codex_started_then_completed() {
     );
     assert_eq!(command(&done[0]).1, CommandStatus::Completed);
     assert!(finish(&mut state).is_empty());
-}
 
-#[test]
-fn codex_nonzero_exit_is_failed() {
+    // A nonzero exit is a failure, with no start event too.
     let items = run(
         "codex",
         &[

@@ -225,23 +225,20 @@ mod tests {
     }
 
     #[test]
-    fn the_exhausted_plan_output_reads_as_fully_used() {
-        // A fully used allowance prints 100%.
+    fn the_exhausted_and_fresh_plan_outputs_read_as_used() {
         let now = local(2026, 12, 13, 12, 0);
-        let text = "Plan: Free\nUsage: 100%\nNext reset: December 20, 09:00\n";
-        let usage = parse(text, now).unwrap();
-        assert_eq!(usage.windows[0].used, 100.0);
-        assert_eq!(used_percent(100.0, true), 0.0);
-    }
-
-    #[test]
-    fn the_fresh_plan_output_reads_as_unused() {
-        // Measured 2026-12-17: 2% after the reset, 3% after one call.
-        let now = local(2026, 12, 13, 12, 0);
-        let text = "Plan: Free\nUsage: 2%\nNext reset: December 20, 09:00\n";
-        let usage = parse(text, now).unwrap();
-        assert_eq!(usage.windows[0].used, 2.0);
-        assert_eq!(used_percent(2.0, true), 98.0);
+        // (printed percent, the same percent read as remaining)
+        for (percent, if_remaining) in [
+            // A fully used allowance prints 100%.
+            (100.0, 0.0),
+            // Measured 2026-12-17: 2% after the reset, 3% after one call.
+            (2.0, 98.0),
+        ] {
+            let text = format!("Plan: Free\nUsage: {percent}%\nNext reset: December 20, 09:00\n");
+            let usage = parse(&text, now).unwrap();
+            assert_eq!(usage.windows[0].used, percent);
+            assert_eq!(used_percent(percent, true), if_remaining);
+        }
     }
 
     #[test]

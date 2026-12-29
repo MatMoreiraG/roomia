@@ -763,11 +763,8 @@ mod tests {
             });
             assert_eq!(found, Some(("current", 2, now.timestamp(), 2, 6)));
         }
-    }
 
-    #[test]
-    fn a_room_with_only_future_sessions_has_no_usage() {
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        // A room with only future sessions has no usage.
         let entries = [
             room_entry("next second", 1, now.timestamp() + 1),
             room_entry("next week", 2, (now + TimeDelta::days(7)).timestamp()),

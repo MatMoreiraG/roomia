@@ -1605,35 +1605,26 @@ mod tests {
     }
 
     #[test]
-    fn a_usage_reset_in_1970_means_never_used() {
-        let readings = parse_usage(USAGE).unwrap();
-        let claude: Vec<_> = readings
-            .iter()
-            .filter(|reading| reading.family == "Claude")
-            .collect();
-        assert_eq!(claude.len(), 2);
-        assert!(claude.iter().all(|reading| reading.resets_at.is_none()));
-        assert!(
-            readings
-                .iter()
-                .filter(|reading| reading.family == "Gemini")
-                .all(|reading| reading.resets_at.is_some())
-        );
-    }
-
-    #[test]
-    fn an_empty_usage_reset_keeps_the_pool_as_never_used() {
-        let text = b"Gemini Models\tWeekly Limit Remaining\t89%\t2026-12-20T03:04:08Z\n\
+    fn a_usage_reset_in_1970_or_empty_means_never_used() {
+        let empty: &[u8] = b"Gemini Models\tWeekly Limit Remaining\t89%\t2026-12-20T03:04:08Z\n\
 Claude and GPT models\tWeekly Limit Remaining\t100%\t\n\
 Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n";
-        let readings = parse_usage(text).unwrap();
-        let claude: Vec<_> = readings
-            .iter()
-            .filter(|reading| reading.family == "Claude")
-            .collect();
-        assert_eq!(claude.len(), 2);
-        assert!(claude.iter().all(|reading| reading.resets_at.is_none()));
-        assert_eq!(readings.len(), 3);
+        for (text, count) in [(&USAGE[..], 4), (empty, 3)] {
+            let readings = parse_usage(text).unwrap();
+            assert_eq!(readings.len(), count);
+            let claude: Vec<_> = readings
+                .iter()
+                .filter(|reading| reading.family == "Claude")
+                .collect();
+            assert_eq!(claude.len(), 2);
+            assert!(claude.iter().all(|reading| reading.resets_at.is_none()));
+            assert!(
+                readings
+                    .iter()
+                    .filter(|reading| reading.family == "Gemini")
+                    .all(|reading| reading.resets_at.is_some())
+            );
+        }
     }
 
     #[test]

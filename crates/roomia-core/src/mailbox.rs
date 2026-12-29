@@ -479,6 +479,14 @@ mod tests {
     fn a_message_delivered_between_the_listing_and_the_mark_is_still_pending() -> Result<()> {
         let (_root, mailbox) = mailbox()?;
         mailbox.deliver(job("a"))?;
+        assert_eq!(
+            mailbox.watermark()?,
+            Watermark {
+                unread: Some(1),
+                acknowledged: 0,
+            }
+        );
+        // Take the first batch, then deliver another mail before recording the read mark.
         let listed = {
             let _lock = mailbox.lock()?;
             mailbox.take()?
@@ -492,10 +500,24 @@ mod tests {
         }
         assert_eq!(mailbox.mark()?, 1);
         assert!(mailbox.pending()?);
+        let expected = Watermark {
+            unread: Some(2),
+            acknowledged: 1,
+        };
+        assert_eq!(mailbox.watermark()?, expected);
+        assert_eq!(watermark_in(mailbox.dir())?, expected);
         let next = mailbox.read()?;
         assert_eq!(next.len(), 1);
+        assert_eq!(next[0].number, 2);
         assert_eq!(next[0].jobs, ["b"]);
         assert!(!mailbox.pending()?);
+        assert_eq!(
+            mailbox.watermark()?,
+            Watermark {
+                unread: None,
+                acknowledged: 2,
+            }
+        );
         Ok(())
     }
 
@@ -673,48 +695,6 @@ mod tests {
             mailbox.set_mark(1)?;
         }
         assert_eq!(mailbox.watermark()?, expected);
-        Ok(())
-    }
-
-    #[test]
-    fn mail_arriving_while_a_read_is_in_progress_stays_unread() -> Result<()> {
-        let (_root, mailbox) = mailbox()?;
-        mailbox.deliver(job("a"))?;
-        assert_eq!(
-            mailbox.watermark()?,
-            Watermark {
-                unread: Some(1),
-                acknowledged: 0,
-            }
-        );
-        // Take the first batch, then deliver another mail before recording the read mark.
-        let batch = {
-            let _lock = mailbox.lock()?;
-            mailbox.take()?
-        };
-        assert_eq!(batch.len(), 1);
-        assert_eq!(mailbox.deliver(job("b"))?, 2);
-        {
-            let _lock = mailbox.lock()?;
-            mailbox.set_mark(batch[0].number)?;
-        }
-        let expected = Watermark {
-            unread: Some(2),
-            acknowledged: 1,
-        };
-        assert_eq!(mailbox.watermark()?, expected);
-        assert_eq!(watermark_in(mailbox.dir())?, expected);
-
-        let next = mailbox.read()?;
-        assert_eq!(next.len(), 1);
-        assert_eq!(next[0].number, 2);
-        assert_eq!(
-            mailbox.watermark()?,
-            Watermark {
-                unread: None,
-                acknowledged: 2,
-            }
-        );
         Ok(())
     }
 }

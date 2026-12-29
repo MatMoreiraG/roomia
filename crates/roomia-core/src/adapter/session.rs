@@ -309,92 +309,95 @@ mod tests {
     }
 
     #[test]
-    fn continue_over_max_context_warns_and_records_fresh_session() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let room = Room::init(temp.path())?;
-        let jobs = Jobs::new(&room);
-        let first_config = Config {
-            home: temp.path().to_path_buf(),
-            worktree: Some(false),
-            ..Config::default()
-        };
-        call(
-            "codex",
-            &room,
-            &first_config,
-            "First task",
-            |_, _, _, _, _| {
-                let mut reply = turn(Some("sess-1"), Some("First reply"), Usage::default())?;
-                reply.metrics.context_end = Some(121_425);
-                Ok(reply)
-            },
-        )?;
-        let first_id = room
-            .costs()?
-            .into_iter()
-            .next()
-            .and_then(|entry| entry.job)
-            .context("first job id")?;
-        let second_config = Config {
-            sessions: SessionOptions {
-                continuation: Continue::Job(first_id),
-                max_context: 120_000,
-                on_max_context: OnMaxContext::FreshSummary,
-            },
-            ..first_config
-        };
-        let preflight_warning = max_context_fresh_warning(&room, &jobs, "codex", &second_config)
-            .context("expected preflight fresh-session warning")?;
-        assert!(
-            preflight_warning.contains("fresh session"),
-            "{preflight_warning}"
-        );
-        assert!(preflight_warning.contains("121425"), "{preflight_warning}");
-        assert!(preflight_warning.contains("120000"), "{preflight_warning}");
-        assert!(
-            preflight_warning.contains("max_context"),
-            "{preflight_warning}"
-        );
-        assert!(preflight_warning.contains("preset"), "{preflight_warning}");
-        assert!(
-            preflight_warning.contains("on_max_context = \"compact\""),
-            "{preflight_warning}"
-        );
+    fn a_continuation_starts_fresh_only_over_max_context() -> Result<()> {
+        // (context after the first call, over the limit, session of the second reply)
+        for (context_end, over, second_session) in
+            [(121_425, true, "sess-2"), (119_000, false, "sess-1")]
+        {
+            let temp = tempfile::tempdir()?;
+            let room = Room::init(temp.path())?;
+            let jobs = Jobs::new(&room);
+            let first_config = Config {
+                home: temp.path().to_path_buf(),
+                worktree: Some(false),
+                ..Config::default()
+            };
+            call(
+                "codex",
+                &room,
+                &first_config,
+                "First task",
+                |_, _, _, _, _| {
+                    let mut reply = turn(Some("sess-1"), Some("First reply"), Usage::default())?;
+                    reply.metrics.context_end = Some(context_end);
+                    Ok(reply)
+                },
+            )?;
+            let first_id = room
+                .costs()?
+                .into_iter()
+                .next()
+                .and_then(|entry| entry.job)
+                .context("first job id")?;
+            let second_config = Config {
+                sessions: SessionOptions {
+                    continuation: Continue::Job(first_id),
+                    max_context: 120_000,
+                    on_max_context: OnMaxContext::FreshSummary,
+                },
+                ..first_config
+            };
+            let warning = max_context_fresh_warning(&room, &jobs, "codex", &second_config);
+            assert_eq!(warning.is_some(), over, "{warning:?}");
+            if let Some(warning) = &warning {
+                for part in [
+                    "fresh session",
+                    "121425",
+                    "120000",
+                    "max_context",
+                    "preset",
+                    "on_max_context = \"compact\"",
+                ] {
+                    assert!(warning.contains(part), "{warning}");
+                }
+            }
 
-        let mut resumed = Some(String::new());
-        call(
-            "codex",
-            &room,
-            &second_config,
-            "Follow-up task",
-            |_, _, _, session, _| {
-                resumed.clone_from(&session.resume);
-                turn(Some("sess-2"), Some("Second reply"), Usage::default())
-            },
-        )?;
-        assert_eq!(resumed, None);
+            let mut resumed = Some(String::new());
+            call(
+                "codex",
+                &room,
+                &second_config,
+                "Follow-up task",
+                |_, _, _, session, _| {
+                    resumed.clone_from(&session.resume);
+                    turn(Some(second_session), Some("Second reply"), Usage::default())
+                },
+            )?;
+            assert_eq!(resumed.as_deref(), (!over).then_some("sess-1"));
 
-        let costs = room.costs()?;
-        assert_eq!(costs.len(), 2);
-        let second_id = costs[1].job.as_deref().context("second job id")?;
-        assert_eq!(costs[1].note.as_deref(), Some(preflight_warning.as_str()));
+            let costs = room.costs()?;
+            assert_eq!(costs.len(), 2);
+            let second_id = costs[1].job.as_deref().context("second job id")?;
+            assert_eq!(costs[1].note, warning);
 
-        let selector = format!("id {second_id}");
-        let result = jobs.result(&selector)?;
-        assert_eq!(result["warnings"], json!([preflight_warning]));
-        assert_eq!(
-            result["fresh_session"],
-            json!({"last_context": 121_425, "max_context": 120_000})
-        );
-
-        let record: Value = serde_json::from_slice(&fs::read(
-            room.path().join("jobs").join(format!("{second_id}.json")),
-        )?)?;
-        assert_eq!(
-            record["fresh_session"],
-            json!({"last_context": 121_425, "max_context": 120_000})
-        );
-        assert_eq!(record["warnings"], json!([preflight_warning]));
+            let selector = format!("id {second_id}");
+            let result = jobs.result(&selector)?;
+            let record: Value = serde_json::from_slice(&fs::read(
+                room.path().join("jobs").join(format!("{second_id}.json")),
+            )?)?;
+            if let Some(warning) = &warning {
+                let fresh = json!({"last_context": 121_425, "max_context": 120_000});
+                assert_eq!(result["warnings"], json!([warning]));
+                assert_eq!(result["fresh_session"], fresh);
+                assert_eq!(record["fresh_session"], fresh);
+                assert_eq!(record["warnings"], json!([warning]));
+            } else {
+                assert!(result.get("warnings").is_none(), "{result}");
+                assert!(result.get("fresh_session").is_none(), "{result}");
+                assert!(record.get("fresh_session").is_none(), "{record}");
+                assert!(record.get("warnings").is_none(), "{record}");
+            }
+        }
         Ok(())
     }
 
@@ -465,77 +468,6 @@ mod tests {
         // Back in the account's own folder, it is out of reach again.
         let back = config(false, Continue::Job(newest()?));
         assert_eq!(run(&back, "old-2")?.0, None);
-        Ok(())
-    }
-
-    #[test]
-    fn continue_under_max_context_resumes_without_warning() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let room = Room::init(temp.path())?;
-        let jobs = Jobs::new(&room);
-        let first_config = Config {
-            home: temp.path().to_path_buf(),
-            worktree: Some(false),
-            ..Config::default()
-        };
-        call(
-            "codex",
-            &room,
-            &first_config,
-            "First task",
-            |_, _, _, _, _| {
-                let mut reply = turn(Some("sess-1"), Some("First reply"), Usage::default())?;
-                reply.metrics.context_end = Some(119_000);
-                Ok(reply)
-            },
-        )?;
-        let first_id = room
-            .costs()?
-            .into_iter()
-            .next()
-            .and_then(|entry| entry.job)
-            .context("first job id")?;
-        let second_config = Config {
-            sessions: SessionOptions {
-                continuation: Continue::Job(first_id),
-                max_context: 120_000,
-                on_max_context: OnMaxContext::FreshSummary,
-            },
-            ..first_config
-        };
-        assert_eq!(
-            max_context_fresh_warning(&room, &jobs, "codex", &second_config),
-            None
-        );
-
-        let mut resumed = None;
-        call(
-            "codex",
-            &room,
-            &second_config,
-            "Follow-up task",
-            |_, _, _, session, _| {
-                resumed.clone_from(&session.resume);
-                turn(Some("sess-1"), Some("Second reply"), Usage::default())
-            },
-        )?;
-        assert_eq!(resumed.as_deref(), Some("sess-1"));
-
-        let costs = room.costs()?;
-        assert_eq!(costs.len(), 2);
-        let second_id = costs[1].job.as_deref().context("second job id")?;
-        assert!(costs[1].note.is_none(), "{:?}", costs[1].note);
-
-        let selector = format!("id {second_id}");
-        let result = jobs.result(&selector)?;
-        assert!(result.get("warnings").is_none(), "{result}");
-        assert!(result.get("fresh_session").is_none(), "{result}");
-
-        let record: Value = serde_json::from_slice(&fs::read(
-            room.path().join("jobs").join(format!("{second_id}.json")),
-        )?)?;
-        assert!(record.get("fresh_session").is_none(), "{record}");
-        assert!(record.get("warnings").is_none(), "{record}");
         Ok(())
     }
 }
