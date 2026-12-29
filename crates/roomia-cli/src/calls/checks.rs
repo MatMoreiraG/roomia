@@ -135,10 +135,7 @@ pub(super) fn authorize_attempt(
                 None => error,
             };
             // A dry run goes on to the quota check, to report every refusal at once.
-            let Some(dry) = dry.as_mut() else {
-                return Err(error);
-            };
-            dry.refuse(&error);
+            DryRun::refuse_or_fail(dry, error)?;
             (None, None)
         }
         Err(_) => return Ok(None),
@@ -155,10 +152,7 @@ pub(super) fn authorize_attempt(
         if index != 0 {
             return Ok(None);
         }
-        match dry.as_mut() {
-            Some(dry) => dry.refuse(&error),
-            None => return Err(error),
-        }
+        DryRun::refuse_or_fail(dry, error)?;
     }
     if let Some(line) = test_request
         && resolved.is_some_and(|role| matches!(role, Role::Operator | Role::Contributor))
@@ -173,10 +167,7 @@ pub(super) fn authorize_attempt(
                  from the task. Ask for cargo fmt only. Test counts come from the merge record \
                  in job_result.\nThe offending line is \"{line}\""
         );
-        match dry.as_mut() {
-            Some(dry) => dry.refuse(&error),
-            None => return Err(error),
-        }
+        DryRun::refuse_or_fail(dry, error)?;
     }
     Ok(Some((model_warning, grant)))
 }
@@ -326,20 +317,14 @@ pub(super) fn run_preflight(
                 "local model unavailable now; no job was started. Queue the task with \
                  `roomia backlog add --agent local` and the worker runs it once the machine allows",
             );
-        match dry.as_mut() {
-            Some(dry) => dry.refuse(&error),
-            None => return Err(error),
-        }
+        DryRun::refuse_or_fail(dry, error)?;
     }
     for check in preflight.iter().filter(|check| {
         check.refuses()
             && (checked || matches!(check.check, "contract" | "cli_config" | "project_path"))
     }) {
         let error = anyhow::anyhow!("{}; no job was started", check.detail);
-        match dry.as_mut() {
-            Some(dry) => dry.refuse(&error),
-            None => return Err(error),
-        }
+        DryRun::refuse_or_fail(dry, error)?;
     }
     Ok((preflight, primary_worktree))
 }

@@ -47,6 +47,12 @@ pub(super) fn write_adopt_marker(paths: &Paths, marker: &AdoptMarker) -> Result<
     Ok(())
 }
 
+fn marker_str<'a>(doc: &'a DocumentMut, key: &str, what: &str) -> Result<&'a str> {
+    doc.get(key)
+        .and_then(|item| item.as_str())
+        .with_context(|| format!("adoption marker missing {what}"))
+}
+
 pub(super) fn read_adopt_marker(path: &Path) -> Result<AdoptMarker> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(metadata.is_file(), "invalid adoption marker file");
@@ -65,16 +71,8 @@ pub(super) fn read_adopt_marker(path: &Path) -> Result<AdoptMarker> {
         doc.get("schema").and_then(|item| item.as_integer()) == Some(1),
         "unsupported adoption marker schema"
     );
-    let old_key = doc
-        .get("old_key")
-        .and_then(|item| item.as_str())
-        .context("adoption marker missing old_key")?
-        .to_owned();
-    let new_key = doc
-        .get("new_key")
-        .and_then(|item| item.as_str())
-        .context("adoption marker missing new_key")?
-        .to_owned();
+    let old_key = marker_str(&doc, "old_key", "old_key")?.to_owned();
+    let new_key = marker_str(&doc, "new_key", "new_key")?.to_owned();
     let (old_id, _) = grants::parse_state_key(&old_key)?;
     let (new_id, new_origin) = grants::parse_state_key(&new_key)?;
     ensure!(
@@ -91,26 +89,15 @@ pub(super) fn read_adopt_marker(path: &Path) -> Result<AdoptMarker> {
         .iter()
         .any(|key| doc.contains_key(key));
     let payload = if has_payload {
-        let id = doc
-            .get("id")
-            .and_then(|item| item.as_str())
-            .context("adoption marker missing id")?
-            .to_owned();
+        let id = marker_str(&doc, "id", "id")?.to_owned();
         ensure!(
             id == old_id,
             "adoption marker id {id:?} does not match keys for {old_id:?}"
         );
-        let version: semver::Version = doc
-            .get("version")
-            .and_then(|item| item.as_str())
-            .context("adoption marker missing version")?
+        let version: semver::Version = marker_str(&doc, "version", "version")?
             .parse()
             .context("invalid version in adoption marker")?;
-        let staged = doc
-            .get("staged")
-            .and_then(|item| item.as_str())
-            .context("adoption marker missing staged path")?
-            .to_owned();
+        let staged = marker_str(&doc, "staged", "staged path")?.to_owned();
         ensure!(
             staged.starts_with(ADOPT_STAGE_PREFIX)
                 && !staged.contains(['/', '\\', '\0'])

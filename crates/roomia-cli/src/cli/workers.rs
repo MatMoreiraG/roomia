@@ -58,9 +58,7 @@ pub(crate) fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Pat
             } else {
                 vec![agent.to_owned()]
             };
-            let general = roomia_core::settings::SettingsFile::load_default()
-                .map(|file| file.settings().clone())
-                .unwrap_or_default();
+            let general = crate::instances::general_settings();
             let mut candidates = resolve_worker_candidates(&room, &settings, names)?
                 .into_iter()
                 .peekable();

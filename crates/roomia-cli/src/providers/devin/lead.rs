@@ -434,11 +434,10 @@ pub(crate) fn session(resume: Option<&Resume>, extra: &[String]) -> Result<Sessi
         bail!("Devin has no option to branch a session");
     }
     // After `--` come positional arguments, not options.
-    let chosen = extra.iter().take_while(|arg| *arg != "--").any(|arg| {
-        SESSION_OPTIONS
-            .iter()
-            .any(|option| arg == option || arg.starts_with(&format!("{option}=")))
-    });
+    let chosen = extra
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| crate::lead::names_option(arg, SESSION_OPTIONS));
     ensure!(
         !chosen,
         "--resume cannot be combined with Devin's own session options after --"
@@ -446,11 +445,7 @@ pub(crate) fn session(resume: Option<&Resume>, extra: &[String]) -> Result<Sessi
     let Some(id) = resume.session.clone() else {
         bail!("Devin needs the session id to resume (roomia lead devin --resume ID)");
     };
-    Ok(SessionArgs {
-        args: vec!["--resume".into(), id.clone()],
-        id: Some(id),
-        ..SessionArgs::default()
-    })
+    Ok(SessionArgs::with_id("--resume", id))
 }
 
 #[cfg(test)]

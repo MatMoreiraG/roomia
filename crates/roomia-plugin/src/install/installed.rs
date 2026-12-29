@@ -2,12 +2,7 @@ use super::*;
 
 pub fn install_lock(plugins: &Path) -> Result<File> {
     fs::create_dir_all(plugins)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(plugins.join(".install.lock"))?;
+    let lock = crate::open_lock_file(plugins.join(".install.lock"))?;
     lock.lock_file()?;
     Ok(lock)
 }

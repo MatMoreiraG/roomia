@@ -119,6 +119,15 @@ impl DryRun {
         }
     }
 
+    /// A dry run records the refusal and goes on; a real call fails with it.
+    pub(super) fn refuse_or_fail(dry: &mut Option<Self>, error: anyhow::Error) -> Result<()> {
+        match dry.as_mut() {
+            Some(dry) => dry.refuse(&error),
+            None => return Err(error),
+        }
+        Ok(())
+    }
+
     // Only the primary preview collects failures. Dispatch and fallbacks still
     // stop at the first failure, without turning an invalid attempt into a grant.
     pub(super) fn check<T>(preview: Option<&mut Self>, result: Result<T>) -> Result<Option<T>> {

@@ -86,15 +86,7 @@ pub(super) fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Resul
             )
         })
         .transpose()?;
-    let override_quota_prediction = args
-        .get("override_quota_prediction")
-        .map(|value| {
-            value
-                .as_bool()
-                .context("override_quota_prediction must be a boolean")
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let override_quota_prediction = cx.flag("override_quota_prediction")?;
     let background = args
         .get("background")
         .map(|value| value.as_bool().context("background must be a boolean"))
@@ -103,21 +95,13 @@ pub(super) fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Resul
         .get("worktree")
         .map(|value| value.as_bool().context("worktree must be a boolean"))
         .transpose()?;
-    let read_only = args
-        .get("read_only")
-        .map(|value| value.as_bool().context("read_only must be a boolean"))
-        .transpose()?
-        .unwrap_or_default();
+    let read_only = cx.flag("read_only")?;
     let report = args
         .get("report")
         .map(|value| value.as_bool().context("report must be a boolean"))
         .transpose()?
         .unwrap_or(true);
-    let dry_run = args
-        .get("dry_run")
-        .map(|value| value.as_bool().context("dry_run must be a boolean"))
-        .transpose()?
-        .unwrap_or_default();
+    let dry_run = cx.flag("dry_run")?;
     let full_estimate = cx.flag("full_estimate")?;
     let continuation = args
         .get("continue")
@@ -125,11 +109,7 @@ pub(super) fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Resul
             serde_json::from_value(value.clone()).context("continue must be a boolean or job ID")
         })
         .transpose()?;
-    let conversation = args
-        .get("conversation")
-        .map(|value| value.as_bool().context("conversation must be a boolean"))
-        .transpose()?
-        .unwrap_or_default();
+    let conversation = cx.flag("conversation")?;
     let from_saved = args
         .get("from_saved")
         .map(|value| {
@@ -349,9 +329,7 @@ pub(super) fn tool_call_agent(cx: &ToolContext<impl Fn(Option<Value>)>) -> Resul
             && let Some(agent) = result["agent"].as_str()
         {
             let settings = Settings::load(room.path()).ok();
-            let general = roomia_core::settings::SettingsFile::load_default()
-                .map(|file| file.settings().clone())
-                .unwrap_or_default();
+            let general = crate::instances::general_settings();
             let free = model.as_deref().and_then(|model| {
                 (settings.as_ref()?.adapter(agent) == Some("opencode"))
                     .then(|| posture::is_free("opencode", None, Some(model)))

@@ -37,9 +37,7 @@ pub(crate) fn route_task(
             })
         })
         .collect();
-    let general = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().clone())
-        .unwrap_or_default();
+    let general = crate::instances::general_settings();
     let decision =
         roomia_core::route::route(task, tier, kind, &quotas, settings, Utc::now(), || {
             Local::default().available(room)

@@ -114,6 +114,13 @@ pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
     Ok(json!({"id": id, "merge": outcome?}))
 }
 
+/// Move the plan on for the job `result` names, if it names one.
+fn advance_plan(room: &Room, result: &Value) {
+    if let Some(id) = result["id"].as_str() {
+        crate::plan::advance(room, id);
+    }
+}
+
 /// `roomia merge revert`: take back a landed job's own changes, or those of `--only`, through the
 /// merge queue.
 pub fn revert_job(
@@ -123,9 +130,7 @@ pub fn revert_job(
     only: Option<&[usize]>,
 ) -> Result<Value> {
     let result = merge_queue::revert_job(room, by, id, only)?;
-    if let Some(id) = result["id"].as_str() {
-        crate::plan::advance(room, id);
-    }
+    advance_plan(room, &result);
     Ok(result)
 }
 
@@ -171,9 +176,7 @@ pub fn approve_review(
     drop: &[usize],
 ) -> Result<Value> {
     let result = merge_queue::approve_review_by(room, by, id, receipt, reason, drop)?;
-    if let Some(id) = result["id"].as_str() {
-        crate::plan::advance(room, id);
-    }
+    advance_plan(room, &result);
     Ok(result)
 }
 
@@ -213,9 +216,7 @@ pub fn send_back_note(room: &Room, id: &str, note: &str, lines: &[String]) -> Re
 
 pub fn send_back_review(room: &Room, id: &str, note: &str) -> Result<Value> {
     let result = roomia_core::adapter::send_back_for_review(room, id, note)?;
-    if let Some(id) = result["id"].as_str() {
-        crate::plan::advance(room, id);
-    }
+    advance_plan(room, &result);
     Ok(result)
 }
 

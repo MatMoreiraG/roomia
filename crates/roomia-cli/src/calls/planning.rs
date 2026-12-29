@@ -165,10 +165,7 @@ pub(super) fn plan_attempts(
         ) {
             Ok(worker) => config.worker = Some(worker),
             Err(_) if index != 0 => continue,
-            Err(error) => match dry.as_mut() {
-                Some(dry) => dry.refuse(&error),
-                None => return Err(error),
-            },
+            Err(error) => DryRun::refuse_or_fail(dry, error)?,
         }
         if !Config::takes_effort(adapter, config.model.as_deref()) {
             config.effort = None;
@@ -185,10 +182,7 @@ pub(super) fn plan_attempts(
         // Refused before any card or spend. A named job has one agent, so no fallback gets here.
         if let Some(refusal) = max_context_refusal(cx, options, adapter, &config) {
             let error = anyhow::anyhow!(refusal);
-            match dry.as_mut() {
-                Some(dry) => dry.refuse(&error),
-                None => return Err(error),
-            }
+            DryRun::refuse_or_fail(dry, error)?;
         }
         // A preset's effort counts as a requested level.
         let requested_effort = options
@@ -220,10 +214,7 @@ pub(super) fn plan_attempts(
             if index != 0 {
                 continue;
             }
-            let Some(dry) = dry.as_mut() else {
-                return Err(error);
-            };
-            dry.refuse(&error);
+            DryRun::refuse_or_fail(dry, error)?;
         }
         if index == 0 {
             primary_quota = (checked || read_ahead(instance)).then(|| {

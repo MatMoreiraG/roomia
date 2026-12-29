@@ -16,3 +16,13 @@ pub mod room_status;
 pub mod settings;
 mod spdx;
 pub mod storage;
+
+/// Open the file at `path` to take a lock on it, created when missing and left as it is.
+fn open_lock_file(path: impl AsRef<std::path::Path>) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}

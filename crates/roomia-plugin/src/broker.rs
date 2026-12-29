@@ -5,7 +5,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -931,44 +931,6 @@ impl Broker {
     }
 }
 
-pub fn run(
-    host: &Path,
-    dir: &Path,
-    manifest: Manifest,
-    grants_path: PathBuf,
-    log_dir: &Path,
-    settings: BTreeMap<String, Value>,
-) -> Result<()> {
-    let config = grants_path.parent().unwrap_or(Path::new("."));
-    let mut defaults = settings::defaults(&manifest)?;
-    defaults.extend(settings);
-    let settings = Settings::new(settings::file_path(config, &manifest), defaults);
-    let paths = Paths::user()?;
-    let common = CommonCapabilities {
-        grants: Snapshot::read(grants_path)?,
-        manifest,
-        settings,
-        storage: paths.storage.clone(),
-        paths: paths.clone(),
-        room: None,
-        latest_seen: Cell::new(None),
-        revocations: crate::market::client::revocations_for(&paths)?,
-        origin: install::OriginWatch::default(),
-    };
-    run_session(host, dir, common, log_dir, |_| {}, None)
-}
-
-pub fn run_in_room(
-    host: &Path,
-    dir: &Path,
-    manifest: Manifest,
-    paths: &Paths,
-    log_dir: &Path,
-    room: Option<Room>,
-) -> Result<()> {
-    run_in_room_with_notices(host, dir, manifest, paths, log_dir, room, |_| {})
-}
-
 /// Run with an optional approver for dangerous calls from unverified plugins.
 pub fn run_in_room_with_approver(
     host: &Path,
@@ -993,26 +955,6 @@ pub fn run_in_room_with_approver(
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuntimeNotice {
     Stderr(String),
-}
-
-/// Report captured diagnostics when the runtime exits.
-pub fn run_in_room_with_notices(
-    host: &Path,
-    dir: &Path,
-    manifest: Manifest,
-    paths: &Paths,
-    log_dir: &Path,
-    room: Option<Room>,
-    report: impl FnMut(RuntimeNotice),
-) -> Result<()> {
-    run_session(
-        host,
-        dir,
-        CommonCapabilities::new(paths, manifest, room)?,
-        log_dir,
-        report,
-        None,
-    )
 }
 
 struct RuntimeLaunch {
@@ -1315,12 +1257,7 @@ fn run_session(
     let launch = runtime_launch(host, &checked.dir, checked.component)?;
     let manifest = &common.manifest;
     fs::create_dir_all(log_dir)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(log_dir.join(format!("{}.lock", manifest.id)))?;
+    let lock = crate::open_lock_file(log_dir.join(format!("{}.lock", manifest.id)))?;
     lock.try_lock_file()
         .with_context(|| format!("locking the activity log for {}", manifest.id))?;
     let log = Writer::open(

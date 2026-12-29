@@ -109,14 +109,6 @@ pub struct KeyReport {
     pub extra: Vec<String>,
 }
 
-impl KeyReport {
-    /// True when the file matches `used` exactly.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.missing.is_empty() && self.extra.is_empty()
-    }
-}
-
 /// Compare the file for `code` with the keys the program uses.
 ///
 /// An unknown code has no file, so every used key is reported missing.

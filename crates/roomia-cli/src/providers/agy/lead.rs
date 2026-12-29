@@ -168,11 +168,7 @@ pub(crate) fn session(resume: Option<&Resume>) -> anyhow::Result<SessionArgs> {
     let Some(id) = resume.session.clone() else {
         anyhow::bail!("agy needs the conversation id to resume (roomia lead agy --resume ID)");
     };
-    Ok(SessionArgs {
-        args: vec!["--conversation".into(), id.clone()],
-        id: Some(id),
-        ..SessionArgs::default()
-    })
+    Ok(SessionArgs::with_id("--conversation", id))
 }
 
 #[cfg(test)]

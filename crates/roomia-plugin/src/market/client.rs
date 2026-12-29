@@ -43,11 +43,6 @@ pub const MAX_AGE_DAYS: i64 = 14;
 
 const FETCH_SECONDS: &str = "30";
 
-/// The pinned keys of this build. Tests and other callers pass their own list instead.
-pub fn pinned_keys() -> &'static [[u8; 32]] {
-    PINNED_KEYS
-}
-
 /// One signed feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feed {
@@ -57,8 +52,6 @@ pub enum Feed {
 }
 
 impl Feed {
-    pub const ALL: [Self; 3] = [Self::Revoked, Self::Verified, Self::Community];
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Verified => "verified",

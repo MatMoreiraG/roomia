@@ -141,11 +141,9 @@ pub(crate) fn session(resume: Option<&Resume>, extra: &[String]) -> Result<Sessi
         .iter()
         .position(|arg| arg == "--")
         .unwrap_or(extra.len())];
-    let chosen = options.iter().any(|arg| {
-        SESSION_OPTIONS
-            .iter()
-            .any(|option| arg == option || arg.starts_with(&format!("{option}=")))
-    });
+    let chosen = options
+        .iter()
+        .any(|arg| crate::lead::names_option(arg, SESSION_OPTIONS));
     let Some(resume) = resume else {
         if chosen {
             let id = options
@@ -169,11 +167,7 @@ pub(crate) fn session(resume: Option<&Resume>, extra: &[String]) -> Result<Sessi
             });
         }
         let id = leaders::new_session_uuid();
-        return Ok(SessionArgs {
-            args: vec!["--session-id".into(), id.clone()],
-            id: Some(id),
-            ..SessionArgs::default()
-        });
+        return Ok(SessionArgs::with_id("--session-id", id));
     };
     ensure!(
         !chosen,
@@ -183,11 +177,7 @@ pub(crate) fn session(resume: Option<&Resume>, extra: &[String]) -> Result<Sessi
         bail!("Claude Code needs the session id to resume (roomia lead claude --resume ID)");
     };
     if !resume.fork {
-        return Ok(SessionArgs {
-            args: vec!["--resume".into(), id.clone()],
-            id: Some(id),
-            ..SessionArgs::default()
-        });
+        return Ok(SessionArgs::with_id("--resume", id));
     }
     let new = leaders::new_session_uuid();
     Ok(SessionArgs {

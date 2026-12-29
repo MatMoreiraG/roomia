@@ -134,6 +134,13 @@ pub fn refresh_quotas(
 /// such as a recent reading taken before its window reset.
 const STALE_AFTER: chrono::TimeDelta = roomia_core::quota::STALE_READING;
 
+/// The settings in `settings.json`, or the defaults when it cannot be read.
+pub(crate) fn general_settings() -> roomia_core::settings::Settings {
+    roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
+        .unwrap_or_default()
+}
+
 fn is_stale(quota: &Quota, now: chrono::DateTime<Utc>) -> bool {
     quota.windows.is_empty()
         || quota.unverified_cap(now).is_some()

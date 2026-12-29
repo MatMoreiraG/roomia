@@ -38,9 +38,7 @@ fn setup(
     leader_only: bool,
 ) -> Result<(Setup, Vec<Watched>)> {
     let settings = Settings::load(room.path())?;
-    let general = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().clone())
-        .unwrap_or_default();
+    let general = crate::instances::general_settings();
     let instances = instances::quota_instances(room.path(), &settings, None)?;
     let budgets = Budgets::load(Some(room.path()));
     let names = Names::load();
@@ -232,9 +230,7 @@ pub fn estimate(
     let (setup, costs) = estimate_inputs(room, client)?;
     let names = Names::load();
     let settings = Settings::load(room.path())?;
-    let general = roomia_core::settings::SettingsFile::load_default()
-        .map(|file| file.settings().clone())
-        .unwrap_or_default();
+    let general = crate::instances::general_settings();
     Ok(action_cost::estimate(
         &setup,
         &costs,

@@ -170,10 +170,7 @@ fn run_call(
     // An invalid continuation still leaves a named target whose policy we can preview.
     let mut agents = match choose_agents(cx, name, options) {
         Err(error) if name != "auto" && matches!(options.continuation, Some(Continue::Job(_))) => {
-            let Some(dry) = dry.as_mut() else {
-                return Err(error);
-            };
-            dry.refuse(&error);
+            DryRun::refuse_or_fail(&mut dry, error)?;
             vec![Instance::resolve(room, &cx.settings, name)?]
         }
         result => result?,
