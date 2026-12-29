@@ -1,0 +1,323 @@
+use super::*;
+
+/// Queues the sealed job, waits for its turn, tests and lands it, and records the outcome on
+/// the job (`Jobs::record_merge`). Never fails: every problem is an outcome, and an outcome
+/// that did not land keeps the worktree and carries its recovery text.
+///
+/// `room` must be the job's own room (not the isolated room of the worktree).
+pub fn process(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> MergeOutcome {
+    process_with(room, jobs, id, pending, &adapter::resolve_merge_conflict)
+}
+
+/// How a job's merge ended once no fix round is left to run.
+pub(crate) struct Settled {
+    pub outcome: MergeOutcome,
+    /// The fix rounds as one turn: the last reply with the usage of every round.
+    pub turn: Option<adapter::Turn>,
+    /// How `[check]` ended, stored on the job result.
+    pub check: Option<GateOutcome>,
+}
+
+impl Settled {
+    pub(crate) fn new(outcome: MergeOutcome) -> Self {
+        Self {
+            outcome,
+            turn: None,
+            check: None,
+        }
+    }
+}
+
+/// The agent side of a fix round.
+pub(super) struct Fixer<'a> {
+    /// Why the job's session cannot be resumed, or `None` when it can.
+    pub(super) cannot_resume: &'a dyn Fn(&Room, &str) -> Option<String>,
+    /// Resumes the session in the job's checkout with a prompt and seals what it leaves.
+    pub(super) resume: &'a dyn Fn(&Room, &str, &str) -> Result<adapter::Turn>,
+}
+
+/// [`process`], and with `[check] enabled` the fix rounds after a failed test run (#350): the
+/// job, already out of the queue, takes a chair, its agent's session resumes with the failure
+/// digest, and the job joins the back of the queue with the new commit. An error is one of the
+/// fix round itself (a timeout, a limit, a violation) and ends the job as in any call.
+pub(crate) fn process_and_fix(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    pending: PendingMerge,
+) -> Result<Settled> {
+    let fixer = Fixer {
+        cannot_resume: &adapter::cannot_fix,
+        resume: &adapter::fix_failed_merge,
+    };
+    process_and_fix_with(
+        room,
+        jobs,
+        id,
+        pending,
+        &adapter::resolve_merge_conflict,
+        &fixer,
+    )
+}
+
+pub(super) fn process_and_fix_with(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    mut pending: PendingMerge,
+    resolve: &ResolveConflict<'_>,
+    fixer: &Fixer<'_>,
+) -> Result<Settled> {
+    let log = MergeLog::new(room, id);
+    let mut turn: Option<adapter::Turn> = None;
+    loop {
+        let mut outcome = process_with(room, jobs, id, pending, resolve);
+        let failed = matches!(
+            outcome.state,
+            MergeState::TestsFailed | MergeState::Conflict
+        );
+        let settled = |outcome, turn, check| {
+            Ok(Settled {
+                outcome,
+                turn,
+                check,
+            })
+        };
+        let run = outcome.check.take();
+        // A landed run was counted in the save that recorded the landing (`finish`).
+        if outcome.state.landed() {
+            return settled(outcome, turn, jobs.passed_check(id));
+        }
+        let Some(run) = run.filter(|_| failed) else {
+            return settled(outcome, turn, None);
+        };
+        let why = (fixer.cannot_resume)(room, id);
+        let next = RoomPolicy::load(room.path())
+            .and_then(|policy| jobs.after_queue_test(id, &policy.check, why.as_deref(), run));
+        let (prompt, rounds) = match next {
+            // The note stays out of the digest: the next failure is compared with that one.
+            Ok((Next::Resume(mut prompt), rounds)) => {
+                if let Some(note) = outcome.batch_note.take() {
+                    prompt = format!("{prompt}\n\n{note}");
+                }
+                if let Some(dropped) = jobs.dropped_note(id) {
+                    prompt.push_str(&format!(
+                        "\n\nThe reviewer left part of your change out on purpose. Do not bring \
+                         it back; make what was kept work without it. In short: {dropped}."
+                    ));
+                }
+                (prompt, rounds)
+            }
+            Ok((Next::Ended(check), _)) => {
+                if check.state == GateState::Blocked {
+                    outcome.reason = Some(blocked_reason(id, outcome.reason.as_deref(), &check));
+                    record_again(jobs, id, &outcome, &log);
+                }
+                let check = Some(check).filter(|check| check.state != GateState::Skipped);
+                return settled(outcome, turn, check);
+            }
+            // What the queue decided stands: the work landed, or the job stays blocked.
+            Err(error) => {
+                log.line(format!("could not count the test run: {error:#}"));
+                return settled(outcome, turn, None);
+            }
+        };
+        log.line(format!(
+            "discarded the merge; resuming the agent for fix round {}",
+            rounds.resumes
+        ));
+        if let Err(error) = jobs.begin_fix(id, rounds) {
+            if jobs::cancelled_record(room.path(), id) {
+                outcome.state = MergeState::Cancelled;
+                outcome.reason =
+                    Some("cancelled before the agent could fix the tests; nothing landed".into());
+            } else {
+                outcome.reason = Some(format!(
+                    "{}\nThe agent was not resumed: {error:#}",
+                    outcome.reason.as_deref().unwrap_or("the tests failed")
+                ));
+            }
+            record_again(jobs, id, &outcome, &log);
+            return settled(outcome, turn, None);
+        }
+        let next = (fixer.resume)(room, id, &prompt)?;
+        jobs.add_fix_tokens(id, next.usage)?;
+        let unfinished = crate::vault::declared_unfinished(&next.text);
+        turn = Some(match turn {
+            Some(first) => first.followed_by(next),
+            None => next,
+        });
+        jobs.enter_merge(id)?;
+        pending = PendingMerge::load(room, id)?;
+        if let Some(left) = unfinished {
+            let outcome = park_unfinished(room, jobs, id, &pending, &left);
+            return settled(outcome, turn, None);
+        }
+        jobs.note_fix_head(id, &pending.head)?;
+    }
+}
+
+/// The blocked job's reason for the leader: why no fix round follows, the digest and what the
+/// queue said.
+fn blocked_reason(id: &str, reason: Option<&str>, check: &GateOutcome) -> String {
+    let mut text = check.blocked_text();
+    if let Some(reason) = reason {
+        text.push_str(&format!("\nMerge queue: {reason}."));
+    }
+    text.push_str(&format!(
+        "\nThe job checkout is kept: fix it there and run `roomia merge retry {id}` to land it."
+    ));
+    if check.timed_out {
+        text.push_str(
+            " A retry without a change is safe too: the check hit its time limit, which is not a \
+             code failure.",
+        );
+    }
+    text
+}
+
+/// Records an outcome [`finish`] already recorded, after its state or reason changed.
+fn record_again(jobs: &Jobs, id: &str, outcome: &MergeOutcome, log: &MergeLog) {
+    let reason = outcome.reason.as_deref().unwrap_or_default();
+    log.line(format!("outcome: {}: {reason}", outcome.state.as_str()));
+    if let Err(error) = jobs.record_merge(id, outcome.to_value()) {
+        log.line(format!(
+            "could not record the outcome on the job: {error:#}"
+        ));
+    }
+}
+
+/// Merges a job whose own run has ended (an approved review, `roomia merge retry`, a salvage),
+/// with its fix rounds, and finishes the job unless it waits for leader review again.
+pub fn land(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> Result<MergeOutcome> {
+    match process_and_fix(room, jobs, id, pending) {
+        Ok(Settled { outcome, .. }) => {
+            if outcome.state != MergeState::WaitingForReview {
+                jobs.finish_merge(id, outcome.state.landed(), outcome.reason.clone())?;
+            }
+            Ok(outcome)
+        }
+        Err(error) => {
+            jobs.finish_failed_fix(id, &error)?;
+            Err(error)
+        }
+    }
+}
+
+/// Reverts the landed job `selector` for `by` (#170) and waits for the merge: a new commit that
+/// takes back that job's own changes, or those named in `only` by their [`Jobs::landed_units`]
+/// ids, through the merge queue like any other job. Later changes that overlap them refuse it at
+/// once. See [`Jobs::hand_off_revert_of`] for a caller that must not wait.
+pub fn revert_job(
+    room: &Room,
+    by: jobs::Reviewer,
+    selector: &str,
+    only: Option<&[usize]>,
+) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let (id, pending, reverted) = jobs.prepare_revert(room, selector, by, only)?;
+    let outcome = land(room, &jobs, &id, pending)?;
+    Ok(serde_json::json!({"id": id, "reverts": reverted, "merge": outcome}))
+}
+
+pub fn approve_review(room: &Room, selector: &str, receipt: &str, reason: &str) -> Result<Value> {
+    approve_review_by(room, jobs::Reviewer::Leader, selector, receipt, reason, &[])
+}
+
+/// As [`approve_review`], for the party `by`: `[merge] approver` may allow only the user. `drop`
+/// names changes of the diff to leave out, by their [`Jobs::review_units`] ids.
+pub fn approve_review_by(
+    room: &Room,
+    by: jobs::Reviewer,
+    selector: &str,
+    receipt: &str,
+    reason: &str,
+    drop: &[usize],
+) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let (id, pending, diff) = jobs.approve_review_by(room, by, selector, receipt, reason, drop)?;
+    let commit = pending.head.clone();
+    // Read before the merge: a fix round opens a new review.
+    let dropped = jobs.dropped_note(&id);
+    let outcome = land(room, &jobs, &id, pending)?;
+    let mut result =
+        serde_json::json!({"id": id, "approved_commit": commit, "diff": diff, "merge": outcome});
+    if let Some(dropped) = dropped {
+        result["dropped"] = dropped.into();
+    }
+    Ok(result)
+}
+
+/// Merges a job whose approval [`Jobs::hand_off_approval`] recorded, in the runner it started
+/// (#326). The checkout is sealed again: a commit other than the approved one goes back to
+/// leader review instead of landing.
+pub fn run_handed_off_approval(room: &Room, id: &str) -> Result<()> {
+    let jobs = Jobs::new(room);
+    // This runner does not hold the job's `.run` lock: the queue reads that lock as the sign
+    // that every entry of the job is alive, an earlier runner's dead one included. Its scoped
+    // `<id>.handoff-<pid>` lock marks this runner alive instead.
+    let _handoff = jobs::hold_handoff_lock(&room.path().join("jobs"), id, process::id())?;
+    let pending = match PendingMerge::load(room, id) {
+        Ok(pending) => pending,
+        Err(error) => {
+            let reason = format!("could not open the approved checkout: {error:#}");
+            jobs.finish_merge(id, false, Some(reason))?;
+            return Err(error);
+        }
+    };
+    land(room, &jobs, id, pending).map(|_| ())
+}
+
+/// Whether the review rule applies to a sealed commit of the job at all.
+/// [`Jobs::request_merge_review`] then decides about the commit.
+pub(super) fn asks_for_review(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    worktree: &Worktree,
+) -> Result<bool> {
+    if jobs.has_review(id) || !worktree.dropped_parents().is_empty() {
+        return Ok(true);
+    }
+    let merge = RoomPolicy::load(room.path())?.merge;
+    Ok(merge.review != ReviewMode::None || merge.auto_review)
+}
+
+pub(super) fn review_outcome(jobs: &Jobs, id: &str, pending: &PendingMerge) -> MergeOutcome {
+    let why = jobs
+        .review_reason_of(id)
+        .map_or_else(String::new, |why| format!(": {why}"));
+    let mut outcome = MergeOutcome::new(
+        MergeState::WaitingForReview,
+        format!("Waiting for leader review{why}. {}", jobs::REVIEW_HINT),
+    );
+    outcome.head = Some(pending.head.clone());
+    outcome
+}
+
+/// Parks the job of an agent that declared its work unfinished: nothing is queued or landed,
+/// the checkout stays for the leader (`roomia merge retry` lands it after review).
+pub fn park_unfinished(
+    room: &Room,
+    jobs: &Jobs,
+    id: &str,
+    pending: &PendingMerge,
+    left: &str,
+) -> MergeOutcome {
+    let log = MergeLog::new(room, id);
+    let cancel = Cancel {
+        room: room.path(),
+        id,
+        own: true,
+    };
+    let reason = format!(
+        "unfinished: {left}; the agent said the work is not finished, so nothing landed. \
+         Review it, then `roomia merge retry` to land it"
+    );
+    let outcome = MergeOutcome::new(MergeState::Parked, reason);
+    finish(jobs, &log, pending, &cancel, Ok(outcome), false)
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests;
