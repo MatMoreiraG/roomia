@@ -1246,7 +1246,7 @@
 "terminal.model_choice" = "Model: {model}"
 "terminal.no_account_found" = "No account that roomia lead can start was found: no supported CLI is installed and no account of one is registered."
 "terminal.no_leader_running" = "No leader runs in this window for this room. Only sessions started by roomia are remembered. Start runs this in {workspace}:"
-"terminal.no_leader_set" = "No leader is set for this room. Pick one in Settings > Room > Leader."
+"terminal.no_leader_set" = "No leader is set for this room. Pick one in Settings > Room > Leader account."
 "terminal.resume_last" = "Resume last session"
 "terminal.resume_picker" = "Resume last session (opens session list)"
 "terminal.start_account" = "Start {account}"

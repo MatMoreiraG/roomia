@@ -411,7 +411,7 @@
 "terminal.start_again" = "Iniciar novamente"
 "terminal.close" = "Fechar"
 "terminal.title" = "Terminal do líder"
-"terminal.no_leader_set" = "Nenhum líder está definido para esta sala. Escolha um em Configurações > Room > Líder."
+"terminal.no_leader_set" = "Nenhum líder está definido para esta sala. Escolha um em Configurações > Room > Leader account."
 "terminal.leader_setting_problem" = "A configuração de líder da sala não pode ser usada: {problem}"
 "terminal.no_account_found" = "Nenhuma conta que o roomia lead possa iniciar foi encontrada: nenhuma CLI compatível está instalada e nenhuma conta foi registrada."
 "terminal.no_leader_running" = "Nenhum líder está em execução nesta janela para esta sala. Apenas sessões iniciadas pelo roomia são lembradas. Iniciar executa isto em {workspace}:"

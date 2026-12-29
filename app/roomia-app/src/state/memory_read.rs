@@ -684,8 +684,8 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
         return Err(words::no_vault().to_owned());
     }
     let error = |error: anyhow::Error| format!("{error:#}");
-    let found = inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE))
-        .map_err(error)?;
+    let found =
+        inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE)).map_err(error)?;
     let batches = vault.garden_plan(&found, None).map_err(error)?;
     let costs = vault.garden_costs(&batches, &found).map_err(error)?;
     let ages = vault.plan_ages(&batches);
