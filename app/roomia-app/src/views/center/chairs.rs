@@ -6,7 +6,13 @@ use super::*;
 const WAVE_BARS: usize = 12;
 
 impl RoomiaApp {
-    pub(super) fn chairs_strip(&self, room: Option<&Path>, cx: &mut Context<Self>) -> Div {
+    /// `toggle` raises the chairs; it ends the card's head.
+    pub(super) fn chairs_strip(
+        &self,
+        room: Option<&Path>,
+        toggle: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = &self.theme;
         let s = &theme.sizes;
         let details = room.and_then(|room| self.pane_details(room));
@@ -136,7 +142,7 @@ impl RoomiaApp {
         card(
             theme,
             self.pane_tint(room, details),
-            card_head(theme, words::fact_chairs(), meta),
+            card_head(theme, words::fact_chairs(), meta).children(toggle),
             body,
         )
         // The height follows the content: one row of chairs, more only when they wrap.
