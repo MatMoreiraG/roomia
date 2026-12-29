@@ -488,7 +488,9 @@ fn is_refusal(error: &anyhow::Error) -> bool {
 }
 
 /// Reserve a name even when the user has no configuration there yet. A missing name
-/// would let the agent plant a file for the next CLI run. Never open an existing file.
+/// would let the agent plant a file for the next CLI run. Never open an existing file. A new
+/// JSON file holds `{}`, except Claude's older `.config.json`, which stays empty: Claude reads
+/// it in place of `.claude.json` whenever it is not empty.
 /// A link is returned for the sandbox to protect, or refused (see [`links`]).
 fn reserve_cli_file(path: &Path) -> Result<Option<links::Linked>> {
     use std::io::Write;
@@ -497,7 +499,9 @@ fn reserve_cli_file(path: &Path) -> Result<Option<links::Linked>> {
     options.write(true).create_new(true);
     match roomia_platform::fs::create_private(&mut options).open(path) {
         Ok(mut file) => {
-            if path.extension() == Some(OsStr::new("json")) {
+            if path.extension() == Some(OsStr::new("json"))
+                && path.file_name() != Some(OsStr::new(".config.json"))
+            {
                 file.write_all(b"{}\n")?;
             }
         }
@@ -531,6 +535,7 @@ fn cli_inputs(cli: Option<&str>) -> (&'static [&'static str], &'static [&'static
         Some("claude") => (
             &[
                 ".claude.json",
+                ".config.json",
                 ".env",
                 ".mcp.json",
                 "CLAUDE.md",
@@ -1599,6 +1604,7 @@ mod tests {
         assert!(state.read_only.contains(&claude.join("plugins")));
         for name in [
             ".claude.json",
+            ".config.json",
             ".env",
             ".mcp.json",
             "CLAUDE.md",
@@ -1613,6 +1619,8 @@ mod tests {
             let path = claude.join(name);
             assert!(path.exists() && state.read_only.contains(&path), "{name}");
         }
+        // Empty, so Claude keeps reading `.claude.json`.
+        assert_eq!(fs::metadata(claude.join(".config.json"))?.len(), 0);
         assert!(!state.read_only.contains(&claude.join("sessions")));
         assert!(!state.read_only.contains(&grok.join("skills")));
         assert_eq!(state.private.len(), 5);
