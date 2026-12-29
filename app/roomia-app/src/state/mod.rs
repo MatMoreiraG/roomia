@@ -68,6 +68,7 @@ pub mod plugin_approval;
 pub mod plugin_log;
 pub mod plugins;
 pub mod project;
+pub mod project_changes;
 pub mod project_commits;
 pub mod project_file;
 pub mod project_issues;
