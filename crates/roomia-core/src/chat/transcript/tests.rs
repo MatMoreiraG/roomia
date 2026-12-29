@@ -104,6 +104,8 @@ fn records_the_chat_is_not_meant_to_draw_are_left_out() {
     let text = |text: &str| user(json!(text));
     for record in [
         json!({"type":"file-history-snapshot"}),
+        json!({"type":"data-flow-incomplete"}),
+        json!({"type":"declined-call"}),
         json!({"type":"system","subtype":"turn_duration"}),
         json!({"type":"attachment","attachment":{"type":"date"}}),
         json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","isMeta":true,"prompt":"x"}}),
