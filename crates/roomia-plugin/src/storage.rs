@@ -2,7 +2,7 @@
 
 use roomia_core::platform::os::fs::FileLock as _;
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, DirBuilder, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -159,12 +159,7 @@ impl Storage {
             Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         }
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.dir.join(".lock"))?;
+        let lock = crate::open_lock_file(self.dir.join(".lock"))?;
         lock.lock_file()?;
         Ok(Some(lock))
     }

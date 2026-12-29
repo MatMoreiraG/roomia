@@ -1,0 +1,418 @@
+use super::*;
+
+impl RoomiaApp {
+    pub(super) fn memory_note_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let Some((selected, links)) = self.memory.selected().zip(self.memory.note_links()) else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(note_message(&theme, words::select_or_create()))
+                .into_any_element();
+        };
+        // The snapshot keeps stubs (plan H13): the body is read from disk now, once, and kept in
+        // the tab's small cache until an edit or the cache's limit drops it.
+        let loaded = match self.memory.body(&selected.path) {
+            BodyView::Loaded(loaded) => loaded,
+            BodyView::Reading => {
+                if let Some(request) = self.memory.request_body(&selected.path) {
+                    Self::load_note_body(request, cx);
+                }
+                return div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(note_message(&theme, words::reading_note()))
+                    .into_any_element();
+            }
+            BodyView::Failed(error) => {
+                return div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(note_message(&theme, &error))
+                    .into_any_element();
+            }
+        };
+        let can_back = self.memory.can_go_back();
+        let backlinks = links.to(&selected.path);
+        let status = selected.note.status();
+        // A wiki page is not a note: nothing checks it, and there is nothing to mark on it.
+        let page = is_wiki(&selected.path);
+        let mark = (!page)
+            .then(|| staleness_mark(selected.state, !loaded.note.paths().is_empty()))
+            .flatten();
+        let show_unverified = is_unverified(selected);
+        let mut actions = div().flex().flex_wrap().gap(px(s.small)).when(!page, |el| {
+            el.child(self.mark_wrong_button(&theme))
+                .child(self.mark_outdated_button(&theme))
+                .child(self.comment_button(&theme))
+                .child(self.copy_to_user_button(&theme))
+        });
+        if selected.path.starts_with("user/") {
+            let editable = Arc::clone(&loaded);
+            let path = selected.path.clone();
+            actions = actions.child(
+                button(&theme, "memory-edit", words::edit_note(), false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.memory_input = super::MemoryInput::Editor;
+                        this.memory_cursor = editable.note.body.chars().count();
+                        this.memory
+                            .begin_edit(path.clone(), editable.note.body.clone(), false);
+                        this.memory_editor_focus.focus(window, cx);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        let body = linked_body(
+            &loaded.blocks,
+            &Reader {
+                links,
+                notes: self.memory.notes(),
+                theme: &theme,
+                mono: &self.fonts.mono,
+                code_links: page && self.tabs().contains(&super::Tab::Project),
+            },
+            cx,
+        );
+        let linked_from = if backlinks.is_empty() {
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child(words::no_backlinks())
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(s.tiny))
+                .children(backlinks.iter().filter_map(|&index| {
+                    self.memory.notes().get(index).map(|backlink| {
+                        let path = backlink.path.clone();
+                        div()
+                            .id(SharedString::from(format!("backlink-{path}")))
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.accent_2))
+                            .hover(|style| style.text_color(hsla(c.text)))
+                            .child(note_title(backlink))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.memory.open_link(&path);
+                                this.memory_input = super::MemoryInput::None;
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                }))
+                .into_any_element()
+        };
+        let mut body_el = div()
+            .id("memory-note-body")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(s.pad * 2.0))
+            .py(px(s.pad))
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .when(can_back, |el| {
+                        el.child(
+                            button(&theme, "memory-back", words::back(), false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.memory.go_back();
+                                    this.memory_input = super::MemoryInput::None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(s.text_title))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(note_title(selected)),
+                    ),
+            )
+            .when(
+                status.is_some() || mark.is_some() || show_unverified,
+                |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(s.small))
+                            .when_some(status, |row, status| {
+                                let (text, background) = if is_proposed(selected) {
+                                    (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
+                                } else {
+                                    (c.muted, c.raised)
+                                };
+                                row.child(pill(&theme, status.to_owned(), text, background))
+                            })
+                            .when_some(mark, |row, mark| {
+                                let color = mark.color(&theme);
+                                row.child(pill(
+                                    &theme,
+                                    mark.text(),
+                                    color,
+                                    color.alpha(theme.opacity.pill_soft),
+                                ))
+                            })
+                            .when(show_unverified, |el| {
+                                el.child(pill(
+                                    &theme,
+                                    words::unverified(),
+                                    c.warn,
+                                    c.warn.alpha(theme.opacity.pill_soft),
+                                ))
+                            }),
+                    )
+                },
+            )
+            .child(actions)
+            .child(
+                div()
+                    .flex_none()
+                    .min_w_0()
+                    .text_size(px(s.text - 1.0))
+                    .whitespace_normal()
+                    .text_color(hsla(c.muted))
+                    .child(note_metadata(selected)),
+            )
+            .child(body)
+            .when_some(self.memory_affects_section(selected, cx), |el, section| {
+                el.child(section)
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .pt(px(s.pad_small))
+                    .border_t_1()
+                    .border_color(hsla(c.line))
+                    .text_size(px(s.text_small))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.muted))
+                    .child(words::linked_from()),
+            )
+            .child(linked_from);
+        if let Some(error) = &self.memory.error {
+            body_el = body_el.child(
+                div()
+                    .flex_none()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.bad))
+                    .child(error.clone()),
+            );
+        }
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(body_el)
+            .into_any_element()
+    }
+
+    /// Reads and parses one note's body off the UI thread for the note view.
+    pub(super) fn load_note_body(request: BodyRequest, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let (root, path) = (request.root.clone(), request.path.clone());
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { note_body::load(&root, &path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.memory.finish_body(&request, loaded);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn mark_wrong_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
+        disabled_action(
+            theme,
+            "memory-mark-wrong",
+            words::mark_wrong(),
+            self.fonts.ui.clone(),
+        )
+    }
+
+    fn mark_outdated_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
+        disabled_action(
+            theme,
+            "memory-mark-outdated",
+            words::mark_outdated(),
+            self.fonts.ui.clone(),
+        )
+    }
+
+    fn comment_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
+        disabled_action(
+            theme,
+            "memory-comment",
+            words::comment(),
+            self.fonts.ui.clone(),
+        )
+    }
+
+    fn copy_to_user_button(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
+        disabled_action(
+            theme,
+            "memory-copy-to-user",
+            words::copy_to_user_note(),
+            self.fonts.ui.clone(),
+        )
+    }
+}
+
+fn note_metadata(note: &MemoryNote) -> String {
+    let mut fields = Vec::new();
+    for field in ["type", "writer", "created", "checked"] {
+        if let Some(value) = note.note.field(field) {
+            let value = if field == "checked"
+                && value.len() > 8
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                &value[..8]
+            } else {
+                value
+            };
+            fields.push(format!("{field}: {value}"));
+        }
+    }
+    let paths = note.note.frontmatter.as_ref().and_then(|front| {
+        match front.get("paths").or_else(|| front.get("path"))? {
+            Value::Text(path) => Some(path.clone()),
+            Value::List(paths) if !paths.is_empty() => Some(paths.join(", ")),
+            Value::List(_) => None,
+        }
+    });
+    fields.push(paths.map_or_else(|| note.path.clone(), |paths| format!("paths: {paths}")));
+    fields.join("  ·  ")
+}
+
+fn disabled_action(
+    theme: &crate::theme::Theme,
+    id: &'static str,
+    label: &'static str,
+    font: gpui::Font,
+) -> gpui::Stateful<gpui::Div> {
+    button(theme, id, label, false)
+        .text_color(hsla(theme.colors.faint))
+        .tooltip(tip(
+            words::action_unavailable().into(),
+            std::sync::Arc::new(theme.clone()),
+            font,
+        ))
+}
+
+fn staleness_color(state: Staleness, theme: &crate::theme::Theme) -> Color {
+    match state {
+        Staleness::Fresh => theme.colors.good,
+        Staleness::Drift => theme.colors.muted,
+        Staleness::Unknown => theme.colors.faint,
+        Staleness::MaybeOutdated | Staleness::AnchorLost => theme.colors.warn,
+    }
+}
+
+/// What the note view says about whether the note still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StalenessMark {
+    MaybeOutdated,
+    AnchorLost,
+    Unknown,
+    /// No `paths`: core counts such a note as fresh, but nothing ever checks it.
+    NotTiedToCode,
+}
+
+impl StalenessMark {
+    fn text(self) -> &'static str {
+        match self {
+            Self::MaybeOutdated => Staleness::MaybeOutdated.label(),
+            Self::AnchorLost => words::anchor_lost(),
+            Self::Unknown => words::staleness_unknown(),
+            Self::NotTiedToCode => words::not_tied_to_code(),
+        }
+    }
+
+    fn color(self, theme: &crate::theme::Theme) -> Color {
+        match self {
+            Self::MaybeOutdated => staleness_color(Staleness::MaybeOutdated, theme),
+            Self::AnchorLost => staleness_color(Staleness::AnchorLost, theme),
+            // `faint`, the list's color for unknown, is too weak for a mark with a reason.
+            Self::Unknown | Self::NotTiedToCode => theme.colors.muted,
+        }
+    }
+}
+
+/// The mark for a note in `state`; `has_paths` is whether its `paths` names any code.
+fn staleness_mark(state: Staleness, has_paths: bool) -> Option<StalenessMark> {
+    if !has_paths {
+        return Some(StalenessMark::NotTiedToCode);
+    }
+    match state {
+        Staleness::Fresh | Staleness::Drift => None,
+        Staleness::Unknown => Some(StalenessMark::Unknown),
+        Staleness::MaybeOutdated => Some(StalenessMark::MaybeOutdated),
+        Staleness::AnchorLost => Some(StalenessMark::AnchorLost),
+    }
+}
+
+#[cfg(test)]
+mod staleness_mark_tests {
+    use super::{Staleness, StalenessMark, staleness_mark};
+
+    #[test]
+    fn anchor_lost_and_unknown_are_marked_with_their_reason() {
+        let lost = staleness_mark(Staleness::AnchorLost, true);
+        assert_eq!(lost, Some(StalenessMark::AnchorLost));
+        assert!(lost.is_some_and(|mark| mark.text().contains(':')));
+        let unknown = staleness_mark(Staleness::Unknown, true);
+        assert_eq!(unknown, Some(StalenessMark::Unknown));
+        assert!(unknown.is_some_and(|mark| mark.text().contains(':')));
+        assert_eq!(
+            staleness_mark(Staleness::MaybeOutdated, true),
+            Some(StalenessMark::MaybeOutdated)
+        );
+    }
+
+    #[test]
+    fn a_note_without_paths_is_marked_whatever_its_state() {
+        for state in [Staleness::Fresh, Staleness::Unknown] {
+            assert_eq!(
+                staleness_mark(state, false),
+                Some(StalenessMark::NotTiedToCode)
+            );
+        }
+    }
+
+    #[test]
+    fn a_checked_note_that_holds_has_no_mark() {
+        assert_eq!(staleness_mark(Staleness::Fresh, true), None);
+        assert_eq!(staleness_mark(Staleness::Drift, true), None);
+    }
+}

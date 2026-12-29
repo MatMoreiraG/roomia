@@ -18,6 +18,7 @@ fn meta() -> BuildMeta {
         built_at_ns: BUILT_AT,
         map_seed: 1,
         critical_hash: critical_hash(&[]),
+        wiki: true,
     }
 }
 
@@ -92,8 +93,16 @@ fn indexed_paths_follow_the_vault_listing() {
         "templates.md",
         "a/index.md",
         "a/templates/x.md",
+        "a/wiki/x.md",
+        "wiki.md",
     ] {
-        assert!(is_indexed_path(yes), "{yes}");
+        assert!(is_indexed_path(yes, true), "{yes}");
+        assert!(is_indexed_path(yes, false), "{yes}");
+    }
+    // The wiki's pages follow the room's setting.
+    for page in ["wiki/Home.md", "wiki/files/src/lib.rs.md"] {
+        assert!(is_indexed_path(page, true), "{page}");
+        assert!(!is_indexed_path(page, false), "{page}");
     }
     for no in [
         "index.md",
@@ -103,9 +112,11 @@ fn indexed_paths_follow_the_vault_listing() {
         "a/.x.md",
         "notes.txt",
         "a//b.md",
+        "wiki/.x.md",
+        "wiki/data.json",
         "",
     ] {
-        assert!(!is_indexed_path(no), "{no}");
+        assert!(!is_indexed_path(no, true), "{no}");
     }
 }
 
@@ -122,14 +133,20 @@ fn stat_walk_lists_only_indexed_notes_and_reads_no_content() {
         (".git/x.md", "skip"),
         ("knowledge/.draft.md", "skip"),
         ("knowledge/data.json", "skip"),
+        ("wiki/Home.md", "home"),
+        ("wiki/files/src/lib.rs.md", "page"),
     ] {
         let full = root.join(path);
         fs::create_dir_all(full.parent().unwrap()).unwrap();
         fs::write(full, text).unwrap();
     }
-    let rows = stat_walk(root);
+    let rows = stat_walk(root, true);
     let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
-    assert_eq!(paths, ["Start.md", "knowledge/how.md", "log/day.md"]);
+    let notes = ["Start.md", "knowledge/how.md", "log/day.md"];
+    assert_eq!(paths[..3], notes);
+    assert_eq!(paths[3..], ["wiki/Home.md", "wiki/files/src/lib.rs.md"]);
+    let off = stat_walk(root, false);
+    assert_eq!(off, rows[..3], "with the wiki off only the notes are left");
     assert_eq!(rows[1].size, 5);
     assert!(rows[1].mtime_ns > 0);
 }
@@ -191,7 +208,7 @@ fn stat_changes_and_staleness_changes_are_read_again() {
 }
 
 #[test]
-fn a_new_critical_list_or_map_seed_rewrites_the_header() {
+fn a_new_critical_list_map_seed_or_wiki_setting_rewrites_the_header() {
     let (index, rows) = fixture();
     for meta in [
         BuildMeta {
@@ -200,6 +217,10 @@ fn a_new_critical_list_or_map_seed_rewrites_the_header() {
         },
         BuildMeta {
             map_seed: 2,
+            ..meta()
+        },
+        BuildMeta {
+            wiki: false,
             ..meta()
         },
     ] {
@@ -245,6 +266,7 @@ fn disk_source_takes_staleness_from_the_read_then_the_old_record() {
         root,
         states: &states,
         old: Some(&index),
+        wiki: true,
         reads: 0,
     };
     let state = |source: &mut DiskSource, path: &str| source.read(path).unwrap().state;
@@ -255,6 +277,12 @@ fn disk_source_takes_staleness_from_the_read_then_the_old_record() {
     assert!(source.read("../escape.md").is_none());
     assert!(source.read(".git/x.md").is_none());
     assert_eq!(source.reads, 3);
+    // A page is never stale, and reads as gone once the wiki is off.
+    fs::create_dir_all(root.join("wiki")).unwrap();
+    fs::write(root.join("wiki/Home.md"), "home").unwrap();
+    assert_eq!(state(&mut source, "wiki/Home.md"), Staleness::Fresh);
+    source.wiki = false;
+    assert!(source.read("wiki/Home.md").is_none());
     let read = source.read("a/one.md").unwrap();
     assert_eq!(read.text, "one");
     assert_eq!(read.size, 3);

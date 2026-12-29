@@ -5,13 +5,11 @@
 //! It also draws the low disk space warning at the bottom: with a full disk no report can be
 //! written. The reading comes from the heartbeat thread (`crash::low_disk`).
 
-use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, ParentElement, Styled, div, prelude::*, px,
-};
+use gpui::{AnyElement, Context, FontWeight, ParentElement, Styled, div, prelude::*, px};
 
 use super::{
     RoomiaApp,
-    widgets::{button, hsla},
+    widgets::{button, card_shadow, hsla},
 };
 use crate::crash;
 
@@ -143,12 +141,7 @@ impl RoomiaApp {
             .border_1()
             .border_color(hsla(colors.crash))
             .bg(hsla(colors.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(colors.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
+            .map(|el| card_shadow(el, theme))
             .text_size(px(sizes.text_label))
             .text_color(hsla(colors.muted))
             .child(

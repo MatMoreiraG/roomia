@@ -1,25 +1,18 @@
 //! Caches for parsed blames (`roomia_core::blame::BlameMap`): a memory LRU and a disk store.
-//!
-//! **Key.** `(repo id, last commit that touched the path, path, options version)`. Unrelated
-//! commits never invalidate an entry; a history rewrite only orphans old keys.
-//!
-//! **Disk.** `<cache>/roomia/blame/<repo-id>/<2-hex>/<key>.bin`. Each file starts with a header
-//! (magic, format version, payload length, payload checksum). Writes go to a temp file in the same
-//! folder and are renamed over the target. After a write the store is trimmed to its byte cap,
-//! oldest atime first. A bad header, a bad checksum or an unreadable body deletes the file and
-//! counts as a miss. A `VERSION` file at the store root records the format version; when it
-//! differs from this build's, the whole store is wiped on open. It is a cache: anything can be
-//! recomputed.
-//!
-//! **Privacy.** The disk holds only shas, line ranges, file names and commit times. Never the
-//! commit summary, author or any task text, so a map read back from disk has empty `summary`,
-//! `author` and `author_mail`; the caller refills them from git or the job records.
-//!
-//! **Dirty files.** A blame of uncommitted content is never written to disk. It lives only in the
-//! memory LRU, under `(key, content hash)`.
+//! Key: `(repo id, last commit that touched the path, path, options version)`; unrelated commits
+//! never invalidate an entry and a history rewrite only orphans old keys.
+//! Disk: `<cache>/roomia/blame/<repo-id>/<2-hex>/<key>.bin`, starting with a header (magic,
+//! format version, payload length, payload checksum). Writes go to a temp file in the same folder
+//! and are renamed over the target; after a write the store is trimmed to its byte cap, oldest
+//! atime first. A bad header, checksum or unreadable body deletes the file and counts as a miss;
+//! a root `VERSION` file differing from this build wipes the store on open. It is only a cache:
+//! anything can be recomputed. Privacy: the disk holds only shas, line ranges, file names and
+//! commit times, never summaries, authors or task text, so disk maps have empty `summary`,
+//! `author` and `author_mail`; the caller refills them from git or job records. Dirty files: a
+//! blame of uncommitted content is never written to disk, only to the memory LRU under
+//! `(key, content hash)`.
 
 // No caller until the Project view (P9c) lands.
-#![allow(dead_code)]
 
 use std::{
     collections::HashMap,
@@ -39,8 +32,6 @@ pub const MAGIC: &[u8; 4] = b"RBLM";
 /// The on-disk format version. Bump it when the header or body changes; the store is wiped.
 /// 2: `previous` moved from the commit to each hunk, and file names became paths.
 pub const FORMAT_VERSION: u32 = 2;
-/// The folder under the roomia cache root.
-pub const DIR_NAME: &str = "blame";
 /// Marker file at the store root holding the format version.
 const VERSION_FILE: &str = "VERSION";
 /// magic + version + payload length + payload checksum.
@@ -66,11 +57,6 @@ impl BlameKey {
         bytes.extend_from_slice(&self.options_version.to_le_bytes());
         format!("{:016x}", hash64(&bytes))
     }
-}
-
-/// `$XDG_CACHE_HOME/roomia/blame`, else `$HOME/.cache/roomia/blame`.
-pub fn default_root() -> Option<PathBuf> {
-    super::vault_index::cache_root().map(|root| root.join("roomia").join(DIR_NAME))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -335,10 +321,6 @@ impl MemoryLru {
 
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     fn get(&mut self, key: &MemKey) -> Option<Arc<BlameMap>> {

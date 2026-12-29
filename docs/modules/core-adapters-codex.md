@@ -34,8 +34,9 @@ per-account value (home, config dir, model, effort, extra args) lives in `Config
    uses one, `config_dir/sessions` when a config dir is set, else `codex_sessions(&home)`.
 2. If a resume id was given, `rollout(&sessions, id)` finds its file and the current length is kept
    as the `before` offset, so only records written during this run are counted.
-3. `headless_cmd` builds the command (see the refusals below). With a worker login it adds the
-   options of the worker folder before the routing args and `resume`. See
+3. `headless_cmd` builds the command (see the refusals below). It adds the options of
+   the worker folder before the routing args and `resume`; without a worker login, only the role's
+   instructions. See
    [worker-folders](worker-folders.md).
 4. `adapter::role_command` wraps it for the sandbox.
 5. On Linux, a read-only senior with no extra capabilities is a private review: a

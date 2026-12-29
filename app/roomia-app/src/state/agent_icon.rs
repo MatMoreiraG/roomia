@@ -33,8 +33,8 @@ pub enum IconStyle {
 }
 
 // Read by the Appearance settings tab, which is not built yet.
-#[allow(dead_code)]
 impl IconStyle {
+    #[cfg(test)]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "cli" => Some(Self::Cli),
@@ -134,16 +134,6 @@ mod tests {
         for agent in ["claude", "claude2", "claude3", "CLAUDE"] {
             assert_eq!(agent_icon(agent, IconStyle::Ai), AgentIcon::ClaudeAi);
             assert_eq!(agent_icon(agent, IconStyle::Cli), AgentIcon::Claude);
-        }
-    }
-
-    #[test]
-    fn default_style_is_the_ai_logo_for_claude_codex_and_gemini() {
-        for agent in ["claude", "claude2", "codex", "agy", "gemini"] {
-            assert_eq!(default_style(agent), IconStyle::Ai, "{agent}");
-        }
-        for agent in ["opencode", "copilot", "cursor", "devin", "local"] {
-            assert_eq!(default_style(agent), IconStyle::Cli, "{agent}");
         }
     }
 

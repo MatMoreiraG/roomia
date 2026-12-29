@@ -1,10 +1,9 @@
 //! Tiny, file-backed translations for roomia's interface text.
 //!
-//! English is written where it is shown, as the second argument of [`t`]. A
-//! language is one flat TOML file under `lang/` whose keys are the strings the
-//! program passes to [`t`]. Call [`select`] to pick or change the active
-//! language while the app is open: [`t`] falls back to the English argument
-//! for English, an unknown language, or a key the file does not carry.
+//! English is written where shown, as [`t`]'s second argument. Each language is one flat TOML
+//! file under `lang/`, keyed by the strings passed to [`t`]. [`select`] picks or changes the
+//! active language while the app is open; [`t`] falls back to English for English, an unknown
+//! language, or a missing key.
 
 use std::collections::BTreeSet;
 use std::sync::{PoisonError, RwLock};
@@ -31,9 +30,8 @@ pub const CODES: &[&str] = &CODE_ARRAY;
 
 /// The language selected for this process, or `None` for English.
 ///
-/// Changing the language by hand leaks one `Language` via `Box::leak` so [`t`]
-/// can return `&'static str` references without holding the lock; a leak per
-/// change made by hand is fine.
+/// Each manual language change leaks one `Language` via `Box::leak` so [`t`] can return
+/// `&'static str` without holding the lock; one leak per manual change is fine.
 static SELECTED: RwLock<Option<&'static Language>> = RwLock::new(None);
 
 /// A language file, or English when the code names no file.
@@ -71,11 +69,9 @@ impl Language {
     }
 }
 
-/// Select the language for this process. Does nothing when `code` is already
-/// selected. `"en"`, an empty code, and an unknown code all select English.
-///
-/// Switching to a different non-English language leaks one `Language` via
-/// `Box::leak`; a leak per change made by hand is fine.
+/// Select this process's language. No-op when `code` is already selected. `"en"`, an empty
+/// code, and an unknown code all select English. Switching non-English languages leaks one
+/// `Language` via `Box::leak`; one leak per manual change is fine.
 pub fn select(code: &str) {
     let mut guard = SELECTED.write().unwrap_or_else(PoisonError::into_inner);
     if embedded(code).is_none() {
@@ -107,14 +103,6 @@ pub struct KeyReport {
     pub missing: Vec<String>,
     /// Keys the file carries that `used` does not name.
     pub extra: Vec<String>,
-}
-
-impl KeyReport {
-    /// True when the file matches `used` exactly.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.missing.is_empty() && self.extra.is_empty()
-    }
 }
 
 /// Compare the file for `code` with the keys the program uses.
@@ -192,15 +180,14 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_english_for_an_unknown_language() {
-        let language = Language::for_code("xx-YY");
-        assert_eq!(language.get("sidebar.settings", "Settings"), "Settings");
-    }
-
-    #[test]
-    fn falls_back_to_english_for_a_missing_key() {
-        let language = Language::for_code("pt-BR");
-        assert_eq!(language.get("settings.unknown", "Unknown"), "Unknown");
+    fn falls_back_to_english_for_an_unknown_language_or_key() {
+        for (code, key, english) in [
+            ("xx-YY", "sidebar.settings", "Settings"),
+            ("pt-BR", "settings.unknown", "Unknown"),
+        ] {
+            let language = Language::for_code(code);
+            assert_eq!(language.get(key, english), english, "{code} {key}");
+        }
     }
 
     #[test]

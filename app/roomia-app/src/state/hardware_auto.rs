@@ -1,14 +1,10 @@
-#![allow(dead_code)]
-//! Pure Auto hardware controller (H3; wired into the app in H4b).
-//!
-//! Three independent dials ([`Dial::Graph`], [`Dial::Motion`], [`Dial::Live`]) each sit at a
-//! [`Preset`] bounded by [`AutoBounds`]: Auto never steps above `ceiling`, so it never reaches
-//! `Max` unless `ceiling == Max`. [`AutoController::record_frame`] reacts to sustained slow /
-//! fast frames with hysteresis; [`AutoController::record_sys`] reacts to sustained system load.
-//! Upward moves are probes, rate-limited by a 600 s cooldown with back-off: a probe that is
-//! immediately followed by slow frames freezes frame-driven moves instead of flapping.
-//! [`AutoController::effective_knobs`] merges the dials onto a base config while leaving every
-//! pinned (`[custom]`) knob untouched.
+//! Pure Auto hardware controller (H3; wired in the app in H4b).
+//! Three dials ([`Dial::Graph`], [`Dial::Motion`], [`Dial::Live`]) each sit at a [`Preset`]
+//! bounded by [`AutoBounds`]: Auto never steps above `ceiling`, so it never reaches `Max` unless
+//! `ceiling == Max`. `record_frame` reacts to sustained slow/fast frames with hysteresis;
+//! `record_sys` to sustained system load. Upward probes are limited by a 600 s cooldown with
+//! back-off: a probe followed by slow frames freezes frame-driven moves instead of flapping.
+//! `effective_knobs` merges dials onto a base config, leaving pinned (`[custom]`) knobs untouched.
 
 use std::collections::BTreeSet;
 
@@ -55,11 +51,9 @@ pub enum Gpu {
 
 /// Pure GPU decision for the first-start hardware probe.
 ///
-/// `cards` is a list of `(name, is_discrete)` pairs.
-/// - With no discrete card, pick [`Gpu::Integrated`].
-/// - On a desktop (`!is_laptop`) with a discrete card, pick [`Gpu::Discrete`].
-/// - On a laptop (`is_laptop`) with a discrete card, pick [`Gpu::Discrete`] on mains power
-///   (`on_mains`) and [`Gpu::Integrated`] on battery (`!on_mains`).
+/// `cards` holds `(name, is_discrete)` pairs. No discrete card picks [`Gpu::Integrated`]; a
+/// desktop (`!is_laptop`) with a discrete card picks [`Gpu::Discrete`]; a laptop (`is_laptop`)
+/// picks [`Gpu::Discrete`] on mains (`on_mains`) and [`Gpu::Integrated`] on battery (`!on_mains`).
 pub fn choose_gpu(cards: &[(&str, bool)], on_mains: bool, is_laptop: bool) -> Gpu {
     let has_discrete = cards.iter().any(|(_, is_discrete)| *is_discrete);
     if !has_discrete {
@@ -236,14 +230,8 @@ impl AutoController {
         Self::with_pinned(base.auto, base.pinned.clone())
     }
 
-    /// Starts from a config and applies the first-start probe for `sample`.
-    pub fn from_config_with_probe(base: &HardwareConfig, sample: &SysSample) -> Self {
-        let mut controller = Self::from_config(base);
-        controller.first_start_probe(sample);
-        controller
-    }
-
     /// Starts with `bounds` / `pinned` and applies the first-start probe for `sample`.
+    #[cfg(test)]
     pub fn new_with_probe(
         bounds: AutoBounds,
         pinned: BTreeSet<String>,
@@ -339,14 +327,13 @@ impl AutoController {
         }
     }
 
-    /// Records one frame time. Sustained slow frames (over [`SLOW_FRAME_MS`] for
-    /// [`SLOW_STREAK_FRAMES`] in a row) step `graph`, then `motion`, down toward `floor`;
-    /// brief spikes never reach the streak and change nothing. Sustained fast frames
-    /// (under [`FAST_FRAME_MS`] for [`FAST_STREAK_FRAMES`] in a row) probe one dial back
-    /// up toward `ceiling`, at most once per [`PROBE_COOLDOWN_S`]; a probe followed by
-    /// sustained slow frames freezes frame-driven moves for a back-off that doubles per
-    /// failed probe (capped at [`MAX_PROBE_BACKOFF_S`]), so a borderline machine changes
-    /// at most once in any 600 s window. Returns whether any dial changed.
+    /// Records one frame time. Sustained slow frames ([`SLOW_FRAME_MS`] for
+    /// [`SLOW_STREAK_FRAMES`] in a row) step `graph`, then `motion`, toward `floor`; spikes
+    /// change nothing. Sustained fast frames ([`FAST_FRAME_MS`] for [`FAST_STREAK_FRAMES`] in a
+    /// row) probe one dial toward `ceiling` once per [`PROBE_COOLDOWN_S`], with back-off doubling
+    /// per failed probe (capped at [`MAX_PROBE_BACKOFF_S`]); a probe then slow frames freezes
+    /// frame-driven moves, so a borderline machine changes at most once per 600 s. Returns
+    /// whether a dial changed.
     pub fn record_frame(&mut self, frame_ms: f32, now_s: f64) -> bool {
         if !frame_ms.is_finite() || !now_s.is_finite() {
             return false;
@@ -386,11 +373,7 @@ impl AutoController {
                 return false;
             }
             self.last_up_at = None;
-            self.last_reason = Some(format!(
-                "slow frames: {} lowered to {}",
-                dial.name(),
-                preset_name(self.preset(dial))
-            ));
+            self.explain("slow frames", dial, "lowered");
             return true;
         }
         if frame_ms < FAST_FRAME_MS {
@@ -413,17 +396,22 @@ impl AutoController {
                 return false;
             }
             self.note_up(now_s);
-            self.last_reason = Some(format!(
-                "fast frames: {} raised to {}",
-                dial.name(),
-                preset_name(self.preset(dial))
-            ));
+            self.explain("fast frames", dial, "raised");
             return true;
         }
         // The 8..=20 ms deadband resets both streaks: borderline frames change nothing.
         self.slow_streak = 0;
         self.fast_streak = 0;
         false
+    }
+
+    /// Records why `dial` last moved.
+    fn explain(&mut self, cause: &str, dial: Dial, moved: &str) {
+        self.last_reason = Some(format!(
+            "{cause}: {} {moved} to {}",
+            dial.name(),
+            preset_name(self.preset(dial))
+        ));
     }
 
     /// Records one system-load sample. Sustained high CPU / load ratio or low available
@@ -466,11 +454,7 @@ impl AutoController {
             }
             self.last_up_at = None;
             self.next_up_at = self.next_up_at.max(now_s + PROBE_COOLDOWN_S);
-            self.last_reason = Some(format!(
-                "high system load: {} lowered to {}",
-                dial.name(),
-                preset_name(self.preset(dial))
-            ));
+            self.explain("high system load", dial, "lowered");
             return true;
         }
         self.sys_bad_streak = 0;
@@ -492,11 +476,7 @@ impl AutoController {
             return false;
         }
         self.note_up(now_s);
-        self.last_reason = Some(format!(
-            "system load recovered: {} raised to {}",
-            dial.name(),
-            preset_name(self.preset(dial))
-        ));
+        self.explain("system load recovered", dial, "raised");
         true
     }
 
@@ -1037,34 +1017,23 @@ mod tests {
 
     #[test]
     fn choose_gpu_picks_discrete_on_laptop_mains_with_discrete_card() {
-        let cards = [("Intel", false), ("NVIDIA", true)];
-        assert_eq!(choose_gpu(&cards, true, true), Gpu::Discrete);
-    }
-
-    #[test]
-    fn choose_gpu_picks_integrated_on_laptop_battery() {
-        let cards = [("Intel", false), ("NVIDIA", true)];
-        assert_eq!(choose_gpu(&cards, false, true), Gpu::Integrated);
-    }
-
-    #[test]
-    fn choose_gpu_picks_integrated_when_no_discrete_card() {
-        let cards = [("Intel", false)];
-        assert_eq!(choose_gpu(&cards, true, true), Gpu::Integrated);
-        assert_eq!(choose_gpu(&[], true, true), Gpu::Integrated);
-    }
-
-    #[test]
-    fn choose_gpu_picks_discrete_on_desktop_with_discrete_card() {
-        let cards = [("Intel", false), ("NVIDIA", true)];
-        assert_eq!(choose_gpu(&cards, true, false), Gpu::Discrete);
-        assert_eq!(choose_gpu(&cards, false, false), Gpu::Discrete);
-    }
-
-    #[test]
-    fn choose_gpu_picks_integrated_on_desktop_without_discrete_card() {
-        let cards = [("Intel", false)];
-        assert_eq!(choose_gpu(&cards, true, false), Gpu::Integrated);
+        let both: &[(&str, bool)] = &[("Intel", false), ("NVIDIA", true)];
+        let integrated: &[(&str, bool)] = &[("Intel", false)];
+        for (cards, on_mains, is_laptop, expected) in [
+            (both, true, true, Gpu::Discrete),
+            (both, false, true, Gpu::Integrated),
+            (integrated, true, true, Gpu::Integrated),
+            (&[][..], true, true, Gpu::Integrated),
+            (both, true, false, Gpu::Discrete),
+            (both, false, false, Gpu::Discrete),
+            (integrated, true, false, Gpu::Integrated),
+        ] {
+            assert_eq!(
+                choose_gpu(cards, on_mains, is_laptop),
+                expected,
+                "{cards:?} mains {on_mains} laptop {is_laptop}"
+            );
+        }
     }
 
     #[test]

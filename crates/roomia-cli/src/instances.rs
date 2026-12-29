@@ -134,6 +134,13 @@ pub fn refresh_quotas(
 /// such as a recent reading taken before its window reset.
 const STALE_AFTER: chrono::TimeDelta = roomia_core::quota::STALE_READING;
 
+/// The settings in `settings.json`, or the defaults when it cannot be read.
+pub(crate) fn general_settings() -> roomia_core::settings::Settings {
+    roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
+        .unwrap_or_default()
+}
+
 fn is_stale(quota: &Quota, now: chrono::DateTime<Utc>) -> bool {
     quota.windows.is_empty()
         || quota.unverified_cap(now).is_some()
@@ -164,11 +171,10 @@ fn stale_accounts(
         .collect()
 }
 
-/// With `force`, every account counts as stale, so a deliberate manual refresh is not skipped by the
-/// 30 minute rule.
-/// Refresh each stale Claude account (a minimal paid call) and Codex account (its app-server, no
-/// model call). Returns one line per Claude or Codex account (and per other adapter when `named`); one failure never
-/// stops the rest.
+/// With `force`, every account counts as stale, so a manual refresh is not skipped by the
+/// 30-minute rule. Refresh each stale Claude account (a minimal paid call) and Codex account
+/// (its app-server, no model call). Returns one line per Claude or Codex account (and per
+/// other adapter when `named`); one failure never stops the rest.
 pub fn refresh_accounts(
     path: &Path,
     workspace: &Path,

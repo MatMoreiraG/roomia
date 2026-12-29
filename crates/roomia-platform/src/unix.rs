@@ -135,8 +135,8 @@ impl Stop {
     }
 }
 
-/// The one guard every group signal goes through. Refuses pid <= 1 and the caller's own or
-/// parent's process group, and says why, so a stale or zero pid can never reach the leader.
+/// Guard for every group signal: refuses pid <= 1 and the caller's own or parent's process
+/// group with a reason, so a stale or zero pid cannot reach the leader.
 pub(crate) fn checked_group(pid: i64) -> io::Result<libc::pid_t> {
     let refuse = |why: &str| {
         Err(io::Error::new(
@@ -243,8 +243,7 @@ extern "C" fn run_shutdown(_: libc::c_int) {
 
 pub(crate) fn on_shutdown(handler: fn()) -> io::Result<()> {
     SHUTDOWN.store(handler as usize, Ordering::Relaxed);
-    // The handler only runs caller-chosen async-signal-safe code. Children get the default
-    // handlers on exec.
+    // The handler runs caller-chosen async-signal-safe code; exec resets children to defaults.
     for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: plain sigaction call with a zeroed, then filled, structure.
         let result = unsafe {
@@ -275,9 +274,8 @@ extern "C" fn forward(signal: libc::c_int) {
 
 extern "C" fn ignore(_: libc::c_int) {}
 
-/// Catch (not ignore) the signals, so the CLI starts with their default actions: caught
-/// signals are reset by exec, ignored ones would be inherited. A signal this process
-/// inherited as ignored stays ignored, as the CLI had it before.
+/// Catch (not ignore) the signals so the CLI starts with default actions: exec resets caught
+/// signals but inherits ignored ones. Signals inherited as ignored stay ignored, as before.
 pub(crate) fn install_forwarding() -> io::Result<()> {
     for (signal, handler) in [
         (libc::SIGINT, ignore as extern "C" fn(libc::c_int)),
@@ -629,6 +627,19 @@ pub(crate) fn posix_shell() -> io::Result<Command> {
     Ok(Command::new("/bin/sh"))
 }
 
+// ---- host ----
+
+pub(crate) fn host_name() -> Option<String> {
+    let mut name = [0u8; 256];
+    // SAFETY: gethostname writes at most `name.len()` bytes into this live, writable buffer.
+    let result = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) };
+    if result != 0 {
+        return None;
+    }
+    let end = name.iter().position(|byte| *byte == 0)?;
+    Some(String::from_utf8_lossy(&name[..end]).into_owned())
+}
+
 // ---- desktop ----
 
 pub(crate) fn copy_text(text: &str) -> bool {
@@ -636,8 +647,7 @@ pub(crate) fn copy_text(text: &str) -> bool {
 
     #[cfg(target_os = "macos")]
     {
-        // pbcopy reads its input in the locale's encoding, and a C or unset locale garbles
-        // anything but ASCII.
+        // pbcopy uses the locale's encoding; a C or unset locale garbles non-ASCII.
         let mut pbcopy = crate::programs::named("pbcopy");
         pbcopy.env("LC_ALL", "en_US.UTF-8");
         if crate::desktop::pipe_command(pbcopy, text.as_bytes()) {
@@ -674,8 +684,8 @@ pub(crate) fn open_with(program: &str, target: &OsStr) -> io::Result<()> {
 }
 
 /// Bytes of memory the system can give new work without swapping (`MemAvailable` in
-/// `/proc/meminfo`). `None` where the file is missing (macOS and other Unix systems) or has no
-/// such line.
+/// `/proc/meminfo`), or `None` when the file or line is missing (including macOS and other
+/// Unix systems).
 pub(crate) fn available_memory() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {

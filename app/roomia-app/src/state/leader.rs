@@ -22,6 +22,7 @@ use roomia_term::{
 
 use roomia_core::{
     accounts::LEAD_SERVICES,
+    adapter::Config,
     leader_switch,
     leaders::{self, Grace},
     registry::RoomPaths,
@@ -88,6 +89,60 @@ pub struct StartChoice {
     pub model: Option<String>,
     /// The room's own leader (`[posture] leader`).
     pub configured: bool,
+}
+
+/// The model and effort the user picked for a Start button. `None` is the CLI's own default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LeadPick {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl LeadPick {
+    /// Whether `roomia lead` can hand `program` a model for one session. OpenCode's terminal UI
+    /// has no `--model`.
+    pub fn takes_model(program: &str) -> bool {
+        matches!(program, "claude" | "codex" | "copilot" | "agy" | "devin")
+    }
+
+    /// The same for an effort with `model`. Antigravity and Devin name it in the model id.
+    pub fn takes_effort(program: &str, model: Option<&str>) -> bool {
+        matches!(program, "claude" | "codex" | "copilot") && Config::takes_effort(program, model)
+    }
+
+    /// `args` (`roomia lead` arguments after the account) with the CLI's own flags for this
+    /// pick, first among what follows `--`. They hold for this session only: nothing is written
+    /// to the CLI's settings.
+    pub fn add_to(&self, program: &str, mut args: Vec<String>) -> Vec<String> {
+        let mut flags: Vec<String> = Vec::new();
+        let model = self.model.as_deref().filter(|_| Self::takes_model(program));
+        if let Some(model) = model {
+            flags.extend(["--model".into(), model.into()]);
+        }
+        if let Some(effort) = &self.effort
+            && Self::takes_effort(program, model)
+        {
+            match program {
+                "codex" => {
+                    flags.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")])
+                }
+                "copilot" => flags.extend(["--reasoning-effort".into(), effort.clone()]),
+                _ => flags.extend(["--effort".into(), effort.clone()]),
+            }
+        }
+        if flags.is_empty() {
+            return args;
+        }
+        let at = match args.iter().position(|arg| arg == "--") {
+            Some(separator) => separator + 1,
+            None => {
+                args.push("--".into());
+                args.len()
+            }
+        };
+        args.splice(at..at, flags);
+        args
+    }
 }
 
 pub struct Switching {
@@ -680,6 +735,41 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).trim(),
             r#""--room" "C:\a room" "lead" "claude2" "--resume" "abc 123""#
         );
+    }
+
+    #[test]
+    fn a_pick_becomes_the_flags_of_each_cli_after_the_separator() {
+        let pick = LeadPick {
+            model: Some("m".into()),
+            effort: Some("high".into()),
+        };
+        assert_eq!(
+            pick.add_to("claude", Vec::new()),
+            ["--", "--model", "m", "--effort", "high"]
+        );
+        assert_eq!(
+            pick.add_to("codex", vec!["--".into(), "hi".into()]),
+            [
+                "--",
+                "--model",
+                "m",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "hi"
+            ]
+        );
+        assert_eq!(
+            pick.add_to("copilot", Vec::new()),
+            ["--", "--model", "m", "--reasoning-effort", "high"]
+        );
+        assert_eq!(pick.add_to("devin", Vec::new()), ["--", "--model", "m"]);
+        assert!(pick.add_to("opencode", Vec::new()).is_empty());
+        assert!(LeadPick::default().add_to("claude", Vec::new()).is_empty());
+        let effort_only = LeadPick {
+            model: None,
+            ..pick
+        };
+        assert!(effort_only.add_to("copilot", Vec::new()).is_empty());
     }
 
     #[test]

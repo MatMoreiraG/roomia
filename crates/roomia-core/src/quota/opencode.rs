@@ -19,8 +19,8 @@ use crate::{
 
 const CACHE: &str = "opencode-quota.json";
 const SAMPLES: usize = 5;
-/// Provider prefixes that exist in the model list but are not an OpenCode provider with a quota:
-/// `github-copilot` models fail when launched, and `local` is the llama.cpp model on this machine.
+/// Model-list prefixes that are not quota providers: `github-copilot` fails at launch and `local`
+/// is llama.cpp.
 const UNUSABLE_PROVIDERS: &[&str] = &["github-copilot", opencode::LOCAL_PROVIDER];
 
 #[derive(Default, Deserialize, Serialize)]
@@ -62,8 +62,8 @@ fn path(config: &Config) -> PathBuf {
     )
 }
 
-/// When the free credits come back, if a limit is in force. An unreadable cache is an error, not
-/// "not limited": the call is refused until the cache can be read, like `free_allowance` reports.
+/// When free credits return while limited. An unreadable cache errors instead of reading as "not
+/// limited", so the call is refused until the cache can be read, like `free_allowance` reports.
 pub(crate) fn opencode_limited(
     config: &Config,
     now: DateTime<Utc>,
@@ -466,9 +466,8 @@ impl ProviderStatus {
         }
     }
 
-    /// This provider's quota window for the briefing and quota displays: `Free (<provider>)`,
-    /// `Limited` while the provider is not available. One window per provider row means a limit
-    /// marks only that provider, not the whole OpenCode account.
+    /// Quota window: `Free (<provider>)`, or `Limited` when unavailable. One row per provider, so a
+    /// limit marks only that provider, not the whole OpenCode account.
     pub fn window(&self, now: DateTime<Utc>) -> Window {
         let resets_at = match self.state {
             ProviderState::Until(until) if until > now => Some(until),
@@ -487,9 +486,8 @@ impl ProviderStatus {
         }
     }
 
-    /// The briefing's window: `window`, with `<tokens> today` added to the name when the provider
-    /// is available and handled tokens today. OpenCode gives no percentage, so the tokens are the
-    /// only reading there is. Quota displays keep `window`.
+    /// Briefing window: `window` plus `<tokens> today` when available and used today. OpenCode
+    /// gives no percentage, so tokens are the only reading. Quota displays keep `window`.
     pub fn briefing_window(&self, now: DateTime<Utc>) -> Window {
         let mut window = self.window(now);
         if self.availability(now).0 && self.tokens > 0 {
@@ -510,12 +508,22 @@ struct ProviderCache {
     wait_ms: Option<i64>,
     /// When a successful call last cleared a limit.
     cleared_at: Option<DateTime<Utc>>,
+    /// The provider's own words for a mark with no return time, shown in the refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     samples: Vec<CapacitySample>,
     handled: Option<Handled>,
-    /// Models that are busy (a shared upstream pool or an overloaded model), with when each one is
-    /// tried again. Only that model is blocked, not the provider.
+    /// Busy models (shared upstream pool or overloaded) with their retry time; only the model is
+    /// blocked, not the provider.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     busy: std::collections::BTreeMap<String, DateTime<Utc>>,
+}
+
+impl ProviderCache {
+    /// Whether no clearing and no limit is recorded after `now`.
+    fn settled_by(&self, now: DateTime<Utc>) -> bool {
+        self.cleared_at.is_none_or(|at| at <= now) && self.limited_at.is_none_or(|at| at <= now)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -530,8 +538,8 @@ struct Handled {
     tokens: u64,
 }
 
-/// The provider of an OpenCode model id, or `None` for Zen (`opencode/...` or no prefix) and for
-/// a prefix that is not a plain id.
+/// Provider part of an OpenCode model id; `None` for Zen (`opencode/...` or no prefix) and a
+/// non-plain prefix.
 pub fn model_provider(model: &str) -> Option<&str> {
     let (provider, _) = model.split_once('/')?;
     (!provider.is_empty()
@@ -576,10 +584,12 @@ impl ProviderStatus {
     }
 
     pub(crate) fn limit_return_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        // No credit has no reset: the provider stays out until a call succeeds.
         if out_of_balance(text) {
-            return next_day(now.with_timezone(&Local));
+            return None;
         }
         return_time(text, now.with_timezone(&Local))
+            .or_else(|| daily_cap(text).then(|| next_day(now)).flatten())
     }
 
     pub(crate) fn for_model(
@@ -601,8 +611,8 @@ impl ProviderStatus {
         })
     }
 
-    /// Whether a limit-like error is a busy model, not the account's own limit: a shared upstream
-    /// pool or an overloaded model.
+    /// Whether a limit-like error is a busy model (shared upstream pool or overloaded), not the
+    /// account's own limit.
     pub(crate) fn model_busy(text: &str) -> bool {
         let lower = text.to_lowercase();
         limit_like(text)
@@ -660,9 +670,79 @@ impl ProviderStatus {
     }
 }
 
-/// A provider account with no credit left. It counts as a limit until the next day.
+/// A provider account with no credit left. It has no reset time; see [`record_provider_out`].
 pub(crate) fn out_of_balance(text: &str) -> bool {
-    text.to_lowercase().contains("insufficient balance")
+    let lower = text.to_lowercase();
+    [
+        "insufficient balance",
+        "insufficient credits",
+        "requires more credits",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// A cap that counts per day.
+fn daily_cap(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "daily cap",
+        "daily limit",
+        "daily quota",
+        "daily free",
+        "used today",
+        "per day",
+        "per-day",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// The longest provider reason a refusal shows, in characters.
+const REASON_CHARS: usize = 120;
+
+/// One-line refusal message without links. Untrusted input: control characters are dropped and a
+/// long message is cut at a word.
+pub(crate) fn refusal_reason(message: &str) -> Option<String> {
+    let mut reason = String::new();
+    let mut length = 0;
+    let words = message
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty() && !is_link(word));
+    for word in words {
+        let separator = usize::from(length > 0);
+        let chars = word.chars().count();
+        if length + separator + chars > REASON_CHARS {
+            // Room for the ellipsis.
+            if length == 0 {
+                reason.extend(word.chars().take(REASON_CHARS - 1));
+            } else if length == REASON_CHARS {
+                reason.pop();
+            }
+            reason.push('…');
+            break;
+        }
+        if separator == 1 {
+            reason.push(' ');
+        }
+        reason.push_str(word);
+        length += separator + chars;
+    }
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// A URL, or a host name followed by a path.
+fn is_link(word: &str) -> bool {
+    let lower = word.to_lowercase();
+    lower.contains("://")
+        || lower.contains("www.")
+        || lower.split_once('/').is_some_and(|(host, _)| {
+            host.rsplit_once('.').is_some_and(|(name, domain)| {
+                !name.is_empty()
+                    && domain.len() > 1
+                    && domain.chars().all(|c| c.is_ascii_alphabetic())
+            })
+        })
 }
 
 /// The next midnight in `now`'s time zone.
@@ -699,8 +779,8 @@ pub(crate) fn limit_like(text: &str) -> bool {
         .any(|phrase| lower.contains(phrase))
 }
 
-/// Marks `model`'s provider unavailable until the time the error names (or for an hour), and
-/// returns when the mark in force ends: a repeat makes it later than `stated`. `None` for Zen.
+/// Marks `model`'s provider unavailable until the error's time (or an hour) and returns when the
+/// mark ends; a repeat makes it later than `stated`. `None` for Zen.
 pub(crate) fn record_provider_limit(
     config: &Config,
     model: &str,
@@ -715,10 +795,82 @@ pub(crate) fn record_provider_limit(
     record_mark(&provider_path(&folder, provider), now, stated)
 }
 
-/// Records how a call on `model` ended for its provider: a limit-like failure (already marked by
-/// [`record_provider_limit`]) takes a capacity sample, a success clears the mark. Zen models
-/// and other failures change nothing. A limit that says nothing about the daily capacity (no
-/// balance left) takes no capacity sample.
+/// Marks `model`'s provider out with no return time until a call succeeds or the user clears
+/// `opencode-provider-NAME.json`. `None` for Zen.
+pub(crate) fn record_provider_out(
+    config: &Config,
+    model: &str,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    let Some(provider) = model_provider(model) else {
+        return Ok(None);
+    };
+    let folder = cache_folder(config);
+    std::fs::create_dir_all(&folder)?;
+    record_out(&provider_path(&folder, provider), reason, now)
+}
+
+fn record_out(
+    path: &Path,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    edit_json(path, |cache: &mut ProviderCache| {
+        if cache.settled_by(now) {
+            cache.limited_at = Some(now);
+            cache.until = None;
+            cache.wait_ms = None;
+            cache.reason = reason.map(str::to_owned);
+        }
+        Ok(None)
+    })
+}
+
+/// The reason the provider of `model` gave when it was marked out, if it is still out.
+pub(crate) fn provider_out_reason(config: &Config, model: &str) -> Option<String> {
+    let provider = model_provider(model)?;
+    out_reason(&provider_path(&cache_folder(config), provider))
+}
+
+fn out_reason(path: &Path) -> Option<String> {
+    let cache = read_provider(path);
+    cache.until.is_none().then_some(cache.reason).flatten()
+}
+
+/// The command that clears a provider that was marked out.
+pub(crate) fn clear_command(provider: &str) -> String {
+    format!("roomia quota --clear-provider {provider}")
+}
+
+/// Clears `provider`'s limit mark, as a call that succeeded would. Returns whether it was
+/// limited. A name that is not a plain provider id changes nothing.
+pub fn clear_provider(config: &Config, provider: &str, now: DateTime<Utc>) -> Result<bool> {
+    let probe = format!("{provider}/x");
+    let Some(provider) = model_provider(&probe) else {
+        return Ok(false);
+    };
+    clear_at(&provider_path(&cache_folder(config), provider), now)
+}
+
+fn clear_at(path: &Path, now: DateTime<Utc>) -> Result<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    edit_json(path, |cache: &mut ProviderCache| {
+        let was = cache.limited_at.is_some();
+        cache.limited_at = None;
+        cache.until = None;
+        cache.wait_ms = None;
+        cache.reason = None;
+        cache.cleared_at = Some(now);
+        Ok(was)
+    })
+}
+
+/// Records how a call on `model` ended: a limit-like failure (already marked by
+/// [`record_provider_limit`]) takes a capacity sample unless `no_balance`; a success clears the
+/// mark. Zen models and other failures change nothing.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_provider_outcome(
     config: &Config,
@@ -782,9 +934,7 @@ fn record_mark(
     stated: Option<DateTime<Utc>>,
 ) -> Result<Option<DateTime<Utc>>> {
     edit_json(path, |cache: &mut ProviderCache| {
-        if cache.cleared_at.is_none_or(|at| at <= now)
-            && cache.limited_at.is_none_or(|at| at <= now)
-        {
+        if cache.settled_by(now) {
             mark_provider(cache, now, stated.unwrap_or(now + PROVIDER_DEFAULT_WAIT));
         }
         Ok(cache.until)
@@ -803,9 +953,8 @@ fn record_sample(path: &Path, now: DateTime<Utc>, tokens: Option<u64>) -> Result
     })
 }
 
-/// Marks the provider limited at `now`. `stated` is when the error says it comes back (or the
-/// default), and the mark never ends before it. The provider's real reset can be later than that
-/// guess, so a limit soon after the last mark expired doubles the wait, up to the next daily reset.
+/// Marks the provider limited at `now` until at least `stated`. A limit soon after the last mark
+/// expired doubles the wait, capped at the next daily reset.
 fn mark_provider(cache: &mut ProviderCache, now: DateTime<Utc>, stated: DateTime<Utc>) {
     let mut until = stated;
     let mut wait = stated - now;
@@ -841,12 +990,11 @@ fn record_provider_success(
     tokens: u64,
 ) -> Result<bool> {
     edit_json(path, |cache: &mut ProviderCache| {
-        if cache.cleared_at.is_none_or(|at| at <= now)
-            && cache.limited_at.is_none_or(|at| at <= now)
-        {
+        if cache.settled_by(now) {
             cache.limited_at = None;
             cache.until = None;
             cache.wait_ms = None;
+            cache.reason = None;
             cache.cleared_at = Some(now);
         }
         cache.busy.remove(model);
@@ -864,9 +1012,9 @@ fn record_provider_success(
     })
 }
 
-/// When a limit error says the provider comes back: `try again in 2m30s`, `in 45 seconds`,
-/// `retry-after: N` (seconds), an ISO time, or `resets at HH:MM` (in `now`'s time zone, the next
-/// such time). `None` when the text names no time, or names one in the past.
+/// Return time named by a limit error: `try again in 2m30s`, `in 45 seconds`, `retry-after: N`
+/// (seconds), an ISO time, `at HH:MM UTC` or `resets at HH:MM` in `now`'s zone (next such time).
+/// `None` when no future time is named.
 pub fn return_time<Tz: chrono::TimeZone>(text: &str, now: DateTime<Tz>) -> Option<DateTime<Utc>> {
     let lower = text.to_lowercase();
     let now_utc = now.to_utc();
@@ -890,6 +1038,27 @@ pub fn return_time<Tz: chrono::TimeZone>(text: &str, now: DateTime<Tz>) -> Optio
         if let Ok(time) = DateTime::parse_from_rfc3339(word) {
             let time = time.to_utc();
             return (time > now_utc).then_some(time);
+        }
+    }
+    // at HH:MM UTC
+    for (at, _) in lower.match_indices("at ") {
+        if lower[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let rest = lower[at + 3..].trim_start();
+        let zone = rest
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == ':')
+            .trim_start();
+        if zone
+            .strip_prefix("utc")
+            .is_some_and(|after| !after.starts_with(char::is_alphanumeric))
+            && let Some(time) = clock_time(rest, &now_utc)
+        {
+            return Some(time);
         }
     }
     // resets at HH:MM
@@ -937,8 +1106,8 @@ fn clock_time<Tz: chrono::TimeZone>(text: &str, now: &DateTime<Tz>) -> Option<Da
     Some(candidate.to_utc())
 }
 
-/// A duration such as `2m30s`, `1h 5m`, `45 seconds` or `1.5s`. With `bare_seconds`, a lone
-/// number counts as seconds (`retry-after: 30`).
+/// Duration such as `2m30s`, `1h 5m`, `45 seconds` or `1.5s`; `bare_seconds` accepts a lone
+/// number as seconds (`retry-after: 30`).
 fn parse_duration(text: &str, bare_seconds: bool) -> Option<chrono::TimeDelta> {
     let mut rest = text;
     let mut total_ms: f64 = 0.0;
@@ -1232,18 +1401,15 @@ mod tests {
             return_time("resets at 09:00", now),
             Some(at("2026-12-13T09:00:00Z"))
         );
-    }
-
-    #[test]
-    fn return_time_is_none_without_a_time() {
-        let now = at("2026-12-12T10:00:00Z");
-        assert_eq!(return_time("", now), None);
-        assert_eq!(
-            return_time("rate limit reached, try again later", now),
-            None
-        );
-        assert_eq!(return_time("resets at noon in a while", now), None);
-        assert_eq!(return_time("ended 2026-12-11T09:00:00Z", now), None);
+        // Without a time to come there is none.
+        for text in [
+            "",
+            "rate limit reached, try again later",
+            "resets at noon in a while",
+            "ended 2026-12-11T09:00:00Z",
+        ] {
+            assert_eq!(return_time(text, now), None, "{text:?}");
+        }
     }
 
     #[test]
@@ -1337,17 +1503,20 @@ mod tests {
             filter_usable_providers(model_prefixes(&models)),
             ["cloudflare-workers-ai", "groq"]
         );
+        // The local provider is not a quota provider.
+        let models = ["local/local", "groq/llama", "github-copilot/gpt"].map(str::to_owned);
+        assert_eq!(filter_usable_providers(model_prefixes(&models)), ["groq"]);
     }
 
     #[test]
-    fn plain_catalog_classifies_providers_by_their_free_models() -> Result<()> {
+    fn catalogs_classify_providers_by_their_free_or_zero_cost_models() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let config = Config {
             home: dir.path().to_owned(),
             ..Config::default()
         };
-        let mut catalog = opencode::Models::default();
-        catalog.models = [
+        let mut plain = opencode::Models::default();
+        plain.models = [
             "openrouter/vendor/model",
             "openrouter/vendor/model:free",
             "kenari/paid",
@@ -1362,18 +1531,45 @@ mod tests {
         ]
         .map(str::to_owned)
         .to_vec();
+        // A catalog with costs goes by the zero-cost models.
+        let mut priced = opencode::Models::default();
+        priced.has_catalog_costs = true;
+        priced.models = [
+            "cheapllm/a",
+            "cheapllm/b",
+            "inferall/nvidia/nemotron",
+            "mixed/free",
+            "mixed/priced",
+            "priced/a",
+            "unpriced/a",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        priced.zero_cost = [
+            "cheapllm/a",
+            "cheapllm/b",
+            "inferall/nvidia/nemotron",
+            "mixed/free",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let overrides = ProviderOverrides::default();
         let now = at("2026-12-12T10:00:00Z");
-        for (name, class) in [
-            ("openrouter", ProviderClass::FreeTier),
-            ("kenari", ProviderClass::FreeTier),
-            ("tokenharbor", ProviderClass::FreeTier),
-            ("all-free", ProviderClass::Free),
-            ("cloudflare-workers-ai", ProviderClass::FreeTier),
-            ("groq", ProviderClass::FreeTier),
-            ("paid", ProviderClass::Paid),
+        for (catalog, name, class) in [
+            (&plain, "openrouter", ProviderClass::FreeTier),
+            (&plain, "kenari", ProviderClass::FreeTier),
+            (&plain, "tokenharbor", ProviderClass::FreeTier),
+            (&plain, "all-free", ProviderClass::Free),
+            (&plain, "cloudflare-workers-ai", ProviderClass::FreeTier),
+            (&plain, "groq", ProviderClass::FreeTier),
+            (&plain, "paid", ProviderClass::Paid),
+            (&priced, "cheapllm", ProviderClass::Free),
+            (&priced, "inferall", ProviderClass::Free),
+            (&priced, "mixed", ProviderClass::FreeTier),
+            (&priced, "priced", ProviderClass::Paid),
+            (&priced, "unpriced", ProviderClass::Paid),
         ] {
-            let status = provider_status(&config, &catalog, &overrides, name.to_owned(), now);
+            let status = provider_status(&config, catalog, &overrides, name.to_owned(), now);
             assert_eq!(status.class, class, "{name}");
         }
         Ok(())
@@ -1450,73 +1646,81 @@ mod tests {
     }
 
     #[test]
-    fn local_provider_is_not_a_quota_provider() {
-        let models = ["local/local", "groq/llama", "github-copilot/gpt"].map(str::to_owned);
-        assert_eq!(filter_usable_providers(model_prefixes(&models)), ["groq"]);
-    }
-
-    #[test]
-    fn catalog_costs_classify_providers_by_their_zero_cost_models() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let config = Config {
-            home: dir.path().to_owned(),
-            ..Config::default()
-        };
-        let mut catalog = opencode::Models::default();
-        catalog.has_catalog_costs = true;
-        catalog.models = [
-            "cheapllm/a",
-            "cheapllm/b",
-            "inferall/nvidia/nemotron",
-            "mixed/free",
-            "mixed/priced",
-            "priced/a",
-            "unpriced/a",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        catalog.zero_cost = [
-            "cheapllm/a",
-            "cheapllm/b",
-            "inferall/nvidia/nemotron",
-            "mixed/free",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        let overrides = ProviderOverrides::default();
-        let now = at("2026-12-12T10:00:00Z");
-        for (name, class) in [
-            ("cheapllm", ProviderClass::Free),
-            ("inferall", ProviderClass::Free),
-            ("mixed", ProviderClass::FreeTier),
-            ("priced", ProviderClass::Paid),
-            ("unpriced", ProviderClass::Paid),
-        ] {
-            let status = provider_status(&config, &catalog, &overrides, name.to_owned(), now);
-            assert_eq!(status.class, class, "{name}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_balance_error_makes_the_provider_unavailable_until_the_next_day() -> Result<()> {
+    fn a_balance_error_keeps_the_provider_out_until_a_call_succeeds() -> Result<()> {
         let now = at("2026-12-13T10:00:00Z");
         let error = r#"{"message":"Insufficient balance"}"#;
         assert!(ProviderStatus::limit_error(error));
-        let until = ProviderStatus::limit_return_time(error, now).unwrap();
-        let local = until.with_timezone(&Local);
-        assert_eq!(local.time(), chrono::NaiveTime::MIN);
-        assert_eq!(local.date_naive(), day(now) + chrono::Days::new(1));
+        assert_eq!(ProviderStatus::limit_return_time(error, now), None);
 
         let dir = tempfile::tempdir()?;
         let path = provider_path(dir.path(), "kenari");
-        record_limit_sample(&path, now, Some(until), None)?;
+        assert_eq!(record_out(&path, Some("no credit"), now)?, None);
+        let later = now + TimeDelta::days(30);
+        assert_eq!(
+            provider_state(&read_provider(&path), later),
+            ProviderState::Unavailable
+        );
+        assert_eq!(out_reason(&path).as_deref(), Some("no credit"));
+        // The user clears it after buying credits.
+        assert!(clear_at(&path, now + TimeDelta::hours(1))?);
+        assert_eq!(out_reason(&path), None);
+        assert_eq!(
+            provider_state(&read_provider(&path), later),
+            ProviderState::Available
+        );
+        assert!(!clear_at(&path, later)?);
+        record_out(&path, None, now + TimeDelta::days(2))?;
+        record_provider_success(&path, later, "kenari/m", 5)?;
         let cache = read_provider(&path);
-        assert_eq!(provider_state(&cache, now), ProviderState::Until(until));
-        assert_eq!(provider_state(&cache, until), ProviderState::Available);
+        assert_eq!(provider_state(&cache, later), ProviderState::Available);
         // No balance says nothing about the daily capacity.
         assert!(cache.samples.is_empty());
         Ok(())
+    }
+
+    const NO_CREDITS: &str = "This request requires more credits, or fewer max_tokens. You requested up to 256000 tokens, but can only afford 35609. To increase, visit https://openrouter.ai/settings/credits and add more credits";
+    const DAILY_CALLS: &str = "25/25 free calls used today. Cap is per account, not per model (model=\"nvidia/nemotron-3-ultra-550b-a55b\"). 25 more at 00:00 UTC, or $5 raises it to 50/day.";
+
+    #[test]
+    fn a_refusal_limits_until_the_time_its_message_gives() {
+        let now = at("2026-12-28T10:00:00Z");
+        let midnight = at("2026-12-29T00:00:00Z");
+        let until = |text: &str| ProviderStatus::limit_return_time(text, now);
+        assert_eq!(until(DAILY_CALLS), Some(midnight));
+        assert_eq!(
+            until("25 more at 14:30 UTC"),
+            Some(at("2026-12-28T14:30:00Z"))
+        );
+        assert_eq!(
+            until("resets at 09:00 UTC."),
+            Some(at("2026-12-29T09:00:00Z"))
+        );
+        assert_eq!(until("Daily limit reached"), Some(midnight));
+        assert_eq!(until("Payment required"), None);
+        assert_eq!(until("at 99:99 UTC, at UTC, at é"), None);
+        assert!(out_of_balance(NO_CREDITS));
+        assert!(!out_of_balance(DAILY_CALLS));
+        assert_eq!(until(NO_CREDITS), None, "no credits: no reset at all");
+    }
+
+    #[test]
+    fn a_refusal_reason_is_short_and_has_no_links() {
+        assert_eq!(
+            refusal_reason(NO_CREDITS).unwrap(),
+            "This request requires more credits, or fewer max_tokens. You requested up to 256000 tokens, but can only afford 35609.…"
+        );
+        let daily = refusal_reason(DAILY_CALLS).unwrap();
+        assert!(daily.starts_with("25/25 free calls used today."), "{daily}");
+        assert!(daily.chars().count() <= REASON_CHARS, "{daily}");
+        assert_eq!(
+            refusal_reason("see\u{1b}\nopenrouter.ai/credits (https://x.test) now").unwrap(),
+            "see now"
+        );
+        let long = refusal_reason(&"é".repeat(500)).unwrap();
+        assert_eq!(long.chars().count(), REASON_CHARS);
+        let full = format!("{} more", "a".repeat(REASON_CHARS));
+        assert_eq!(refusal_reason(&full).unwrap().chars().count(), REASON_CHARS);
+        assert_eq!(refusal_reason(" https://x.test "), None);
     }
 
     #[test]

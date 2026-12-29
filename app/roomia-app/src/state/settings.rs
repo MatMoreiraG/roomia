@@ -3,13 +3,16 @@
 //! remembered for `startup.room = "last"`.
 
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
 use roomia_core::settings::{Settings, SettingsFile};
 
+use super::leader::LeadPick;
 use crate::watch::FileWatch;
 
 /// `settings.json` and its watcher. Polled from a background task.
@@ -93,14 +96,55 @@ pub fn startup_room(flag: Option<PathBuf>, settings: &Settings) -> Option<PathBu
     })
 }
 
-/// The app's own state file, `$XDG_STATE_HOME/roomia/app-last-room` (default
-/// `~/.local/state/roomia`). Legacy files hold a path, and enrolled rooms also save their ID.
-fn last_room_file() -> Option<PathBuf> {
+/// A file of the app's own state, `$XDG_STATE_HOME/roomia/NAME` (default
+/// `~/.local/state/roomia`).
+fn state_file(name: &str) -> Option<PathBuf> {
     env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .map(|state| state.join("roomia").join("app-last-room"))
+        .map(|state| state.join("roomia").join(name))
+}
+
+/// Legacy files hold a path, and enrolled rooms also save their ID.
+fn last_room_file() -> Option<PathBuf> {
+    state_file("app-last-room")
+}
+
+/// The last model and effort picked for each Start button: by room folder, then account.
+pub type LeadPicks = BTreeMap<PathBuf, BTreeMap<String, LeadPick>>;
+
+const LEAD_PICKS_FILE: &str = "app-lead-picks.json";
+
+/// Empty when nothing was saved or the file cannot be read.
+pub fn lead_picks() -> LeadPicks {
+    state_file(LEAD_PICKS_FILE)
+        .map(|file| read_lead_picks(&file))
+        .unwrap_or_default()
+}
+
+fn read_lead_picks(file: &Path) -> LeadPicks {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Saves one pick, keeping the others. Blocking; run off the UI thread.
+pub fn remember_lead_pick(room: &Path, account: &str, pick: &LeadPick) -> Result<(), String> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|error| error.into_inner());
+    let file = state_file(LEAD_PICKS_FILE).ok_or("HOME or XDG_STATE_HOME is required")?;
+    let mut picks = read_lead_picks(&file);
+    picks
+        .entry(room.to_owned())
+        .or_default()
+        .insert(account.to_owned(), pick.clone());
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let text = serde_json::to_string(&picks).map_err(|error| error.to_string())?;
+    roomia_core::room::atomic_write(&file, text.as_bytes()).map_err(|error| format!("{error:#}"))
 }
 
 fn last_room() -> Option<PathBuf> {

@@ -15,13 +15,18 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 - `call` is the orchestrator. It loads a `CallContext` once (room policy, roles policy,
   jobs, the task's request to run tests when `[check]` is on, whether the runner is `detached`),
   then runs the steps below.
+- `menu_step` decides whether the call gets the menu of models (`menu.rs`), picks from one, or
+  runs. Only a call with `Options::leader` set can get a menu: the MCP `call_agent` of a leader
+  and `roomia call` outside a job set it. Plan dispatch, the backlog worker, the garden,
+  automatic review and called agents that delegate leave it `None`. `run_call` is the rest of
+  the call, once the model is settled.
 - `choose_agents` picks the candidates: the session of a continued job (`Continue::Job`),
   the ranked list from `route_task` for `auto`, or the single named instance.
 - `plan_attempts` builds one `Attempt` per qualifying agent — a resolved adapter `Config`
   plus account bookkeeping — applying model defaults (`choose_model_row`, `config`), call
-  presets (`apply_preset`), `call_defaults` permissions (`check_model_permissions`), role
-  authorization (`authorize_attempt`), quota checks and the three approval flows
-  (`approve_at_ask`, `approve_role`, `approve_call_default`).
+  presets (`apply_preset`), the marks of the named model and effort
+  (`check_model_permissions`), role authorization (`authorize_attempt`), quota checks and the
+  three approval flows (`approve_at_ask`, `approve_role`, `approve_caps`).
 - `run_preflight` adds contract, login, quota-reading and checkout checks and refuses an
   explicit call before any job record exists.
 - `start_job` builds a `Submission` (plan link, warnings, paths, unread lock, shell
@@ -36,12 +41,13 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 ## Order of events in `call`
 
 1. Load settings, normalize the name, build `CallContext`; clean `expected_shell` /
-   `shell_free`.
+   `shell_free`. Then `menu_step`: a leader's call that names no model returns here with the
+   menu, before any job, chair or approval card.
 2. `choose_agents`, then `check_card_reads` (a leader must recently have read each called
    agent's card), then `resolve_from_saved`.
 3. `plan_attempts`: per attempt — model/effort resolution and permission, role
    authorization and locks, the primary's quota cap check, quota-ask approval,
-   role-above-ceiling approval, `call_defaults` Ask approval, warnings.
+   role-above-ceiling approval, time limit approval, warnings.
 4. `run_preflight`, then `collect_notices` (warnings, the background decision).
 5. If `dry_run`, return the `DryRun` report; otherwise `start_job` → `submit` +
    `wait_submitted` or `run_sync_with` → `execute`.
@@ -58,7 +64,8 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 - `CallContext` — the shared loaded state; `strict` (MCP or detached runner) tightens the
   quota check.
 - `DryRun`, `ShellNote` — the preview path and the expected-shell downgrade record.
-- Approval helpers `approve_at_ask`, `approve_role`, `approve_call_default` file a
+- `written_reason` is the one reason for model and effort: `model_reason`. With it a value marked ask starts at once, and the job keeps it.
+- Approval helpers `approve_at_ask`, `approve_role`, `approve_caps` file a
   `call_approval` request and wait up to `call_approval::WAIT`. A standing
   `approvals.accounts` policy decides first. From the leader's MCP connection,
   `Options::approval_prompt` also asks inline. No answer refuses.
@@ -76,9 +83,10 @@ worker via `worker_call`); merge-queue helpers (`retry_merge`, `salvage`,
 - `from_saved` with `worktree: false` or no saved work — refused before any card, job or
   spend; there is no silent fallback to a clean checkout.
 - A bad `worker` name, or `worker` on an agent that has no worker folders. `plan_attempts` asks
-  `worker_folders::for_call` for the login and folder of each attempt, see
+  `worker_folders::for_call` for the login, folder and instructions of each attempt, see
   [worker-folders](worker-folders.md).
-- A model or effort `call_defaults` refuses, or an Ask override with no `model_reason`.
+- A named model or effort marked blocked, or one marked ask with no `model_reason`.
+  The second refusal lists the account's direct models.
 - A locked role (`refuse_locked_role`, e.g. one its adapter contract forbids) — refused up
   front; a locked role never generates an approval request.
 - A model the account's plan cannot use (`refuse_model_above_plan`) — refused before a

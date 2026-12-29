@@ -72,7 +72,7 @@ impl FrameStats {
 
     /// Mean frame time over the last second; `None` with no frame in it. Not drawn yet: kept for
     /// the `ROOMIA_FRAME_STATS` log (H0/H4b), which reuses this type.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn avg_ms(&self, now: f64) -> Option<f32> {
         let (sum, count) = self
             .window(now)

@@ -1,15 +1,14 @@
-//! Sign in: the screen where the user logs in to the AI provider CLIs. It opens by itself once
-//! per app start on a first run or when no account is signed in, and from the Accounts buttons
-//! later. A provider's login runs in an embedded terminal, so the user can copy its URL; the app
-//! only polls the login's exit-code state (`state::login`) and never reads the terminal's text.
+//! Sign in: logs in to the AI provider CLIs. It opens once per app start on first run or with no
+//! account signed in, and from Accounts later. A provider's login runs in an embedded terminal
+//! (to copy its URL); the app only polls its exit-code state (`state::login`), never its text.
 
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, Entity, Focusable, FontWeight, KeyDownEvent, MouseButton, ParentElement,
-    SharedString, Styled, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, Focusable, KeyDownEvent, MouseButton, ParentElement, SharedString,
+    Styled, Subscription, Task, Window, div, prelude::*, px,
 };
-use roomia_core::instances::{Agent, LoginCheck};
+use roomia_core::instances::{Agent, LoginCheck, LoginState};
 use roomia_term::{
     Exit, Session, SpawnOptions,
     element::{TerminalEvent, TerminalView},
@@ -19,10 +18,10 @@ use roomia_term::{
 use super::{
     RoomiaApp,
     terminal::{exit_text, terminal_config},
-    widgets::{button, hsla},
+    widgets::{button, hsla, modal_backdrop, modal_card, modal_title},
 };
 use crate::state::{
-    login::{self, Flow, LoginLaunch, Phase, Provider, Scope, Target},
+    login::{self, Flow, LoginLaunch, Phase, Provider, Scope, Target, WorkerLogin},
     settings::ms,
 };
 
@@ -82,12 +81,57 @@ mod text {
     pub fn done() -> &'static str {
         t("login.done", "Done")
     }
+    pub fn worker_title() -> &'static str {
+        t("login.worker_title", "Worker logins")
+    }
+    pub fn worker_intro() -> &'static str {
+        t(
+            "login.worker_intro",
+            "A worker login is for the agents your rooms call. Signed in, they run with the \
+             permissions and settings of the worker folder, not your own.",
+        )
+    }
+    pub fn worker_state(state: super::LoginState) -> &'static str {
+        match state {
+            super::LoginState::LoggedIn => t("login.worker_signed_in", "Signed in"),
+            super::LoginState::LoggedOut => t("login.worker_signed_out", "Not signed in"),
+            super::LoginState::Unknown => t("login.worker_unknown", "Cannot tell"),
+        }
+    }
+    pub fn worker_sign_in() -> &'static str {
+        t("login.worker_sign_in", "Sign in")
+    }
+    pub fn worker_unreadable(error: &str) -> String {
+        t(
+            "login.worker_unreadable",
+            "Cannot read the worker logins: {error}",
+        )
+        .replace("{error}", error)
+    }
+    pub fn worker_signed_in_note(account: &str) -> String {
+        t(
+            "login.worker_signed_in_note",
+            "The worker login of {account} is signed in.",
+        )
+        .replace("{account}", account)
+    }
+    pub fn worker_waiting_note(account: &str) -> String {
+        t(
+            "login.worker_waiting_note",
+            "Finish the worker login of {account} in the terminal below. Called agents will use \
+             it, with the worker folder's permissions and settings, not your own. If no browser \
+             opens, copy the URL it prints into one.",
+        )
+        .replace("{account}", account)
+    }
 }
 
 /// The open screen.
 pub(super) struct LoginScreen {
     /// The providers as last read; `None` until the first read is in.
     providers: Option<Vec<Provider>>,
+    /// The worker logins as last read; `None` until the first read is in.
+    workers: Option<Result<Vec<WorkerLogin>, String>>,
     /// Counts reads, so an older read never replaces a newer one.
     read_id: u64,
     read: Option<Task<()>>,
@@ -96,14 +140,14 @@ pub(super) struct LoginScreen {
     /// Why the last login could not start.
     error: Option<String>,
     focus: gpui::FocusHandle,
-    /// Take the keys on the next frame (opened from the Settings window, which has no handle
-    /// on this one).
+    /// Take the keys next frame (opened from Settings, which has no handle on this one).
     focus_pending: bool,
 }
 
 /// A login running in the embedded terminal.
 struct Waiting {
     agent: Agent,
+    target: Target,
     display: String,
     view: Entity<TerminalView>,
     /// The shell on the PTY, the session leader of the login program.
@@ -143,6 +187,7 @@ impl RoomiaApp {
         self.dropdown.close();
         let screen = self.login.get_or_insert_with(|| LoginScreen {
             providers: None,
+            workers: None,
             read_id: 0,
             read: None,
             waiting: None,
@@ -178,15 +223,19 @@ impl RoomiaApp {
         screen.read_id += 1;
         let id = screen.read_id;
         screen.read = Some(cx.spawn(async move |this, cx| {
-            let states = cx
+            let (states, workers) = cx
                 .background_executor()
-                .spawn(async move { Scope::new(room.as_deref()).states(check) })
+                .spawn(async move {
+                    let scope = Scope::new(room.as_deref());
+                    (scope.states(check), scope.workers(check))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(screen) = &mut this.login
                     && screen.read_id == id
                 {
                     screen.providers = Some(login::providers(&states));
+                    screen.workers = Some(workers);
                     screen.read = None;
                     cx.notify();
                 }
@@ -287,6 +336,28 @@ impl RoomiaApp {
         .detach();
     }
 
+    /// A click on a worker login: run `roomia worker login` in the embedded terminal.
+    fn start_worker_login(
+        &mut self,
+        agent: Agent,
+        account: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let launch = match &self.roomia {
+            Ok(roomia) => login::worker_launch(agent, account, roomia),
+            Err(error) => {
+                if let Some(screen) = &mut self.login {
+                    screen.error = Some(error.clone());
+                }
+                cx.notify();
+                return;
+            }
+        };
+        self.end_login_terminal(cx);
+        self.spawn_login(launch, roomia_platform::dirs::home(), window, cx);
+    }
+
     fn spawn_login(
         &mut self,
         launch: LoginLaunch,
@@ -343,6 +414,7 @@ impl RoomiaApp {
             screen.error = None;
             screen.waiting = Some(Waiting {
                 agent: launch.agent,
+                target: launch.target,
                 display: launch.display,
                 view,
                 pid,
@@ -421,26 +493,10 @@ impl RoomiaApp {
             Some(waiting) => self.login_waiting(waiting, cx),
             None => self.login_list(screen, cx),
         };
-        let card = div()
-            .w(px(s.sidebar_width * 2.6))
+        let card = modal_card(theme, s.sidebar_width * 2.6)
             .max_w_full()
             .max_h_full()
-            .p(px(s.pad + s.small))
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
+            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(body)
             .when_some(screen.error.clone(), |el, error| {
@@ -452,15 +508,8 @@ impl RoomiaApp {
                 )
             });
         Some(
-            div()
-                .id("login-screen")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
+            modal_backdrop(theme, "login-screen")
                 .p(px(s.pad))
-                .bg(hsla(c.shadow))
                 .track_focus(&screen.focus)
                 .on_key_down(
                     cx.listener(|this, event: &KeyDownEvent, _, cx| this.login_key(event, cx)),
@@ -473,12 +522,7 @@ impl RoomiaApp {
     }
 
     fn login_title(&self, text: impl Into<SharedString>) -> gpui::Div {
-        let theme = &self.theme;
-        div()
-            .text_size(px(theme.sizes.text_title))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(hsla(theme.colors.text))
-            .child(text.into())
+        modal_title(&self.theme, text.into())
     }
 
     fn login_list(&self, screen: &LoginScreen, cx: &mut Context<Self>) -> AnyElement {
@@ -546,7 +590,13 @@ impl RoomiaApp {
                 })
         });
         let can_continue = login::can_continue(&providers);
-        div()
+        // Everything above the buttons scrolls as one list, so a small window still reaches
+        // every provider and worker login.
+        let content = div()
+            .id("login-list-content")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(s.pad_small))
@@ -558,8 +608,6 @@ impl RoomiaApp {
                     .flex()
                     .flex_col()
                     .gap(px(s.small))
-                    .max_h(px(s.sidebar_width * 1.6))
-                    .overflow_y_scroll()
                     .children(rows),
             )
             .child(
@@ -576,6 +624,24 @@ impl RoomiaApp {
                         .child(login::NO_AGENT_NOTE),
                 )
             })
+            .child(
+                div()
+                    .pt(px(s.small))
+                    .text_color(hsla(c.text))
+                    .child(text::worker_title()),
+            )
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .child(text::worker_intro()),
+            )
+            .child(self.worker_logins(screen, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .min_h_0()
+            .child(content)
             .child(
                 div()
                     .pt(px(s.small))
@@ -612,6 +678,91 @@ impl RoomiaApp {
             .into_any_element()
     }
 
+    fn worker_logins(&self, screen: &LoginScreen, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let workers = match &screen.workers {
+            Some(Ok(workers)) => workers,
+            Some(Err(error)) => {
+                return div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.bad))
+                    .child(text::worker_unreadable(error))
+                    .into_any_element();
+            }
+            None => {
+                return div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(text::checking())
+                    .into_any_element();
+            }
+        };
+        let rows = workers.iter().map(|worker| {
+            let agent = worker.agent;
+            let account = worker.account.clone();
+            let color = match worker.state {
+                LoginState::LoggedIn => c.good,
+                LoginState::LoggedOut => c.warn,
+                LoginState::Unknown => c.faint,
+            };
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(s.pad_small))
+                .px(px(s.pad_small))
+                .py(px(s.small))
+                .rounded(px(theme.radii.button))
+                .border_1()
+                .border_color(hsla(c.line_soft))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .font(self.fonts.mono.clone())
+                                .text_color(hsla(c.text))
+                                .child(format!("{} ({})", worker.shown, agent.name())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(color))
+                                .child(text::worker_state(worker.state)),
+                        ),
+                )
+                .when(worker.offers_login(), |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("worker-login-{account}")))
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.accent))
+                            .child(text::worker_sign_in())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_worker_login(agent, &account, window, cx)
+                            })),
+                    )
+                })
+        });
+        div()
+            .id("login-workers")
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .min_h_0()
+            .max_h(px(s.sidebar_width * 0.7))
+            .overflow_y_scroll()
+            .children(rows)
+            .into_any_element()
+    }
+
     fn login_waiting(&self, waiting: &Waiting, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let c = &theme.colors;
@@ -623,11 +774,18 @@ impl RoomiaApp {
         } else {
             login::WAITING_TITLE
         };
-        let note = if signed {
-            text::signed_in_note(agent.name())
-        } else {
-            text::waiting_note(agent.name())
+        let worker = match &waiting.target {
+            Target::Worker(account) => Some(account.as_str()),
+            Target::Primary | Target::Account(_) => None,
         };
+        let note = match (worker, signed) {
+            (Some(account), true) => text::worker_signed_in_note(account),
+            (Some(account), false) => text::worker_waiting_note(account),
+            (None, true) => text::signed_in_note(agent.name()),
+            (None, false) => text::waiting_note(agent.name()),
+        };
+        // A worker login belongs to an account that exists: it adds none.
+        let another = worker.is_none() && login::can_add_another(agent, signed);
         let exit = waiting.exit.as_ref().filter(|_| !signed).map(|exit| {
             div()
                 .text_size(px(s.text_small))
@@ -676,7 +834,7 @@ impl RoomiaApp {
                     )
                     .child(div().flex_1())
                     .when(signed, |el| {
-                        el.when(login::can_add_another(agent, signed), |el| {
+                        el.when(another, |el| {
                             el.child(
                                 button(theme, "login-another", text::add_another(), false)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -717,6 +875,14 @@ mod tests {
             }
         }
         keys
+    }
+
+    #[test]
+    fn an_unknown_worker_login_reads_neither_signed_in_nor_out() {
+        use roomia_core::instances::LoginState;
+        let unknown = super::text::worker_state(LoginState::Unknown);
+        assert_ne!(unknown, super::text::worker_state(LoginState::LoggedIn));
+        assert_ne!(unknown, super::text::worker_state(LoginState::LoggedOut));
     }
 
     #[test]

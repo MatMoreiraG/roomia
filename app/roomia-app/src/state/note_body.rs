@@ -1,12 +1,11 @@
-//! Note bodies on demand (plan H13). The Memory tab's [`Snapshot`](super::memory::Snapshot) holds
-//! body-less stubs (frontmatter, title, staleness) and the graph facts from the disk index; a
-//! body is read from disk only when the note view opens the note ([`load`], kept in a small
-//! [`BodyCache`]) or when a search has to look inside it ([`scan_bodies`], streamed in chunks off
-//! the UI thread and never cached).
+//! Note bodies on demand (plan H13). The Memory tab's [`Snapshot`](super::memory::Snapshot)
+//! holds body-less stubs (frontmatter, title, staleness) and graph facts from the disk index; a
+//! body is read only when the note view opens it ([`load`], kept in a small [`BodyCache`]) or
+//! search scans it ([`scan_bodies`], streamed in chunks off the UI thread, never cached).
 //!
-//! A cached body is checked against the content hash the index records for its path each time a
-//! new snapshot is applied (`MemoryTab::apply_graph`): an edit the index has seen drops it, and
-//! the next view reads the file again.
+//! Each cached body is checked against the index's content hash for its path whenever a new
+//! snapshot is applied (`MemoryTab::apply_graph`): an edit the index has seen drops it, and the
+//! next view reads the file again.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},

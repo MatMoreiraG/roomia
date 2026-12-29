@@ -10,6 +10,9 @@ const CRITICAL_PATHS: &str = "critical_paths";
 const WIKI: &str = "wiki";
 const WIKI_AUTO_UPDATE: &str = "wiki_auto_update";
 const WIKI_AGENT: &str = "wiki_agent";
+const WIKI_MODEL: &str = "wiki_model";
+const GARDEN_AGENT: &str = "garden_agent";
+const GARDEN_MODEL: &str = "garden_model";
 
 impl Vault {
     pub(crate) const SETTINGS_TABLE: &str = "vault";
@@ -29,6 +32,9 @@ impl Vault {
                             | WIKI
                             | WIKI_AUTO_UPDATE
                             | WIKI_AGENT
+                            | WIKI_MODEL
+                            | GARDEN_AGENT
+                            | GARDEN_MODEL
                     ),
                     "unknown setting vault.{key}"
                 );
@@ -87,9 +93,33 @@ impl Vault {
     /// `[vault] wiki_agent` in `<room>/room.toml`: the agent chosen for the room's wiki. `None`
     /// when unset, unreadable, not a string or blank.
     pub fn wiki_agent(&self) -> Option<String> {
+        self.text(WIKI_AGENT)
+    }
+
+    /// `[vault] wiki_model` in `<room>/room.toml`: the model `wiki_agent` writes with. `None`
+    /// (the agent's own default) when unset, unreadable, not a string, blank or without a
+    /// `wiki_agent`.
+    pub fn wiki_model(&self) -> Option<String> {
+        self.wiki_agent().and_then(|_| self.text(WIKI_MODEL))
+    }
+
+    /// `[vault] garden_agent` in `<room>/room.toml`: the agent the app has write the notes first.
+    /// `None` when unset, unreadable, not a string or blank.
+    pub fn garden_agent(&self) -> Option<String> {
+        self.text(GARDEN_AGENT)
+    }
+
+    /// `[vault] garden_model` in `<room>/room.toml`: the model `garden_agent` writes with. `None`
+    /// as [`Self::wiki_model`].
+    pub fn garden_model(&self) -> Option<String> {
+        self.garden_agent().and_then(|_| self.text(GARDEN_MODEL))
+    }
+
+    /// A `[vault]` string that is not blank, trimmed.
+    fn text(&self, key: &str) -> Option<String> {
         self.settings().and_then(|vault| {
-            let name = vault.get(WIKI_AGENT)?.as_str()?.trim();
-            (!name.is_empty()).then(|| name.to_owned())
+            let value = vault.get(key)?.as_str()?.trim();
+            (!value.is_empty()).then(|| value.to_owned())
         })
     }
 
@@ -187,6 +217,29 @@ mod tests {
         assert!(
             Vault::validate_settings(&toml::from_str("[vault]\nunknown_key = true\n")?).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_applies_only_with_its_agent() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = temp.path().join("room");
+        std::fs::create_dir_all(&room)?;
+        let vault = Vault::at(&room, temp.path());
+
+        let alone = "[vault]\nwiki_model = \"small\"\ngarden_model = \"big\"\n";
+        std::fs::write(room.join("room.toml"), alone)?;
+        Vault::validate_settings(&toml::from_str(alone)?)?;
+        assert_eq!(vault.wiki_model(), None);
+        assert_eq!(vault.garden_model(), None);
+
+        let paired = "[vault]\nwiki_agent = \"a\"\nwiki_model = \"small\"\n\
+                      garden_agent = \"b\"\ngarden_model = \"big\"\n";
+        std::fs::write(room.join("room.toml"), paired)?;
+        Vault::validate_settings(&toml::from_str(paired)?)?;
+        assert_eq!(vault.wiki_model().as_deref(), Some("small"));
+        assert_eq!(vault.garden_agent().as_deref(), Some("b"));
+        assert_eq!(vault.garden_model().as_deref(), Some("big"));
         Ok(())
     }
 

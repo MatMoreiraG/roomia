@@ -1,12 +1,10 @@
-//! Spend without job: a rise in an account's quota readings while no Roomia job and no recorded
-//! leader of that account was running, in any registered room. A status reading following
-//! leader API activity also explains the rise ending at that reading after the leader exits.
-//!
-//! Roomia only sees what it reads. The series is the account's reading history (`burn`), so a
-//! rise is found when two readings of the same window and period straddle the spend: Codex reads
-//! its newest rollout, so a direct `codex exec` shows at the next read; a Claude account outside
-//! the leader only gets new readings from jobs and its status line. The rise is percent points of
-//! the provider's window, never tokens. Entries are kept in
+//! Spend without job: a rise in an account's quota readings while no Roomia job and no recorded leader of that account
+//! was running, in any registered room. A status reading following leader API activity also explains the rise ending
+//! at that reading after the leader exits.
+//! Roomia only sees what it reads. The series is the account's reading history (`burn`), so a rise is found when two
+//! readings of the same window and period straddle the spend: Codex reads its newest rollout, so direct `codex exec`
+//! shows at the next read; a Claude account outside the leader only gets new readings from jobs and its status line.
+//! The rise is percent points of the provider window, never tokens. Entries go in
 //! `$XDG_CACHE_HOME/roomia/spend-without-job.jsonl` (one JSON line each, never twice).
 
 use roomia_platform::fs::FileLock as _;
@@ -160,11 +158,7 @@ pub fn path(home: &Path) -> PathBuf {
 }
 
 pub fn load(path: &Path) -> Vec<Unexplained> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    crate::state::read_json_lines(path)
 }
 
 /// Append the entries of `found` not kept yet, under a lock on the folder (briefings of several

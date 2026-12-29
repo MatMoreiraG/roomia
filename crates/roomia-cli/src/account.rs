@@ -1,10 +1,11 @@
 //! Extra accounts for the same service: `claude2`, `codex2`, ...
 //!
-//! An account is a name, a service and a config directory. roomia only points the child process at that
-//! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the CLI's credential files inside it.
-//! An account set up earlier with a saved token or key keeps it: core reads that file for each
-//! call (`roomia_core::accounts`), and nothing here adds, changes or deletes one. What differs
-//! per CLI lives in `providers/claude_code/account.rs` and `providers/codex/account.rs`.
+//! An account is a name, a service and a config directory. roomia only points the child at
+//! that directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the CLI's credential files
+//! inside it. An account earlier set up with a saved token or key keeps it: core reads that
+//! file per call (`roomia_core::accounts`), and nothing here adds, changes or deletes one.
+//! Per-CLI differences live in `providers/claude_code/account.rs` and
+//! `providers/codex/account.rs`.
 use anyhow::{Context, Result, bail, ensure};
 pub use roomia_core::accounts::{
     AUTH_VARS, Account, all, canonical, conventional_dir, find, preference, raw, store,
@@ -259,29 +260,6 @@ fn cli_login(service: &str, mut config: Config) -> Command {
     cmd
 }
 
-/// The Claude or Codex account `name`, which may be a built-in agent, by the id its worker login
-/// folder has.
-fn worker_account(name: &str) -> Result<(String, Agent)> {
-    if let Some(account) = find(name)? {
-        ensure!(
-            worker_folders::supports(&account.service),
-            "worker logins are for Claude and Codex accounts, and {name} is a {} account",
-            account.service
-        );
-        return Ok((account.name, Agent::parse(&account.service)?));
-    }
-    let id = Names::load().id(name).to_owned();
-    ensure!(
-        worker_folders::supports(&id),
-        "no Claude or Codex account named {name}"
-    );
-    let agent = Agent::parse(&id)?;
-    Ok((
-        worker_folders::login_account(&id, None).unwrap_or(id),
-        agent,
-    ))
-}
-
 fn worker_state(account: &str, agent: Agent) -> Result<LoginState> {
     let dir = worker_folders::login_dir(account)?;
     Ok(agent.login_state_in(&dir, &env::current_dir()?, LoginCheck::ForceRefresh))
@@ -289,10 +267,10 @@ fn worker_state(account: &str, agent: Agent) -> Result<LoginState> {
 
 /// Run the CLI's own login in the folder that the called agents of account `name` use (#330).
 pub fn worker_login(name: &str) -> Result<()> {
-    let (account, agent) = worker_account(name)?;
+    let (account, agent) = worker_folders::worker_account(name)?;
     let dir = worker_folders::login_dir(&account)?;
     os::fs::create_private_dir(&dir)?;
-    let default = worker_folders::ensure_default()?;
+    let folders = worker_folders::ensure_role_folders()?;
     println!(
         "Sign in with account {name}: its called agents will use this login. If the browser is \
          signed in to another account, copy the URL into a private window."
@@ -315,26 +293,29 @@ pub fn worker_login(name: &str) -> Result<()> {
         agent.name()
     );
     println!(
-        "Called agents of {name} now use this login and the worker folder {}.",
-        default.display()
+        "Called agents of {name} now use this login and the worker folder of their role in {}.",
+        folders.display()
     );
+    Ok(())
+}
+
+/// Put roomia's built-in instructions back into the global worker folder `name` (#384).
+pub fn worker_reset(name: &str) -> Result<()> {
+    let reset = worker_folders::reset(name)?;
+    println!(
+        "{} holds the built-in instructions.",
+        reset.instructions.display()
+    );
+    if let Some(previous) = reset.previous {
+        println!("The ones it replaced are in {}.", previous.display());
+    }
     Ok(())
 }
 
 /// List the Claude and Codex accounts and whether their worker login is signed in.
 pub fn worker_logins() -> Result<()> {
     let names = Names::load();
-    let mut seen = Vec::new();
-    for name in ["claude", "codex"].map(str::to_owned).into_iter().chain(
-        all()
-            .into_iter()
-            .filter(|account| worker_folders::supports(&account.service))
-            .map(|account| account.name),
-    ) {
-        let (account, agent) = worker_account(&name)?;
-        if seen.contains(&account) {
-            continue;
-        }
+    for (account, agent) in worker_folders::worker_accounts()? {
         let state = match worker_state(&account, agent)? {
             LoginState::LoggedIn => "signed in".to_owned(),
             LoginState::LoggedOut => {
@@ -343,7 +324,6 @@ pub fn worker_logins() -> Result<()> {
             LoginState::Unknown => format!("could not ask the {} CLI", agent.name()),
         };
         println!("{}: {state}", names.show(&account));
-        seen.push(account);
     }
     Ok(())
 }

@@ -10,7 +10,7 @@ use roomia_core::{jobs::Jobs, leader_switch, platform::os::fs::open_dir_lock, ro
 
 use super::*;
 
-/// A room that has turned the job notices on; they are off by default.
+/// A room that states the job notices on.
 fn channel_room(path: impl AsRef<Path>) -> Result<Room> {
     let room = Room::init(path)?;
     let config = room.path().join("room.toml");

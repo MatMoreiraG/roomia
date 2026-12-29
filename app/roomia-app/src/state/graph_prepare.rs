@@ -1,20 +1,17 @@
 //! Preparing the Memory graph off the UI thread (T45).
 //!
-//! Reading a vault gives a [`Snapshot`]. Everything the graph derives from it (the edge list,
-//! importance, neighbours, per-note draw facts, the sim's input) is O(notes + links), and at 50k
-//! notes it took hundreds of milliseconds on the UI thread. Here that work is a pure function a
-//! background task runs ([`GraphJob::run`]); the UI thread only swaps the finished
-//! [`PreparedGraph`] in (`GraphState::apply`, a handful of pointer swaps).
+//! A vault read gives a [`Snapshot`]; the derived graph data (edges, importance, neighbours,
+//! draw facts, sim input) is O(notes + links) and took hundreds of milliseconds at 50k notes on
+//! the UI thread. [`GraphJob::run`] runs it as a pure function on a background task; the UI
+//! only swaps the finished [`PreparedGraph`] in (`GraphState::apply`).
 //!
-//! A burst of changes (a vault polled while an agent writes notes, a toggle clicked twice)
-//! must not start a rebuild per change: [`RebuildGate`] starts at most one every
-//! [`REBUILD_INTERVAL`] (ten a second), runs one at a time and keeps only the latest request.
-//!
-//! The sidebar card never drives the physics. When there is no physics state to draw it asks for
-//! a [`PreviewJob`]: a bounded, seeded layout computed once per graph (`PreviewLayout`).
+//! [`RebuildGate`] starts at most one rebuild every [`REBUILD_INTERVAL`] (ten a second), runs
+//! one at a time and keeps only the latest request, so bursts do not rebuild per change. The
+//! sidebar card never drives physics: with no physics state it uses a [`PreviewJob`], a bounded
+//! seeded layout computed once per graph (`PreviewLayout`).
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -23,13 +20,14 @@ use std::{
 
 use super::graph_entry::{entry_flags, without_entry_edges};
 use super::graph_filter::GraphFilter;
-use super::graph_importance::{Importance, ImportanceParams, WORLD_RADIUS, importance};
+use super::graph_importance::{Importance, ImportanceParams, importance};
 use super::graph_map::{BiomeMap, MapCache};
 use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
+use super::lands::Lands;
 use super::map_level::{MapNote, map_input_with_links, region_slots};
 use super::memory::{
-    Clusters, FOLDERS, GRAPH_SEED, GraphFacts, GraphNote, MemoryNote, NodeInfo, Snapshot,
-    default_selection, folder_group, graph_edges, note_folder,
+    Clusters, GRAPH_SEED, GraphFacts, GraphNote, MemoryNote, NodeInfo, Snapshot, default_selection,
+    graph_edges,
 };
 
 /// The shortest time between two graph rebuilds: ten a second at most.
@@ -39,29 +37,34 @@ pub const REBUILD_INTERVAL: Duration = Duration::from_millis(100);
 /// in its 5% step (most edits) reuses it instead of building the map again.
 static GRAPH_MAPS: Mutex<MapCache> = Mutex::new(MapCache::new());
 
-/// The biome map for `notes`: one region per folder, weighted by importance, with inter-folder
+/// The biome map for `notes`: one region per land, weighted by importance, with inter-land
 /// link counts for subtle directional continent growth.
 fn graph_map(
-    notes: &[impl GraphFacts],
+    lands: &Lands,
+    folders: &[&str],
     edges: &[(usize, usize)],
     importance: &Importance,
     seed: u64,
 ) -> Option<Arc<BiomeMap>> {
-    if notes.is_empty() {
+    if folders.is_empty() {
         return None;
     }
-    let map_notes: Vec<MapNote> = notes
+    let map_notes: Vec<MapNote> = folders
         .iter()
         .enumerate()
-        .map(|(index, note)| MapNote {
-            folder: note_folder(note.path()),
+        .map(|(index, folder)| MapNote {
+            folder,
             salt: 0,
             rank: importance.rank_of(index),
             score: importance.score_of(index),
             faded: false,
         })
         .collect();
-    let input = map_input_with_links(seed, &map_notes, edges);
+    let mut input = map_input_with_links(seed, &map_notes, edges);
+    for cat in &mut input.cats {
+        let name = lands.name(&cat.name);
+        cat.label = (*name != *cat.name).then(|| name.to_string());
+    }
     let mut cache = GRAPH_MAPS
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -83,6 +86,8 @@ pub struct PreparedGraph {
     pub(super) recent: Vec<bool>,
     pub(super) info: Vec<NodeInfo>,
     pub(super) folders: Vec<String>,
+    /// The lands of the whole vault, also in an open region's graph.
+    pub(super) lands: Arc<Lands>,
     pub(super) incident: Vec<Vec<u32>>,
     pub(super) by_path: HashMap<String, usize>,
     pub(super) input: Arc<GraphInput>,
@@ -108,9 +113,14 @@ impl PreparedGraph {
             &ImportanceParams::default(),
         );
         let (degree, neighbours, incident) = link_lists(notes.len(), &edges);
+        // The whole vault's notes, whatever the filter shows: hiding a land moves no other.
+        let paths: Vec<&str> = notes.iter().map(|note| note.path()).collect();
+        let lands = Lands::decide(&paths, &edges);
+        let land_of = |index: usize| lands.land_of(index).unwrap_or(0);
         let info = notes
             .iter()
-            .map(|note| NodeInfo {
+            .enumerate()
+            .map(|(index, note)| NodeInfo {
                 stem: Path::new(note.path())
                     .file_stem()
                     .and_then(|stem| stem.to_str())
@@ -118,26 +128,21 @@ impl PreparedGraph {
                     .to_owned()
                     .into(),
                 title: note.title().into(),
-                folder: note_folder(note.path()).to_owned().into(),
+                folder: lands.list[land_of(index)].key.clone(),
+                land: land_of(index),
                 faded: note.faded(),
                 thick: note.thick(),
                 rebuild: note.rebuilt(),
             })
             .collect();
-        let present: BTreeSet<&str> = notes.iter().map(|note| note_folder(note.path())).collect();
-        let folders = FOLDERS
-            .iter()
-            .copied()
-            .filter(|folder| present.contains(folder))
-            .chain(present.iter().copied().filter(|f| !FOLDERS.contains(f)))
-            .map(str::to_owned)
-            .collect();
+        let folders = lands.keys().map(str::to_owned).collect();
         let by_path = notes
             .iter()
             .enumerate()
             .map(|(index, note)| (note.path().to_owned(), index))
             .collect();
-        let groups: Vec<usize> = notes.iter().map(|note| folder_group(note.path())).collect();
+        let land_groups: Vec<usize> = (0..lands.list.len()).map(|i| lands.group(i)).collect();
+        let groups = (0..notes.len()).map(|i| land_groups[land_of(i)]).collect();
         let today = chrono::Utc::now().date_naive();
         let recent = notes
             .iter()
@@ -151,11 +156,13 @@ impl PreparedGraph {
                     .any(|date| (today - date).num_days() <= 1)
             })
             .collect();
-        let map = graph_map(notes, &edges, &importance, map_seed);
+        let keys: Vec<&str> = (0..notes.len())
+            .map(|index| lands.list[land_of(index)].key.as_ref())
+            .collect();
+        let map = graph_map(&lands, &keys, &edges, &importance, map_seed);
         let (regions, spawn_rank) = map.as_deref().map_or_else(Default::default, |map| {
-            let folders: Vec<&str> = notes.iter().map(|note| note_folder(note.path())).collect();
             let ranks: Vec<u32> = (0..notes.len()).map(|i| importance.rank_of(i)).collect();
-            region_slots(map, &folders, &ranks)
+            region_slots(map, &keys, &ranks)
         });
         let input = Arc::new(GraphInput {
             keys: notes.iter().map(|note| note.path().to_owned()).collect(),
@@ -178,6 +185,7 @@ impl PreparedGraph {
             recent,
             info,
             folders,
+            lands: Arc::new(lands),
             incident,
             by_path,
             input,
@@ -259,10 +267,8 @@ impl GraphJob {
         }
     }
 
-    /// The whole preparation. Runs on a background thread.
-    ///
-    /// Edges and importance are computed once over the entire vault ("heat without node"),
-    /// so backlinks from hidden sessions/notes still contribute to importance and toggling
+    /// The whole preparation, run on a background thread. Edges and importance cover the whole
+    /// vault ("heat without node"), so hidden notes still count toward importance and toggling
     /// [`super::graph_filter::GraphFilter`] never rebuilds physics.
     pub fn run(self) -> BuiltGraph {
         let Self {
@@ -298,7 +304,7 @@ impl GraphJob {
             .as_ref()
             .is_some_and(|path| notes.iter().any(|note| &note.path == path));
         let fallback = default_selection(notes);
-        let visible_mask = filter.visible_mask(notes, chrono::Utc::now());
+        let visible_mask = filter.visible_mask(notes, &graph.lands, chrono::Utc::now());
         BuiltGraph {
             epoch,
             snapshot,
@@ -410,9 +416,9 @@ pub struct PreviewJob {
 /// The card's picture, computed once per graph. The card now draws the biome map, so only the
 /// tests read this layout.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct PreviewLayout {
     pub(super) build: u64,
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests
     pub dots: CardDots,
 }
 
@@ -421,18 +427,15 @@ pub struct PreviewLayout {
 pub struct CardLimits {
     /// Above this many notes the card draws clusters instead of notes.
     pub point_limit: usize,
-    /// Most links the clustered card draws.
-    pub point_edges: usize,
 }
 
-/// What the card draws: dots as (world position, node whose colour and size it takes) and links
-/// between dots.
+/// What the card draws: dots as (world position, node whose colour and size it takes).
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct CardDots {
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests
     pub nodes: Vec<(Vec2, usize)>,
-    pub edges: Vec<(usize, usize)>,
     /// The world rectangle the nodes span.
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests
     pub bounds: (Vec2, Vec2),
 }
 
@@ -450,22 +453,15 @@ impl PreviewJob {
         }
         let positions = sim.positions();
         let bounds = bounds_of(positions);
-        let dots = card_dots(
-            positions,
-            bounds,
-            &self.importance,
-            &self.input.edges,
-            limits,
-            |level| {
-                Rc::new(Clusters::build(
-                    positions,
-                    &self.importance,
-                    &self.input.edges,
-                    &[],
-                    2f32.powi(level),
-                ))
-            },
-        );
+        let dots = card_dots(positions, bounds, &self.importance, limits, |level| {
+            Rc::new(Clusters::build(
+                positions,
+                &self.importance,
+                &self.input.edges,
+                &[],
+                2f32.powi(level),
+            ))
+        });
         PreviewLayout {
             build: self.build,
             dots,
@@ -489,14 +485,12 @@ pub fn bounds_of(points: &[Vec2]) -> (Vec2, Vec2) {
     }
 }
 
-/// The dots and links the sidebar card draws for `positions`. A big graph is drawn as the
-/// layout's clusters about 160 to the side (`clusters` builds them for a cell level), hubs on
-/// top, a link per pair of clusters.
+/// The dots the sidebar card draws for `positions`. A big graph uses the layout's clusters
+/// about 160 to the side (`clusters` builds them for a cell level), hubs on top.
 pub fn card_dots(
     positions: &[Vec2],
     bounds: (Vec2, Vec2),
     importance: &Importance,
-    edges: &[(usize, usize)],
     limits: CardLimits,
     clusters: impl FnOnce(i32) -> Rc<Clusters>,
 ) -> CardDots {
@@ -504,7 +498,6 @@ pub fn card_dots(
     if positions.len() <= limits.point_limit {
         return CardDots {
             nodes: positions.iter().copied().zip(0..).collect(),
-            edges: edges.to_vec(),
             bounds,
         };
     }
@@ -513,37 +506,11 @@ pub fn card_dots(
     let points = &clusters.points;
     let mut order: Vec<usize> = (0..points.len()).collect();
     order.sort_by_key(|&k| (std::cmp::Reverse(importance.rank_of(points[k].best)), k));
-    let mut slot = vec![0; points.len()];
-    for (at, &k) in order.iter().enumerate() {
-        slot[k] = at;
-    }
     let nodes = order
         .iter()
         .map(|&k| (points[k].at, points[k].best))
         .collect();
-    let edges = (0..points.len())
-        .flat_map(|k| {
-            let slot = &slot;
-            clusters
-                .links(k)
-                .iter()
-                .filter(move |&&(other, _)| k < other as usize)
-                .map(move |&(other, _)| (slot[k], slot[other as usize]))
-        })
-        .take(limits.point_edges)
-        .collect();
-    CardDots {
-        nodes,
-        edges,
-        bounds,
-    }
-}
-
-#[allow(dead_code)] // The card paints a globe now; only tests read the dot radius.
-/// The card's dot radius for a node: 1.6 to 3.6 px across the world radius range.
-pub fn card_radius(score: f32) -> f32 {
-    let (small, large) = WORLD_RADIUS;
-    1.6 + 2.0 * (super::graph_importance::world_radius(score) - small) / (large - small)
+    CardDots { nodes, bounds }
 }
 
 #[cfg(test)]

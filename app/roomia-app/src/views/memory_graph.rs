@@ -1,8 +1,9 @@
 //! The Memory tab's graph view: the element, its pointer handlers and the sidebar preview.
 
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -16,9 +17,7 @@ use gpui::{
 
 use super::{
     RoomiaApp, globe,
-    graph_scene::{
-        POINT_EDGES, POINT_LIMIT, frame_timing, paint_scene, present_timing, set_label_limit,
-    },
+    graph_scene::{POINT_LIMIT, frame_timing, paint_scene, present_timing, set_label_limit},
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
@@ -31,6 +30,7 @@ use crate::state::{
     graph_sim::Vec2,
     memory::{Drag, GraphState, MemoryView, Snapshot, Viewport},
 };
+use crate::theme::{Color, Theme};
 
 /// Space kept free around the card's map, in pixels.
 const CARD_MARGIN: f32 = 5.0;
@@ -130,7 +130,6 @@ thread_local! {
 /// What the sidebar card draws before it falls back to clusters.
 pub(super) const CARD_LIMITS: CardLimits = CardLimits {
     point_limit: POINT_LIMIT,
-    point_edges: POINT_EDGES,
 };
 
 impl RoomiaApp {
@@ -238,7 +237,7 @@ impl RoomiaApp {
         };
         let open = graph_state.region().map(|open| {
             (
-                open.name.clone(),
+                open.label.clone(),
                 open.sub_name().map(str::to_owned),
                 open.own,
                 open.ghosts(),
@@ -270,7 +269,7 @@ impl RoomiaApp {
                 level.regions.get(id as usize),
             )
         {
-            status = words::status_hover(&region.name, &notes.notes, &status);
+            status = words::status_hover(&region.label, &notes.notes, &status);
         }
         let back_label = match &open {
             Some((_, Some(_), ..)) => words::back_to_region(),
@@ -319,6 +318,8 @@ impl RoomiaApp {
             .text_color(hsla(c.faint))
             .child(status);
         let folders = graph_state.folders.clone();
+        let lands = graph_state.lands.clone();
+        let land_colors = c.land_colors(lands.keys());
         let filter = self.memory.graph_filter.clone();
         let writers = self.memory.graph_writers();
         let chip_style = |active: bool| {
@@ -333,7 +334,7 @@ impl RoomiaApp {
             .memory
             .graph
             .map()
-            .map(|map| globe::lands_of(map, |folder| c.folder_color(folder)))
+            .map(|map| globe::lands_of(map, |land| land_colors.get(land)))
             .unwrap_or_default();
         let filter_bar = div()
             .flex_none()
@@ -361,13 +362,7 @@ impl RoomiaApp {
                             .id(ElementId::Name(
                                 format!("memory-graph-sessions-{}", age.as_str()).into(),
                             ))
-                            .px(px(s.small))
-                            .py(px(2.0))
-                            .rounded(px(theme.radii.button))
-                            .cursor_pointer()
-                            .bg(hsla(bg))
-                            .text_color(hsla(fg))
-                            .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                            .map(|el| chip(el, &theme, active, (bg, fg)))
                             .child(age.as_str())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.memory.set_session_age(age);
@@ -381,13 +376,7 @@ impl RoomiaApp {
                 let (bg, fg) = chip_style(active);
                 div()
                     .id("memory-graph-bulletin")
-                    .px(px(s.small))
-                    .py(px(2.0))
-                    .rounded(px(theme.radii.button))
-                    .cursor_pointer()
-                    .bg(hsla(bg))
-                    .text_color(hsla(fg))
-                    .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .map(|el| chip(el, &theme, active, (bg, fg)))
                     .child(words::bulletin())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.memory.toggle_bulletin();
@@ -400,13 +389,7 @@ impl RoomiaApp {
                 let (bg, fg) = chip_style(active);
                 div()
                     .id("memory-graph-inactive")
-                    .px(px(s.small))
-                    .py(px(2.0))
-                    .rounded(px(theme.radii.button))
-                    .cursor_pointer()
-                    .bg(hsla(bg))
-                    .text_color(hsla(fg))
-                    .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .map(|el| chip(el, &theme, active, (bg, fg)))
                     .child(words::hide_inactive())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.memory.toggle_inactive_status();
@@ -427,13 +410,7 @@ impl RoomiaApp {
                         .child(
                             div()
                                 .id("memory-graph-writer-all")
-                                .px(px(s.small))
-                                .py(px(2.0))
-                                .rounded(px(theme.radii.button))
-                                .cursor_pointer()
-                                .bg(hsla(all_bg))
-                                .text_color(hsla(all_fg))
-                                .when(!all_active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                                .map(|el| chip(el, &theme, all_active, (all_bg, all_fg)))
                                 .child(words::writer_all())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.memory.clear_writers();
@@ -448,13 +425,7 @@ impl RoomiaApp {
                                 .id(ElementId::Name(
                                     format!("memory-graph-writer-{writer}").into(),
                                 ))
-                                .px(px(s.small))
-                                .py(px(2.0))
-                                .rounded(px(theme.radii.button))
-                                .cursor_pointer()
-                                .bg(hsla(bg))
-                                .text_color(hsla(fg))
-                                .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                                .map(|el| chip(el, &theme, active, (bg, fg)))
                                 .child(writer)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.memory.toggle_writer(&name);
@@ -524,12 +495,9 @@ impl RoomiaApp {
                     .into_iter()
                     .filter(|folder| folder != "log")
                     .map(|folder| {
-                        let hidden = filter.hidden_folders.contains(&folder);
-                        let color = if hidden {
-                            c.folder_color(&folder).fade(0.25)
-                        } else {
-                            c.folder_color(&folder)
-                        };
+                        let hidden = filter.hides_land(&folder);
+                        let color = land_colors.get(&folder);
+                        let color = if hidden { color.fade(0.25) } else { color };
                         let text_color = if hidden { c.faint.fade(0.45) } else { c.faint };
                         let name = folder.clone();
                         div()
@@ -543,7 +511,7 @@ impl RoomiaApp {
                             .text_color(hsla(text_color))
                             .when(hidden, |el| el.line_through())
                             .child(div().size(px(s.status_dot)).rounded_full().bg(hsla(color)))
-                            .child(folder)
+                            .child(lands.name(&folder))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.memory.toggle_graph_folder(&name);
                                 cx.notify();
@@ -619,7 +587,7 @@ impl RoomiaApp {
     }
 
     /// The sidebar card: a globe with the biome map's continents on it (`graph_map`), in each
-    /// folder's colour. There is no physics; the globe turns only while animations are allowed
+    /// land's colour. There is no physics; the globe turns only while animations are allowed
     /// (see `motion`) and stands still otherwise. The land is cached by the map's key.
     pub(super) fn vault_preview_graph(&self) -> AnyElement {
         let theme = self.theme.clone();
@@ -648,7 +616,8 @@ impl RoomiaApp {
         let map = card_map(graph.map(), || {
             card_map_input(snapshot.map_seed, &card_notes(snapshot, graph))
         });
-        let lands = globe::lands_of(&map, |folder| c.folder_color(folder));
+        let land_colors = c.land_colors(map.regions.iter().map(|region| region.name.as_str()));
+        let lands = globe::lands_of(&map, |land| land_colors.get(land));
         let globe_color = c.accent;
         canvas(
             |_, _, _| (),
@@ -907,6 +876,7 @@ pub(crate) struct CardNote {
 }
 
 /// A note's dot, in map (world) units.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CardDot {
     note: usize,
@@ -914,6 +884,7 @@ struct CardDot {
 }
 
 /// The card's picture before it is fitted: coasts per folder, the dots and their extent.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 struct CardLayout {
     coasts: Vec<(String, Vec<Vec<Vec2>>)>,
@@ -950,7 +921,7 @@ fn card_map(own: Option<&Arc<BiomeMap>>, input: impl FnOnce() -> MapInput) -> Ar
         .unwrap_or_else(|| CARD_MAPS.with(|cache| cache.borrow_mut().get(&input())))
 }
 
-/// The map's input for a vault: one category per folder, weighted by its notes' importance.
+/// The map's input for a vault: one category per land, weighted by its notes' importance.
 /// The same as the graph's Map level uses (`map_level::map_input`), so both share one map.
 fn card_map_input(seed: u64, notes: &[CardNote]) -> MapInput {
     let notes: Vec<MapNote> = notes
@@ -966,6 +937,23 @@ fn card_map_input(seed: u64, notes: &[CardNote]) -> MapInput {
     map_input(seed, &notes)
 }
 
+/// The look of a toolbar chip in the graph's filter bar.
+fn chip<E>(element: E, theme: &Theme, active: bool, (bg, fg): (Color, Color)) -> E
+where
+    E: Styled + StatefulInteractiveElement + FluentBuilder,
+{
+    element
+        .px(px(theme.sizes.small))
+        .py(px(2.0))
+        .rounded(px(theme.radii.button))
+        .cursor_pointer()
+        .bg(hsla(bg))
+        .text_color(hsla(fg))
+        .when(!active, |el| {
+            el.hover(|style| style.bg(hsla(theme.colors.hover)))
+        })
+}
+
 /// FNV-1a over a note's key.
 fn key_hash(key: &str) -> u64 {
     key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -976,7 +964,7 @@ fn key_hash(key: &str) -> u64 {
 /// Coasts and dots for the notes on the map. Pure: the same map and notes give the same
 /// picture. A note whose folder has no land is left out. Within a folder the most important
 /// notes land near the region's core, the least near its coast.
-#[allow(dead_code)] // The card paints a globe now; the tests still check the placement.
+#[cfg(test)]
 fn card_layout(map: &BiomeMap, notes: &[CardNote]) -> CardLayout {
     let mut by_region: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
     for (index, note) in notes.iter().enumerate() {
@@ -1024,7 +1012,7 @@ fn card_layout(map: &BiomeMap, notes: &[CardNote]) -> CardLayout {
 }
 
 /// Uniform scale and offset that centre a box of map units in a card, keeping a margin.
-#[allow(dead_code)] // Only the tests place the card's dots now.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Fit {
     scale: f32,
@@ -1032,7 +1020,7 @@ struct Fit {
     offset: Vec2,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl Fit {
     fn new(bounds: (Vec2, Vec2), card: Vec2, margin: f32) -> Self {
         let (lo, hi) = bounds;

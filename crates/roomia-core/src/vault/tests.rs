@@ -338,30 +338,16 @@ fn an_edited_template_is_not_overwritten() {
 }
 
 #[test]
-fn init_replaces_the_old_index_sentence() {
-    let fixture = Fixture::plain();
-    let index = fixture.vault.root().join("index.md");
-    fs::write(&index, OLD_INDEX_NOTE).expect("old index");
-    fixture
-        .vault
-        .commit(CODE_WRITER, "Old index")
-        .expect("commit");
-    Vault::init(&fixture.room, &fixture.workspace).expect("init again");
-    assert_eq!(fs::read_to_string(&index).expect("index.md"), INDEX_NOTE);
-}
-
-#[test]
-fn init_leaves_a_different_index_alone() {
-    let fixture = Fixture::plain();
-    let index = fixture.vault.root().join("index.md");
+fn init_replaces_the_old_index_sentence_and_leaves_a_different_index_alone() {
     let custom = "---\nwriter: roomia\n---\n# Vault\n\nMy own words.\n";
-    fs::write(&index, custom).expect("index");
-    fixture
-        .vault
-        .commit(CODE_WRITER, "Custom index")
-        .expect("commit");
-    Vault::init(&fixture.room, &fixture.workspace).expect("init again");
-    assert_eq!(fs::read_to_string(&index).expect("index.md"), custom);
+    for (before, after) in [(OLD_INDEX_NOTE, INDEX_NOTE), (custom, custom)] {
+        let fixture = Fixture::plain();
+        let index = fixture.vault.root().join("index.md");
+        fs::write(&index, before).expect("index");
+        fixture.vault.commit(CODE_WRITER, "Index").expect("commit");
+        Vault::init(&fixture.room, &fixture.workspace).expect("init again");
+        assert_eq!(fs::read_to_string(&index).expect("index.md"), after);
+    }
 }
 
 #[test]
@@ -515,8 +501,7 @@ fn owner_confirmed_decisions_are_accepted_when_filed() -> Result<()> {
 }
 
 #[test]
-fn owner_confirmation_rejects_same_summary_with_different_body() -> Result<()> {
-    let fixture = Fixture::git();
+fn owner_confirmation_rejects_same_summary_with_different_body_or_scope() -> Result<()> {
     let stamp = Stamp {
         writer: "leader",
         job: None,
@@ -528,67 +513,37 @@ fn owner_confirmation_rejects_same_summary_with_different_body() -> Result<()> {
          date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
          ## Decision\nUse alpha.\n",
     );
-    let path = fixture
-        .vault
-        .record_decision(&proposed, &stamp, DecisionProvenance::Inferred)?
-        .expect("record candidate");
-    let before = fs::read_to_string(&path)?;
-    let different = Note::parse(
+    for different in [
         "---\ntype: decision\nsummary: Use alpha\n\
          date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
          ## Decision\nUse beta instead.\n",
-    );
-
-    let error = fixture
-        .vault
-        .record_decision(&different, &stamp, DecisionProvenance::OwnerConfirmed)
-        .expect_err("different decision must not be confirmed");
-
-    assert!(error.to_string().contains("decision conflict"), "{error}");
-    assert_eq!(fs::read_to_string(&path)?, before);
-    assert_eq!(
-        Note::parse(&fs::read_to_string(path)?).status(),
-        Some("proposed")
-    );
-    Ok(())
-}
-
-#[test]
-fn owner_confirmation_rejects_same_summary_with_different_scope() -> Result<()> {
-    let fixture = Fixture::git();
-    let stamp = Stamp {
-        writer: "leader",
-        job: None,
-        created: "2026-12-27",
-        checked: None,
-    };
-    let proposed = Note::parse(
-        "---\ntype: decision\nsummary: Use alpha\n\
-         date: 2026-12-27\nsources: [session]\nby: owner\n---\n\
-         ## Decision\nUse alpha.\n",
-    );
-    let path = fixture
-        .vault
-        .record_decision(&proposed, &stamp, DecisionProvenance::Inferred)?
-        .expect("record candidate");
-    let before = fs::read_to_string(&path)?;
-    let different_scope = Note::parse(
         "---\ntype: decision\nsummary: Use alpha\n\
          date: 2026-12-27\nsources: [session]\nby: owner\nscope: room\n---\n\
          ## Decision\nUse alpha.\n",
-    );
+    ] {
+        let fixture = Fixture::git();
+        let path = fixture
+            .vault
+            .record_decision(&proposed, &stamp, DecisionProvenance::Inferred)?
+            .expect("record candidate");
+        let before = fs::read_to_string(&path)?;
 
-    let error = fixture
-        .vault
-        .record_decision(&different_scope, &stamp, DecisionProvenance::OwnerConfirmed)
-        .expect_err("different scope must not be confirmed");
+        let error = fixture
+            .vault
+            .record_decision(
+                &Note::parse(different),
+                &stamp,
+                DecisionProvenance::OwnerConfirmed,
+            )
+            .expect_err("a different decision must not be confirmed");
 
-    assert!(error.to_string().contains("decision conflict"), "{error}");
-    assert_eq!(fs::read_to_string(&path)?, before);
-    assert_eq!(
-        Note::parse(&fs::read_to_string(path)?).status(),
-        Some("proposed")
-    );
+        assert!(error.to_string().contains("decision conflict"), "{error}");
+        assert_eq!(fs::read_to_string(&path)?, before);
+        assert_eq!(
+            Note::parse(&fs::read_to_string(path)?).status(),
+            Some("proposed")
+        );
+    }
     Ok(())
 }
 

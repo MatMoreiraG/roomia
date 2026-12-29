@@ -371,6 +371,24 @@ pub struct SessionArgs {
     pub id: Option<String>,
 }
 
+impl SessionArgs {
+    /// `flag` followed by the session id `id`.
+    pub(crate) fn with_id(flag: &str, id: String) -> Self {
+        Self {
+            args: vec![flag.into(), id.clone()],
+            id: Some(id),
+            ..Self::default()
+        }
+    }
+}
+
+/// Whether `arg` is one of `options`, alone or as `option=value`.
+pub(crate) fn names_option(arg: &str, options: &[&str]) -> bool {
+    options
+        .iter()
+        .any(|option| arg == *option || arg.starts_with(&format!("{option}=")))
+}
+
 /// The session arguments for `service`: a new session (with an id roomia picks, where the program
 /// takes one) or `resume`. Refuses what the program cannot do (`leaders::support`).
 pub fn session_args(

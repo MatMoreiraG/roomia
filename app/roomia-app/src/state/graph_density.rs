@@ -251,7 +251,7 @@ impl AutoDensity {
 }
 
 /// Parses a density preset name, ignoring ASCII case and surrounding whitespace.
-#[allow(dead_code)] // the theme reads the name through serde
+#[cfg(test)]
 pub fn parse(s: &str) -> Option<Density> {
     let trimmed = s.trim();
     if trimmed.eq_ignore_ascii_case("auto") {
@@ -270,7 +270,7 @@ pub fn parse(s: &str) -> Option<Density> {
 }
 
 /// Canonical lowercase name for a density preset.
-#[allow(dead_code)] // the theme writes the name through serde
+#[cfg(test)]
 pub fn name(d: Density) -> &'static str {
     match d {
         Density::Auto => "auto",

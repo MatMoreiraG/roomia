@@ -1288,11 +1288,14 @@ dependencies = [
  "clap",
  "libc",
  "roomia-core",
+ "roomia-modeltest",
  "roomia-platform",
  "roomia-plugin",
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1322,6 +1325,19 @@ name = "roomia-i18n"
 version = "0.13.0"
 dependencies = [
  "toml",
+]
+
+[[package]]
+name = "roomia-modeltest"
+version = "0.13.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "roomia-platform",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

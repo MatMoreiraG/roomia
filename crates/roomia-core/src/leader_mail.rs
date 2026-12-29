@@ -1,12 +1,8 @@
 //! The leader's mailbox in `<room state>/mail/leader/`, fed by the room's event log.
-//!
-//! [`crate::events::append`] calls [`deliver_pending`] after it logs new events, so every job
-//! event (finished, blocked, failed, cancelled, handoff, stopped at a limit) and every spend
-//! notice reaches the mailbox as its own message, delivered at once with no batching window.
-//! The file `delivered` in the mailbox folder keeps the last event `seq` delivered
-//! and the message that carried it, so a restart never delivers an event twice and an event
-//! the log holds but the mailbox missed is delivered by the next append.
-//!
+//! [`crate::events::append`] calls [`deliver_pending`] after logging new events, so every job event (finished, blocked,
+//! failed, cancelled, handoff, stopped at a limit) and every spend notice reaches the mailbox as its own message,
+//! delivered at once with no batching window. `delivered` keeps the last event `seq` delivered and its message, so a
+//! restart never delivers an event twice and an event the log holds but the mailbox missed is delivered next append.
 //! [`listen`] backs `roomia mail await` and MCP `awaitmail`.
 
 use roomia_platform::fs::FileLock as _;

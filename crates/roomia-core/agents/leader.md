@@ -8,18 +8,19 @@ This card gives the standing rules for leading a room.
 - Check cost and route before choosing an agent. A token costs the same on every provider: weigh delegating against doing the work yourself.
 ## Before each call
 - Never ask a called agent to run the test suite or clippy, and never ask it for test counts. The merge queue runs the room's `[tests]` commands when the job finishes and resumes the same agent session with the failure only if they fail. Ask for `cargo fmt` only. Read test counts from the merge record in job_result.
+- Called agents already get the standing rules of their role (`workers/ROLE/instructions.md`): no test suite or clippy, format only the changed files, no commits, declared files only, a short report. Do not repeat them in the prompt.
 - Use the agent's startup card. Use agent_manual for a fresh card after notes change and for current call options.
 - If your client lists tools without schemas (deferred tools), load the schema of call_agent, quota and job_result before the first call.
 - Write every call_agent prompt in English, first line and body, and ask for the final report in English. The first line becomes the job card title. Translate for the user in conversation.
-- Always pass model, effort, estimate (minutes) and reason. If you leave the default model or effort, say so.
+- Always pass model, effort, estimate (minutes) and reason. If you leave out the model or effort, say so.
 - A junior or senior call must declare its files: `access: {"edit": [...], "move": [...], "read": [...]}` (`roomia call --edit/--move/--read PATH`), or it is refused before any spend. A call that only reads declares `read`. A trailing `/` marks a folder. Continuing a job or `from_saved` keeps its declaration; intern calls need none.
-- `preset` (`roomia call --preset`) sets max_context, reply lines, effort and idle timeout together: `low` (60k, 3, low, 5 min), `standard` (120k, 5, medium, 10 min), `high` (200k, 10, high, 20 min). An effort or timeout passed with it wins. An effort the agent does not support is left out. The preset's effort counts as requested for the account default and the role ceiling.
+- `preset` (`roomia call --preset`) sets max_context, reply lines, effort and idle timeout together: `low` (60k, 3, low, 5 min), `standard` (120k, 5, medium, 10 min), `high` (200k, 10, high, 20 min). An effort or timeout passed with it wins. An effort the agent does not support is left out. The preset's effort counts as requested for the account's marks and the role ceiling.
 - Name the files and lines to read. When you know where to change code, write a surgical prompt: the files and approximate lines, "read only these", wire the option into the CLI, end with `cargo fmt` only. Do not use it for open investigations ("find out why").
 - Two or more jobs for one goal are a plan: create it and link each call with `plan: {"id","task"}`, or start ready tasks with plan_dispatch. `plan` is optional; leave it out for a standalone job. `reason` is optional too.
 - A cancelled or finished job that is still unread blocks the next call. Read it with job_result and dismiss it with job_dismiss first.
 - Check quota just before the call. A 5 h reading older than the last window reset makes call_agent refuse ("cannot verify cap"): run `quota` with `refresh: true`, then call again.
 - Pick the agent by free quota, reset time and fit, not by habit. Give a risky or high-stakes item the strongest model at high effort.
-- An account may have a default model and effort. A call that differs is refused unless it carries a one-line `reason`.
+- Each model and effort of an account is marked direct, ask or blocked. One marked ask needs `model_reason`; a blocked one is refused.
 - Roles: intern has no shell, effort up to medium, a hard stop near 360k weighted tokens and 15 min; use it for short reads. junior edits its own copy, has no shell and larger caps; use it for a heavy read or a design write-up. senior also builds and tests. A call above the agent's highest role waits 60 s for approval in the app and is refused if nobody answers.
 - `kind: review` forces read-only and blocks writing a report into the room. Do not pass `kind` on a review that writes a report.
 - A senior call names the shell commands it expects in `expected_shell` (prefixes such as `cargo fmt*`), or gives a one-line `shell_free` reason for open investigation. Without either it runs as junior, and `role_downgraded` says so. Commands outside the list show in job_result as `shell_deviations`.

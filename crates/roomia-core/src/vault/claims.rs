@@ -1,21 +1,15 @@
 //! Claims: one stored record per statement about the code, with the lines that prove it.
 //!
-//! A claim is a TOML file, `vault/claims/<id>.toml`, meant to be read by hand: the statement, who
-//! wrote it, and for each piece of evidence the file, commit, enclosing symbol, quoted lines and
-//! their SHA-256. The file name is the id. It is not markdown, so nothing that reads notes sees
-//! it, and filing one changes no note.
+//! A claim is a hand-readable TOML file, `vault/claims/<id>.toml`: statement, author, and per evidence item the file,
+//! commit, enclosing symbol, quoted lines and SHA-256; the file name is the id. It is not markdown, so note readers
+//! never see it, and filing one changes no note.
 //!
-//! [`Vault::check_claims`] compares the evidence with the working tree, uncommitted changes
-//! included. No record changes: a claim is current when every quoted excerpt is still there word
-//! for word, in the same file (renames followed) and the same symbol, wherever its lines went.
-//! Anything else needs a look, with the reason and the original excerpt. A place is never
-//! guessed: lines that now sit in another file, in another symbol or in several places need a
-//! look even though the text is the same.
-//!
-//! In a git project the verdicts are remembered in `vault-index.json` while HEAD and the
-//! uncommitted changes stay the same, so checking again reads no source file.
-//!
-//! [`Vault::claims_at`] goes the other way, from a line of a file to the claims that quote it.
+//! [`Vault::check_claims`] compares evidence with the working tree, uncommitted changes included, without changing
+//! records. A claim is current when every quoted excerpt is still there word for word, in the same file (renames
+//! followed) and same symbol, wherever its lines went; anything else needs a look, with reason and original excerpt.
+//! A place is never guessed: lines now in another file, symbol or several places need a look even if the text is the
+//! same. In a git project, verdicts are remembered in `vault-index.json` while HEAD and uncommitted changes stay the
+//! same, so rechecking reads no source file. [`Vault::claims_at`] maps a file line to claims quoting it.
 
 use std::{
     cell::OnceCell,
@@ -34,7 +28,7 @@ use sha2::{Digest, Sha256};
 use super::{
     CODE_WRITER, NoteActor, Vault, atomic_write,
     coverage::scan_secrets,
-    hex,
+    ensure_folder, hex,
     index::{self, CachedVerdict},
     inventory::{self, OutlineEntry},
     slug,
@@ -292,6 +286,26 @@ impl Vault {
         let source = checker
             .source(&rel)
             .with_context(|| format!("could not read {rel}"))?;
+        let mut evidence = Self::source_quote(&source, &checker.langs, first, last)?;
+        let revision = checker.project.head().map(str::to_owned);
+        let committed = revision
+            .as_deref()
+            .and_then(|head| checker.project.blob(head, &rel))
+            .map(|old| String::from_utf8_lossy(&old).into_owned())
+            .unwrap_or_default();
+        evidence.uncommitted =
+            revision.is_some() && occurrences(&committed, &evidence.excerpt).is_empty();
+        evidence.revision = revision;
+        Ok(evidence)
+    }
+
+    fn source_quote(
+        source: &Source,
+        langs: &LanguageSet,
+        first: usize,
+        last: usize,
+    ) -> Result<Evidence> {
+        let rel = &source.path;
         let lines: Vec<&str> = source.text.lines().collect();
         ensure!(
             first >= 1 && first <= last && last <= lines.len(),
@@ -320,32 +334,92 @@ impl Vault {
             "lines {first} to {last} of {rel} seem to hold a secret"
         );
         let symbol = source
-            .outline(&checker.langs)
+            .outline(langs)
             .and_then(|outline| enclosing(outline, first, quoted.len()))
             .map(str::to_owned);
-        match locate(&source, &checker.langs, &excerpt, symbol.as_deref()) {
+        match locate(source, langs, &excerpt, symbol.as_deref()) {
             Located::At(line) if line == first => {}
             Located::Unsure(Reason::Ambiguous { places, .. }) => {
                 bail!("{rel} holds these lines {places} times: quote more lines around them")
             }
             _ => bail!("could not find lines {first} to {last} of {rel} again"),
         }
-        let revision = checker.project.head().map(str::to_owned);
-        let committed = revision
-            .as_deref()
-            .and_then(|head| checker.project.blob(head, &rel))
-            .map(|old| String::from_utf8_lossy(&old).into_owned())
-            .unwrap_or_default();
-        let uncommitted = revision.is_some() && occurrences(&committed, &excerpt).is_empty();
         Ok(Evidence {
-            file: rel,
-            revision,
-            uncommitted,
+            file: rel.clone(),
+            revision: None,
+            uncommitted: false,
             symbol,
             line: first,
             fingerprint: fingerprint(&excerpt),
             excerpt,
         })
+    }
+
+    /// Locate the sealed lines before quoting the landed file. A shared checkout has
+    /// no seal and lands directly in the working tree.
+    fn landed_quote(&self, fact: &super::explain_reply::JobFact) -> Result<Evidence> {
+        let mut checker = Checker::open(self);
+        let original = if let Some(head) = &fact.revision {
+            let bytes = checker
+                .project
+                .blob(head, &fact.file)
+                .context("file not tracked at job commit")?;
+            let source = Source {
+                path: fact.file.clone(),
+                text: String::from_utf8(bytes)?,
+                outline: OnceCell::new(),
+            };
+            let mut evidence = Self::source_quote(&source, &checker.langs, fact.first, fact.last)?;
+            evidence.revision = Some(head.clone());
+            Some(evidence)
+        } else {
+            None
+        };
+        let file = original
+            .as_ref()
+            .map_or_else(|| fact.file.clone(), |old| checker.follow(old));
+        ensure!(
+            super::output(super::project_git(self.workspace()).args([
+                "--literal-pathspecs",
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                &file
+            ]))
+            .is_some(),
+            "file not tracked after landing"
+        );
+        let text = super::ranges::read(self.workspace(), &file)
+            .map_err(|reason| anyhow::anyhow!("cannot read workspace file: {reason:?}"))?;
+        let Some(old) = original else {
+            return self.quote(&file, fact.first, fact.last);
+        };
+        let source = Source {
+            path: file.clone(),
+            text,
+            outline: OnceCell::new(),
+        };
+        let Located::At(line) =
+            locate(&source, &checker.langs, &old.excerpt, old.symbol.as_deref())
+        else {
+            bail!("job lines changed or ambiguous after landing");
+        };
+        let fresh = self.quote(&file, line, line + old.excerpt.lines().count() - 1)?;
+        ensure!(
+            fresh.excerpt == old.excerpt && !fresh.uncommitted,
+            "job lines missing from landed commit"
+        );
+        Ok(fresh)
+    }
+
+    pub(crate) fn file_job_fact(
+        &self,
+        actor: NoteActor<'_>,
+        fact: &super::explain_reply::JobFact,
+    ) -> Result<()> {
+        let evidence = self.landed_quote(fact)?;
+        self.store_claim(actor, &fact.text, vec![evidence], true)?;
+        Ok(())
     }
 
     /// Files a claim under a slug of its text and commits only that record.
@@ -354,6 +428,16 @@ impl Vault {
         actor: NoteActor<'_>,
         text: &str,
         evidence: Vec<Evidence>,
+    ) -> Result<Claim> {
+        self.store_claim(actor, text, evidence, false)
+    }
+
+    fn store_claim(
+        &self,
+        actor: NoteActor<'_>,
+        text: &str,
+        evidence: Vec<Evidence>,
+        deduplicate: bool,
     ) -> Result<Claim> {
         ensure!(self.exists(), "this room has no vault");
         let text = single_line(text);
@@ -374,13 +458,20 @@ impl Vault {
         let bytes = toml::to_string(&claim)?;
 
         let _lock = self.lock()?;
+        if deduplicate {
+            let key = claim_key(&claim.text, &claim.evidence);
+            if let Some(existing) = self
+                .read_claims()?
+                .claims
+                .into_iter()
+                .find(|other| claim_key(&other.text, &other.evidence) == key)
+            {
+                return Ok(existing);
+            }
+        }
         let folder = self.root.join(CLAIMS_FOLDER);
         fs::create_dir_all(&folder)?;
-        ensure!(
-            fs::symlink_metadata(&folder)?.is_dir(),
-            "invalid vault folder {}",
-            folder.display()
-        );
+        ensure_folder(&folder)?;
         let name = write_numbered_as(&folder, &slug(&claim.text), "toml", bytes.as_bytes())?;
         let path = format!("{CLAIMS_FOLDER}/{name}");
         if let Err(error) = self.commit_paths(actor.writer(), "File a claim", &[&path]) {
@@ -481,11 +572,15 @@ impl Vault {
 
     /// Every stored claim, by id.
     pub fn claims(&self) -> Result<Claims> {
-        let mut found = Claims::default();
         if !self.exists() {
-            return Ok(found);
+            return Ok(Claims::default());
         }
         let _lock = self.lock_shared()?;
+        self.read_claims()
+    }
+
+    fn read_claims(&self) -> Result<Claims> {
+        let mut found = Claims::default();
         let entries = match fs::read_dir(self.root.join(CLAIMS_FOLDER)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(found),

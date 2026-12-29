@@ -6,13 +6,12 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
 };
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 #[cfg(unix)]
 use chrono::TimeDelta;
 use chrono::Utc;
@@ -329,29 +328,4 @@ fn tree(root: &Path) -> Result<BTreeMap<PathBuf, (FileType, u64, SystemTime)>> {
     let mut entries = BTreeMap::new();
     walk(root, &mut entries)?;
     Ok(entries)
-}
-
-#[test]
-#[ignore = "measures snapshot time on an existing room"]
-fn snapshot_time_on_this_repo() -> Result<()> {
-    let path = env::var_os("ROOMIA_SNAPSHOT_ROOM")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.roomia"));
-    let room = Room::open(path).context("set ROOMIA_SNAPSHOT_ROOM to an initialized room")?;
-    let mut times = Vec::with_capacity(50);
-    for _ in 0..50 {
-        let start = Instant::now();
-        RoomView::build(
-            &room,
-            &Options {
-                mode: Mode::ReadOnly,
-                now: Utc::now(),
-                progress_bytes: 65_536,
-            },
-        )?;
-        times.push(start.elapsed());
-    }
-    times.sort_unstable();
-    println!("50 snapshots: p50 {:?}, p95 {:?}", times[24], times[47]);
-    Ok(())
 }

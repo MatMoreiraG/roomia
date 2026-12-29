@@ -168,26 +168,50 @@ mod tests {
     }
 
     #[test]
-    fn agy_locks_junior_and_any_effort() {
-        assert_eq!(locked("agy"), ["junior"]);
-        assert!(role_lock("agy", Role::Operator).is_none());
-        assert!(effort_lock("agy", None, Some("gemini-4-hydrogen-high")).is_some());
-    }
-
-    #[test]
-    fn cursor_locks_intern_and_junior_and_any_effort() {
-        assert_eq!(locked("cursor"), ["intern", "junior"]);
-        assert!(role_lock("cursor", Role::Operator).is_none());
-        assert!(effort_lock("cursor", Some("Pro"), Some("auto")).is_some());
-    }
-
-    #[test]
-    fn devin_locks_intern_and_junior_any_effort_and_paid_models_on_free() {
-        assert_eq!(locked("devin"), ["intern", "junior"]);
-        assert!(effort_lock("devin", None, None).is_some());
-        assert!(model_lock("devin", "Free", "swe-2-flash").is_none());
-        assert!(model_lock("devin", "Free", "claude-sonnet-4").is_some());
-        assert!(model_lock("devin", "Pro", "claude-sonnet-4").is_none());
+    fn each_agent_locks_its_roles_efforts_and_models() {
+        // (agent, locked roles, a role that stays open)
+        for (agent, roles, open) in [
+            ("agy", &["junior"][..], Some(Role::Operator)),
+            ("cursor", &["intern", "junior"], Some(Role::Operator)),
+            ("devin", &["intern", "junior"], None),
+            ("opencode", &[], None),
+            ("local", &["junior", "senior"], Some(Role::Viewer)),
+        ] {
+            assert_eq!(locked(agent), roles, "{agent}");
+            if let Some(role) = open {
+                assert!(role_lock(agent, role).is_none(), "{agent}");
+            }
+        }
+        assert!(locked_roles("opencode").is_none());
+        // (agent, plan, model, effort is locked)
+        for (agent, plan, model, is_locked) in [
+            ("agy", None, Some("gemini-4-hydrogen-high"), true),
+            ("cursor", Some("Pro"), Some("auto"), true),
+            ("devin", None, None, true),
+            ("opencode", None, Some("any"), true),
+            // Copilot: only on the Free plan with `auto`.
+            ("copilot", Some("Free"), Some("auto"), true),
+            ("copilot", Some("Pro"), Some("auto"), false),
+            ("copilot", Some("Free"), Some("gpt-5"), false),
+        ] {
+            assert_eq!(
+                effort_lock(agent, plan, model).is_some(),
+                is_locked,
+                "{agent} {plan:?} {model:?}"
+            );
+        }
+        // Devin's paid models are locked on the Free plan.
+        for (plan, model, is_locked) in [
+            ("Free", "swe-2-flash", false),
+            ("Free", "claude-sonnet-4", true),
+            ("Pro", "claude-sonnet-4", false),
+        ] {
+            assert_eq!(
+                model_lock("devin", plan, model).is_some(),
+                is_locked,
+                "{plan} {model}"
+            );
+        }
     }
 
     #[test]
@@ -198,25 +222,6 @@ mod tests {
         for agent in ["agy", "cursor", "codex", "claude", "local"] {
             assert!(sandbox_lock(agent).is_none(), "{agent}");
         }
-    }
-
-    #[test]
-    fn opencode_locks_any_effort_but_no_role() {
-        assert!(effort_lock("opencode", None, Some("any")).is_some());
-        assert!(locked_roles("opencode").is_none());
-    }
-
-    #[test]
-    fn copilot_locks_effort_only_on_free_with_auto() {
-        assert!(effort_lock("copilot", Some("Free"), Some("auto")).is_some());
-        assert!(effort_lock("copilot", Some("Pro"), Some("auto")).is_none());
-        assert!(effort_lock("copilot", Some("Free"), Some("gpt-5")).is_none());
-    }
-
-    #[test]
-    fn local_locks_junior_and_senior() {
-        assert_eq!(locked("local"), ["junior", "senior"]);
-        assert!(role_lock("local", Role::Viewer).is_none());
     }
 
     #[test]

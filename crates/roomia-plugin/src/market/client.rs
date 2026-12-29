@@ -1,17 +1,16 @@
 //! Fetch, verify and cache the signed marketplace feeds.
 //!
-//! The client downloads `<base>/plugins/{verified,community,revoked}.toml` and their
-//! `.sig` files over HTTPS, verifies each with the pinned keys against persistent
-//! rollback state and keeps the last verified copy for offline use. Everything lives in
-//! one private directory (`Paths::market`):
+//! Downloads `<base>/plugins/{verified,community,revoked}.toml` and `.sig` files over HTTPS,
+//! verifies each with pinned keys against persistent rollback state, and keeps the last
+//! verified copy for offline use in the private `Paths::market` directory:
 //!
 //! - `FEED.state`: rollback checkpoint written by `market::verify` (`FEED.state.lock` and
 //!   `FEED.state.tmp.N` are reserved for it)
 //! - `FEED.toml` and `FEED.toml.sig`: the last verified bytes and signature
 //!
-//! The first run of a feed initializes its state. A feed that has no state file but does
-//! have a cached copy or a lock file ran before, so the missing state is an error. It is
-//! never initialized again silently, since an old signed copy cannot prove freshness.
+//! A feed's first run initializes its state. With a cached copy or lock file but no state
+//! file, the feed ran before, so missing state is an error: an old signed copy cannot prove
+//! freshness and must not be silently reinitialized.
 
 use std::{
     fs,
@@ -43,11 +42,6 @@ pub const MAX_AGE_DAYS: i64 = 14;
 
 const FETCH_SECONDS: &str = "30";
 
-/// The pinned keys of this build. Tests and other callers pass their own list instead.
-pub fn pinned_keys() -> &'static [[u8; 32]] {
-    PINNED_KEYS
-}
-
 /// One signed feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feed {
@@ -57,8 +51,6 @@ pub enum Feed {
 }
 
 impl Feed {
-    pub const ALL: [Self; 3] = [Self::Revoked, Self::Verified, Self::Community];
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Verified => "verified",

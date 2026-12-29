@@ -1,12 +1,9 @@
 //! The wiki's pages, written by code from the notes in the run log. No model is called here.
-//!
-//! `vault/wiki/` holds `Home.md`, `All files.md` and one page per explained file under `files/`,
-//! named after the file, so writing again replaces the page instead of adding one. The pages are
-//! for the person: they are not vault notes, so nothing that gives agents their memory reads them.
-//!
-//! A page carries the digest of its own body. Code replaces only a page whose digest still
-//! matches, or an empty file (what following a link to a missing page leaves behind). Anything
-//! else at a page's path is a person's text and is kept.
+//! `vault/wiki/` holds `Home.md`, `All files.md` and one page per explained file under `files/`, named after the file,
+//! so writing again replaces the page. The pages are for the person: they are not vault notes, so nothing that gives
+//! agents their memory reads them.
+//! A page carries the digest of its own body. Code replaces only a page whose digest still matches, or an empty file
+//! (what following a link to a missing page leaves behind). Anything else at a page's path is person's text and kept.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,6 +18,7 @@ use sha2::{Digest, Sha256};
 use super::{
     CODE_WRITER, Vault,
     claims::{self, ClaimCheck, ClaimKey, Verdict},
+    ensure_folder,
     explain::Plan,
     explain_log::{RunLog, key},
     explain_reply::{ReplyClaim, ReplyNote, map_links},
@@ -53,6 +51,8 @@ pub struct PagesWritten {
 struct Labels {
     all_files: &'static str,
     claims: &'static str,
+    /// The heading of one part of a file explained in several, before `first-last`.
+    lines: &'static str,
     partly: &'static str,
     /// A page notice when a claim it cites needs a look.
     claims_stale: &'static str,
@@ -65,6 +65,7 @@ struct Labels {
 const ENGLISH: Labels = Labels {
     all_files: "All files",
     claims: "Claims",
+    lines: "Lines",
     partly: "Only part of this file is explained so far.",
     claims_stale: "Some claims need a look.",
     claim_stale: "needs a look",
@@ -75,6 +76,7 @@ const ENGLISH: Labels = Labels {
 const PORTUGUESE: Labels = Labels {
     all_files: "Todos os arquivos",
     claims: "Afirmações",
+    lines: "Linhas",
     partly: "Só parte deste arquivo foi explicada até agora.",
     claims_stale: "Algumas afirmações precisam de revisão.",
     claim_stale: "precisa de revisão",
@@ -154,10 +156,18 @@ impl Vault {
                     None => partly = true,
                 }
             }
-            let notes: Vec<&ReplyNote> = calls
+            let notes: Vec<Part> = calls
                 .iter()
-                .flat_map(|&call| log.entries()[call].reply.iter().flatten())
-                .filter(|note| note.file == *file)
+                .map(|&call| &log.entries()[call])
+                .flat_map(|entry| {
+                    let of_file = || entry.ranges.iter().filter(|range| range.file == *file);
+                    let first = of_file().map(|range| range.first).min().unwrap_or(1);
+                    let last = of_file().map(|range| range.last).max().unwrap_or(first);
+                    let notes = entry.reply.iter().flatten();
+                    notes
+                        .filter(|note| note.file == *file)
+                        .map(move |note| Part { first, last, note })
+                })
                 .collect();
             if notes.is_empty() {
                 continue;
@@ -272,11 +282,7 @@ impl Vault {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
-            ensure!(
-                fs::symlink_metadata(&folder)?.is_dir(),
-                "invalid vault folder {}",
-                folder.display()
-            );
+            ensure_folder(&folder)?;
         }
         Ok(folder.join(name))
     }
@@ -311,26 +317,31 @@ pub(super) fn is_untouched(path: &str, bytes: &[u8]) -> bool {
         })
 }
 
+/// Where the page of `file` goes below `wiki/files/`, before any numbering.
+pub(super) fn page_key(file: &str) -> String {
+    let parts: Vec<String> = file
+        .split('/')
+        .map(|part| {
+            let part: String = unbracketed(part)
+                .chars()
+                .map(|c| if matches!(c, '#' | '^' | '|') { '-' } else { c })
+                .collect();
+            // Dot folders are hidden from the person, and some are ignored by the vault's git.
+            match part.strip_prefix('.') {
+                Some(rest) => format!("dot_{rest}"),
+                None => part,
+            }
+        })
+        .collect();
+    parts.join("/")
+}
+
 /// The page of each file, as a vault path without `.md`. Names that would meet are numbered.
 fn page_names<'a>(files: &BTreeSet<&'a str>) -> BTreeMap<&'a str, String> {
     let mut taken = BTreeSet::new();
     let mut names = BTreeMap::new();
     for &file in files {
-        let parts: Vec<String> = file
-            .split('/')
-            .map(|part| {
-                let part: String = unbracketed(part)
-                    .chars()
-                    .map(|c| if matches!(c, '#' | '^' | '|') { '-' } else { c })
-                    .collect();
-                // Dot folders are hidden from the person, and some are ignored by the vault's git.
-                match part.strip_prefix('.') {
-                    Some(rest) => format!("dot_{rest}"),
-                    None => part,
-                }
-            })
-            .collect();
-        let base = format!("{WIKI_FOLDER}/files/{}", parts.join("/"));
+        let base = format!("{WIKI_FOLDER}/files/{}", page_key(file));
         let mut name = base.clone();
         let mut number = 2;
         while !taken.insert(name.to_lowercase()) {
@@ -360,18 +371,25 @@ fn page_links(text: &str, links: &BTreeMap<&str, &str>) -> String {
     })
 }
 
-/// The body of a file's page. A file cut into ranges may have a note from each of several calls.
+/// The note one call wrote about lines `first` to `last` of a file.
+struct Part<'a> {
+    first: usize,
+    last: usize,
+    note: &'a ReplyNote,
+}
+
+/// The body of a file's page. A file explained in several calls gets a heading for each part.
 /// `stale` holds the check of each stored claim that needs a look, by [`claims::claim_key`].
 fn file_page(
     file: &str,
-    notes: &[&ReplyNote],
+    parts: &[Part],
     partly: bool,
     links: &BTreeMap<&str, &str>,
     stale: &BTreeMap<ClaimKey, ClaimCheck>,
     labels: &Labels,
 ) -> String {
     let mut body = format!("# {file}\n");
-    let claims: Vec<&ReplyClaim> = notes.iter().flat_map(|note| &note.claims).collect();
+    let claims: Vec<&ReplyClaim> = parts.iter().flat_map(|part| &part.note.claims).collect();
     let cited = |claim: &ReplyClaim| stale.get(&claims::claim_key(&claim.text, &claim.evidence));
     if partly {
         let _ = write!(body, "\n*{}*\n", labels.partly);
@@ -379,8 +397,11 @@ fn file_page(
     if claims.iter().any(|claim| cited(claim).is_some()) {
         let _ = write!(body, "\n*{}*\n", labels.claims_stale);
     }
-    for note in notes {
-        let _ = write!(body, "\n{}\n", page_links(&note.text, links));
+    for part in parts {
+        if parts.len() > 1 {
+            let _ = write!(body, "\n## {} {}-{}\n", labels.lines, part.first, part.last);
+        }
+        let _ = write!(body, "\n{}\n", page_links(&part.note.text, links));
     }
     if !claims.is_empty() {
         let _ = write!(body, "\n## {}\n\n", labels.claims);
@@ -662,6 +683,36 @@ mod tests {
         assert!(b.contains("- b adds two (`b.rs:2`)\n"));
         assert!(!b.contains("need a look"));
         Ok(())
+    }
+
+    #[test]
+    fn a_file_explained_in_parts_gets_a_heading_for_each() {
+        let note = |text: &str| ReplyNote {
+            file: "a.rs".into(),
+            text: text.into(),
+            links: Vec::new(),
+            claims: Vec::new(),
+        };
+        let (one, two) = (note("Opens the file."), note("Closes it."));
+        let page = |parts: &[Part]| {
+            let (links, stale) = (BTreeMap::new(), BTreeMap::new());
+            file_page("a.rs", parts, false, &links, &stale, &ENGLISH)
+        };
+        let first = |last| Part {
+            first: 1,
+            last,
+            note: &one,
+        };
+        let second = Part {
+            first: 91,
+            last: 120,
+            note: &two,
+        };
+        assert_eq!(
+            page(&[first(90), second]),
+            "# a.rs\n\n## Lines 1-90\n\nOpens the file.\n\n## Lines 91-120\n\nCloses it.\n"
+        );
+        assert_eq!(page(&[first(90)]), "# a.rs\n\nOpens the file.\n");
     }
 
     #[test]

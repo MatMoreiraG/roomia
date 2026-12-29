@@ -10,10 +10,45 @@ your instructions, settings, hooks and MCP servers, and it can write your `~/.cl
 Two things replace that:
 
 - A worker login: one login folder per account that only called agents use.
-- A worker folder: plain files that say what a called agent gets.
+- A worker folder: plain files that say what a called agent gets. Each role has one.
 
-This covers Claude and Codex, extra accounts such as `claude2` included. Other agents are unchanged.
-The leader, the quota readers and your own sessions keep the account's own folder.
+Logins and folders are for Claude and Codex, extra accounts such as `claude2` included. The other
+agents get only the instructions of their role, in the prompt. The leader, the quota readers and
+your own sessions keep the account's own folder.
+
+## Instructions per role
+
+Every called agent gets instructions for its role: what it may do, how far it goes alone, when to
+stop and what to report. roomia has a built-in text for `intern`, `junior` and `senior`. It holds the
+rules a leader would otherwise repeat in each prompt, such as no test suite, no commits and only the
+declared files. The role still sets the permissions, and these files only tell the agent how to work.
+
+They are plain files in roomia's config folder, made at the first call of each role or at
+`roomia worker login`:
+
+```text
+workers/intern/instructions.md
+workers/junior/instructions.md
+workers/senior/instructions.md
+```
+
+Edit one and the next call uses it. To go back to the built-in text:
+
+```sh
+roomia worker reset junior
+```
+
+The text it replaces is kept in `instructions.old.md` in the same folder, and the other files of the
+folder stay as they are. For a folder in the room, delete it to use the global one again.
+
+| Agent | How it gets the instructions |
+|---|---|
+| Claude | `--append-system-prompt-file`, with and without the worker login |
+| Codex | `-c developer_instructions=...`, with and without the worker login |
+| agy, OpenCode, Cursor, Copilot, Devin, local | in the prompt |
+
+`worker.instructions` in the job record and result is the file that was used, and `roomia call`
+prints it to stderr. It is missing when the folder has no instructions or the file is empty.
 
 ## Sign in once per account
 
@@ -30,9 +65,28 @@ roomia never reads, copies or writes the credentials in that folder. It runs the
 command (`claude auth status`, `codex login status`) and uses only the exit status, which it keeps
 for 60 seconds.
 
-Until the folder is signed in, a call runs as it did before, with the account's own folder. The job
-result says so in one line, in `worker.note`, with the command to run. `roomia call` prints that line
-to stderr. A config folder that is not a registered account has no worker login.
+Until the folder is signed in, a call uses the account's own folder, settings and permissions, and
+only the instructions of its worker folder. The job result says so in one line, in `worker.note`,
+with the command to run. `roomia call` prints that line to stderr. A config folder that is not a
+registered account has no worker login.
+
+Your own instructions are left out before the sign-in only where the CLI has an option for it:
+
+| Agent | Your own instructions without a worker login |
+|---|---|
+| Claude, account folder other than `~/.claude` | `CLAUDE.md` left out with `--setting-sources project,local`. The account's `settings.json` is passed again with `--settings`, so its sign-in, hooks and permissions stay. |
+| Claude, account folder `~/.claude` | `~/.claude/CLAUDE.md` and `~/.claude/rules/` left out with a `claudeMdExcludes` setting, because dropping the `user` source does not leave them out of a checkout below your home folder. The `user` source stays for the settings, so your personal skills and agents load too. |
+| Claude with `--settings` or `--setting-sources` in its routing `args` | may load, and the note says so |
+| Codex | `AGENTS.md` may load, and the note says so |
+| agy, OpenCode, Cursor, Copilot, Devin, local | may load, and the note says so |
+
+With the first of these, the account's settings go before those of the project, and other parts of
+your own Claude setup that are not in `settings.json`, such as your personal skills, commands and
+agents, are left out with the `user` source too.
+
+Every called Claude agent, with or without a worker login, runs with
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. The leader does not. A `CLAUDE.md` in a folder above the
+checkout, such as `~/CLAUDE.md`, counts as the project's and still loads.
 
 Signed in means the status command exits with 0, and not signed in means it exits with 1. When the
 worker login folder exists and the answer is neither (the command could not run, took more than
@@ -65,22 +119,30 @@ different worker folders can run at the same time.
 Claude also gets `--setting-sources project` and `--strict-mcp-config`. Codex also gets
 `--ignore-user-config`.
 
-roomia looks for a folder in this order:
-
-1. `workers/<name>/` in the room folder (`.roomia/workers/<name>/`), only when the room is trusted.
-2. `workers/<name>/` in roomia's config folder.
-
-roomia creates the global `default` when it is missing, at `roomia worker login` or at the first call
-that needs it. It never changes an existing one. To go back to the first version, delete the folder.
-
 ## Choose a folder for a call
 
-Pass `worker` to `call_agent` or `--worker NAME` to `roomia call`. Without it the call uses
-`default`, the room's one first. The `worker` field of the job records the login (`worker` or
-`account`), the folder name and its path.
+Pass `worker` to `call_agent` or `--worker NAME` to `roomia call`. The folder with that name is used:
+the one in the room folder (`.roomia/workers/<name>/`) when the room is trusted, else the one in
+roomia's config folder.
 
-A continued job uses `default` unless the call names a folder. A review round, a fix round and a
-conversation keep the folder of their job.
+Without a name, the call takes the first of these that exists:
+
+1. `workers/<role>/` in the room folder, only when the room is trusted.
+2. `workers/default/` in the room folder, only when the room is trusted.
+3. `workers/<role>/` in roomia's config folder.
+4. `workers/default/` in roomia's config folder, when you changed it.
+5. The built-in folder of the role, which roomia then makes at place 3.
+
+So a `default` you edited stays in use for every role, and roomia makes no role folders beside it.
+Run `roomia worker reset ROLE` to start using one for a role. A `default` that still is as roomia made
+it is passed over. roomia never changes an existing folder; only `reset` does, and only its
+instructions.
+
+The `worker` field of the job records the login (`worker` or `account`), the instructions file and,
+with the worker login, the folder name and its path. A dry run shows the same and creates nothing.
+
+A continued job uses the folder of its role unless the call names one. A review round, a fix round
+and a conversation keep the folder of their job.
 
 ## What still loads
 
@@ -90,10 +152,11 @@ conversation keep the folder of their job.
 
 These do not load with a worker login:
 
+- Your own `CLAUDE.md` or `AGENTS.md`, and your settings, hooks and MCP servers.
 - `.claude/settings.local.json` in the project. It is your private file for your own sessions.
 - `.mcp.json` in the project. The worker folder decides the MCP servers. Copy a server into
   `mcp.json` to give it to called agents.
-- The default model in your Codex `config.toml`. Set it in roomia's settings instead.
+- The default model in your Codex `config.toml`. Name the model in the call instead.
 - Tokens, keys and gateway addresses in the environment of your shell.
 
 ## What it refuses
@@ -160,11 +223,15 @@ uses that login.
 
 ## Main functions
 
-- `for_call` decides, before anything is spent, which login and folder a call uses.
+- `for_call` decides, before anything is spent, which login, folder and instructions a call uses.
 - `bind` looks the folder up again when the job starts, because it or the room's trust may have
-  changed while the job waited. It decides a fresh call without a worker login again, in case the
-  login was signed in meanwhile.
-- `prepare` builds the CLI options from the folder just before the CLI starts.
-- `resolve` finds a folder by name and checks its links.
+  changed while the job waited, and makes a built-in one that is missing. It decides a fresh call
+  without a worker login again, in case the login was signed in meanwhile.
+- `prepare` builds the CLI options just before the CLI starts: `options` with the worker login,
+  `account_options` without it.
+- `prompt_text` gives the instructions as a part of the prompt, for the agents without folders.
+- `Places::for_role` is the lookup order, and `Places::find` finds a folder by name and checks its
+  links.
+- `built_in` holds the built-in texts, and `reset` puts one back.
 - `login_dir` and `login_account` map an account to its worker login folder.
-- `ensure_default` creates the global `default`.
+- `ensure_role_folders` creates the global folders of the roles.

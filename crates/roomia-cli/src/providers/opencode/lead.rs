@@ -42,9 +42,5 @@ pub(crate) fn session(resume: Option<&Resume>) -> Result<SessionArgs> {
     let Some(id) = resume.session.clone() else {
         bail!("OpenCode needs the session id to resume (roomia lead opencode --resume ID)");
     };
-    Ok(SessionArgs {
-        args: vec!["--session".into(), id.clone()],
-        id: Some(id),
-        ..SessionArgs::default()
-    })
+    Ok(SessionArgs::with_id("--session", id))
 }

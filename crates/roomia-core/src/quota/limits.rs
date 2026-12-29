@@ -746,10 +746,7 @@ impl BudgetsFile {
         apply: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
     ) -> Result<(), SaveError> {
         let path = self.toml.path().to_owned();
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = crate::state::parent_or_dot(&path);
         let io = |error: io::Error| SaveError::Io(format!("writing {}: {error}", path.display()));
         fs::create_dir_all(parent).map_err(io)?;
         let _lock = directory_lock(parent).map_err(|error| SaveError::Io(format!("{error:#}")))?;

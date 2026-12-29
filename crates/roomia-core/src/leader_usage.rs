@@ -187,15 +187,20 @@ pub struct SessionShare {
 }
 
 impl SessionShare {
-    pub fn summary(self) -> String {
+    /// Only the windows with an observed rise; `None` when there is none.
+    pub fn summary(self) -> Option<String> {
         use roomia_i18n::t;
-        let percent = |value: Option<f32>| match value {
-            Some(value) => format!("{value:.1}%"),
-            None => t("leader_usage.unknown", "unknown").to_owned(),
-        };
-        t("leader_usage.windows", "5 h {five_hour} · weekly {weekly}")
-            .replace("{five_hour}", &percent(self.five_hour))
-            .replace("{weekly}", &percent(self.weekly))
+        let part = |text: &str, value: f32| text.replace("{share}", &format!("{value:.1}%"));
+        let parts: Vec<_> = [
+            self.five_hour
+                .map(|value| part(t("leader_usage.five_hour", "5 h {share}"), value)),
+            self.weekly
+                .map(|value| part(t("leader_usage.weekly", "weekly {share}"), value)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 }
 
@@ -257,12 +262,17 @@ pub struct RoomUsage {
 
 impl RoomUsage {
     pub fn session_summary(self) -> String {
-        roomia_i18n::t(
-            "leader_usage.session",
-            "Leader session {tokens} · observed quota use {windows}",
-        )
-        .replace("{tokens}", &self.session.summary())
-        .replace("{windows}", &self.session_share.summary())
+        use roomia_i18n::t;
+        let mut text = t("leader_usage.session", "Leader session {tokens}")
+            .replace("{tokens}", &self.session.summary());
+        if let Some(windows) = self.session_share.summary() {
+            text.push_str(" · ");
+            text.push_str(
+                &t("leader_usage.observed", "observed quota use {windows}")
+                    .replace("{windows}", &windows),
+            );
+        }
+        text
     }
 }
 
@@ -340,11 +350,7 @@ pub fn for_room(
 }
 
 pub fn load(path: &Path) -> Vec<Entry> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    crate::state::read_json_lines(path)
 }
 
 fn is_throttled(existing: &Entry, now_unix: i64) -> bool {
@@ -669,6 +675,24 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_shares_are_not_shown() {
+        assert_eq!(SessionShare::default().summary(), None);
+        let weekly = SessionShare {
+            five_hour: None,
+            weekly: Some(1.0),
+        };
+        assert_eq!(weekly.summary().as_deref(), Some("weekly 1.0%"));
+        let usage = RoomUsage {
+            session: TokenTotals::default(),
+            session_share: SessionShare::default(),
+            session_updated_at: 0,
+            today: TokenTotals::default(),
+            week: TokenTotals::default(),
+        };
+        assert!(!usage.session_summary().contains("quota"));
+    }
+
+    #[test]
     fn room_usage_counts_only_the_rooms_sessions_by_window() {
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default();
         let entry = |session: &str, room: Option<&str>, input, age: TimeDelta| Entry {
@@ -735,11 +759,8 @@ mod tests {
             });
             assert_eq!(found, Some(("current", 2, now.timestamp(), 2, 6)));
         }
-    }
 
-    #[test]
-    fn a_room_with_only_future_sessions_has_no_usage() {
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        // A room with only future sessions has no usage.
         let entries = [
             room_entry("next second", 1, now.timestamp() + 1),
             room_entry("next week", 2, (now + TimeDelta::days(7)).timestamp()),

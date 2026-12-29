@@ -166,6 +166,37 @@ pub fn set(path: &Path, trusted: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Removes a folder from the trusted list. Only removes trust and never grants it; still works
+/// when the folder no longer exists on disk.
+pub fn remove(path: &Path) -> Result<PathBuf> {
+    remove_in(&state::base()?, path)
+}
+
+fn remove_in(base: &Path, path: &Path) -> Result<PathBuf> {
+    let _lock = lock_updates(base)?;
+    let resolved = match roomia_platform::fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
+    {
+        check_rename(base, &resolved)?;
+        if resolved != path {
+            check_rename(base, path)?;
+        }
+    }
+    update_locked(base, &resolved, false)?;
+    if resolved != path {
+        update_locked(base, path, false)?;
+    }
+    Ok(resolved)
+}
+
 #[cfg(any(
     windows,
     target_os = "macos",
@@ -193,6 +224,14 @@ pub fn notice(room: &Room) -> String {
     )
 }
 
+/// [`notice`] worded to the user, for their own terminal.
+pub fn user_notice(room: &Room) -> String {
+    format!(
+        "untrusted: to trust this folder, run `roomia trust {}`",
+        shell_quote(&room.workspace().to_string_lossy())
+    )
+}
+
 pub(crate) fn shell_quote(text: &str) -> String {
     if !text.is_empty()
         && text
@@ -202,5 +241,37 @@ pub(crate) fn shell_quote(text: &str) -> String {
         text.to_owned()
     } else {
         format!("'{}'", text.replace('\'', "'\"'\"'"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_in_drops_existing_and_deleted_trusted_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("state");
+        std::fs::create_dir_all(&base)?;
+        let existing = dir.path().join("project-a");
+        let deleted = dir.path().join("project-b");
+        std::fs::create_dir_all(&existing)?;
+        std::fs::create_dir_all(&deleted)?;
+        let existing_canon = roomia_platform::fs::canonicalize(&existing)?;
+        let deleted_canon = roomia_platform::fs::canonicalize(&deleted)?;
+
+        update_locked(&base, &existing_canon, true)?;
+        update_locked(&base, &deleted_canon, true)?;
+        std::fs::remove_dir(&deleted)?;
+
+        remove_in(&base, &existing)?;
+        let left: BTreeSet<PathBuf> = state::read_json(&path_in(&base))?;
+        assert!(!left.contains(&existing_canon));
+        assert!(left.contains(&deleted_canon));
+
+        remove_in(&base, &deleted_canon)?;
+        let left: BTreeSet<PathBuf> = state::read_json(&path_in(&base))?;
+        assert!(left.is_empty(), "{left:?}");
+        Ok(())
     }
 }

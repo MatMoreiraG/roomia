@@ -1,10 +1,8 @@
-//! The sidebar's room menu (right click on a room): Rename with the saved leader sessions, and
-//! the Delete dialog's choices, presets and removal. The functions that touch the disk block; the
-//! views run them on background threads. Hide is `settings::set_room_hidden`.
-//!
-//! Delete never removes the project folder or any file of the project. The path checks and the
-//! steps that remove room data are core's `room_data`, which `roomia rooms delete` uses too. The
-//! other steps go through core's registry and leader-history stores in the state folder.
+//! The sidebar's room menu (right click): Rename with saved leader sessions, and the Delete
+//! dialog's choices, presets and removal. Disk functions block; views run them on background
+//! threads. Hide is `settings::set_room_hidden`. Delete never removes the project folder or any
+//! project file: path checks and removal steps are core's `room_data`, shared with
+//! `roomia rooms delete`; other steps use core's registry and leader-history stores.
 
 use std::{
     collections::BTreeSet,
@@ -241,7 +239,11 @@ mod words {
         )
         .replace("{error}", error)
     }
-    #[allow(dead_code)]
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    )))]
     pub fn rename_linux_only() -> &'static str {
         t(
             "room_actions.rename_linux_only",

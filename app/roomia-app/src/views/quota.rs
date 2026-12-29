@@ -81,6 +81,16 @@ impl RoomiaApp {
                 .hover(|style| style.bg(hsla(c.hover)))
                 .on_click(cx.listener(|this, _, _, cx| this.refresh_quota(cx)))
         });
+        let test = pill(theme, text::test_model(), c.text, c.line_soft)
+            .id("open-model-test")
+            .tooltip(tip(
+                text::test_model_tooltip().into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+            ))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(c.hover)))
+            .on_click(cx.listener(|this, _, _, cx| this.open_scores(cx)));
         div()
             .flex_1()
             .min_w_0()
@@ -129,6 +139,7 @@ impl RoomiaApp {
                         .child(text::updated(&clock(age))),
                 )
             })
+            .child(test)
             .child(refresh)
     }
 
@@ -213,15 +224,7 @@ impl RoomiaApp {
             QuotaStatus::Error(error) => (
                 div()
                     .id("quota-error")
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
                     .text_color(hsla(c.warn))
-                    .tooltip(tip(
-                        error.clone().into(),
-                        theme.clone(),
-                        self.fonts.ui.clone(),
-                    ))
                     .child(error.clone())
                     .into_any_element(),
                 None,
@@ -229,15 +232,7 @@ impl RoomiaApp {
             QuotaStatus::Availability(status) => (
                 div()
                     .id("quota-availability")
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
                     .text_color(hsla(if status.available { c.good } else { c.warn }))
-                    .tooltip(tip(
-                        status.text.clone().into(),
-                        theme.clone(),
-                        self.fonts.ui.clone(),
-                    ))
                     .child(status.text.clone())
                     .into_any_element(),
                 None,
@@ -451,6 +446,17 @@ mod text {
 
     pub fn refresh() -> &'static str {
         t("quota.refresh", "Refresh")
+    }
+
+    pub fn test_model() -> &'static str {
+        t("quota.test_model", "Test")
+    }
+
+    pub fn test_model_tooltip() -> &'static str {
+        t(
+            "quota.test_model_tooltip",
+            "Test a model on this computer and see the results. Shows the cost before anything runs.",
+        )
     }
 
     pub fn title() -> &'static str {

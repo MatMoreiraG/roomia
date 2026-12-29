@@ -28,12 +28,14 @@ pub use limits::{
 mod opencode;
 
 pub use opencode::{
-    FreeAllowance, ProviderState, ProviderStatus, free_allowance, learn_opencode_providers,
-    model_provider, opencode_providers, read_opencode, read_opencode_cached, return_time,
+    FreeAllowance, ProviderState, ProviderStatus, clear_provider, free_allowance,
+    learn_opencode_providers, model_provider, opencode_providers, read_opencode,
+    read_opencode_cached, return_time,
 };
 pub(crate) use opencode::{
-    opencode_limited, out_of_balance, record_model_busy, record_opencode_limit,
-    record_opencode_success, record_provider_limit, record_provider_outcome,
+    clear_command, opencode_limited, out_of_balance, provider_out_reason, record_model_busy,
+    record_opencode_limit, record_opencode_success, record_provider_limit, record_provider_out,
+    record_provider_outcome, refusal_reason,
 };
 
 pub(crate) use cursor::record_cursor_limit;
@@ -47,10 +49,10 @@ pub use agy::{read_agy, refresh_agy, refresh_agy_forced};
 
 #[cfg(test)]
 pub(crate) use claude::read_claude_cached;
-pub use claude::{cache_claude_status, read_claude, read_claude_account, read_claude_saved};
+pub use claude::{cache_claude_status, read_claude_account};
 pub(crate) use claude::{claude_cache_dir, claude_info, write_claude_cache};
 
-pub use codex::{cache_codex_rates, read_codex, read_codex_account};
+pub use codex::{cache_codex_rates, read_codex_account};
 pub(crate) use codex::{codex_sessions, rollouts, worker_sessions};
 #[cfg(test)]
 pub(crate) use codex::{read_codex_in, write_codex_cache};
@@ -169,17 +171,6 @@ impl Quota {
     /// Checks the configured caps against the readings now, without a forecast.
     pub fn check_limits(&self) -> Result<()> {
         self.check_caps(Default::default(), Utc::now())
-    }
-
-    /// Reads a limited window as unknown, for a call that goes ahead despite the limit: the
-    /// preferred OpenCode model when every row of the list is unavailable.
-    pub fn lift_limit(&mut self) {
-        for window in &mut self.windows {
-            if window.used == Reading::Limited {
-                window.used = Reading::Unknown;
-                window.resets_at = None;
-            }
-        }
     }
 
     /// Refuse before dispatch when a provider says a window is exhausted, so the work can go to

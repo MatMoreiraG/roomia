@@ -13,15 +13,13 @@ use std::{
 
 use anyhow::{Context, Result};
 
-/// Legitimate mentions, as (path suffix, fragment, the whole line without its indentation; empty
-/// allows any line). `platform/mod.rs` (roomia-core) lists `.netrc` in `SECRET_PATHS`, the set of
-/// paths the sandbox refuses to expose to a job; naming the file there is protection, not a read.
-///
-/// The others are the only way to `.roomia-secret`, where older versions saved a pasted token or
-/// key and which the accounts set up with one still use (#340): its name, the one place that
-/// opens it (for reading only), the function that returns its value and that function's two
-/// callers, the CLI's account environment and the core adapter. Each may appear once, so a new
-/// reader, or anything that writes or deletes the file, fails here.
+/// Legitimate mentions, as (path suffix, fragment, whole line without indentation; empty allows any line). `platform/mod.rs`
+/// (roomia-core) lists `.netrc` in `SECRET_PATHS`, paths the sandbox refuses to expose to a job; naming it there is
+/// protection, not a read.
+/// The others are the only way to `.roomia-secret`, where older versions saved a pasted token or key and which accounts set up
+/// with one still use (#340): its name, the one place opening it (read only), the function returning its value and its two
+/// callers, the CLI account environment and core adapter. Each may appear once, so a new reader, or anything writing or
+/// deleting the file, fails here.
 const ALLOWED: &[(&str, &str, &str)] = &[
     ("platform/mod.rs", ".netrc", ""),
     (
@@ -55,7 +53,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "env.extend(roomia_core::accounts::saved_login_env(account)?);",
     ),
     (
-        "roomia-core/src/adapter.rs",
+        "roomia-core/src/adapter/follow_up.rs",
         "saved_login_env",
         "let env = crate::accounts::saved_login_env(&account)?;",
     ),

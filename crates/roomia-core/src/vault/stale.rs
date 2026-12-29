@@ -1,15 +1,11 @@
-//! Staleness: whether what a note says about the code may no longer hold. It is computed on read
-//! from the note's anchors and `checked`, never stored as a status.
-//!
-//! - `file#needle`: the window from the first line holding the needle to the next line at the
-//!   same or lower indentation (in prose, to the end of the paragraph or section), at most
-//!   [`WINDOW_LINES`] lines. A changed window is `maybe outdated`; a needle or file that is gone
-//!   is `anchor lost`.
-//! - `file` or `folder/`: lines changed since `checked` (per file the larger of added and
-//!   removed), uncommitted changes and new files included. At least max([`MIN_CHANGED_LINES`],
-//!   10% of the lines) is `maybe outdated`, less is `drift`.
-//! - Renames since `checked` are followed. Without git, the hashes taken when the note was filed
-//!   are the baseline; with none the state is `unknown`.
+//! Staleness: whether what a note says about the code may no longer hold. Computed on read from the note's anchors and
+//! `checked`, never stored as a status.
+//! - `file#needle`: the window from the first line holding the needle to the next line at the same or lower
+//!   indentation (prose: to the end of paragraph or section), at most [`WINDOW_LINES`] lines. Changed window is `maybe
+//!   outdated`; missing needle or file is `anchor lost`.
+//! - `file` or `folder/`: lines changed since `checked` (per file larger of added and removed), uncommitted changes
+//!   and new files included. At least max([`MIN_CHANGED_LINES`], 10% of lines) is `maybe outdated`, less is `drift`.
+//! - Renames since `checked` are followed. Without git, filing-time hashes are the baseline; with none, `unknown`.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},

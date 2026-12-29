@@ -164,17 +164,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opencode_variants_keep_the_base_models_plan_check() {
-        for (model, free) in [
-            ("opencode/deepseek-v4.1-flash-free#low", Some(true)),
-            ("opencode/kimi-k3.1-pro#low", Some(false)),
-            ("groq/openai/gpt-oss-120b#high", None),
-        ] {
-            assert_eq!(model_is_free("opencode", model), free);
-        }
-    }
-
-    #[test]
     fn labels_follow_the_research_table() {
         let expected = [
             ("claude", "Pro"),
@@ -260,6 +249,14 @@ mod tests {
         assert_eq!(model_is_free("devin", "swe-2-1-high"), Some(false));
         assert_eq!(model_is_free("local", "anything"), Some(true));
         assert_eq!(model_is_free("nobody", "x"), None);
+        // An OpenCode `#effort` variant keeps the base model's plan check.
+        for (model, free) in [
+            ("opencode/deepseek-v4.1-flash-free#low", Some(true)),
+            ("opencode/kimi-k3.1-pro#low", Some(false)),
+            ("groq/openai/gpt-oss-120b#high", None),
+        ] {
+            assert_eq!(model_is_free("opencode", model), free);
+        }
     }
 
     #[test]

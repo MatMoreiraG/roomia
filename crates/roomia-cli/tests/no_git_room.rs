@@ -31,7 +31,7 @@ fn init_without_git_explains_and_creates_nothing() -> Result<()> {
     assert!(stderr.contains("is not a git repository"), "{stderr}");
     assert!(stderr.contains("one worktree") || stderr.contains("own git worktree"));
     assert!(
-        stderr.contains("git init && git add -A && git commit -m \"first commit\""),
+        stderr.contains("git init && git add -A && git commit --allow-empty -m \"first commit\""),
         "{stderr}"
     );
     assert!(!project.join(".roomia").exists(), "room files were created");

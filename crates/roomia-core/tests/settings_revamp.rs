@@ -1,6 +1,5 @@
 //! Regression tests for settings revamp features (#265):
-//! unknown-key preservation with `model_permissions`, `call_defaults` strictness,
-//! built-in model marks, `model_verdict` precedence, dotted model id round-trips,
+//! unknown-key preservation with `model_permissions`, built-in model marks, `model_verdict` precedence, dotted model id round-trips,
 //! and `sandbox_ack` confirmation fingerprinting.
 //!
 //! Each test works in its own temp dir, never the real config or home folder.
@@ -80,45 +79,6 @@ fn unknown_top_level_keys_survive_saving_a_model_mark() -> Result<()> {
     assert_eq!(
         on_disk["future_section"],
         json!({ "nested": [1, 2], "label": "keep" })
-    );
-    Ok(())
-}
-
-#[test]
-fn unknown_key_in_call_defaults_agent_fails_while_unknown_top_level_loads() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-
-    let top_level = write_settings(
-        &dir,
-        r#"{
-  "future_top_level": { "v": 1 },
-  "call_defaults": {
-    "claude": { "model": "claude-sonnet-5-5" }
-  }
-}"#,
-    )?;
-    let loaded = SettingsFile::load(&top_level)?;
-    assert_eq!(loaded.unknown(), ["future_top_level"]);
-    assert_eq!(
-        loaded.settings().call_defaults["claude"].model.as_deref(),
-        Some("claude-sonnet-5-5")
-    );
-
-    let nested = write_settings(
-        &dir,
-        r#"{
-  "call_defaults": {
-    "claude": { "model": "claude-sonnet-5-5", "unknown_field": true }
-  }
-}"#,
-    )?;
-    let Err(error) = SettingsFile::load(&nested) else {
-        panic!("unknown key inside call_defaults.claude should fail to load");
-    };
-    let text = format!("{error:#}");
-    assert!(
-        text.contains("call_defaults.claude.unknown_field") && text.contains("is not a setting"),
-        "unexpected error: {text}"
     );
     Ok(())
 }
@@ -235,36 +195,19 @@ fn model_verdict_picks_the_stricter_of_model_and_effort_marks() -> Result<()> {
         }
       }
     }
-  },
-  "call_defaults": {
-    "claude": {
-      "model": "claude-sonnet-5-5",
-      "effort": "low"
-    }
   }
 }"#,
     )?;
     let loaded = SettingsFile::load(&path)?;
     let settings = loaded.settings();
-    let default = settings.call_defaults.get("claude");
 
     // Direct + Direct (and Direct + omitted effort) -> Direct.
     assert_eq!(
-        model_verdict(
-            settings,
-            "claude",
-            None,
-            Some("claude-sonnet-5-5"),
-            Some("low")
-        ),
+        model_verdict(settings, "claude", Some("claude-sonnet-5-5"), Some("low")),
         CallVerdict::Direct
     );
     assert_eq!(
-        model_verdict(settings, "claude", None, Some("claude-sonnet-5-5"), None),
-        CallVerdict::Direct
-    );
-    assert_eq!(
-        model_verdict(settings, "claude", default, None, None),
+        model_verdict(settings, "claude", Some("claude-sonnet-5-5"), None),
         CallVerdict::Direct
     );
 
@@ -273,64 +216,43 @@ fn model_verdict_picks_the_stricter_of_model_and_effort_marks() -> Result<()> {
         model_verdict(
             settings,
             "claude",
-            None,
             Some("claude-sonnet-5-5"),
             Some("medium")
         ),
         CallVerdict::Ask { .. }
     ));
     assert!(matches!(
-        model_verdict(settings, "claude", None, Some("claude-ask"), Some("low")),
+        model_verdict(settings, "claude", Some("claude-ask"), Some("low")),
         CallVerdict::Ask { .. }
     ));
 
     // Blocked model refuses regardless of effort.
     assert!(matches!(
-        model_verdict(
-            settings,
-            "claude",
-            None,
-            Some("claude-opus-5-5"),
-            Some("low")
-        ),
+        model_verdict(settings, "claude", Some("claude-opus-5-5"), Some("low")),
         CallVerdict::Refuse { .. }
     ));
     assert!(matches!(
-        model_verdict(settings, "claude", None, Some("claude-opus-5-5"), None),
+        model_verdict(settings, "claude", Some("claude-opus-5-5"), None),
         CallVerdict::Refuse { .. }
     ));
 
     // Direct model with Blocked effort refuses.
     assert!(matches!(
-        model_verdict(
-            settings,
-            "claude",
-            None,
-            Some("claude-sonnet-5-5"),
-            Some("max")
-        ),
+        model_verdict(settings, "claude", Some("claude-sonnet-5-5"), Some("max")),
         CallVerdict::Refuse { .. }
     ));
     // Ask model with Blocked effort also refuses.
     assert!(matches!(
-        model_verdict(settings, "claude", None, Some("claude-ask"), Some("max")),
+        model_verdict(settings, "claude", Some("claude-ask"), Some("max")),
         CallVerdict::Refuse { .. }
     ));
     Ok(())
 }
 
 #[test]
-fn set_model_permission_preserves_dots_cleans_on_remove_and_pairs_with_call_defaults() -> Result<()>
-{
+fn set_model_permission_preserves_dots_and_cleans_on_remove() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = write_settings(
-        &dir,
-        r#"{
-  "call_defaults": {
-    "codex": { "model": "gpt-6.3-astra" }
-  }
-}"#,
-    )?;
+    let path = write_settings(&dir, "{}")?;
     let mut file = SettingsFile::load(&path)?;
 
     // Dotted model id round-trips as a single object key without splitting on `.`.
@@ -363,17 +285,13 @@ fn set_model_permission_preserves_dots_cleans_on_remove_and_pairs_with_call_defa
         ModelPermission::Direct
     );
 
-    // Blocking a model that is the account's call_defaults model refuses default calls;
-    // unsetting call_defaults.codex.model clears that default cleanly.
+    // Blocking a model refuses the calls that name it.
     file.set_model_permission("codex", "gpt-6.3-astra", Some(ModelPermission::Blocked))?;
-    let default = file.settings().call_defaults.get("codex");
     assert!(matches!(
-        model_verdict(file.settings(), "codex", default, None, None),
+        model_verdict(file.settings(), "codex", Some("gpt-6.3-astra"), None),
         CallVerdict::Refuse { .. }
     ));
-    file.unset("call_defaults.codex.model")?;
     let reloaded = SettingsFile::load(&path)?;
-    assert!(reloaded.settings().call_defaults.is_empty());
     assert_eq!(
         reloaded.settings().model_mark("codex", "gpt-6.3-astra"),
         ModelPermission::Blocked

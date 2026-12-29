@@ -1,30 +1,22 @@
-//! Disk index v1 for big vaults (plan H12, pure part): one versioned binary file per vault that
-//! holds what the graph and the map need of every note, so the Memory tab can open without
-//! reading a single `.md`. The `.md` files stay the truth; this file is a discardable cache under
-//! `$XDG_CACHE_HOME/roomia/vault-index/<vault-id>/`.
-//!
-//! Format (all integers little endian):
-//! - header: magic, schema, app version, vault id, git HEAD, build time, note count, `map_seed`,
-//!   hash of `critical_paths`, body length, body hash, header hash;
-//! - body: an interned string table (end offsets + one UTF-8 blob), one fixed 64-byte record per
-//!   note sorted by path, then the aliases and the link targets as CSR arrays of string ids.
-//!
-//! Schema 2 (plan H13) adds each note's raw frontmatter block (fences included) as a string, so
-//! the Memory tab can answer every frontmatter question (writer, outcome, session fields...) from
-//! the index and read a note's body only when it is opened or searched.
-//!
-//! Open reads the file once, checks both hashes and every offset and id, and then serves the
-//! records straight from the bytes: there is no per-note decode or allocation, which is what makes
-//! a 1M-note open cost one read plus one linear check. Anything wrong is an [`Invalid`], and the
-//! caller rebuilds ([`open_or_rebuild`]); a bad file never panics and is never partly trusted.
-//!
-//! The wiring (lock, stat walk, git diff, which paths to read again) is `vault_index_sync.rs`;
-//! `memory_read.rs` opens the Memory tab from it and keeps it current.
+//! Disk index v1 for big vaults: one versioned binary file per vault holding what the graph and
+//! map need of every note, so the Memory tab opens without reading any `.md`. The `.md` files
+//! stay the truth; this is a discardable cache under `$XDG_CACHE_HOME/roomia/vault-index/<vault-id>/`.
+//! Format (integers little endian): a header (magic, schema, app version, vault id, git HEAD,
+//! build time, note count, `map_seed`, hash of `critical_paths`, body length, body hash, header
+//! hash); a body with an interned string table (end offsets + one UTF-8 blob), one fixed 64-byte
+//! record per note sorted by path, then aliases and link targets as CSR arrays of string ids.
+//! Schema 2 adds each note's raw frontmatter block (fences included) as a string; schema 4 adds
+//! whether the wiki holds pages ([`BuildMeta::wiki`]).
+//! Open reads the file once, checks both hashes and every offset and id, then serves records
+//! straight from the bytes with no per-note decode or allocation, so a 1M-note open costs one
+//! read plus one linear check. Anything wrong is an [`Invalid`] and the caller rebuilds
+//! ([`open_or_rebuild`]); a bad file never panics and is never partly trusted. Wiring is
+//! `vault_index_sync.rs`; `memory_read.rs` opens the Memory tab from it and keeps it current.
 
 use std::{
     collections::{BTreeSet, HashMap},
     fmt,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -33,7 +25,7 @@ use roomia_core::vault::{note::Note, stale::Staleness};
 use super::memory::{GraphFacts, GraphNote, MemoryNote};
 
 /// Bump on any change to the layout or to what a record means; an older file is rebuilt.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 const MAGIC: [u8; 8] = *b"RMVXIDX\0";
 /// "No string" in an optional string slot.
 const NONE: u32 = u32::MAX;
@@ -99,6 +91,8 @@ pub struct BuildMeta {
     pub map_seed: u64,
     /// See [`critical_hash`].
     pub critical_hash: u64,
+    /// Whether the wiki's pages were indexed: the room's `[vault] wiki` at build time.
+    pub wiki: bool,
 }
 
 /// The header of a valid index.
@@ -353,6 +347,7 @@ impl VaultIndex {
         if schema != SCHEMA_VERSION {
             return Err(Invalid::Schema(schema));
         }
+        let wiki = cursor.take(1)?[0] != 0;
         let app_version = cursor.short_str()?;
         let vault_id = cursor.u64()?;
         let head = cursor.short_str()?;
@@ -375,6 +370,7 @@ impl VaultIndex {
                 built_at_ns,
                 map_seed,
                 critical_hash,
+                wiki,
             },
             note_count,
         };
@@ -757,6 +753,16 @@ pub fn write_atomic(path: &Path, index: &VaultIndex) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether the index at `path` holds the wiki's pages, from its first bytes: cheap enough to ask at
+/// every poll. `None` when there is no index of this schema.
+pub fn built_with_wiki(path: &Path) -> Option<bool> {
+    let mut start = [0; 13];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .ok()?;
+    (start[..8] == MAGIC && read_u32(&start, 8) == SCHEMA_VERSION).then_some(start[12] != 0)
+}
+
 /// `<cache>/roomia/vault-index/<vault-id>/index.bin`, never inside the vault.
 pub fn index_path(cache_root: &Path, vault_id: u64) -> PathBuf {
     cache_root
@@ -1057,6 +1063,7 @@ fn encode(meta: &BuildMeta, entries: &[IndexEntry]) -> Result<Vec<u8>, Invalid> 
     let mut out = Vec::with_capacity(body.len() + 128);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
+    out.push(u8::from(meta.wiki));
     push_short_str(&mut out, &meta.app_version)?;
     out.extend_from_slice(&meta.vault_id.to_le_bytes());
     push_short_str(&mut out, meta.head.as_deref().unwrap_or(""))?;

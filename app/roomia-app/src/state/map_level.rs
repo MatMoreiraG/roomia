@@ -1,10 +1,8 @@
 //! The graph's Map level (zoomed out): the biome map, one land per folder with notes, and a few
-//! dots per region. Pure state, no GPUI.
-//!
-//! Everything a Map frame needs is worked out once per layout ([`MapLevel::build`]): which notes
-//! sit in which region, their importance, and the best [`MAX_DOTS_PER_REGION`] of each region
-//! already placed. A frame then walks regions and those dots only, so its cost does not grow
-//! with the number of notes.
+//! dots per region. Pure state, no GPUI. Everything a frame needs is worked out once per layout
+//! ([`MapLevel::build`]): which notes sit in which region, their importance, and the best
+//! [`MAX_DOTS_PER_REGION`] of each already placed. A frame walks only regions and those dots,
+//! so cost does not grow with note count.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -99,7 +97,7 @@ pub fn ghost_spot(map: &BiomeMap, open: u8, toward: Vec2) -> Vec2 {
 /// What the Map level needs to know about one note.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapNote<'a> {
-    /// The note's folder (first path segment): its region's name.
+    /// The key of the note's land (see `lands`): its region's name.
     pub folder: &'a str,
     /// Stable per-note hash; picks the dot's spot in its region.
     pub salt: u64,
@@ -154,7 +152,7 @@ impl std::fmt::Debug for MapLevel {
     }
 }
 
-/// The map's input for these notes: one category per folder, weighted by importance. The
+/// The map's input for these notes: one category per land (`MapNote::folder`), weighted by importance. The
 /// sidebar card groups notes the same way, so both get the same map (and share its cache).
 pub fn map_input(seed: u64, notes: &[MapNote]) -> MapInput {
     map_input_with_links(seed, notes, &[])
@@ -167,6 +165,7 @@ pub fn map_input_with_links(seed: u64, notes: &[MapNote], edges: &[(usize, usize
     for note in notes {
         let cat = cats.entry(note.folder).or_insert_with(|| CatInput {
             name: note.folder.to_owned(),
+            label: None,
             weight: 0.0,
             notes: 0,
         });

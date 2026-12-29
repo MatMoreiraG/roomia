@@ -1,17 +1,10 @@
-//! Coverage and fact-check numbers for the vault.
-//!
-//! Three independent pieces, all pure over their inputs:
-//!
-//! - [`coverage`] compares an [`Inventory`] with the notes: per kind, how many expected notes are
-//!   `written`, `brief`, `stub` or missing. Covered means `written` + `brief`, never `stub`.
-//! - [`fact_check`] reads the prose of one note (never its front matter, generated regions or
-//!   fenced code) and reports inline-code identifiers, paths and sections that the inventory does
-//!   not know. A caller may pass a probe (for example `git grep -F -q`) for names the inventory
-//!   does not hold, such as external crates.
+//! Coverage and fact-check numbers for the vault. Three independent pure pieces:
+//! - [`coverage`] compares an [`Inventory`] with notes: per kind, expected notes that are `written`, `brief`, `stub` or
+//!   missing; covered means `written` + `brief`, never `stub`.
+//! - [`fact_check`] reads a note's prose (never front matter, generated regions or fenced code) and reports inline-code
+//!   identifiers, paths and sections the inventory does not know; a caller may pass a probe (for example `git grep -F -q`)
+//!   for names not in the inventory, such as external crates.
 //! - [`scan_secrets`] finds likely secrets and reports only their kind and line.
-
-// Ingest redaction and the CLI `coverage` command use this module; `fact_check` waits for lint.
-#![allow(dead_code)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -555,23 +548,19 @@ impl<'a> Known<'a> {
     }
 }
 
+#[cfg(test)]
 /// Checks the prose of a note against `inventory`. Front matter, generated regions and fenced
 /// code are skipped. See [`fact_check_with`] for a fallback probe.
 pub fn fact_check(text: &str, inventory: &Inventory) -> Vec<FactIssue> {
     fact_check_with(text, inventory, &|_| false)
 }
 
-/// Like [`fact_check`]; a mention the inventory does not know is still accepted when
-/// `probe(token)` is true (the caller can search the workspace, e.g. `git grep -F -q`).
-///
-/// Mentions checked, each inline-code span on its own:
-/// - a path (contains `/` or ends with `.rs`) must be a tracked file or folder; `path#anchor`
-///   also needs `anchor` to be defined in that file (else a missing section);
-/// - `[table]` must be a settings table (else a missing section);
-/// - a `snake_case`, `CamelCase`, `name()` or `a::b::name` token must be a known name; `::`
-///   paths that start outside the workspace (`std::`, other crates) are left alone.
-///
-/// Lines that [`scan_secrets`] flags are skipped, so a secret pasted in code is never echoed.
+/// Like [`fact_check`]; a mention unknown to the inventory is still accepted when `probe(token)` is true (the caller can
+/// search the workspace, e.g. `git grep -F -q`).
+/// Each inline-code span is checked alone: a path (contains `/` or ends `.rs`) must be a tracked file or folder, and
+/// `path#anchor` also needs `anchor` defined there; `[table]` must be a settings table; a `snake_case`, `CamelCase`,
+/// `name()` or `a::b::name` token must be a known name, while `::` paths starting outside the workspace (`std::`,
+/// other crates) are left alone. Lines flagged by [`scan_secrets`] are skipped, so a pasted secret is never echoed.
 pub fn fact_check_with(
     text: &str,
     inventory: &Inventory,

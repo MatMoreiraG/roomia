@@ -1,24 +1,28 @@
-//! `roomia profile list/show/set/diff/reset`, `roomia setup`, `roomia init [NAME]` and the check
-//! that runs before a room comes up. The profile format, configuration readers and agent
-//! checks live in `roomia_core::profile`.
+//! `roomia profile list/show/set/diff/reset/keep/apply/save-as`, `roomia room get/set`,
+//! `roomia setup`, `roomia init [NAME]`, and the pre-start room check. Profile format,
+//! configuration readers and agent checks live in `roomia_core::profile`.
 
 use std::{
     io::{BufRead, Write},
     path::Path,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use roomia_core::{
     accounts::account_dir,
     instances::Instance,
     profile::{
-        self, Check, Profile, Rendered,
-        custom::{self, shown},
+        self, Check, Profile, ROOM_TABLES, Rendered,
+        custom::{self, Seen, shown},
+        fields::{self, FieldKind},
         leader,
         setup::{self, Answer, Draft},
     },
+    roles,
     room::Room,
     route::Settings,
+    sandbox_ack,
+    vault::Vault,
 };
 
 fn refuse(what: String, problems: &[String]) -> Result<()> {
@@ -174,6 +178,208 @@ pub fn set(room: &Room, setting: &str, value: &str, reason: &str, by: &str) -> R
         change.profile,
         room.path().join(leader::LOG).display()
     );
+    Ok(())
+}
+
+/// Who `roomia room set` and `roomia profile keep/apply/save-as` are logged as.
+const BY_CLI: &str = "user (cli)";
+
+/// `roomia room get KEY`: the room's value of one setting. A room.toml setting shows the value in
+/// effect; a routing setting shows what routing.toml holds. Without KEY, every setting.
+pub fn room_get(room: &Room, key: Option<&str>) -> Result<()> {
+    match key {
+        Some(key) => println!("{}", room_value(room, key)?),
+        None => {
+            for (key, value) in room_values(room)? {
+                println!("{key} = {value}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every room.toml setting, then every key routing.toml holds, as [`room_value`] shows them.
+fn room_values(room: &Room) -> Result<Vec<(String, String)>> {
+    let profile = leader::room_profile_of(room.path()).ok().flatten();
+    let mut values: Vec<(String, String)> =
+        fields::for_room(room.path(), profile.as_ref(), account_dir)?
+            .into_iter()
+            .map(|row| {
+                let value = shown_value(room, &row.key, row.value);
+                (row.key, value)
+            })
+            .collect();
+    if !values.iter().any(|(key, _)| key == "vault.wiki") {
+        values.push((
+            "vault.wiki".to_owned(),
+            shown_value(room, "vault.wiki", None),
+        ));
+    }
+    let mut tables = vec![("routing".to_owned(), routing_table(room)?)];
+    while let Some((prefix, table)) = tables.pop() {
+        for (name, value) in table {
+            let key = format!("{prefix}.{name}");
+            match value {
+                toml::Value::Table(table) => tables.push((key, table)),
+                value => {
+                    let value = shown_value(room, &key, Some(value));
+                    values.push((key, value));
+                }
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn routing_table(room: &Room) -> Result<toml::Table> {
+    let text = Seen::read(room.path())?.routing_text().to_owned();
+    let mut document: toml_edit::DocumentMut = text.parse().context("reading routing.toml")?;
+    roles::canonicalize_routing(document.as_table_mut());
+    toml::from_str(&document.to_string()).context("reading routing.toml")
+}
+
+fn shown_value(room: &Room, key: &str, value: Option<toml::Value>) -> String {
+    match value {
+        Some(toml::Value::String(text)) => text,
+        Some(value) => value.to_string(),
+        // The one wiki switch outside the field list; unset means on.
+        None if key == "vault.wiki" => Vault::at(room.path(), &room.workspace()).wiki().to_string(),
+        None => match fields::room_field(key) {
+            Some(field) => format!("(not set; default: {})", field.default.listing_text()),
+            None => "(not set)".to_owned(),
+        },
+    }
+}
+
+fn room_value(room: &Room, key: &str) -> Result<String> {
+    let key = roles::current_setting(key);
+    let parts: Vec<&str> = key.split('.').collect();
+    let routing = parts[0] == "routing";
+    ensure!(
+        parts.len() >= if routing { 3 } else { 2 }
+            && parts.iter().all(|part| !part.is_empty())
+            && (routing || ROOM_TABLES.contains(&parts[0])),
+        "{key:?} is not a setting: name one such as room.chairs, vault.wiki or routing.claude.weight"
+    );
+    let value = if routing {
+        let table = routing_table(room)?;
+        let mut value = table.get(parts[1]);
+        for part in &parts[2..] {
+            value = value.and_then(|value| value.get(part));
+        }
+        value.cloned()
+    } else {
+        let profile = leader::room_profile_of(room.path()).ok().flatten();
+        fields::for_room(room.path(), profile.as_ref(), account_dir)?
+            .into_iter()
+            .find(|row| row.key == key.as_ref())
+            .and_then(|row| row.value)
+    };
+    Ok(shown_value(room, &key, value))
+}
+
+/// `text` as the value of `key`: TOML, a bare word being a string. A setting that holds text
+/// keeps a number or `true` as written.
+fn setting_value(key: &str, text: &str) -> toml::Value {
+    let value = leader::value_from_text(text);
+    let takes_text = fields::room_field(key)
+        .is_some_and(|field| matches!(field.kind, FieldKind::Text | FieldKind::Choice(_)));
+    if takes_text && !value.is_str() {
+        toml::Value::String(text.to_owned())
+    } else {
+        value
+    }
+}
+
+/// After a write of the user's: brings the difference file up to date and names the agents whose
+/// senior role now needs the user's confirmation. The write is done, so a failure here is quiet.
+pub(crate) fn after_write(room: &Room) {
+    let _ = difference(room);
+    let unconfirmed = || -> Result<Vec<String>> {
+        let routing = Settings::load(room.path())?;
+        let policy = roles::Policy::load(room)?;
+        let mut agents = Vec::new();
+        for agent in sandbox_ack::senior_without_sandbox(&routing, &policy, policy.trusted) {
+            if sandbox_ack::needs_confirmation(&agent, room, &routing, &policy)? {
+                agents.push(agent);
+            }
+        }
+        Ok(agents)
+    };
+    for agent in unconfirmed().unwrap_or_default() {
+        eprintln!(
+            "{agent} can run senior without a sandbox and is not confirmed: run `roomia sandbox \
+             confirm {agent}`"
+        );
+    }
+}
+
+/// `roomia room set KEY VALUE`, as the app's Room and Settings pages write it.
+pub fn room_set(room: &Room, key: &str, value: &str) -> Result<()> {
+    let seen = Seen::read(room.path())?;
+    let change = custom::set_one(room.path(), key, setting_value(key, value), &seen, BY_CLI)?;
+    let shown = |value: Option<serde_json::Value>| {
+        value.map_or_else(|| "(not set)".to_owned(), |value| value.to_string())
+    };
+    println!(
+        "{}: {} -> {}",
+        change.setting,
+        shown(change.from),
+        shown(change.to)
+    );
+    after_write(room);
+    Ok(())
+}
+
+/// `roomia profile keep NAME`: the room on another profile, keeping its values.
+pub fn keep(room: &Room, name: &str) -> Result<()> {
+    let seen = Seen::read(room.path())?;
+    custom::link(room.path(), &Profile::load(name)?, &seen, BY_CLI)?;
+    println!("the room is on profile {name} and keeps its values");
+    after_write(room);
+    Ok(())
+}
+
+/// `roomia profile apply NAME`: the room on another profile, taking every one of its values.
+/// Refused when an agent of the profile is not ready here.
+pub fn apply(room: &Room, name: &str) -> Result<()> {
+    let seen = Seen::read(room.path())?;
+    let profile = Profile::load(name)?;
+    let rendered = profile.render(room.path(), account_dir)?;
+    let settings = Settings::parse_at(&rendered.routing, room.path())?;
+    refuse(
+        format!("profile {name} was not applied and nothing was changed"),
+        &profile.missing_agents(room.path(), &room.workspace(), &settings, true),
+    )?;
+    let restored = custom::apply(room.path(), &profile, account_dir, &seen, BY_CLI)?;
+    for setting in &restored {
+        println!(
+            "{}: {} -> {}",
+            setting.name(),
+            shown(setting.room.as_ref()),
+            shown(setting.profile.as_ref())
+        );
+    }
+    println!("the room follows profile {name}");
+    after_write(room);
+    Ok(())
+}
+
+/// `roomia profile save-as NAME`: the room's settings as a new profile, which the room then
+/// follows.
+pub fn save_as(room: &Room, name: &str) -> Result<()> {
+    let seen = Seen::read(room.path())?;
+    let base = match leader::room_profile_of(room.path()) {
+        Ok(Some(profile)) => profile,
+        _ => Profile::load(profile::STANDARD)?,
+    };
+    let path = profile::save_as(room.path(), &base, account_dir, name, None)?;
+    custom::link(room.path(), &Profile::load(name)?, &seen, BY_CLI)?;
+    println!(
+        "saved profile {name} to {}; the room is on it",
+        path.display()
+    );
+    after_write(room);
     Ok(())
 }
 
@@ -516,4 +722,49 @@ pub fn check(name: &str, base: &Path) -> Result<()> {
          back to another profile",
         failed.join(" and ")
     )
+}
+
+// The CLI runs writes only from the user's own terminal, which a test process lacks, so the
+// writes are tested here and the refusal in `tests/profiles.rs`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_set_writes_what_room_get_reads_and_refuses_what_the_readers_refuse() -> Result<()> {
+        let (_state_dir, _state) = crate::temp_state();
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        for (key, value) in [
+            ("room.chairs", "7"),
+            ("vault.wiki", "false"),
+            ("vault.wiki_agent", "codex"),
+            ("routing.codex.weight", "9"),
+        ] {
+            room_set(&room, key, value)?;
+            assert_eq!(room_value(&room, key)?, value, "{key}");
+        }
+        let before = Seen::read(room.path())?;
+        for (key, value) in [("room.chairs", "0"), ("room.chair", "2"), ("chairs", "2")] {
+            assert!(room_set(&room, key, value).is_err(), "{key} = {value}");
+        }
+        assert!(room_value(&room, "chairs").is_err());
+        assert_eq!(Seen::read(room.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn keep_holds_the_rooms_values_and_apply_takes_the_profiles() -> Result<()> {
+        let (_state_dir, _state) = crate::temp_state();
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        room_set(&room, "room.chairs", "7")?;
+        keep(&room, profile::STANDARD)?;
+        assert_eq!(room_value(&room, "room.chairs")?, "7");
+        let followed = leader::room_profile_of(room.path())?.context("no profile")?;
+        assert_eq!(followed.name, profile::STANDARD);
+        apply(&room, profile::STANDARD)?;
+        assert_ne!(room_value(&room, "room.chairs")?, "7");
+        Ok(())
+    }
 }

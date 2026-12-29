@@ -1,16 +1,13 @@
-//! The file the Project tab has open: reading and classifying it (text, binary, image, too large),
-//! its lines, their highlight, and the pure helpers the file view draws with.
+//! The file the Project tab has open: reading and classifying it (text, binary, image, too
+//! large), its lines, their highlight, and pure helpers for the file view.
 //!
-//! - [`load`] runs off the UI thread. It never reads more than the limits allow: a file above
-//!   `max_file_mb` gives only its first [`TOO_LARGE_LINES`] lines, and a binary or an image is
-//!   never read past its first [`BINARY_PROBE`] bytes here (an image is read by the renderer).
-//! - [`FileData`] keeps one `String` and the start of every line. A row borrows its slice, so the
-//!   cost of showing the file is O(visible lines), never O(file).
-//! - [`row_spans`] turns one line and its lexer tokens into the text a row shows (tabs expanded,
-//!   a very long line cut) and contiguous classed spans over that text. The view maps the classes
-//!   to colours; this module knows no colour.
-//! - [`GoTo`] is the small line-number input behind the `l` key.
-//! - [`ImageSlot`] says when the decoded copy of the open image is released.
+//! [`load`] runs off the UI thread and respects limits: a file above `max_file_mb` gives only
+//! its first [`TOO_LARGE_LINES`] lines, and binary or image files are probed only up to
+//! [`BINARY_PROBE`] bytes (the renderer reads images). [`FileData`] keeps one `String` and line
+//! starts so a row borrows its slice, costing O(visible lines). [`row_spans`] turns a line and
+//! its lexer tokens into text (tabs expanded, very long lines cut) and classed spans; the view
+//! maps classes to colours. [`GoTo`] is the small line-number input behind `l`, and
+//! [`ImageSlot`] says when the decoded copy of the open image is released.
 
 use std::{
     fs::File,
@@ -300,13 +297,11 @@ pub struct Row {
 
 /// The text and classed spans of one line.
 ///
-/// - `tokens` are the lexer's byte ranges into `line`, in order and not overlapping; text no token
-///   covers is [`TokenClass::Plain`]. A range outside the line or inside a character is clamped.
-/// - A tab becomes spaces up to the next multiple of [`TAB_COLS`]; they take the class of the tab.
-/// - A control character shows as `·`, so it cannot disturb the layout.
-/// - A line longer than [`MAX_LINE_CHARS`] characters is cut and ends with [`ELLIPSIS`], as a
-///   comment.
-/// - Neighbouring runs of one class are one span.
+/// `tokens` are lexer byte ranges into `line`, ordered and non-overlapping; uncovered text is
+/// [`TokenClass::Plain`], and a range outside the line or inside a character is clamped. A tab
+/// becomes spaces up to the next multiple of [`TAB_COLS`] with the tab's class; a control
+/// character shows as `·` so it cannot disturb layout; a line longer than [`MAX_LINE_CHARS`] is
+/// cut and ends with [`ELLIPSIS`] as a comment; neighbouring runs of one class merge.
 pub fn row_spans(line: &str, tokens: &[Token]) -> Row {
     let mut text = String::with_capacity(line.len().min(MAX_LINE_CHARS + 8));
     let mut spans: Vec<Span> = Vec::new();
@@ -362,6 +357,8 @@ pub enum Preview {
     Binary,
     Text {
         rows: Vec<String>,
+        /// The lexer tokens of each row, as byte ranges into it; empty for an unknown language.
+        tokens: Vec<Vec<Token>>,
         /// 1-based source line number of each row in `rows` (wrapped chunks share their line).
         line_numbers: Vec<usize>,
         max_cols: usize,
@@ -397,26 +394,54 @@ pub fn load_preview(root: &Path, relative: &str) -> Result<Preview, String> {
     }
 
     let mut rows = Vec::new();
+    let mut tokens = Vec::new();
     let mut line_numbers = Vec::new();
+    let lang = HandLexer.language(relative, source.lines().next().unwrap_or(""));
+    let mut state = LexState::default();
     for (ix, mut line) in source.lines().enumerate() {
         let line_number = ix + 1;
+        // The whole line is lexed before it is wrapped, so a token can cross two rows.
+        let mut rest = lang.map_or_else(Vec::new, |lang| HandLexer.line(lang, &mut state, line));
         // Keep very long lines cheap to shape while showing all bytes within the limit.
         while let Some((at, _)) = line.char_indices().nth(MAX_LINE_CHARS) {
             let (head, tail) = line.split_at(at);
             rows.push(head.to_owned());
+            tokens.push(take_row_tokens(&mut rest, at));
             line_numbers.push(line_number);
             line = tail;
         }
         rows.push(line.to_owned());
+        tokens.push(rest);
         line_numbers.push(line_number);
     }
     let max_cols = rows.iter().map(|row| display_cols(row)).max().unwrap_or(0);
     Ok(Preview::Text {
         rows,
+        tokens,
         line_numbers,
         max_cols,
         truncated,
     })
+}
+
+/// Removes the tokens of the first `at` bytes of a line and returns them; those left in `rest`
+/// then count from `at`. A token across the cut is split.
+fn take_row_tokens(rest: &mut Vec<Token>, at: usize) -> Vec<Token> {
+    let mut row = Vec::new();
+    rest.retain_mut(|token| {
+        if token.range.start < at {
+            row.push(Token {
+                range: token.range.start..token.range.end.min(at),
+                class: token.class,
+            });
+        }
+        let keep = token.range.end > at;
+        if keep {
+            token.range = token.range.start.saturating_sub(at)..token.range.end - at;
+        }
+        keep
+    });
+    row
 }
 
 /// Reads and classifies `relative` under `root`. `Err` is a sentence for the UI.
@@ -883,6 +908,34 @@ mod tests {
         };
         assert_eq!(rows.len(), 4);
         assert_eq!(line_numbers, [1, 2, 2, 3]);
+    }
+
+    #[test]
+    fn preview_rows_carry_the_tokens_of_their_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("// {}", "x".repeat(MAX_LINE_CHARS));
+        fs::write(dir.path().join("a.rs"), format!("fn a() {{}}\n{long}\n")).unwrap();
+        let Preview::Text { rows, tokens, .. } = load_preview(dir.path(), "a.rs").unwrap() else {
+            panic!("expected text");
+        };
+        assert_eq!(tokens.len(), rows.len());
+        assert_eq!(
+            tokens[0][0],
+            Token {
+                range: 0..2,
+                class: TokenClass::Keyword
+            }
+        );
+        // A comment cut by the wrap stays a comment on both rows.
+        for (row, tokens) in rows.iter().zip(&tokens).skip(1) {
+            assert_eq!(
+                tokens,
+                &[Token {
+                    range: 0..row.len(),
+                    class: TokenClass::Comment
+                }]
+            );
+        }
     }
 
     #[test]

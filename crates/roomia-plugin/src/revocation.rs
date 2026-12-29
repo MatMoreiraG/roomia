@@ -1,7 +1,6 @@
-//! Signed revocations apply to every origin and channel. The TOML document
-//! contains `generated`, a quoted RFC 3339 `timestamp` and `[[revocations]]`.
-//! Each record has a `reason` and exactly one of `id` or `module_sha256`.
-//! An empty list must explicitly say `revocations = []`.
+//! Signed revocations apply to every origin and channel. The TOML has `generated`, a quoted
+//! RFC 3339 `timestamp`, and `[[revocations]]`. Each record has a `reason` and exactly one of
+//! `id` or `module_sha256`. An empty list must say `revocations = []`.
 
 use std::collections::BTreeMap;
 
@@ -77,8 +76,8 @@ pub(crate) fn verify_with_checkpoint(
 
 type Targets = BTreeMap<String, String>;
 
-/// Check every record and lowercase module hashes in place. The verifier and
-/// the signer share this, so both apply the same rules.
+/// Check every record and lowercase module hashes in place. Shared by verifier and signer so
+/// both apply the same rules.
 pub(crate) fn validate(records: &mut [Record]) -> Result<(Targets, Targets), Error> {
     let mut ids = Targets::new();
     let mut hashes = Targets::new();

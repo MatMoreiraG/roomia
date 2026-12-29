@@ -1,32 +1,23 @@
 //! Replays this repository's history against the claim check (Gate C: at most 1% wrong).
 //!
-//! Lines are quoted with `Vault::quote` at old first-parent commits and checked with
-//! `Vault::check_claims` at later ones, in a throwaway clone. Git alone judges each verdict:
+//! Lines quoted with `Vault::quote` at old first-parent commits are checked with `Vault::check_claims` at later ones
+//! in a throwaway clone. Git alone judges each verdict:
+//! - diff: hunks of `git diff` between old and new blob (renames as `git diff -M`) show whether every quoted line
+//!   survived untouched, side by side, and where;
+//! - `Current` is right when the diff puts the lines at that place. Otherwise `git blame -M -C` decides: right when
+//!   each quoted line with words has the same origin (commit, file, line) at old and reported places. Other
+//!   `Current` verdicts are wrong and listed to read by hand;
+//! - `NeedsLook` is a false alarm when the diff shows the lines untouched in their own file; counted by reason and
+//!   never failing the gate, since symbol changes or gained copies need a look by design.
 //!
-//! - diff: the hunks of `git diff` between the old and the new blob (renames as `git diff -M`
-//!   finds them) say whether every quoted line survived untouched, side by side, and where.
-//! - A `Current` verdict is right when the diff puts the lines at that very place. When it does
-//!   not (a diff shows a move as a removal plus an addition), `git blame -M -C` decides: right
-//!   when each quoted line with words has the same origin (commit, file, line) at the old place
-//!   and at the reported one. Every other `Current` is wrong, and is listed to be read by hand.
-//! - A `NeedsLook` verdict is a false alarm when the diff says the lines survived untouched in
-//!   their own file. They are counted by reason and do not fail the gate: lines that changed
-//!   symbol or gained a copy need a look by design.
+//! Renames are the one thing judge and check both take from `git diff -M`. Three in four claims come from files
+//! that changed afterwards, so alarms are more frequent than for evenly picked claims.
 //!
-//! Renames are the one thing the judge and the check both take from `git diff -M`.
-//! Three in four claims come from files that changed afterwards, so alarms are more frequent
-//! here than for claims picked evenly.
-//!
-//! `ROOMIA_CLAIMS_REPLAY_REPO=DIR cargo test -p roomia-core --test claims_replay -- --nocapture`
-//! replays the history of the checkout DIR instead of this repository's (for example a
-//! bubblewrap checkout): DIR is cloned into the scratch folder and only read, its HEAD is the
-//! tip, and every file a built-in language spec claims is sampled next to the usual list. DIR is
-//! the top folder of a full (not shallow) checkout; give it as an absolute path, since a relative
-//! one is resolved from `crates/roomia-core`.
-//! A named source that cannot be replayed, or a replay that quotes no claims, fails the test
-//! instead of skipping it.
-//!
-//! The report: `cargo test -p roomia-core --test claims_replay -- --nocapture`.
+//! `ROOMIA_CLAIMS_REPLAY_REPO=DIR cargo test -p roomia-core --test claims_replay -- --nocapture` replays DIR
+//! instead: DIR is cloned into the scratch folder and only read, its HEAD is the tip, and every file a built-in
+//! language spec claims is sampled next to the usual list. Give DIR as an absolute path to a full (not shallow)
+//! checkout (relative resolves from `crates/roomia-core`). A named source that cannot be replayed, or a replay
+//! quoting no claims, fails the test instead of skipping it.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},

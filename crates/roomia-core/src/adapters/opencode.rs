@@ -15,18 +15,18 @@ use serde_json::{Map, Value};
 
 use crate::{
     adapter::{
-        self, Adapter, CallMetrics, Config, MeasuredUsage, ModelRow, ProcessLimits, SessionRun,
-        Turn, Usage, command, json_lines, spawn_checked, tokens, turn,
+        self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, SessionRun, Turn, Usage,
+        command, json_lines, spawn_checked, tokens, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
     platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{
-        ProviderState, ProviderStatus, Quota, opencode_limited, out_of_balance, read_opencode,
-        record_model_busy, record_opencode_limit, record_opencode_success, record_provider_limit,
-        record_provider_outcome,
+        ProviderState, ProviderStatus, Quota, clear_command, opencode_limited, out_of_balance,
+        provider_out_reason, read_opencode, record_model_busy, record_opencode_limit,
+        record_opencode_success, record_provider_limit, record_provider_out,
+        record_provider_outcome, refusal_reason,
     },
     room::Room,
-    settings::CallDefault,
     wake_opencode,
 };
 
@@ -78,6 +78,7 @@ pub(super) fn call(
     let mut provider_model = None;
     let mut provider_limit = None;
     let mut no_balance = false;
+    let mut reason = None;
     let mut model_busy_until: Option<DateTime<Utc>> = None;
     let mut handled = None;
     let result = adapter::call(
@@ -108,11 +109,13 @@ pub(super) fn call(
                     }
                     None => opencode_limited(config, now)?.map(Some),
                 };
-                // The preferred row is called anyway when no row is available.
-                if let Some(until) = blocked
-                    && !config.model_row.is_some_and(|row| row.all_unavailable)
-                {
-                    let mut limit = FreeLimit::new(provider, until, true);
+                if let Some(until) = blocked {
+                    let mut limit = FreeLimit::new(provider.clone(), until, true);
+                    if until.is_none()
+                        && let Some(model) = provider_model.as_deref()
+                    {
+                        limit = limit.out().because(provider_out_reason(config, model));
+                    }
                     if limit.provider.is_none() {
                         limit.notes.extend(provider_note(config, room.path(), now));
                     }
@@ -167,6 +170,9 @@ pub(super) fn call(
                                 || ProviderStatus::limit_error(&error)
                             {
                                 no_balance |= out_of_balance(&error);
+                                reason = reason.take().or_else(|| {
+                                    error_message(&event["error"]).and_then(refusal_reason)
+                                });
                                 provider_limit.get_or_insert_with(|| {
                                     let now = Utc::now();
                                     free_limit(&event)
@@ -193,9 +199,12 @@ pub(super) fn call(
             }
             let before_work = !tool_used && steps.metrics.steps.is_none();
             // Mark the provider before any error is built, so it names the mark that was set.
-            let provider_mark = provider_limit
-                .zip(provider_model.as_deref())
-                .and_then(|(stated, model)| mark_provider_limit(config, model, stated));
+            let provider_mark =
+                provider_limit
+                    .zip(provider_model.as_deref())
+                    .and_then(|(stated, model)| {
+                        mark_provider_limit(config, model, stated, no_balance.then_some(&reason))
+                    });
             if let Some((until, sample)) = limit {
                 if let Some(sample) = sample {
                     let _ = sample.collect(config);
@@ -206,7 +215,11 @@ pub(super) fn call(
                 return Err(FreeLimit::busy(provider_model.as_deref(), until, before_work).into());
             }
             if provider_limit.is_some() {
-                return Err(FreeLimit::new(provider, provider_mark, before_work).into());
+                let mut limit = FreeLimit::new(provider, provider_mark, before_work);
+                if no_balance {
+                    limit = limit.out();
+                }
+                return Err(limit.because(reason.take()).into());
             }
             let output = output?;
             let parsed = parse(&output.stdout);
@@ -224,10 +237,20 @@ pub(super) fn call(
                     no_balance = out_of_balance(&text);
                     let until = ProviderStatus::limit_return_time(&text, Utc::now());
                     provider_limit = Some(until);
-                    let mark = provider_model
-                        .as_deref()
-                        .and_then(|model| mark_provider_limit(config, model, until));
-                    return Err(FreeLimit::new(provider, mark, before_work).into());
+                    let message = text
+                        .split_once(ERROR_PREFIX)
+                        .map_or(text.as_str(), |(_, rest)| {
+                            rest.trim_start_matches(':').trim_start()
+                        });
+                    let why = refusal_reason(message);
+                    let mark = provider_model.as_deref().and_then(|model| {
+                        mark_provider_limit(config, model, until, no_balance.then_some(&why))
+                    });
+                    let mut limit = FreeLimit::new(provider, mark, before_work);
+                    if no_balance {
+                        limit = limit.out();
+                    }
+                    return Err(limit.because(why).into());
                 }
                 return Err(error);
             }
@@ -264,15 +287,20 @@ pub(super) fn call(
 }
 
 /// Marks the provider limit and returns when the mark ends; the stated time if it cannot be saved.
+/// `out` (with the provider's reason) marks a provider with no credit, which has no end.
 fn mark_provider_limit(
     config: &Config,
     model: &str,
     stated: Option<DateTime<Utc>>,
+    out: Option<&Option<String>>,
 ) -> Option<DateTime<Utc>> {
-    record_provider_limit(config, model, stated, Utc::now())
-        .ok()
-        .flatten()
-        .or(stated)
+    let now = Utc::now();
+    let marked = if let Some(reason) = out {
+        record_provider_out(config, model, reason.as_deref(), now)
+    } else {
+        record_provider_limit(config, model, stated, now)
+    };
+    marked.ok().flatten().or(stated)
 }
 
 fn role_config(content: &str, role: &crate::roles::Resolved) -> String {
@@ -394,13 +422,13 @@ fn permission_object(config: &mut Map<String, Value>) -> &mut Value {
 pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     let home =
         roomia_platform::fs::canonicalize(home).context("could not resolve OpenCode home")?;
-    state_dirs_with(&home, |var| crate::platform::user_folder(&home, var))
+    state_dirs_with(&home, |var| crate::platform::user_folder(&home, var), true)
 }
 
 /// The state folders of an account kept in `dir`, whose XDG folders are its `config`, `data`,
 /// `state` and `cache` subfolders.
 pub(crate) fn account_state(dir: &Path) -> Result<Vec<PathBuf>> {
-    state_dirs_with(dir, |var| {
+    let xdg = |var: &str| {
         let sub = match var {
             "XDG_CONFIG_HOME" => "config",
             "XDG_DATA_HOME" => "data",
@@ -408,15 +436,19 @@ pub(crate) fn account_state(dir: &Path) -> Result<Vec<PathBuf>> {
             _ => "cache",
         };
         Some(dir.join(sub))
-    })
+    };
+    state_dirs_with(dir, xdg, false)
 }
 
 fn state_dirs_with(
     home: &Path,
     mut xdg_var: impl FnMut(&str) -> Option<PathBuf>,
+    linked_config: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
-    for (var, relative, optional) in [
+    // Every folder is made here, the config one too: OpenCode makes a missing one on start,
+    // and inside the sandbox that fails on a read-only file system.
+    for (var, relative, is_config) in [
         ("XDG_DATA_HOME", ".local/share/opencode", false),
         ("XDG_CACHE_HOME", ".cache/opencode", false),
         ("XDG_STATE_HOME", ".local/state/opencode", false),
@@ -425,9 +457,6 @@ fn state_dirs_with(
         let custom = xdg_var(var).filter(|path| path.is_absolute());
         let (base, tail) = if let Some(base) = custom {
             if !base.try_exists()? {
-                if optional {
-                    continue;
-                }
                 fs::create_dir_all(&base)?;
             }
             let base = roomia_platform::fs::canonicalize(&base)?;
@@ -436,6 +465,24 @@ fn state_dirs_with(
             (home.to_path_buf(), Path::new(relative))
         };
         let path = base.join(tail);
+        // Folders OpenCode loads code from when present (installed packages, and plugin and
+        // tool scripts of its config), made empty so the sandbox binds them read-only before an
+        // agent could make one (see `STATE_CODE`).
+        let loaders: &[&str] = match var {
+            "XDG_CACHE_HOME" => &["bin", "node_modules", "packages"],
+            "XDG_DATA_HOME" => &["bin"],
+            "XDG_CONFIG_HOME" => &["plugin", "plugins", "tool", "tools"],
+            _ => &[],
+        };
+        // A config folder reached through a link (dotfiles) is read-only in the sandbox.
+        if is_config
+            && linked_config
+            && let Some(real) = crate::platform::linked_config_folder(&path)?
+        {
+            crate::platform::make_missing(&real, loaders)?;
+            dirs.push(real);
+            continue;
+        }
         // Check each component before creating directories so an alias cannot widen the bind.
         let mut component_path = base;
         for component in tail.components() {
@@ -447,24 +494,12 @@ fn state_dirs_with(
                     component_path.display()
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if optional {
-                        break;
-                    }
                     fs::create_dir_all(&component_path)?;
                 }
                 Err(error) => return Err(error.into()),
             }
         }
         if path.try_exists()? {
-            // Folders OpenCode loads code from when present (installed packages, and plugin
-            // and tool scripts of its config), made empty so the sandbox binds them read-only
-            // before an agent could make one (see `STATE_CODE`).
-            let loaders: &[&str] = match var {
-                "XDG_CACHE_HOME" => &["bin", "node_modules", "packages"],
-                "XDG_DATA_HOME" => &["bin"],
-                "XDG_CONFIG_HOME" => &["plugin", "plugins", "tool", "tools"],
-                _ => &[],
-            };
             crate::platform::make_missing(&path, loaders)?;
             dirs.push(roomia_platform::fs::canonicalize(&path)?);
             ensure!(dirs.last() == Some(&path), "OpenCode sandbox path changed");
@@ -535,54 +570,6 @@ impl ModelClasses {
     }
 }
 
-pub(crate) fn account_default_model(config: &Config, name: &str) -> Option<String> {
-    let settings = fs::read(opencode_class::config_dir(&config.home).join("settings.json")).ok()?;
-    let settings: Value = serde_json::from_slice(&settings).ok()?;
-    let defaults = settings.get("call_defaults")?;
-    let rows = [config.account.as_deref().unwrap_or(name), name]
-        .into_iter()
-        .find_map(|id| {
-            let entry = CallDefault::deserialize(defaults.get(id)?).ok()?;
-            (!entry.rows().is_empty()).then(|| entry.rows().to_vec())
-        })?;
-    let row = preferred_row(config, &rows, Utc::now())?;
-    Some(rows[row.row - 1].clone())
-}
-
-/// The first enabled row with an available provider, or the first enabled row marked
-/// `all_unavailable`. Zen models are unavailable during the free usage limit.
-pub fn preferred_row(config: &Config, models: &[String], now: DateTime<Utc>) -> Option<ModelRow> {
-    let catalog = cached_catalog(config);
-    first_available(
-        models,
-        &catalog.disabled,
-        |model| match ProviderStatus::for_model(config, model, now) {
-            Some(state) => state == ProviderState::Available,
-            None => matches!(opencode_limited(config, now), Ok(None)),
-        },
-    )
-}
-
-fn first_available(
-    models: &[String],
-    disabled: &[String],
-    available: impl Fn(&str) -> bool,
-) -> Option<ModelRow> {
-    let mut eligible = models.iter().enumerate().filter(|(_, model)| {
-        let id = model.split_once('#').map_or(model.as_str(), |(id, _)| id);
-        !disabled.iter().any(|disabled| disabled == id)
-    });
-    let (first, model) = eligible.next()?;
-    let found = std::iter::once((first, model))
-        .chain(eligible)
-        .find(|(_, model)| available(model));
-    Some(ModelRow {
-        row: found.map_or(first, |(index, _)| index) + 1,
-        rows: models.len(),
-        all_unavailable: found.is_none(),
-    })
-}
-
 /// One model of `/api/model`, for the Settings rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedModel {
@@ -625,6 +612,29 @@ fn listed(models: &Models) -> Vec<ListedModel> {
             })
         })
         .collect()
+}
+
+/// The enabled `provider/model` ids from the cached catalog on disk, or `None` when none is
+/// cached. Reads disk only; never runs the CLI.
+pub fn cached_models(config: &Config) -> Option<Vec<String>> {
+    cached_models_at(&catalog_path(config))
+}
+
+pub(crate) fn cached_models_at(path: &Path) -> Option<Vec<String>> {
+    let catalog = read_catalog_file(path);
+    if !catalog.models.is_empty() {
+        return Some(catalog.models);
+    }
+    let picker = catalog.picker.current()?;
+    // Guard against `Catalog::choices` falling back to the static table when every entry is hidden:
+    // only ids reported by `picker` itself (and not disabled) belong to the cached catalog.
+    let ids: Vec<String> = picker
+        .choices("opencode", "")
+        .into_iter()
+        .map(|choice| choice.id)
+        .filter(|id| !catalog.disabled.contains(id) && picker.reported_efforts(id).is_some())
+        .collect();
+    (!ids.is_empty()).then_some(ids)
 }
 
 /// The `provider/model` ids `opencode models` prints (it reads its own catalog and makes no model
@@ -679,10 +689,11 @@ fn refresh_picker(config: &Config) -> Models {
     models::update_cache(&catalog_path(config), |cache: &mut Models| {
         let now = Utc::now();
         let mut costs = None;
-        let mut changed = cache.picker.refresh(now, || {
+        let mut changed = cache.picker.refresh_result(now, || {
             let api = fetch_api(config)?;
             costs = api.costs;
             api.picker
+                .ok_or_else(|| "the answer had no picker data".to_owned())
         });
         // The same answer carries the prices, so the model list need not ask for them again.
         if let Some(costs) = costs {
@@ -774,25 +785,30 @@ pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tem
 /// and `opencode api --standalone` doesn't wait for that (2.5.0), so this asks until two answers
 /// in a row are the same. Something in the sandbox may print the address or answer in the server's
 /// place, so only the port counts, and time and size are limited.
-fn fetch_api(config: &Config) -> Option<ApiData> {
+fn fetch_api(config: &Config) -> Result<ApiData, String> {
     // Windows lets no program outside connect to a server inside the sandbox, not even with
     // `roomwrap --allow-loopback` (tried on Windows Server 2025).
-    if cfg!(windows) || !crate::instances::executable(&config.home, "curl".as_ref()) {
-        return None;
+    if cfg!(windows) {
+        return Err("not available on Windows yet".to_owned());
+    }
+    if !crate::instances::executable(&config.home, "curl".as_ref()) {
+        return Err("curl is not installed".to_owned());
     }
     let password = wake_opencode::new_password();
     let mut cmd = models::catalog_command("opencode", config);
     cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
         .env(wake_opencode::PASSWORD_ENV, &password);
-    let (cmd, _scratch) = own_run(cmd, config).ok()?;
+    let (cmd, _scratch) = own_run(cmd, config).map_err(|error| format!("{error:#}"))?;
     let deadline = Instant::now() + CATALOG_TIMEOUT;
     let mut data = None;
-    let _ = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
+    let mut listening = false;
+    let served = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
         let line = String::from_utf8_lossy(line);
         let address = line.split_once("listening on http://127.0.0.1:");
         let Some(port) = address.and_then(|(_, port)| port.trim().parse().ok()) else {
             return Ok(());
         };
+        listening = true;
         let mut last = String::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -815,7 +831,11 @@ fn fetch_api(config: &Config) -> Option<ApiData> {
         }
         bail!("the server is no longer needed")
     });
-    data
+    match (data, served) {
+        (Some(data), _) => Ok(data),
+        (None, Err(error)) if !listening => Err(format!("{error:#}")),
+        _ => Err("opencode serve did not answer /api/model".to_owned()),
+    }
 }
 
 /// What is read of a list, in bytes, models, and variants of one model. Far more than there is,
@@ -969,7 +989,7 @@ fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option
         // The server knows every model's price. Older OpenCode versions print them with
         // `models --verbose`, and one without that flag exits with an error, so fall back to the
         // plain list: the providers still show, only the costs are unknown.
-        if let Some(api) = fetch_api(config)
+        if let Ok(api) = fetch_api(config)
             && let Some(costs) = api.costs
         {
             let now = Utc::now();
@@ -1174,14 +1194,28 @@ fn provider_note(config: &Config, room: &std::path::Path, now: DateTime<Utc>) ->
 pub struct FreeLimit {
     provider: Option<String>,
     until: Option<DateTime<Utc>>,
+    /// The provider's own reason, shortened by [`refusal_reason`].
+    reason: Option<String>,
     /// Warnings and notes the call added around the limit; shown after it, never before.
     notes: Vec<String>,
     pub(crate) before_work: bool,
     /// The model that is busy (a shared upstream pool); only it is blocked, not the provider.
     busy_model: Option<String>,
+    /// The provider is out until the user clears it, so the refusal names the command.
+    out: bool,
 }
 
 impl FreeLimit {
+    fn out(mut self) -> Self {
+        self.out = self.provider.is_some();
+        self
+    }
+
+    fn because(mut self, reason: Option<String>) -> Self {
+        self.reason = reason;
+        self
+    }
+
     fn busy(model: Option<&str>, until: DateTime<Utc>, before_work: bool) -> Self {
         Self {
             busy_model: Some(model.unwrap_or("model").to_owned()),
@@ -1193,9 +1227,11 @@ impl FreeLimit {
         Self {
             provider,
             until,
+            reason: None,
             notes: Vec::new(),
             before_work,
             busy_model: None,
+            out: false,
         }
     }
 }
@@ -1213,9 +1249,11 @@ pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
         return FreeLimit {
             provider: limit.provider.clone(),
             until: limit.until,
+            reason: limit.reason.clone(),
             notes,
             before_work: limit.before_work,
             busy_model: limit.busy_model.clone(),
+            out: limit.out,
         }
         .into();
     }
@@ -1241,6 +1279,16 @@ impl std::fmt::Display for FreeLimit {
                 until.with_timezone(&chrono::Local).format("%H:%M")
             )?;
         }
+        if let Some(reason) = &self.reason {
+            write!(f, ": {reason}")?;
+        }
+        if let (true, Some(provider)) = (self.out, &self.provider) {
+            write!(
+                f,
+                " (out until it is cleared: run `{}`)",
+                clear_command(provider)
+            )?;
+        }
         for note in &self.notes {
             write!(f, "\n{note}")?;
         }
@@ -1258,6 +1306,12 @@ fn free_limit(event: &Value) -> Option<Option<TimeDelta>> {
             .filter(|delay| *delay >= 0)
             .and_then(TimeDelta::try_milliseconds)
     })
+}
+
+fn error_message(error: &Value) -> Option<&str> {
+    error["message"]
+        .as_str()
+        .or_else(|| error["data"]["message"].as_str())
 }
 
 pub(crate) fn event_text(event: &Value) -> Option<&str> {
@@ -1282,10 +1336,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         match event["type"].as_str() {
             Some("error") => {
                 let error = &event["error"];
-                let message = error["message"]
-                    .as_str()
-                    .or_else(|| error["data"]["message"].as_str())
-                    .unwrap_or("unknown error");
+                let message = error_message(error).unwrap_or("unknown error");
                 bail!("{ERROR_PREFIX}: {message}");
             }
             Some("text") => {
@@ -1355,39 +1406,6 @@ mod tests {
         );
         assert!(choices[1].variants.is_empty());
         assert!(parse_api_models(r#"{"data": []}"#).is_none());
-    }
-
-    #[test]
-    fn the_first_row_with_an_available_provider_is_taken() {
-        let models = ["kenari/glm", "cheapllm/big#high", "opencode/big-pickle"].map(str::to_owned);
-        let pick = |down: &[&str]| {
-            first_available(&models, &[], |model| {
-                !down.iter().any(|name| model.starts_with(name))
-            })
-            .map(|row| (row.row, row.rows, row.all_unavailable))
-        };
-        assert_eq!(pick(&[]), Some((1, 3, false)));
-        assert_eq!(pick(&["kenari"]), Some((2, 3, false)));
-        assert_eq!(pick(&["kenari", "cheapllm"]), Some((3, 3, false)));
-        assert_eq!(
-            pick(&["kenari", "cheapllm", "opencode"]),
-            Some((1, 3, true))
-        );
-        assert_eq!(first_available(&[], &[], |_| true), None);
-    }
-
-    #[test]
-    fn default_rows_skip_disabled_models_even_when_all_providers_are_unavailable() {
-        let models = ["paid/off#high", "paid/on"].map(str::to_owned);
-        let disabled = ["paid/off".to_owned()];
-        let row = first_available(&models, &disabled, |_| true).unwrap();
-        assert_eq!((row.row, row.rows, row.all_unavailable), (2, 2, false));
-        let fallback = first_available(&models, &disabled, |_| false).unwrap();
-        assert_eq!(
-            (fallback.row, fallback.rows, fallback.all_unavailable),
-            (2, 2, true)
-        );
-        assert_eq!(first_available(&models[..1], &disabled, |_| true), None);
     }
 
     #[test]
@@ -1620,6 +1638,45 @@ mod tests {
         for model in ["paid/big", "paid/half", "paid/unpriced", "local/local"] {
             assert_eq!(models.class(&overrides, model), ProviderClass::Paid);
         }
+    }
+
+    #[test]
+    fn cached_models_reads_enabled_models_from_disk_without_running_cli() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(MODELS_FILE);
+        assert_eq!(cached_models_at(&path), None);
+
+        let now = Utc::now();
+        let api = parse_api(API_SAMPLE).unwrap();
+        let mut full = Models::default();
+        full.set_costs(api.costs.unwrap(), now);
+        full.picker = CatalogCache::fetched(now, api.picker.unwrap());
+        fs::write(&path, serde_json::to_vec(&full)?)?;
+        let listed = cached_models_at(&path).unwrap();
+        assert_eq!(listed, full.models);
+        assert!(!listed.iter().any(|id| id == "paid/off"));
+
+        // A cache with only picker entries still yields its enabled ids.
+        let picker_only = Models {
+            picker: full.picker,
+            ..Models::default()
+        };
+        fs::write(&path, serde_json::to_vec(&picker_only)?)?;
+        let from_picker = cached_models_at(&path).unwrap();
+        assert_eq!(from_picker, full.models);
+        assert!(!from_picker.iter().any(|id| id == "paid/off"));
+
+        // A picker whose entries are all hidden never falls back to the static free list.
+        let hidden =
+            parse_api_models(r#"{"data":[{"providerID":"paid","modelID":"off","enabled":false}]}"#)
+                .unwrap();
+        let all_hidden = Models {
+            picker: CatalogCache::fetched(now, hidden),
+            ..Models::default()
+        };
+        fs::write(&path, serde_json::to_vec(&all_hidden)?)?;
+        assert_eq!(cached_models_at(&path), None);
+        Ok(())
     }
 
     #[test]
@@ -1958,6 +2015,19 @@ custom/unknown
     }
 
     #[test]
+    fn a_provider_limit_shows_the_reason_on_its_first_line() {
+        let reason = refusal_reason("25/25 free calls used today.");
+        let error = anyhow::Error::from(
+            FreeLimit::new(Some("inferall".into()), None, true).because(reason),
+        )
+        .context("note");
+        assert_eq!(
+            limit_first(error).to_string(),
+            "OpenCode provider inferall usage limit reached: 25/25 free calls used today.\nnote"
+        );
+    }
+
+    #[test]
     fn reports_error_event() {
         let out = br#"{"type":"error","sessionID":"ses_2","error":{"type":"provider.no-route","message":"Model unavailable: opencode/nope"}}"#;
         let error = parse(out).unwrap_err().to_string();
@@ -2080,7 +2150,7 @@ printf '\n200'
             hidden_account_dirs: vec![second],
             ..Config::default()
         };
-        let api = fetch_api(&config).context("no model list")?;
+        let api = fetch_api(&config).map_err(anyhow::Error::msg)?;
         assert_eq!(api.costs.context("no prices")?.zero_cost, ["p/m"]);
         // A version without the API falls back to `opencode models`.
         fs::write(account.join("data/opencode/old"), "")?;
@@ -2102,7 +2172,7 @@ printf '\n200'
         let dir = tempfile::tempdir()?;
         let account = roomia_platform::fs::canonicalize(dir.path())?;
         let dirs = account_state(&account)?;
-        let expected: Vec<_> = ["data", "cache", "state"]
+        let expected: Vec<_> = ["data", "cache", "state", "config"]
             .map(|sub| account.join(sub).join("opencode"))
             .into();
         assert_eq!(dirs, expected);
@@ -2114,8 +2184,6 @@ printf '\n200'
         ] {
             assert!(account.join(loader).is_dir(), "{loader}");
         }
-        std::fs::create_dir_all(account.join("config/opencode"))?;
-        assert_eq!(account_state(&account)?.len(), 4);
         assert!(account.join("config/opencode/plugin").is_dir());
         Ok(())
     }
@@ -2127,16 +2195,17 @@ printf '\n200'
         let data = xdg.path().join("data");
         let cache = xdg.path().join("cache");
         let state = xdg.path().join("state");
+        // None of the folders exists yet.
         let config = xdg.path().join("config");
-        fs::create_dir_all(config.join("opencode"))?;
         let home_canon = roomia_platform::fs::canonicalize(home.path())?;
-        let dirs = state_dirs_with(&home_canon, |var| match var {
+        let xdg_var = |var: &str| match var {
             "XDG_DATA_HOME" => Some(data.clone()),
             "XDG_CACHE_HOME" => Some(cache.clone()),
             "XDG_STATE_HOME" => Some(state.clone()),
             "XDG_CONFIG_HOME" => Some(config.clone()),
             _ => None,
-        })?;
+        };
+        let dirs = state_dirs_with(&home_canon, xdg_var, true)?;
         let xdg_canon = roomia_platform::fs::canonicalize(xdg.path())?;
         assert_eq!(
             dirs,

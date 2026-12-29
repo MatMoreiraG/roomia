@@ -161,6 +161,7 @@ impl RoomiaApp {
             return;
         };
         let request = self.memory.wiki.start();
+        let turned = matches!(turn, Some(WikiChange::Wiki(_)));
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -171,6 +172,10 @@ impl RoomiaApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.memory.wiki.finish(request, result);
+                if turned {
+                    // The pages join or leave the tree, the search and the graph now.
+                    app.read_memory(cx);
+                }
                 cx.notify();
             });
         })
@@ -181,8 +186,19 @@ impl RoomiaApp {
     /// Picks the writer and saves it for the room, so automatic updates use it too.
     fn pick_wiki_agent(&mut self, name: &str, cx: &mut Context<Self>) {
         self.memory.wiki.pick_agent(name);
+        self.save_wiki_writer(WikiChange::Agent(name.to_owned()), cx);
+    }
+
+    /// Picks the writer's model and saves both for the room.
+    fn pick_wiki_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        self.memory.wiki.pick_model(model.clone());
+        if let Some(agent) = self.memory.wiki.agent().map(str::to_owned) {
+            self.save_wiki_writer(WikiChange::Model { agent, model }, cx);
+        }
+    }
+
+    fn save_wiki_writer(&mut self, change: WikiChange, cx: &mut Context<Self>) {
         if let Some(room) = self.shell.selected().map(Path::to_owned) {
-            let change = WikiChange::Agent(name.to_owned());
             cx.background_executor()
                 .spawn(async move {
                     if let Err(error) = memory_read::set_wiki(&room, &change) {
@@ -280,14 +296,16 @@ impl RoomiaApp {
                             },
                         )),
                     );
-                column
-                    .child(auto_row)
-                    .child(if listing.parts.is_empty() {
-                        message(words::no_parts(), c.faint).into_any_element()
-                    } else {
-                        self.wiki_part_rows(&listing.parts, cx)
-                    })
-                    .child(self.wiki_footer(&listing.parts, agents, cx))
+                let column = column.child(auto_row);
+                // With nothing to explain the footer's buttons would do nothing: the reason
+                // stands alone.
+                if listing.parts.is_empty() {
+                    column.child(message(words::no_parts(), c.faint))
+                } else {
+                    column
+                        .child(self.wiki_part_rows(&listing.parts, cx))
+                        .child(self.wiki_footer(&listing.parts, agents, cx))
+                }
             }
         }
         .into_any_element()
@@ -516,6 +534,18 @@ impl RoomiaApp {
                         .child(words::no_agent()),
                 )
             });
+        let models = agents
+            .iter()
+            .find(|agent| self.memory.wiki.agent() == Some(agent.agent.as_str()))
+            .map(|agent| {
+                self.model_picks(
+                    "memory-wiki-model",
+                    agent,
+                    self.memory.wiki.model(),
+                    Self::pick_wiki_model,
+                    cx,
+                )
+            });
         div()
             .flex_none()
             .flex()
@@ -545,6 +575,7 @@ impl RoomiaApp {
                     ),
             )
             .child(picks)
+            .when_some(models, |el, models| el.child(models))
             .child(self.wiki_run_row(cx))
     }
 }

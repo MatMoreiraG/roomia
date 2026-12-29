@@ -7,7 +7,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use roomia_core::{
     accounts::account_dir,
@@ -321,29 +321,59 @@ fn canonical_folder(folder: &Path) -> Result<PathBuf, NewRoomError> {
         .map_err(|error| initialization_error(folder, error.into()))
 }
 
+/// The test command the files of `folder` make obvious: `cargo test` for a `Cargo.toml`, or
+/// `npm test` for a `package.json` with a test script. The script `npm init` writes only fails,
+/// so it does not count.
+pub fn suggested_test_command(folder: &Path) -> Option<&'static str> {
+    if folder.join("Cargo.toml").is_file() {
+        return Some("cargo test");
+    }
+    let text = fs::read_to_string(folder.join("package.json")).ok()?;
+    let package: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let script = package.get("scripts")?.get("test")?.as_str()?;
+    (!script.trim().is_empty() && !script.contains("no test specified")).then_some("npm test")
+}
+
+/// Whether `folder` already holds a room or its settings, which New room keeps as they are.
+pub fn has_room_files(folder: &Path) -> bool {
+    let path = folder.join(".roomia");
+    find_room(folder).is_some()
+        || path.join("room.toml").exists()
+        || path.join("routing.toml").exists()
+}
+
 /// Returns the canonical room folder. Retrying also retries registration of an existing room.
 /// The app always asks for a profile (`create_room_with`); this one uses the default and is kept
 /// for the tests.
 #[cfg(test)]
 pub fn create_room(folder: &Path) -> Result<PathBuf, NewRoomError> {
-    create_in(folder, None)
+    create_in(folder, None, None)
 }
 
-/// Makes the room with the profile `profile_name`. A room already in the folder is reused as it
-/// is, whatever the profile.
-pub fn create_room_with(folder: &Path, profile_name: &str) -> Result<PathBuf, NewRoomError> {
-    create_in(folder, Some(profile_name))
+/// Makes the room with the profile `profile_name`. `test_command` becomes `[tests] command` of
+/// its room.toml; `None` keeps the profile's. A room already in the folder is reused as it is,
+/// whatever the profile and the command.
+pub fn create_room_with(
+    folder: &Path,
+    profile_name: &str,
+    test_command: Option<&str>,
+) -> Result<PathBuf, NewRoomError> {
+    create_in(folder, Some(profile_name), test_command)
 }
 
 /// `profile_name` is `None` for the default profile, looked up only when a room is made.
-fn create_in(folder: &Path, profile_name: Option<&str>) -> Result<PathBuf, NewRoomError> {
+fn create_in(
+    folder: &Path,
+    profile_name: Option<&str>,
+    test_command: Option<&str>,
+) -> Result<PathBuf, NewRoomError> {
     let folder = canonical_folder(folder)?;
     match folder_state(&folder)? {
         FolderState::Repository => {}
         FolderState::Empty => start_repository(&folder)?,
         FolderState::HasContent => return Err(NewRoomError::HasContent(folder)),
     }
-    let room = prepare_room(&folder, profile_name)
+    let room = prepare_room(&folder, profile_name, test_command)
         .map_err(|error| initialization_error(&folder, error))?;
     register_room(room.path(), Utc::now())
         .map_err(|error| NewRoomError::Index(room.path().to_owned(), error))?;
@@ -391,7 +421,23 @@ fn initialization_error(folder: &Path, error: anyhow::Error) -> NewRoomError {
     }
 }
 
-fn prepare_room(folder: &Path, profile_name: Option<&str>) -> Result<Room> {
+/// `room_toml` with `command` as its `[tests] command`.
+fn with_test_command(room_toml: &str, command: &str) -> Result<String> {
+    let mut document: toml_edit::DocumentMut = room_toml.parse()?;
+    document
+        .entry("tests")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .context("tests must be a table")?
+        .insert("command", toml_edit::value(command));
+    Ok(document.to_string())
+}
+
+fn prepare_room(
+    folder: &Path,
+    profile_name: Option<&str>,
+    test_command: Option<&str>,
+) -> Result<Room> {
     roomia_core::workspace::require_git_repository(folder)?;
     let path = folder.join(".roomia");
     if let Some(existing) = find_room(folder) {
@@ -408,7 +454,10 @@ fn prepare_room(folder: &Path, profile_name: Option<&str>) -> Result<Room> {
             None => profile::default_name()?,
         };
         let profile = Profile::load(&name)?;
-        let rendered = profile.render(&path, account_dir)?;
+        let mut rendered = profile.render(&path, account_dir)?;
+        if let Some(command) = test_command {
+            rendered.room = with_test_command(&rendered.room, command)?;
+        }
         let settings = Settings::parse_at(&rendered.routing, &path)?;
         for agent in profile.agents.iter().flatten() {
             let instance = Instance::resolve_at(&path, &settings, agent)?;
@@ -523,15 +572,54 @@ mod tests {
         let (_, text) = profile::read(profile::STANDARD).unwrap();
         profile::setup::save("alternate", &text).unwrap();
         let project = git_project();
-        let room = create_room_with(project.path(), "alternate").unwrap();
+        let room = create_room_with(project.path(), "alternate", None).unwrap();
         let room_toml = fs::read_to_string(room.join("room.toml")).unwrap();
         assert!(room_toml.contains("name = \"alternate\""), "{room_toml}");
         assert_eq!(RoomsIndex::read().unwrap().rooms.len(), 1);
 
         let other = git_project();
-        let error = create_room_with(other.path(), "missing").unwrap_err();
+        let error = create_room_with(other.path(), "missing", None).unwrap_err();
         assert!(matches!(error, NewRoomError::Initialization(_, _)));
         assert!(!other.path().join(".roomia").exists());
+    }
+
+    #[test]
+    fn a_test_command_is_saved_in_the_tests_table_of_a_new_room() {
+        if isolated(
+            "state::new_room::tests::a_test_command_is_saved_in_the_tests_table_of_a_new_room",
+        ) {
+            return;
+        }
+        let project = git_project();
+        let room = create_room_with(project.path(), profile::STANDARD, Some("cargo test")).unwrap();
+        let text = fs::read_to_string(room.join("room.toml")).unwrap();
+        let config: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(
+            config["tests"]["command"].as_str(),
+            Some("cargo test"),
+            "{text}"
+        );
+        assert!(has_room_files(project.path()));
+    }
+
+    #[test]
+    fn suggests_a_test_command_only_when_the_folder_makes_it_obvious() {
+        let folder = crate::state::test_temp_dir();
+        let package = folder.path().join("package.json");
+        assert_eq!(suggested_test_command(folder.path()), None);
+        for text in [
+            "not json",
+            "{}",
+            r#"{"scripts":{"build":"tsc"}}"#,
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        ] {
+            fs::write(&package, text).unwrap();
+            assert_eq!(suggested_test_command(folder.path()), None, "{text}");
+        }
+        fs::write(&package, r#"{"scripts":{"test":"vitest"}}"#).unwrap();
+        assert_eq!(suggested_test_command(folder.path()), Some("npm test"));
+        fs::write(folder.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert_eq!(suggested_test_command(folder.path()), Some("cargo test"));
     }
 
     #[test]

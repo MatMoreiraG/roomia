@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use roomia_core::room::Room;
 use roomia_platform::fs as platform_fs;
 use roomia_plugin::{
@@ -696,7 +696,10 @@ impl Status {
         else {
             return None;
         };
-        let date = published.format("%Y-%m-%d").to_string();
+        let date = published
+            .with_timezone(&Local)
+            .format("%Y-%m-%d")
+            .to_string();
         match problem {
             Some(problem) if problem.kind == ProblemKind::Offline => {
                 Some(words::offline_showing(&date, &problem.text))
@@ -761,12 +764,17 @@ impl Listing {
     pub fn refresh_line(&self, refreshing: bool) -> String {
         match (refreshing, self.refreshed, self.published) {
             (true, ..) => words::refreshing().into(),
-            (false, Some(at), _) => {
-                words::last_refreshed(&at.format("%Y-%m-%d %H:%M UTC").to_string())
-            }
-            (false, None, Some(published)) => {
-                words::cached_copy_published(&published.format("%Y-%m-%d").to_string())
-            }
+            (false, Some(at), _) => words::last_refreshed(
+                &at.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string(),
+            ),
+            (false, None, Some(published)) => words::cached_copy_published(
+                &published
+                    .with_timezone(&Local)
+                    .format("%Y-%m-%d")
+                    .to_string(),
+            ),
             (false, None, None) => words::not_refreshed().into(),
         }
     }
@@ -1185,19 +1193,29 @@ folders = ["docs"]
     fn review_rows_put_dangerous_permissions_first_with_switches_off() {
         let source = review_source();
         let review = InstallReview::new(Package::open(source.path().as_os_str()).unwrap());
-        let switches = review
+        let reviewed = review
             .permissions
             .iter()
             .map(|row| (row.name.as_str(), row.dangerous, row.granted))
             .collect::<Vec<_>>();
-        assert_eq!(
-            switches,
-            [
-                ("net", true, false),
-                ("notes", true, false),
-                ("settings", false, false),
-            ]
-        );
+        let (_root, paths) = installed_plugin();
+        let rows = read_rows(&paths, Utc::now()).unwrap();
+        let installed = rows[0]
+            .permissions
+            .iter()
+            .map(|row| (row.name.as_str(), row.dangerous, row.granted))
+            .collect::<Vec<_>>();
+        for (source, switches) in [("review", reviewed), ("installed", installed)] {
+            assert_eq!(
+                switches,
+                [
+                    ("net", true, false),
+                    ("notes", true, false),
+                    ("settings", false, false),
+                ],
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -1271,21 +1289,6 @@ folders = ["docs"]
             !Grants::read(&paths.grants())
                 .unwrap()
                 .is_granted(manifest, "net", now)
-        );
-    }
-
-    #[test]
-    fn dangerous_permissions_come_first() {
-        let (_root, paths) = installed_plugin();
-        let rows = read_rows(&paths, Utc::now()).unwrap();
-        let permissions = rows[0]
-            .permissions
-            .iter()
-            .map(|permission| (permission.name.as_str(), permission.dangerous))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            permissions,
-            [("net", true), ("notes", true), ("settings", false)]
         );
     }
 
@@ -1421,7 +1424,10 @@ folders = ["docs"]
         assert_eq!(done.market.verified.refreshed, Some(now));
         assert_eq!(
             done.market.verified.refresh_line(false),
-            format!("Last refreshed {}", now.format("%Y-%m-%d %H:%M UTC"))
+            format!(
+                "Last refreshed {}",
+                now.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+            )
         );
         assert_eq!(done.market.verified.refresh_line(true), "Refreshing…");
         let status = done.market.verified.status(now);
@@ -1746,32 +1752,10 @@ folders = ["docs"]
 
     #[test]
     fn adoption_facts_show_both_origins_and_what_moves() {
-        assert_eq!(
-            adoption_facts(&moving_info()),
-            [
-                "hello is already installed from a different origin.",
-                "Old source: kind=git digest=abc123",
-                "Old version: 1.0.0",
-                "Old commit: aaaa",
-                "Old module SHA-256: (none)",
-                "New source: kind=git (no digest)",
-                "New version: 1.1.0",
-                "New commit: bbbb",
-                "New module SHA-256: cccc",
-                "What moves:",
-                "Storage records: 2 record(s) (plugin-data/hello -> plugin-data/hello-new)",
-                "Settings file: none",
-                "Grants: 3 grant(s) re-keyed in grants.toml (dangerous permissions require re-confirmation)",
-            ]
-        );
-    }
-
-    #[test]
-    fn adoption_facts_say_what_stays_in_place_for_a_local_folder() {
-        let mut info = moving_info();
-        info.same_path_local = true;
-        info.old_key = info.new_key.clone();
-        info.moves = AdoptionMoves {
+        let mut local = moving_info();
+        local.same_path_local = true;
+        local.old_key = local.new_key.clone();
+        local.moves = AdoptionMoves {
             has_storage: true,
             storage_records: 1,
             has_settings: true,
@@ -1779,37 +1763,15 @@ folders = ["docs"]
             grant_count: 2,
             in_place: true,
         };
-        let facts = adoption_facts(&info);
-        assert_eq!(
-            facts[0],
-            "Existing local state for hello does not belong to an installed pin."
-        );
-        assert!(facts.contains(&"What is adopted in place:".to_owned()));
-        assert!(
-            facts.contains(
-                &"Storage records: 1 record(s) (kept in plugin-data/hello-new)".to_owned()
-            )
-        );
-        assert!(facts.contains(&"Settings file: kept at plugins/hello-new.toml".to_owned()));
-        assert!(
-            facts.contains(
-                &"Grants: 2 existing grant(s) (dangerous permissions require re-confirmation)"
-                    .to_owned()
-            )
-        );
-    }
-
-    #[test]
-    fn a_legacy_install_says_its_first_origin_is_adopted_one_way() {
-        let mut info = moving_info();
-        info.is_legacy = true;
-        info.old_origin = OriginDisplay {
+        let mut legacy = moving_info();
+        legacy.is_legacy = true;
+        legacy.old_origin = OriginDisplay {
             raw: "legacy".into(),
             kind: "legacy".into(),
             digest: None,
         };
-        info.old_version = None;
-        info.moves = AdoptionMoves {
+        legacy.old_version = None;
+        legacy.moves = AdoptionMoves {
             has_storage: false,
             storage_records: 0,
             has_settings: false,
@@ -1817,15 +1779,62 @@ folders = ["docs"]
             grant_count: 0,
             in_place: false,
         };
-        let facts = adoption_facts(&info);
-        assert_eq!(
-            facts[0],
-            "Legacy install of hello will adopt its first origin (one-way)."
-        );
-        assert_eq!(facts[1], "Old source: kind=legacy (no digest)");
-        assert_eq!(facts[2], "Old version: (none)");
-        assert!(facts.contains(&"Storage records: none".to_owned()));
-        assert!(facts.contains(&"Settings file: none".to_owned()));
-        assert!(facts.contains(&"Grants: none".to_owned()));
+        // The first lines, other lines that must be there, and whether the first lines are all.
+        for (info, first, also, whole) in [
+            (
+                moving_info(),
+                vec![
+                    "hello is already installed from a different origin.",
+                    "Old source: kind=git digest=abc123",
+                    "Old version: 1.0.0",
+                    "Old commit: aaaa",
+                    "Old module SHA-256: (none)",
+                    "New source: kind=git (no digest)",
+                    "New version: 1.1.0",
+                    "New commit: bbbb",
+                    "New module SHA-256: cccc",
+                    "What moves:",
+                    "Storage records: 2 record(s) (plugin-data/hello -> plugin-data/hello-new)",
+                    "Settings file: none",
+                    "Grants: 3 grant(s) re-keyed in grants.toml (dangerous permissions require re-confirmation)",
+                ],
+                vec![],
+                true,
+            ),
+            (
+                local,
+                vec!["Existing local state for hello does not belong to an installed pin."],
+                vec![
+                    "What is adopted in place:",
+                    "Storage records: 1 record(s) (kept in plugin-data/hello-new)",
+                    "Settings file: kept at plugins/hello-new.toml",
+                    "Grants: 2 existing grant(s) (dangerous permissions require re-confirmation)",
+                ],
+                false,
+            ),
+            (
+                legacy,
+                vec![
+                    "Legacy install of hello will adopt its first origin (one-way).",
+                    "Old source: kind=legacy (no digest)",
+                    "Old version: (none)",
+                ],
+                vec![
+                    "Storage records: none",
+                    "Settings file: none",
+                    "Grants: none",
+                ],
+                false,
+            ),
+        ] {
+            let facts = adoption_facts(&info);
+            assert_eq!(facts[..first.len()], first[..]);
+            for line in also {
+                assert!(facts.contains(&line.to_owned()), "{line}: {facts:?}");
+            }
+            if whole {
+                assert_eq!(facts.len(), first.len());
+            }
+        }
     }
 }

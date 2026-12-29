@@ -1,24 +1,18 @@
-//! Build output of job checkouts (#232). A job checkout keeps the build folders its agent made
-//! (a Cargo `target/` is often several GiB) only while the job may still return to its session
-//! there: queued, working, in the gate, blocked, or failed and waiting for a retry. Once it
-//! cannot ([`crate::jobs::Jobs::when_session_ended_or_old`]: landed, done, cancelled with no session,
-//! or dismissed after ending), [`release`] deletes them. Sources, commits, saved work and the
-//! job record stay. `roomia worktrees --clean` runs [`sweep`] over checkouts left by earlier
-//! versions. Only this job's own checkout under the worktrees folder is touched, so the merge
-//! queue's integration checkout (`<key>.integration`) keeps its build for later merges, up to
-//! [`INTEGRATION_BUILD_CAP`] ([`prune_integration`]).
-//! [`sweep`] also frees a job that ended blocked, failed or cancelled more than `[workspace]
-//! build_retention_days` days ago (default 7, 0 is off) and is not queued or running; it goes
-//! through the same [`release`] checks.
+//! Build output of job checkouts (#232). A checkout keeps build folders (a Cargo `target/` is often several GiB) only
+//! while the job may still return to its session there: queued, working, in the gate, blocked, or failed and waiting
+//! for a retry. Once it cannot ([`crate::jobs::Jobs::when_session_ended_or_old`]: landed, done, cancelled with no
+//! session, or dismissed after ending), [`release`] deletes them; sources, commits, saved work and the job record
+//! stay. `roomia worktrees --clean` runs [`sweep`] over checkouts left by earlier versions. Only this job's checkout
+//! under the worktrees folder is touched, so the merge queue's integration checkout (`<key>.integration`) keeps its
+//! build up to [`INTEGRATION_BUILD_CAP`] ([`prune_integration`]). [`sweep`] also frees a job ended blocked, failed or
+//! cancelled more than `[workspace] build_retention_days` days ago (default 7, 0 off) and not queued or running.
 //!
-//! Safety: the checkout must be the one derived from the room and the job id, inside the
-//! worktrees folder, with no symlink on the way; symlinks are never followed; a folder is build
-//! output only when it is named `target`, holds `CACHEDIR.TAG`, `.rustc_info.json` or a `debug`
-//! or `release` folder, and Git tracks no file in it; nothing is deleted while a process works in
-//! the checkout (Linux: its current folder is there) or holds a Cargo build lock in the folder.
-//! The folders are moved under the jobs lock to `<job dir>/build-trash` (beside the checkout,
-//! never inside it) and deleted after the lock is released. A failure is logged in the job's
-//! merge log and on stderr, and never fails the caller.
+//! Safety: the checkout must be derived from the room and job id, inside the worktrees folder, with no symlink on the
+//! way; symlinks are never followed; a folder is build output only when named `target`, holds `CACHEDIR.TAG`,
+//! `.rustc_info.json` or a `debug`/`release` folder, and Git tracks no file in it; nothing is deleted while a process
+//! works in the checkout (Linux: current folder there) or holds a Cargo build lock in it. Folders move under the jobs
+//! lock to `<job dir>/build-trash` (beside the checkout, never inside) and are deleted after the lock is released.
+//! Failures log to the merge log and stderr and never fail the caller.
 
 use roomia_platform::fs::FileLock as _;
 use std::{

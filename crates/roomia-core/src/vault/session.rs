@@ -1,74 +1,51 @@
-//! Session notes built from job metadata: the report parser, the job's session note, its
-//! *Attempts* region, and the day (`bulletin/`) and agent (`agents/`) pages that list sessions.
+//! Session notes from job metadata: report parser, job session note, *Attempts* region, day (`bulletin/`) and agent
+//! (`agents/`) pages.
 //!
 //! # The report
 //!
-//! A job's final reply is its report: lines labelled `Done:`, `Went wrong:`, `Learned:`,
-//! `Decisions:` and `Left:`. [`parse_report`] reads it with these rules, each the simplest that
-//! satisfies every fixture in `fixtures/reports/`:
-//!
-//! - **Labels.** A line is a label line when, after an optional bullet (`- `, `* `, `+ `, `1. `,
-//!   `1) `) and optional emphasis (`*`, `**`, `_`, `__`), it starts with a label name in any
-//!   letter case, then optional closing emphasis, then `:`. So `**Done:**`, `**Done**:`,
-//!   `- Done:`, `done:` and `__Left__:` are all labels. `Decision:` reads as `Decisions:`.
-//!   `Leftover:` or `Done -` are not labels.
-//! - **Code fences.** Lines inside a ```` ``` ```` or `~~~` fence are never labels; they are
-//!   ordinary text.
-//! - **Continuation.** A text line right below a label line (no blank line between) belongs to
-//!   that label. A blank line is allowed between two labels.
-//! - **Where the report ends.** The report is the last run of label lines. A run ends at a
-//!   markdown heading, or at the first text line that follows a blank line. Chatter after a
-//!   blank line is therefore not part of the report; chatter glued to the last label line is.
-//! - **`## Report`.** A heading whose text is `Report` (any level, any case, optional `:`) just
-//!   before the run is dropped from the answer. Any heading ends a run.
-//! - **Answer.** The text before the run (minus that heading) is the answer, kept for the
-//!   *Reply* section. Without a report the whole reply is the answer.
-//! - **Empty labels.** A label with no text and no continuation lines counts as absent.
-//! - **Absent values.** `done`, `went_wrong`, `decisions` and `left` are `None` (JSON `null`) when
-//!   absent, never `""`.
-//! - **Learned.** A list of raw strings, one per non-empty line (label line and continuation
-//!   lines), with bullets stripped. Routing `name: fact` is left to `route.rs`; the parser does
-//!   not split items into objects.
-//! - **Other labels.** Text is joined with line breaks, bullets stripped. A label repeated in the
-//!   run appends to the first.
-//! - **State.** `full` when Done and Left are present, `partial` when any label is present,
-//!   `missing` when none is; `off` only when the call asked for no report ([`Report::off`]).
+//! A job's final reply is its report: `Done:`, `Went wrong:`, `Learned:`, `Decisions:` and `Left:` lines.
+//! [`parse_report`] applies:
+//! - **Labels.** After an optional bullet and emphasis, any-case label name, optional closing emphasis, then `:`;
+//!   `Decision:` means `Decisions:`, `Leftover:` and `Done -` are not.
+//! - **Code fences.** Lines in ```` ``` ```` or `~~~` fences are text, never labels.
+//! - **Continuation.** A text line directly below a label (no blank line) joins it.
+//! - **Where it ends.** The report is the last run of label lines, ended by a trailing fact section, heading, or first
+//!   text line after a blank line; chatter after a blank line is outside, glued to the last label line inside.
+//! - **`## Report`.** A `Report` heading (any level/case, optional `:`) just before the run is dropped; any heading
+//!   ends a run. Text before the run (minus it) is *Reply*; without a report, the whole reply is the answer.
+//! - **Empty labels.** A label with no text or continuation is absent; `done`, `went_wrong`, `decisions` and `left`
+//!   are `None` (JSON `null`), never `""`.
+//! - **Learned.** Raw strings per non-empty line (label and continuations), bullets stripped; `route.rs` parses
+//!   `name: fact`. Other labels join text by line break, bullets stripped; repeats append to the first.
+//! - **State.** `full` with Done and Left, `partial` with any label, `missing` with none; `off` only for
+//!   [`Report::off`].
 //!
 //! # The session note
 //!
-//! `sessions/YYYY-MM/Job <id> (<date>).md`, where the date is the day the job was first
-//! recorded, so retries update the same note. Properties follow [`Kind::Session`] in
-//! `schema.rs`. The note is code-written (`writer: roomia`) and rebuilt on every record from the
-//! job and its full reply (`jobs/<id>.md`):
+//! `sessions/YYYY-MM/Job <id> (<date>).md`, dated at first record so retries update it. Properties follow
+//! [`Kind::Session`]; code-written (`writer: roomia`), rebuilt on every record from the job and full reply:
+//! - summary: first sentence of Done (also outside the report), else `Asked: ` and the task's first sentence; failed
+//!   jobs start with `Error: ` and the cause;
+//! - *Header* (`header`): full task quote, agent, model, effort, role, chair, leader run, plan, outcome, duration,
+//!   tokens, merge, error, violation, workspace warning, changed files, link to `jobs/<id>.md`;
+//! - *Attempts* (`attempts`): one row per attempt; earlier rows read back and kept, only current written; a merge
+//!   retry raises the number (`Jobs::begin_merge_retry`), keeping blocked first next to merged second;
+//! - agent sections (Done, Went wrong, Learned, Decisions, Left), only those present;
+//! - *Reply* (`reply`, first 60 lines): answer before the report; *Raw reply* (`raw-reply`, first 40 lines): only
+//!   when the report is missing.
 //!
-//! - the summary: the first sentence of Done, else `Asked: ` and the first sentence of the task;
-//! - *Header* (region `header`): the full task as a quote block, agent, model, effort, role,
-//!   chair, leader run, plan, outcome, duration, tokens, merge, error, violation, workspace
-//!   warning, changed files, and a raw link to `jobs/<id>.md`;
-//! - *Attempts* (region `attempts`): one table row per attempt. Rows of earlier attempts are
-//!   read back from the existing note and kept as they were; only the current attempt's row is
-//!   written. A merge retry raises the attempt number (`Jobs::begin_merge_retry`), so a blocked
-//!   first attempt stays visible next to the merged second one;
-//! - the agent's sections (Done, Went wrong, Learned, Decisions, Left), only those present;
-//! - *Reply* (region `reply`, first 60 lines): the answer given before the report, when there is
-//!   one (the answer of a read-only job, typically);
-//! - *Raw reply* (region `raw-reply`, first 40 lines): only when the report is missing.
-//!
-//! Day pages (`bulletin/<date>.md`, region `sessions`) and agent pages (`agents/<account>.md`,
-//! region `jobs`, newest [`AGENT_JOBS`] rows) are regenerated from the session notes on disk.
-//! A page that exists with another writer is left alone.
+//! Day pages (`bulletin/<date>.md`, region `sessions`) and agent pages (`agents/<account>.md`, region `jobs`, newest
+//! [`AGENT_JOBS`] rows) regenerate from session notes; a page with another writer is left alone.
 //!
 //! # Leader session notes
 //!
-//! `roomia session note` ([`Vault::leader_note`]) writes `Session N (date)`: the leader's six
-//! sections (only those given), and *Jobs in this session* (region `jobs`, ids also in the
-//! `jobs` property). N is one more than the highest of the notes on disk and
-//! `vault-index.json`'s `leader_sessions`. A run lists its own jobs (`parent_session`) that no
-//! earlier note listed, so overlapping leaders never take each other's jobs. A leader without
-//! a run id gets jobs with no `parent_session`, not listed yet, started after the latest leader
-//! note (else the run's start, else the last 24 hours). When `roomia lead` exits,
-//! [`Vault::leader_exit`] writes a skeleton (`writer: roomia`, [`NO_SUMMARY`]) if the run wrote
-//! no note or dispatched jobs after its last one. Day pages list leader sessions too.
+//! `roomia session note` ([`Vault::leader_note`]) writes `Session N (date)`: its sections and *Jobs in this session*
+//! (region `jobs`, ids also in `jobs`). N is one more than the highest on disk or in `vault-index.json`'s
+//! `leader_sessions`. A run lists its own jobs (`parent_session`) not listed earlier, so overlapping leaders never
+//! take each other's jobs. Without a run id it gets jobs with no `parent_session`, not listed, started after the
+//! latest leader note (else run start, else last 24 hours). On `roomia lead` exit, [`Vault::leader_exit`] writes a
+//! skeleton (`writer: roomia`, summarized by job counts, or [`NO_SUMMARY`] without jobs) if no note was written or
+//! jobs were dispatched after the last one. Day pages list leader sessions too.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -86,6 +63,7 @@ use super::{
     CODE_WRITER, Vault,
     generated::{get_region, set_region},
     job::JobNote,
+    link::Repair,
     note::{Frontmatter, Note, SUMMARY_CHARS, Value},
     schema::{self, COMMON_PROPERTIES, Kind, Source},
 };
@@ -94,6 +72,12 @@ use super::{
 const REPLY_LINES: usize = 60;
 /// Lines of the reply kept in *Raw reply*.
 const RAW_REPLY_LINES: usize = 40;
+/// Most characters of a failure's cause in a summary.
+const CAUSE_CHARS: usize = 120;
+/// How `Worktree::recovery` starts the text it puts before the cause of a failure.
+const RETAINED: &str = "Job worktree retained at ";
+/// How `activity::failure_note` starts; the list of files and the cause follow, each after `: `.
+const LEFT_FILES: &str = "The job changed or created these files before it failed";
 /// Rows an agent page lists.
 pub(crate) const AGENT_JOBS: usize = 50;
 const ATTEMPTS_HEAD: &str = "| # | Finished | Outcome | Error | Tokens | Went wrong |\n\
@@ -179,7 +163,7 @@ struct Run<'a> {
 
 /// Reads the report out of a job's final reply (rules in the module docs).
 pub(crate) fn parse_report(reply: &str) -> Report {
-    let lines = classify(reply);
+    let lines = classify(super::explain_reply::split_job_facts(reply).0);
     let mut last: Option<Run<'_>> = None;
     let mut current: Option<Run<'_>> = None;
     let mut gap = false;
@@ -365,6 +349,11 @@ fn is_heading(line: &str) -> bool {
 }
 
 fn is_report_heading(line: &str) -> bool {
+    is_heading_named(line, "report")
+}
+
+/// A heading whose text is `name`, in any case, with or without a closing `:`.
+fn is_heading_named(line: &str, name: &str) -> bool {
     let line = line.trim();
     is_heading(line)
         && line
@@ -372,7 +361,7 @@ fn is_report_heading(line: &str) -> bool {
             .trim()
             .trim_end_matches(':')
             .trim()
-            .eq_ignore_ascii_case("report")
+            .eq_ignore_ascii_case(name)
 }
 
 fn label_at(line: &str) -> Option<(Label, &str)> {
@@ -450,13 +439,86 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// The session note's one-line summary.
+/// The session note's one-line summary: what the job says it did, else what it was asked.
 pub(crate) fn summary(report: &Report, task: &str) -> String {
-    let text = match &report.done {
+    let done = report.done.as_deref();
+    let text = match done.or_else(|| stray_done(&report.answer)) {
         Some(done) => first_sentence(done),
         None => format!("Asked: {}", first_sentence(task)),
     };
     clip(text.trim(), SUMMARY_CHARS)
+}
+
+/// Why a job failed, in one line: the first line of `error` after the recovery steps of a kept
+/// checkout and the list of files left, which say nothing about the cause.
+fn error_cause(error: &str) -> Option<&str> {
+    let mut text = error.trim();
+    while let Some(start) = text.find(RETAINED) {
+        let block = &text[start..];
+        // The recovery steps end in one of these, then `: ` and what they wrap.
+        let after = ["`.: ", " has landed.: "]
+            .iter()
+            .filter_map(|mark| block.find(mark).map(|at| at + mark.len()))
+            .min();
+        match after {
+            Some(after) => text = &block[after..],
+            None => {
+                text = text[..start].trim_end_matches([':', ' ']);
+                break;
+            }
+        }
+    }
+    if text.starts_with(LEFT_FILES)
+        && let Some((_, after)) = text.split_once(": ")
+        && let Some((_, after)) = after.split_once(": ")
+    {
+        text = after;
+    }
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// The summary of a session note: [`summary`], led by the cause when the job failed, so day and
+/// agent pages say why.
+fn note_summary(job: &JobNote<'_>, report: &Report) -> String {
+    let text = summary(report, job.task);
+    let cause = (job.status == "failed")
+        .then(|| job.error.or(job.violation).and_then(error_cause))
+        .flatten();
+    match cause {
+        Some(cause) => {
+            let cause = clip(cause.trim_end_matches('.'), CAUSE_CHARS);
+            clip(&format!("Error: {cause}. {text}"), SUMMARY_CHARS)
+        }
+        None => text,
+    }
+}
+
+/// The first line of the last `Done:` label or `## Done` section in text that is not the parsed
+/// report: a report split by a list or a paragraph, written with headings, or sent with the
+/// report turned off.
+fn stray_done(text: &str) -> Option<&str> {
+    let mut found = None;
+    let mut open = false;
+    for (line, raw) in classify(text).into_iter().zip(text.lines()) {
+        match line {
+            Line::Label(Label::Done, rest) => {
+                open = rest.is_empty();
+                if !open {
+                    found = Some(rest);
+                }
+            }
+            Line::Heading => open = is_heading_named(raw, "done"),
+            Line::Text(text) if open => {
+                if fence_open(text.trim()).is_none() {
+                    found = Some(text);
+                }
+                open = false;
+            }
+            Line::Label(..) => open = false,
+            Line::Text(_) | Line::Blank => {}
+        }
+    }
+    found
 }
 
 /// The note path of job `id` first recorded on `date`, inside the vault.
@@ -570,7 +632,7 @@ fn push_detail(out: &mut String, label: &str, text: Option<&str>) {
     }
 }
 
-fn header(job: &JobNote<'_>, attempts: u32, raw: &str) -> String {
+fn header(job: &JobNote<'_>, attempts: u32, raw: &str, links: &Repair) -> String {
     let mut out = quote(job.task.trim(), usize::MAX, raw);
     out.push('\n');
     let account = schema::title_for(Kind::Agent, &Source::Name(job.account));
@@ -626,6 +688,11 @@ fn header(job: &JobNote<'_>, attempts: u32, raw: &str) -> String {
     if !job.changes.is_empty() {
         let files: Vec<&str> = job.changes.iter().map(|change| change.path()).collect();
         let _ = writeln!(out, "- Changed: {}", files.join(", "));
+        // On a line of its own: maps read the paths of the line above as plain text.
+        let pages: Vec<String> = files.iter().filter_map(|file| links.page(file)).collect();
+        if !pages.is_empty() {
+            let _ = writeln!(out, "- Wiki pages: {}", pages.join(", "));
+        }
     }
     let _ = writeln!(out, "- Raw output: {raw}");
     out
@@ -668,17 +735,18 @@ fn region_block(name: &str) -> String {
 }
 
 /// The session note of `job`, first recorded on `date`. `previous` is the note as it stands,
-/// whose earlier attempt rows are kept.
-pub(crate) fn render_session(
+/// whose earlier attempt rows are kept. `links` leaves no link in it that opens nothing.
+pub(super) fn render_session(
     job: &JobNote<'_>,
     report: &Report,
     date: &str,
     previous: Option<&str>,
+    links: &Repair,
 ) -> String {
     let mut rows = attempt_rows(previous);
     rows.insert(job.attempt.max(1), attempt_row(job, report));
     let attempts = rows.keys().copied().max().unwrap_or(1);
-    let summary = summary(report, job.task);
+    let summary = note_summary(job, report);
     let raw = raw_link(job.id);
 
     let mut front = Frontmatter::default();
@@ -770,7 +838,7 @@ pub(crate) fn render_session(
         body,
     }
     .render();
-    text = set_region(&text, "header", &header(job, attempts, &raw));
+    text = set_region(&text, "header", &header(job, attempts, &raw, links));
     let table = rows.values().cloned().collect::<Vec<_>>().join("\n");
     text = set_region(&text, "attempts", &format!("{ATTEMPTS_HEAD}\n{table}"));
     if show_reply {
@@ -786,7 +854,7 @@ pub(crate) fn render_session(
     if let Some(link) = previous.and_then(filed_link) {
         text = set_filed(&text, link);
     }
-    text
+    links.text(&text).0
 }
 
 /// What a day or agent page shows of one session note.
@@ -967,7 +1035,7 @@ pub(crate) fn render_agent(
     Some(set_region(&text, "jobs", &lines.join("\n")))
 }
 
-/// What a leader session note writes in place of the leader's sections when it wrote none.
+/// What a leader session note writes when it has neither the leader's sections nor jobs.
 pub const NO_SUMMARY: &str = "The leader wrote no summary.";
 /// How far back a leader without a run id and without a previous note looks for jobs.
 const FALLBACK_HOURS: i64 = 24;
@@ -1147,20 +1215,41 @@ struct LeaderRender<'a> {
     rows: &'a [SessionRow],
 }
 
-fn leader_summary(sections: &LeaderSections) -> String {
+/// What a note without the leader's sections says about its jobs, such as
+/// `No leader summary. 3 jobs: 2 failed, 1 merged.`
+fn job_counts(jobs: &[&LeaderJob]) -> Option<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for job in jobs {
+        *counts.entry(job.status.as_str()).or_default() += 1;
+    }
+    let counts: Vec<String> = counts
+        .iter()
+        .map(|(status, count)| format!("{count} {status}"))
+        .collect();
+    let noun = if jobs.len() == 1 { "job" } else { "jobs" };
+    (!jobs.is_empty()).then(|| {
+        format!(
+            "No leader summary. {} {noun}: {}.",
+            jobs.len(),
+            counts.join(", ")
+        )
+    })
+}
+
+fn leader_summary(sections: &LeaderSections, jobs: &[&LeaderJob]) -> String {
     let text = match (&sections.done, &sections.asked) {
         (Some(done), _) if !done.trim().is_empty() => first_sentence(done),
         (_, Some(asked)) if !asked.trim().is_empty() => format!("Asked: {}", first_sentence(asked)),
-        _ => sections
-            .present()
-            .first()
-            .map_or_else(|| NO_SUMMARY.to_owned(), |(_, text)| first_sentence(text)),
+        _ => sections.present().first().map_or_else(
+            || job_counts(jobs).unwrap_or_else(|| NO_SUMMARY.to_owned()),
+            |(_, text)| first_sentence(text),
+        ),
     };
     clip(text.trim(), SUMMARY_CHARS)
 }
 
 fn render_leader(note: &LeaderRender<'_>) -> String {
-    let summary = leader_summary(note.sections);
+    let summary = leader_summary(note.sections, note.jobs);
     let mut front = Frontmatter::default();
     for (key, value) in [
         ("type", Value::Text(Kind::Session.name().into())),
@@ -1183,7 +1272,8 @@ fn render_leader(note: &LeaderRender<'_>) -> String {
     }
     let mut body = format!("{summary}\n");
     let present = note.sections.present();
-    if present.is_empty() {
+    // With jobs, the summary above already says that the leader's sections are missing.
+    if present.is_empty() && note.jobs.is_empty() {
         let _ = write!(body, "\n{NO_SUMMARY}\n");
     }
     for (name, text) in present {
@@ -1215,7 +1305,7 @@ impl Vault {
     }
 
     /// On `roomia lead` exit: when run `run` wrote no note, or dispatched jobs after its last
-    /// one, writes a skeleton note (jobs plus [`NO_SUMMARY`]) so the bulletin has no holes.
+    /// one, writes a skeleton note (jobs and their counts) so the bulletin has no holes.
     /// Returns its path, or `None` when nothing was missing.
     pub fn leader_exit(
         &self,
@@ -1351,6 +1441,10 @@ mod tests {
     fn declared_unfinished_reads_left_and_blocked_lines() {
         use super::declared_unfinished as unfinished;
         assert_eq!(unfinished("Done: all of it.\nLeft: nothing"), None);
+        assert_eq!(
+            unfinished("Done: fixed.\nLeft: docs\n@@claim Reject unfinished jobs.\n@@quote x 1-2"),
+            None
+        );
         assert_eq!(unfinished("Done: x.\nLeft: None."), None);
         assert_eq!(unfinished("Fixed the parser, tests pass."), None);
         // Ordinary leftovers do not make a job unfinished.
@@ -1467,17 +1561,42 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_takes_a_done_that_is_not_in_the_parsed_report() {
+        for reply in [
+            "Done: Fixed it.\n\nThe details follow.\n\nLeft: nothing",
+            "## Done\n\n- Fixed it.\n",
+            "Done:\n\nFixed it.\n",
+        ] {
+            let report = parse_report(reply);
+            assert_eq!(summary(&report, "task"), "Fixed it.", "{reply}");
+        }
+        let off = Report::off("Done: Fixed it.");
+        assert_eq!(summary(&off, "task"), "Fixed it.");
+    }
+
+    #[test]
     fn an_ended_conversation_adds_one_header_line() {
         let mut note = job("Done: Fixed.\nLeft: nothing", "done", None, 1);
         note.conversation = Some("3 of 8 round trips, ended: dismissed");
-        let text = render_session(&note, &Report::off(note.reply), "2026-12-07", None);
+        let links = Repair::default();
+        let report = Report::off(note.reply);
+        let text = render_session(&note, &report, "2026-12-07", None, &links);
         assert!(
             text.contains("- Conversation: 3 of 8 round trips, ended: dismissed\n"),
             "{text}"
         );
         note.conversation = None;
-        let text = render_session(&note, &Report::off(note.reply), "2026-12-07", None);
+        let text = render_session(&note, &report, "2026-12-07", None, &links);
         assert!(!text.contains("- Conversation:"), "{text}");
+    }
+
+    #[test]
+    fn a_session_note_links_no_missing_note() {
+        let note = job("See [[full/path]].", "done", None, 1);
+        let report = Report::off(note.reply);
+        let text = render_session(&note, &report, "2026-12-07", None, &Repair::default());
+        assert!(text.contains("See `full/path`."), "{text}");
+        assert!(!text.contains("[["), "{text}");
     }
 
     fn time(text: &str) -> DateTime<FixedOffset> {
@@ -1562,7 +1681,8 @@ mod tests {
         assert_eq!(parsed.field("attempts"), Some("1"));
         assert_eq!(parsed.field("tokens_in"), Some("1200"));
         assert_eq!(parsed.field("parent_session"), Some("run-1"));
-        assert_eq!(parsed.summary(), Some("Asked: Fix the parser."));
+        let summary = "Error: agent exited with status 1. Asked: Fix the parser.";
+        assert_eq!(parsed.summary(), Some(summary));
         let header = get_region(&note, "header").expect("header");
         assert!(
             header.contains("> Fix the parser. Then test it.\n> Second line."),
@@ -1581,12 +1701,8 @@ mod tests {
         assert!(!note.contains("## Done"));
 
         let day = read(&fx.vault, "bulletin/2026-12-07.md");
-        assert!(
-            day.contains(
-                "- 09:59 [[Job ab12c (2026-12-07)]] claude2: failed. Asked: Fix the parser."
-            ),
-            "{day}"
-        );
+        let line = format!("- 09:59 [[Job ab12c (2026-12-07)]] claude2: failed. {summary}");
+        assert!(day.contains(&line), "{day}");
         let agent = read(&fx.vault, "agents/claude2.md");
         assert_eq!(Note::parse(&agent).field("adapter"), Some("claude"));
         assert!(
@@ -1596,6 +1712,15 @@ mod tests {
         // The legacy log entry is still written for today's readers.
         assert!(!fx.vault.root().join("log").exists());
         Ok(())
+    }
+
+    #[test]
+    fn a_failure_cause_skips_the_recovery_steps_and_the_left_files() {
+        let error = "Job worktree retained at /w on b.\nRun `git merge b`.: \
+                     The job changed or created these files before it failed, so a usable \
+                     result may exist: a.rs: the agent ran out of memory\nmore";
+        assert_eq!(error_cause(error), Some("the agent ran out of memory"));
+        assert_eq!(error_cause("  \n"), None);
     }
 
     #[test]
@@ -1836,7 +1961,8 @@ mod tests {
         let note = read(&fx.vault, &path);
         let parsed = Note::parse(&note);
         assert_eq!(parsed.field("writer"), Some("roomia"));
-        assert_eq!(parsed.summary(), Some(NO_SUMMARY));
+        assert_eq!(parsed.summary(), Some("No leader summary. 1 job: 1 done."));
+        assert!(!note.contains(NO_SUMMARY), "{note}");
         assert_eq!(parsed.field("started"), Some("2026-12-07T09:55:00+01:00"));
         assert_eq!(parsed.list("jobs"), ["a1"]);
         assert!(!note.contains("## What the person asked"));

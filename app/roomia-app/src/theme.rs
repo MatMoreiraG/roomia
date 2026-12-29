@@ -1,11 +1,8 @@
 //! The theme: every colour, font, size, radius, transparency and animation time the app draws
-//! with. Views read only this object; nothing else in the app names a colour or a font.
-//!
-//! The defaults use Tokyo Night Storm. A theme file (TOML) may set any subset of the keys;
-//! the rest keep their defaults. `roomia-app --print-theme` prints the full default file.
-//! Unknown keys are refused so a typo is reported instead of silently ignored.
-//!
-//! This module has no GPUI types, so it can be tested and reused by another front end.
+//! with; views read only this object, nothing else names a colour or font. Defaults use Tokyo
+//! Night Storm; a TOML theme file may set any subset of keys, the rest keep defaults, and
+//! `roomia-app --print-theme` prints the full default file. Unknown keys are refused so typos
+//! are reported. No GPUI types, so it can be tested and reused by another front end.
 
 use std::{
     collections::BTreeMap,
@@ -14,9 +11,12 @@ use std::{
 };
 
 use roomia_core::settings::is_theme_file_name;
+/// The filenames offered in Appearance, shared with `roomia theme`.
+pub use roomia_core::settings::{file_label, theme_files};
 use serde::{Deserialize, Serialize};
 
 use crate::state::graph_density::Density;
+use crate::state::lands::is_wiki;
 use crate::watch::FileWatch;
 
 /// An sRGB colour with straight alpha (0.0 to 1.0).
@@ -326,13 +326,74 @@ impl Colors {
         if let Some(&color) = self.folders.get(folder) {
             return color;
         }
-        let hash = folder.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        });
-        // Mix the bits so near names (`a1`, `a2`) land far apart on the hue wheel.
-        let hash = (hash ^ (hash >> 29)).wrapping_mul(0xbf58476d1ce4e5b9);
-        hsl_color(((hash >> 20) % 360) as f32, 0.6, 0.62)
+        hsl_color((name_hash(folder) % 360) as f32, 0.6, 0.62)
     }
+
+    /// The colours of a vault's lands, given the keys of all of them. A top folder keeps
+    /// [`Colors::folder_color`]. A land of the wiki takes one of the theme's folder colours by a
+    /// hash of its key: one no other land has while there is any, else one of the least used.
+    pub fn land_colors<'a>(&'a self, keys: impl IntoIterator<Item = &'a str>) -> LandColors<'a> {
+        let mut palette: Vec<(Color, u32)> = Vec::new();
+        for &color in self.folders.values() {
+            if !palette.iter().any(|(known, _)| *known == color) {
+                palette.push((color, 0));
+            }
+        }
+        let mut wiki = Vec::new();
+        for key in keys {
+            if is_wiki(key) {
+                wiki.push(key);
+            } else if let Some(color) = self.folders.get(key)
+                && let Some((_, used)) = palette.iter_mut().find(|(known, _)| known == color)
+            {
+                *used += 1;
+            }
+        }
+        wiki.sort_unstable();
+        let count = palette.len();
+        let wiki = wiki
+            .into_iter()
+            .map(|key| {
+                let start = name_hash(key) as usize;
+                let at = (0..count)
+                    .map(|step| (start + step) % count)
+                    .min_by_key(|&at| palette[at].1);
+                let color = at.map_or_else(
+                    || self.folder_color(key),
+                    |at| {
+                        palette[at].1 += 1;
+                        palette[at].0
+                    },
+                );
+                (key, color)
+            })
+            .collect();
+        LandColors { colors: self, wiki }
+    }
+}
+
+/// See [`Colors::land_colors`].
+pub struct LandColors<'a> {
+    colors: &'a Colors,
+    /// The wiki's lands, a handful.
+    wiki: Vec<(&'a str, Color)>,
+}
+
+impl LandColors<'_> {
+    pub fn get(&self, key: &str) -> Color {
+        self.wiki
+            .iter()
+            .find(|(land, _)| *land == key)
+            .map_or_else(|| self.colors.folder_color(key), |(_, color)| *color)
+    }
+}
+
+/// A stable hash of a name, its bits mixed so near names (`a1`, `a2`) land far apart.
+fn name_hash(name: &str) -> u64 {
+    let hash = name.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    (hash ^ (hash >> 29)).wrapping_mul(0xbf58476d1ce4e5b9) >> 20
 }
 
 fn hsl_color(hue: f32, s: f32, l: f32) -> Color {
@@ -1812,34 +1873,18 @@ pub fn check_file(path: &Path) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// The default theme file in the roomia config folder
-/// (`$XDG_CONFIG_HOME/roomia`, default `~/.config/roomia`).
-pub fn default_path() -> Option<PathBuf> {
+/// `name` in the roomia config folder (`$XDG_CONFIG_HOME/roomia`, default `~/.config/roomia`).
+pub fn config_file(name: &str) -> Option<PathBuf> {
     let config = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(config.join("roomia").join("theme.toml"))
+    Some(config.join("roomia").join(name))
 }
 
-/// The filenames offered in Appearance, in display order after the default.
-pub fn theme_files(default: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(default.with_file_name("themes")) else {
-        return Vec::new();
-    };
-    let mut files: Vec<_> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            (is_theme_file_name(&name) && entry.path().is_file()).then_some(name)
-        })
-        .collect();
-    files.sort_unstable_by(|left, right| file_label(left).cmp(file_label(right)));
-    files
-}
-
-pub fn file_label(name: &str) -> &str {
-    name.strip_suffix(".toml").unwrap_or(name)
+/// The default theme file in the roomia config folder.
+pub fn default_path() -> Option<PathBuf> {
+    config_file("theme.toml")
 }
 
 /// What the theme file held at the last check.
@@ -1991,15 +2036,6 @@ mod tests {
     }
 
     #[test]
-    fn the_vault_card_and_the_chairs_strip_share_one_bottom_edge() {
-        // The two bottom cards meet on one line only while both read the same size.
-        let sidebar = include_str!("views/sidebar.rs");
-        let center = include_str!("views/center.rs");
-        assert!(sidebar.contains(".mb(px(s.bottom_edge()))"));
-        assert!(center.contains(".pb(px(s.bottom_edge()))"));
-    }
-
-    #[test]
     fn parses_colour_forms() {
         assert_eq!(Color::parse("#121315").unwrap(), Color::rgb(0x121315));
         assert_eq!(Color::parse("#fff").unwrap(), Color::rgb(0xffffff));
@@ -2061,23 +2097,6 @@ mod tests {
         assert_eq!(theme.tint("codex"), Theme::default().tint("codex"));
         assert_eq!(theme.tint("unknown-program"), theme.colors.neutral);
         assert_eq!(theme.sizes, Sizes::default());
-    }
-
-    #[test]
-    fn default_faint_text_colour() {
-        assert_eq!(Colors::default().faint, Color::rgb(0x7982a9));
-    }
-
-    #[test]
-    fn default_app_icon_keeps_its_identity_colours() {
-        assert_eq!(
-            Theme::default().icon_colors(),
-            IconColors {
-                bg: Color::rgb(0x3446f0),
-                mark: Color::rgb(0xc3caff),
-                accent: Color::rgb(0x7d89f7),
-            },
-        );
     }
 
     #[test]
@@ -2207,21 +2226,6 @@ mod tests {
         let chat = ChatTheme::default();
         assert_eq!(chat.bubble_width(1120.0), 720.0);
         assert!((chat.bubble_width(780.0) - 624.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn bubble_colours_come_from_the_palette() {
-        let theme = Theme::default();
-        let leader = theme.leader_bubble().rgb_u32();
-        let near = |got: u32, want: u32, slack: i32| {
-            (0..3).all(|i| {
-                let shift = 8 * i;
-                (((got >> shift) & 0xff) as i32 - ((want >> shift) & 0xff) as i32).abs() <= slack
-            })
-        };
-        assert!(near(leader, 0x2e3354, 2), "{leader:06x}");
-        assert_eq!(theme.agent_bubble(), theme.colors.raised);
-        assert_eq!(theme.bubble_text(), theme.colors.text);
     }
 
     #[test]
@@ -2406,6 +2410,35 @@ mod tests {
             ("user", 0xe8eaf6),
         ] {
             assert_eq!(colors.folder_color(folder), Color::rgb(hex), "{folder}");
+        }
+    }
+
+    #[test]
+    fn wiki_lands_take_free_folder_colours_of_the_theme() {
+        let colors = Colors::default();
+        let wiki: Vec<String> = (0..14).map(|i| format!("wiki/part{i}")).collect();
+        let keys = |history: &[&'static str], count: usize| -> Vec<String> {
+            let history = history.iter().map(|folder| folder.to_string());
+            history.chain(wiki[..count].iter().cloned()).collect()
+        };
+        let all = keys(&["files", "decisions"], 14);
+        let lands = colors.land_colors(all.iter().map(String::as_str));
+        let mut seen = std::collections::HashSet::new();
+        for key in &all {
+            let color = lands.get(key);
+            assert!(colors.folders.values().any(|known| *known == color));
+            assert!(seen.insert(color.rgb_u32()), "{key} repeats a colour");
+        }
+        assert_eq!(lands.get("files"), colors.folder_color("files"));
+        assert_eq!(lands.get("inbox"), colors.folder_color("inbox"));
+        // The order of the keys changes nothing.
+        let back = colors.land_colors(all.iter().rev().map(String::as_str));
+        assert!(all.iter().all(|key| back.get(key) == lands.get(key)));
+        // More lands than colours: every one still gets one of the theme's.
+        let crowded = keys(&crate::state::memory::FOLDERS, 14);
+        let lands = colors.land_colors(crowded.iter().map(String::as_str));
+        for key in &wiki {
+            assert!((colors.folders.values()).any(|known| *known == lands.get(key)));
         }
     }
 

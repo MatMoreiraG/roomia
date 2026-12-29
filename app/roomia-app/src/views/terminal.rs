@@ -5,17 +5,19 @@
 //! running leader asks first, then ends every process the leaders started (`state::leader`).
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement,
-    SharedString, Styled, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, Focusable, FontWeight, Global, IntoElement, ParentElement,
+    SharedString, Styled, Subscription, Window, deferred, div, prelude::*, px,
 };
 use roomia_core::{
     leader_switch,
     leaders::{LastSession, TakeOver},
+    models::display_name,
     room::Room,
 };
 use roomia_term::{
@@ -27,17 +29,20 @@ use roomia_term::{
 
 use super::{
     RoomiaApp, Tab,
-    widgets::{button, hsla, tint_dot},
+    widgets::{button, hsla, menu_card, modal_backdrop, modal_card, modal_title, tint_dot},
 };
 use crate::{
     state::{
+        dropdown::TopCard,
         hardware::{Knobs, ShadowStyle},
         leader::{
-            self, Launch, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching, WakeSetup,
+            self, Launch, LeadPick, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching,
+            WakeSetup,
         },
         leader_status::{IdleMail, LeaderStatus},
         room::{Leader, RoomDetails},
-        settings::ms,
+        settings::{self, ms},
+        settings_models,
         wake::{BindState, DeliveryStage},
     },
     theme::{Color, CursorShape, Theme},
@@ -148,6 +153,18 @@ mod words {
     pub fn start_account(account: &str) -> String {
         t("terminal.start_account", "Start {account}").replace("{account}", account)
     }
+    pub fn account_choice(account: &str) -> String {
+        t("terminal.account_choice", "Account: {account}").replace("{account}", account)
+    }
+    pub fn cli_default() -> &'static str {
+        t("terminal.cli_default", "CLI default")
+    }
+    pub fn model_choice(model: &str) -> String {
+        t("terminal.model_choice", "Model: {model}").replace("{model}", model)
+    }
+    pub fn effort_choice(effort: &str) -> String {
+        t("terminal.effort_choice", "Effort: {effort}").replace("{effort}", effort)
+    }
     pub fn started_elsewhere_note() -> &'static str {
         t(
             "terminal.started_elsewhere_note",
@@ -176,6 +193,37 @@ mod words {
     pub fn closing_confirm() -> &'static str {
         t("terminal.closing_confirm", "End them and close")
     }
+}
+
+/// The account picked in the Start panel, by room and CLI. Kept while the app runs.
+#[derive(Default)]
+struct StartAccounts(HashMap<(PathBuf, String), String>);
+
+impl Global for StartAccounts {}
+
+/// The dropdown of a Start row's model list, and of its account list: both are
+/// `TopCard::LeadModel`, told apart by parity.
+fn model_card(row: usize) -> TopCard {
+    TopCard::LeadModel(row * 2)
+}
+
+fn account_card(row: usize) -> TopCard {
+    TopCard::LeadModel(row * 2 + 1)
+}
+
+/// The choices grouped by CLI, in the order each CLI and account first appears.
+fn by_program(choices: &[StartChoice]) -> Vec<Vec<&StartChoice>> {
+    let mut groups: Vec<Vec<&StartChoice>> = Vec::new();
+    for choice in choices {
+        match groups
+            .iter_mut()
+            .find(|group| group[0].program == choice.program)
+        {
+            Some(group) => group.push(choice),
+            None => groups.push(vec![choice]),
+        }
+    }
+    groups
 }
 
 /// A room's leader terminal.
@@ -857,7 +905,11 @@ impl RoomiaApp {
 
     /// The window asks whether it may close. With running jobs, ask what happens to them (they
     /// win over the leader question, which their dialog covers); with running leaders, ask too.
+    /// A running model test comes first: its own window asks.
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.model_test_holds_close(cx) {
+            return false;
+        }
         if matches!(
             self.closing,
             Closing::Ending | Closing::AskingJobs | Closing::CancellingJobs
@@ -1078,6 +1130,7 @@ impl RoomiaApp {
                 args: Vec::new(),
             }
             .display();
+            let groups = by_program(choices);
             body = body
                 .child(words::no_leader_running(&self.short(&details.workspace)))
                 .child(
@@ -1093,39 +1146,75 @@ impl RoomiaApp {
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
+                        .flex_col()
+                        .items_start()
                         .gap(px(s.pad_small))
                         .when_some(resume, |row, saved| {
                             row.child(self.resume_last_button(saved, cx))
                         })
-                        .children(choices.iter().enumerate().map(|(ix, choice)| {
+                        .children(groups.into_iter().enumerate().map(|(ix, group)| {
                             let details = details.clone();
-                            let choice = choice.clone();
+                            // The room's leader is the first choice, so it is the default here.
+                            let choice = cx
+                                .try_global::<StartAccounts>()
+                                .and_then(|picked| {
+                                    let key = (details.room.clone(), group[0].program.clone());
+                                    picked.0.get(&key)
+                                })
+                                .and_then(|account| {
+                                    group.iter().find(|choice| choice.account == *account)
+                                })
+                                .unwrap_or(&group[0]);
+                            let choice = (*choice).clone();
+                            let account = (group.len() > 1).then(|| {
+                                self.account_chooser(&details.room, ix, &group, &choice, cx)
+                            });
                             let label: SharedString = if choice.configured {
-                                words::start_room_leader(&choice.account)
+                                words::start_room_leader(&choice.program)
                             } else {
-                                words::start_account(&choice.account)
+                                words::start_account(&choice.program)
                             }
                             .into();
-                            button(
+                            let start = button(
                                 &theme,
                                 gpui::ElementId::NamedInteger("start".into(), ix as u64),
                                 label,
                                 choice.configured && resume.is_none(),
                             )
-                            .child(tint_dot(&theme, theme.tint(&choice.program), true))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
+                            .child(tint_dot(
+                                &theme,
+                                theme.tint(&choice.program),
+                                true,
+                            ));
+                            let pick = self.lead_pick(&details.room, &choice.account);
+                            let model = LeadPick::takes_model(&choice.program)
+                                .then(|| self.lead_chooser(&details.room, ix, &choice, false, cx));
+                            let effort =
+                                LeadPick::takes_effort(&choice.program, pick.model.as_deref())
+                                    .then(|| {
+                                        self.lead_chooser(&details.room, ix, &choice, true, cx)
+                                    });
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(s.tiny))
+                                .child(start.on_click(cx.listener(move |this, _, window, cx| {
+                                    let args = this
+                                        .lead_pick(&details.room, &choice.account)
+                                        .add_to(&choice.program, Vec::new());
                                     this.start_leader(
                                         &details.room,
                                         &details.workspace,
                                         &choice,
-                                        Vec::new(),
+                                        args,
                                         window,
                                         cx,
                                     )
-                                },
-                            ))
+                                })))
+                                .children(account)
+                                .children(model)
+                                .children(effort)
                         })),
                 )
                 .child(
@@ -1153,6 +1242,233 @@ impl RoomiaApp {
             el.child(div().text_color(hsla(c.bad)).child(error))
         })
         .into_any_element()
+    }
+
+    fn lead_pick(&self, room: &Path, account: &str) -> LeadPick {
+        self.lead_picks
+            .get(room)
+            .and_then(|accounts| accounts.get(account))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Reads the account's cached model list off the UI thread.
+    fn read_lead_catalog(&mut self, account: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let name = account.clone();
+            let catalog = cx
+                .background_executor()
+                .spawn(async move { settings_models::cached_catalog(&name) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.lead_catalogs.insert(account, catalog);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Keeps `value` (`None`: the CLI's default) as the room's pick for `account`.
+    fn choose_for_lead(
+        &mut self,
+        room: &Path,
+        account: &str,
+        effort: bool,
+        value: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut pick = self.lead_pick(room, account);
+        if effort {
+            pick.effort = value;
+        } else {
+            pick.model = value;
+        }
+        self.lead_picks
+            .entry(room.to_owned())
+            .or_default()
+            .insert(account.to_owned(), pick.clone());
+        let (room, account) = (room.to_owned(), account.to_owned());
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = settings::remember_lead_pick(&room, &account, &pick) {
+                    eprintln!("Could not remember the leader's model and effort: {error}");
+                }
+            })
+            .detach();
+        self.close_dropdown(cx);
+        cx.notify();
+    }
+
+    /// The account button of a CLI with more than one account, with its list while open.
+    fn account_chooser(
+        &self,
+        room: &Path,
+        ix: usize,
+        group: &[&StartChoice],
+        current: &StartChoice,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let card = account_card(ix);
+        let toggle = button(
+            theme,
+            gpui::ElementId::NamedInteger("lead-account".into(), ix as u64),
+            SharedString::from(words::account_choice(&current.account)),
+            false,
+        )
+        .child("▾")
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.toggle_dropdown(card, true, window, cx);
+        }));
+        let mut control = div().relative().child(toggle);
+        if self.dropdown.open() == Some(card) {
+            let rows = group.iter().enumerate().map(|(row, choice)| {
+                let selected = choice.account == current.account;
+                let key = (room.to_owned(), choice.program.clone());
+                let account = choice.account.clone();
+                div()
+                    .id(gpui::ElementId::NamedInteger(
+                        "lead-choice".into(),
+                        row as u64,
+                    ))
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny))
+                    .cursor_pointer()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(if selected { c.accent_2 } else { c.text }))
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .child(choice.account.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.default_global::<StartAccounts>()
+                            .0
+                            .insert(key.clone(), account.clone());
+                        this.close_dropdown(cx);
+                        cx.notify();
+                    }))
+            });
+            let list = menu_card(theme, "lead-choice-menu")
+                .right_auto()
+                .min_w_full()
+                .whitespace_nowrap()
+                .children(rows);
+            // Deferred so the list is above the window's click-away backdrop.
+            control = control.child(deferred(list).with_priority(1));
+        }
+        control.into_any_element()
+    }
+
+    /// The model (or effort) button next to a Start button, with its list while open.
+    fn lead_chooser(
+        &self,
+        room: &Path,
+        ix: usize,
+        choice: &StartChoice,
+        effort: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let (card, name) = if effort {
+            (TopCard::LeadEffort(ix), "lead-effort")
+        } else {
+            (model_card(ix), "lead-model")
+        };
+        let pick = self.lead_pick(room, &choice.account);
+        let current = if effort { pick.effort } else { pick.model };
+        let shown = match &current {
+            None => words::cli_default().to_owned(),
+            Some(id) if effort => id.clone(),
+            Some(id) => display_name(id),
+        };
+        let label = if effort {
+            words::effort_choice(&shown)
+        } else {
+            words::model_choice(&shown)
+        };
+        let account = choice.account.clone();
+        let toggle = button(
+            theme,
+            gpui::ElementId::NamedInteger(name.into(), ix as u64),
+            SharedString::from(label),
+            false,
+        )
+        .child("▾")
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.toggle_dropdown(card, true, window, cx);
+            if this.dropdown.open() == Some(card) {
+                this.read_lead_catalog(account.clone(), cx);
+            }
+        }));
+        let mut control = div().relative().child(toggle);
+        if self.dropdown.open() == Some(card) {
+            let catalog = self.lead_catalogs.get(&choice.account);
+            let listed: Vec<(Option<String>, String)> = catalog
+                .into_iter()
+                .flat_map(|catalog| {
+                    if effort {
+                        catalog
+                            .efforts
+                            .iter()
+                            .map(|id| (Some(id.clone()), id.clone()))
+                            .collect::<Vec<_>>()
+                    } else {
+                        catalog
+                            .models
+                            .iter()
+                            .map(|entry| (Some(entry.id.clone()), entry.label.clone()))
+                            .collect()
+                    }
+                })
+                .collect();
+            let note = match catalog {
+                None => Some(settings_models::text::loading()),
+                Some(catalog) if !effort && catalog.models.is_empty() => {
+                    Some(settings_models::text::no_models())
+                }
+                Some(_) => None,
+            };
+            let rows = std::iter::once((None, words::cli_default().to_owned()))
+                .chain(listed)
+                .enumerate()
+                .map(|(row, (value, label))| {
+                    let selected = value == current;
+                    let room = room.to_owned();
+                    let account = choice.account.clone();
+                    div()
+                        .id(gpui::ElementId::NamedInteger(
+                            "lead-choice".into(),
+                            row as u64,
+                        ))
+                        .px(px(s.pad_small))
+                        .py(px(s.tiny))
+                        .cursor_pointer()
+                        .text_size(px(s.text_label))
+                        .text_color(hsla(if selected { c.accent_2 } else { c.text }))
+                        .hover(|style| style.bg(hsla(c.hover)))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_for_lead(&room, &account, effort, value.clone(), cx)
+                        }))
+                });
+            let list = menu_card(theme, "lead-choice-menu")
+                .right_auto()
+                .min_w_full()
+                .whitespace_nowrap()
+                .children(rows)
+                .children(note.map(|note| {
+                    div()
+                        .px(px(s.pad_small))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(note)
+                }));
+            // Deferred so the list is above the window's click-away backdrop.
+            control = control.child(deferred(list).with_priority(1));
+        }
+        control.into_any_element()
     }
 
     /// The close confirmation, drawn over the window.
@@ -1183,31 +1499,8 @@ impl RoomiaApp {
         } else {
             words::closing_many(count)
         };
-        let card = div()
-            .w(px(s.sidebar_width * 1.8))
-            .p(px(s.pad + s.small))
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
-            .child(
-                div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(title),
-            )
+        let card = modal_card(theme, s.sidebar_width * 1.8)
+            .child(modal_title(theme, title))
             .child(words::closing_prompt())
             .children(rooms.into_iter().map(|(room, account)| {
                 div()
@@ -1240,14 +1533,7 @@ impl RoomiaApp {
                 )
             });
         Some(
-            div()
-                .id("closing")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(hsla(c.shadow))
+            modal_backdrop(theme, "closing")
                 // Keep clicks and scrolls from reaching the window under the dialog.
                 .occlude()
                 .child(card)

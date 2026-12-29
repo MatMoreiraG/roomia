@@ -15,11 +15,21 @@ In the app, open the Memory tab, then **Wiki parts**, and turn on **Update after
 wiki = true               # on unless set to false
 wiki_auto_update = true   # off unless set to true
 wiki_agent = "codex"      # optional: use one of your agents
+# wiki_model = "..."      # optional: a model of that agent; without it, the CLI's own default
 ```
 
 The room also needs a vault (`roomia vault init`). Without `wiki_agent`, Roomia picks an
 installed, enabled, inexpensive agent. Picking an agent on the **Wiki parts** screen saves it as
 `wiki_agent`.
+
+The same screen offers that agent's models and saves the pick as `wiki_model`. It applies only
+with `wiki_agent`, both to **Generate** and to automatic refresh, and picking another agent
+clears it.
+
+The **Refresh notes with AI** card has its own pick, saved as `garden_agent` and `garden_model`
+under `[vault]`. **Routed** leaves the choice of agent to routing and names no model. The card
+passes the pick as `roomia vault garden --apply --agent NAME [--model MODEL]`; a retry on
+another agent names no model. Notes written automatically after a landing do not use the pick.
 
 After a job lands, Roomia queues the parts of the project it changed and refreshes them in the
 background. A *part* is a crate folder, a top-level folder, or `.` for the files at the root.
@@ -82,6 +92,14 @@ roomia vault explain --part docs --apply --agent codex
 
 Repeat `--part` for more parts, and add `--language` to override the app's language. If you give
 a part name that does not exist, the error lists the valid names.
+
+Add `--parallel 4` to send up to four writer calls at once. The CLI accepts 1 to 8 and
+defaults to 1. The app and automatic refresh use 1. Each batch waits for its slowest call.
+One run holds the room lock and files replies in plan order. Each prompt uses source ranges
+and project paths, so running calls together loses no context from earlier notes.
+
+On stop or failure, no new calls start. Calls already out finish and their answers are saved.
+A failed run reports the error after saving the other replies.
 
 Manual generation works on whole parts, not only on changed files or stale claims. For a part
 that was already fully written, expect to pay for all of it again. There is currently no command

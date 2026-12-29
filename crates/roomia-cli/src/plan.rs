@@ -402,11 +402,11 @@ pub fn print_status(reply: &Value) {
     }
 }
 
-/// Called once the job `job` has finished. When it was a task of a saved plan and it landed, start
-/// the tasks ordered right after it that are now ready, as `dispatch` would, and tell the leader
-/// once when the last task has landed. Safe to call again for the same job, after a restart too:
-/// a task with a job is never started, a refused task stays ready and is tried again only when a task before it lands, and a
-/// notice is logged once per key. Nothing here fails the job that called it.
+/// Called once job `job` finishes. If it was a task of a saved plan and landed, start the
+/// ready tasks ordered right after it as `dispatch` would, and tell the leader once when the
+/// last task lands. Safe to call again for the same job, including after a restart: tasks
+/// with a job are never started, a refused task stays ready and retries only when a prior
+/// task lands, and notices are logged once per key. Never fails the calling job.
 pub fn advance(room: &Room, job: &str) {
     if let Err(error) = advance_inner(room, job) {
         eprintln!("roomia: plan follow-up for job {job}: {error:#}");

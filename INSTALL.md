@@ -247,7 +247,7 @@ For the desktop app, Debian uses the same development libraries as Ubuntu (step 
 
 ## Path C: Windows
 
-On Windows the senior role runs inside [roomwrap](https://github.com/MatMoreiraG/roomwrap), a bubblewrap for Windows: the agent sees your home read-only, with credential folders hidden, and writes only to its own checkout. The installer script sets up the CLI and roomwrap together. The desktop app is not covered yet.
+On Windows the senior role runs inside [roomwrap](https://github.com/MatMoreiraG/roomwrap), a bubblewrap for Windows: the agent sees your home read-only, with credential folders hidden, and writes only to its own checkout. The installer script sets up the CLI, the plugin host, the desktop app (with a roomia shortcut in the Start menu; `-SkipApp` leaves the app out) and roomwrap together. The app on Windows is early: starting a leader from it does not work yet.
 
 1. Install Git for Windows (https://git-scm.com/download/win) and Rust with rustup (https://rustup.rs). rustup asks for the Visual Studio C++ build tools; accept them. Open a new terminal afterwards, so both are on PATH. roomia runs Git from Git for Windows' own folder (`Program Files\Git`, your user's `Programs\Git`, or Scoop's), not the first `git` on PATH; set `ROOMIA_GIT` to the full path of `git.exe` to use another.
 
@@ -289,7 +289,7 @@ Delegated calls run inside [roomwrap](https://github.com/MatMoreiraG/roomwrap), 
    sh packaging/macos/install.sh
    ```
 
-   It builds and installs `roomia` and `roomwrap` into cargo's bin folder (usually `~/.cargo/bin`). roomia looks for `roomwrap` next to its own executable, then in the system's program folders (such as `/opt/homebrew/bin` and `/usr/local/bin`), never on `PATH`. If you move `roomia`, move `roomwrap` with it. roomwrap is built from a fixed commit; `ROOMWRAP_REV` takes another full commit hash.
+   It builds and installs `roomia`, `roomia-plugin-host`, the desktop app `roomia-app` and `roomwrap` into cargo's bin folder (usually `~/.cargo/bin`), and adds `~/Applications/roomia.app`, meant to start that `roomia-app` from Finder or Spotlight. It goes through your login shell, so the app sees the PATH your `~/.zprofile` sets, where your agent CLIs are. `--skip-app` leaves the app and `roomia.app` out; the app takes the longest to build. Running the script again upgrades all of them and replaces `roomia.app`, but never a `roomia.app` it did not make. To remove the app, delete `~/Applications/roomia.app` and `roomia-app` from cargo's bin folder. The app and `roomia.app` have only been checked in CI, not on a real Mac yet. roomia looks for `roomwrap` next to its own executable, then in the system's program folders (such as `/opt/homebrew/bin` and `/usr/local/bin`), never on `PATH`. If you move `roomia`, move `roomwrap` with it. roomwrap is built from a fixed commit; `ROOMWRAP_REV` takes another full commit hash.
 
 3. Check that it works:
 

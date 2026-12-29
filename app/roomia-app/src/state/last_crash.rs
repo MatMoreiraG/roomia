@@ -2,12 +2,10 @@
 //! (`docs/crash-report.md`). The app shows this on its first screen after a run that did not exit
 //! cleanly. Everything here is pure: it only reads the folder, so it is easy to test.
 
-use std::{
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Utc};
+use roomia_core::crash_reports::report_files;
 use serde_json::Value;
 
 /// The most events the notice keeps.
@@ -46,7 +44,8 @@ pub struct LastCrash {
     pub kind: Kind,
     /// One plain sentence about why the run ended; no paths and no personal names.
     pub cause: String,
-    /// The last events before the end, oldest first, at most [`EVENTS_SHOWN`].
+    /// The last events before the end that say something about it, in plain words, oldest first,
+    /// at most [`EVENTS_SHOWN`].
     pub events: Vec<String>,
 }
 
@@ -101,6 +100,10 @@ fn read_with(dir: &Path, alive: impl Fn(u32) -> bool) -> Option<LastCrash> {
     }
     // A fatal signal records its own report; the marker names the file.
     if let Some((path, text)) = marker_report(&marker, "signal_report") {
+        // A request to stop (a logout, `kill`, a closed terminal) is not a crash.
+        if asked_to_stop(&text) {
+            return None;
+        }
         return Some(LastCrash {
             when: report_time(&text).or_else(|| file_time(&path)),
             kind: Kind::Signal,
@@ -134,28 +137,22 @@ fn read_with(dir: &Path, alive: impl Fn(u32) -> bool) -> Option<LastCrash> {
     None
 }
 
+/// Whether a signal report is about a normal termination signal. SIGQUIT is not one: its
+/// default action dumps core.
+fn asked_to_stop(text: &str) -> bool {
+    field(text, "Signal").is_some_and(|signal| {
+        matches!(
+            signal.split_whitespace().next(),
+            Some("SIGTERM" | "SIGINT" | "SIGHUP")
+        )
+    })
+}
+
 /// The report file the marker names, when it exists and has content.
 fn marker_report(marker: &Value, key: &str) -> Option<(PathBuf, String)> {
     let path = PathBuf::from(marker.get(key)?.as_str()?);
     let text = std::fs::read_to_string(&path).ok()?;
     (!text.trim().is_empty()).then_some((path, text))
-}
-
-/// `*.SUFFIX` files under `dir`, oldest first.
-fn report_files(dir: &Path, suffix: &str) -> Vec<(PathBuf, SystemTime)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(PathBuf, SystemTime)> = entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(suffix))
-        .filter_map(|entry| {
-            let time = entry.metadata().ok()?.modified().ok()?;
-            Some((entry.path(), time))
-        })
-        .collect();
-    files.sort_by_key(|(_, time)| *time);
-    files
 }
 
 /// The newest `*.SUFFIX` written at or after `since`, with its text.
@@ -285,14 +282,42 @@ fn plain(text: &str) -> String {
     }
 }
 
-/// The last events of a report, oldest first, at most [`EVENTS_SHOWN`].
+/// The last events of a report that say something, oldest first, at most [`EVENTS_SHOWN`].
 fn last_events(text: &str) -> Vec<String> {
     let mut events = markdown_events(text);
     if events.is_empty() {
         events = json_events(text);
     }
+    let mut events: Vec<String> = events.iter().filter_map(|event| worded(event)).collect();
     let skip = events.len().saturating_sub(EVENTS_SHOWN);
     events.split_off(skip)
+}
+
+/// An event of `crash.rs` in words for a person; `None` for one that says nothing about a crash,
+/// such as focus or window size changes, and for any not listed here.
+fn worded(event: &str) -> Option<String> {
+    let text = match event {
+        "room reload" => "The room was reloaded",
+        "merge queue refresh" => "The merge queue was refreshed",
+        "job finished" => "A job finished",
+        "theme changed" | "theme and fonts changed" => "The theme changed",
+        "system wake" => "The computer woke from sleep",
+        "AC plugged in" => "The power cable was plugged in",
+        "AC unplugged" => "The power cable was unplugged",
+        _ if event.starts_with("display ") && event.ends_with(" added") => "A screen was connected",
+        _ if event.starts_with("display ") && event.ends_with(" removed") => {
+            "A screen was disconnected"
+        }
+        _ => {
+            let ms = event
+                .strip_prefix("frame stall ")?
+                .strip_suffix(" ms")?
+                .parse::<f64>()
+                .ok()?;
+            return Some(format!("The window froze for {:.0} s", ms / 1000.0));
+        }
+    };
+    Some(text.to_owned())
 }
 
 /// The `- +N ms: text` lines under a `## Last … events` heading.
@@ -411,10 +436,7 @@ mod tests {
         );
         assert!(!crash.cause.contains('/'), "{}", crash.cause);
         assert!(!crash.cause.contains("home"), "{}", crash.cause);
-        assert_eq!(
-            crash.events,
-            ["room reload", "window created", "job finished"]
-        );
+        assert_eq!(crash.events, ["The room was reloaded", "A job finished"]);
         assert_eq!(crash.when, parse_time("2026-12-13T10:00:00+00:00"));
     }
 
@@ -438,7 +460,7 @@ mod tests {
         let crash = dead(dir.path()).unwrap();
         assert_eq!(crash.kind, Kind::Hang);
         assert!(crash.cause.contains("45 s"), "{}", crash.cause);
-        assert_eq!(crash.events, ["start", "room reload", "window focus lost"]);
+        assert_eq!(crash.events, ["The room was reloaded"]);
         assert_eq!(crash.when, parse_time("2026-12-13T10:05:00+00:00"));
     }
 
@@ -480,7 +502,21 @@ mod tests {
         let crash = dead(dir.path()).unwrap();
         assert_eq!(crash.kind, Kind::Signal);
         assert!(crash.cause.contains("SIGSEGV"), "{}", crash.cause);
-        assert_eq!(crash.events, ["start", "room reload"]);
+        assert_eq!(crash.events, ["The room was reloaded"]);
+    }
+
+    #[test]
+    fn a_termination_signal_is_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        marker(dir.path(), 4242);
+        report(
+            dir.path(),
+            "20261213-100000-000-signal.md",
+            "# roomia-app crash report: stopped by a signal\n\n- Signal: SIGTERM (15)\n",
+        );
+        // The stale report the next start writes for the same run does not bring it back.
+        report(dir.path(), "20261213-100500-000-stale.md", "stale");
+        assert_eq!(dead(dir.path()), None);
     }
 
     #[test]
@@ -488,6 +524,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         marker(dir.path(), 4242);
         assert_eq!(read_with(dir.path(), |_| true), None);
+    }
+
+    #[test]
+    fn events_are_worded_and_window_noise_is_left_out() {
+        assert_eq!(worded("window focus lost"), None);
+        assert_eq!(worded("window resized to 800x600"), None);
+        assert_eq!(
+            worded("frame stall 2400 ms").as_deref(),
+            Some("The window froze for 2 s")
+        );
+        assert_eq!(
+            worded("display 3 removed").as_deref(),
+            Some("A screen was disconnected")
+        );
     }
 
     #[test]

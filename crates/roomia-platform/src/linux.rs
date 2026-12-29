@@ -24,13 +24,11 @@ use nix::{
 
 use crate::process::{Check, ProcInfo, Stop};
 
-/// Set this process's virtual address space limit (`RLIMIT_AS`). Only the soft
-/// limit changes: it becomes `bytes`, or the inherited hard limit if that is
-/// smaller, so an inherited soft limit below that value is raised. The hard
-/// limit is left as it was, so this process, and any process it creates (which
-/// inherits both), can raise the soft limit back up to it without privileges;
-/// `refuse_process_creation` does not block `setrlimit` or `prlimit64`. This
-/// bounds runaway use, not code that sets out to lift the limit.
+/// Set this process's soft `RLIMIT_AS` to `bytes` or the inherited hard limit,
+/// whichever is smaller, raising an inherited lower soft limit. The hard limit
+/// stays, so this process and its children can raise the soft limit back
+/// without privileges; `refuse_process_creation` does not block `setrlimit` or
+/// `prlimit64`. This bounds runaway use, not code that lifts the limit.
 pub fn limit_address_space(bytes: u64) -> io::Result<()> {
     // SAFETY: getrlimit and setrlimit only inspect and change this process's
     // own resource limits.
@@ -58,13 +56,11 @@ pub fn limit_address_space(bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Set this process's open file descriptor limit (`RLIMIT_NOFILE`). Only the
-/// soft limit changes: it becomes `soft`, or the inherited hard limit if that is
-/// smaller, so an inherited soft limit below that value is raised. The hard
-/// limit is left as it was, so this process, and any process it creates (which
-/// inherits both), can raise the soft limit back up to it without privileges;
-/// `refuse_process_creation` does not block `setrlimit` or `prlimit64`.
-/// Descriptors already open stay open, even those numbered above the limit.
+/// Set this process's soft `RLIMIT_NOFILE` to `soft` or the inherited hard
+/// limit, whichever is smaller, raising an inherited lower soft limit. The hard
+/// limit stays, so this process and its children can raise the soft limit back
+/// without privileges; `refuse_process_creation` does not block `setrlimit` or
+/// `prlimit64`. Already-open descriptors stay open, even above the limit.
 pub fn limit_open_files(soft: u64) -> io::Result<()> {
     // SAFETY: getrlimit and setrlimit only inspect and change this process's
     // own resource limits.
@@ -94,14 +90,11 @@ const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_RET_K: u16 = 0x06;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
-/// `__X32_SYSCALL_BIT`: the x32 ABI on x86_64 numbers its syscalls with this
-/// bit set, and the audit architecture does not tell x32 from x86_64, so the
-/// filter refuses any number carrying it. Harmless elsewhere: no other
-/// architecture's syscall numbers reach bit 30.
+/// `__X32_SYSCALL_BIT`: the x32 ABI on x86_64 sets this bit in syscall numbers,
+/// which the audit architecture cannot distinguish from x86_64, so the filter
+/// refuses any number carrying it. No other architecture uses bit 30.
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
-/// `clone` flags that make the new task a thread of this one: the kernel
-/// refuses `CLONE_THREAD` without `CLONE_VM` and `CLONE_SIGHAND`, so all three
-/// must be set.
+/// `clone` flags that make the new task a thread: the kernel requires all three.
 const THREAD_CLONE_FLAGS: u32 =
     libc::CLONE_VM as u32 | libc::CLONE_SIGHAND as u32 | libc::CLONE_THREAD as u32;
 /// Byte offset of `args[0]`'s low word in `struct seccomp_data`: `nr` and
@@ -171,13 +164,12 @@ fn audit_arch() -> Option<u32> {
 }
 
 /// Install a seccomp filter that refuses process creation: `execve`,
-/// `execveat`, `fork`, `vfork`, `clone3` and any `clone` whose flags do not
-/// create a thread (`CLONE_VM | CLONE_SIGHAND | CLONE_THREAD`). `fork` and
-/// `vfork` are listed only on architectures that have those syscalls;
-/// `clone3` is answered with `ENOSYS` so libc falls back to `clone`. Refused
-/// syscalls return an error instead of killing the process. Threads keep
-/// working. The filter cannot be removed; install it only where process
-/// creation must stay refused for the rest of the process's life.
+/// `execveat`, `fork`, `vfork`, `clone3` and any `clone` without all thread
+/// flags (`CLONE_VM | CLONE_SIGHAND | CLONE_THREAD`). `fork` and `vfork` are
+/// listed only where those syscalls exist; `clone3` returns `ENOSYS` so libc
+/// falls back to `clone`. Refused syscalls return an error instead of killing
+/// the process, and threads keep working. The filter cannot be removed; install
+/// it only where process creation must stay refused for the process lifetime.
 pub fn refuse_process_creation() -> io::Result<()> {
     let Some(arch) = audit_arch() else {
         return Err(io::Error::new(
@@ -314,8 +306,8 @@ impl Stat {
     }
 }
 
-/// Parse one `/proc/PID/stat` line. The command name may hold spaces and parentheses, so the
-/// fields are read after the last `)`.
+/// Parse one `/proc/PID/stat` line, reading fields after the last `)` since the command name
+/// may contain spaces and parentheses.
 pub(crate) fn parse_stat(line: &str) -> Option<Stat> {
     let mut fields = line.rsplit_once(')')?.1.split_whitespace();
     let state = fields.next()?.to_owned();
@@ -617,13 +609,11 @@ pub(crate) fn ofd_lock_held(file: &File) -> io::Result<bool> {
     Ok(i32::from(request.l_type) != libc::F_UNLCK)
 }
 
-/// `MAJOR:MINOR:INODE` of `file` as the kernel's lock table writes it. The device there is the
-/// filesystem's (the superblock's), which on btrfs is not the `st_dev` that `stat` reports for
-/// a subvolume. `/proc/self/mountinfo` names it for the mount the file was opened on; `st_dev`
-/// stands in where that cannot be read.
-///
-/// btrfs numbers inodes per subvolume, so the key also fits a file with the same number in
-/// another subvolume of the filesystem (a snapshot, for one): the table cannot tell them apart.
+/// `MAJOR:MINOR:INODE` of `file` as the kernel's lock table writes it. The device is the
+/// filesystem's (superblock's), which on btrfs differs from `st_dev` for a subvolume;
+/// `/proc/self/mountinfo` names it for the file's mount, with `st_dev` as fallback. btrfs
+/// numbers inodes per subvolume, so the key also matches a file with the same number in
+/// another subvolume (a snapshot): the table cannot tell them apart.
 fn lock_table_key(file: &File) -> io::Result<String> {
     use std::os::unix::fs::MetadataExt;
 
@@ -680,11 +670,10 @@ pub(crate) fn flock_listed(file: &File) -> io::Result<bool> {
     }))
 }
 
-/// The processes that hold a lock (BSD `flock`, OFD or POSIX) on `file`. Each process's
-/// `/proc/PID/fdinfo` lists the locks of its open files, which names OFD holders that
-/// `/proc/locks` shows only as PID -1. When no fdinfo entry is readable, the PID column of
-/// `/proc/locks` is used. Waiters (`->`) are not holders. Processes whose `/proc` entries this
-/// user cannot read are left out.
+/// Processes holding a lock (BSD `flock`, OFD or POSIX) on `file`. Each process's
+/// `/proc/PID/fdinfo` lists open-file locks, naming OFD holders that `/proc/locks` shows only
+/// as PID -1; without readable fdinfo, `/proc/locks`'s PID column is used. Excludes waiters
+/// (`->`) and processes whose `/proc` entries this user cannot read.
 pub(crate) fn lock_holders(file: &File) -> io::Result<Vec<u32>> {
     use std::os::unix::fs::MetadataExt;
 
@@ -925,7 +914,7 @@ fn write_signal_report(put: &mut dyn FnMut(&[u8]), facts: &SignalFacts, comm: &[
     put(b"\n");
 }
 
-/// Reads `/proc/<pid>/comm` into `out` with open and read only; returns the name without the
+/// Reads `/proc/<pid>/comm` into `out` using only open and read; returns the name without the
 /// newline, or an empty slice.
 fn read_comm(pid: libc::pid_t, out: &mut [u8; 64]) -> &[u8] {
     let mut path = [0u8; 48];
@@ -1022,8 +1011,8 @@ extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _ctx: *
         }
     }
     // SAFETY: sigaction and raise are async-signal-safe. SA_RESETHAND already restored the
-    // default action; setting it again makes that explicit for the stop signals. The raise then
-    // ends the process the usual way, with the usual exit status.
+    // default action; resetting it again makes that explicit for stop signals. The raise ends
+    // the process with the usual exit status.
     unsafe {
         if STOP_SIGNALS.contains(&signal) {
             let mut action: libc::sigaction = std::mem::zeroed();

@@ -1,15 +1,12 @@
 //! Scaffold: stub notes, maps, the Start page and agent pages built from the inventory.
 //!
-//! [`scaffold`] compares an [`inventory::Inventory`] with the notes in the vault. An item with
-//! no note gets a stub (properties, a summary from the doc comment or `about`, generated
-//! regions; `brief` for a file under [`BRIEF_MAX_LINES`] lines, else `stub`). Items are matched
-//! to notes by `path`, `source`, `account`, `paths`, `aliases` or the note's file stem; a user
-//! note on the same path counts, so it is never duplicated and never written. Existing notes
-//! get only their generated regions and code-owned properties refreshed — prose is never
-//! touched. A removed item's note gets `status: removed`; a renamed file's note is renamed and
-//! the old name kept as an alias. Module notes get *Files*/*Sub-modules*, `Start.md` gets the
-//! top modules, counts, the newest [`SESSIONS_CAP`] sessions, open problems, proposed decisions
-//! and the queue, and each room account gets an agent page.
+//! [`scaffold`] compares an [`inventory::Inventory`] with vault notes. An item with no note gets a stub (properties,
+//! summary from doc comment or `about`, generated regions; `brief` under [`BRIEF_MAX_LINES`] lines, else `stub`).
+//! Items match notes by `path`, `source`, `account`, `paths`, `aliases` or file stem; a user note on the same path
+//! counts and is never duplicated or written. Existing notes get only generated regions and code-owned properties
+//! refreshed; prose is never touched. A removed item's note gets `status: removed`; a renamed file's note is renamed
+//! with the old name as alias. Module notes get *Files*/*Sub-modules*, `Start.md` gets top modules, counts, newest
+//! [`SESSIONS_CAP`] sessions, open problems, proposed decisions and the queue, and each account gets an agent page.
 //!
 //! One `roomia` commit per applied run, with the `Roomia-Kind: scaffold` trailer.
 
@@ -28,7 +25,7 @@ use crate::{
         CODE_WRITER, Vault,
         inventory::{self, Inventory},
         note::{Frontmatter, Note, Value},
-        output, project_git, schema, text,
+        output, project_git, schema, template, text,
     },
 };
 
@@ -1569,6 +1566,15 @@ fn write_maps(
             ("Queue", "queue", queue),
         ];
         let before = text.clone();
+        // A page made with the vault lists code folders only once they hold a note.
+        if region_exists(&text, "folders") {
+            let holds = |folder: &str| {
+                (notes.iter().map(|note| note.rel.as_str()))
+                    .chain(writes.keys().map(String::as_str))
+                    .any(|rel| rel.split_once('/').is_some_and(|(top, _)| top == folder))
+            };
+            text = set_region(&text, "folders", &template::start_folders(holds));
+        }
         for (heading, name, body) in sections {
             text = upsert_region(&text, Some(heading), name, &body);
         }
@@ -2228,6 +2234,7 @@ mod tests {
         let start = fs::read_to_string(fx.vault.root().join("Start.md")).unwrap();
         assert!(start.contains("roomia:gen modules"), "{start}");
         assert!(start.contains("roomia:gen counts"));
+        assert!(start.contains("`modules/` has"), "{start}");
         assert!(fx.vault.root().join("exceptions.md").is_file());
     }
 }

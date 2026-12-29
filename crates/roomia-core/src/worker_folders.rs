@@ -1,6 +1,7 @@
-//! What a called Claude or Codex agent runs with, instead of the user's own setup: a login folder
-//! per account, where the user signs in once, and a worker folder of plain files with the
-//! instructions, permissions, MCP servers and skills of the call (#330).
+//! What a called agent runs with, instead of the user's own setup: a login folder per account,
+//! where the user signs in once, and a worker folder of plain files with the instructions,
+//! permissions, MCP servers and skills of the call (#330). Each role has a worker folder of its
+//! own (#384). Agents whose CLI cannot use one get its instructions in the prompt.
 //!
 //! roomia never opens the files the CLI keeps in a login folder. It asks the CLI's own status
 //! command and uses only the exit status.
@@ -20,11 +21,13 @@ use crate::{
     adapter::Config,
     call_policy::Continue,
     instances::{Agent, LoginCheck, LoginState},
+    names::Names,
     quota,
+    roles::Role,
     room::Room,
 };
 
-/// The worker folder of a call that names none.
+/// The worker folder of a call that names none and whose role has none.
 pub const DEFAULT: &str = "default";
 /// The folder that holds worker folders, in the room folder and in roomia's config folder.
 pub const FOLDERS: &str = "workers";
@@ -32,6 +35,8 @@ pub const FOLDERS: &str = "workers";
 const LOGINS: &str = "worker-logins";
 
 const INSTRUCTIONS: &str = "instructions.md";
+/// What [`reset`] keeps of the instructions it replaces.
+const PREVIOUS: &str = "instructions.old.md";
 const CLAUDE_SETTINGS: &str = "claude-settings.json";
 const MCP: &str = "mcp.json";
 const SKILLS: &str = "skills";
@@ -43,14 +48,29 @@ const FILE_LIMIT: u64 = 64 * 1024;
 /// argument, escaped, so a file within [`FILE_LIMIT`] can still be too long for it.
 const ARG_LIMIT: usize = 128 * 1024;
 
-const DEFAULT_FILES: [(&str, &str); 3] = [
-    (INSTRUCTIONS, include_str!("worker_folders/instructions.md")),
+/// The files of a built-in worker folder besides its instructions. The role sets the permissions of
+/// a call, so they are the same for every role.
+const SHARED_FILES: [(&str, &str); 2] = [
     (
         CLAUDE_SETTINGS,
         include_str!("worker_folders/claude-settings.json"),
     ),
     (MCP, "{\n  \"mcpServers\": {}\n}\n"),
 ];
+
+/// The built-in instructions of the worker folder `name`: one per role, and `default`.
+pub(crate) fn built_in(name: &str) -> Option<&'static str> {
+    if name == DEFAULT {
+        // Never change this text: `Places::own_default` compares folders of older versions with it.
+        return Some(include_str!("worker_folders/instructions.md"));
+    }
+    let role = Role::ALL.into_iter().find(|role| role.name() == name)?;
+    Some(match role {
+        Role::Viewer => include_str!("worker_folders/intern.md"),
+        Role::Contributor => include_str!("worker_folders/junior.md"),
+        Role::Operator => include_str!("worker_folders/senior.md"),
+    })
+}
 
 /// Added to a call that would resume a session saved under another login folder.
 pub(crate) const LOGIN_CHANGED: &str = "Started a fresh session with a summary because the \
@@ -70,10 +90,15 @@ pub struct WorkerCall {
     /// The account's worker login folder, or `None` when the call uses the account's own folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<PathBuf>,
-    /// The worker folder of the call. Without `login` it is only the folder the caller named,
-    /// which is neither used nor recorded; `bind` needs it if the login is signed in later.
+    /// The worker folder of the call. Without `login` the call uses only its instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<Folder>,
+    /// Whether the caller named the folder. Otherwise it follows from the role.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
+    /// The file with the instructions the agent got, or `None` when the folder gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<PathBuf>,
     /// One line for the caller, such as how to sign the worker login in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -105,6 +130,9 @@ impl WorkerCall {
         if let Some(folder) = self.folder.as_ref().filter(|_| self.login.is_some()) {
             record["folder"] = folder.name.as_str().into();
             record["path"] = folder.path.display().to_string().into();
+        }
+        if let Some(instructions) = &self.instructions {
+            record["instructions"] = instructions.display().to_string().into();
         }
         if let Some(note) = &self.note {
             record["note"] = note.as_str().into();
@@ -144,6 +172,44 @@ pub fn login_account(adapter: &str, dir: Option<&Path>) -> Option<String> {
     (quota::primary_dir(adapter).as_deref() == Some(dir.as_path())).then(|| adapter.to_owned())
 }
 
+/// The Claude or Codex account `name`, which may be a built-in agent, by the id its worker login
+/// folder has.
+pub fn worker_account(name: &str) -> Result<(String, Agent)> {
+    if let Some(account) = accounts::find(name)? {
+        ensure!(
+            supports(&account.service),
+            "worker logins are for Claude and Codex accounts, and {name} is a {} account",
+            account.service
+        );
+        return Ok((account.name, Agent::parse(&account.service)?));
+    }
+    let id = Names::load().id(name).to_owned();
+    ensure!(supports(&id), "no Claude or Codex account named {name}");
+    let agent = Agent::parse(&id)?;
+    Ok((login_account(&id, None).unwrap_or(id), agent))
+}
+
+/// Every account that can have a worker login, as [`worker_account`] gives it: the primary ones,
+/// then the registered ones, each once.
+pub fn worker_accounts() -> Result<Vec<(String, Agent)>> {
+    let registered = accounts::all()
+        .into_iter()
+        .filter(|account| supports(&account.service))
+        .map(|account| account.name);
+    let mut found: Vec<(String, Agent)> = Vec::new();
+    for name in ["claude", "codex"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(registered)
+    {
+        let (account, agent) = worker_account(&name)?;
+        if !found.iter().any(|(each, _)| *each == account) {
+            found.push((account, agent));
+        }
+    }
+    Ok(found)
+}
+
 /// The worker login folder of the account behind `dir`, when it exists.
 pub(crate) fn existing_login(adapter: &str, dir: Option<&Path>) -> Option<PathBuf> {
     login_dir(&login_account(adapter, dir)?)
@@ -166,32 +232,132 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Finds the worker folder `name`: the room's own in a trusted room, else the global one.
-pub fn resolve(room: &Room, trusted: bool, name: &str) -> Result<Folder> {
-    check_name(name)?;
-    let global = global_dir()?;
-    let local = room.path().join(FOLDERS);
-    if trusted && let Some(folder) = folder_in(&local, name, false)? {
-        return Ok(folder);
+/// Where the worker folders of a call are looked up.
+struct Places {
+    /// The room's own `workers` folder.
+    room: PathBuf,
+    /// Whether the room is trusted. The folders of an untrusted room are never used.
+    trusted: bool,
+    global: PathBuf,
+}
+
+impl Places {
+    fn of(room: &Room, trusted: bool) -> Result<Self> {
+        Ok(Self {
+            room: room.path().join(FOLDERS),
+            trusted,
+            global: global_dir()?,
+        })
     }
-    if name == DEFAULT {
-        create_default(&global)?;
+
+    /// The worker folder `name`: the room's own in a trusted room, else the global one.
+    fn find(&self, name: &str) -> Result<Option<Folder>> {
+        check_name(name)?;
+        if self.trusted
+            && let Some(folder) = folder_in(&self.room, name, false)?
+        {
+            return Ok(Some(folder));
+        }
+        folder_in(&self.global, name, true)
     }
-    if let Some(folder) = folder_in(&global, name, true)? {
-        return Ok(folder);
+
+    /// The folder of a call that names none: the one of its role, then `default`, in the room and
+    /// then in the config folder. The global folder of a role is made when it is missing, unless
+    /// the user has made the global `default` their own: then that one stays in use.
+    fn for_role(&self, role: Role) -> Result<&'static str> {
+        let role = role.name();
+        if self.trusted {
+            for name in [role, DEFAULT] {
+                if folder_in(&self.room, name, false)?.is_some() {
+                    return Ok(name);
+                }
+            }
+        }
+        if folder_in(&self.global, role, true)?.is_none() && self.own_default()? {
+            return Ok(DEFAULT);
+        }
+        Ok(role)
     }
-    if !trusted && fs::symlink_metadata(local.join(name)).is_ok() {
-        bail!(
-            "worker folder {name} is in the room, and an untrusted room cannot give one. Trust the \
-             room or create {}",
-            global.join(name).display()
-        );
+
+    /// Whether the global `default` exists and differs from the one roomia makes.
+    fn own_default(&self) -> Result<bool> {
+        let Some(folder) = folder_in(&self.global, DEFAULT, true)? else {
+            return Ok(false);
+        };
+        let mut files = children(&folder.path)?;
+        files.retain(|path| !path.ends_with(PREVIOUS));
+        let same = |name: &str, text: &str| {
+            fs::read(folder.path.join(name)).is_ok_and(|bytes| bytes == text.as_bytes())
+        };
+        Ok(files.len() != SHARED_FILES.len() + 1
+            || !built_in(DEFAULT).is_some_and(|text| same(INSTRUCTIONS, text))
+            || !SHARED_FILES.iter().all(|(name, text)| same(name, text)))
     }
-    bail!(
-        "unknown worker folder {name}: neither {} nor {} exists",
-        local.join(name).display(),
-        global.join(name).display()
-    );
+
+    /// The folder `name` and its instructions. A built-in folder that is missing is returned as
+    /// `bind` makes it, so that planning a call writes nothing.
+    fn plan(&self, name: &str) -> Result<(Folder, Option<PathBuf>)> {
+        if let Some(folder) = self.find(name)? {
+            let instructions = instructions(&folder.path)?;
+            return Ok((folder, instructions));
+        }
+        ensure!(built_in(name).is_some(), self.unknown(name));
+        let path = self.global.join(name);
+        let instructions = Some(path.join(INSTRUCTIONS));
+        let name = name.into();
+        Ok((Folder { name, path }, instructions))
+    }
+
+    fn unknown(&self, name: &str) -> String {
+        let (local, global) = (self.room.join(name), self.global.join(name));
+        if !self.trusted && fs::symlink_metadata(&local).is_ok() {
+            return format!(
+                "worker folder {name} is in the room, and an untrusted room cannot give one. \
+                 Trust the room or create {}",
+                global.display()
+            );
+        }
+        format!(
+            "unknown worker folder {name}: neither {} nor {} exists",
+            local.display(),
+            global.display()
+        )
+    }
+
+    /// Looks the folder of a call that is about to run up again, and makes it when it is a
+    /// built-in one that is missing.
+    fn settle(&self, worker: &mut WorkerCall) -> Result<()> {
+        let Some(Folder { name, .. }) = worker.folder.take() else {
+            return Ok(());
+        };
+        worker.instructions = None;
+        if self.find(&name)?.is_none()
+            && let Some(text) = built_in(&name)
+            && let Err(error) = create(&self.global, &name, text)
+        {
+            // Without the worker login only the instructions are missing, and the job says so.
+            if worker.login.is_some() {
+                return Err(error);
+            }
+            let lost = format!("The agent got no instructions for its role: {error:#}.");
+            worker.note = Some(match worker.note.take() {
+                Some(note) => format!("{note} {lost}"),
+                None => lost,
+            });
+            return Ok(());
+        }
+        let folder = self.find(&name)?.with_context(|| self.unknown(&name))?;
+        worker.instructions = instructions(&folder.path)?;
+        worker.folder = Some(folder);
+        Ok(())
+    }
+}
+
+/// The instructions file of `folder`, or `None` when it is missing or empty.
+fn instructions(folder: &Path) -> Result<Option<PathBuf>> {
+    let path = folder.join(INSTRUCTIONS);
+    let text = read_text(&path)?;
+    Ok(text.filter(|text| !text.trim().is_empty()).map(|_| path))
 }
 
 /// The folder `name` below `parent`, or `None` when it does not exist. Only the global parent,
@@ -254,37 +420,46 @@ fn check_links(root: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Creates the global `default` worker folder when it is missing and returns its path. An
-/// existing one is never changed, whatever it holds.
-pub fn ensure_default() -> Result<PathBuf> {
-    let global = global_dir()?;
-    create_default(&global)?;
-    Ok(global.join(DEFAULT))
+/// Creates the global worker folders of the roles that are missing and returns the folder that
+/// holds them. An existing one is never changed, whatever it holds. While the user has made
+/// `default` their own, it stays in use for every role without a folder, and none is made.
+pub fn ensure_role_folders() -> Result<PathBuf> {
+    let places = Places {
+        room: PathBuf::new(),
+        trusted: false,
+        global: global_dir()?,
+    };
+    if !places.own_default()? {
+        for name in Role::ALL.map(Role::name) {
+            if let Some(text) = built_in(name) {
+                create(&places.global, name, text)?;
+            }
+        }
+    }
+    Ok(places.global)
 }
 
-fn create_default(global: &Path) -> Result<()> {
-    let path = global.join(DEFAULT);
+/// Creates the built-in worker folder `name` below `global` when it is missing.
+fn create(global: &Path, name: &str, instructions: &str) -> Result<()> {
+    let path = global.join(name);
     if fs::symlink_metadata(&path).is_ok() {
         return Ok(());
     }
     roomia_platform::fs::create_private_dir(global)
         .with_context(|| format!("cannot create {}", global.display()))?;
     // Built beside its final place, so a call never sees half of it.
-    let draft = global.join(format!(
-        ".{DEFAULT}-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    let created = fs::create_dir(&draft)
-        .and_then(|()| {
-            DEFAULT_FILES
-                .iter()
-                .try_for_each(|(name, text)| fs::write(draft.join(name), text))
-        })
-        .and_then(|()| fs::rename(&draft, &path));
-    if let Err(error) = created {
-        let _ = fs::remove_dir_all(&draft);
-        // Another call may have created it first.
+    let draft = tempfile::Builder::new()
+        .prefix(&format!(".{name}-"))
+        .tempdir_in(global)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    for (file, text) in [(INSTRUCTIONS, instructions)]
+        .into_iter()
+        .chain(SHARED_FILES)
+    {
+        fs::write(draft.path().join(file), text)?;
+    }
+    if let Err(error) = fs::rename(draft.path(), &path) {
+        // Another call may have created it meanwhile.
         if !path.is_dir() {
             return Err(error).with_context(|| format!("cannot create {}", path.display()));
         }
@@ -292,17 +467,67 @@ fn create_default(global: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Decides what a call of `agent` runs with, before anything is spent. `None` means the agent
-/// has no worker folders. A bad `name` is refused even while the worker login is not in use. A
-/// worker login folder whose status cannot be checked refuses the call.
+/// The instructions [`reset`] put back, and where it kept the ones it replaced.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reset {
+    pub instructions: PathBuf,
+    pub previous: Option<PathBuf>,
+}
+
+/// Puts the built-in instructions back into the global worker folder `name`, a role or `default`,
+/// and creates that folder when it is missing. Its other files stay as they are.
+pub fn reset(name: &str) -> Result<Reset> {
+    reset_in(&global_dir()?, name)
+}
+
+fn reset_in(global: &Path, name: &str) -> Result<Reset> {
+    let text = built_in(name).with_context(|| {
+        format!(
+            "roomia has no built-in instructions for {name:?}, only for intern, junior, senior and \
+             {DEFAULT}"
+        )
+    })?;
+    create(global, name, text)?;
+    let folder = folder_in(global, name, true)?
+        .with_context(|| format!("cannot create {}", global.join(name).display()))?;
+    let path = folder.path.join(INSTRUCTIONS);
+    let old = match fs::read(&path) {
+        Ok(old) => Some(old),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", path.display()));
+        }
+    };
+    let write = |path: &Path, bytes: &[u8]| {
+        fs::write(path, bytes).with_context(|| format!("cannot write {}", path.display()))
+    };
+    let mut previous = None;
+    if old.as_deref() != Some(text.as_bytes()) {
+        if let Some(old) = old {
+            let kept = folder.path.join(PREVIOUS);
+            write(&kept, &old)?;
+            previous = Some(kept);
+        }
+        write(&path, text.as_bytes())?;
+    }
+    Ok(Reset {
+        instructions: path,
+        previous,
+    })
+}
+
+/// Decides what a call of `agent` as `role` runs with, before anything is spent. It writes nothing.
+/// A bad `name` is refused even while the worker login is not in use. A worker login folder whose
+/// status cannot be checked refuses the call.
 pub fn for_call(
     agent: Agent,
     config: &Config,
+    role: Role,
     room: &Room,
     trusted: bool,
     name: Option<&str>,
     check: LoginCheck,
-) -> Result<Option<WorkerCall>> {
+) -> Result<WorkerCall> {
     let adapter = agent.name();
     if let Some(name) = name {
         check_name(name)?;
@@ -312,23 +537,31 @@ pub fn for_call(
             config.agent(adapter)
         );
     }
+    let places = Places::of(room, trusted)?;
+    let (folder, instructions) = places.plan(match name {
+        Some(name) => name,
+        None => places.for_role(role)?,
+    })?;
+    let mut worker = WorkerCall {
+        named: name.is_some(),
+        instructions,
+        ..WorkerCall::default()
+    };
     if !supports(adapter) {
-        return Ok(None);
+        worker.folder = Some(folder);
+        worker.note = personal_files(adapter, &config.args);
+        return Ok(worker);
     }
     let workspace = room.workspace();
-    let named = name
-        .map(|name| {
-            let folder = resolve(room, trusted, name)?;
-            options(adapter, &folder.path, &workspace, trusted)?;
-            anyhow::Ok(folder)
-        })
-        .transpose()?;
+    if name.is_some() {
+        options(adapter, &folder.path, &workspace, trusted)?;
+    }
     let login = match login_account(adapter, config.config_dir.as_deref()) {
         Some(account) => {
             let dir = login_dir(&account)?;
             match agent.login_state_in(&dir, &workspace, check) {
                 LoginState::LoggedIn => Ok(roomia_platform::fs::canonicalize(&dir)?),
-                LoginState::LoggedOut => Err(not_signed_in(&account, named.as_ref())),
+                LoginState::LoggedOut => Err(not_signed_in(&account)),
                 LoginState::Unknown => bail!(unchecked(&account, adapter)),
             }
         }
@@ -338,41 +571,56 @@ pub fn for_call(
             config.agent(adapter)
         )),
     };
-    let login = match login {
-        Ok(login) => login,
-        Err(note) => {
-            return Ok(Some(WorkerCall {
-                note: Some(note),
-                folder: named,
-                ..WorkerCall::default()
-            }));
-        }
-    };
-    let folder = match named {
-        Some(folder) => folder,
-        None => {
-            let folder = resolve(room, trusted, DEFAULT)?;
+    match login {
+        Ok(login) => {
             options(adapter, &folder.path, &workspace, trusted)?;
-            folder
+            worker.note = unused_parts(adapter, &folder)?;
+            worker.login = Some(login);
         }
-    };
-    Ok(Some(WorkerCall {
-        login: Some(login),
-        note: unused_parts(adapter, &folder)?,
-        folder: Some(folder),
-        args: Vec::new(),
-    }))
+        Err(note) => {
+            worker.note = Some(match personal_files(adapter, &config.args) {
+                Some(personal) => format!("{note} {personal}"),
+                None => note,
+            });
+        }
+    }
+    worker.folder = Some(folder);
+    Ok(worker)
 }
 
-fn not_signed_in(account: &str, named: Option<&Folder>) -> String {
-    let unused = named.map_or_else(String::new, |folder| {
-        format!(" and worker folder {} was not used", folder.name)
-    });
-    format!(
-        "The worker login of {account} is not signed in, so the call uses the account's own \
-         folder, settings and MCP servers{unused}. To change that, run \
-         `roomia worker login {account}` once in a terminal."
-    )
+fn not_signed_in(account: &str) -> String {
+    format!("Optional: {account} has no worker login (`roomia worker login {account}`).")
+}
+
+/// Says that the user's own instructions may load in a call without a worker login, or `None` when
+/// roomia leaves them out.
+fn personal_files(adapter: &str, args: &[String]) -> Option<String> {
+    match adapter {
+        "claude" => sets_claude_sources(args).then(|| {
+            "Your routing args set --settings or --setting-sources, so your personal CLAUDE.md may \
+             load."
+                .into()
+        }),
+        "codex" => Some(
+            "Your personal AGENTS.md may load, because roomia knows no Codex option that leaves \
+             it out."
+                .into(),
+        ),
+        _ => Some(format!(
+            "Your personal instruction files for {adapter} may load, because roomia knows no \
+             option of its CLI that leaves them out."
+        )),
+    }
+}
+
+/// Whether the routing args already set an option that [`account_options`] needs.
+fn sets_claude_sources(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.split('=').next(),
+            Some("--settings" | "--setting-sources")
+        )
+    })
 }
 
 /// Why a call is refused when the account has a worker login folder and its state is unknown.
@@ -408,44 +656,43 @@ fn unused_parts(adapter: &str, folder: &Folder) -> Result<Option<String>> {
 }
 
 /// Settles the worker part of a call that is about to run. A call that did not go through the
-/// call planner gets the default; one that did has its folder looked up again, because the
-/// folder, its links or the room's trust may have changed while the call waited. A fresh call
+/// call planner gets the folder of its role; one that did has its folder looked up again, because
+/// the folder, its links or the room's trust may have changed while the call waited. A fresh call
 /// planned without the worker login is decided again, because the login may have been signed in
 /// meanwhile. A resumed session or a review round keeps the folder it was planned or ran with.
-pub(crate) fn bind(config: &mut Config, adapter: &str, room: &Room, trusted: bool) -> Result<()> {
-    if !supports(adapter) {
-        return Ok(());
-    }
-    let Some(worker) = &mut config.worker else {
-        // Unit tests never run the user's installed CLI.
-        if !cfg!(test) {
-            config.worker = for_call(
-                Agent::parse(adapter)?,
-                config,
-                room,
-                trusted,
-                None,
-                LoginCheck::UseCache,
-            )?;
-        }
-        return Ok(());
-    };
-    if worker.login.is_some() {
-        if let Some(folder) = &mut worker.folder {
-            *folder = resolve(room, trusted, &folder.name)?;
-        }
-    } else if config.sessions.continuation == Continue::Latest(false) && !cfg!(test) {
-        let name = worker.folder.as_ref().map(|folder| folder.name.clone());
-        config.worker = for_call(
+pub(crate) fn bind(
+    config: &mut Config,
+    adapter: &str,
+    role: Role,
+    room: &Room,
+    trusted: bool,
+) -> Result<()> {
+    let fresh = config.sessions.continuation == Continue::Latest(false);
+    let decide = config
+        .worker
+        .as_ref()
+        .is_none_or(|worker| worker.login.is_none() && fresh);
+    // Unit tests never run the user's installed CLI.
+    if decide && !cfg!(test) {
+        let name = config
+            .worker
+            .as_ref()
+            .filter(|worker| worker.named)
+            .and_then(|worker| Some(worker.folder.as_ref()?.name.clone()));
+        config.worker = Some(for_call(
             Agent::parse(adapter)?,
             config,
+            role,
             room,
             trusted,
             name.as_deref(),
             LoginCheck::UseCache,
-        )?;
+        )?);
     }
-    Ok(())
+    match &mut config.worker {
+        Some(worker) if worker.folder.is_some() => Places::of(room, trusted)?.settle(worker),
+        _ => Ok(()),
+    }
 }
 
 /// Builds the CLI options of the call from its worker folder. `workspace` is the checkout the
@@ -456,16 +703,110 @@ pub(crate) fn prepare(
     workspace: &Path,
     trusted: bool,
 ) -> Result<()> {
-    if let Some(worker) = &mut config.worker
-        && let Some(login) = &worker.login
-        && let Some(folder) = &worker.folder
-    {
-        if adapter == "codex" {
-            reserve_codex_files(login)?;
+    let Some(worker) = &config.worker else {
+        return Ok(());
+    };
+    let args = match (&worker.login, &worker.folder) {
+        (Some(login), Some(folder)) => {
+            if adapter == "codex" {
+                reserve_codex_files(login)?;
+            }
+            options(adapter, &folder.path, workspace, trusted)?
         }
-        worker.args = options(adapter, &folder.path, workspace, trusted)?;
+        (None, _) => account_options(adapter, config, worker.instructions.as_deref())?,
+        (Some(_), None) => return Ok(()),
+    };
+    if let Some(worker) = &mut config.worker {
+        worker.args = args;
     }
     Ok(())
+}
+
+/// The options of a call in the account's own folder: the instructions of its worker folder, and
+/// what leaves the user's own ones out. The login, the settings and the permissions stay those of
+/// the account.
+fn account_options(
+    adapter: &str,
+    config: &Config,
+    instructions: Option<&Path>,
+) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    if adapter == "claude" {
+        if !sets_claude_sources(&config.args) {
+            let settings_dir = config
+                .config_dir
+                .clone()
+                .or_else(|| quota::primary_override(adapter))
+                .unwrap_or_else(|| config.home.join(".claude"));
+            args.extend(claude_source_options(&config.home, &settings_dir)?);
+        }
+        if let Some(path) = instructions {
+            args.extend(["--append-system-prompt-file".into(), path_text(path)?]);
+        }
+    } else if adapter == "codex"
+        && let Some(path) = instructions
+        && let Some(setting) = codex_instructions(path)?
+    {
+        args.extend(["-c".into(), setting]);
+    }
+    Ok(args)
+}
+
+/// The options that leave the user's own CLAUDE.md out of a call in the account's own folder.
+/// It belongs to the `user` source, and so do the account's settings, which may hold sign-in and permissions, so they
+/// are passed again as a path; roomia does not read them.
+/// Claude Code also finds `~/.claude/CLAUDE.md` while walking up from a checkout below home when `~/.claude` is the
+/// config folder, and dropping the `user` source does not leave it out; only `claudeMdExcludes` does. The CLI keeps
+/// the last `--settings` it gets, so then the account's settings stay in the `user` source and `--settings` holds it.
+fn claude_source_options(home: &Path, settings_dir: &Path) -> Result<Vec<String>> {
+    let user = home.join(".claude");
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if real(settings_dir) == real(&user) {
+        let mut excludes = Vec::new();
+        for file in ["CLAUDE.md", "rules/**"] {
+            excludes.push(path_text(&user.join(file))?.replace('\\', "/"));
+        }
+        return Ok(vec![
+            "--setting-sources".into(),
+            "user,project,local".into(),
+            "--settings".into(),
+            serde_json::json!({ "claudeMdExcludes": excludes }).to_string(),
+        ]);
+    }
+    let mut args = vec!["--setting-sources".to_owned(), "project,local".to_owned()];
+    let settings = settings_dir.join("settings.json");
+    if settings.is_file() {
+        args.extend(["--settings".into(), path_text(&settings)?]);
+    }
+    Ok(args)
+}
+
+/// The instructions of the call as a part of its prompt, for an agent that gets no worker folder.
+pub(crate) fn prompt_text(adapter: &str, config: &Config) -> Result<Option<String>> {
+    if supports(adapter) {
+        return Ok(None);
+    }
+    let Some(path) = config
+        .worker
+        .as_ref()
+        .and_then(|worker| worker.instructions.as_deref())
+    else {
+        return Ok(None);
+    };
+    let text = read_text(path)?.unwrap_or_default();
+    let text = text.trim();
+    Ok((!text.is_empty()).then(|| format!("Instructions for your role:\n\n{text}")))
+}
+
+/// The role whose built-in instructions the call's instructions file holds, ignoring surrounding
+/// whitespace. `None` for a custom, missing, empty or `default` file: its text does not carry the
+/// fixed parts of the prompt, so they stay there (#384).
+pub(crate) fn builtin_role(worker: Option<&WorkerCall>) -> Option<Role> {
+    let text = read_text(worker?.instructions.as_ref()?).ok()??;
+    let text = text.trim();
+    Role::ALL
+        .into_iter()
+        .find(|role| built_in(role.name()).is_some_and(|built| built.trim() == text))
 }
 
 /// Codex follows the global instructions and command rules it finds in its home folder, whatever
@@ -508,12 +849,8 @@ fn claude_options(folder: &Path) -> Result<Vec<String>> {
         check_claude_settings(&settings, &text)?;
         args.extend(["--settings".into(), path_text(&settings)?]);
     }
-    let instructions = folder.join(INSTRUCTIONS);
-    if read_text(&instructions)?.is_some_and(|text| !text.trim().is_empty()) {
-        args.extend([
-            "--append-system-prompt-file".into(),
-            path_text(&instructions)?,
-        ]);
+    if let Some(path) = instructions(folder)? {
+        args.extend(["--append-system-prompt-file".into(), path_text(&path)?]);
     }
     // A plugin keeps its skills in `skills/`, so the worker folder itself is one.
     if !children(&folder.join(SKILLS))?.is_empty() {
@@ -547,42 +884,41 @@ fn check_claude_settings(path: &Path, text: &str) -> Result<()> {
 
 fn codex_options(folder: &Path, workspace: &Path, trusted: bool) -> Result<Vec<String>> {
     let mut args = vec!["--ignore-user-config".to_owned()];
-    let mut set = |key: &str, value: String| args.extend(["-c".into(), format!("{key}={value}")]);
     if trusted {
         // Codex reads a project's `.codex/config.toml` only when the user config trusts it, and
         // the line above drops the user config.
-        set(
-            "projects",
-            format!(
-                "{{{}={{trust_level=\"trusted\"}}}}",
-                quoted(&path_text(workspace)?)
-            ),
-        );
+        let workspace = quoted(&path_text(workspace)?);
+        args.extend([
+            "-c".into(),
+            format!("projects={{{workspace}={{trust_level=\"trusted\"}}}}"),
+        ]);
     }
-    let instructions = folder.join(INSTRUCTIONS);
-    if let Some(text) = read_text(&instructions)?
-        && !text.trim().is_empty()
-    {
-        let key = "developer_instructions";
-        let value = quoted(text.trim());
-        ensure!(
-            key.len() + "=".len() + value.len() < ARG_LIMIT,
-            "{} is too long for Codex: escaped into one argument it must stay under {} KiB. \
-             Shorten it.",
-            instructions.display(),
-            ARG_LIMIT / 1024
-        );
-        set(key, value);
+    if let Some(setting) = codex_instructions(&folder.join(INSTRUCTIONS))? {
+        args.extend(["-c".into(), setting]);
     }
     let mcp = folder.join(MCP);
     for (name, server) in mcp_servers(&mcp)?.unwrap_or_default() {
-        set(
-            &format!("mcp_servers.{name}"),
-            codex_server(&server)
-                .with_context(|| format!("{}: MCP server {name}", mcp.display()))?,
-        );
+        let server = codex_server(&server)
+            .with_context(|| format!("{}: MCP server {name}", mcp.display()))?;
+        args.extend(["-c".into(), format!("mcp_servers.{name}={server}")]);
     }
     Ok(args)
+}
+
+/// The Codex setting with the instructions in the file `path`, or `None` when it has none.
+fn codex_instructions(path: &Path) -> Result<Option<String>> {
+    let text = read_text(path)?.unwrap_or_default();
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let setting = format!("developer_instructions={}", quoted(text.trim()));
+    ensure!(
+        setting.len() < ARG_LIMIT,
+        "{} is too long for Codex: escaped into one argument it must stay under {} KiB. Shorten it.",
+        path.display(),
+        ARG_LIMIT / 1024
+    );
+    Ok(Some(setting))
 }
 
 /// One `mcpServers` entry as the TOML table Codex keeps under `mcp_servers`.
@@ -739,22 +1075,291 @@ mod tests {
         assert!(check_name(&"a".repeat(65)).is_err());
     }
 
+    fn places(dir: &Path) -> Places {
+        Places {
+            room: dir.join("room/workers"),
+            trusted: true,
+            global: dir.join("global/workers"),
+        }
+    }
+
     #[test]
-    fn the_default_folder_is_created_once_and_never_overwritten() -> Result<()> {
+    fn a_built_in_folder_is_created_once_and_never_overwritten() -> Result<()> {
         let dir = crate::canonical_tempdir()?;
         let global = dir.path().join(FOLDERS);
-        create_default(&global)?;
-        let found = folder_in(&global, DEFAULT, true)?.context("missing default")?;
-        for adapter in ["claude", "codex"] {
-            options(adapter, &found.path, dir.path(), true)?;
+        for name in ["intern", "junior", "senior", DEFAULT] {
+            let text = built_in(name).context("no built-in instructions")?;
+            create(&global, name, text)?;
+            let found = folder_in(&global, name, true)?.context("missing folder")?;
+            for adapter in ["claude", "codex"] {
+                options(adapter, &found.path, dir.path(), true)?;
+            }
+            let instructions = found.path.join(INSTRUCTIONS);
+            assert_eq!(fs::read_to_string(&instructions)?, text);
+            fs::write(&instructions, "mine")?;
+            fs::remove_file(found.path.join(MCP))?;
+            create(&global, name, text)?;
+            assert_eq!(fs::read_to_string(&instructions)?, "mine");
+            assert!(!found.path.join(MCP).exists());
         }
-        let instructions = found.path.join(INSTRUCTIONS);
-        fs::write(&instructions, "mine")?;
-        fs::remove_file(found.path.join(MCP))?;
-        create_default(&global)?;
-        assert_eq!(fs::read_to_string(&instructions)?, "mine");
-        assert!(!found.path.join(MCP).exists());
-        assert_eq!(fs::read_dir(&global)?.count(), 1);
+        assert_eq!(fs::read_dir(&global)?.count(), 4);
+        assert!(built_in("strict").is_none());
+        Ok(())
+    }
+
+    /// #384: only a senior has a shell, and each text says what is true for its role.
+    #[test]
+    fn built_in_instructions_fit_their_role() {
+        for role in Role::ALL {
+            let text = built_in(role.name()).unwrap();
+            let shell = role.capabilities().unrestricted_shell();
+            assert_eq!(text.contains("You have no shell."), !shell, "{role}");
+            assert_eq!(text.contains("Use the shell"), shell, "{role}");
+            assert_eq!(text.contains("test suite or clippy"), shell, "{role}");
+            assert!(text.contains("## When to stop"), "{role}");
+            assert!(text.contains("## What to report"), "{role}");
+        }
+    }
+
+    /// #384: the role's folder, then `default`, and the room's own ones before the global ones.
+    #[test]
+    fn a_call_without_a_name_takes_the_folder_of_its_role_then_default() -> Result<()> {
+        let dir = crate::canonical_tempdir()?;
+        let mut places = places(dir.path());
+        let add = |path: PathBuf| -> Result<()> {
+            fs::create_dir_all(&path)?;
+            Ok(fs::write(path.join(INSTRUCTIONS), "Mine.")?)
+        };
+        let found = |places: &Places, role: Role| -> Result<PathBuf> {
+            Ok(places.plan(places.for_role(role)?)?.0.path)
+        };
+        let junior = Role::Contributor;
+
+        // Nothing is there yet: the built-in folder of the role, which planning does not make.
+        let global = places.global.clone();
+        assert_eq!(found(&places, junior)?, global.join("junior"));
+        assert!(!global.exists());
+
+        // The `default` of an older version, unchanged, has nothing of the user's in it.
+        create(&global, DEFAULT, built_in(DEFAULT).unwrap())?;
+        assert_eq!(found(&places, junior)?, global.join("junior"));
+        // One the user edited is used until the role has a folder.
+        add(global.join(DEFAULT))?;
+        assert_eq!(found(&places, junior)?, global.join(DEFAULT));
+        add(global.join("junior"))?;
+        assert_eq!(found(&places, junior)?, global.join("junior"));
+        assert_eq!(found(&places, Role::Operator)?, global.join(DEFAULT));
+
+        // The room's own folders win, in the same order.
+        let room = places.room.clone();
+        add(room.join(DEFAULT))?;
+        assert_eq!(found(&places, junior)?, room.join(DEFAULT));
+        add(room.join("junior"))?;
+        assert_eq!(found(&places, junior)?, room.join("junior"));
+        assert_eq!(found(&places, Role::Operator)?, room.join(DEFAULT));
+
+        // A named folder wins over both, and is itself the room's one first.
+        add(global.join("strict"))?;
+        assert_eq!(places.plan("strict")?.0.path, global.join("strict"));
+        add(room.join("strict"))?;
+        assert_eq!(places.plan("strict")?.0.path, room.join("strict"));
+
+        // An untrusted room gives none.
+        places.trusted = false;
+        assert_eq!(found(&places, junior)?, global.join("junior"));
+        assert_eq!(places.plan("strict")?.0.path, global.join("strict"));
+        assert!(places.plan("nope").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_makes_the_built_in_folder_it_needs() -> Result<()> {
+        let dir = crate::canonical_tempdir()?;
+        let places = places(dir.path());
+        let (folder, instructions) = places.plan("senior")?;
+        let mut worker = WorkerCall {
+            folder: Some(folder.clone()),
+            ..WorkerCall::default()
+        };
+        places.settle(&mut worker)?;
+        assert_eq!(worker.folder, Some(folder));
+        assert_eq!(worker.instructions, instructions);
+        assert_eq!(
+            fs::read_to_string(places.global.join("senior").join(INSTRUCTIONS))?,
+            built_in("senior").unwrap()
+        );
+        Ok(())
+    }
+
+    /// Without the worker login a folder that cannot be made does not stop the call.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_made_only_loses_the_instructions() -> Result<()> {
+        let dir = crate::canonical_tempdir()?;
+        let places = places(dir.path());
+        fs::create_dir(dir.path().join("global"))?;
+        std::os::unix::fs::symlink(dir.path().join("gone"), &places.global)?;
+        let mut worker = WorkerCall {
+            folder: Some(places.plan("senior")?.0),
+            note: Some("Not signed in.".into()),
+            ..WorkerCall::default()
+        };
+        let mut signed_in = WorkerCall {
+            login: Some("/logins/claude".into()),
+            ..worker.clone()
+        };
+        places.settle(&mut worker)?;
+        assert_eq!((worker.folder, worker.instructions), (None, None));
+        let note = worker.note.unwrap_or_default();
+        assert!(note.starts_with("Not signed in. "), "{note}");
+        assert!(note.contains("got no instructions"), "{note}");
+        assert!(places.settle(&mut signed_in).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reset_goes_back_to_the_built_in_instructions() -> Result<()> {
+        let dir = crate::canonical_tempdir()?;
+        let global = dir.path().join(FOLDERS);
+        // A missing folder is made, so there is nothing to keep.
+        let made = reset_in(&global, "junior")?;
+        assert_eq!(made.previous, None);
+        let text = built_in("junior").unwrap();
+        assert_eq!(fs::read_to_string(&made.instructions)?, text);
+
+        fs::write(&made.instructions, "Mine.")?;
+        let mcp = global.join("junior").join(MCP);
+        fs::write(&mcp, "{\"mcpServers\": {} }")?;
+        let back = reset_in(&global, "junior")?;
+        assert_eq!(fs::read_to_string(&back.instructions)?, text);
+        let previous = back.previous.context("the edited text is gone")?;
+        assert_eq!(fs::read_to_string(previous)?, "Mine.");
+        assert_eq!(fs::read_to_string(mcp)?, "{\"mcpServers\": {} }");
+
+        assert_eq!(reset_in(&global, "junior")?.previous, None);
+        assert!(reset_in(&global, "strict").is_err());
+        Ok(())
+    }
+
+    /// #384: without the worker login a call still gets its instructions, and Claude leaves the
+    /// user's own CLAUDE.md out while it keeps the account's settings.
+    #[test]
+    fn a_call_without_the_worker_login_gets_only_the_instructions() -> Result<()> {
+        let dir = folder(&[
+            ("role/instructions.md", "Be brief."),
+            ("role/mcp.json", "not read"),
+            ("account/settings.json", "not read"),
+        ])?;
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        let role = dir.path().join("role").join(INSTRUCTIONS);
+        let mut config = Config {
+            config_dir: Some(dir.path().join("account")),
+            ..Config::default()
+        };
+        let instructions = ["--append-system-prompt-file".to_owned(), path_text(&role)?];
+        let mut expected = vec!["--setting-sources".to_owned(), "project,local".to_owned()];
+        assert_eq!(
+            account_options("claude", &config, None)?,
+            [
+                &expected[..],
+                &[
+                    "--settings".to_owned(),
+                    path_text(&dir.path().join("account").join("settings.json"))?
+                ]
+            ]
+            .concat()
+        );
+        config.config_dir = Some(path("other").into());
+        expected.extend(instructions.clone());
+        assert_eq!(account_options("claude", &config, Some(&role))?, expected);
+        assert_eq!(personal_files("claude", &config.args), None);
+
+        // The user's own choice of settings in the routing args wins, and the job says so.
+        for args in [
+            vec!["--settings".to_owned(), "x".to_owned()],
+            vec!["--setting-sources=user".to_owned()],
+        ] {
+            config.args = args;
+            assert_eq!(
+                account_options("claude", &config, Some(&role))?,
+                instructions
+            );
+            let note = personal_files("claude", &config.args).context("no note")?;
+            assert!(note.contains("CLAUDE.md may load"), "{note}");
+        }
+        config.args.clear();
+
+        assert_eq!(
+            account_options("codex", &config, Some(&role))?,
+            ["-c", "developer_instructions=\"Be brief.\""]
+        );
+        for adapter in ["codex", "agy", "opencode", "copilot", "cursor", "devin"] {
+            let note = personal_files(adapter, &[]).context("no note")?;
+            assert!(note.contains("may load"), "{adapter}: {note}");
+            assert!(!note.contains('\n'), "{adapter}: {note}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_agents_without_worker_folders_get_the_instructions_in_the_prompt() -> Result<()> {
+        let dir = folder(&[(INSTRUCTIONS, "Be brief.\n"), ("empty.md", " \n")])?;
+        let mut config = Config {
+            worker: Some(WorkerCall {
+                instructions: Some(dir.path().join(INSTRUCTIONS)),
+                ..WorkerCall::default()
+            }),
+            ..Config::default()
+        };
+        for adapter in ["agy", "opencode", "copilot", "cursor", "devin", "local"] {
+            assert_eq!(
+                prompt_text(adapter, &config)?.as_deref(),
+                Some("Instructions for your role:\n\nBe brief."),
+                "{adapter}"
+            );
+        }
+        for adapter in ["claude", "codex"] {
+            assert_eq!(prompt_text(adapter, &config)?, None, "{adapter}");
+        }
+        config.worker = Some(WorkerCall {
+            instructions: Some(dir.path().join("empty.md")),
+            ..WorkerCall::default()
+        });
+        assert_eq!(prompt_text("agy", &config)?, None);
+        config.worker = None;
+        assert_eq!(prompt_text("agy", &config)?, None);
+        Ok(())
+    }
+
+    /// #384: the prompt drops its fixed parts only for the built-in role texts; a custom,
+    /// missing, empty or `default` file keeps them.
+    #[test]
+    fn builtin_role_matches_only_built_in_role_texts() -> Result<()> {
+        let dir = folder(&[
+            ("junior.md", built_in("junior").unwrap()),
+            ("edited.md", "Be brief."),
+            ("default.md", built_in(DEFAULT).unwrap()),
+        ])?;
+        let worker = |name: &str| WorkerCall {
+            instructions: Some(dir.path().join(name)),
+            ..WorkerCall::default()
+        };
+        assert_eq!(
+            builtin_role(Some(&worker("junior.md"))),
+            Some(Role::Contributor)
+        );
+        assert_eq!(builtin_role(Some(&worker("edited.md"))), None);
+        assert_eq!(builtin_role(Some(&worker("default.md"))), None);
+        assert_eq!(builtin_role(None), None);
+        // Surrounding whitespace does not make a built-in text custom.
+        fs::write(
+            dir.path().join("junior.md"),
+            format!("{}\n", built_in("junior").unwrap()),
+        )?;
+        assert_eq!(
+            builtin_role(Some(&worker("junior.md"))),
+            Some(Role::Contributor)
+        );
         Ok(())
     }
 
@@ -959,15 +1564,25 @@ mod tests {
     #[test]
     fn a_call_records_only_what_it_used() {
         assert_eq!(WorkerCall::default().record(), None);
-        let note = not_signed_in("claude2", None);
+        let note = not_signed_in("claude2");
         assert!(note.contains("`roomia worker login claude2`"), "{note}");
+        // Without the worker login only the instructions of the folder were used.
         let call = WorkerCall {
             note: Some(note.clone()),
+            folder: Some(Folder {
+                name: "junior".into(),
+                path: "/workers/junior".into(),
+            }),
+            instructions: Some("/workers/junior/instructions.md".into()),
             ..WorkerCall::default()
         };
         assert_eq!(
             call.record(),
-            Some(json!({"login": "account", "note": note}))
+            Some(json!({
+                "login": "account",
+                "instructions": "/workers/junior/instructions.md",
+                "note": note,
+            }))
         );
         let call = WorkerCall {
             login: Some("/logins/claude2".into()),
@@ -975,12 +1590,19 @@ mod tests {
                 name: "a".into(),
                 path: "/workers/a".into(),
             }),
+            named: true,
+            instructions: Some("/workers/a/instructions.md".into()),
             note: None,
             args: vec!["--x".into()],
         };
         assert_eq!(
             call.record(),
-            Some(json!({"login": "worker", "folder": "a", "path": "/workers/a"}))
+            Some(json!({
+                "login": "worker",
+                "folder": "a",
+                "path": "/workers/a",
+                "instructions": "/workers/a/instructions.md",
+            }))
         );
     }
 }

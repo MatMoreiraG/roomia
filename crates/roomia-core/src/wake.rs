@@ -1,18 +1,14 @@
 //! Session-bound wake watcher core and durable delivery records under `<room state>/wake/`.
 //!
-//! A [`Registration`] binds a room mailbox recipient to one launched client instance: its
-//! program, exact provider session id (`None` when the provider does not expose one, never a
-//! guess at the newest session), monotonic launch generation, opaque adapter endpoint, and
-//! [`WakeClass`]. [`Registry`] persists registrations atomically as JSON under
-//! `<room state>/wake/registry.json`, rejects registrations with an older or already-revoked
-//! generation, and marks a launch revoked when it stops.
+//! A [`Registration`] binds a room mailbox recipient to one launched client instance: program, exact provider session
+//! id (`None` when not exposed, never a guess at newest), monotonic launch generation, opaque adapter endpoint and
+//! [`WakeClass`]. [`Registry`] persists registrations atomically in `<room state>/wake/registry.json`, rejects older
+//! or revoked generations and marks a launch revoked when it stops.
 //!
-//! [`plan`] is pure: given `now`, the mailbox [`Watermark`], the [`Registry`] and existing
-//! [`DeliveryRecord`]s, it reconciles consumed, coalesced, expired and newly pending records and
-//! returns the deliveries to attempt right now. Claude Code (`"claude"`) is never delivered to by
-//! this watcher because `roomia mcp --claude-channel` owns its notices. [`Watcher::tick`]
-//! persists pre-dispatch records to `<room state>/wake/deliveries.json` before calling any
-//! [`Transport`], then applies and persists each delivery outcome.
+//! [`plan`] is pure: given `now`, mailbox [`Watermark`], [`Registry`] and [`DeliveryRecord`]s, it reconciles
+//! consumed, coalesced, expired and newly pending records and returns deliveries to attempt now. Claude Code
+//! (`"claude"`) is never delivered to here (`roomia mcp --claude-channel` owns its notices). [`Watcher::tick`]
+//! persists pre-dispatch records to `<room state>/wake/deliveries.json` before any [`Transport`], then outcomes.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -557,32 +553,25 @@ fn elapsed_since(
 
 /// Pure wake delivery planner.
 ///
-/// Reconciles `records` against `watermark` and `registry` without performing any I/O:
-/// - drops `Consumed` and `Failed` records whose watermark is `<= watermark.acknowledged`: their
-///   mail is read, so they can neither cause nor hold back a notice, and
-///   [`Watcher::failure`] does not report them (a record consumed by this call is dropped by the
-///   next one);
-/// - marks `Pending` and `Accepted` records whose watermark is `<= watermark.acknowledged` as
+/// Reconciles `records` against `watermark` and `registry` without I/O:
+/// - drops `Consumed` and `Failed` records with watermark `<= watermark.acknowledged`: their mail is read, so they
+///   cannot cause or hold back a notice, and [`Watcher::failure`] does not report them (one consumed by this call
+///   drops next time);
+/// - marks `Pending` and `Accepted` records with watermark `<= watermark.acknowledged` as
 ///   [`DeliveryState::Consumed`];
-/// - considers only non-revoked [`WakeClass::Persistent`] registrations not owned by Claude's
-///   channel;
-/// - coalesces unaccepted `Pending` records for a registration into a single `Pending` record at
-///   the highest unread watermark (carrying forward retry state from transient failures so a
-///   failing endpoint cannot reset its retry bound on new mail);
-/// - when newer mail arrives while an older watermark is in delivery (`Accepted` or ambiguous),
-///   records the higher unread watermark as `Pending` and holds it until the older delivery is
-///   consumed (or fails);
-/// - re-sends an `Accepted` watermark only when `watermark.acknowledged` has not moved since
-///   acceptance and the retry backoff (`5, 30, 120` seconds, max 3 retries) is due, marking the
-///   record [`DeliveryState::Failed`] with a visible reason once the last retry stays
-///   unacknowledged for [`ACCEPTED_ONCE_WAIT_SECONDS`];
-/// - never re-sends an `Accepted` or ambiguous watermark of a program whose accepted notices each
-///   start a turn ([`accepted_is_final`]); it is marked `Failed` after
-///   [`ACCEPTED_ONCE_WAIT_SECONDS`] without acknowledgement, which only lets newer mail send its
-///   own wake;
-/// - starts a `Failed` watermark over, with a full retry budget, when the same session was
-///   launched again since (a newer generation) and no attempt can have reached the client
-///   ([`DeliveryRecord::maybe_sent`]).
+/// - considers only non-revoked [`WakeClass::Persistent`] registrations not owned by Claude's channel;
+/// - coalesces unaccepted `Pending` records for a registration into one `Pending` at the highest unread watermark,
+///   carrying retry state from transient failures so a failing endpoint cannot reset its retry bound on new mail;
+/// - when newer mail arrives during an older delivery (`Accepted` or ambiguous), records the higher unread
+///   watermark as `Pending` and holds it until the older delivery is consumed or fails;
+/// - re-sends an `Accepted` watermark only when `watermark.acknowledged` has not moved and the backoff
+///   (`5, 30, 120` seconds, max 3 retries) is due; marks it [`DeliveryState::Failed`] with a visible reason once
+///   the last retry stays unacknowledged for [`ACCEPTED_ONCE_WAIT_SECONDS`];
+/// - never re-sends an `Accepted` or ambiguous watermark for a program whose accepted notices each start a turn
+///   ([`accepted_is_final`]); it marks `Failed` after [`ACCEPTED_ONCE_WAIT_SECONDS`] without acknowledgement, which
+///   only lets newer mail send its own wake;
+/// - starts a `Failed` watermark over with a full retry budget when the same session launched again since (a newer
+///   generation) and no attempt could have reached the client ([`DeliveryRecord::maybe_sent`]).
 pub fn plan(
     now: DateTime<Utc>,
     watermark: Watermark,
@@ -1343,6 +1332,66 @@ fn write_records(room: &Path, records: &BTreeMap<DeliveryKey, DeliveryRecord>) -
     };
     let bytes = serde_json::to_vec_pretty(&persisted)?;
     atomic_write_private(&path, &bytes).with_context(|| format!("writing {}", path.display()))
+}
+
+/// The exact provider session id `record` is bound to: its recorded `session`, or for Codex —
+/// whose record never learns the id of a new session — the thread id found in this launch's
+/// rollout (`wake_codex::find_thread` under the leader's sessions folder, matched by the
+/// leader's working directory and a start not before the launch, and not one of the room's jobs).
+/// `None` for a session picked in Codex's own list: its rollout is older than this launch, so a
+/// newer one is some other session.
+pub fn bound_session_id(record: &crate::leaders::Record) -> Option<String> {
+    if let Some(session) = record
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(session.to_owned());
+    }
+    if record.program != "codex" || record.picked {
+        return None;
+    }
+    let home = crate::wake_codex::codex_home(record).ok()?;
+    let sessions = crate::wake_codex::sessions_dir(home.as_deref())?;
+    crate::wake_codex::find_thread(&sessions, &record.workspace, record.started, || {
+        crate::jobs::session_ids(&record.room)
+    })
+}
+
+/// Launch generations of active registrations in `registry` matching `record` (same program and
+/// exact session id, resolved through [`bound_session_id`] for Codex).
+pub fn matching_generations(registry: &Registry, record: &crate::leaders::Record) -> Vec<u64> {
+    let Some(session_id) = bound_session_id(record) else {
+        return Vec::new();
+    };
+    let mut matched = BTreeSet::new();
+    for entry in registry.entries() {
+        if !entry.revoked
+            && entry.registration.program == record.program
+            && entry.registration.session_id.as_deref() == Some(session_id.as_str())
+        {
+            matched.insert(entry.registration.generation);
+        }
+    }
+    matched.into_iter().collect()
+}
+
+/// Revokes any persisted active registration in `room` matching `record`, after its leader was
+/// ended. A failure is only reported: the leader is already gone.
+pub fn revoke_record_on_disk(room: &Path, record: &crate::leaders::Record) {
+    if !registry_path(room).is_file() {
+        return;
+    }
+    let result = Registry::load(room).and_then(|mut registry| {
+        for generation in matching_generations(&registry, record) {
+            registry.revoke(generation)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        eprintln!("wake revoke {}: {error:#}", room.display());
+    }
 }
 
 #[cfg(test)]

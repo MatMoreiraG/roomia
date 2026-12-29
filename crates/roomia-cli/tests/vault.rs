@@ -10,6 +10,9 @@ use roomia_core::vault::garden;
 use roomia_core::{TestStateHome, jobs::Jobs, room::Room, vault::note::Note};
 use serde_json::Value;
 
+#[cfg(unix)]
+mod terminal;
+
 /// A fixture project with `src/lib.rs` and a room at `.roomia`.
 struct Project {
     dir: tempfile::TempDir,
@@ -184,12 +187,6 @@ impl Project {
     fn start_agent(&self, draft: &str, options: &[&str]) -> Result<Value> {
         let home = self.dir.path().join("home");
         fs::create_dir_all(home.join("vault-chair"))?;
-        let config_dir = home.join("config/roomia");
-        fs::create_dir_all(&config_dir)?;
-        fs::write(
-            config_dir.join("settings.json"),
-            r#"{"call_defaults": {"vault-chair": {"model": "fixture-model"}}}"#,
-        )?;
         // Keep agents an earlier fixture wrote (the garden tests add `gardener`).
         let routing = self.path().join(".roomia/routing.toml");
         let mut text = fs::read_to_string(&routing).unwrap_or_default();
@@ -229,7 +226,7 @@ case "$prompt" in
 esac
 case "$prompt" in
     *no-vault*) printf '%s\n' "$prompt" | grep -F 'Reply in at most 5 lines' >/dev/null ;;
-    *) printf '%s\n' "$prompt" | grep -F 'Your final reply is your report' >/dev/null
+    *) printf '%s\n' "$prompt" | grep -F 'Report form: ' >/dev/null
        if printf '%s\n' "$prompt" | grep -F 'Reply in at most' >/dev/null; then exit 14; fi
        grep -Fx 'paths: auto' "$draft" >/dev/null
        grep -Fx '<!-- Only what the next agent cannot see in the code. Empty is fine. -->' "$draft" >/dev/null ;;
@@ -263,8 +260,12 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
             "call",
             "vault-chair",
             draft,
+            "--model",
+            "fixture-model",
             "--effort",
             "high",
+            "--model-reason",
+            "vault fixture work",
             "--shell-free",
             "vault fixture work",
             "--read",
@@ -570,6 +571,91 @@ fn a_room_without_a_vault_leaves_note_writes_and_jobs_alone() -> Result<()> {
     let job = project.start_agent("no-vault", &[])?;
     assert_eq!(job["status"], "done");
     assert!(!project.vault().exists());
+    Ok(())
+}
+
+#[test]
+fn agents_cannot_edit_or_delete_the_persons_notes() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let note = project.vault().join("user/mine.md");
+    fs::create_dir_all(project.vault().join("user"))?;
+    fs::write(&note, "My text.\n")?;
+    fs::write(project.path().join("new.md"), "Theirs.\n")?;
+    for vars in [
+        [("ROOMIA_JOB", "abcde")],
+        [("ROOMIA_ROLE", "junior")],
+        [("ROOMIA_LEADER", "chair")],
+    ] {
+        for args in [
+            &["note", "edit", "mine", "--file", "new.md"][..],
+            &["note", "delete", "mine"][..],
+        ] {
+            let out = project.roomia_env(".", &vars, args)?;
+            assert!(!out.status.success(), "{vars:?} {args:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("only the user"));
+        }
+    }
+    assert_eq!(fs::read_to_string(note)?, "My text.\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_user_edits_and_deletes_their_notes_from_a_terminal() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let note = project.vault().join("user/mine.md");
+    fs::create_dir_all(project.vault().join("user"))?;
+    fs::write(&note, "My text.\n")?;
+    fs::write(project.path().join("new.md"), "From a file.\n")?;
+    let run = |args: &[&str]| -> Result<Output> {
+        let mut command = project.command(".", &[])?;
+        terminal::terminal_output(command.args(args))
+    };
+
+    let out = run(&["note", "edit", "mine", "--file", "new.md"])?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(&note)?, "From a file.\n");
+
+    let mut piped = Command::new("/bin/sh");
+    let command = project.command(".", &[])?;
+    piped
+        .current_dir(project.path())
+        .args(["-c", r#"printf 'From a pipe.\n' | "$0" "$@""#])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .args(["note", "edit", "user/mine.md"])
+        .envs(
+            command
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        );
+    let out = terminal::terminal_output(&mut piped)?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(&note)?, "From a pipe.\n");
+
+    project.stdout(".", &["note", "new", "decision", "Use alpha"])?;
+    assert!(!run(&["note", "delete", "use-alpha"])?.status.success());
+    assert!(project.vault().join("decisions/use-alpha.md").exists());
+
+    let out = run(&["note", "delete", "mine"])?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(!note.exists());
+    assert!(project.vault().join(".trash/mine.md").exists());
+    Ok(())
+}
+
+#[test]
+fn vault_path_and_open() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let printed = project.stdout(".", &["vault", "path"])?;
+    assert!(Path::new(printed.trim()).ends_with(".roomia/vault"));
+    // The fixture home has no Obsidian config, so nothing is opened.
+    let out = project.roomia(".", &["vault", "open"])?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Open folder as vault"));
     Ok(())
 }
 
@@ -1130,49 +1216,78 @@ fn peak_overlap(spans: &[(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono
 
 #[test]
 #[cfg(target_os = "linux")]
-fn vault_garden_runs_two_batches_at_once_when_two_chairs_are_free() -> Result<()> {
-    let project = Project::without_git(roomia_core::test_fixture_dir(
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
-    )?)?;
-    let room = project.path().join(".roomia");
-    garden_fixture(
-        &project,
-        &format!(
-            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
-            project.path().display().to_string()
-        ),
-        Some(r#"{"garden": {"max_parallel": 2}}"#),
-        GARDEN_FAKE_SLOW,
-    )?;
-    let output = project.roomia_env(
-        ".",
-        &[(
-            "PATH",
-            project
-                .dir
-                .path()
-                .join("home")
-                .to_str()
-                .context("fixture path is not UTF-8")?,
-        )],
-        &["vault", "garden", "--apply"],
-    )?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(garden::runs(&room).len() > 1);
-    let spans = garden_spans(&room)?;
-    assert!(spans.len() > 1);
-    assert_eq!(peak_overlap(&spans), 2);
+fn vault_garden_runs_as_many_batches_at_once_as_allowed() -> Result<()> {
+    // The extra room.toml lines, the settings, the most batches side by side, and whether the
+    // batches must run in the order of the plan.
+    for (room_lines, settings, peak, in_plan_order) in [
+        // Two chairs are free.
+        ("", Some(r#"{"garden": {"max_parallel": 2}}"#), 2, false),
+        // One chair is free.
+        ("[room]\nchairs = 1\n", None, 1, false),
+        // `max_parallel` 1 restores the sequential order.
+        ("", Some(r#"{"garden": {"max_parallel": 1}}"#), 1, true),
+    ] {
+        let case = format!("{room_lines:?} {settings:?}");
+        let project = Project::without_git(roomia_core::test_fixture_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )?)?;
+        let room = project.path().join(".roomia");
+        garden_fixture(
+            &project,
+            &format!(
+                "workspace = {:?}\n{room_lines}[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
+                project.path().display().to_string()
+            ),
+            settings,
+            GARDEN_FAKE_SLOW,
+        )?;
+        let mut ids: Vec<String> = Vec::new();
+        if in_plan_order {
+            let plan = project.stdout(".", &["vault", "garden"])?;
+            ids = plan
+                .lines()
+                .filter_map(|line| line.strip_prefix("- "))
+                .filter_map(|line| line.split_once(": ").map(|(id, _)| id.to_owned()))
+                .collect();
+            assert!(ids.len() > 1, "{plan}");
+        }
+        let output = project.roomia_env(
+            ".",
+            &[(
+                "PATH",
+                project
+                    .dir
+                    .path()
+                    .join("home")
+                    .to_str()
+                    .context("fixture path is not UTF-8")?,
+            )],
+            &["vault", "garden", "--apply"],
+        )?;
+        assert!(
+            output.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ran: Vec<String> = garden::runs(&room)
+            .iter()
+            .map(|run| run.batch.clone())
+            .collect();
+        assert!(ran.len() > 1, "{case}");
+        if in_plan_order {
+            assert_eq!(ran, ids, "{case}");
+        }
+        let spans = garden_spans(&room)?;
+        assert!(spans.len() > 1, "{case}");
+        assert_eq!(peak_overlap(&spans), peak, "{case}");
+    }
     Ok(())
 }
 
 #[test]
 #[cfg(target_os = "linux")]
-fn vault_garden_runs_one_batch_at_a_time_when_one_chair_is_free() -> Result<()> {
+fn vault_garden_takes_a_model_only_with_a_gardener() -> Result<()> {
     let project = Project::without_git(roomia_core::test_fixture_dir(
         Path::new(env!("CARGO_MANIFEST_DIR")),
         Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
@@ -1181,87 +1296,30 @@ fn vault_garden_runs_one_batch_at_a_time_when_one_chair_is_free() -> Result<()> 
     garden_fixture(
         &project,
         &format!(
-            "workspace = {:?}\n[room]\nchairs = 1\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
+            "workspace = {:?}\n[vault]\ngarden_daily_tokens = 300000\n",
             project.path().display().to_string()
         ),
         None,
         GARDEN_FAKE_SLOW,
     )?;
-    let output = project.roomia_env(
-        ".",
-        &[(
-            "PATH",
-            project
-                .dir
-                .path()
-                .join("home")
-                .to_str()
-                .context("fixture path is not UTF-8")?,
-        )],
-        &["vault", "garden", "--apply"],
-    )?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(garden::runs(&room).len() > 1);
-    let spans = garden_spans(&room)?;
-    assert!(spans.len() > 1);
-    assert_eq!(peak_overlap(&spans), 1);
-    Ok(())
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn vault_garden_max_parallel_1_restores_the_sequential_order() -> Result<()> {
-    let project = Project::without_git(roomia_core::test_fixture_dir(
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
-    )?)?;
-    let room = project.path().join(".roomia");
-    garden_fixture(
-        &project,
-        &format!(
-            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
-            project.path().display().to_string()
+    let home = project.dir.path().join("home");
+    let path = [("PATH", home.to_str().context("fixture path is not UTF-8")?)];
+    for (args, refusal) in [
+        (
+            &["vault", "garden", "--apply", "--model", "some-model"][..],
+            "--agent",
         ),
-        Some(r#"{"garden": {"max_parallel": 1}}"#),
-        GARDEN_FAKE_SLOW,
-    )?;
-    let plan = project.stdout(".", &["vault", "garden"])?;
-    let ids: Vec<String> = plan
-        .lines()
-        .filter_map(|line| line.strip_prefix("- "))
-        .filter_map(|line| line.split_once(": ").map(|(id, _)| id.to_owned()))
-        .collect();
-    assert!(ids.len() > 1, "{plan}");
-    let output = project.roomia_env(
-        ".",
-        &[(
-            "PATH",
-            project
-                .dir
-                .path()
-                .join("home")
-                .to_str()
-                .context("fixture path is not UTF-8")?,
-        )],
-        &["vault", "garden", "--apply"],
-    )?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let ran: Vec<String> = garden::runs(&room)
-        .iter()
-        .map(|run| run.batch.clone())
-        .collect();
-    assert_eq!(ran, ids);
-    let spans = garden_spans(&room)?;
-    assert!(spans.len() > 1);
-    assert_eq!(peak_overlap(&spans), 1);
+        (
+            &["vault", "garden", "--apply", "--agent", "nobody"][..],
+            "does not list routes",
+        ),
+    ] {
+        let output = project.roomia_env(".", &path, args)?;
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(errors.contains(refusal), "{errors}");
+    }
+    assert!(garden::runs(&room).is_empty());
     Ok(())
 }
 

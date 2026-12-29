@@ -1,20 +1,16 @@
 //! In-app host for `roomia_core::wake::Watcher`. No GPUI types.
-//!
-//! Owns one `Watcher` per room that has a live leader pane in this window, loads persisted state
-//! with `Watcher::load`, registers a leader only once its `leaders::Record` carries an exact
-//! provider session id (using `Registry::highest_generation + 1` as the monotonic launch
-//! generation, the app-owned OpenCode endpoint and a Codex leader's `CODEX_HOME`), revokes by
-//! generation on every exit/close path, ticks with the app's Codex and OpenCode transports, and
-//! reconciles persisted registrations against `leaders::running_for` on app start.
-//!
-//! A Codex leader has no session id at launch: `roomia lead` cannot pick one for a new session.
-//! Its thread UUID appears in the `session_meta` line of its rollout under the account's Codex
-//! sessions folder only after the first turn, so the pane stays [`BindState::Pending`] until
-//! [`wake_codex::find_thread`] binds the rollout whose working directory and start time match
-//! this launch — never the newest rollout on disk, and never a job's. It stays pending when the
-//! leader's thread cannot be told apart, as after a resume from Codex's own list.
-//!
-//! A wake that was given up on is kept as the room's [`WakeHost::failure`] for the pane to show.
+//! Owns one `Watcher` per room with a live leader pane here: loads persisted state
+//! (`Watcher::load`), registers a leader only once its `leaders::Record` has an exact provider
+//! session id (using `Registry::highest_generation + 1` as monotonic launch generation, the
+//! app-owned OpenCode endpoint and a Codex leader's `CODEX_HOME`), revokes by generation on
+//! every exit/close path, ticks with the app's Codex and OpenCode transports, and reconciles
+//! persisted registrations against `leaders::running_for` on start.
+//! A Codex leader has no session id at launch: its thread UUID appears in the rollout's
+//! `session_meta` line only after the first turn, so the pane stays [`BindState::Pending`] until
+//! [`wake_codex::find_thread`] binds the rollout matching this launch's working directory and
+//! start time, never the newest on disk and never a job's; it stays pending when the thread
+//! cannot be told apart, as after a resume from Codex's own list. A wake given up on is kept in
+//! [`WakeHost::failure`] for the pane to show.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -25,8 +21,12 @@ use std::{
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use roomia_core::wake::bound_session_id;
+#[cfg(test)]
+pub use roomia_core::wake::matching_generations;
+pub use roomia_core::wake::revoke_record_on_disk;
 use roomia_core::{
-    jobs, leader_mail,
+    leader_mail,
     leaders::{self, Liveness, WakeClass},
     mailbox::Watermark,
     wake::{
@@ -218,31 +218,6 @@ pub enum BindState {
     Bound(u64),
 }
 
-/// The exact provider session id `record` is bound to: its recorded `session`, or for Codex —
-/// whose record never learns the id of a new session — the thread id found in this launch's
-/// rollout (`wake_codex::find_thread` under the leader's sessions folder, matched by the
-/// leader's working directory and a start not before the launch, and not one of the room's jobs).
-/// `None` for a session picked in Codex's own list: its rollout is older than this launch, so a
-/// newer one is some other session.
-fn bound_session_id(record: &leaders::Record) -> Option<String> {
-    if let Some(session) = record
-        .session
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
-        return Some(session.to_owned());
-    }
-    if record.program != "codex" || record.picked {
-        return None;
-    }
-    let home = wake_codex::codex_home(record).ok()?;
-    let sessions = wake_codex::sessions_dir(home.as_deref())?;
-    wake_codex::find_thread(&sessions, &record.workspace, record.started, || {
-        jobs::session_ids(&record.room)
-    })
-}
-
 /// Returns the live leader record belonging to a terminal whose session owns `own_pids`.
 pub fn match_pane_record<'a>(
     running: &'a [leaders::Found],
@@ -291,24 +266,6 @@ pub fn dead_generations(registry: &Registry, running: &[leaders::Found]) -> Vec<
         }
     }
     dead.into_iter().collect()
-}
-
-/// Launch generations of active registrations in `registry` matching `record` (same program and
-/// exact session id, resolved through [`bound_session_id`] for Codex).
-pub fn matching_generations(registry: &Registry, record: &leaders::Record) -> Vec<u64> {
-    let Some(session_id) = bound_session_id(record) else {
-        return Vec::new();
-    };
-    let mut matched = BTreeSet::new();
-    for entry in registry.entries() {
-        if !entry.revoked
-            && entry.registration.program == record.program
-            && entry.registration.session_id.as_deref() == Some(session_id.as_str())
-        {
-            matched.insert(entry.registration.generation);
-        }
-    }
-    matched.into_iter().collect()
 }
 
 /// Whether `watcher` has an active registration eligible for wake delivery (`WakeClass::Persistent`
@@ -755,23 +712,6 @@ impl WakeHostHandle {
 
     pub fn reconcile_rooms(&self, rooms: &[PathBuf], leaders_dir: &Path) {
         self.with_host(|host| host.reconcile_rooms(rooms, leaders_dir));
-    }
-}
-
-/// Revokes any persisted active registration in `room` matching `record`. Used by stateless
-/// leader-ending helpers such as `state::leader::end_room_session` and `end_for_switch`.
-pub fn revoke_record_on_disk(room: &Path, record: &leaders::Record) {
-    if !wake::registry_path(room).is_file() {
-        return;
-    }
-    let result = Registry::load(room).and_then(|mut registry| {
-        for generation in matching_generations(&registry, record) {
-            registry.revoke(generation)?;
-        }
-        Ok(())
-    });
-    if let Err(error) = result {
-        eprintln!("wake revoke {}: {error:#}", room.display());
     }
 }
 

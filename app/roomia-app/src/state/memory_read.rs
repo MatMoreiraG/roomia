@@ -5,7 +5,7 @@ use std::{
     fs::{self, OpenOptions},
     hash::{Hash, Hasher},
     io::{BufRead, BufReader, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -17,15 +17,17 @@ use roomia_core::{
         NoteActor, RebuildReport, Vault,
         affects::Affects,
         garden::{self, GardenPlan, GardenRun, ReviewAgent, ReviewPlan},
-        inventory,
+        inventory, is_user_note,
         metrics::{self, ReviewRecord},
         note::Note,
-        parts,
+        parts, slug,
         stale::Staleness,
     },
 };
 
 use super::hardware::HardwareLevel;
+use super::lands::is_wiki;
+use super::memory::GardenPick;
 use super::memory::{GraphFacts, IndexedNotes, MemoryNote, Snapshot, is_log_path, stub_note};
 use super::vault_index::{
     self, BuildMeta, Expect, IndexEntry, Invalid, NoteRef, Opened, UpdateStats, VaultIndex,
@@ -139,12 +141,22 @@ pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
                 });
             }
         }
+        // Core lists no wiki page; the app shows them while the room has the wiki.
+        if vault.wiki() {
+            let rows = stat_walk(vault.root(), true);
+            for row in rows.into_iter().filter(|row| is_wiki(&row.path)) {
+                if let Ok(text) = fs::read_to_string(vault.root().join(&row.path)) {
+                    notes.push(MemoryNote {
+                        path: row.path,
+                        note: Note::parse(&text),
+                        state: Staleness::Fresh,
+                    });
+                }
+            }
+        }
         notes.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    let folders: Vec<String> = notes
-        .iter()
-        .filter_map(|note| note.path.split_once('/').map(|(top, _)| top.to_owned()))
-        .collect();
+    let folders = seed_folders(notes.iter().map(|note| note.path.as_str()));
     let first_commit = first_commit(vault.root());
     let map_seed = map_seed(first_commit.as_deref(), &folders);
     Ok(Snapshot::new(
@@ -169,6 +181,15 @@ fn first_commit(dir: &Path) -> Option<String> {
     let text = String::from_utf8(out.stdout).ok()?;
     let line = text.lines().next()?.trim();
     (!line.is_empty()).then(|| line.to_owned())
+}
+
+/// The top folders that seed the map. The wiki's is left out, so turning the wiki on or off moves
+/// no coast of the other lands.
+fn seed_folders<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
+    paths
+        .filter(|path| !is_wiki(path))
+        .filter_map(|path| path.split_once('/').map(|(top, _)| top.to_owned()))
+        .collect()
 }
 
 /// FNV-1a 64 over `first_commit` (or "") + `\0` + folder names joined by `\0`.
@@ -217,6 +238,8 @@ struct IndexKey {
     first_commit: Option<String>,
     expect: Expect,
     path: PathBuf,
+    /// The room's `[vault] wiki`: whether the wiki's pages are indexed and shown.
+    wiki: bool,
 }
 
 impl IndexKey {
@@ -230,7 +253,14 @@ impl IndexKey {
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
             },
             path: vault_index::index_path(cache_root, vault_id),
+            wiki: vault.wiki(),
         }
+    }
+
+    /// Whether a refresh at `level` leaves the index as it is: on Light the vault is not walked
+    /// once there is an index, unless the wiki was turned on or off since it was built.
+    fn skips_walk(&self, level: HardwareLevel) -> bool {
+        !stat_walk_periodic(level) && vault_index::built_with_wiki(&self.path) == Some(self.wiki)
     }
 }
 
@@ -269,7 +299,7 @@ fn read_from_index_in(
     let mut snapshot = snapshot_from_index(
         &index,
         vault.root(),
-        key.first_commit.as_deref(),
+        &key,
         include_logs,
         vault.critical_paths(),
     );
@@ -284,7 +314,7 @@ fn read_from_index_in(
 fn index_stamp(
     index: &VaultIndex,
     root: &Path,
-    first_commit: Option<&str>,
+    key: &IndexKey,
     include_logs: bool,
     obsidian: bool,
     critical: &[String],
@@ -292,7 +322,8 @@ fn index_stamp(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     index.checksum().hash(&mut hasher);
     root.hash(&mut hasher);
-    first_commit.hash(&mut hasher);
+    key.first_commit.hash(&mut hasher);
+    key.wiki.hash(&mut hasher);
     include_logs.hash(&mut hasher);
     obsidian.hash(&mut hasher);
     critical.hash(&mut hasher);
@@ -303,12 +334,12 @@ fn index_stamp(
 fn snapshot_from_index(
     index: &VaultIndex,
     root: &Path,
-    first_commit: Option<&str>,
+    key: &IndexKey,
     include_logs: bool,
     critical: Vec<String>,
 ) -> Snapshot {
     let obsidian = find_obsidian().is_some();
-    let stamp = index_stamp(index, root, first_commit, include_logs, obsidian, &critical);
+    let stamp = index_stamp(index, root, key, include_logs, obsidian, &critical);
     let mut indexed = IndexedNotes {
         notes: Vec::with_capacity(index.len()),
         facts: Vec::with_capacity(index.len()),
@@ -318,22 +349,20 @@ fn snapshot_from_index(
         .notes()
         .filter(|note| include_logs || !is_log_path(note.path()))
         .filter(|note| !note.unfilled())
+        // An index saved before the wiki was turned off still holds its pages.
+        .filter(|note| key.wiki || !is_wiki(note.path()))
     {
         indexed.notes.push(stub_of(&note));
         indexed.facts.push(note.graph_note());
         indexed.hashes.push(note.content_hash());
     }
-    let folders: Vec<String> = indexed
-        .notes
-        .iter()
-        .filter_map(|note| note.path.split_once('/').map(|(top, _)| top.to_owned()))
-        .collect();
+    let folders = seed_folders(indexed.notes.iter().map(|note| note.path.as_str()));
     Snapshot::from_index(
         root.to_owned(),
         indexed,
         obsidian,
         critical,
-        map_seed(first_commit, &folders),
+        map_seed(key.first_commit.as_deref(), &folders),
         stamp,
     )
 }
@@ -352,20 +381,15 @@ fn stub_of(note: &NoteRef<'_>) -> MemoryNote {
     )
 }
 
-/// The periodic read of the Memory tab (plan H13): bring the disk index up to date and build the
-/// snapshot from it. Under the index's writer lock it stats every note and reads again only
-/// what [`refresh_plan`] names (the `git diff` since the index's HEAD, the files whose size or
-/// mtime moved, the notes whose staleness in `states` differs); an unchanged vault reads no
-/// `.md` at all. `states` comes from a [`staleness`] pass when one ran; without it each record
-/// keeps its staleness.
+/// The periodic read of the Memory tab: bring the disk index up to date and build the snapshot.
+/// Under the index's writer lock it stats every note and rereads only what [`refresh_plan`]
+/// names (`git diff` since HEAD, moved size or mtime, changed staleness in `states`); an
+/// unchanged vault reads no `.md`. `Ok(None)` when the snapshot would keep stamp `previous`.
 ///
-/// `Ok(None)` when the snapshot would have the stamp `previous` (nothing changed). Without a
-/// cache folder, or when the index can be neither written nor opened, it falls back to the full
-/// read ([`read`]) and keeps only its stubs.
-///
-/// On Light the periodic refresh does not stat the vault: when the index already exists, the
-/// whole sync step is skipped and nothing is read, so the refresh returns `None`. The first
-/// build (no index yet) always walks.
+/// Without a cache folder, or when the index can be neither written nor opened, it falls back
+/// to the full [`read`] and keeps only its stubs. On Light the periodic refresh does not stat
+/// the vault: if the index exists the whole sync step is skipped and it returns `None`; the
+/// first build and the first refresh after turning the wiki on or off always walk.
 pub fn refresh(
     room_path: &Path,
     include_logs: bool,
@@ -393,10 +417,7 @@ fn refresh_in(
         return refresh_by_full_read(room_path, include_logs, previous);
     }
     let key = IndexKey::of(&vault, cache_root);
-    // On Light the periodic refresh does not stat the vault: when the index already exists,
-    // the whole sync step is skipped and nothing is read, so the refresh returns `None`.
-    // The first build (no index yet) always walks.
-    if !stat_walk_periodic(level) && key.path.exists() {
+    if key.skips_walk(level) {
         return Ok(None);
     }
     let empty = HashMap::new();
@@ -428,7 +449,7 @@ fn refresh_in(
     let stamp = index_stamp(
         &index,
         vault.root(),
-        key.first_commit.as_deref(),
+        &key,
         include_logs,
         find_obsidian().is_some(),
         &critical,
@@ -439,7 +460,7 @@ fn refresh_in(
     Ok(Some(snapshot_from_index(
         &index,
         vault.root(),
-        key.first_commit.as_deref(),
+        &key,
         include_logs,
         critical,
     )))
@@ -514,18 +535,13 @@ fn sync_locked(
     else {
         return Ok((IndexSync::Busy, None));
     };
-    // On Light the periodic refresh does not stat the vault: when the index already exists,
-    // the whole sync step is skipped. An empty stat walk would read as "all notes
-    // deleted", so the index is left alone.
-    if !stat_walk_periodic(level) && key.path.exists() {
+    // An empty stat walk would read as "all notes deleted", so the index is left alone.
+    if key.skips_walk(level) {
         return Ok((IndexSync::Kept, None));
     }
     let root = vault.root();
-    let rows = stat_walk(root);
-    let folders: Vec<String> = rows
-        .iter()
-        .filter_map(|row| row.path.split_once('/').map(|(top, _)| top.to_owned()))
-        .collect();
+    let rows = stat_walk(root, key.wiki);
+    let folders = seed_folders(rows.iter().map(|row| row.path.as_str()));
     let meta = BuildMeta {
         app_version: key.expect.app_version.clone(),
         vault_id: key.expect.vault_id,
@@ -533,12 +549,14 @@ fn sync_locked(
         built_at_ns: Utc::now().timestamp_nanos_opt().unwrap_or(0),
         map_seed: map_seed(key.first_commit.as_deref(), &folders),
         critical_hash: vault_index::critical_hash(&vault.critical_paths()),
+        wiki: key.wiki,
     };
     let (index, opened) = vault_index::open_or_rebuild(&key.path, &key.expect, || {
         let mut source = DiskSource {
             root,
             states,
             old: None,
+            wiki: key.wiki,
             reads: 0,
         };
         let entries = rows
@@ -561,7 +579,7 @@ fn sync_locked(
         return Ok((sync, Some(index)));
     }
     let diff = needs_git_diff(index.header().meta.head.as_deref(), meta.head.as_deref())
-        .and_then(|old| git_changed(root, old, meta.head.as_deref()?));
+        .and_then(|old| git_changed(root, old, meta.head.as_deref()?, key.wiki));
     match refresh_plan(&index, &meta, diff.as_deref(), &rows, states) {
         Refresh::Keep => Ok((IndexSync::Kept, Some(index))),
         Refresh::Update(changed) => {
@@ -569,6 +587,7 @@ fn sync_locked(
                 root,
                 states,
                 old: Some(&index),
+                wiki: key.wiki,
                 reads: 0,
             };
             let (new, stats) = index
@@ -628,6 +647,41 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
     })
 }
 
+/// The writers and models the refresh card offers: the agents routing `vault` that this room
+/// can call, and the pick saved for the room. Calls no agent. Blocking: call it off the UI
+/// thread.
+pub fn garden_pick(room_path: &Path) -> Result<GardenPick, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    let error = |error: anyhow::Error| format!("{error:#}");
+    let settings = roomia_core::route::Settings::load(room.path()).map_err(error)?;
+    let gardeners = garden::gardeners(&settings);
+    let mut agents = garden::review_agents(&room).map_err(error)?;
+    agents.retain(|agent| gardeners.contains(&agent.agent));
+    mark_leader(&mut agents);
+    Ok(GardenPick::new(
+        agents,
+        vault.garden_agent(),
+        vault.garden_model(),
+    ))
+}
+
+/// Saves the refresh card's pick under `[vault]` in the room's room.toml; no agent or no model
+/// removes the key. Blocking: call it off the UI thread.
+pub fn set_garden_writer(
+    room_path: &Path,
+    agent: Option<&str>,
+    model: Option<&str>,
+) -> Result<(), String> {
+    set_room_keys(
+        room_path,
+        &[
+            ("vault.garden_agent", agent.map(toml_edit::Value::from)),
+            ("vault.garden_model", model.map(toml_edit::Value::from)),
+        ],
+    )
+}
+
 /// The plan for the Memory tab's "Review pending notes" card: the notes never reviewed or
 /// changed since their last review, in the garden's order, each packet measured, today's
 /// spending and limit, and the agents the room can call (quotas read from disk). Calls no
@@ -682,27 +736,60 @@ pub fn wiki_parts(room_path: &Path) -> Result<WikiRead, String> {
         agents,
         auto_update: vault.wiki_auto_update(),
         saved_agent: vault.wiki_agent(),
+        saved_model: vault.wiki_model(),
     })
 }
 
 /// Writes one wiki setting of the room, under `[vault]` in its room.toml. Memory is not
 /// affected. Blocking: call it off the UI thread.
 pub fn set_wiki(room_path: &Path, change: &WikiChange) -> Result<(), String> {
-    let (key, value) = match change {
-        WikiChange::Wiki(on) => ("vault.wiki", toml_edit::Value::from(*on)),
-        WikiChange::AutoUpdate(on) => ("vault.wiki_auto_update", toml_edit::Value::from(*on)),
-        WikiChange::Agent(name) => ("vault.wiki_agent", toml_edit::Value::from(name.as_str())),
+    let text = |value: &str| Some(toml_edit::Value::from(value));
+    let keys = match change {
+        WikiChange::Wiki(on) => vec![("vault.wiki", Some(toml_edit::Value::from(*on)))],
+        WikiChange::AutoUpdate(on) => {
+            vec![("vault.wiki_auto_update", Some(toml_edit::Value::from(*on)))]
+        }
+        WikiChange::Agent(name) => {
+            let room = open_room(room_path)?;
+            let saved = Vault::at(room.path(), &room.workspace()).wiki_agent();
+            let mut keys = Vec::new();
+            // The model belongs to the agent it was picked for.
+            if saved.as_deref() != Some(name.as_str()) {
+                keys.push(("vault.wiki_model", None));
+            }
+            keys.push(("vault.wiki_agent", text(name)));
+            keys
+        }
+        WikiChange::Model { agent, model } => vec![
+            ("vault.wiki_agent", text(agent)),
+            ("vault.wiki_model", model.as_deref().and_then(text)),
+        ],
     };
+    set_room_keys(room_path, &keys)
+}
+
+/// Writes each key of the room's room.toml in turn; `None` removes it.
+fn set_room_keys(
+    room_path: &Path,
+    keys: &[(&str, Option<toml_edit::Value>)],
+) -> Result<(), String> {
     let room = open_room(room_path)?;
     let config = room.path().join("room.toml");
-    let mut file = TomlFile::load(&config).map_err(|error| format!("{error:#}"))?;
     let check = |text: &str| {
         toml::from_str::<toml::Table>(text)
             .map(drop)
             .map_err(|error| error.to_string())
     };
-    file.set(key, value, check)
-        .map_err(|error| error.to_string())
+    for (key, value) in keys {
+        // Read again for each key: a save refuses a file that changed since it was read.
+        let mut file = TomlFile::load(&config).map_err(|error| format!("{error:#}"))?;
+        match value {
+            Some(value) => file.set(key, value.clone(), check),
+            None => file.unset(key, check),
+        }
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Lines in the room's `vault-reviews.jsonl` now, so a review run reads only what it appends.
@@ -795,6 +882,7 @@ fn explain_command(
     binary: &Path,
     room: &Path,
     agent: &str,
+    model: Option<&str>,
     parts: &[String],
 ) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
@@ -802,7 +890,11 @@ fn explain_command(
         .arg("--room")
         .arg(room)
         .args(["vault", "explain", "--apply", "--stop-on-stdin", "--agent"])
-        .arg(agent)
+        .arg(agent);
+    if let Some(model) = model {
+        command.args(["--model", model]);
+    }
+    command
         .args(parts.iter().map(|part| format!("--part={part}")))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -843,7 +935,8 @@ pub fn run_explain(
     const WHAT: &str = "roomia vault explain";
     let binary = binary.map_err(|error| words::no_binary(&error))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
-    let mut child = explain_command(&binary, room_path, &request.agent, &request.parts)
+    let model = request.model.as_deref();
+    let mut child = explain_command(&binary, room_path, &request.agent, model, &request.parts)
         .spawn()
         .map_err(|error| words::could_not_run(&error.to_string()))?;
     if let Some(stdin) = child.stdin.take() {
@@ -884,7 +977,13 @@ pub fn garden_runs_since(room_path: &Path, start: usize) -> Vec<GardenRun> {
     garden::runs(room_path).into_iter().skip(start).collect()
 }
 
-fn garden_command(binary: &Path, room: &Path, count: usize) -> std::process::Command {
+/// `writer` is the picked gardener and its model; a model is never passed without one.
+fn garden_command(
+    binary: &Path,
+    room: &Path,
+    count: usize,
+    writer: Option<(&str, Option<&str>)>,
+) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
     command
         .arg("--room")
@@ -892,6 +991,12 @@ fn garden_command(binary: &Path, room: &Path, count: usize) -> std::process::Com
         .args(["vault", "garden", "--apply", "--count"])
         .arg(count.to_string())
         .stdin(std::process::Stdio::null());
+    if let Some((agent, model)) = writer {
+        command.args(["--agent", agent]);
+        if let Some(model) = model {
+            command.args(["--model", model]);
+        }
+    }
     command
 }
 
@@ -907,19 +1012,20 @@ fn garden_done(stdout: &str) -> Option<(usize, usize)> {
     Some((filed.parse().ok()?, failed.parse().ok()?))
 }
 
-/// `roomia vault garden --apply --count N` for the card's Run: the agents write the first
-/// `count` notes of the plan through the CLI's own apply path. Returns the notes filed and
-/// failed. Blocking for the whole run: call it off the UI thread.
+/// `roomia vault garden --apply --count N [--agent A [--model M]]` for the card's Run: the
+/// agents write the first `count` notes of the plan through the CLI's own apply path. Returns
+/// the notes filed and failed. Blocking for the whole run: call it off the UI thread.
 pub fn run_garden(
     binary: Result<PathBuf, String>,
     room_path: &Path,
     count: usize,
+    writer: Option<(&str, Option<&str>)>,
     log_start: usize,
 ) -> Result<(usize, usize), String> {
     let binary = binary.map_err(|error| words::no_binary(&error))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
     let stdout = run_cli(
-        garden_command(&binary, room_path, count),
+        garden_command(&binary, room_path, count, writer),
         "roomia vault garden",
     )?;
     Ok(garden_done(&stdout).unwrap_or_else(|| {
@@ -927,7 +1033,7 @@ pub fn run_garden(
     }))
 }
 
-pub fn create_user_note(room_path: &Path) -> Result<String, String> {
+pub fn create_user_note(room_path: &Path, title: Option<&str>) -> Result<String, String> {
     let room = open_room(room_path)?;
     let workspace = room.workspace();
     let vault = if Vault::at(room.path(), &workspace).exists() {
@@ -939,7 +1045,11 @@ pub fn create_user_note(room_path: &Path) -> Result<String, String> {
     fs::create_dir_all(&user_dir).map_err(|error| {
         words::could_not_create(&user_dir.display().to_string(), &error.to_string())
     })?;
-    let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+        return titled_note_name(&user_dir, title);
+    }
+    // The person reads the name, so it carries their clock.
+    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     for _ in 0..100 {
         let sequence = NEW_NOTE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let name = format!("note-{timestamp}-{sequence}.md");
@@ -961,15 +1071,31 @@ pub fn create_user_note(room_path: &Path) -> Result<String, String> {
     Err(words::no_unused_filename().into())
 }
 
-/// `user/NAME.md`: the only notes the app writes.
-fn is_user_note(relative: &str) -> bool {
-    let rel = Path::new(relative);
-    rel.components().count() == 2
-        && matches!(
-            rel.components().next(),
-            Some(Component::Normal(folder)) if folder == "user"
-        )
-        && rel.extension().is_some_and(|extension| extension == "md")
+/// The file name for a note titled `title`: its slug, or `slug-2`, `slug-3`... when taken.
+fn titled_note_name(user_dir: &Path, title: &str) -> Result<String, String> {
+    // A cut can land on a joining dash.
+    let stem = slug(title);
+    let stem = stem.chars().take(100).collect::<String>();
+    let stem = stem.trim_end_matches('-');
+    for number in 1..=100 {
+        let name = if number == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}-{number}.md")
+        };
+        let path = user_dir.join(&name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(format!("user/{name}")),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(words::could_not_create(
+                    &path.display().to_string(),
+                    &error.to_string(),
+                ));
+            }
+        }
+    }
+    Err(words::no_unused_filename().into())
 }
 
 /// Removes a note "New note" created when the editor closes without saving it, if the file is
@@ -1037,38 +1163,69 @@ mod tests {
 
     #[test]
     fn garden_command_runs_the_cli_apply_path_for_count_notes() {
-        let command = super::garden_command(
-            std::path::Path::new("/opt/roomia"),
-            std::path::Path::new("/work/room x"),
-            1_000,
-        );
-        let args: Vec<_> = command.get_args().collect();
-        assert_eq!(
-            args,
-            [
-                "--room",
-                "/work/room x",
-                "vault",
-                "garden",
-                "--apply",
-                "--count",
-                "1000"
-            ]
-        );
+        // The room, the note count, the picked agent and model, and the arguments after those.
+        for (room, count, writer, picked) in [
+            ("/work/room x", 1_000, None, &[][..]),
+            (
+                "/work/room",
+                8,
+                Some(("cheap", None)),
+                &["--agent", "cheap"][..],
+            ),
+            (
+                "/work/room",
+                8,
+                Some(("cheap", Some("small"))),
+                &["--agent", "cheap", "--model", "small"][..],
+            ),
+        ] {
+            let command = super::garden_command(
+                std::path::Path::new("/opt/roomia"),
+                std::path::Path::new(room),
+                count,
+                writer,
+            );
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let count = count.to_string();
+            let mut expected = vec![
+                "--room", room, "vault", "garden", "--apply", "--count", &count,
+            ];
+            expected.extend_from_slice(picked);
+            assert_eq!(args, expected);
+        }
     }
 
     #[test]
     fn explain_command_runs_the_cli_apply_path_for_the_parts() {
-        let command = super::explain_command(
-            std::path::Path::new("/opt/roomia"),
-            std::path::Path::new("/work/room"),
-            "codex",
-            &["crates/core".to_owned(), ".".to_owned()],
-        );
-        let args: Vec<_> = command.get_args().collect();
-        assert_eq!(
-            args,
-            [
+        // The picked model, the parts, and the arguments after the agent.
+        for (model, parts, rest) in [
+            (
+                None,
+                &["crates/core", "."][..],
+                &["--part=crates/core", "--part=."][..],
+            ),
+            (
+                Some("small"),
+                &["."][..],
+                &["--model", "small", "--part=."][..],
+            ),
+        ] {
+            let parts: Vec<String> = parts.iter().map(|part| (*part).to_owned()).collect();
+            let command = super::explain_command(
+                std::path::Path::new("/opt/roomia"),
+                std::path::Path::new("/work/room"),
+                "codex",
+                model,
+                &parts,
+            );
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let mut expected = vec![
                 "--room",
                 "/work/room",
                 "vault",
@@ -1077,10 +1234,30 @@ mod tests {
                 "--stop-on-stdin",
                 "--agent",
                 "codex",
-                "--part=crates/core",
-                "--part=."
-            ]
-        );
+            ];
+            expected.extend_from_slice(rest);
+            assert_eq!(args, expected);
+        }
+    }
+
+    #[test]
+    fn a_new_wiki_agent_drops_the_saved_model() -> anyhow::Result<()> {
+        use super::{WikiChange, set_wiki};
+
+        let temp = tempfile::tempdir()?;
+        let room = roomia_core::room::Room::init(temp.path().join("room"))?;
+        let vault = roomia_core::vault::Vault::at(room.path(), &room.workspace());
+        let model = WikiChange::Model {
+            agent: "one".into(),
+            model: Some("small".into()),
+        };
+        set_wiki(room.path(), &model).map_err(anyhow::Error::msg)?;
+        set_wiki(room.path(), &WikiChange::Agent("one".into())).map_err(anyhow::Error::msg)?;
+        assert_eq!(vault.wiki_model().as_deref(), Some("small"));
+        set_wiki(room.path(), &WikiChange::Agent("two".into())).map_err(anyhow::Error::msg)?;
+        assert_eq!(vault.wiki_agent().as_deref(), Some("two"));
+        assert_eq!(vault.wiki_model(), None);
+        Ok(())
     }
 
     #[test]
@@ -1188,7 +1365,7 @@ mod tests {
     fn creates_and_saves_plain_user_notes_in_vault_git() {
         let temp = tempfile::tempdir().unwrap();
         let (_project, room_path) = test_room(temp.path());
-        let relative = create_user_note(&room_path).unwrap();
+        let relative = create_user_note(&room_path, None).unwrap();
         assert!(relative.starts_with("user/note-"));
         assert!(relative.ends_with(".md"));
         let room = Room::open(&room_path).unwrap();
@@ -1233,6 +1410,30 @@ mod tests {
     }
 
     #[test]
+    fn a_titled_note_gets_a_slug_name_and_a_number_when_taken() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_project, room_path) = test_room(temp.path());
+        let room = Room::open(&room_path).unwrap();
+        let root = Vault::at(&room_path, &room.workspace()).root().to_owned();
+
+        let first = create_user_note(&room_path, Some("My Note!")).unwrap();
+        assert_eq!(first, "user/my-note.md");
+        assert!(root.join(&first).is_file());
+        // The same title again takes the next number.
+        let second = create_user_note(&room_path, Some("my note")).unwrap();
+        assert_eq!(second, "user/my-note-2.md");
+        // Accents fold and unsafe characters split words.
+        let accented = create_user_note(&room_path, Some("  Café: au lait?  ")).unwrap();
+        assert_eq!(accented, "user/cafe-au-lait.md");
+        // An empty or missing title keeps the clock name.
+        for title in [Some("   "), None] {
+            let relative = create_user_note(&room_path, title).unwrap();
+            assert!(relative.starts_with("user/note-"));
+            assert!(relative.ends_with(".md"));
+        }
+    }
+
+    #[test]
     fn refuses_paths_outside_the_user_folder() {
         let temp = tempfile::tempdir().unwrap();
         let (_project, room_path) = test_room(temp.path());
@@ -1247,14 +1448,14 @@ mod tests {
         let room = Room::open(&room_path).unwrap();
         let root = Vault::at(&room_path, &room.workspace()).root().to_owned();
 
-        let empty = create_user_note(&room_path).unwrap();
+        let empty = create_user_note(&room_path, None).unwrap();
         assert_eq!(discard_empty_note(&room_path, &empty), Ok(true));
         assert!(!root.join(&empty).exists());
         // Already gone: nothing to do.
         assert_eq!(discard_empty_note(&room_path, &empty), Ok(false));
 
         // Text written to the file by another program stays.
-        let written = create_user_note(&room_path).unwrap();
+        let written = create_user_note(&room_path, None).unwrap();
         fs::write(root.join(&written), "kept").unwrap();
         assert_eq!(discard_empty_note(&room_path, &written), Ok(false));
         assert!(root.join(&written).exists());
@@ -1336,7 +1537,7 @@ mod tests {
     /// Moves every note's mtime an hour back, out of the untrusted window around a build.
     fn age_notes(root: &Path) {
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        for row in crate::state::vault_index_sync::stat_walk(root) {
+        for row in crate::state::vault_index_sync::stat_walk(root, true) {
             fs::File::options()
                 .write(true)
                 .open(root.join(&row.path))
@@ -1397,7 +1598,7 @@ mod tests {
         .unwrap();
 
         // No `.md` is left: the snapshot can only come from the index file.
-        for row in crate::state::vault_index_sync::stat_walk(&root) {
+        for row in crate::state::vault_index_sync::stat_walk(&root, true) {
             fs::remove_file(root.join(row.path)).unwrap();
         }
         for (include_logs, full) in [(true, &full_with_logs), (false, &full_without)] {
@@ -1629,6 +1830,129 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(no_logs.notes.iter().all(|note| !is_log_path(&note.path)));
+    }
+
+    /// History notes and 60 wiki pages in several folders, with the two index pages.
+    fn wiki_vault(base: &Path) -> (PathBuf, PathBuf, Vec<String>) {
+        let (room_path, root) = indexed_vault(base);
+        let mut pages = Vec::new();
+        let mut write = |path: String, body: String| {
+            let full = root.join(&path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            let text = format!("---\nwriter: roomia\ndigest: 0\n---\n{body}");
+            fs::write(full, text).unwrap();
+            pages.push(path);
+        };
+        let mut list = String::from("# All files\n\n");
+        for (folder, count) in [
+            ("app/src", 20),
+            ("app/views", 15),
+            ("core", 15),
+            ("docs", 10),
+        ] {
+            for i in 0..count {
+                let file = format!("{folder}/f{i:02}.rs");
+                list += &format!("- [[wiki/files/{file}|{file}]]\n");
+                write(
+                    format!("wiki/files/{file}.md"),
+                    format!(
+                        "# {file}\n\nSee [[wiki/files/{folder}/f00.rs|f00.rs]].\n\n\
+                         ## Claims\n\n- It works (`{file}:3`)\n"
+                    ),
+                );
+            }
+        }
+        write("wiki/All files.md".into(), list);
+        write(
+            "wiki/Home.md".into(),
+            "# Wiki\n\n- [[wiki/All files|All files]]: 60 / 60\n".into(),
+        );
+        commit(&root, "wiki");
+        age_notes(&root);
+        (room_path, root, pages)
+    }
+
+    #[test]
+    fn wiki_pages_on_disk_become_lands_while_the_wiki_is_on() {
+        use crate::state::{
+            graph_prepare::PreparedGraph,
+            memory::{MemoryTab, is_proposed, is_unverified, stale_section},
+            memory_index::ResolveIndex,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let (room_path, _root, pages) = wiki_vault(temp.path());
+        let refreshed =
+            |previous, level| refresh_in(&room_path, true, None, previous, &cache, level).unwrap();
+        let graph_of = |snapshot: &Snapshot| {
+            let facts = snapshot.facts.as_deref().unwrap();
+            let indices = (0..facts.len()).collect();
+            PreparedGraph::build(facts, &snapshot.critical, indices, snapshot.map_seed)
+        };
+        let rows_of = |snapshot: &Snapshot| {
+            let mut tab = MemoryTab::default();
+            tab.show_room(&room_path);
+            tab.set_snapshot(&room_path, Ok(snapshot.clone()));
+            tab.settle_graph();
+            tab.toggle_folder("wiki");
+            let rows = tab.tree_rows();
+            rows.iter().map(|row| row.path.clone()).collect::<Vec<_>>()
+        };
+
+        let on = refreshed(None, HardwareLevel::Auto).expect("a first snapshot");
+        let graph = graph_of(&on);
+        let wiki_lands = graph.lands.keys().filter(|key| is_wiki(key)).count();
+        assert_eq!(wiki_lands, 4, "{:?}", graph.lands.list);
+        for path in &pages {
+            let note = on.notes.iter().position(|note| &note.path == path);
+            let note = note.unwrap_or_else(|| panic!("{path} is not in the snapshot"));
+            assert!(graph.lands.key_of(note).is_some_and(is_wiki), "{path}");
+            let shown = &on.notes[note];
+            assert_eq!(shown.state, Staleness::Fresh);
+            assert!(!is_proposed(shown) && !is_unverified(shown));
+        }
+        assert_eq!(stale_section(&on.notes), None);
+        let rows = rows_of(&on);
+        for index_page in ["wiki/Home.md", "wiki/All files.md"] {
+            assert!(rows.iter().any(|row| row == index_page), "{index_page}");
+        }
+        let links = ResolveIndex::new(on.facts.as_deref().unwrap());
+        let target = links.resolve("wiki/files/core/f03.rs|f03.rs").unwrap();
+        assert_eq!(on.notes[target].path, "wiki/files/core/f03.rs.md");
+        // The full read agrees, and core lists none of the pages.
+        let paths = |s: &Snapshot| s.notes.iter().map(|n| n.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&read(&room_path, true).unwrap()), paths(&on));
+        assert!(
+            !staleness(&room_path)
+                .unwrap()
+                .keys()
+                .any(|path| is_wiki(path))
+        );
+        assert_eq!(refreshed(Some(on.stamp), HardwareLevel::Auto), None);
+
+        // Turned off and on again, also on Light, where the vault is not walked otherwise.
+        let mut stamp = on.stamp;
+        for level in [HardwareLevel::Auto, HardwareLevel::Light] {
+            set_wiki(&room_path, &WikiChange::Wiki(false)).unwrap();
+            let early = read_from_index_in(&room_path, true, &cache)
+                .unwrap()
+                .unwrap();
+            assert!(!early.notes.iter().any(|note| is_wiki(&note.path)));
+            let off = refreshed(Some(stamp), level).expect("the pages leave");
+            assert!(!off.notes.iter().any(|note| is_wiki(&note.path)));
+            assert!(!graph_of(&off).lands.keys().any(is_wiki));
+            assert!(!rows_of(&off).iter().any(|row| row.starts_with("wiki")));
+            assert_eq!(
+                off.map_seed, on.map_seed,
+                "the other lands keep their coasts"
+            );
+
+            set_wiki(&room_path, &WikiChange::Wiki(true)).unwrap();
+            let back = refreshed(Some(off.stamp), level).expect("the pages come back");
+            assert_eq!(paths(&back), paths(&on));
+            stamp = back.stamp;
+        }
+        assert_eq!(refreshed(Some(stamp), HardwareLevel::Light), None);
     }
 
     #[test]

@@ -16,9 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     accounts::{self, Account},
     adapter::{Adapter, Config, login_check_command, quiet_exit_code},
-    adapters::{
-        Agy, Claude, Codex, Copilot, Cursor, Devin, Local, OpenCode, cursor, devin, opencode,
-    },
+    adapters::{Agy, Claude, Codex, Copilot, Cursor, Devin, Local, OpenCode, cursor, devin},
     names::Names,
     quota::{self, Budgets, Quota},
     room::Room,
@@ -33,7 +31,7 @@ pub enum Agent {
     Codex,
     Claude,
     Agy,
-    /// Models through OpenCode (configure the default model or pass --model).
+    /// Models through OpenCode (pass --model).
     Opencode,
     /// GitHub Copilot CLI.
     Copilot,
@@ -303,6 +301,18 @@ impl Instance {
     /// The configuration directory the instance uses, when it has its own.
     pub fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
+    }
+
+    /// Whether [`crate::clean_call`] takes this instance: only claude and codex can be isolated,
+    /// and only with the CLI's own file login.
+    pub fn runs_clean_sessions(&self) -> bool {
+        matches!(self.adapter, Agent::Claude | Agent::Codex) && self.saved_login.is_none()
+    }
+
+    /// A saved key or token cannot be supplied by a read-only CLI login mount.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_saved_login(&self) -> bool {
+        self.saved_login.is_some()
     }
 
     /// The registered account name this instance signs in as, when it is linked.
@@ -584,7 +594,7 @@ impl Instance {
     }
 
     /// [`Self::quota_in`] for a call on `model`. OpenCode's quota is its provider's, so a call
-    /// naming a model is not held by the default model's limit.
+    /// naming a model is held only by that provider's limit.
     pub fn quota_for_call(
         &self,
         path: &Path,
@@ -626,9 +636,7 @@ impl Instance {
             Agent::Devin => quota::read_devin(&config.home, now),
             Agent::Local => crate::adapters::local::quota(),
             Agent::Opencode => model
-                .map(str::to_owned)
-                .or_else(|| opencode::account_default_model(&config, self.name()))
-                .and_then(|model| quota::ProviderStatus::quota_for_model(&config, &model, now))
+                .and_then(|model| quota::ProviderStatus::quota_for_model(&config, model, now))
                 .unwrap_or_else(|| match mode {
                     Mode::ReadOnly => quota::read_opencode_cached(&config, now),
                     Mode::Refresh => quota::read_opencode(&config, now),
@@ -994,6 +1002,24 @@ pub fn quotas(
     Ok(groups)
 }
 
+/// Clears `provider`'s limit mark on each OpenCode account among `instances` (once per quota
+/// key). Returns the number of accounts where the provider was limited.
+pub fn clear_opencode_provider(instances: &[Instance], provider: &str) -> usize {
+    let mut seen = Vec::new();
+    let mut cleared = 0;
+    for instance in instances {
+        if instance.adapter != Agent::Opencode || seen.contains(&instance.quota_key()) {
+            continue;
+        }
+        seen.push(instance.quota_key());
+        let mut config = Config::default();
+        instance.configure(&mut config);
+        cleared +=
+            usize::from(quota::clear_provider(&config, provider, Utc::now()).unwrap_or(false));
+    }
+    cleared
+}
+
 /// Refreshes the OpenCode catalog for each selected account. Agents the room does not list are
 /// skipped, unless the user `named` the account.
 pub fn learn_opencode_providers(settings: &Settings, instances: &[Instance], named: bool) {
@@ -1212,13 +1238,14 @@ mod tests {
     }
 
     #[test]
-    fn claude_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
-        check_status_commands(Agent::Claude, "CLAUDE_CONFIG_DIR", "auth status")
-    }
-
-    #[test]
-    fn codex_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
-        check_status_commands(Agent::Codex, "CODEX_HOME", "login status")
+    fn status_is_quiet_and_checks_the_selected_account() -> Result<()> {
+        for (agent, variable, args) in [
+            (Agent::Claude, "CLAUDE_CONFIG_DIR", "auth status"),
+            (Agent::Codex, "CODEX_HOME", "login status"),
+        ] {
+            check_status_commands(agent, variable, args)?;
+        }
+        Ok(())
     }
 
     /// #340: no status command runs for an account with a saved token or key; a login account in

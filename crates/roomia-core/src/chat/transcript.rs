@@ -34,15 +34,12 @@ pub struct TranscriptChunk {
     pub more: bool,
 }
 
-/// Reads complete lines of the transcript at `path` from byte `offset`, at most
-/// about 4 MiB per call. A last line without a newline is left for a later
-/// call. Pass the same `state` to the calls on one file.
-///
-/// A symlink, anything but a regular file, and a file shorter than `offset`
-/// (truncated or replaced: start again with a new state) are errors.
-///
-/// A command without a result stays `Requested`; [`super::finish`] marks those
-/// `Unknown` once the session is known to have ended.
+/// Reads complete lines of the transcript at `path` from byte `offset`, at most about 4 MiB per call. A last line
+/// without a newline is left for a later call. Pass the same `state` to calls on one file.
+/// A symlink, anything but a regular file, and a file shorter than `offset` (truncated or replaced: start again with a
+/// new state) are errors.
+/// A command without a result stays `Requested`; [`super::finish`] marks those `Unknown` once the session is known to
+/// have ended.
 pub fn read_transcript(
     path: &Path,
     state: &mut ChatParseState,

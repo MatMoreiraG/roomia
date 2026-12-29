@@ -1,34 +1,25 @@
 //! Called-agent roles (#98). Three roles, fixed in code, lowest first:
 //!
-//! - `intern` reads the workspace and writes its own report under `deliverables/`; no edits
-//!   elsewhere, no shell.
-//! - `junior` also edits files in its own disposable copy; no shell, so it
-//!   runs no tests (the merge queue does).
+//! - `intern` reads the workspace and writes its own report under `deliverables/`; no edits elsewhere, no shell.
+//! - `junior` also edits files in its own disposable copy; no shell, so it runs no tests (the merge queue does).
 //! - `senior` is a junior with a shell: it builds and tests inside its copy.
 //!
-//! No called role commits, pushes or lands: roomia commits the job's diff, the merge queue tests
-//! and lands it, and the leader reviews a job that left what it declared (`[merge] review`). The
-//! leader is not one of these roles and keeps the user's own CLI permissions.
+//! No called role commits, pushes or lands: roomia commits the job's diff, the merge queue tests and lands it, and
+//! the leader reviews a job that left what it declared (`[merge] review`). The leader keeps the user's CLI permissions.
 //!
-//! Each agent has one setting, its highest role (`role` in routing.toml, the ceiling). A call may
-//! ask for a role above it: the leader's call waits while the user approves or denies it in the
-//! app or with `roomia approvals` in their own terminal ([`crate::call_approval`]), and nothing
-//! else answers. A denial refuses the
-//! call, as does no answer, unless a standing `approvals.accounts` policy decides; roomia never
-//! picks another role or agent in its place. In a folder that is not trusted,
-//! routing.toml cannot raise an agent's ceiling above its built-in one, but the user can still
-//! approve one call above it.
+//! Each agent has one setting, its highest role (`role` in routing.toml, the ceiling). A call may ask above it: the
+//! leader's call waits while the user approves or denies in the app or `roomia approvals` in their own terminal
+//! ([`crate::call_approval`]). A denial refuses the call, as does no answer, unless a standing `approvals.accounts`
+//! policy decides; roomia never picks another role or agent. In an untrusted folder routing.toml cannot raise the
+//! ceiling above the built-in one, but the user can still approve one call above it.
 //!
-//! `[roles] senior` in room.toml switches the senior role on or off for every agent. It is on
-//! by default where roomia has a real sandbox tested end to end in CI (bubblewrap on Linux) and
-//! off elsewhere; on Windows, roomwrap runs it once room.toml turns it on. Only the user changes
-//! it (the leader never can, see `profile::leader`). Off, a call that asks for senior is refused
-//! outright, with no approval asked.
+//! `[roles] senior` switches senior on or off per room. It is on by default where roomia has a real sandbox tested end
+//! to end in CI (bubblewrap on Linux) and off elsewhere; on Windows roomwrap runs it once turned on. Only the user
+//! changes it (never the leader, see `profile::leader`); off, a senior call is refused outright with no approval.
 //!
-//! Issue #98 called the roles `viewer`, `contributor` and `operator`. Those spellings still
-//! read as `intern`, `junior` and `senior`, including in setting keys. The old `default_role`,
-//! `max_role` and `roles` routing keys still give the ceiling. Old `[roles.NAME]` budgets and
-//! permissions remain obsolete. Before #98, juniors had a shell and seniors could commit.
+//! Old #98 spellings `viewer`, `contributor` and `operator` still read as these roles, including setting keys; old
+//! `default_role`, `max_role` and `roles` routing keys still give the ceiling; old `[roles.NAME]` budgets and
+//! permissions are obsolete.
 
 use std::{borrow::Cow, collections::BTreeSet, fmt, fs, io, str::FromStr, time::Duration};
 
@@ -45,7 +36,7 @@ pub(crate) use audit::{Audit, Protection, git_hooks};
 pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 
 # [room]
-# chairs = 4
+# chairs = 1
 # [workspace]
 # path = "."  # relative to the folder holding .roomia, or an absolute path
 # default_junior = "exclusive"  # lock for intern and junior jobs when worktrees are off
@@ -68,6 +59,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # max_parallel_gates = 2  # gates running at once, including the integration checkout; at least 1
 # gate_test_threads = 2  # unset by default; sets RUST_TEST_THREADS and CARGO_BUILD_JOBS for gate commands when not already set
 # sandbox_tests = true  # unavailable sandbox means unverified
+# format = "cargo fmt --all"  # or a list run in order; formats a job's own files before they are committed
 # skip_docs_tests = false  # true: a change of only Markdown and docs/ pages lands without tests
 # batch = false  # true: test up to four queued jobs in one run and land them as one merge commit
 # [tests]
@@ -99,7 +91,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # max_block = "5m"  # no separate budget when omitted
 # progress_chars = 400
 # [leader]
-# require_model_reason = true  # require a reason to use a model other than the routing default
+# require_model_reason = true  # require a reason to use a model not marked direct
 # max_unread = 0  # finished unread jobs allowed before another call
 # card_read_minutes = 30  # refuse a call to an agent whose card the leader last read longer ago; 0 turns it off
 # [accounts]
@@ -111,7 +103,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # keep_minutes = 15
 # icons = "text"  # text | nerd
 # [on_finish]
-# channel = false  # set true to send job completion notices to a Claude Code leader
+# channel = true  # false stops job completion notices to a Claude Code leader
 # [sandbox]
 # home = "hide-secrets"
 # hide = []
@@ -234,7 +226,7 @@ impl FromStr for Role {
 }
 
 /// The current dotted name of a room setting, including keys in obsolete role tables.
-pub(crate) fn current_setting(setting: &str) -> Cow<'_, str> {
+pub fn current_setting(setting: &str) -> Cow<'_, str> {
     if let Some(path) = setting.strip_prefix("roles.") {
         let (name, suffix) = path.split_at(path.find('.').unwrap_or(path.len()));
         let canonical = current_name(name);
@@ -277,6 +269,14 @@ pub fn canonicalize_routing(routing: &mut dyn toml_edit::TableLike) {
                 rename(role);
             }
         }
+    }
+}
+
+/// Removes the role keys of older files from one agent's routing table, so a `role` saved there is
+/// the agent's highest role: `roles` would outrank it.
+pub fn drop_legacy_role_keys(agent: &mut dyn toml_edit::TableLike) {
+    for key in ["default_role", "max_role", "lock_role", "roles"] {
+        agent.remove(key);
     }
 }
 
@@ -827,12 +827,29 @@ mod weighted_tests {
 
     #[test]
     fn cache_reads_count_a_tenth_and_fresh_input_counts_in_full() {
-        let usage = Usage {
-            input_tokens: 1_000_000,
-            cached_tokens: 960_000,
-            output_tokens: 4_000,
+        // (input, cached, output, weighted)
+        for (input_tokens, cached_tokens, output_tokens, weighted) in [
+            (1_000_000, 960_000, 4_000, 40_000 + 96_000 + 4_000),
+            // Partial tenths round up.
+            (25, 21, 5, 4 + 3 + 5),
+            // Output tokens count in full.
+            (400_000, 380_000, 400_000, 20_000 + 38_000 + 400_000),
+            // Cached above input does not underflow.
+            (10, 50, 1, 6),
+        ] {
+            let usage = Usage {
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+            };
+            assert_eq!(weighted_tokens(usage), weighted, "{usage:?}");
+        }
+        let output_heavy = Usage {
+            input_tokens: 400_000,
+            cached_tokens: 380_000,
+            output_tokens: 400_000,
         };
-        assert_eq!(weighted_tokens(usage), 40_000 + 96_000 + 4_000);
+        assert!(weighted_tokens(output_heavy) > intern_cap());
     }
 
     fn intern_cap() -> u64 {
@@ -883,37 +900,6 @@ mod weighted_tests {
         assert_eq!(error.tokens, 130_000);
         assert_eq!(error.cap, 120_000);
         Ok(())
-    }
-
-    #[test]
-    fn partial_tenths_round_up() {
-        let usage = Usage {
-            input_tokens: 25,
-            cached_tokens: 21,
-            output_tokens: 5,
-        };
-        assert_eq!(weighted_tokens(usage), 4 + 3 + 5);
-    }
-
-    #[test]
-    fn output_tokens_count_in_full() {
-        let usage = Usage {
-            input_tokens: 400_000,
-            cached_tokens: 380_000,
-            output_tokens: 400_000,
-        };
-        assert_eq!(weighted_tokens(usage), 20_000 + 38_000 + 400_000);
-        assert!(weighted_tokens(usage) > intern_cap());
-    }
-
-    #[test]
-    fn cached_above_input_does_not_underflow() {
-        let usage = Usage {
-            input_tokens: 10,
-            cached_tokens: 50,
-            output_tokens: 1,
-        };
-        assert_eq!(weighted_tokens(usage), 6);
     }
 }
 

@@ -1,10 +1,9 @@
-//! State and persistence logic for the Settings "Models and defaults" page, with no GPUI types.
+//! State and persistence logic for the Settings "Models and efforts" page, with no GPUI types.
 //!
 //! Each routing/configured account gets an expandable block (alphabetical) listing every known
-//! model and every supported effort with a three-way permission mark (`Blocked`, `Ask`, `Direct`)
-//! and a star for the account's `call_defaults`. Models or efforts present in `settings.json`
-//! marks/defaults but missing from the refreshed catalog stay listed as `Unavailable` and remain
-//! editable.
+//! model and every supported effort with a three-way permission mark (`Blocked`, `Ask`, `Direct`).
+//! Models or efforts marked in `settings.json` but missing from the refreshed catalog stay listed
+//! as `Unavailable` and remain editable.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -20,27 +19,24 @@ use roomia_core::{
     models::{self, CATALOG_REFRESH_INTERVAL, Catalog, CatalogSnapshot, ModelChoice, display_name},
     pin::{self, Reservation},
     route,
-    settings::{
-        self, ModelPermission, OPENCODE_MODELS_KEY, SaveError, Settings, SettingsFile,
-        builtin_model_mark, valid_model_row,
-    },
+    settings::{self, ModelPermission, SaveError, Settings, SettingsFile, builtin_model_mark},
 };
 
 use super::plan_label;
 
-/// User-facing strings for the Models and defaults page, routed through `roomia_i18n::t`.
+/// User-facing strings for the Models and efforts page, routed through `roomia_i18n::t`.
 pub mod text {
     use roomia_core::settings::ModelPermission;
     use roomia_i18n::t;
 
     pub fn page_title() -> &'static str {
-        t("settings.models.title", "Models and defaults")
+        t("settings.models.title", "Models and efforts")
     }
 
     pub fn page_help() -> &'static str {
         t(
             "settings.models.help",
-            "Mark each model and effort as Blocked, Ask or Direct. Click the star to set the account's default.",
+            "Mark each model and effort as Blocked, Ask or Direct.",
         )
     }
 
@@ -60,6 +56,23 @@ pub mod text {
         }
     }
 
+    pub fn permission_help(mark: ModelPermission) -> &'static str {
+        match mark {
+            ModelPermission::Blocked => t(
+                "settings.models.mark_help.blocked",
+                "Refuses any call that uses this model or effort.",
+            ),
+            ModelPermission::Ask => t(
+                "settings.models.mark_help.ask",
+                "Requires a written reason from the leader before starting; no approval prompt.",
+            ),
+            ModelPermission::Direct => t(
+                "settings.models.mark_help.direct",
+                "Runs right away without a written reason.",
+            ),
+        }
+    }
+
     pub fn unavailable() -> &'static str {
         t("settings.models.unavailable", "Unavailable")
     }
@@ -73,28 +86,6 @@ pub mod text {
 
     pub fn loading() -> &'static str {
         t("settings.models.loading", "Reading models…")
-    }
-
-    pub fn star_default_tip() -> &'static str {
-        t("settings.models.star.default", "Default (click to clear)")
-    }
-
-    pub fn star_set_tip() -> &'static str {
-        t("settings.models.star.set", "Set as default")
-    }
-
-    pub fn star_blocked_model_tip() -> &'static str {
-        t(
-            "settings.models.star.blocked_model",
-            "Blocked models cannot hold the default star.",
-        )
-    }
-
-    pub fn star_blocked_effort_tip() -> &'static str {
-        t(
-            "settings.models.star.blocked_effort",
-            "Blocked efforts cannot hold the default star.",
-        )
     }
 
     pub fn builtin_placeholder_tip() -> &'static str {
@@ -158,6 +149,14 @@ pub mod text {
     pub fn reserved_prefix() -> &'static str {
         t("settings.models.reserved", "reserved:")
     }
+
+    pub fn expand_all() -> &'static str {
+        t("settings.models.expand_all", "Expand all")
+    }
+
+    pub fn collapse_all() -> &'static str {
+        t("settings.models.collapse_all", "Collapse all")
+    }
 }
 
 /// Canonical display order of known effort levels.
@@ -205,9 +204,7 @@ pub struct PermissionRow {
     pub builtin: ModelPermission,
     /// Effective mark (`explicit.unwrap_or(builtin)`).
     pub effective: ModelPermission,
-    /// Whether this row holds the account's `call_defaults` star. Always `false` when `Blocked`.
-    pub starred: bool,
-    /// Present in file marks/defaults but missing from the refreshed catalog.
+    /// Marked in the file but missing from the refreshed catalog.
     pub unavailable: bool,
 }
 
@@ -216,11 +213,6 @@ impl PermissionRow {
     /// placeholder.
     pub fn is_placeholder(&self) -> bool {
         self.explicit.is_none()
-    }
-
-    /// True when this row is allowed to hold the default star (`Blocked` rows cannot).
-    pub fn can_star(&self) -> bool {
-        self.effective != ModelPermission::Blocked
     }
 }
 
@@ -240,27 +232,6 @@ pub struct AccountModelsBlock {
 }
 
 impl AccountModelsBlock {
-    /// Header title for the collapsible account block: the account name, plus its starred default
-    /// model/effort when set.
-    pub fn header_title(&self) -> String {
-        let model = self
-            .models
-            .iter()
-            .find(|row| row.starred)
-            .map(|row| row.label.as_str());
-        let effort = self
-            .efforts
-            .iter()
-            .find(|row| row.starred)
-            .map(|row| row.label.as_str());
-        match (model, effort) {
-            (Some(m), Some(e)) => format!("{} · ★ {m} · {e}", self.account),
-            (Some(m), None) => format!("{} · ★ {m}", self.account),
-            (None, Some(e)) => format!("{} · ★ {e}", self.account),
-            (None, None) => self.account.clone(),
-        }
-    }
-
     /// One short status line showing the age of the catalog or the last refresh error.
     pub fn catalog_status(&self, now: DateTime<Utc>) -> String {
         format_catalog_status(&self.program, self.updated_at, self.error.as_deref(), now)
@@ -323,7 +294,7 @@ pub struct PinState {
     pub reservations: BTreeMap<String, Reservation>,
 }
 
-/// UI-side transient state for the Models and defaults page.
+/// UI-side transient state for the Models and efforts page.
 #[derive(Clone, Debug, Default)]
 pub struct ModelsUiState {
     /// Accounts whose block is currently expanded.
@@ -344,9 +315,36 @@ impl ModelsUiState {
     pub fn is_expanded(&self, account: &str) -> bool {
         self.expanded.contains(account)
     }
+
+    pub fn expand_all<'a>(&mut self, accounts: impl IntoIterator<Item = &'a str>) {
+        for account in accounts {
+            self.expanded.insert(account.to_owned());
+        }
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+    }
+
+    pub fn all_expanded<'a>(&self, accounts: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut any = false;
+        for account in accounts {
+            any = true;
+            if !self.expanded.contains(account) {
+                return false;
+            }
+        }
+        any
+    }
+
+    pub fn any_expanded<'a>(&self, accounts: impl IntoIterator<Item = &'a str>) -> bool {
+        accounts
+            .into_iter()
+            .any(|account| self.expanded.contains(account))
+    }
 }
 
-/// An edit on the Models and defaults page, saved to `settings.json` off the UI thread.
+/// An edit on the Models and efforts page, saved to `settings.json` off the UI thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelAction {
     SetModelMark {
@@ -358,14 +356,6 @@ pub enum ModelAction {
         account: String,
         effort: String,
         mark: ModelPermission,
-    },
-    StarModel {
-        account: String,
-        model: String,
-    },
-    StarEffort {
-        account: String,
-        effort: String,
     },
 }
 
@@ -383,8 +373,6 @@ impl ModelAction {
                 effort,
                 mark,
             } => format!("{account} · {effort} → {}", text::permission_label(*mark)),
-            Self::StarModel { account, model } => format!("{account} · {model}"),
-            Self::StarEffort { account, effort } => format!("{account} · {effort}"),
         }
     }
 
@@ -396,189 +384,14 @@ impl ModelAction {
                 account,
                 model,
                 mark,
-            } => apply_model_mark(file, account, model, *mark),
+            } => file.choose_model_permission(account, model, *mark),
             Self::SetEffortMark {
                 account,
                 effort,
                 mark,
-            } => apply_effort_mark(file, account, effort, *mark),
-            Self::StarModel { account, model } => apply_star_model(file, account, model),
-            Self::StarEffort { account, effort } => apply_star_effort(file, account, effort),
+            } => file.choose_effort_permission(account, effort, *mark),
         }
     }
-}
-
-fn apply_model_mark(
-    file: &mut SettingsFile,
-    account: &str,
-    model: &str,
-    mark: ModelPermission,
-) -> Result<bool, SaveError> {
-    let builtin = builtin_model_mark(account, model).unwrap_or(ModelPermission::Ask);
-    let current_explicit = file
-        .settings()
-        .model_permissions
-        .get(account)
-        .and_then(|entry| entry.models.get(model).copied());
-    let target = if mark == builtin { None } else { Some(mark) };
-    let needs_star_clear =
-        mark == ModelPermission::Blocked && is_default_model(file, account, model);
-
-    if current_explicit == target && !needs_star_clear {
-        return Ok(false);
-    }
-    if current_explicit != target {
-        file.set_model_permission(account, model, target)?;
-    }
-    if needs_star_clear {
-        clear_default_model(file, account, model)?;
-    }
-    Ok(true)
-}
-
-fn apply_effort_mark(
-    file: &mut SettingsFile,
-    account: &str,
-    effort: &str,
-    mark: ModelPermission,
-) -> Result<bool, SaveError> {
-    let builtin = ModelPermission::Ask;
-    let current_explicit = file
-        .settings()
-        .model_permissions
-        .get(account)
-        .and_then(|entry| entry.efforts.get(effort).copied());
-    let target = if mark == builtin { None } else { Some(mark) };
-    let needs_star_clear =
-        mark == ModelPermission::Blocked && is_default_effort(file, account, effort);
-
-    if current_explicit == target && !needs_star_clear {
-        return Ok(false);
-    }
-    if current_explicit != target {
-        file.set_effort_permission(account, effort, target)?;
-    }
-    if needs_star_clear {
-        file.unset(&format!("call_defaults.{account}.effort"))?;
-    }
-    Ok(true)
-}
-
-fn apply_star_model(
-    file: &mut SettingsFile,
-    account: &str,
-    model: &str,
-) -> Result<bool, SaveError> {
-    if file.settings().model_mark(account, model) == ModelPermission::Blocked {
-        return Err(SaveError::Invalid(
-            text::star_blocked_model_tip().to_owned(),
-        ));
-    }
-    if is_default_model(file, account, model) {
-        clear_default_model(file, account, model)?;
-        return Ok(true);
-    }
-    if account == "opencode" {
-        let existing_list = file
-            .settings()
-            .call_defaults
-            .get("opencode")
-            .map(|entry| entry.models.clone())
-            .unwrap_or_default();
-        if !existing_list.is_empty() && valid_model_row(model) {
-            let mut next = Vec::with_capacity(existing_list.len() + 1);
-            next.push(serde_json::Value::String(model.to_owned()));
-            for row in existing_list {
-                if row != model {
-                    next.push(serde_json::Value::String(row));
-                }
-            }
-            file.set(OPENCODE_MODELS_KEY, serde_json::Value::Array(next))?;
-            file.unset("call_defaults.opencode.model")?;
-            return Ok(true);
-        }
-        if !existing_list.is_empty() {
-            file.unset(OPENCODE_MODELS_KEY)?;
-        }
-    }
-    file.set(
-        &format!("call_defaults.{account}.model"),
-        serde_json::Value::String(model.to_owned()),
-    )?;
-    Ok(true)
-}
-
-fn apply_star_effort(
-    file: &mut SettingsFile,
-    account: &str,
-    effort: &str,
-) -> Result<bool, SaveError> {
-    if file.settings().effort_mark(account, effort) == ModelPermission::Blocked {
-        return Err(SaveError::Invalid(
-            text::star_blocked_effort_tip().to_owned(),
-        ));
-    }
-    let key = format!("call_defaults.{account}.effort");
-    if is_default_effort(file, account, effort) {
-        file.unset(&key)?;
-    } else {
-        file.set(&key, serde_json::Value::String(effort.to_owned()))?;
-    }
-    Ok(true)
-}
-
-fn is_default_model(file: &SettingsFile, account: &str, model: &str) -> bool {
-    file.settings()
-        .call_defaults
-        .get(account)
-        .and_then(|entry| entry.first_model())
-        == Some(model)
-}
-
-fn is_default_effort(file: &SettingsFile, account: &str, effort: &str) -> bool {
-    file.settings()
-        .call_defaults
-        .get(account)
-        .and_then(|entry| entry.effort.as_deref())
-        == Some(effort)
-}
-
-fn clear_default_model(
-    file: &mut SettingsFile,
-    account: &str,
-    model: &str,
-) -> Result<(), SaveError> {
-    if account == "opencode" {
-        let existing_list = file
-            .settings()
-            .call_defaults
-            .get("opencode")
-            .map(|entry| entry.models.clone())
-            .unwrap_or_default();
-        if !existing_list.is_empty() {
-            let remaining: Vec<serde_json::Value> = existing_list
-                .into_iter()
-                .filter(|row| row != model)
-                .map(serde_json::Value::String)
-                .collect();
-            if remaining.is_empty() {
-                file.unset(OPENCODE_MODELS_KEY)?;
-            } else {
-                file.set(OPENCODE_MODELS_KEY, serde_json::Value::Array(remaining))?;
-            }
-        }
-        if file
-            .settings()
-            .call_defaults
-            .get("opencode")
-            .and_then(|entry| entry.model.as_deref())
-            == Some(model)
-        {
-            file.unset("call_defaults.opencode.model")?;
-        }
-        return Ok(());
-    }
-    file.unset(&format!("call_defaults.{account}.model"))
 }
 
 /// Expands `ModelChoice` entries into callable model ids, deduplicated in catalog order.
@@ -818,7 +631,7 @@ impl Drop for InFlightGuard {
 }
 
 /// Accounts to list, alphabetical: routing agents, registered accounts, and any account present in
-/// `call_defaults` or `model_permissions`.
+/// `model_permissions`.
 pub fn discover_accounts(
     room: Option<&Path>,
     settings: &Settings,
@@ -830,9 +643,6 @@ pub fn discover_accounts(
     let mut names: BTreeSet<String> = routing.agents().map(str::to_owned).collect();
     for account in registered {
         names.insert(account.name.clone());
-    }
-    for account in settings.call_defaults.keys() {
-        names.insert(account.clone());
     }
     for account in settings.model_permissions.keys() {
         names.insert(account.clone());
@@ -854,6 +664,19 @@ fn load_catalogs_with_refresh(
             (account, catalog)
         })
         .collect()
+}
+
+/// The cached catalog of one account as the Start control names it, without spawning any CLI.
+pub fn cached_catalog(account: &str) -> AccountCatalog {
+    let account = roomia_core::names::Names::load().id(account).to_owned();
+    let in_memory = coordinator()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot();
+    in_memory
+        .and_then(|mut map| map.remove(&account))
+        .unwrap_or_else(|| catalog_for_account_mode(&account, &accounts::all(), false))
 }
 
 /// Reads cached catalogs for all discovered accounts without spawning any CLI.
@@ -988,9 +811,6 @@ pub fn build_page_from_catalogs(
     pin_state: &PinState,
 ) -> ModelsPageData {
     let mut names: BTreeSet<String> = catalogs.keys().cloned().collect();
-    for account in settings.call_defaults.keys() {
-        names.insert(account.clone());
-    }
     for account in settings.model_permissions.keys() {
         names.insert(account.clone());
     }
@@ -1023,9 +843,6 @@ pub fn build_page(
             // is missing from it.
             let mark_unavailable = catalog.refreshed && !catalog.models.is_empty();
             let perms = settings.model_permissions.get(account);
-            let default = settings.call_defaults.get(account);
-            let default_model = default.and_then(|entry| entry.first_model());
-            let default_effort = default.and_then(|entry| entry.effort.as_deref());
 
             let mut known_models: HashSet<String> = HashSet::new();
             let mut models = Vec::with_capacity(catalog.models.len());
@@ -1037,20 +854,17 @@ pub fn build_page(
                 let builtin =
                     builtin_model_mark(account, &entry.id).unwrap_or(ModelPermission::Ask);
                 let effective = explicit.unwrap_or(builtin);
-                let starred = default_model == Some(entry.id.as_str())
-                    && effective != ModelPermission::Blocked;
                 models.push(PermissionRow {
                     id: entry.id,
                     label: entry.label,
                     explicit,
                     builtin,
                     effective,
-                    starred,
                     unavailable: false,
                 });
             }
 
-            // Models present in file marks or call_defaults but missing from the refreshed catalog.
+            // Models marked in the file but missing from the refreshed catalog.
             let mut extra_models: BTreeSet<&str> = BTreeSet::new();
             if let Some(p) = perms {
                 for id in p.models.keys() {
@@ -1059,23 +873,16 @@ pub fn build_page(
                     }
                 }
             }
-            if let Some(id) = default_model
-                && !known_models.contains(id)
-            {
-                extra_models.insert(id);
-            }
             for id in extra_models {
                 let explicit = perms.and_then(|p| p.models.get(id).copied());
                 let builtin = builtin_model_mark(account, id).unwrap_or(ModelPermission::Ask);
                 let effective = explicit.unwrap_or(builtin);
-                let starred = default_model == Some(id) && effective != ModelPermission::Blocked;
                 models.push(PermissionRow {
                     id: id.to_owned(),
                     label: display_name(id),
                     explicit,
                     builtin,
                     effective,
-                    starred,
                     unavailable: mark_unavailable,
                 });
             }
@@ -1089,15 +896,12 @@ pub fn build_page(
                 let explicit = perms.and_then(|p| p.efforts.get(&id).copied());
                 let builtin = ModelPermission::Ask;
                 let effective = explicit.unwrap_or(builtin);
-                let starred =
-                    default_effort == Some(id.as_str()) && effective != ModelPermission::Blocked;
                 efforts.push(PermissionRow {
                     label: id.clone(),
                     id,
                     explicit,
                     builtin,
                     effective,
-                    starred,
                     unavailable: false,
                 });
             }
@@ -1110,23 +914,16 @@ pub fn build_page(
                     }
                 }
             }
-            if let Some(id) = default_effort
-                && !known_efforts.contains(id)
-            {
-                extra_efforts.insert(id);
-            }
             for id in extra_efforts {
                 let explicit = perms.and_then(|p| p.efforts.get(id).copied());
                 let builtin = ModelPermission::Ask;
                 let effective = explicit.unwrap_or(builtin);
-                let starred = default_effort == Some(id) && effective != ModelPermission::Blocked;
                 efforts.push(PermissionRow {
                     id: id.to_owned(),
                     label: id.to_owned(),
                     explicit,
                     builtin,
                     effective,
-                    starred,
                     unavailable: mark_unavailable,
                 });
             }
@@ -1229,7 +1026,7 @@ mod tests {
     use std::fs;
 
     use chrono::TimeDelta;
-    use roomia_core::settings::{AccountPermissions, CallDefault};
+    use roomia_core::settings::AccountPermissions;
     use serde_json::json;
 
     use super::*;
@@ -1268,8 +1065,8 @@ mod tests {
             .model_permissions
             .insert("claude3".into(), AccountPermissions::default());
         settings
-            .call_defaults
-            .insert("devin".into(), CallDefault::default());
+            .model_permissions
+            .insert("devin".into(), AccountPermissions::default());
         let registered = vec![accounts::Account {
             name: "agy".into(),
             service: "agy".into(),
@@ -1295,7 +1092,7 @@ mod tests {
         settings.model_permissions.insert(
             "claude".into(),
             AccountPermissions {
-                models: BTreeMap::from([("claude-sonnet-5-5".into(), ModelPermission::Ask)]),
+                models: BTreeMap::from([("claude-sonnet-5-6".into(), ModelPermission::Ask)]),
                 efforts: BTreeMap::from([("high".into(), ModelPermission::Direct)]),
             },
         );
@@ -1310,7 +1107,7 @@ mod tests {
         let sonnet = claude
             .models
             .iter()
-            .find(|r| r.id == "claude-sonnet-5-5")
+            .find(|r| r.id == "claude-sonnet-5-6")
             .unwrap();
         assert_eq!(sonnet.builtin, ModelPermission::Direct);
         assert_eq!(sonnet.explicit, Some(ModelPermission::Ask));
@@ -1330,7 +1127,7 @@ mod tests {
         let opus = claude
             .models
             .iter()
-            .find(|r| r.id == "claude-opus-5-5")
+            .find(|r| r.id == "claude-opus-5-6")
             .unwrap();
         assert_eq!(opus.builtin, ModelPermission::Ask);
         assert_eq!(opus.effective, ModelPermission::Ask);
@@ -1378,152 +1175,6 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved, json!({"unknown_flag": true}));
-    }
-
-    #[test]
-    fn star_moves_call_defaults_and_blocked_models_cannot_hold_star() {
-        let (_dir, path) = temp_settings("{}");
-        let mut file = SettingsFile::load(&path).unwrap();
-
-        // Move star to sonnet, then to opus.
-        ModelAction::StarModel {
-            account: "claude".into(),
-            model: "claude-sonnet-5-5".into(),
-        }
-        .apply(&mut file)
-        .unwrap();
-        assert_eq!(
-            file.settings().call_defaults["claude"].model.as_deref(),
-            Some("claude-sonnet-5-5")
-        );
-
-        ModelAction::StarModel {
-            account: "claude".into(),
-            model: "claude-opus-5-5".into(),
-        }
-        .apply(&mut file)
-        .unwrap();
-        assert_eq!(
-            file.settings().call_defaults["claude"].model.as_deref(),
-            Some("claude-opus-5-5")
-        );
-
-        // Blocking the currently starred model clears the star.
-        ModelAction::SetModelMark {
-            account: "claude".into(),
-            model: "claude-opus-5-5".into(),
-            mark: ModelPermission::Blocked,
-        }
-        .apply(&mut file)
-        .unwrap();
-        assert!(
-            file.settings()
-                .call_defaults
-                .get("claude")
-                .and_then(|d| d.model.as_deref())
-                .is_none()
-        );
-
-        // Attempting to star a blocked model is refused.
-        let refused = ModelAction::StarModel {
-            account: "claude".into(),
-            model: "claude-opus-5-5".into(),
-        }
-        .apply(&mut file);
-        assert!(matches!(refused, Err(SaveError::Invalid(_))));
-
-        // Even if hand-edited in settings.json, a blocked model is never shown starred.
-        let mut hand = file.settings().clone();
-        hand.call_defaults.insert(
-            "claude".into(),
-            CallDefault {
-                model: Some("claude-opus-5-5".into()),
-                effort: Some("max".into()),
-                models: Vec::new(),
-                approved_models: Vec::new(),
-            },
-        );
-        hand.model_permissions
-            .entry("claude".into())
-            .or_default()
-            .efforts
-            .insert("max".into(), ModelPermission::Blocked);
-        let pin_state = PinState::default();
-        let page = build_page(&["claude".into()], &hand, &pin_state, table_catalog);
-        let opus = page.accounts[0]
-            .models
-            .iter()
-            .find(|r| r.id == "claude-opus-5-5")
-            .unwrap();
-        assert!(!opus.starred && !opus.can_star());
-        let max_effort = page.accounts[0]
-            .efforts
-            .iter()
-            .find(|r| r.id == "max")
-            .unwrap();
-        assert!(!max_effort.starred && !max_effort.can_star());
-    }
-
-    #[test]
-    fn effort_star_and_blocking_behave_like_model_star() {
-        let (_dir, path) = temp_settings("{}");
-        let mut file = SettingsFile::load(&path).unwrap();
-
-        ModelAction::StarEffort {
-            account: "claude".into(),
-            effort: "high".into(),
-        }
-        .apply(&mut file)
-        .unwrap();
-        assert_eq!(
-            file.settings().call_defaults["claude"].effort.as_deref(),
-            Some("high")
-        );
-
-        // Blocking the starred effort clears it from call_defaults.
-        ModelAction::SetEffortMark {
-            account: "claude".into(),
-            effort: "high".into(),
-            mark: ModelPermission::Blocked,
-        }
-        .apply(&mut file)
-        .unwrap();
-        assert!(
-            file.settings()
-                .call_defaults
-                .get("claude")
-                .and_then(|d| d.effort.as_deref())
-                .is_none()
-        );
-
-        // Starring a blocked effort is refused.
-        assert!(matches!(
-            ModelAction::StarEffort {
-                account: "claude".into(),
-                effort: "high".into(),
-            }
-            .apply(&mut file),
-            Err(SaveError::Invalid(_))
-        ));
-
-        // Clicking an active star clears the default.
-        ModelAction::StarEffort {
-            account: "claude".into(),
-            effort: "medium".into(),
-        }
-        .apply(&mut file)
-        .unwrap();
-        assert_eq!(
-            file.settings().call_defaults["claude"].effort.as_deref(),
-            Some("medium")
-        );
-        ModelAction::StarEffort {
-            account: "claude".into(),
-            effort: "medium".into(),
-        }
-        .apply(&mut file)
-        .unwrap();
-        assert!(file.settings().call_defaults.is_empty());
     }
 
     #[test]
@@ -1596,37 +1247,6 @@ mod tests {
         assert_eq!(neon_high.effective, ModelPermission::Direct);
         assert!(neon_high.is_placeholder());
         assert!(agy.efforts.is_empty());
-    }
-
-    #[test]
-    fn opencode_star_reorders_models_list_and_blocking_removes_it() {
-        let (_dir, path) = temp_settings(
-            r#"{"call_defaults": {"opencode": {"models": ["kenari/glm-5", "opencode/big-pickle"]}}}"#,
-        );
-        let mut file = SettingsFile::load(&path).unwrap();
-
-        ModelAction::StarModel {
-            account: "opencode".into(),
-            model: "opencode/big-pickle".into(),
-        }
-        .apply(&mut file)
-        .unwrap();
-        assert_eq!(
-            file.settings().call_defaults["opencode"].models,
-            ["opencode/big-pickle", "kenari/glm-5"]
-        );
-
-        ModelAction::SetModelMark {
-            account: "opencode".into(),
-            model: "opencode/big-pickle".into(),
-            mark: ModelPermission::Blocked,
-        }
-        .apply(&mut file)
-        .unwrap();
-        assert_eq!(
-            file.settings().call_defaults["opencode"].models,
-            ["kenari/glm-5"]
-        );
     }
 
     #[test]
@@ -1869,5 +1489,25 @@ mod tests {
         warm_gate.finish(t0, warm);
         assert!(!warm_gate.try_begin(t0 + TimeDelta::minutes(9)));
         assert!(warm_gate.try_begin(t0 + TimeDelta::minutes(10)));
+    }
+
+    #[test]
+    fn expand_all_and_collapse_all_update_models_ui_state() {
+        let accounts = ["agy", "claude", "codex"];
+        let mut ui = ModelsUiState::default();
+        assert!(!ui.any_expanded(accounts));
+        assert!(!ui.all_expanded(accounts));
+
+        ui.toggle("claude");
+        assert!(ui.any_expanded(accounts));
+        assert!(!ui.all_expanded(accounts));
+
+        ui.expand_all(accounts);
+        assert!(ui.any_expanded(accounts));
+        assert!(ui.all_expanded(accounts));
+
+        ui.collapse_all();
+        assert!(!ui.any_expanded(accounts));
+        assert!(!ui.all_expanded(accounts));
     }
 }

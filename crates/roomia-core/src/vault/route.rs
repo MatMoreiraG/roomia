@@ -1,16 +1,11 @@
 //! Routed facts and candidates (vault plan §2.6).
 //!
-//! Each `Learned:` line of a job's report written as `name: fact` (or `[[name]] fact`) is
-//! resolved through the linker's term table:
-//!
-//! - a **known name** gets the fact in its *From sessions* region as
-//!   `- DATE [[Job ID (DATE)]]: fact` and joins the refresh queue (`vault-queue.json`);
-//! - `name: wrong: …` marks the note `outdated` with that reason, as `roomia note mark` does, and
-//!   queues it just below the person's own marks;
-//! - an **unknown name that looks like a term** (≤40 characters, no sentence punctuation) goes to
-//!   `vault-candidates.json`; when a second session names it, it becomes a concept stub holding
-//!   both facts, so one stray phrase makes no junk stub;
-//! - anything else stays in the session note only.
+//! Each `Learned:` line written `name: fact` (or `[[name]] fact`) resolves through the linker's term table: a **known
+//! name** gets the fact in its *From sessions* region as `- DATE [[Job ID (DATE)]]: fact` and joins `vault-queue.json`;
+//! `name: wrong: ...` marks the note `outdated` with that reason, as `roomia note mark` does, queueing just below the
+//! person's own marks; an **unknown name that looks like a term** (≤40 characters, no sentence punctuation) goes to
+//! `vault-candidates.json`, and a second session naming it makes a concept stub with both facts, so one stray phrase
+//! makes no junk stub; anything else stays in the session note only.
 //!
 //! Routing runs inside ingest, under the vault lock, and commits as the job's account.
 
@@ -39,12 +34,10 @@ const TERM_CHARS: usize = 40;
 /// How many distinct sessions must name a candidate before it gets a stub.
 const STUB_SESSIONS: usize = 2;
 
-/// Refresh queue priorities, most urgent first (§6.4). The person's marks and staleness are
-/// queued by `after_landing` (T23).
-#[allow(dead_code)]
+/// Refresh queue priorities, most urgent first (§6.4); `after_landing` queues marks and stale
+/// notes.
 pub(crate) const PRIORITY_MARKED: u8 = 0;
 pub(crate) const PRIORITY_CONTRADICTED: u8 = 1;
-#[allow(dead_code)]
 pub(crate) const PRIORITY_STALE: u8 = 2;
 pub(crate) const PRIORITY_FACTS: u8 = 3;
 pub(crate) const PRIORITY_STUB: u8 = 4;

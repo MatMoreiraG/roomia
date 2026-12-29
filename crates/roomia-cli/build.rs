@@ -12,7 +12,11 @@ fn git_output(args: &[&str]) -> Option<String> {
 // (verified by `crates/roomia-cli/tests/status.rs`).
 const STAGE_LABEL: &str = "Prototype";
 
+// The facts `roomia update check` compares with the newest release, as the app embeds them.
+include!("../roomia-core/build_facts.rs");
+
 fn main() {
+    emit_git_facts();
     let version = format!("{} ({STAGE_LABEL})", env!("CARGO_PKG_VERSION"));
     if let (Some(root), Some(head)) = (
         git_output(&["rev-parse", "--show-toplevel"]),

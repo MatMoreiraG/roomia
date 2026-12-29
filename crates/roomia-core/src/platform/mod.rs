@@ -15,8 +15,10 @@ mod git_config;
 mod git_gate;
 #[cfg(target_os = "linux")]
 pub(crate) mod keyring;
+mod links;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub use links::inspect as linked_cli_config;
 
 #[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -32,7 +34,13 @@ mod terminal;
 pub use console::user_terminal;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use terminal::user_terminal;
+pub use terminal::{user_terminal, user_terminal_piped};
+
+/// Elsewhere [`user_terminal`] does not look at standard input, so a pipe changes nothing.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn user_terminal_piped() -> Result<()> {
+    user_terminal().map(drop)
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn user_terminal() -> Result<UserTerminal> {
@@ -216,13 +224,20 @@ pub(crate) fn user_folder(home: &Path, var: &str) -> Option<PathBuf> {
 
 /// The existing folders `names` (variable, folder in it) of a CLI that follows the XDG variables:
 /// [`extra_secret_paths`] hides them from every other agent, so its adapter declares them. A link
-/// is refused, so it can't widen what is bound.
+/// is refused, so it can't widen what is bound, except to a folder of configuration, which the
+/// sandbox then keeps read-only (see [`links`]).
 pub(crate) fn moved_state(home: &Path, names: &[(&str, &str)]) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for (var, name) in names {
         let Some(path) = user_folder(home, var).map(|base| base.join(name)) else {
             continue;
         };
+        if *var == "XDG_CONFIG_HOME"
+            && let Some(linked) = linked_config_folder(&path)?
+        {
+            dirs.push(linked);
+            continue;
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => anyhow::ensure!(
                 metadata.is_dir(),
@@ -235,6 +250,12 @@ pub(crate) fn moved_state(home: &Path, names: &[(&str, &str)]) -> Result<Vec<Pat
         dirs.push(roomia_platform::fs::canonicalize(&path)?);
     }
     Ok(dirs)
+}
+
+/// Where the configuration folder `path` leads when a link is on the way. Its adapter declares it,
+/// so the sandbox shows it, and [`links::config_folders`] has it read-only.
+pub(crate) fn linked_config_folder(path: &Path) -> Result<Option<PathBuf>> {
+    Ok(links::follow(path, links::Kind::Folder)?.map(|linked| linked.target))
 }
 
 /// Every account folder of the user, none of which a test command may see: the room's
@@ -380,16 +401,13 @@ fn build_vars_in(
         .collect()
 }
 
-/// Program code each CLI keeps in its own state, which the user and roomia also run outside the
-/// sandbox, so these are bound read-only: Cursor's (Grok Build) `agent` runs
-/// `~/.grok/downloads/agent-host-…`; agy keeps its shims in `bin`, `builtin` and
-/// `plugin_cli_shims`; Copilot imports a newer `pkg/*/index.js` and its plugins; Claude its
-/// `local` install and `plugins`; OpenCode installs packages and ripgrep and loads every
-/// `plugin`/`tool` script of its config. Rows are (CLI, state folder, names): the state folder is
-/// the CLI's own (the first writable one, a second account's included) when empty, every
-/// writable folder when `*`, else the one of that name. A missing name is not bound, so the CLI's
-/// adapter makes empty the ones it loads once present (Copilot's `pkg`, Devin's `plugins_cache`,
-/// OpenCode's loaders).
+/// Program code each CLI keeps in its own state, which user and roomia also run outside the sandbox, so it is bound
+/// read-only: Cursor's (Grok Build) `agent` runs `~/.grok/downloads/agent-host-…`; agy keeps shims in `bin`, `builtin`
+/// and `plugin_cli_shims`; Copilot imports a newer `pkg/*/index.js` and plugins; Claude its `local` install and
+/// `plugins`; OpenCode installs packages and ripgrep and loads every `plugin`/`tool` script. Rows are (CLI, state
+/// folder, names): empty state folder means the CLI's own (first writable one, second account included), `*` every
+/// writable folder, else the named one. A missing name is not bound; adapters make empty the ones loaded once present
+/// (Copilot `pkg`, Devin `plugins_cache`, OpenCode loaders).
 const STATE_CODE: &[(&str, &str, &[&str])] = &[
     ("agy", "", &["bin", "builtin", "plugin_cli_shims"]),
     ("claude", "", &["local", "plugins"]),
@@ -436,7 +454,7 @@ const STATE_MIXED: &[(&str, &str, &str)] = &[("devin", "devin", "cli")];
 
 /// Create each of `names` in `dir` that doesn't exist, as an empty folder: a CLI loads code from
 /// it once present, so it must exist for the sandbox to bind it read-only. A link is left for the
-/// sandbox to refuse.
+/// sandbox to check.
 pub(crate) fn make_missing(dir: &Path, names: &[&str]) -> Result<()> {
     for name in names {
         let folder = dir.join(name);
@@ -469,25 +487,10 @@ fn is_refusal(error: &anyhow::Error) -> bool {
     error.is::<Refused>() || error.is::<program_folders::Refused>()
 }
 
-/// Refuse a symbolic link at a CLI input, which dotfile managers create, and say how to fix it.
-/// `what` completes "unsafe CLI ...", and `kind` names what the link must be replaced with.
-fn ensure_not_linked(
-    metadata: &std::fs::Metadata,
-    path: &Path,
-    what: &str,
-    kind: &str,
-) -> Result<()> {
-    anyhow::ensure!(
-        !metadata.is_symlink(),
-        "unsafe CLI {what}: {} is a symbolic link; replace the link with the real {kind}",
-        path.display()
-    );
-    Ok(())
-}
-
 /// Reserve a name even when the user has no configuration there yet. A missing name
 /// would let the agent plant a file for the next CLI run. Never open an existing file.
-fn reserve_cli_file(path: &Path) -> Result<()> {
+/// A link is returned for the sandbox to protect, or refused (see [`links`]).
+fn reserve_cli_file(path: &Path) -> Result<Option<links::Linked>> {
     use std::io::Write;
 
     let mut options = std::fs::OpenOptions::new();
@@ -502,7 +505,9 @@ fn reserve_cli_file(path: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     let metadata = std::fs::symlink_metadata(path)?;
-    ensure_not_linked(&metadata, path, "configuration", "file")?;
+    if metadata.is_symlink() {
+        return links::follow(path, links::Kind::File);
+    }
     anyhow::ensure!(
         metadata.is_file(),
         "unsafe CLI configuration: {}",
@@ -517,13 +522,12 @@ fn reserve_cli_file(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    Ok(())
+    Ok(None)
 }
 
-/// The first writable directory is the selected account, including a worker login
-/// or a custom config directory. Keep its CLI inputs fixed across calls.
-fn cli_input_mounts(cli: Option<&str>, writable: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let (files, folders): (&[&str], &[&str]) = match cli {
+/// The files and folders of configuration `cli` obeys in its account folder.
+fn cli_inputs(cli: Option<&str>) -> (&'static [&'static str], &'static [&'static str]) {
+    match cli {
         Some("claude") => (
             &[
                 ".claude.json",
@@ -545,21 +549,40 @@ fn cli_input_mounts(cli: Option<&str>, writable: &[PathBuf]) -> Result<Vec<PathB
             ],
             &["agents", "hooks", "rules", "skills"],
         ),
-        _ => return Ok(Vec::new()),
-    };
+        _ => (&[], &[]),
+    }
+}
+
+/// The first writable directory is the selected account, including a worker login
+/// or a custom config directory. Keep its CLI inputs fixed across calls. Returns what to bind
+/// read-only, and the inputs that are links.
+fn cli_input_mounts(
+    cli: Option<&str>,
+    writable: &[PathBuf],
+) -> Result<(Vec<PathBuf>, Vec<links::Linked>)> {
+    let (files, folders) = cli_inputs(cli);
     let mut mounts = Vec::new();
+    let mut linked = Vec::new();
+    if files.is_empty() {
+        return Ok((mounts, linked));
+    }
     if let Some(dir) = writable.first().filter(|dir| dir.is_dir()) {
         let dir = roomia_platform::fs::canonicalize(dir)?;
         for name in files {
             let path = dir.join(name);
-            reserve_cli_file(&path)?;
-            mounts.push(path);
+            match reserve_cli_file(&path)? {
+                Some(link) => linked.push(link),
+                None => mounts.push(path),
+            }
         }
         make_missing(&dir, folders)?;
         for name in folders {
             let path = dir.join(name);
             let metadata = std::fs::symlink_metadata(&path)?;
-            ensure_not_linked(&metadata, &path, "directory", "folder")?;
+            if metadata.is_symlink() {
+                linked.extend(links::follow(&path, links::Kind::Folder)?);
+                continue;
+            }
             anyhow::ensure!(
                 metadata.is_dir(),
                 "unsafe CLI directory: {}",
@@ -574,11 +597,85 @@ fn cli_input_mounts(cli: Option<&str>, writable: &[PathBuf]) -> Result<Vec<PathB
             .iter()
             .filter(|path| path.ends_with(".claude.json"))
         {
-            reserve_cli_file(path)?;
-            mounts.push(path.clone());
+            match reserve_cli_file(path)? {
+                Some(link) => linked.push(link),
+                None => mounts.push(path.clone()),
+            }
         }
     }
-    Ok(mounts)
+    ensure_inputs_protected(&linked, writable)?;
+    Ok((mounts, linked))
+}
+
+/// Whether `path`, one of a CLI's writable ones, is Claude's global file and a link: it is no
+/// folder the agent writes, since a linked one is protected.
+fn is_linked_global_file(path: &Path) -> bool {
+    path.ends_with(".claude.json") && path.is_symlink()
+}
+
+/// Refuse a linked input that leads into one of the CLI's `writable` folders. The sandbox checks
+/// every writable mount again.
+fn ensure_inputs_protected(linked: &[links::Linked], writable: &[PathBuf]) -> Result<()> {
+    let folders: Vec<_> = writable
+        .iter()
+        .filter(|dir| !is_linked_global_file(dir))
+        .map(|dir| roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()))
+        .collect();
+    linked
+        .iter()
+        .try_for_each(|found| links::ensure_protected(found, &folders, &[]))
+}
+
+/// The configuration that is a link among what [`installed_program_mounts`] protects in
+/// `writable`: the inputs and the [`STATE_CODE`] folders. Only reads, for [`links::inspect`].
+fn linked_state(cli: Option<&str>, writable: &[PathBuf]) -> Result<Vec<links::Linked>> {
+    let (files, folders) = cli_inputs(cli);
+    let code_of = if runs_opencode(cli) {
+        Some("opencode")
+    } else {
+        cli
+    };
+    let mut names = Vec::new();
+    for (index, dir) in writable.iter().enumerate() {
+        let real = roomia_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if index == 0 && real.is_dir() {
+            names.extend(
+                files
+                    .iter()
+                    .map(|name| (real.join(name), links::Kind::File)),
+            );
+            names.extend(
+                folders
+                    .iter()
+                    .map(|name| (real.join(name), links::Kind::Folder)),
+            );
+        }
+        if cli == Some("claude") && dir.ends_with(".claude.json") {
+            names.push((dir.clone(), links::Kind::File));
+        }
+        names.extend(
+            STATE_CODE
+                .iter()
+                .filter(|(of, state, _)| {
+                    code_of == Some(*of)
+                        && match *state {
+                            "" => index == 0,
+                            "*" => true,
+                            name => real.file_name() == Some(OsStr::new(name)),
+                        }
+                })
+                .flat_map(|(_, _, subs)| subs.iter())
+                .map(|sub| (real.join(sub), links::Kind::Folder)),
+        );
+    }
+    let mut linked: Vec<links::Linked> = Vec::new();
+    for (path, kind) in names {
+        // `plugins` is both an input and code of Claude.
+        if path.is_symlink() && !linked.iter().any(|found| found.path == path) {
+            linked.extend(links::follow(&path, kind)?);
+        }
+    }
+    Ok(linked)
 }
 
 /// What a sandbox binds over the CLI's writable state, see [`installed_program_mounts`].
@@ -590,6 +687,8 @@ pub(crate) struct StateMounts {
     pub pinned: Vec<PathBuf>,
     pub read_only: Vec<PathBuf>,
     pub private: Vec<PathBuf>,
+    /// Configuration reached through links, pinned and bound read-only (see [`links`]).
+    pub linked: Vec<links::Linked>,
 }
 
 /// Keep code the user and roomia run outside the sandbox out of the agent's reach when it lies
@@ -598,7 +697,8 @@ pub(crate) struct StateMounts {
 /// there), and the one holding a file on the way from `program` (looked up in `path`, else this
 /// process's PATH) to the file that runs, or that file itself. In a [`STATE_MIXED`] folder it is
 /// the entry one level further down. A link at that level is refused: the agent could point it
-/// elsewhere.
+/// elsewhere. A link to configuration or to a [`STATE_CODE`] folder is protected instead, where
+/// [`links`] can.
 pub(crate) fn installed_program_mounts(
     cli: Option<&str>,
     program: &OsStr,
@@ -637,10 +737,8 @@ pub(crate) fn installed_program_mounts(
         chain.push(link);
     }
     let mut mounts = StateMounts::default();
-    let mut read_only: std::collections::BTreeSet<_> = cli_input_mounts(cli, writable)
-        .map_err(refused)?
-        .into_iter()
-        .collect();
+    let (inputs, mut linked) = cli_input_mounts(cli, writable).map_err(refused)?;
+    let mut read_only: std::collections::BTreeSet<_> = inputs.into_iter().collect();
     let mut pinned = std::collections::BTreeSet::new();
     let link_refused = |entry: &Path, why: &str| -> Result<()> {
         if std::fs::symlink_metadata(entry).is_ok_and(|meta| meta.is_symlink()) {
@@ -682,7 +780,18 @@ pub(crate) fn installed_program_mounts(
             if let Some(above) = above {
                 link_refused(above, "the CLI runs code from it")?;
             }
-            link_refused(&folder, "the CLI runs code from it")?;
+            if folder.is_symlink() {
+                // `plugins` is both an input and code of Claude.
+                if !linked.iter().any(|found| found.path == folder) {
+                    let found: Vec<_> = links::follow(&folder, links::Kind::Folder)?
+                        .into_iter()
+                        .collect();
+                    ensure_inputs_protected(&found, writable)?;
+                    pinned.extend(above.map(Path::to_path_buf));
+                    linked.extend(found);
+                }
+                continue;
+            }
             if folder.exists() {
                 pinned.extend(above.map(Path::to_path_buf));
                 read_only.insert(folder);
@@ -780,6 +889,7 @@ pub(crate) fn installed_program_mounts(
     }
     mounts.pinned = pinned.into_iter().collect();
     mounts.read_only = read_only.into_iter().collect();
+    mounts.linked = linked;
     Ok(mounts)
 }
 
@@ -1056,6 +1166,77 @@ pub(crate) fn sandbox(
     }
 }
 
+/// The home mode `room.toml` sets and what a call of `agent` hides beyond [`SECRET_PATHS`]:
+/// `[sandbox] hide` and the account folders.
+pub(crate) fn call_hidden(
+    room: &Path,
+    settings: &crate::route::Settings,
+    agent: &str,
+    config: &crate::adapter::Config,
+) -> Result<(SandboxHome, Vec<PathBuf>)> {
+    let (mode, mut hide) = crate::call_policy::sandbox_home(room)?;
+    hide.extend(settings.config_dirs());
+    hide.extend(config.hidden_account_dirs.iter().cloned());
+    if config.worker_login().is_some() && agent == "codex" {
+        // Codex reads the user's own skills from here, whatever its home folder is.
+        hide.push(".agents/skills".into());
+    }
+    Ok((mode, hide))
+}
+
+/// Refuse a room or workspace under a path the sandbox of this call hides, for the preflight.
+/// The called agent's own state is no exception: its adapter may mount over it. Only a required
+/// sandbox counts.
+pub fn refuse_hidden_project(
+    room: &crate::room::Room,
+    agent: &str,
+    config: &crate::adapter::Config,
+    role: Option<&str>,
+) -> Result<()> {
+    let settings = crate::route::Settings::load(room.path())?;
+    let policy = crate::roles::Policy::load(room)?;
+    let restricted = role
+        .and_then(|role| policy.capabilities(role).ok())
+        .is_some_and(|capabilities| {
+            capabilities.scope() != crate::roles::EditScope::Workspace || !capabilities.network
+        });
+    if !restricted
+        && settings.sandbox_mode(config.agent(agent), policy.trusted) != SandboxMode::Required
+    {
+        return Ok(());
+    }
+    let (mut mode, hide) = call_hidden(room.path(), &settings, agent, config)?;
+    if !policy.trusted {
+        mode = SandboxHome::HideSecrets;
+    }
+    // A home that does not resolve hides nothing here; the sandbox reports it when it starts.
+    if mode == SandboxHome::Real || roomia_platform::fs::canonicalize(&config.home).is_err() {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    {
+        let cli = Some(if config.worker_login().is_some() && agent == "codex" {
+            "codex-worker"
+        } else {
+            agent
+        });
+        let workspace = room.workspace();
+        let required = [workspace.as_path(), room.path()];
+        let home = HomeMounts {
+            home: &config.home,
+            mode,
+            hide: &hide,
+        };
+        #[cfg(target_os = "linux")]
+        linux::hidden_paths(home, &required, &[], cli)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        roomwrap::hidden_paths(&home, &required, &[], cli)?;
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    let _ = hide;
+    Ok(())
+}
+
 /// Prepare the platform sandbox for all test commands in an integration checkout.
 pub(crate) fn test_sandbox(
     room: &crate::room::Room,
@@ -1118,11 +1299,25 @@ pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
     };
     paths
         .into_iter()
-        .filter_map(|path| match roomia_platform::fs::canonicalize(&path) {
-            Ok(path) => Some(Ok(path)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => Some(Err(error.into())),
+        .map(|path| {
+            // Claude's global file, when a link, stays as named for the sandbox to protect it.
+            let global = cfg!(target_os = "linux")
+                && path.file_name() == Some(OsStr::new(".claude.json"))
+                && path.is_symlink();
+            (path, global)
         })
+        .filter_map(
+            |(path, global)| match roomia_platform::fs::canonicalize(&path) {
+                _ if global => Some(
+                    roomia_platform::fs::canonicalize(home)
+                        .map(|home| home.join(".claude.json"))
+                        .map_err(Into::into),
+                ),
+                Ok(path) => Some(Ok(path)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => Some(Err(error.into())),
+            },
+        )
         .collect()
 }
 
@@ -1182,41 +1377,120 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_symlinked_cli_input_names_the_path_and_the_fix() -> Result<()> {
-        use std::os::unix::fs::symlink;
+    fn links_the_sandbox_can_protect_are_accepted() -> Result<()> {
+        use std::{fs, os::unix::fs::symlink};
 
         let fixture = tempfile::tempdir()?;
         let root = roomia_platform::fs::canonicalize(fixture.path())?;
-        let outside_file = root.join("outside.json");
-        std::fs::write(&outside_file, "{}")?;
-        let outside_folder = root.join("outside");
-        std::fs::create_dir(&outside_folder)?;
-        for (name, target, what, kind) in [
-            ("settings.json", &outside_file, "configuration", "file"),
-            ("skills", &outside_folder, "directory", "folder"),
+        let (account, dots) = (root.join("account"), root.join("dotfiles"));
+        let (skills, plugins) = (dots.join("skills"), dots.join("plugins"));
+        for dir in [&account, &skills, &plugins] {
+            fs::create_dir_all(dir)?;
+        }
+        let settings = dots.join("settings.json");
+        fs::write(&settings, "{}")?;
+        symlink(&settings, account.join("settings.json"))?;
+        symlink("../dotfiles/skills", account.join("skills"))?;
+        symlink(&plugins, account.join("plugins"))?;
+        let mounts = program_mounts(
+            Some("claude"),
+            &Command::new("claude"),
+            std::slice::from_ref(&account),
+        )?;
+        let mut linked: Vec<_> = mounts
+            .linked
+            .iter()
+            .map(|found| (found.path.clone(), found.target.clone()))
+            .collect();
+        linked.sort();
+        assert_eq!(
+            linked,
+            [
+                (account.join("plugins"), plugins),
+                (account.join("settings.json"), settings),
+                (account.join("skills"), skills),
+            ]
+        );
+        for (path, _) in &linked {
+            assert!(!mounts.read_only.contains(path), "{}", path.display());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_the_sandbox_cannot_protect_name_the_path_and_the_fix() -> Result<()> {
+        use std::{fs, os::unix::fs::symlink};
+
+        let fixture = tempfile::tempdir()?;
+        let root = roomia_platform::fs::canonicalize(fixture.path())?;
+        let folder = root.join("folder");
+        fs::create_dir(&folder)?;
+        let hard = root.join("hard.json");
+        fs::write(&hard, "{}")?;
+        fs::hard_link(&hard, root.join("other-name.json"))?;
+        for (case, name, target) in [
+            ("broken", "settings.json", root.join("missing.json")),
+            ("kind", "settings.json", folder.clone()),
+            ("hard", "settings.json", hard),
+            // Into the account folder, which the agent writes.
+            ("inside", "settings.json", root.join("inside/own.json")),
+            ("around", "skills", root.clone()),
         ] {
-            let account = root.join(format!("account-{kind}"));
-            std::fs::create_dir(&account)?;
+            let account = root.join(case);
+            fs::create_dir(&account)?;
+            if case == "inside" {
+                fs::write(account.join("own.json"), "{}")?;
+            }
             let link = account.join(name);
-            symlink(target, &link)?;
+            symlink(&target, &link)?;
             let error = program_mounts(
                 Some("claude"),
                 &Command::new("claude"),
                 std::slice::from_ref(&account),
             )
             .unwrap_err();
-            assert!(error.is::<Refused>());
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "unsafe CLI {what}: {} is a symbolic link; replace the link with the real \
-                     {kind}",
-                    link.display()
-                )
+            assert!(error.is::<Refused>(), "{case}");
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("{} is a symbolic link", link.display()))
+                    && text.contains("replace the link with the real"),
+                "{case}: {text}"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linked_config_folder_is_accepted_and_a_linked_state_folder_refused() -> Result<()> {
+        use std::{fs, os::unix::fs::symlink};
+
+        let fixture = tempfile::tempdir()?;
+        let home = roomia_platform::fs::canonicalize(fixture.path())?;
+        let config = home.join("dotfiles/opencode");
+        fs::create_dir_all(&config)?;
+        fs::create_dir(home.join(".config"))?;
+        symlink(&config, home.join(".config/opencode"))?;
+        let dirs = crate::adapters::opencode::state_dirs(&home)?;
+        assert!(dirs.contains(&config) && config.join("plugins").is_dir());
+        let linked = links::config_folders(Some("opencode"), &home)?;
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].target, config);
+        assert!(links::config_folders(Some("codex"), &home)?.is_empty());
+
+        let data = home.join(".local/share/opencode");
+        // A config folder linked into the CLI's own state can't be read-only.
+        let link = home.join(".config/opencode");
+        fs::remove_file(&link)?;
+        symlink(home.join(".local/share/opencode"), &link)?;
+        assert!(links::config_folders(Some("opencode"), &home).is_err());
+
+        fs::remove_dir_all(&data)?;
+        symlink(home.join("dotfiles"), &data)?;
+        assert!(crate::adapters::opencode::state_dirs(&home).is_err());
         Ok(())
     }
 
@@ -1387,6 +1661,7 @@ mod tests {
             pinned: vec![cli.clone()],
             read_only: vec![versions.clone(), plugins.clone()],
             private: Vec::new(),
+            linked: Vec::new(),
         };
         assert_eq!(mounts(bin.as_os_str())?, expected);
         // Installed elsewhere, `cli` is still kept in place for the plugins in it.

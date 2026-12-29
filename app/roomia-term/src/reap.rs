@@ -1,10 +1,9 @@
 //! Ending everything a session started, so closing a pane or the app leaves no orphans.
 //!
-//! The program on a PTY is the leader of its own session (see [`crate::Program`]), so its
-//! process id is also the session id. [`tree`] finds every process still in that session plus
-//! every descendant of the leader, which also catches a child that started a session of its
-//! own. [`end`] sends them `SIGHUP`, the signal a terminal sends when it closes, waits a grace
-//! period, and sends `SIGKILL` to what is left. No GUI types.
+//! The PTY program leads its own session (see [`crate::Program`]), so its process id is the
+//! session id. [`tree`] finds every process in that session plus every descendant of the
+//! leader, catching a child that started its own session. [`end`] sends `SIGHUP` (as a terminal
+//! close does), waits a grace period, then `SIGKILL`s what is left. No GUI types.
 
 use std::{
     collections::BTreeSet,

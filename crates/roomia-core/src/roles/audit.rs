@@ -6,6 +6,10 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -55,6 +59,9 @@ pub(crate) struct Protection {
     /// Paths outside the room that the sandbox binds read-only and the audit does not read.
     read_only: Vec<PathBuf>,
     pub(crate) isolated: Option<WorktreeMounts>,
+    /// Set once the sandbox of the current run is built with the room's protected files read-only
+    /// for the agent. Shared by clones: the command builder only borrows the role.
+    room_read_only: Arc<AtomicBool>,
 }
 
 impl Protection {
@@ -94,7 +101,21 @@ impl Protection {
             fixed,
             read_only: Vec::new(),
             isolated: None,
+            room_read_only: Arc::default(),
         })
+    }
+
+    /// Forgets the sandbox of an earlier run.
+    pub(crate) fn clear_room_read_only(&self) {
+        self.room_read_only.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_room_read_only(&self) {
+        self.room_read_only.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn room_read_only(&self) -> bool {
+        self.room_read_only.load(Ordering::SeqCst)
     }
 
     /// Binds the existing ones of `paths` read-only in the sandbox.
@@ -361,6 +382,7 @@ pub(crate) struct Audit {
     head: Option<String>,
     files: BTreeMap<PathBuf, (u32, String)>,
     room_writes: Option<writes::Snapshot>,
+    config_writes: Option<writes::Snapshot>,
     room_index: BTreeMap<String, Vec<String>>,
 }
 
@@ -372,40 +394,55 @@ impl Audit {
         // Roomia's own bookkeeping in the room is audited by the writes journal, also for a job
         // checkout: its room is the real one, outside the checkout, and roomia appends to it while
         // the job runs.
-        let room_writes = (role.capabilities.scope() != EditScope::Workspace
-            && !role.capabilities.room_writes)
-            .then(|| -> Result<_> {
-                // The index only says something about a room inside the workspace.
-                if let Ok(relative) = protection.room.strip_prefix(&protection.workspace) {
-                    let paths = writes::files(&protection.room).map(|name| relative.join(name));
-                    let index = git_output(
-                        &protection.workspace,
-                        ["--literal-pathspecs", "ls-files", "--stage", "-z", "--"]
-                            .into_iter()
-                            .map(Into::into)
-                            .chain(paths.map(PathBuf::into_os_string)),
-                    )?
-                    .unwrap_or_default();
-                    let relative = relative.to_string_lossy();
-                    for entry in index.split('\0') {
-                        if let Some((stage, path)) = entry.split_once("\t")
-                            && let Ok(name) = Path::new(path).strip_prefix(relative.as_ref())
-                            && let Some(name) = name.to_str()
-                        {
-                            room_index
-                                .entry(name.into())
-                                .or_default()
-                                .push(stage.into());
-                        }
-                    }
-                }
-                writes::Snapshot::capture(&protection.room, &protection.workspace)
-            })
+        let audit_room_writes =
+            role.capabilities.scope() != EditScope::Workspace && !role.capabilities.room_writes;
+        let room_writes = audit_room_writes
+            .then(|| writes::Snapshot::capture(&protection.room, &protection.workspace))
             .transpose()?;
+        // The room's configuration files are journaled separately for every role so a rewrite
+        // roomia itself makes (Settings, `profile set`, quota limits) only removes blame and
+        // never blames a change that was not blamed before.
+        let config_writes =
+            writes::Snapshot::capture_config(&protection.room, &protection.workspace)?;
+        // The index only says something about a room inside the workspace.
+        if (room_writes.is_some() || config_writes.is_some())
+            && let Ok(relative) = protection.room.strip_prefix(&protection.workspace)
+        {
+            let names = room_writes
+                .iter()
+                .flat_map(|_| writes::files(&protection.room))
+                .chain(
+                    config_writes
+                        .iter()
+                        .flat_map(|_| writes::CONFIG_FILES.iter().copied()),
+                );
+            let paths = names.map(|name| relative.join(name));
+            let index = git_output(
+                &protection.workspace,
+                ["--literal-pathspecs", "ls-files", "--stage", "-z", "--"]
+                    .into_iter()
+                    .map(Into::into)
+                    .chain(paths.map(PathBuf::into_os_string)),
+            )?
+            .unwrap_or_default();
+            let relative = relative.to_string_lossy();
+            for entry in index.split('\0') {
+                if let Some((stage, path)) = entry.split_once("\t")
+                    && let Ok(name) = Path::new(path).strip_prefix(relative.as_ref())
+                    && let Some(name) = name.to_str()
+                {
+                    room_index
+                        .entry(name.into())
+                        .or_default()
+                        .push(stage.into());
+                }
+            }
+        }
         Ok(Self {
             head,
             files: protection.hashes()?,
             room_writes,
+            config_writes,
             room_index,
         })
     }
@@ -423,13 +460,35 @@ impl Audit {
         })
     }
 
+    fn config_explained(&self, after: &Self, room: &Path, path: &Path) -> bool {
+        let Some((before, after_writes)) = self
+            .config_writes
+            .as_ref()
+            .zip(after.config_writes.as_ref())
+        else {
+            return false;
+        };
+        let Some(name) = path.strip_prefix(room).ok().and_then(Path::to_str) else {
+            return false;
+        };
+        writes::CONFIG_FILES.contains(&name)
+            && self.room_index.get(name) == after.room_index.get(name)
+            && before.explained(after_writes, name)
+    }
+
+    fn roomia_write(&self, after: &Self, room: &Path, path: &Path) -> bool {
+        self.room_change(after, room, path)
+            .is_some_and(|(_, explained)| explained)
+            || self.config_explained(after, room, path)
+    }
+
     pub(crate) fn exclude_room_writes(
         &self,
         after: &Self,
         role: &super::Resolved,
         report: &mut crate::workspace::Report,
     ) {
-        if self.room_writes.is_some()
+        if (self.room_writes.is_some() || self.config_writes.is_some())
             && let Some(blame) = &mut report.blame
         {
             let count = blame.len();
@@ -438,9 +497,7 @@ impl Audit {
                     .protection
                     .workspace
                     .join(roomia_platform::fs::path_from_bytes(bytes));
-                !self
-                    .room_change(after, &role.protection.room, &path)
-                    .is_some_and(|(_, explained)| explained)
+                !self.roomia_write(after, &role.protection.room, &path)
             });
             if blame.len() != count {
                 report.changes = (!blame.is_empty()).then(|| crate::workspace_diff::display(blame));
@@ -459,7 +516,7 @@ impl Audit {
         let capabilities = &role.capabilities;
         let scope = capabilities.scope();
         let room_file = |path: &Path| self.room_change(after, &role.protection.room, path);
-        let roomia_write = |path: &Path| room_file(path).is_some_and(|(_, explained)| explained);
+        let roomia_write = |path: &Path| self.roomia_write(after, &role.protection.room, path);
         let can_commit = capabilities.can.contains(&Action::Commit);
         let isolated = role.protection.isolated.is_some();
         let commits = (can_commit || isolated).then_some(&report.commit_blame);
@@ -487,6 +544,20 @@ impl Audit {
             changes.push("the job committed files without commit permission".into());
         }
         let mut undo = Vec::new();
+        // A sandbox that kept the room's files read-only rules out the agent as their writer: the
+        // config files for any role limited to less than the workspace, so a setting the person
+        // changes during the call is not its write, and the bookkeeping files for a read-only
+        // call. Without that sandbox nothing tells the writers apart, and the change is blamed.
+        let room_read_only = scope != EditScope::Workspace && role.protection.room_read_only();
+        let not_the_jobs = |path: &Path| {
+            room_read_only
+                && path.strip_prefix(&role.protection.room).is_ok_and(|name| {
+                    (!can_commit && CONFIG_FILES.iter().any(|file| name.starts_with(file)))
+                        || (scope == EditScope::ReadOnly
+                            && writes::files(&role.protection.room)
+                                .any(|file| name == Path::new(file)))
+                })
+        };
         for path in self
             .files
             .keys()
@@ -494,6 +565,9 @@ impl Audit {
             .chain(&protected_git_changes)
             .collect::<BTreeSet<_>>()
         {
+            if not_the_jobs(path) {
+                continue;
+            }
             let hashes_changed = room_file(path).map_or_else(
                 || self.files.get(path) != after.files.get(path),
                 |(changed, _)| changed,
@@ -565,6 +639,9 @@ impl Audit {
                 }));
             }
             for path in paths {
+                if not_the_jobs(&path) {
+                    continue;
+                }
                 if scope == EditScope::ReadOnly
                     || !deliveries.iter().any(|dir| path.starts_with(dir))
                 {
@@ -1229,6 +1306,262 @@ mod tests {
             !blamed.replace('\\', "/").contains("deploy/new"),
             "{blamed}"
         );
+        Ok(())
+    }
+
+    /// What the audit says about a call restricted to read-only during which `changed` were
+    /// written, in a repository whose room is its `.roomia` folder (#374). The room's files are
+    /// protected paths for an intern (rank 0); a junior (rank 1) may write them until the call
+    /// is restricted, so only the edit scope covers them.
+    fn read_only_blame(rank: u32, sandboxed: bool, changed: &[&str]) -> Result<Option<String>> {
+        let (dir, _) = repository()?;
+        let room = Room::init_with_workspace(dir.path().join(".roomia"), Some(dir.path()))?;
+        let mut called = role(&room, rank)?;
+        called.capabilities.restrict_to_read_only();
+        if sandboxed {
+            called.protection.mark_room_read_only();
+        }
+        let before = Audit::capture(&called)?;
+        for path in changed {
+            fs::write(dir.path().join(path), "edited by hand")?;
+        }
+        let after = Audit::capture(&called)?;
+        let mut report = crate::workspace::Report::read_only();
+        report.overlapped = false;
+        report.blame = Some(
+            changed
+                .iter()
+                .map(|path| path.as_bytes().to_vec())
+                .collect(),
+        );
+        Ok(before.violation(&after, &called, &report))
+    }
+
+    /// The sandbox clears a read-only call of a room file, never of a workspace file.
+    #[test]
+    fn a_read_only_call_is_blamed_for_what_the_sandbox_did_not_protect() -> Result<()> {
+        for rank in [0, 1] {
+            let blamed = read_only_blame(rank, true, &[".roomia/board.md"])?;
+            assert!(blamed.is_none(), "{}", blamed.unwrap());
+
+            let blamed = read_only_blame(rank, false, &[".roomia/board.md"])?
+                .context("expected a violation")?;
+            assert_eq!(
+                blamed.contains("protected path changed"),
+                rank == 0,
+                "{blamed}"
+            );
+            assert!(
+                blamed.contains("write outside the role's edit scope"),
+                "{blamed}"
+            );
+            assert!(blamed.contains("board.md"), "{blamed}");
+
+            let changed = [".roomia/board.md", "lib.rs", "deploy/settings"];
+            let blamed = read_only_blame(rank, true, &changed)?.context("expected a violation")?;
+            assert!(blamed.contains("protected path changed"), "{blamed}");
+            assert!(blamed.contains("lib.rs"), "{blamed}");
+            assert!(!blamed.contains("board.md"), "{blamed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_that_builds_no_sandbox_does_not_keep_the_room_read_only_mark() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let _state = state::test_state::StateHome::set(temp.path().join("state"));
+        let room = Room::init(temp.path().join("room"))?;
+        fs::write(
+            room.path().join("routing.toml"),
+            "[claude]\nsandbox = \"off\"\n",
+        )?;
+        let senior = role(&room, 2)?;
+        senior.protection.mark_room_read_only();
+        crate::adapter::role_command(
+            Command::new("true"),
+            "claude",
+            &crate::adapter::Config::default(),
+            &room,
+            &senior,
+            || Ok(Vec::new()),
+        )?;
+        assert!(!senior.protection.room_read_only());
+        Ok(())
+    }
+
+    /// #385: a setting the person changes while an intern call runs is not the intern's write.
+    /// The change roomia itself makes leaves a journal receipt; the same bytes written any
+    /// other way are blamed unless the sandbox kept the file from the intern.
+    #[test]
+    fn a_setting_changed_during_an_intern_call_is_blamed_only_without_the_sandbox() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let _state = state::test_state::StateHome::set(state.path().join("state"));
+        for sandboxed in [true, false] {
+            let (dir, _) = repository()?;
+            let room = Room::init_with_workspace(dir.path().join(".roomia"), Some(dir.path()))?;
+            let intern = role(&room, 0)?;
+            assert_eq!(intern.capabilities.scope(), EditScope::Deliverables);
+            if sandboxed {
+                intern.protection.mark_room_read_only();
+            }
+            let before = Audit::capture(&intern)?;
+            let config = room.path().join("room.toml");
+            let mut text = fs::read_to_string(&config)?;
+            text.push_str("\n# changed in Settings\n");
+            atomic_write(&config, text.as_bytes())?;
+            let after = Audit::capture(&intern)?;
+            let mut report = crate::workspace::Report::read_only();
+            report.overlapped = false;
+            report.blame = Some([b".roomia/room.toml".to_vec()].into_iter().collect());
+            before.exclude_room_writes(&after, &intern, &mut report);
+            assert!(report.blame.as_ref().unwrap().is_empty());
+            let blamed = before.violation(&after, &intern, &report);
+            assert!(blamed.is_none(), "{}", blamed.unwrap());
+
+            // A rewrite that puts the same bytes back (changing only ctime) was not blamed before.
+            let before = Audit::capture(&intern)?;
+            let original = fs::read(&config)?;
+            fs::write(&config, "# temporary\n")?;
+            fs::write(&config, &original)?;
+            let after = Audit::capture(&intern)?;
+            let mut untouched = crate::workspace::Report::read_only();
+            untouched.overlapped = false;
+            untouched.blame = Some(Default::default());
+            let blamed = before.violation(&after, &intern, &untouched);
+            assert!(blamed.is_none(), "{}", blamed.unwrap());
+
+            // A change without roomia's receipt is still the call's write.
+            let before = Audit::capture(&intern)?;
+            fs::write(&config, "# edited by hand\n")?;
+            let after = Audit::capture(&intern)?;
+            let mut report = crate::workspace::Report::read_only();
+            report.overlapped = false;
+            report.blame = Some([b".roomia/room.toml".to_vec()].into_iter().collect());
+            before.exclude_room_writes(&after, &intern, &mut report);
+            assert!(!report.blame.as_ref().unwrap().is_empty());
+            let blamed = before.violation(&after, &intern, &report);
+            if sandboxed {
+                assert!(blamed.is_none(), "{}", blamed.unwrap());
+            } else {
+                let blamed = blamed.context("expected a violation")?;
+                assert!(blamed.contains("protected path changed"), "{blamed}");
+                assert!(blamed.contains("room.toml"), "{blamed}");
+            }
+        }
+        Ok(())
+    }
+
+    /// #385: the journal receipt exempts a roomia rewrite for every call, including one whose
+    /// scope lets it write the room's other files, without blaming a config touch that kept the
+    /// same content and mode.
+    #[test]
+    fn a_setting_roomia_writes_is_not_blamed_on_a_room_writing_call() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let _state = state::test_state::StateHome::set(state.path().join("state"));
+        for rank in [1, 2] {
+            let (dir, _) = repository()?;
+            let room = Room::init_with_workspace(dir.path().join(".roomia"), Some(dir.path()))?;
+            let called = role(&room, rank)?;
+            assert_eq!(called.capabilities.scope(), EditScope::Workspace);
+            let before = Audit::capture(&called)?;
+            let config = room.path().join("routing.toml");
+            atomic_write(&config, b"[review]\nadapter = \"codex\"\n")?;
+            let after = Audit::capture(&called)?;
+            let mut report = crate::workspace::Report::read_only();
+            report.overlapped = false;
+            report.blame = Some([b".roomia/routing.toml".to_vec()].into_iter().collect());
+            before.exclude_room_writes(&after, &called, &mut report);
+            assert!(report.blame.as_ref().unwrap().is_empty());
+            let blamed = before.violation(&after, &called, &report);
+            assert!(blamed.is_none(), "{}", blamed.unwrap());
+
+            // A rewrite that puts the same bytes back (changing only ctime) was not blamed before.
+            let before = Audit::capture(&called)?;
+            let original = fs::read(&config)?;
+            fs::write(&config, "[review]\nadapter = \"temporary\"\n")?;
+            fs::write(&config, &original)?;
+            let after = Audit::capture(&called)?;
+            let mut untouched = crate::workspace::Report::read_only();
+            untouched.overlapped = false;
+            untouched.blame = Some(Default::default());
+            let blamed = before.violation(&after, &called, &untouched);
+            assert!(blamed.is_none(), "{}", blamed.unwrap());
+
+            // A different unjournaled write is still blamed.
+            let before = Audit::capture(&called)?;
+            fs::write(&config, "[review]\nadapter = \"other\"\n")?;
+            let after = Audit::capture(&called)?;
+            let mut report = crate::workspace::Report::read_only();
+            report.overlapped = false;
+            report.blame = Some([b".roomia/routing.toml".to_vec()].into_iter().collect());
+            let blamed = before
+                .violation(&after, &called, &report)
+                .context("expected a violation for the unjournaled write")?;
+            assert!(blamed.contains("protected path changed"), "{blamed}");
+            assert!(blamed.contains("routing.toml"), "{blamed}");
+        }
+        Ok(())
+    }
+
+    /// #385: an unjournaled write before or after roomia's rewrite, a staged index change, or
+    /// audit state inside the workspace cannot forge a config exemption.
+    #[test]
+    fn config_exemption_cannot_be_forged_or_hide_another_edit() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let _state = state::test_state::StateHome::set(state.path().join("state"));
+        let (dir, _) = repository()?;
+        let room = Room::init_with_workspace(dir.path().join(".roomia"), Some(dir.path()))?;
+        git(dir.path(), &["add", "-f", "--", ".roomia/room.toml"])?;
+        git(dir.path(), &["commit", "-qm", "track room.toml"])?;
+        let junior = role(&room, 1)?;
+        let config = room.path().join("room.toml");
+        let blame_report = || {
+            let mut report = crate::workspace::Report::read_only();
+            report.overlapped = false;
+            report.blame = Some([b".roomia/room.toml".to_vec()].into_iter().collect());
+            report
+        };
+
+        // An unjournaled edit before roomia's rewrite stays blamed.
+        let before = Audit::capture(&junior)?;
+        fs::write(&config, "# agent wrote first\n")?;
+        atomic_write(&config, b"# then roomia wrote\n")?;
+        let after = Audit::capture(&junior)?;
+        let blamed = before
+            .violation(&after, &junior, &blame_report())
+            .context("expected violation when an unjournaled edit preceded roomia's rewrite")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
+
+        // An unjournaled edit after roomia's rewrite stays blamed.
+        let before = Audit::capture(&junior)?;
+        atomic_write(&config, b"# roomia wrote first\n")?;
+        fs::write(&config, "# then agent wrote\n")?;
+        let after = Audit::capture(&junior)?;
+        let blamed = before
+            .violation(&after, &junior, &blame_report())
+            .context("expected violation when an unjournaled edit followed roomia's rewrite")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
+
+        // Staging the file in Git's index invalidates the exemption.
+        let before = Audit::capture(&junior)?;
+        atomic_write(&config, b"# roomia wrote\n")?;
+        git(dir.path(), &["add", "-f", "--", ".roomia/room.toml"])?;
+        let after = Audit::capture(&junior)?;
+        let blamed = before
+            .violation(&after, &junior, &blame_report())
+            .context("expected violation when the index changed")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
+
+        // Audit state inside the workspace is ignored rather than trusted.
+        let _in_workspace = state::test_state::StateHome::set(dir.path().join("state"));
+        let before = Audit::capture(&junior)?;
+        assert!(!dir.path().join("state").exists());
+        atomic_write(&config, b"# written with workspace state\n")?;
+        let after = Audit::capture(&junior)?;
+        let blamed = before
+            .violation(&after, &junior, &blame_report())
+            .context("expected violation when audit state sits inside the workspace")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
         Ok(())
     }
 

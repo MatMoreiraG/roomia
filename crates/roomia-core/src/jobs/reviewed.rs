@@ -149,7 +149,7 @@ impl NextStep {
                  from_saved = \"{id}\""
             ),
             Self::Effort => format!(
-                "raise the effort: call {agent} with a higher effort (and effort_reason), the same \
+                "raise the effort: call {agent} with a higher effort (and model_reason if it is marked ask), the same \
                  task, summary and notes, with from_saved = \"{id}\""
             ),
             Self::Later => format!(
@@ -641,10 +641,7 @@ impl Jobs {
         job.plan = None;
         job.seen_at = None;
         job.stages.record_ended(Utc::now());
-        job.end_conversation();
-        if let Some(chair) = job.chair.take() {
-            job.vacated_chairs.insert(chair, job.started);
-        }
+        job.vacate_chair();
         job.yielded_chair = None;
         self.save(job)?;
         self.note_vault_completion(job);

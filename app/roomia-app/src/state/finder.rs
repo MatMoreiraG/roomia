@@ -1,15 +1,12 @@
 //! The Memory tab's Finder: Ctrl+F over the whole vault. No GPUI types and no file reads; the
-//! caller hands in what it knows of each note.
+//! caller hands in each note.
 //!
-//! Matching is case and accent insensitive. A word of the query matches a field when the field
-//! contains it, when its letters appear in order in a short field (a subsequence), or, for a word
-//! of [`TYPO_MIN_CHARS`] or more characters, when a word of the field is one edit away (a missing,
-//! extra or wrong letter, or two letters swapped). A query of several words needs every word to
-//! match somewhere in the note, not always in the same field.
-//!
-//! Every hit lists the reasons it matched, strongest first (see [`Reason`]). Hits are ordered by
-//! one weighted score, see [`score`]: match strength first, then notes the person opened or wrote,
-//! then the most recent, with the number of mentions as a minor term. Equal scores go to the path.
+//! Matching is case and accent insensitive: a query word matches when a field contains it, when
+//! its letters appear in order in a short field, or, for [`TYPO_MIN_CHARS`] or more characters,
+//! when a field word is one edit away. A multi-word query needs every word somewhere in the
+//! note, not always in one field. Every hit lists `Reason`s strongest first; hits rank by one
+//! weighted [`score`]: strength, then notes opened or written, then recency, with mentions minor;
+//! ties go to the path.
 
 mod words {
     use roomia_i18n::t;
@@ -998,43 +995,39 @@ mod tests {
         let a = links(&["Idea", "idea", "Idea#Part"]);
         let b = links(&["idea|shown", " IDEA ", ""]);
         let c = links(&["Idea#x|y"]);
-        let notes = [linking("a", &a), linking("b", &b), linking("c", &c)];
-        assert_eq!(missing_concepts(&notes, 3), vec![mc("Idea", 3)]);
-        assert!(missing_concepts(&notes, 4).is_empty());
-    }
+        let normalised = [linking("a", &a), linking("b", &b), linking("c", &c)];
 
-    #[test]
-    fn explained_targets_are_not_missing() {
+        // Targets a title, an alias or a stem explains are not missing.
         let l = links(&["Graph View", "Maps", "stem-note", "Nothing"]);
         let aliases = ["maps"];
         let mut titled = note("stem-note", "graph view");
         titled.aliases = &aliases;
-        let notes = [linking("a", &l), linking("b", &l), linking("c", &l), titled];
-        assert_eq!(missing_concepts(&notes, 3), vec![mc("Nothing", 3)]);
-    }
+        let explained = [linking("a", &l), linking("b", &l), linking("c", &l), titled];
 
-    #[test]
-    fn a_self_link_does_not_count() {
+        // A self link does not count.
         let own = links(&["Me"]);
         let mut me = note("me", "Me");
         me.links = &own;
         let other = links(&["Ghost"]);
         let ghost = links(&["Ghost", "Me"]);
-        let notes = [me, linking("a", &other), linking("b", &ghost)];
-        assert!(missing_concepts(&notes, 1).iter().all(|c| c.term != "Me"));
-        assert_eq!(missing_concepts(&notes, 2), vec![mc("Ghost", 2)]);
-    }
+        let selfish = [me, linking("a", &other), linking("b", &ghost)];
+        assert!(missing_concepts(&selfish, 1).iter().all(|c| c.term != "Me"));
 
-    #[test]
-    fn missing_concepts_sort_by_count_then_term() {
-        let a = links(&["beta", "alpha", "gamma"]);
-        let b = links(&["beta", "alpha"]);
-        let c = links(&["beta"]);
-        let notes = [linking("a", &a), linking("b", &b), linking("c", &c)];
-        assert_eq!(
-            missing_concepts(&notes, 2),
-            vec![mc("beta", 3), mc("alpha", 2)]
-        );
+        // Sorted by count, then term.
+        let d = links(&["beta", "alpha", "gamma"]);
+        let e = links(&["beta", "alpha"]);
+        let f = links(&["beta"]);
+        let counted = [linking("a", &d), linking("b", &e), linking("c", &f)];
+
+        for (notes, min_notes, expected) in [
+            (&normalised[..], 3, vec![mc("Idea", 3)]),
+            (&normalised[..], 4, Vec::new()),
+            (&explained[..], 3, vec![mc("Nothing", 3)]),
+            (&selfish[..], 2, vec![mc("Ghost", 2)]),
+            (&counted[..], 2, vec![mc("beta", 3), mc("alpha", 2)]),
+        ] {
+            assert_eq!(missing_concepts(notes, min_notes), expected);
+        }
     }
 
     #[test]

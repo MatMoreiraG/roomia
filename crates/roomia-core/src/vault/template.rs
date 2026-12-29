@@ -48,34 +48,41 @@ roomia note ok NAME
 ```
 ";
 
-/// The folders the Start page points to, with what each holds.
-const START_FOLDERS: [(&str, &str); 6] = [
-    ("modules", "one note per crate and per source folder"),
-    ("files", "one note per source, config and doc file"),
-    ("commands", "every CLI command and MCP tool"),
-    (
-        "concepts",
-        "the ideas of the room, such as the chair and the merge queue",
-    ),
-    ("decisions", "what was decided and why"),
-    ("problems", "symptoms, causes and fixes"),
+/// The folders the Start page can point to, with what each holds, and whether every room fills
+/// it. The others describe code: only some projects get them.
+const START_FOLDERS: [(&str, &str, bool); 6] = [
+    ("modules", "one note per source folder", false),
+    ("files", "one note per source, config and doc file", false),
+    ("commands", "every command and tool", false),
+    ("concepts", "the ideas of the project", false),
+    ("decisions", "what was decided and why", true),
+    ("problems", "symptoms, causes and fixes", true),
 ];
 
-/// The entry page, written to `Start.md` at the vault root.
+/// The Start page's folder lines: the folders every room fills, and those `holds` a note.
+pub(crate) fn start_folders(holds: impl Fn(&str) -> bool) -> String {
+    START_FOLDERS
+        .iter()
+        .filter(|&&(folder, _, always)| always || holds(folder))
+        .map(|(folder, what, _)| format!("`{folder}/` has {what}."))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The entry page, written to `Start.md` at the vault root. A new vault has no notes about code;
+/// the scaffold adds their folders to the `folders` region when it writes them.
 pub fn start_page() -> String {
-    let mut text = String::from(
+    format!(
         "---\ntype: map\nsummary: Entry page of the vault.\nwriter: roomia\n---\n# Start\n\n\
          Read [[Guide]] first: it says how the vault is laid out and how to write in it. \
-         Then pick the way in that fits your question.\n\n",
-    );
-    for (folder, what) in START_FOLDERS {
-        text.push_str(&format!("`{folder}/` has {what}.\n\n"));
-    }
-    text.push_str(
-        "`sessions/` and `bulletin/` tell what each job and each day did. \
+         Then pick the way in that fits your question.\n\n\
+         {}\n{}\n{}\n\n\
+         `sessions/` and `bulletin/` tell what each job and each day did. \
          Your own notes go in `user/`.\n",
-    );
-    text
+        begin_marker("folders"),
+        start_folders(|_| false),
+        end_marker("folders"),
+    )
 }
 
 /// The template of `kind`; maps have none.
@@ -189,5 +196,16 @@ mod tests {
         assert!(GUIDE.contains("[[Start]]"));
         assert!(start_page().contains("[[Guide]]"));
         assert!(!GUIDE.contains("**"));
+    }
+
+    #[test]
+    fn the_start_page_names_only_folders_that_have_notes() {
+        let new = start_page();
+        for folder in ["modules", "files", "commands", "concepts"] {
+            assert!(!new.contains(&format!("`{folder}/`")), "{folder}");
+        }
+        assert!(new.contains("`decisions/`") && new.contains("`problems/`"));
+        let with_files = start_folders(|folder| folder == "files");
+        assert!(with_files.contains("`files/`") && !with_files.contains("`modules/`"));
     }
 }

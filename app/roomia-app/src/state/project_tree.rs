@@ -1,14 +1,11 @@
-//! Pure file tree for the Project tab: a sorted path index built from git output (or a plain walk),
-//! folder listings in GitHub order, change marks and the ignored list. Nothing here spawns a
-//! process; callers run `git` off the UI thread and pass the bytes in.
-//!
-//! Inputs:
-//! - `git -c core.quotePath=false ls-files -z --cached --others --exclude-standard`
-//! - `git status --porcelain=v2 -z`
-//! - `git ls-files -z --others --ignored --exclude-standard --directory`
+//! Pure file tree for the Project tab: a sorted path index built from git output (or a plain
+//! walk), folder listings in GitHub order, change marks and the ignored list. Nothing spawns a
+//! process; callers run `git` off the UI thread and pass bytes in.
+//! Inputs: `git -c core.quotePath=false ls-files -z --cached --others --exclude-standard`,
+//! `git status --porcelain=v2 -z`, and
+//! `git ls-files -z --others --ignored --exclude-standard --directory`.
 
 // No caller until the Project tab view (P9a) lands.
-#![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -48,6 +45,7 @@ pub struct Child {
 
 /// One entry of the ignored list; an ignored directory is a single entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct IgnoredEntry {
     /// Without the trailing `/`.
     pub path: String,
@@ -79,6 +77,7 @@ pub fn parse_ls_files(bytes: &[u8]) -> Vec<String> {
 }
 
 /// Ignored entries from `ls-files -z --others --ignored --exclude-standard --directory`.
+#[cfg(test)]
 pub fn parse_ignored(bytes: &[u8]) -> Vec<IgnoredEntry> {
     let mut out: Vec<IgnoredEntry> = split_nul(bytes)
         .map(|p| match p.strip_suffix('/') {
@@ -188,6 +187,7 @@ impl PathIndex {
     }
 
     /// From `ls-files -z` bytes.
+    #[cfg(test)]
     pub fn from_ls_files(bytes: &[u8], cap: usize) -> Self {
         Self::new(parse_ls_files(bytes), cap)
     }
@@ -211,10 +211,7 @@ impl PathIndex {
         self.paths.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
-    }
-
+    #[cfg(test)]
     pub fn contains(&self, path: &str) -> bool {
         self.paths
             .binary_search_by(|p| p.as_str().cmp(path))

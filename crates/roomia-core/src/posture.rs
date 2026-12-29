@@ -1,12 +1,10 @@
-//! The leader's posture: what the room's setup says about how the leader should work right now,
-//! and the short briefing that tells it. The setup is every installed account, whether it is free,
-//! its windows (5 h, weekly, monthly) with usage, thresholds and reset, and above all the leader's own
-//! account. Every rule lives in [`assess`]; `posture` in `~/.config/roomia/settings.json`
-//! and `room.toml` tune the thresholds, force a mode or replace an advice text. The room wins
-//! per field.
+//! The leader's posture: what the room's setup says about how the leader should work now, and the short briefing
+//! that tells it. The setup is every installed account, whether it is free, its windows (5 h, weekly, monthly)
+//! with usage, thresholds and reset, and above all the leader's own account. Rules live in [`assess`]; `posture`
+//! in `~/.config/roomia/settings.json` and `room.toml` tune thresholds, force a mode or replace an advice text
+//! (the room wins per field).
 //!
-//! The per-action cost estimate (`action_cost`) takes the same [`Setup`]. [`assess`] and
-//! [`briefing`] are pure, so they can run at any time.
+//! The per-action cost estimate (`action_cost`) takes the same [`Setup`]. [`assess`] and [`briefing`] are pure.
 
 use std::{
     fmt::Write,
@@ -870,26 +868,17 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_under_a_day_away_is_a_bare_time() {
-        assert_eq!(
-            reset_text(TimeDelta::hours(20) - TimeDelta::minutes(1)),
-            "04:59"
-        );
-        assert_eq!(reset_text(TimeDelta::hours(3)), "12:00");
-    }
-
-    #[test]
-    fn a_reset_days_away_carries_a_weekday() {
-        // 2026-12-05 12:00 UTC is a Saturday, 09:00 at UTC-3.
-        assert_eq!(reset_text(TimeDelta::days(3)), "Sat 09:00");
-    }
-
-    #[test]
-    fn a_monthly_reset_carries_a_date_never_a_bare_time() {
-        // 2026-12-23 12:00 UTC, 21 days out.
-        let text = reset_text(TimeDelta::days(21));
-        assert_eq!(text, "Dec 23");
-        assert!(!text.contains(':'));
+    fn a_reset_time_is_a_bare_time_a_weekday_or_a_date_by_distance() {
+        for (after, expected) in [
+            (TimeDelta::hours(20) - TimeDelta::minutes(1), "04:59"),
+            (TimeDelta::hours(3), "12:00"),
+            // 2026-12-05 12:00 UTC is a Saturday, 09:00 at UTC-3.
+            (TimeDelta::days(3), "Sat 09:00"),
+            // A monthly reset, 2026-12-23 12:00 UTC, carries a date and never a bare time.
+            (TimeDelta::days(21), "Dec 23"),
+        ] {
+            assert_eq!(reset_text(after), expected);
+        }
         // The Copilot month: Jan 1 00:00 UTC is 21:00 on Dec 31 at UTC-3, and it must say so.
         let zone = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
         let first: DateTime<Utc> = "2027-01-01T00:00:00Z".parse().unwrap();
@@ -1062,18 +1051,6 @@ mod tests {
     }
 
     #[test]
-    fn the_briefing_says_a_share_binds_unattended_calls_only() {
-        let setup = setup(vec![leader(20.0, 40.0, TimeDelta::days(3))]);
-        let rules = Rules::default();
-        let text = briefing(&setup, &assess(&setup, &rules, now()), &rules, now());
-        assert!(
-            text.contains("quota share limits unattended calls")
-                && text.contains("not watched interactive work"),
-            "{text}"
-        );
-    }
-
-    #[test]
     fn free_and_expiring_agents_come_first_and_full_ones_are_avoided() {
         let mut opencode = account("opencode", vec![], false);
         opencode.free = true;
@@ -1217,7 +1194,8 @@ mod tests {
         let posture = assess(&setup, &Rules::default(), now());
         let text = briefing(&setup, &posture, &Rules::default(), now());
         assert!(
-            text.contains("quota share limits unattended calls"),
+            text.contains("quota share limits unattended calls")
+                && text.contains("not watched interactive work"),
             "{text}"
         );
         assert!(text.contains("free allowance limit"), "{text}");

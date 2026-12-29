@@ -1,16 +1,12 @@
 //! roomia-app: one window with the rooms sidebar and the selected room's view.
-//!
-//! Reads go through roomia-core in process, on background threads, in read-only mode. The app
-//! writes settings and room files, and only through roomia-core functions that check the new
-//! content before writing and refuse to overwrite an edit made on disk since the read:
-//! `roomia_core::settings` for settings.json and the theme file, `roomia_core::quota::BudgetsFile`
-//! for budgets.toml, and `roomia_core::profile` for a room's room.toml and routing.toml and a new
-//! profile. Room settings changes are
-//! logged in the room's `profile-changes.jsonl` as `user (app)`. It never writes the registry or
-//! job files. Its own state is one file, the room remembered for `startup.room = "last"`. The
-//! processes it starts are itself (the window runs in a child that a waiting parent watches, see
-//! `crash::supervise`), a room's leader, `roomia --room ROOM lead ACCOUNT` in a terminal, when
-//! the user clicks Start, and the roomia commands behind Refresh and Cancel.
+//! Reads go through roomia-core in process, on background threads, in read-only mode. Writes
+//! (settings, theme, budgets.toml, room.toml, routing.toml, a new profile) go only through core
+//! functions that check new content and refuse to overwrite an edit made on disk since the read;
+//! room setting changes are logged as `user (app)`. It never writes the registry or job files.
+//! Its own state is one file, the room remembered for `startup.room = "last"`. Processes it
+//! starts are itself (the window child watched by a waiting parent, `crash::supervise`), a
+//! room's leader, `roomia --room ROOM lead ACCOUNT` on Start, and the roomia commands behind
+//! Refresh, Cancel and the model test.
 
 mod crash;
 mod memory_log;
@@ -344,26 +340,17 @@ fn main() -> ExitCode {
 
 /// Picks the graphics card before GPUI starts.
 ///
-/// GPUI's wgpu renderer has no option for this. On Linux it lists every Vulkan and GL adapter,
-/// sorts them by `ZED_DEVICE_ID`, then the compositor's card, then discrete before integrated,
-/// and uses the first that can draw to the window. Listing alone loads each driver, and loading
-/// the NVIDIA driver wakes a discrete card that is runtime suspended. So for `integrated` the
-/// app sets, for its own process only and only where the user has not set them:
-///
-/// - `ZED_DEVICE_ID`, the integrated card's PCI device id, so it sorts first;
-/// - `VK_DRIVER_FILES` (and the older `VK_ICD_FILENAMES`), the Vulkan driver manifests for
-///   that card's vendor, so the Vulkan loader never opens another vendor's driver;
-/// - `__EGL_VENDOR_LIBRARY_FILENAMES`, the EGL vendor manifests without NVIDIA's, for the GL
-///   fallback.
-///
-/// `discrete` sets only `ZED_DEVICE_ID`, then probes the card: a child process runs
-/// `roomia-app --gpu-probe` (one hidden window, three second limit). If the child fails, times
-/// out or reports no GPU, the app prints one line, undoes the variables it set and goes on with
-/// `integrated`; the `GPU=` line then says `probe failed`. At startup, `auto` uses `integrated` on battery
-/// and selects a discrete card on mains when one is available. In other cases the renderer
-/// chooses the card. The variables the app sets are recorded in `ROOMIA_GPU_SET` so a child
-/// instance started from an integrated terminal clears inherited app choices while keeping any
-/// the user set or changed.
+/// GPUI's wgpu renderer sorts adapters by `ZED_DEVICE_ID`, compositor card, then discrete before
+/// integrated; listing loads each driver, and NVIDIA's wakes a suspended discrete card. For
+/// `integrated`, only where the user has not set them, the app sets `ZED_DEVICE_ID` (integrated
+/// card's PCI device id), `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` (that vendor's Vulkan
+/// manifests), and `__EGL_VENDOR_LIBRARY_FILENAMES` (EGL manifests without NVIDIA's).
+/// `discrete` sets only `ZED_DEVICE_ID` then probes via a child `roomia-app --gpu-probe` (one
+/// hidden window, three second limit); failure, timeout or no GPU prints one line, undoes the
+/// variables, falls back to `integrated` and `GPU=` says `probe failed`. Startup `auto` uses
+/// `integrated` on battery and a discrete card on mains when available; otherwise the renderer
+/// chooses. `ROOMIA_GPU_SET` records the variables set so a child from an integrated terminal
+/// clears inherited app choices but keeps any the user set.
 mod gpu {
     use std::{
         env, fs,
@@ -1221,27 +1208,23 @@ mod gpu {
 
         #[test]
         fn variable_whose_value_differs_from_marker_is_kept() {
-            let mut vars = FakeVars::default();
-            run(Preference::Integrated, Power::Mains, &mut vars, &works);
-            vars.set("ZED_DEVICE_ID", "beef");
+            // With a marker from an earlier run, and with no marker at all.
+            for (earlier_run, preference) in [
+                (true, Preference::Discrete),
+                (false, Preference::Integrated),
+            ] {
+                let mut vars = FakeVars::default();
+                if earlier_run {
+                    run(Preference::Integrated, Power::Mains, &mut vars, &works);
+                }
+                vars.set("ZED_DEVICE_ID", "beef");
 
-            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &works);
-            assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
-            assert!(choice.set.is_empty());
-            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
-            assert!(!vars.is_set(MARKER));
-        }
-
-        #[test]
-        fn variables_with_no_marker_are_kept() {
-            let mut vars = FakeVars::default();
-            vars.set("ZED_DEVICE_ID", "beef");
-
-            let (choice, _) = run(Preference::Integrated, Power::Mains, &mut vars, &works);
-            assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
-            assert!(choice.set.is_empty());
-            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
-            assert!(!vars.is_set(MARKER));
+                let (choice, _) = run(preference, Power::Mains, &mut vars, &works);
+                assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
+                assert!(choice.set.is_empty());
+                assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
+                assert!(!vars.is_set(MARKER));
+            }
         }
 
         #[test]

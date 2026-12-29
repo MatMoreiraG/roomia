@@ -1,0 +1,1148 @@
+use super::*;
+
+/// What the view should do about a pending graph rebuild (see `MemoryTab::next_graph_step`).
+pub enum GraphStep {
+    Idle,
+    /// Ask again after this long.
+    Wait(Duration),
+    /// Run the job on a background thread, then `apply_graph` its result.
+    Start(GraphJob),
+}
+
+/// What a rebuild swapped out. Dropping it frees the old notes and graph; do it off the UI thread.
+#[derive(Debug)]
+pub struct Retired {
+    _snapshot: Option<Arc<Result<Snapshot, String>>>,
+    _graph: PreparedGraph,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryView {
+    #[default]
+    Notes,
+    Bulletin,
+    Graph,
+    /// The wiki parts screen.
+    Wiki,
+}
+
+/// What the sidebar's "Room vault" card previews. The arrow on the card steps through these.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VaultPreview {
+    #[default]
+    Graph,
+    LastNote,
+}
+
+impl VaultPreview {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Graph => Self::LastNote,
+            Self::LastNote => Self::Graph,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Graph => words::view_graph(),
+            Self::LastNote => words::view_last_note(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavTarget {
+    Note(String),
+    Bulletin,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Editor {
+    pub path: String,
+    pub text: String,
+    pub is_new: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultResultKind {
+    Rebuild,
+    Refresh,
+    Review,
+}
+
+#[derive(Debug)]
+pub struct VaultResult {
+    pub kind: VaultResultKind,
+    pub text: String,
+    pub failed: bool,
+}
+
+#[derive(Debug)]
+pub struct MemoryTab {
+    room: Option<PathBuf>,
+    /// The snapshot the lists and graph show, replaced with its graph (see
+    /// [`MemoryTab::apply_graph`]) so a node always maps to its note.
+    snapshot: Option<Arc<Result<Snapshot, String>>>,
+    /// The latest read, waiting for its graph to be built.
+    pending: Option<Arc<Result<Snapshot, String>>>,
+    /// A pending read replaced before use; freed by the next job.
+    displaced: Vec<Arc<Result<Snapshot, String>>>,
+    /// Counts applied snapshots (and room changes); keys the caches in `derived`.
+    generation: u64,
+    /// Counts changes to `open_folders`; keys the flattened tree.
+    folders_rev: u64,
+    /// Per-snapshot caches of what the views used to recompute every render.
+    derived: RefCell<Derived>,
+    /// Starts graph rebuilds, ten a second at most.
+    pub(super) gate: RebuildGate,
+    /// Counts rooms shown, so a rebuild for a left room is dropped.
+    epoch: u64,
+    selected: Option<String>,
+    pub search: String,
+    /// Finder box text, arrow row and recent notes. Not persisted.
+    pub finder_query: String,
+    pub finder_row: usize,
+    pub recents: Recents,
+    pub view: MemoryView,
+    /// Read sessions, bulletin and logs by default; `views::mod` passes this to `memory_read`.
+    pub show_logs: bool,
+    /// Graph visibility filter ("heat without node": drawing/interaction only, not physics).
+    pub graph_filter: GraphFilter,
+    /// Where `graph_filter` is saved when changed (`None` in tests so user config is untouched).
+    graph_filter_path: Option<PathBuf>,
+    pub bulletin_filter: BulletinFilter,
+    /// Whether the Bulletin "about" filter input owns the shared search focus handle.
+    pub about_focused: bool,
+    history: Vec<NavTarget>,
+    graph_indices: Vec<usize>,
+    pub editor: Option<Editor>,
+    pub saving: bool,
+    /// Vault folder for "Open folder as vault" help, after the Obsidian button found the vault
+    /// unknown or its config unreadable. Not persisted.
+    pub obsidian_help: Option<PathBuf>,
+    /// "Rebuild day and agent pages" run and last result. Not persisted.
+    pub page_rebuild: PageRebuild,
+    /// "Refresh notes with AI" card, run and last result. Not persisted.
+    pub note_refresh: NoteRefresh,
+    /// That card's writer and model, read with its plan.
+    pub garden_pick: GardenPick,
+    /// "Review pending notes" card, run and last result. Not persisted.
+    pub note_review: NoteReview,
+    /// The review card opened from the rebuild button shows the stale section first.
+    pub rebuild_choice: bool,
+    /// Latest result for this room, in completion order.
+    pub vault_result: Option<VaultResult>,
+    /// Wiki parts screen's read and picks. Not persisted.
+    pub wiki: WikiParts,
+    pub error: Option<String>,
+    pub graph: GraphState,
+    /// Sidebar card mode; app preference kept across room changes.
+    pub preview: VaultPreview,
+    /// Paths of folders open in the note list. Kept across vault refreshes.
+    open_folders: HashSet<String>,
+    /// The selection whose parents were last opened (see `reveal_selected`).
+    revealed: Option<String>,
+    /// Bodies read for the note view (plan H13); the snapshot keeps none.
+    bodies: RefCell<BodyCache>,
+    /// Body hits of the current search, streamed in by the view's search job.
+    body_search: BodySearch,
+    /// When this room's last staleness pass started (see [`MemoryTab::take_staleness_due`]).
+    staleness_at: Option<Instant>,
+    /// What the selected file note's file affects (see [`MemoryTab::request_affects`]).
+    affects: RefCell<AffectsSlot>,
+}
+
+/// The last file note asked about and its answer.
+#[derive(Debug, Default)]
+struct AffectsSlot {
+    path: String,
+    /// The `generation` and the time of the last request.
+    generation: u64,
+    asked: Option<Instant>,
+    loading: bool,
+    answer: Option<Result<Option<Arc<Affects>>, String>>,
+}
+
+/// An answer the note view needs, for the view to read off the UI thread with
+/// `memory_read::affects` and hand back to [`MemoryTab::finish_affects`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffectsRequest {
+    pub room: PathBuf,
+    pub path: String,
+    epoch: u64,
+}
+
+/// What the note view shows about what a file note's file affects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AffectsView {
+    /// Being read (or not asked yet).
+    Reading,
+    Ready(Arc<Affects>),
+    /// The note names no file.
+    Nothing,
+    Failed(String),
+}
+
+/// A body the note view needs, for the view to read off the UI thread with
+/// [`note_body::load`] and hand back to [`MemoryTab::finish_body`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyRequest {
+    pub root: PathBuf,
+    pub path: String,
+    epoch: u64,
+}
+
+/// Rows the Finder lists at most.
+pub const FINDER_ROWS: usize = 12;
+
+/// How often the full read that computes staleness runs while a room stays open. The refresh
+/// between two passes reads only the notes the stat walk or `git diff` names; a new note shows
+/// `Unknown` until the next pass. TODO(H13): no hardware knob sets this yet.
+pub const STALENESS_EVERY: Duration = Duration::from_secs(60);
+
+/// What the note view shows for the selected note's body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BodyView {
+    /// Read and current: the note with its frontmatter from disk.
+    Loaded(Arc<LoadedBody>),
+    /// Being read (or not asked yet).
+    Reading,
+    Failed(String),
+}
+
+impl Default for MemoryTab {
+    fn default() -> Self {
+        Self {
+            room: None,
+            snapshot: None,
+            pending: None,
+            displaced: Vec::new(),
+            generation: 0,
+            folders_rev: 0,
+            derived: RefCell::default(),
+            gate: RebuildGate::default(),
+            epoch: 0,
+            selected: None,
+            search: String::new(),
+            finder_query: String::new(),
+            finder_row: 0,
+            recents: Recents::default(),
+            view: MemoryView::Notes,
+            show_logs: true,
+            graph_filter: GraphFilter::default(),
+            graph_filter_path: None,
+            bulletin_filter: BulletinFilter::default(),
+            about_focused: false,
+            history: Vec::new(),
+            graph_indices: Vec::new(),
+            editor: None,
+            saving: false,
+            obsidian_help: None,
+            page_rebuild: PageRebuild::Idle,
+            note_refresh: NoteRefresh::Idle,
+            garden_pick: GardenPick::default(),
+            note_review: NoteReview::Idle,
+            rebuild_choice: false,
+            vault_result: None,
+            wiki: WikiParts::default(),
+            error: None,
+            graph: GraphState::default(),
+            preview: VaultPreview::default(),
+            open_folders: HashSet::new(),
+            revealed: None,
+            bodies: RefCell::default(),
+            body_search: BodySearch::default(),
+            staleness_at: None,
+            affects: RefCell::default(),
+        }
+    }
+}
+
+impl MemoryTab {
+    pub fn record_vault_result(&mut self, kind: VaultResultKind) {
+        let message = match kind {
+            VaultResultKind::Rebuild => self.page_rebuild.message(),
+            VaultResultKind::Refresh => self.note_refresh.message(),
+            VaultResultKind::Review => self.note_review.message(),
+        };
+        if let Some((text, failed)) = message {
+            self.vault_result = Some(VaultResult { kind, text, failed });
+        }
+    }
+
+    /// Creates a `MemoryTab` backed by the user's persisted `graph-filters.toml`.
+    pub fn with_persisted_filter() -> Self {
+        let path = GraphFilter::default_path();
+        let graph_filter = path.as_deref().map(GraphFilter::load).unwrap_or_default();
+        Self {
+            graph_filter,
+            graph_filter_path: path,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_filter_path(path: PathBuf) -> Self {
+        let graph_filter = GraphFilter::load(&path);
+        Self {
+            graph_filter,
+            graph_filter_path: Some(path),
+            ..Self::default()
+        }
+    }
+
+    /// The arrow on the sidebar card: the next mode.
+    pub fn cycle_preview(&mut self) {
+        self.preview = self.preview.next();
+    }
+
+    /// Called every frame the sidebar card may be drawing the graph. The card never drives the
+    /// physics: it draws the current state (taking the latest positions with `poll`, which
+    /// wakes nothing). When there is no state because the physics never ran, it returns a job
+    /// that computes the card's picture once.
+    pub fn sync_preview(&mut self, on_screen: bool) -> Option<PreviewJob> {
+        if !on_screen || self.preview != VaultPreview::Graph {
+            return None;
+        }
+        self.graph.poll();
+        self.graph.preview_job()
+    }
+
+    pub fn show_room(&mut self, room: &Path) {
+        if self.room.as_deref() == Some(room) {
+            return;
+        }
+        self.room = Some(room.to_owned());
+        self.epoch += 1;
+        self.snapshot = None;
+        self.generation += 1;
+        self.pending = None;
+        self.displaced.clear();
+        self.gate = RebuildGate::default();
+        self.selected = None;
+        self.search.clear();
+        self.view = MemoryView::Notes;
+        self.show_logs = true;
+        self.graph_filter.temp_revealed = None;
+        self.bulletin_filter.clear();
+        self.about_focused = false;
+        self.history.clear();
+        self.graph_indices.clear();
+        self.editor = None;
+        self.saving = false;
+        self.page_rebuild.clear();
+        self.note_refresh.clear();
+        self.note_review.clear();
+        self.vault_result = None;
+        self.wiki.clear();
+        self.error = None;
+        self.graph = GraphState::default();
+        self.bodies.get_mut().clear();
+        self.body_search.clear();
+        self.staleness_at = None;
+        *self.affects.get_mut() = AffectsSlot::default();
+    }
+
+    /// A read of what the file of the file note at `path` affects, for the view to start: `None`
+    /// while one is running or the last answer still holds. An answer holds until the notes
+    /// change or [`STALENESS_EVERY`] passes, so edits made outside the app show.
+    pub fn request_affects(&self, path: &str, now: Instant) -> Option<AffectsRequest> {
+        let room = self.room.clone()?;
+        let mut slot = self.affects.borrow_mut();
+        if slot.path != path {
+            *slot = AffectsSlot {
+                path: path.to_owned(),
+                ..AffectsSlot::default()
+            };
+        } else if slot.loading
+            || (slot.generation == self.generation
+                && slot
+                    .asked
+                    .is_some_and(|at| now.saturating_duration_since(at) < STALENESS_EVERY))
+        {
+            return None;
+        }
+        slot.generation = self.generation;
+        slot.asked = Some(now);
+        slot.loading = true;
+        Some(AffectsRequest {
+            room,
+            path: path.to_owned(),
+            epoch: self.epoch,
+        })
+    }
+
+    /// Keeps a finished read. One for a room or a note that has been left is dropped.
+    pub fn finish_affects(
+        &mut self,
+        request: &AffectsRequest,
+        result: Result<Option<Affects>, String>,
+    ) {
+        let slot = self.affects.get_mut();
+        if request.epoch != self.epoch || slot.path != request.path {
+            return;
+        }
+        slot.loading = false;
+        slot.answer = Some(result.map(|found| found.map(Arc::new)));
+    }
+
+    /// The answer for `path`. The last one stays while a newer one is read.
+    pub fn affects_view(&self, path: &str) -> AffectsView {
+        let slot = self.affects.borrow();
+        match slot.answer.as_ref().filter(|_| slot.path == path) {
+            Some(Ok(Some(found))) => AffectsView::Ready(Arc::clone(found)),
+            Some(Ok(None)) => AffectsView::Nothing,
+            Some(Err(error)) => AffectsView::Failed(error.clone()),
+            None => AffectsView::Reading,
+        }
+    }
+
+    /// Whether the refresh about to start should also run the staleness pass: the room's first
+    /// refresh, then every [`STALENESS_EVERY`]. Marks it started, so overlapping refreshes run
+    /// one pass.
+    pub fn take_staleness_due(&mut self, now: Instant) -> bool {
+        let due = self
+            .staleness_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= STALENESS_EVERY);
+        if due {
+            self.staleness_at = Some(now);
+        }
+        due
+    }
+
+    /// Bodies the cache may hold: the hardware level's `memory.body_cache`.
+    fn body_capacity(&self) -> usize {
+        self.graph
+            .knobs()
+            .map_or(note_body::DEFAULT_CAPACITY, |knobs| knobs.memory_body_cache)
+    }
+
+    /// The body of `path` for the note view, marking it as just used.
+    pub fn body(&self, path: &str) -> BodyView {
+        match self.bodies.borrow_mut().get(path) {
+            Some(Ok(body)) => BodyView::Loaded(body),
+            Some(Err(error)) => BodyView::Failed(error),
+            None => BodyView::Reading,
+        }
+    }
+
+    /// A read the view should start for `path`: `None` when it is cached, already being read,
+    /// not a note of the snapshot, or there is no vault.
+    pub fn request_body(&self, path: &str) -> Option<BodyRequest> {
+        let root = self.vault_root()?.to_owned();
+        if !self.notes().iter().any(|note| note.path == path) {
+            return None;
+        }
+        self.bodies
+            .borrow_mut()
+            .begin_load(path)
+            .then(|| BodyRequest {
+                root,
+                path: path.to_owned(),
+                epoch: self.epoch,
+            })
+    }
+
+    /// Keeps a finished read. One for a room that has been left is dropped.
+    pub fn finish_body(&mut self, request: &BodyRequest, result: Result<LoadedBody, String>) {
+        if request.epoch != self.epoch {
+            return;
+        }
+        let capacity = self.body_capacity();
+        self.bodies
+            .get_mut()
+            .insert(&request.path, result.map(Arc::new), capacity);
+    }
+
+    /// Bodies held now, and their bytes (tests, reports and the memory log).
+    pub fn body_cache_stats(&self) -> (usize, usize) {
+        let bodies = self.bodies.borrow();
+        (bodies.held(), bodies.resident_bytes())
+    }
+
+    /// Drops the bodies the new snapshot no longer vouches for: gone, edited (another content
+    /// hash), unknown hash, or a failed read (tried again on the next view).
+    fn check_bodies(&mut self) {
+        let snapshot = match self.snapshot.as_deref() {
+            Some(Ok(snapshot)) => snapshot,
+            _ => {
+                self.bodies.get_mut().clear();
+                return;
+            }
+        };
+        self.bodies.get_mut().retain(|path, body| {
+            body.as_ref()
+                .is_ok_and(|body| snapshot.hash_of(path) == Some(body.hash))
+        });
+    }
+
+    /// The current search's key, `None` without a search.
+    fn search_key(&self) -> Option<SearchKey> {
+        let query = note_body::query_key(&self.search);
+        (!query.is_empty()).then_some(SearchKey {
+            generation: self.generation,
+            query,
+        })
+    }
+
+    /// The body search the view should run now: once per search text and snapshot, over the
+    /// notes the stub match left out. The stub matches show at once; the body hits stream in
+    /// through [`MemoryTab::add_body_hits`] while the user keeps typing.
+    pub fn search_job(&mut self) -> Option<SearchJob> {
+        let Some(key) = self.search_key() else {
+            self.body_search.clear();
+            return None;
+        };
+        self.body_search.follow(&key);
+        let root = self.vault_root()?.to_owned();
+        if !self.body_search.start() {
+            return None;
+        }
+        let meta = self.meta_cached();
+        let mut meta = meta.iter().copied().peekable();
+        let candidates: Vec<(usize, String)> = self
+            .notes()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| meta.next_if_eq(index).is_none())
+            .map(|(index, note)| (index, note.path.clone()))
+            .collect();
+        Some(SearchJob::new(key, root, candidates))
+    }
+
+    /// Takes one chunk's hits. Returns `(alive, changed)`; a job whose search is no longer the
+    /// current one gets `alive == false` and stops.
+    pub fn add_body_hits(&mut self, key: &SearchKey, hits: Vec<usize>) -> (bool, bool) {
+        // The text may have changed since the last render, before anything followed it.
+        if self.search_key().as_ref() != Some(key) {
+            return (false, false);
+        }
+        self.body_search.add(key, hits)
+    }
+
+    /// The job for `key` read every candidate. Returns whether that is news.
+    pub fn finish_body_search(&mut self, key: &SearchKey) -> bool {
+        self.body_search.finish(key)
+    }
+
+    /// Whether note bodies are still being searched for the current search text.
+    pub fn searching_bodies(&self) -> bool {
+        self.search_key()
+            .is_some_and(|key| self.body_search.running(&key))
+    }
+
+    /// Takes a read of the vault. O(1): the notes are not compared, copied or turned into a
+    /// graph here. The caller has already checked, off the UI thread, that they differ from
+    /// [`latest_snapshot`](Self::latest_snapshot); the graph is built by a [`GraphJob`] (see
+    /// [`next_graph_step`](Self::next_graph_step)) and the notes appear with it. Returns whether
+    /// a rebuild was asked for (false for another room's read).
+    pub fn set_snapshot(&mut self, room: &Path, snapshot: Result<Snapshot, String>) -> bool {
+        if self.room.as_deref() != Some(room) {
+            return false;
+        }
+        if let Some(old) = self.pending.replace(Arc::new(snapshot)) {
+            self.displaced.push(old);
+        }
+        self.gate.request();
+        true
+    }
+
+    /// The newest read, applied or not: what a new read is compared with.
+    pub fn latest_snapshot(&self) -> Option<Arc<Result<Snapshot, String>>> {
+        self.pending.clone().or_else(|| self.snapshot.clone())
+    }
+
+    /// Whether a refresh has landed for this room: the early paint from the disk index alone
+    /// does not count.
+    pub fn has_full_read(&self) -> bool {
+        self.latest_snapshot().is_some_and(|latest| match &*latest {
+            Ok(snapshot) => !snapshot.early,
+            Err(_) => true,
+        })
+    }
+
+    pub fn set_view(&mut self, view: MemoryView) {
+        self.view = view;
+        if view != MemoryView::Graph {
+            self.graph.hide();
+        }
+        if view != MemoryView::Bulletin {
+            self.about_focused = false;
+        }
+    }
+
+    /// Recomputes `graph.visible_mask` from `graph_filter` without rebuilding physics.
+    pub fn recompute_visible_mask(&mut self) {
+        let lands = &self.graph.lands;
+        let mask = (self.graph_filter).visible_mask(self.notes(), lands, Utc::now());
+        self.graph.set_visible_mask(mask);
+    }
+
+    fn apply_filter_change(&mut self) {
+        self.graph_filter.temp_revealed = None;
+        self.recompute_visible_mask();
+        if let Some(path) = &self.graph_filter_path
+            && let Err(error) = self.graph_filter.save(path)
+        {
+            eprintln!("graph filter: could not save {}: {error:#}", path.display());
+        }
+    }
+
+    pub fn set_session_age(&mut self, age: SessionAge) {
+        if self.graph_filter.sessions != age {
+            self.graph_filter.sessions = age;
+            self.apply_filter_change();
+        }
+    }
+
+    pub fn toggle_bulletin(&mut self) {
+        self.graph_filter.bulletin = !self.graph_filter.bulletin;
+        self.apply_filter_change();
+    }
+
+    pub fn toggle_graph_folder(&mut self, folder: &str) {
+        self.graph_filter.toggle_land(folder, &self.graph.lands);
+        self.apply_filter_change();
+    }
+
+    pub fn toggle_writer(&mut self, writer: &str) {
+        if !self.graph_filter.writers.remove(writer) {
+            self.graph_filter.writers.insert(writer.to_owned());
+        }
+        self.apply_filter_change();
+    }
+
+    pub fn clear_writers(&mut self) {
+        if !self.graph_filter.writers.is_empty() {
+            self.graph_filter.writers.clear();
+            self.apply_filter_change();
+        }
+    }
+
+    pub fn toggle_inactive_status(&mut self) {
+        self.graph_filter.hide_inactive_status = !self.graph_filter.hide_inactive_status;
+        self.apply_filter_change();
+    }
+
+    pub fn set_temp_revealed(&mut self, path: Option<String>) {
+        if self.graph_filter.temp_revealed != path {
+            self.graph_filter.temp_revealed = path;
+            self.recompute_visible_mask();
+        }
+    }
+
+    /// Sorted distinct non-empty `writer` frontmatter values across the vault.
+    /// Cached per snapshot generation.
+    pub fn graph_writers(&self) -> Arc<Vec<String>> {
+        self.derived.borrow_mut().writers.get(&self.generation, || {
+            Arc::new(
+                self.notes()
+                    .iter()
+                    .filter_map(|note| note.note.field("writer"))
+                    .map(str::trim)
+                    .filter(|writer| !writer.is_empty())
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            )
+        })
+    }
+
+    fn update_temp_revealed_for(&mut self, path: &str) {
+        let now = Utc::now();
+        let prev = self.graph_filter.temp_revealed.take();
+        let hidden = self
+            .notes()
+            .iter()
+            .position(|note| note.path == path)
+            .is_some_and(|index| {
+                let land = self.graph.lands.key_of(index);
+                let land = land.unwrap_or_else(|| note_folder(path));
+                !(self.graph_filter).is_visible_in(&self.notes()[index], land, now)
+            });
+        self.graph_filter.temp_revealed = prev;
+        self.set_temp_revealed(hidden.then(|| path.to_owned()));
+    }
+
+    /// What to do about a pending graph rebuild: start a job now, wait (once) and ask again,
+    /// or nothing. Rebuilds start at most ten a second, one at a time.
+    pub fn next_graph_step(&mut self, now: Instant) -> GraphStep {
+        match self.gate.poll(now) {
+            Gate::Idle => GraphStep::Idle,
+            Gate::Wait(after) => GraphStep::Wait(after),
+            Gate::Start => {
+                let snapshot = self
+                    .pending
+                    .clone()
+                    .or_else(|| self.snapshot.clone())
+                    .unwrap_or_else(|| Arc::new(Ok(self.empty_snapshot())));
+                GraphStep::Start(GraphJob::new(
+                    self.epoch,
+                    snapshot,
+                    self.selected.clone(),
+                    self.graph_filter.clone(),
+                    std::mem::take(&mut self.displaced),
+                ))
+            }
+        }
+    }
+
+    fn empty_snapshot(&self) -> Snapshot {
+        Snapshot::new(PathBuf::new(), Vec::new(), false, Vec::new(), 0)
+    }
+
+    /// The timer a [`GraphStep::Wait`] asked for ran out.
+    pub fn graph_timer_fired(&mut self) {
+        self.gate.timer_fired();
+    }
+
+    /// Swaps in a finished rebuild and its prepared visibility mask. If the filter changed
+    /// during the job, refreshes the mask against the new snapshot. Returns what was swapped
+    /// out for the caller to free on another thread, or `None` for a room no longer shown.
+    pub fn apply_graph(&mut self, built: BuiltGraph) -> Option<Retired> {
+        if built.epoch != self.epoch {
+            return None;
+        }
+        self.gate.finished();
+        let BuiltGraph {
+            snapshot,
+            mut graph,
+            filter,
+            visible_mask,
+            selected_at_start,
+            keep_selected,
+            fallback,
+            ..
+        } = built;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, &snapshot))
+        {
+            self.pending = None;
+        }
+        if self.selected == selected_at_start {
+            if !keep_selected {
+                self.selected = fallback;
+            }
+        } else if self
+            .selected
+            .as_ref()
+            .is_some_and(|path| !graph.by_path.contains_key(path))
+        {
+            // The user picked a note while this was being built: check the new graph's index.
+            self.selected = fallback;
+        }
+        self.graph_indices = std::mem::take(&mut graph.indices);
+        let old_graph = self.graph.apply(graph);
+        let old_snapshot = self.snapshot.replace(snapshot);
+        self.generation += 1;
+        self.check_bodies();
+        if self.graph_filter == filter {
+            self.graph.set_visible_mask(visible_mask);
+        } else {
+            self.recompute_visible_mask();
+        }
+        Some(Retired {
+            _snapshot: old_snapshot,
+            _graph: old_graph,
+        })
+    }
+
+    /// Builds and applies every pending rebuild here, ignoring the pace limit (tests).
+    #[cfg(test)]
+    pub fn settle_graph(&mut self) {
+        loop {
+            self.gate.forget_clock();
+            match self.next_graph_step(Instant::now()) {
+                GraphStep::Start(job) => {
+                    self.apply_graph(job.run());
+                }
+                GraphStep::Wait(_) | GraphStep::Idle => break,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn graph_notes(&self) -> Vec<MemoryNote> {
+        let notes = self.notes();
+        self.graph_indices
+            .iter()
+            .enumerate()
+            .filter(|&(node, _)| self.graph.is_whole_visible(node))
+            .filter_map(|(_, &index)| notes.get(index).cloned())
+            .collect()
+    }
+
+    /// The note of node `node` of the graph shown (an open region's, or the whole one).
+    pub fn graph_note(&self, node: usize) -> Option<&MemoryNote> {
+        let index = *self.graph_indices.get(self.graph.whole_node(node)?)?;
+        self.notes().get(index)
+    }
+
+    pub fn snapshot(&self) -> Option<&Result<Snapshot, String>> {
+        self.snapshot.as_deref()
+    }
+
+    pub fn notes(&self) -> &[MemoryNote] {
+        match self.snapshot.as_deref() {
+            Some(Ok(snapshot)) => &snapshot.notes,
+            _ => &[],
+        }
+    }
+
+    pub fn selected(&self) -> Option<&MemoryNote> {
+        let path = self.selected.as_deref()?;
+        self.notes().iter().find(|note| note.path == path)
+    }
+
+    pub fn select(&mut self, path: &str) {
+        if self.notes().iter().any(|note| note.path == path) {
+            self.selected = Some(path.to_owned());
+            self.recents.touch(path);
+            self.update_temp_revealed_for(path);
+            self.editor = None;
+            self.error = None;
+            if self.view != MemoryView::Notes {
+                self.set_view(MemoryView::Notes);
+            }
+        }
+    }
+
+    /// Opens `path` in place, recording the previous note or Bulletin view for [`Self::go_back`].
+    pub fn open_link(&mut self, path: &str) -> bool {
+        if !self.notes().iter().any(|note| note.path == path) {
+            return false;
+        }
+        let previous = match self.view {
+            MemoryView::Bulletin => Some(NavTarget::Bulletin),
+            MemoryView::Notes | MemoryView::Graph | MemoryView::Wiki => self
+                .selected
+                .as_deref()
+                .filter(|current| *current != path)
+                .map(|current| NavTarget::Note(current.to_owned())),
+        };
+        if let Some(target) = previous
+            && self.history.last() != Some(&target)
+        {
+            self.history.push(target);
+        }
+        self.recents.touch(path);
+        self.selected = Some(path.to_owned());
+        self.update_temp_revealed_for(path);
+        self.editor = None;
+        self.error = None;
+        self.set_view(MemoryView::Notes);
+        true
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        while let Some(target) = self.history.pop() {
+            match target {
+                NavTarget::Bulletin => {
+                    self.editor = None;
+                    self.error = None;
+                    self.set_view(MemoryView::Bulletin);
+                    return true;
+                }
+                NavTarget::Note(path) => {
+                    if self.notes().iter().any(|note| note.path == path) {
+                        self.selected = Some(path.clone());
+                        self.update_temp_revealed_for(&path);
+                        self.editor = None;
+                        self.error = None;
+                        self.set_view(MemoryView::Notes);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn selected_path(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    /// The Finder rows for the box text: the best notes, or the recent ones when it is empty.
+    pub fn finder_hits(&self) -> Vec<Hit> {
+        self.with_finder_candidates(|candidates| {
+            finder::search(&self.finder_query, candidates, &self.recents, FINDER_ROWS)
+        })
+    }
+
+    /// The missing concepts (linked from several notes, explained by none) that fit the box text.
+    pub fn finder_concepts(&self) -> Vec<MissingConcept> {
+        self.with_finder_candidates(|candidates| {
+            // The wiki's pages neither ask for a concept nor explain one.
+            let notes: Vec<Candidate> = (candidates.iter())
+                .filter(|note| !is_wiki(note.path))
+                .copied()
+                .collect();
+            let mut missing = missing_concepts(&notes, MISSING_CONCEPT_MIN_NOTES);
+            missing.retain(|concept| !is_wiki(&concept.term));
+            concept_suggestions(&self.finder_query, &missing, 3)
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// Builds the Finder's candidates from the notes and hands them to `f`.
+    fn with_finder_candidates<R>(&self, f: impl FnOnce(&[Candidate]) -> R) -> R {
+        let notes = self.notes();
+        let aliases: Vec<Vec<&str>> = notes.iter().map(|note| note.note.aliases()).collect();
+        let tags: Vec<Vec<&str>> = notes.iter().map(|note| note.note.list("tags")).collect();
+        let links: Vec<Vec<String>> = notes.iter().map(|note| note.note.links()).collect();
+        let titles: Vec<String> = notes.iter().map(note_title).collect();
+        let candidates: Vec<Candidate> = notes
+            .iter()
+            .enumerate()
+            .map(|(index, note)| Candidate {
+                path: &note.path,
+                title: &titles[index],
+                aliases: &aliases[index],
+                link_target: md_stem(&note.path),
+                links: &links[index],
+                author: note.note.writer(),
+                tags: &tags[index],
+                summary: note.note.summary(),
+                body: &note.note.body,
+                date: note.note.created(),
+                written: note.note.belongs_to_user(),
+            })
+            .collect();
+        f(&candidates)
+    }
+
+    #[cfg(test)]
+    pub fn visible_indices(&self) -> Vec<usize> {
+        self.visible_cached().as_ref().clone()
+    }
+
+    /// The notes the stub part of the search keeps (no file read), per snapshot and text.
+    fn meta_cached(&self) -> Arc<Vec<usize>> {
+        let key = (self.generation, self.search.clone());
+        self.derived.borrow_mut().meta.get(&key, || {
+            let query = note_body::query_key(&self.search);
+            Arc::new(
+                self.notes()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note_body::meta_matches(note, &query))
+                    .map(|(index, _)| index)
+                    .collect(),
+            )
+        })
+    }
+
+    /// The search's notes in vault order: the stub matches plus the body hits streamed so far.
+    fn visible_cached(&self) -> Arc<Vec<usize>> {
+        let key = (self.generation, self.search.clone(), self.body_search.rev());
+        let cached = self.derived.borrow().search.get_hit(&key);
+        if let Some(visible) = cached {
+            return visible;
+        }
+        let meta = self.meta_cached();
+        let visible = match self
+            .search_key()
+            .and_then(|search| self.body_search.hits_for(&search))
+        {
+            Some(hits) if !hits.is_empty() => Arc::new(note_body::merge_hits(&meta, hits)),
+            _ => meta,
+        };
+        self.derived.borrow_mut().search.put(&key, visible.clone());
+        visible
+    }
+
+    /// The note list as drawn: the tree of the notes the search keeps, folders closed except the
+    /// ones in `open_folders`, and every folder open while a search is active. Built once per
+    /// snapshot, search text and set of open folders.
+    pub fn tree_rows(&mut self) -> Arc<Vec<note_tree::Row>> {
+        self.reveal_selected();
+        let tree_key = (self.generation, self.search.clone(), self.body_search.rev());
+        let key = (tree_key.clone(), self.folders_rev);
+        let cached = self.derived.borrow().rows.get_hit(&key);
+        if let Some(rows) = cached {
+            return rows;
+        }
+        let cached = self.derived.borrow().tree.get_hit(&tree_key);
+        let tree = cached.unwrap_or_else(|| {
+            let visible = self.visible_cached();
+            let notes = self.notes();
+            let paths: Vec<String> = visible.iter().map(|&i| notes[i].path.clone()).collect();
+            let tree = Arc::new(note_tree::build_tree(&paths));
+            self.derived.borrow_mut().tree.put(&tree_key, tree.clone());
+            tree
+        });
+        let filtering = !self.search.trim().is_empty();
+        let rows = Arc::new(note_tree::flatten(&tree, &self.open_folders, filtering));
+        self.derived.borrow_mut().rows.put(&key, rows.clone());
+        rows
+    }
+
+    #[cfg(test)]
+    pub fn open_folders_for_test(&self) -> HashSet<String> {
+        self.open_folders.clone()
+    }
+
+    /// Opens the parents of the selected note once per selection, so the open note is always in
+    /// view but the user can close a parent afterwards.
+    fn reveal_selected(&mut self) {
+        if self.revealed == self.selected {
+            return;
+        }
+        if let Some(path) = &self.selected {
+            self.open_folders.extend(note_tree::ancestors(path));
+            self.folders_rev += 1;
+        }
+        self.revealed = self.selected.clone();
+    }
+
+    pub fn toggle_folder(&mut self, path: &str) {
+        if !self.open_folders.remove(path) {
+            self.open_folders.insert(path.to_owned());
+        }
+        self.folders_rev += 1;
+    }
+
+    pub fn all_bulletin_entries(&self) -> Arc<Vec<BulletinEntry>> {
+        self.derived
+            .borrow_mut()
+            .all_entries
+            .get(&self.generation, || {
+                Arc::new(bulletin_entries(
+                    self.notes(),
+                    self.facts(),
+                    &BulletinFilter::default(),
+                ))
+            })
+    }
+
+    pub fn bulletin_entries(&self) -> Arc<Vec<BulletinEntry>> {
+        let key = (self.generation, self.bulletin_filter.clone());
+        self.derived.borrow_mut().entries.get(&key, || {
+            Arc::new(bulletin_entries(
+                self.notes(),
+                self.facts(),
+                &self.bulletin_filter,
+            ))
+        })
+    }
+
+    /// The graph facts of [`MemoryTab::notes`] when the notes are stubs.
+    fn facts(&self) -> Option<&[GraphNote]> {
+        match self.snapshot.as_deref() {
+            Some(Ok(snapshot)) => snapshot
+                .facts
+                .as_deref()
+                .map(Vec::as_slice)
+                .filter(|facts| facts.len() == snapshot.notes.len()),
+            _ => None,
+        }
+    }
+
+    pub fn bulletin_agents(&self) -> Arc<Vec<String>> {
+        let all = self.all_bulletin_entries();
+        self.derived.borrow_mut().agents.get(&self.generation, || {
+            let agents: BTreeSet<String> = all
+                .iter()
+                .filter(|entry| !entry.agent.is_empty())
+                .map(|entry| entry.agent.clone())
+                .collect();
+            Arc::new(agents.into_iter().collect())
+        })
+    }
+
+    pub fn bulletin_outcomes(&self) -> Arc<Vec<String>> {
+        let all = self.all_bulletin_entries();
+        self.derived
+            .borrow_mut()
+            .outcomes
+            .get(&self.generation, || {
+                let outcomes: BTreeSet<String> = all
+                    .iter()
+                    .filter(|entry| !entry.outcome.is_empty())
+                    .map(|entry| entry.outcome.clone())
+                    .collect();
+                Arc::new(outcomes.into_iter().collect())
+            })
+    }
+
+    /// The notes linking to the selected one, from a reverse index built once per snapshot.
+    #[cfg(test)]
+    pub fn backlinks(&self) -> Vec<usize> {
+        self.selected()
+            .zip(self.note_links())
+            .map_or_else(Vec::new, |(selected, links)| {
+                links.to(&selected.path).to_vec()
+            })
+    }
+
+    /// Shared index for link targets and incoming links in this snapshot.
+    pub fn note_links(&self) -> Option<&Backlinks> {
+        self.snapshot()?
+            .as_ref()
+            .ok()
+            .map(|snapshot| &*snapshot.links)
+    }
+
+    pub fn vault_root(&self) -> Option<&Path> {
+        match self.snapshot.as_deref()? {
+            Ok(snapshot) => Some(snapshot.vault_root.as_path()),
+            Err(_) => None,
+        }
+    }
+
+    pub fn obsidian_installed(&self) -> bool {
+        self.snapshot
+            .as_deref()
+            .is_some_and(|snapshot| matches!(snapshot, Ok(snapshot) if snapshot.obsidian_installed))
+    }
+
+    pub fn begin_edit(&mut self, path: String, text: String, is_new: bool) {
+        self.editor = Some(Editor { path, text, is_new });
+        self.error = None;
+        self.set_view(MemoryView::Notes);
+    }
+
+    pub fn open_new_note(&mut self, path: String, text: String) {
+        self.selected = Some(path.clone());
+        self.editor = Some(Editor {
+            path,
+            text,
+            is_new: true,
+        });
+        self.error = None;
+        self.set_view(MemoryView::Notes);
+    }
+
+    pub fn finish_save(&mut self, result: Result<(), String>) {
+        self.saving = false;
+        match result {
+            Ok(()) => {
+                self.error = None;
+                // Saved once, the note is the user's even if empty.
+                if let Some(editor) = &mut self.editor {
+                    editor.is_new = false;
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// Closes the editor. Returns the path of a note created by "New note" and never saved, for
+    /// the caller to remove if it is still empty on disk.
+    pub fn close_editor(&mut self) -> Option<String> {
+        self.error = None;
+        self.editor
+            .take()
+            .filter(|editor| editor.is_new)
+            .map(|editor| editor.path)
+    }
+}

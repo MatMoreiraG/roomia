@@ -23,7 +23,7 @@ use super::{
     plugin_approval::ApprovalDialog,
     plugin_install,
     plugin_log::ActivityPanel,
-    widgets::{Fonts, Icon, button, hsla, icon, note, tip, toggle},
+    widgets::{Fonts, Icon, apply_appearance, button, hsla, icon, note, tip, toggle},
 };
 use crate::{
     state::{
@@ -89,6 +89,12 @@ mod words {
     }
     pub fn nothing_read_yet() -> &'static str {
         t("plugins.nothing_read_yet", "Nothing was read yet")
+    }
+    pub fn what_a_plugin_does() -> &'static str {
+        t(
+            "plugins.what_a_plugin_does",
+            "A plugin adds a feature to Roomia. It runs sandboxed, with only the permissions you grant.",
+        )
     }
     pub fn import_custom() -> &'static str {
         t("plugins.import_custom", "Import custom plugin")
@@ -976,6 +982,9 @@ impl PluginsWindow {
                     },
                 ))
             })
+            .when(listing.rows.is_empty(), |el| {
+                el.child(note(theme, words::what_a_plugin_does()))
+            })
             .when_some(empty, |el, (text, color)| {
                 el.child(div().text_color(hsla(color)).child(text))
             })
@@ -1445,15 +1454,8 @@ impl PluginsWindow {
 impl Render for PluginsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        let appearance = if theme.transparency.enabled {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
-        if self.applied_appearance != Some(appearance) {
-            window.set_background_appearance(appearance);
-            self.applied_appearance = Some(appearance);
-        }
+        let transparent = theme.transparency.enabled;
+        apply_appearance(window, &mut self.applied_appearance, transparent);
         let content = match self.tab {
             Tab::Marketplace => div()
                 .flex_1()

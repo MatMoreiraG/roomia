@@ -1,24 +1,19 @@
 //! The custom-difference file (#67, part 2).
 //!
-//! A room made from a profile keeps the rendered settings in room.toml and routing.toml, which
-//! stay the files every reader uses. [`compare`] renders the profile again and compares setting
-//! by setting, leaving out what the room owns: `profile` (the room's link to its profile),
-//! `[tests]`, `[limits]`, the workspace path (also the legacy top-level `workspace`),
-//! `[posture] leader`, an agent's `config_dir` and `limits`, and a linked account's `adapter` and
-//! `label`. [`reset`] and [`apply`] leave those as they are. A difference in a
-//! setting the profile marks 'leader may change' keeps the room on its profile; any other makes
-//! it 'profile X (custom)'. [`record`] keeps those differences, and only those, in the room's
-//! [`FILE`], which names the profile it differs from; it is removed once the room matches again.
-//! [`reset`] is the way back: it puts the profile's values into the room files, keeping their
-//! comments and the profile link, logs each setting it restored and removes [`FILE`]. The profile
-//! file is never rewritten.
+//! A room made from a profile keeps rendered settings in room.toml and routing.toml, which every reader uses.
+//! [`compare`] renders the profile again and compares setting by setting, leaving out what the room owns:
+//! `profile` (link to its profile), `[tests]`, `[limits]`, the workspace path (also legacy top-level `workspace`),
+//! `[posture] leader`, an agent's `config_dir` and `limits`, and a linked account's `adapter` and `label`; [`reset`]
+//! and [`apply`] leave those. A difference in a setting the profile marks 'leader may change' keeps the room on its
+//! profile; any other makes it 'profile X (custom)'. [`record`] keeps those differences, and only those, in the
+//! room's [`FILE`] (naming the profile it differs from), removed once the room matches again. [`reset`] puts the
+//! profile's values into the room files, keeping comments and the link, logs each restored setting, removes
+//! [`FILE`]; the profile file is never rewritten.
 //!
-//! The Settings window edits a room one setting at a time: [`set_one`] writes a value,
-//! [`reset_one`] puts one profile value back, [`link`] points the room to another profile keeping
-//! its values, and [`apply`] points it to a profile and drops every difference. Each is logged in
-//! the room's `profile-changes.jsonl` and refuses to write when a room file changed on disk since
-//! the caller read it ([`Seen`]). [`profile_text`] is the room's settings as a new profile, for
-//! "Save as profile".
+//! The Settings window edits one setting at a time: [`set_one`] writes a value, [`reset_one`] restores one profile
+//! value, [`link`] points the room at another profile keeping its values, [`apply`] points it at a profile and
+//! drops every difference. Each logs to `profile-changes.jsonl` and refuses to write when a room file changed on
+//! disk since it was read ([`Seen`]). [`profile_text`] is the settings as a new profile ("Save as profile").
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -473,6 +468,13 @@ pub fn unset_routing(room: &Path, setting: &str, seen: &Seen, by: &str) -> Resul
     edit_one(room, setting, None, seen, by)
 }
 
+/// Removes one room.toml setting so its reader's default applies.
+pub fn unset_room(room: &Path, setting: &str, seen: &Seen, by: &str) -> Result<Change> {
+    let (file, _) = target(setting)?;
+    ensure!(file == RoomFile::Room, "{setting} is not a room setting");
+    edit_one(room, setting, None, seen, by)
+}
+
 fn edit_one(
     room: &Path,
     setting: &str,
@@ -495,6 +497,15 @@ fn edit_one(
     let from = lookup(&current, &keys).cloned().or(legacy);
     if let Some(value) = &value {
         set_item(&mut document, &keys, edit_item(value)?)?;
+        if file == RoomFile::Routing
+            && keys.len() == 2
+            && keys[1] == "role"
+            && let Some(agent) = document
+                .get_mut(&keys[0])
+                .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            crate::roles::drop_legacy_role_keys(agent);
+        }
     } else {
         remove_item(&mut document, &keys);
     }

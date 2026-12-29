@@ -256,6 +256,15 @@ impl Vault {
     /// then notes whose body does (case-insensitive). Session and day notes only come through
     /// the term table; `roomia vault log` lists those.
     pub fn find(&self, term: &str) -> Result<Vec<FindHit>> {
+        self.find_up_to(term, FIND_HITS)
+    }
+
+    /// [`Vault::find`] without the [`FIND_HITS`] cap: every match, in the same order.
+    pub fn find_all(&self, term: &str) -> Result<Vec<FindHit>> {
+        self.find_up_to(term, usize::MAX)
+    }
+
+    fn find_up_to(&self, term: &str, limit: usize) -> Result<Vec<FindHit>> {
         let term = term.trim();
         if !self.exists() || term.is_empty() {
             return Ok(Vec::new());
@@ -302,7 +311,7 @@ impl Vault {
         }
         chosen.extend(named);
         chosen.extend(in_body);
-        chosen.truncate(FIND_HITS);
+        chosen.truncate(limit);
 
         let mut hits = Vec::with_capacity(chosen.len());
         for rel in chosen {
@@ -1502,7 +1511,8 @@ mod tests {
             .expect("log");
         assert_eq!(
             format_log(&rows),
-            "- 2026-12-03 10:00 codex failed [[Job a3 (2026-12-03)]]: tried.\n"
+            "- 2026-12-03 10:00 codex failed [[Job a3 (2026-12-03)]]: \
+             Error: cargo test failed: 2 tests. tried.\n"
         );
     }
 }

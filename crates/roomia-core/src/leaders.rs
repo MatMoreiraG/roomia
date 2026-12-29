@@ -1,18 +1,14 @@
-//! The leaders running in each room, wherever they were started.
+//! The leaders running in each room, wherever started.
 //!
 //! `roomia lead` writes one record per run under `$XDG_STATE_HOME/roomia/leaders/` (default
-//! `~/.local/state/roomia/leaders/`) and removes it when its CLI exits. A record names the room,
-//! the account and program, the CLI's process id and start time, and the session id when the
-//! program reports it or roomia can recover it from the program's session store. The CLI also gets
-//! a random run id in its environment
-//! ([`RUN_VAR`]); a process is the recorded leader only if its start time matches and its
-//! environment carries that run id, so a process id the system gave to another program is never
-//! taken for the leader. A record whose process is gone is stale: readers ignore it and the next
-//! `roomia lead` removes it.
+//! `~/.local/state/roomia/leaders/`) and removes it when its CLI exits. A record names the room, account and program,
+//! the CLI's process id and start time, and the session id when reported or recoverable from the program's session
+//! store. The CLI also gets a random run id ([`RUN_VAR`]); a process is the recorded leader only if its start time
+//! matches and its environment carries that run id, so a reused process id is never taken for the leader. A record
+//! whose process is gone is stale: readers ignore it and the next `roomia lead` removes it.
 //!
-//! [`end`] signals a leader only after that check, through a process file descriptor opened
-//! before the check, so the signal can never reach a process that took the id afterwards.
-//! macOS and Windows differ: see [`end`].
+//! [`end`] signals a leader only after that check, via a process file descriptor opened before the check, so the
+//! signal never reaches a process that took the id afterwards. macOS and Windows differ: see [`end`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,11 +25,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{registry::RoomPaths, state};
 
+mod leftovers;
+pub use leftovers::{
+    Leftovers, ProcessDetails, Resume, check_leftovers, end_and_check, end_for_resume,
+    filter_leftovers,
+};
 mod history;
 pub use history::{
     HistoryMoveJournal, LastSession, commit_history_move, forget_history_located, last_session,
     last_session_located, remember_exit, remember_start, repair_history_located,
-    rollback_history_move, saved_rooms, saved_rooms_located, sessions_for, sessions_for_located,
+    rollback_history_move, saved_rooms_located, sessions_for, sessions_for_located,
     stage_history_move,
 };
 
@@ -1964,25 +1965,6 @@ mod tests {
         let seen = activity(&rec, Duration::from_secs(1));
         drop(busy);
         assert!(matches!(seen, Activity::Busy(_)), "{seen:?}");
-    }
-
-    #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "verifying a leader's process needs Linux for now"
-    )]
-    fn the_child_guard_kills_and_reaps_its_child_on_drop() {
-        let child = Command::new("sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let path = format!("/proc/{}", child.id());
-        let guard = ChildGuard(child);
-        assert!(Path::new(&path).exists());
-        drop(guard);
-        assert!(wait_until(Duration::from_secs(2), || !Path::new(&path).exists()));
     }
 
     #[test]

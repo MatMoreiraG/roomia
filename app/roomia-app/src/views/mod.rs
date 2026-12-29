@@ -27,6 +27,7 @@ mod project_issues;
 mod project_preview;
 mod quota;
 mod room_menu;
+mod scores;
 mod settings;
 pub mod settings_controls;
 mod settings_models;
@@ -63,6 +64,7 @@ use crate::{
         jobs::JobsTab,
         last_crash::LastCrash,
         leader::{self, SwitchEvent, SwitchPhase, Switching},
+        line_input::LineInput,
         memory::{GraphStep, MemoryTab, MemoryView, VaultPreview},
         merge::MergeDiffs,
         quota_refresh::Refresh,
@@ -81,7 +83,7 @@ use roomia_core::{
     settings::{Settings, SettingsFile, TomlFile},
 };
 use terminal::{Closing, LeaderPane};
-use widgets::{Fonts, Icon, hsla, icon};
+use widgets::{Fonts, Icon, apply_appearance, hsla, icon};
 
 // The read beats come from `poll.*` in settings.json (`roomia_core::settings`). Each loop reads
 // its interval again after every pass, so a change applies without a restart. The registry read
@@ -289,6 +291,7 @@ pub struct RoomiaApp {
     /// The Settings window while it is open; the gear focuses it instead of opening another.
     settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
     plugins_window: Option<gpui::WindowHandle<plugins::PluginsWindow>>,
+    scores_window: Option<gpui::WindowHandle<scores::ScoresWindow>>,
     delete_window: Option<gpui::WindowHandle<room_menu::DeleteDialog>>,
     /// The theme file the app reads and watches, whether or not it exists.
     theme_path: Option<PathBuf>,
@@ -375,6 +378,10 @@ pub struct RoomiaApp {
     graph_scene: graph_scene::SceneCache,
     memory_input: MemoryInput,
     memory_cursor: usize,
+    /// The "New note" title being typed.
+    memory_title: LineInput,
+    /// Takes the keys of the new-note title field.
+    memory_title_focus: gpui::FocusHandle,
     /// The Merge queue or Switch leader dropdown that is open, if any.
     dropdown: Dropdown,
     /// The changed files of the jobs the open Merge queue list shows, per sealed head.
@@ -397,6 +404,11 @@ pub struct RoomiaApp {
     roomia: Result<PathBuf, String>,
     /// The last failed start, by room.
     start_error: Option<(PathBuf, String)>,
+    /// The model and effort picked next to each Start button.
+    lead_picks: crate::state::settings::LeadPicks,
+    /// The cached model lists of the Start buttons whose chooser was opened, by account.
+    lead_catalogs:
+        std::collections::BTreeMap<String, crate::state::settings_models::AccountCatalog>,
     closing: Closing,
     /// Rooms with running jobs while the close dialog asks about them.
     close_rooms: Vec<PathBuf>,
@@ -438,6 +450,8 @@ enum MemoryInput {
     Search,
     Finder,
     Editor,
+    /// The one-line title field "New note" asks for first.
+    Title,
 }
 
 impl RoomiaApp {
@@ -558,6 +572,7 @@ impl RoomiaApp {
             roomia_flag: options.roomia,
             settings_window: None,
             plugins_window: None,
+            scores_window: None,
             delete_window: None,
             theme_path,
             theme_overridden,
@@ -612,6 +627,8 @@ impl RoomiaApp {
             graph_scene: graph_scene::SceneCache::default(),
             memory_input: MemoryInput::None,
             memory_cursor: 0,
+            memory_title: LineInput::default(),
+            memory_title_focus: cx.focus_handle(),
             dropdown: Dropdown::default(),
             merge_diffs: MergeDiffs::default(),
             open_error: None,
@@ -624,6 +641,8 @@ impl RoomiaApp {
             switching: HashMap::new(),
             roomia,
             start_error: None,
+            lead_picks: crate::state::settings::lead_picks(),
+            lead_catalogs: std::collections::BTreeMap::new(),
             closing: Closing::Open,
             close_rooms: Vec::new(),
             close_focus: cx.focus_handle(),
@@ -1563,6 +1582,11 @@ impl RoomiaApp {
                                 plugins.sync_theme(app.theme.clone(), app.fonts.clone(), cx);
                             });
                         }
+                        if let Some(window) = app.scores_window {
+                            let _ = window.update(cx, |scores, _, cx| {
+                                scores.sync_theme(app.theme.clone(), app.fonts.clone(), cx);
+                            });
+                        }
                         cx.notify();
                     }
                     if let Some(config) = hardware_read {
@@ -2020,6 +2044,13 @@ impl RoomiaApp {
         format!("{rooms}\n{selected}\n{theme}\n{settings}\n{leaders}\nPROJECT={project}")
     }
 
+    /// Shows the workspace file `path` on `line` in the Project tab.
+    fn open_code(&mut self, path: String, line: u32, cx: &mut Context<Self>) {
+        self.show_tab(Tab::Project, cx);
+        self.project
+            .update(cx, |project, cx| project.open_at(path, line, cx));
+    }
+
     fn sync_project(&self, cx: &mut Context<Self>) {
         let (source, room) = match self.shell.details() {
             Some(Details::Ready(room)) => (
@@ -2206,16 +2237,9 @@ impl Render for RoomiaApp {
         );
         self.motion_frame.set_deadline(None);
         globe::set_spinning(self.globe_can_spin());
-        let appearance =
-            if motion::transparency_allowed(self.auto.knobs(), self.theme.transparency.enabled) {
-                WindowBackgroundAppearance::Transparent
-            } else {
-                WindowBackgroundAppearance::Opaque
-            };
-        if self.applied_appearance != Some(appearance) {
-            window.set_background_appearance(appearance);
-            self.applied_appearance = Some(appearance);
-        }
+        let transparent =
+            motion::transparency_allowed(self.auto.knobs(), self.theme.transparency.enabled);
+        apply_appearance(window, &mut self.applied_appearance, transparent);
         let shown = self.shown_tab();
         let room_menu_focused =
             self.sidebar_state.room_menu.is_some() || self.sidebar_state.rename_dialog.is_some();

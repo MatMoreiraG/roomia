@@ -223,17 +223,17 @@ mod tests {
     }
 
     #[test]
-    fn clean_task_fires_no_warnings() {
-        let warnings = prompt_warnings(
-            "Edit crates/roomia-cli/src/calls.rs lines 60-135 to add the warning. End with cargo fmt.",
-            false,
-        );
-        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-    }
-
-    #[test]
-    fn quick_probe_fires_no_warnings() {
-        assert!(prompt_warnings("reply ok", false).is_empty());
-        assert!(prompt_warnings("Reply OK.", true).is_empty());
+    fn clean_tasks_and_quick_probes_fire_no_warnings() {
+        for (task, read_only) in [
+            (
+                "Edit crates/roomia-cli/src/calls.rs lines 60-135 to add the warning. End with cargo fmt.",
+                false,
+            ),
+            ("reply ok", false),
+            ("Reply OK.", true),
+        ] {
+            let warnings = prompt_warnings(task, read_only);
+            assert!(warnings.is_empty(), "{task}: {warnings:?}");
+        }
     }
 }

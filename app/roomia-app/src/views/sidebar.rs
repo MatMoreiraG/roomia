@@ -14,7 +14,7 @@ use super::{
     RoomiaApp,
     center::RoomPaneDrag,
     new_room_dialog::Dialog,
-    widgets::{Icon, card, card_head, hsla, icon, tip},
+    widgets::{Icon, button, card, card_head, hsla, icon, menu_surface, tip},
 };
 use crate::{
     state::{
@@ -28,9 +28,9 @@ use crate::{
 };
 use chrono::{TimeDelta, Utc};
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Context, ElementId, FontWeight, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, SharedString, Styled, Task,
-    Window, deferred, div, ease_in_out, prelude::*, px, uniform_list,
+    Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, PathPromptOptions, SharedString, Styled, Task, Window, deferred,
+    div, ease_in_out, prelude::*, px, uniform_list,
 };
 
 /// What the folder picker found.
@@ -179,6 +179,62 @@ impl RoomiaApp {
         .detach();
     }
 
+    /// The New room and Open room buttons of the empty center. While the sidebar is closed,
+    /// why the last one failed is shown under them.
+    pub(super) fn room_start_buttons(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let picking = self.sidebar_state.picking;
+        let label = |pick: Pick, idle: &'static str| {
+            if picking == Some(pick) {
+                text::opening()
+            } else {
+                idle
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(s.pad_small))
+            .pt(px(s.pad_small))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(s.pad_small))
+                    .child(
+                        button(
+                            theme,
+                            "empty-new-room",
+                            label(Pick::New, text::new_room()),
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_room_folder(Pick::New, window, cx)
+                        })),
+                    )
+                    .child(
+                        button(
+                            theme,
+                            "empty-open-room",
+                            label(Pick::Open, text::open_room()),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_room_folder(Pick::Open, window, cx)
+                        })),
+                    ),
+            )
+            .when_some(
+                self.sidebar_state
+                    .creation_error
+                    .clone()
+                    .filter(|_| !self.sidebar_open),
+                |el, error| el.child(div().text_color(hsla(theme.colors.bad)).child(error)),
+            )
+            .into_any_element()
+    }
+
     /// A key in the focused rooms filter. Escape clears it and gives the focus back.
     fn filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let input = &mut self.sidebar_state.filter;
@@ -269,27 +325,13 @@ impl RoomiaApp {
                 })
                 .child(label)
         };
-        let style = &theme.card;
-        div()
+        menu_surface(theme)
             .id("rooms-menu")
             .absolute()
             .top(gpui::relative(1.))
             .right_0()
             .mt(px(s.tiny))
-            .flex()
-            .flex_col()
-            .py(px(s.tiny))
-            .rounded(px(theme.radii.card))
-            .border(px(s.card_border_width))
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
             .text_color(hsla(c.text))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(style.shadow_blur)),
-                ])
-            })
             .occlude()
             .child(row("rooms-menu-new", text::new_room(), Pick::New))
             .child(row("rooms-menu-open", text::open_room(), Pick::Open))
@@ -306,11 +348,11 @@ impl RoomiaApp {
         let rooms_open = self.dropdown.open() == Some(TopCard::Rooms);
         let rooms_button = self.head_button(
             "rooms-menu-button",
-            Icon::Folder,
+            Icon::Plus,
             if picking {
                 text::opening()
             } else {
-                text::rooms()
+                text::add_room()
             },
             picking || rooms_open,
         );
@@ -571,7 +613,17 @@ impl RoomiaApp {
                 cx.stop_propagation();
                 cx.notify();
             }));
+        // With no room open there is no vault to read.
         let preview = match mode {
+            _ if self.shell.selected().is_none() => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child(text::vault_no_room())
+                .into_any_element(),
             VaultPreview::Graph => self.vault_preview_graph(),
             VaultPreview::LastNote => self.vault_preview_last_note(cx),
         };
@@ -947,6 +999,14 @@ mod text {
 
     pub fn rooms() -> &'static str {
         t("sidebar.rooms", "Rooms")
+    }
+
+    pub fn add_room() -> &'static str {
+        t("sidebar.add_room", "New or open room")
+    }
+
+    pub fn vault_no_room() -> &'static str {
+        t("sidebar.vault_no_room", "Open a room to see its notes.")
     }
 
     pub fn accounts() -> &'static str {

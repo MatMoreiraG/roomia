@@ -294,15 +294,12 @@ fn is_helper(entry: &Entry, origin: &str) -> bool {
         && scope.is_none_or(|scope| scope.origin == origin)
 }
 
-/// The starts of the URLs a header for `origin` applies to but that write the host in another way,
-/// such as with a user name, each with its path on the server. Git compares `insteadOf` with a URL
-/// as it is written, so the rewrite for `https://host/` misses `https://org@host/…`. The user name
-/// isn't sent on: git itself uses it only to ask for a password. Outside the headers' paths git
-/// still does that, without the gate.
-///
-/// `None` when a remote would lose its header or its login: one with a password, which is never
-/// rewritten, one the gate can't read, or one at the very path of a header, where a rewrite would
-/// also catch the repositories whose names only start the same.
+/// The starts of the URLs a header for `origin` applies to but that write the host another way, such as with a user
+/// name, each with its path on the server. Git compares `insteadOf` with a URL as written, so the rewrite for
+/// `https://host/` misses `https://org@host/…`. The user name isn't sent on: git uses it only to ask for a password;
+/// outside the headers' paths git still does that, without the gate.
+/// `None` when a remote would lose its header or login: one with a password (never rewritten), one the gate can't read,
+/// or one at the very path of a header, where a rewrite would also catch similarly named repositories.
 fn named_urls(
     rules: &[HeaderRule],
     origin: &str,

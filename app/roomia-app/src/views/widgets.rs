@@ -8,8 +8,9 @@ pub mod chat;
 use gpui::{
     AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context, Div, Font, FontFallbacks,
     FontWeight, Hsla, IntoElement, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle,
-    Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled, Window, canvas, div, fill,
-    font, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, relative, size,
+    Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled, Window,
+    WindowBackgroundAppearance, canvas, div, fill, font, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder, px, relative, size,
 };
 
 use crate::state::agent_icon::{AgentIcon, ChairGlyph};
@@ -74,6 +75,7 @@ pub enum Icon {
     Code,
     File,
     Folder,
+    Plus,
     Close,
     Gear,
     Lock,
@@ -160,6 +162,10 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
                     (1.8, 4.2),
                 ],
             );
+        }
+        Icon::Plus => {
+            poly(&mut p, &[(7., 2.5), (7., 11.5)]);
+            poly(&mut p, &[(2.5, 7.), (11.5, 7.)]);
         }
         Icon::Close => {
             poly(&mut p, &[(3.5, 3.5), (10.5, 10.5)]);
@@ -795,13 +801,115 @@ fn tooltip(
     }
 }
 
+/// The drop shadow of a card, unless shadows are off.
+pub fn card_shadow<E: Styled + FluentBuilder>(element: E, theme: &Theme) -> E {
+    element.when(super::motion::shadow(), |el| {
+        el.shadow(vec![
+            BoxShadow::new(
+                px(0.),
+                px(theme.card.shadow_offset),
+                hsla(theme.colors.shadow),
+            )
+            .blur_radius(px(theme.card.shadow_blur)),
+        ])
+    })
+}
+
+/// The card of a dialog drawn over the window.
+pub fn modal_card(theme: &Theme, width: f32) -> Div {
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    div()
+        .w(px(width))
+        .p(px(s.pad + s.small))
+        .flex()
+        .flex_col()
+        .gap(px(s.pad_small))
+        .rounded(px(theme.radii.card))
+        .border_1()
+        .border_color(hsla(c.line))
+        .bg(hsla(c.card_base))
+        .map(|el| card_shadow(el, theme))
+        .text_size(px(s.text_label))
+        .text_color(hsla(c.muted))
+}
+
+/// The shade over the whole window that centres a dialog.
+pub fn modal_backdrop(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
+    use gpui::InteractiveElement;
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(hsla(theme.colors.shadow))
+}
+
+pub fn modal_title(theme: &Theme, title: impl IntoElement) -> Div {
+    div()
+        .text_size(px(theme.sizes.text_title))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(hsla(theme.colors.text))
+        .child(title)
+}
+
+/// The row of buttons at the bottom of a dialog.
+pub fn modal_buttons(theme: &Theme) -> Div {
+    div()
+        .pt(px(theme.sizes.small))
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(theme.sizes.pad_small))
+}
+
+/// The triangle before a section that opens and closes.
+pub fn disclosure(theme: &Theme, expanded: bool) -> Div {
+    div()
+        .flex_none()
+        .text_color(hsla(theme.colors.muted))
+        .child(if expanded { "▾" } else { "▸" })
+}
+
+/// Sets the window's background when the wanted transparency differs from `applied`.
+pub fn apply_appearance(
+    window: &mut Window,
+    applied: &mut Option<WindowBackgroundAppearance>,
+    transparent: bool,
+) {
+    let appearance = if transparent {
+        WindowBackgroundAppearance::Transparent
+    } else {
+        WindowBackgroundAppearance::Opaque
+    };
+    if *applied != Some(appearance) {
+        window.set_background_appearance(appearance);
+        *applied = Some(appearance);
+    }
+}
+
+/// The surface of a floating menu; the caller places it.
+pub fn menu_surface(theme: &Theme) -> Div {
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    div()
+        .flex()
+        .flex_col()
+        .py(px(s.tiny))
+        .rounded(px(theme.radii.card))
+        .border(px(s.card_border_width))
+        .border_color(hsla(c.line))
+        .bg(hsla(c.card_base))
+        .map(|el| card_shadow(el, theme))
+}
+
 /// The card a dropdown's list is drawn in, under its button (the button's parent is `relative`).
 pub fn menu_card(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
     use gpui::{InteractiveElement, StatefulInteractiveElement};
     let s = &theme.sizes;
-    let c = &theme.colors;
-    let style = &theme.card;
-    div()
+    menu_surface(theme)
         .id(id)
         .absolute()
         .top(relative(1.))
@@ -810,18 +918,5 @@ pub fn menu_card(theme: &Theme, id: impl Into<gpui::ElementId>) -> gpui::Statefu
         .mt(px(s.tiny))
         .max_h(px(s.top_menu_max_height))
         .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .py(px(s.tiny))
-        .rounded(px(theme.radii.card))
-        .border(px(s.card_border_width))
-        .border_color(hsla(c.line))
-        .bg(hsla(c.card_base))
-        .when(super::motion::shadow(), |el| {
-            el.shadow(vec![
-                BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
-                    .blur_radius(px(style.shadow_blur)),
-            ])
-        })
         .occlude()
 }

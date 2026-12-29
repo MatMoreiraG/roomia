@@ -63,21 +63,16 @@ const SESSION_OPTIONS: &[&str] = &["--session-id", "-r", "--resume", "--continue
 /// session; `--resume ID` resumes; no fork.
 pub(crate) fn session(resume: Option<&Resume>, extra: &[String]) -> Result<SessionArgs> {
     // After `--` come positional arguments such as the prompt, not options.
-    let chosen = extra.iter().take_while(|arg| *arg != "--").any(|arg| {
-        SESSION_OPTIONS
-            .iter()
-            .any(|option| arg == option || arg.starts_with(&format!("{option}=")))
-    });
+    let chosen = extra
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| crate::lead::names_option(arg, SESSION_OPTIONS));
     let Some(resume) = resume else {
         if chosen {
             return Ok(SessionArgs::default());
         }
         let id = leaders::new_session_uuid();
-        return Ok(SessionArgs {
-            args: vec!["--session-id".into(), id.clone()],
-            id: Some(id),
-            ..SessionArgs::default()
-        });
+        return Ok(SessionArgs::with_id("--session-id", id));
     };
     if resume.fork {
         bail!("Copilot has no option to branch a session");
@@ -89,11 +84,7 @@ pub(crate) fn session(resume: Option<&Resume>, extra: &[String]) -> Result<Sessi
     let Some(id) = resume.session.clone() else {
         bail!("Copilot needs the session id to resume (roomia lead copilot --resume ID)");
     };
-    Ok(SessionArgs {
-        args: vec!["--resume".into(), id.clone()],
-        id: Some(id),
-        ..SessionArgs::default()
-    })
+    Ok(SessionArgs::with_id("--resume", id))
 }
 
 #[cfg(test)]

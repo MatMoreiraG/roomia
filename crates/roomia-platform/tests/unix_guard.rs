@@ -14,9 +14,23 @@ const UNIX_ONLY: &[&str] = &[
 // These files are guarded by the module declaration in their parent.
 const GUARDED_MODULES: &[&str] = &[
     "crates/roomia-core/src/platform/keyring.rs", // platform/mod.rs loads it on Linux.
-    "crates/roomia-core/src/platform/linux.rs",   // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/codex.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/command.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/git.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/login.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/mod.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/mounts.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/nested.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/pins.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/plugin.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/prepare.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/probe.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/resources.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/test_sandbox.rs", // platform/mod.rs loads it on Linux.
+    "crates/roomia-core/src/platform/linux/test_support.rs", // platform/mod.rs loads it on Linux.
     "crates/roomia-core/src/platform/terminal.rs", // platform/mod.rs loads it on Linux and macOS.
     "crates/roomia-core/src/room_locator/journal.rs", // room_locator.rs loads it on Linux GNU.
+    "crates/roomia-core/src/room_locator/journal/tests.rs", // journal.rs loads it in Unix tests.
 ];
 
 // In these files, only items with an explicit Linux cfg get the exception.
@@ -24,7 +38,7 @@ const LINUX_ITEMS: &[&str] = &[
     "app/roomia-app/src/state/leader.rs", // Linux process start-time lookup.
     "app/roomia-app/src/state/sysload.rs", // Linux system load sampling.
     "app/roomia-app/src/state/existing.rs", // Linux process working-directory lookup.
-    "crates/roomia-core/src/adapter.rs",  // Linux command and signal handling.
+    "crates/roomia-core/src/adapter/subprocess.rs", // Linux command and signal handling.
     "crates/roomia-core/src/adapters/codex.rs", // Linux-only review module (tmpfs handle).
     "crates/roomia-core/src/blame.rs",    // Linux process lookup in tests.
     "crates/roomia-core/src/jobs.rs",     // Linux job runner and lock handling.

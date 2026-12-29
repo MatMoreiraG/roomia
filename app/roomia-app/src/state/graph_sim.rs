@@ -1,30 +1,18 @@
 //! The Memory tab graph's physics and camera, with no GPUI types.
 //!
-//! [`GraphSim`] is a force-directed layout: springs along links, many-body repulsion through a
-//! Barnes-Hut quadtree, velocity damping and cooling (`alpha`). One [`GraphSim::step`] is one
-//! fixed tick; the same seed, graph and inputs always give the same positions. It falls asleep
-//! when it has cooled and its nodes barely move, and stays asleep until it is woken (drag, new
-//! data, resize).
+//! [`GraphSim`] is a deterministic force-directed layout: link springs, Barnes-Hut repulsion,
+//! damping and cooling (`alpha`); each step is a fixed tick. It sleeps once cooled and barely
+//! moving, until woken (drag, new data, resize).
 //!
-//! With a biome map (`GraphInput::map`, the normal case) the layout works in map units and every
-//! note lives in its folder's region:
-//! - a new note is born at [`BiomeMap::spawn`] inside its region (important notes nearer the
-//!   core), so a graph too big for physics is already laid out, without a single step;
-//! - repulsion acts within a region only, and a weak pull draws each note toward its region's
-//!   core;
-//! - the coast is a wall: a step that would leave the region slides along it or stops, and a
-//!   note outside (dropped there by a drag) is pulled back in, cooled or not;
-//! - a link across regions pulls with a capped force, so linked notes lean toward the facing
-//!   coasts instead of dragging regions together;
-//! - each region scales its repulsion and link length to its note count and area, so a crowded
-//!   region packs tighter instead of spilling over and a sparse one spreads out.
-//!
-//! Without a map (tests, a graph with no notes yet) the nodes are laid out freely around the
-//! origin with a weak centre pull.
-//!
-//! [`SimRunner`] steps a sim on its own thread at a fixed rate and publishes positions. While the
-//! sim sleeps the thread blocks on its command channel, so an idle graph costs nothing.
-//!
+//! With a biome map, each note lives in its folder's region: new notes spawn at
+//! [`BiomeMap::spawn`] (important ones nearer the core), so a graph too big for physics is laid
+//! out without a step; repulsion stays within a region with a weak pull to its core; the coast
+//! is a wall (a step that would leave slides or stops; a dragged note outside is pulled back
+//! in, cooled or not); cross-region links pull with a capped force toward facing coasts
+//! without dragging regions together; and each region scales repulsion and link length to its
+//! note count and area. Without a map, nodes spread freely around the origin with a weak
+//! centre pull. [`SimRunner`] steps a sim on its own thread at a fixed rate, publishing
+//! positions while asleep blocked on its command channel, so an idle graph costs nothing.
 //! [`Camera`] maps world to screen and back, and animates zoom, inertia and fitting.
 
 use std::{
@@ -38,6 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::graph_lens::Lens;
 use super::graph_map::{BiomeMap, OCEAN};
 
 pub type Vec2 = [f32; 2];
@@ -121,20 +110,17 @@ pub struct GraphInput {
     /// [`BiomeMap::spawn`] puts it. See `map_level::region_slots`.
     pub spawn_rank: Vec<f32>,
     /// Per node, a spot it is held at: no force moves it and it pushes nothing, but its links
-    /// still pull the other end. These are an open region's ghosts (`map_level::ghost_spot`).
-    /// Missing entries are free.
+    /// still pull the other end. An open region's ghosts (`map_level::ghost_spot`); missing free.
     pub fixed: Vec<Option<Vec2>>,
-    /// This graph is a part of a bigger one (an open region). The nodes it leaves out keep
-    /// their positions aside, by key, for when the whole graph comes back; a graph that is not
-    /// a part takes them back and forgets the rest.
+    /// Part of a bigger graph (an open region): left-out nodes keep positions aside by key for
+    /// the whole graph's return; a non-part graph takes them back and forgets the rest.
     pub part: bool,
 }
 
 /// Alpha after new data arrives in a running layout: warm enough to place new nodes, cool
 /// enough to keep the rest where the eye left it.
 const REHEAT: f32 = 0.4;
-/// Share of a region's equal-area radius its notes fill when they settle: snug interior fill
-/// with almost no empty margin inside the coastline.
+/// Share of a region's equal-area radius its notes fill when settled (snug, little margin).
 const REGION_FILL: f32 = 0.90;
 /// Bounds on a region's repulsion scale on the whole map and when opened as a section.
 const REGION_CHARGE: (f32, f32) = (1e-3, 1.5);
@@ -142,15 +128,13 @@ const OPEN_REGION_CHARGE_MAX: f32 = 6.0;
 /// Desired centre-to-centre node separation (world units) before allowing overlap when full.
 const MAP_MIN_SEP: f32 = 14.0;
 const OPEN_MIN_SEP: f32 = 28.0;
-/// The most a link across regions is stretched for its pull, in units of its rest length:
-/// enough to lean the two notes toward the facing coasts, not to drag them onto the coast.
+/// Most a cross-region link stretches for pull, in rest lengths: enough to lean, not drag.
 const CROSS_STRETCH: f32 = 1.0;
 /// In an open region, the strength all of a note's links to ghosts share at most (each takes
 /// `GHOST_PULL / degree`): a lean toward the coast they cross, not a drag onto it.
 const GHOST_PULL: f32 = 0.25;
-/// Share of an open region's link stiffness counted as a pull toward its core when its
-/// repulsion is scaled: links pull with less than their full stretch (they rest at a length), so
-/// counting all of it presses half the notes onto the coast.
+/// Share of an open region's link stiffness counted as core pull when scaling repulsion:
+/// links rest at a length, so counting all of them presses half the notes onto the coast.
 const LINK_HOLD: f32 = 0.5;
 /// Pull per tick toward the core for a note outside its region. Not cooled by `alpha`, so a note
 /// dropped in the ocean always goes home.
@@ -285,11 +269,10 @@ impl GraphSim {
         sim
     }
 
-    /// Replaces the graph. With `keep`, nodes whose key is already here keep their position and
-    /// speed, and nodes a part left out (see [`GraphInput::part`]) come back where they were;
-    /// new ones start next to a placed neighbour (in the same region), else where the map
-    /// spawns them (without a map, around the origin). A fixed node sits at its spot, and the
-    /// spot is never carried into the next graph.
+    /// Replaces the graph. With `keep`, known keys keep position and speed, and nodes a part
+    /// left out (see [`GraphInput::part`]) return where they were; new nodes start beside a
+    /// placed neighbour (same region), else at the map spawn (without a map, near the origin).
+    /// Fixed nodes sit at their spot, never carried into the next graph.
     pub fn set_graph(&mut self, input: &GraphInput, keep: bool) {
         let n = input.keys.len();
         let old_keys = std::mem::take(&mut self.keys);
@@ -398,9 +381,8 @@ impl GraphSim {
         if !self.part {
             self.parked.clear();
         }
-        // Linked nodes, in link order, to start a new node beside a placed neighbour. With a
-        // map, a whole new graph is spawned by the map instead, the same layout a graph over the
-        // physics cap keeps.
+        // Linked nodes, in link order, to place new nodes beside placed neighbours. With a map,
+        // a whole new graph is spawned by the map instead, as for a graph over the physics cap.
         let neighbours = (known < n && (known > 0 || self.map.is_none())).then(|| {
             let mut lists = vec![Vec::new(); n];
             for &(from, to) in &self.edges {
@@ -511,9 +493,9 @@ impl GraphSim {
                         self.members[region].push(node as u32);
                     }
                 }
-                // A region's notes settle into a disc of radius √(N·|charge|·scale / pull)
-                // around the core (2D repulsion against a linear pull fills a disc evenly), so
-                // the scale that fills `REGION_FILL` of the region's equal-area radius is:
+                // Notes settle in a disc of radius √(N·|charge|·scale / pull) around the core
+                // (2D repulsion against linear pull fills evenly), so scaling to fill
+                // `REGION_FILL` of the equal-area radius gives:
                 let (fill, pull, charge_max) = if self.part {
                     (
                         0.92_f32,
@@ -523,10 +505,9 @@ impl GraphSim {
                 } else {
                     (REGION_FILL, self.params.core_strength, REGION_CHARGE.1)
                 };
-                // In an open region the links between its notes, not the core pull, hold them
-                // together: a note linked all over the region is pulled toward the middle about
-                // as hard as the sum of its links' strengths. Counted in, the notes fill the
-                // land instead of a small disc around the core.
+                // In an open region, links rather than core pull hold notes together: one
+                // linked throughout is pulled to the middle about as hard as the sum of its
+                // link strengths. Counted in, notes fill the land, not a small central disc.
                 let mut stiffness = vec![0.0_f32; count];
                 if self.part {
                     for (link, &(from, to)) in self.edges.iter().enumerate() {
@@ -574,11 +555,10 @@ impl GraphSim {
                         f32::INFINITY,
                     )
                 } else {
-                    // On the whole biome map, cross-continent links must not drag notes onto the
-                    // facing coast (continent shape already carries a subtle link tendency). In an
-                    // open region (`self.part`), fixed ghosts off the coast still pull gently: a
-                    // ghost has few links, so its link would otherwise pull at nearly full
-                    // strength and many of them pile the notes on the coast facing the ghosts.
+                    // On the whole map, cross-continent links must not drag notes to the facing
+                    // coast (the continent shape already leans them that way). In an open region
+                    // (`self.part`), fixed ghosts off the coast still pull gently: a ghost has few
+                    // links, which would otherwise pull near full strength and pile notes on the coast.
                     if self.map.is_some() && !self.part {
                         self.link_strength[link] = 0.0;
                     } else if self.part {
@@ -872,9 +852,8 @@ impl GraphSim {
     }
 }
 
-/// The coast as a wall for a node inside `region` at `at` about to move by `step`: a step that
-/// stays on the land is kept; one that would leave it loses its part pointing away from the
-/// core, so the node slides along the coast; if even that leaves, the node stops.
+/// Coast wall for a node in `region` at `at` moving by `step`: keep steps staying on land; a
+/// step that leaves loses its outward part so the node slides along the coast, or stops.
 fn wall(map: &BiomeMap, region: u8, core: Vec2, at: Vec2, step: Vec2) -> Vec2 {
     if map.inside(region, [at[0] + step[0], at[1] + step[1]]) {
         return step;
@@ -1188,9 +1167,8 @@ impl SimRunner {
         self.send(Command::Pause(paused), !paused);
     }
 
-    /// Copies the latest frame into `into` and returns whether more frames are coming. The
-    /// positions are copied only when they changed since `into` was last filled, so an idle
-    /// graph costs nothing per frame however many nodes it has.
+    /// Copies the latest frame into `into` and returns whether more frames are coming. Positions
+    /// copy only when changed since `into` was last filled, so an idle graph costs nothing.
     pub fn latest(&self, into: &mut Frame) -> bool {
         let frame = self.lock();
         if into.version != frame.version || into.positions.len() != frame.positions.len() {
@@ -1263,9 +1241,8 @@ impl Worker {
         self.paused || self.sim.asleep() || self.sim.pos.len() > self.node_cap
     }
 
-    /// Publishes the state. The positions are copied (and the version bumped, which makes the
-    /// reader copy and re-index them) only when they changed: a command that moves nothing, such
-    /// as pausing a sleeping sim, costs the reader nothing.
+    /// Publishes the state. Positions copy (and the version bumps, so the reader copies and
+    /// re-indexes) only when changed: a no-op command like pausing a sleeping sim costs nothing.
     fn publish(&mut self, frame: &Mutex<Frame>) {
         let mut shared = frame.lock().unwrap_or_else(|poison| poison.into_inner());
         if self.stale || shared.positions.len() != self.sim.pos.len() {
@@ -1461,8 +1438,21 @@ impl Camera {
         delta
     }
 
-    /// The centre and zoom that show every point with a margin of `margin` screen pixels.
-    pub fn fit_for(&self, points: &[Vec2], margin: f32) -> Option<(Vec2, f32)> {
+    /// How far the view still is from `center` and `zoom`, in screen pixels.
+    fn gap_to(&self, center: Vec2, zoom: f32) -> f32 {
+        ((zoom - self.zoom) * self.viewport[0]).abs()
+            + ((center[0] - self.center[0]) * self.zoom).abs()
+            + ((center[1] - self.center[1]) * self.zoom).abs()
+    }
+
+    /// The centre and zoom that show every point, seen through `lens`, with a margin of
+    /// `margin` screen pixels.
+    pub fn fit_for<'a>(
+        &self,
+        points: impl IntoIterator<Item = &'a Vec2>,
+        margin: f32,
+        lens: Lens,
+    ) -> Option<(Vec2, f32)> {
         let mut min = [f32::MAX; 2];
         let mut max = [f32::MIN; 2];
         for point in points {
@@ -1477,9 +1467,15 @@ impl Camera {
         }
         let width = (max[0] - min[0]).max(1.0);
         let height = (max[1] - min[1]).max(1.0);
+        // The lens pushes points outwards, so the room is measured before it: the points it
+        // sends to the margin on each axis through the middle, where it stretches the most.
+        let half = [self.viewport[0] * 0.5, self.viewport[1] * 0.5];
+        let edge = [(half[0] - margin).max(0.0), (half[1] - margin).max(0.0)];
+        let right = lens.inverse(self.viewport, [half[0] + edge[0], half[1]]);
+        let bottom = lens.inverse(self.viewport, [half[0], half[1] + edge[1]]);
         let room = [
-            (self.viewport[0] - 2.0 * margin).max(1.0),
-            (self.viewport[1] - 2.0 * margin).max(1.0),
+            (2.0 * (right[0] - half[0])).max(1.0),
+            (2.0 * (bottom[1] - half[1])).max(1.0),
         ];
         let zoom = (room[0] / width).min(room[1] / height).clamp(MIN_ZOOM, 2.0);
         Some(([(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5], zoom))
@@ -1495,14 +1491,13 @@ impl Camera {
         if self.follow
             && let Some((center, zoom)) = fit
         {
-            moving |= self.ease_toward(center, zoom, fit_ease) > 0.05;
+            self.ease_toward(center, zoom, fit_ease);
+            // What is left of the way, not what this frame moved: the first frame after a rest
+            // has no `dt` and moves nothing, yet "Fit all" must still ask for the next one.
+            moving |= self.gap_to(center, zoom) > 0.5;
         } else if let Some((center, zoom)) = self.glide {
             self.ease_toward(center, zoom, fit_ease);
-            // What is left of the way, in pixels (the first frame, with no `dt`, moves nothing).
-            let gap = ((zoom - self.zoom) * self.viewport[0]).abs()
-                + ((center[0] - self.center[0]) * self.zoom).abs()
-                + ((center[1] - self.center[1]) * self.zoom).abs();
-            if gap > 0.5 {
+            if self.gap_to(center, zoom) > 0.5 {
                 moving = true;
             } else {
                 self.center = center;
@@ -1609,6 +1604,7 @@ mod tests {
                 let notes = (0..n).filter(|&i| group_of(i, groups) == group).count() as u32;
                 CatInput {
                     name: MAP_FOLDERS[group].to_owned(),
+                    label: None,
                     weight: notes as f32,
                     notes,
                 }
@@ -1655,17 +1651,28 @@ mod tests {
 
     #[test]
     fn the_same_seed_gives_the_same_layout_and_another_seed_does_not() {
-        let input = synthetic(120, 5, 7);
-        let mut first = GraphSim::new(&input, 42, Params::default());
-        let mut second = GraphSim::new(&input, 42, Params::default());
-        let mut other = GraphSim::new(&input, 43, Params::default());
-        for _ in 0..150 {
-            first.step();
-            second.step();
-            other.step();
+        for (case, input, other_input, other_seed) in [
+            ("no map", synthetic(120, 5, 7), synthetic(120, 5, 7), 43),
+            // On a map, another vault seed draws another map, so another layout.
+            (
+                "a map",
+                mapped(synthetic(240, 4, 7), 4, 3),
+                mapped(synthetic(240, 4, 7), 4, 4),
+                42,
+            ),
+        ] {
+            let mut first = GraphSim::new(&input, 42, Params::default());
+            let mut second = GraphSim::new(&input, 42, Params::default());
+            assert_eq!(first.positions(), second.positions(), "{case}");
+            let mut other = GraphSim::new(&other_input, other_seed, Params::default());
+            for _ in 0..150 {
+                first.step();
+                second.step();
+                other.step();
+            }
+            assert_eq!(first.positions(), second.positions(), "{case}");
+            assert_ne!(first.positions(), other.positions(), "{case}");
         }
-        assert_eq!(first.positions(), second.positions());
-        assert_ne!(first.positions(), other.positions());
     }
 
     #[test]
@@ -1854,26 +1861,6 @@ mod tests {
             .collect();
         let far_home = far.iter().filter(|&&node| !crosses(node)).count();
         assert!(far_home * 50 <= 600, "{far_home} of 600 notes on the coast");
-    }
-
-    #[test]
-    fn the_same_seed_gives_the_same_layout_on_the_map() {
-        let input = mapped(synthetic(240, 4, 7), 4, 3);
-        let mut first = GraphSim::new(&input, 42, Params::default());
-        let mut second = GraphSim::new(&input, 42, Params::default());
-        assert_eq!(first.positions(), second.positions());
-        for _ in 0..150 {
-            first.step();
-            second.step();
-        }
-        assert_eq!(first.positions(), second.positions());
-        // Another vault seed draws another map, so another layout.
-        let other_map = mapped(synthetic(240, 4, 7), 4, 4);
-        let mut other = GraphSim::new(&other_map, 42, Params::default());
-        for _ in 0..150 {
-            other.step();
-        }
-        assert_ne!(first.positions(), other.positions());
     }
 
     #[test]
@@ -2186,7 +2173,7 @@ mod tests {
             ..Camera::default()
         };
         let points = [[-500.0, 0.0], [500.0, 100.0], [0.0, -200.0]];
-        let fit = camera.fit_for(&points, 20.0);
+        let fit = camera.fit_for(&points, 20.0, Lens::OFF);
         for _ in 0..240 {
             camera.tick(1.0 / 60.0, fit);
         }

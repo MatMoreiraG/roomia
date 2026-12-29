@@ -3,6 +3,7 @@ members = [
     "crates/roomia-i18n",
     "crates/roomia-cli",
     "crates/roomia-core",
+    "crates/roomia-modeltest",
     "crates/roomia-platform",
     "crates/roomia-plugin",
     "crates/roomia-plugin-host",

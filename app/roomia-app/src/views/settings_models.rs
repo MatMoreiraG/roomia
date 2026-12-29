@@ -1,4 +1,4 @@
-//! GPUI view for the Settings "Models and defaults" page.
+//! GPUI view for the Settings "Models and efforts" page.
 //!
 //! Thin rendering and async save/load glue on top of `state::settings_models`.
 
@@ -14,7 +14,7 @@ use roomia_core::settings::{ModelPermission, SaveError};
 use super::{
     settings::{FILE_PAGE_INSET, SettingsWindow},
     settings_controls::{self, GroupEvent},
-    widgets::{hsla, wrapped_tip},
+    widgets::{button, hsla, wrapped_tip},
 };
 use crate::state::{
     settings_models::{
@@ -106,7 +106,7 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// Saves one model/effort mark or default star change to `settings.json` off the UI thread.
+    /// Saves one model or effort mark change to `settings.json` off the UI thread.
     pub(super) fn run_model_action(
         &mut self,
         action: ModelAction,
@@ -168,7 +168,9 @@ impl SettingsWindow {
         if self.view.busy {
             return;
         }
-        let room = self.room.as_deref().map(room_folder);
+        let Some(room) = self.room.as_deref().map(room_folder) else {
+            return;
+        };
         self.view.busy = true;
         self.view.status = None;
         cx.notify();
@@ -177,16 +179,11 @@ impl SettingsWindow {
             let reload_room = room.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    settings_models::run_pin_action(
-                        room.as_deref().unwrap_or(&std::path::PathBuf::from(".")),
-                        &job,
-                    )
-                })
+                .spawn(async move { settings_models::run_pin_action(&room, &job) })
                 .await;
             let pin_state = cx
                 .background_executor()
-                .spawn(async move { settings_models::load_pin_state(reload_room.as_deref()) })
+                .spawn(async move { settings_models::load_pin_state(Some(&reload_room)) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.view.busy = false;
@@ -212,7 +209,7 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// The "Models and defaults" page: title, file header, and one expandable block per account.
+    /// The "Models and efforts" page: title, file header, and one expandable block per account.
     pub(super) fn models_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -234,6 +231,37 @@ impl SettingsWindow {
                     .text_color(hsla(c.muted))
                     .pb(px(s.tiny))
                     .child(text::page_help()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .pb(px(s.tiny))
+                    .children(ModelPermission::ALL.into_iter().map(|mark| {
+                        let tint = match mark {
+                            ModelPermission::Blocked => c.bad,
+                            ModelPermission::Ask => c.warn,
+                            ModelPermission::Direct => c.good,
+                        };
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap(px(s.small))
+                            .text_size(px(s.text_small))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(tint))
+                                    .child(text::permission_label(mark)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(hsla(c.muted))
+                                    .child(text::permission_help(mark)),
+                            )
+                    })),
             );
 
         match &self.models_ui.catalogs {
@@ -249,31 +277,52 @@ impl SettingsWindow {
                 let default_pin = PinState::default();
                 let pin_state = self.models_ui.pin_state.as_ref().unwrap_or(&default_pin);
                 let page = build_page_from_catalogs(catalogs, &self.settings, pin_state);
+                if !page.accounts.is_empty() {
+                    let names: Vec<String> = page
+                        .accounts
+                        .iter()
+                        .map(|block| block.account.clone())
+                        .collect();
+                    let all_open = self
+                        .models_ui
+                        .all_expanded(names.iter().map(String::as_str));
+                    let any_open = self
+                        .models_ui
+                        .any_expanded(names.iter().map(String::as_str));
+                    let expand_btn = button(&theme, "models-expand-all", text::expand_all(), false)
+                        .when(all_open, |el| el.opacity(0.5).cursor_default())
+                        .when(!all_open, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.models_ui.expand_all(names.iter().map(String::as_str));
+                                cx.notify();
+                            }))
+                        });
+                    let collapse_btn =
+                        button(&theme, "models-collapse-all", text::collapse_all(), false)
+                            .when(!any_open, |el| el.opacity(0.5).cursor_default())
+                            .when(any_open, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.models_ui.collapse_all();
+                                    cx.notify();
+                                }))
+                            });
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s.small))
+                            .pb(px(s.tiny))
+                            .child(expand_btn)
+                            .child(collapse_btn),
+                    );
+                }
                 for (index, block) in page.accounts.iter().enumerate() {
                     list = list.child(self.account_block(index, block, cx));
                 }
             }
         }
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(hsla(theme.backdrop(c.base)))
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(FILE_PAGE_INSET))
-                    .pt(px(s.pad_small))
-                    .text_size(px(20.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(text::page_title()),
-            )
-            .child(self.file_header(Page::Models, cx))
-            .child(list)
-            .into_any_element()
+        self.file_frame(Page::Models, text::page_title(), list, cx)
     }
 
     /// One collapsible account block using `settings_controls::group_header`.
@@ -292,7 +341,7 @@ impl SettingsWindow {
         let header = settings_controls::group_header(
             &theme,
             ElementId::NamedInteger("models-account-header".into(), index as u64),
-            &block.header_title(),
+            &block.account,
             None,
             expanded,
             move |GroupEvent::Toggled, _, cx| {
@@ -327,8 +376,12 @@ impl SettingsWindow {
             ));
         }
 
-        // Pin mark or reservation mark, and the pin/unpin button.
-        let pin_mark = if block.pinned {
+        // Pin mark or reservation mark, and the pin/unpin button. Pins belong to a room, so with
+        // none selected there is nothing to pin to.
+        let room_open = self.room.is_some();
+        let pin_mark = if !room_open {
+            None
+        } else if block.pinned {
             Some(
                 div()
                     .pl(px(s.pad))
@@ -348,45 +401,51 @@ impl SettingsWindow {
             })
         };
 
-        let pin_button = if block.pinned {
+        let pin_button = if !room_open {
+            None
+        } else if block.pinned {
             let agent = block.account.clone();
             let action = PinAction::Unpin {
                 agent: agent.clone(),
             };
-            div()
-                .id(SharedString::from(format!("models-pin-{}", agent)))
-                .pl(px(s.pad))
-                .pb(px(2.0))
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.accent))
-                .cursor_pointer()
-                .hover(|style| style.text_color(hsla(c.accent_2)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.run_pin_action(action.clone(), cx);
-                }))
-                .child(text::unpin_button())
-                .into_any_element()
+            Some(
+                div()
+                    .id(SharedString::from(format!("models-pin-{}", agent)))
+                    .pl(px(s.pad))
+                    .pb(px(2.0))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.accent))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(hsla(c.accent_2)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_pin_action(action.clone(), cx);
+                    }))
+                    .child(text::unpin_button())
+                    .into_any_element(),
+            )
         } else if block.reservation.is_none() {
             let agent = block.account.clone();
             let action = PinAction::Pin {
                 agent: agent.clone(),
             };
-            div()
-                .id(SharedString::from(format!("models-pin-{}", agent)))
-                .pl(px(s.pad))
-                .pb(px(2.0))
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.accent))
-                .cursor_pointer()
-                .hover(|style| style.text_color(hsla(c.accent_2)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.run_pin_action(action.clone(), cx);
-                }))
-                .child(text::pin_button())
-                .into_any_element()
+            Some(
+                div()
+                    .id(SharedString::from(format!("models-pin-{}", agent)))
+                    .pl(px(s.pad))
+                    .pb(px(2.0))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.accent))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(hsla(c.accent_2)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_pin_action(action.clone(), cx);
+                    }))
+                    .child(text::pin_button())
+                    .into_any_element(),
+            )
         } else {
             // A reserved agent: show no pin button here (the owner must unpin it).
-            div().into_any_element()
+            None
         };
 
         let mut container = div()
@@ -401,7 +460,7 @@ impl SettingsWindow {
             .child(header)
             .child(status_el)
             .children(pin_mark)
-            .child(pin_button);
+            .children(pin_button);
 
         if expanded {
             let mut body = div()
@@ -454,7 +513,7 @@ impl SettingsWindow {
             .child(label)
     }
 
-    /// One model or effort row: star button, name (+ Unavailable pill + id), and 3-way control.
+    /// One model or effort row: name (+ Unavailable pill + id) and 3-way control.
     fn permission_row(
         &self,
         account: &str,
@@ -467,7 +526,6 @@ impl SettingsWindow {
         let c = &theme.colors;
         let kind = if is_effort { "effort" } else { "model" };
 
-        let star = self.star_button(account, is_effort, row, cx);
         let three_way = self.three_way_control(account, is_effort, row, cx);
 
         let show_id = !is_effort && row.label != row.id;
@@ -524,82 +582,8 @@ impl SettingsWindow {
             .py(px(4.0))
             .border_t_1()
             .border_color(hsla(c.line_soft))
-            .child(star)
             .child(name_col)
             .child(three_way)
-            .into_any_element()
-    }
-
-    fn star_button(
-        &self,
-        account: &str,
-        is_effort: bool,
-        row: &PermissionRow,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
-        let kind = if is_effort { "effort" } else { "model" };
-        let can_star = row.can_star();
-        let tip_text = if !can_star {
-            if is_effort {
-                text::star_blocked_effort_tip()
-            } else {
-                text::star_blocked_model_tip()
-            }
-        } else if row.starred {
-            text::star_default_tip()
-        } else {
-            text::star_set_tip()
-        };
-        let color = if row.starred {
-            c.warn
-        } else if can_star {
-            c.faint
-        } else {
-            c.faint.fade(0.4)
-        };
-        let glyph = if row.starred { "★" } else { "☆" };
-        let action = if is_effort {
-            ModelAction::StarEffort {
-                account: account.to_owned(),
-                effort: row.id.clone(),
-            }
-        } else {
-            ModelAction::StarModel {
-                account: account.to_owned(),
-                model: row.id.clone(),
-            }
-        };
-
-        div()
-            .id(SharedString::from(format!(
-                "models-star-{account}-{kind}-{}",
-                row.id
-            )))
-            .flex_none()
-            .size(px(s.button))
-            .rounded(px(theme.radii.button))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(s.text_label))
-            .text_color(hsla(color))
-            .tooltip(wrapped_tip(
-                tip_text.into(),
-                theme.clone(),
-                self.fonts.ui.clone(),
-                260.,
-            ))
-            .when(can_star, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.warn)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.run_model_action(action.clone(), false, cx);
-                    }))
-            })
-            .child(glyph)
             .into_any_element()
     }
 

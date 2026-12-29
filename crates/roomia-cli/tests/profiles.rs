@@ -144,6 +144,126 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
+fn settings_get_reads_and_set_and_unset_refuse_an_agent_job() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let file = fixture.config().join("settings.json");
+    let before = r#"{"poll": {"room_ms": 1500}}"#;
+    fs::write(&file, before)?;
+    for (key, value) in [
+        ("poll.room_ms", "1500"),
+        ("startup.tab", "leader"),
+        (
+            "model_permissions.accounts.codex.models.gpt-6.3-astra",
+            "direct",
+        ),
+    ] {
+        let got = fixture.roomia(&["settings", "get", key])?;
+        assert!(got.status.success(), "{}", stderr(&got));
+        assert_eq!(stdout(&got).trim(), value, "{key}");
+    }
+    let unknown = fixture.roomia(&["settings", "get", "no.such"])?;
+    assert!(!unknown.status.success());
+    assert!(
+        stderr(&unknown).contains("no setting no.such"),
+        "{}",
+        stderr(&unknown)
+    );
+
+    for args in [
+        &["settings", "set", "poll.room_ms", "2000"][..],
+        &["settings", "unset", "poll.room_ms"],
+    ] {
+        let refused = fixture.run(args, &[("ROOMIA_JOB", "abcde")], None)?;
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains("only the user"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    assert_eq!(fs::read_to_string(&file)?, before);
+    Ok(())
+}
+
+#[test]
+fn theme_and_hardware_read_and_refuse_to_write_from_an_agent_job() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::create_dir_all(fixture.config().join("themes"))?;
+    fs::write(
+        fixture.config().join("themes/storm.toml"),
+        "name = \"storm\"\n",
+    )?;
+    let hardware = fixture.config().join("hardware.toml");
+    fs::write(&hardware, "level = \"light\"\n")?;
+
+    let list = fixture.roomia(&["theme", "list"])?;
+    assert!(list.status.success(), "{}", stderr(&list));
+    assert_eq!(stdout(&list), "* default\n  storm\n");
+    let show = fixture.roomia(&["hardware", "show"])?;
+    assert!(show.status.success(), "{}", stderr(&show));
+    assert!(
+        stdout(&show).contains("level = light\n"),
+        "{}",
+        stdout(&show)
+    );
+
+    for args in [
+        &["theme", "set", "storm"][..],
+        &["hardware", "set", "level", "max"],
+    ] {
+        let refused = fixture.run(args, &[("ROOMIA_JOB", "abcde")], None)?;
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains("only the user"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    assert_eq!(fs::read_to_string(&hardware)?, "level = \"light\"\n");
+    assert!(!fixture.config().join("settings.json").exists());
+    Ok(())
+}
+
+#[test]
+fn room_and_profile_writes_refuse_an_agent_job_and_room_get_reads() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let created = fixture.roomia(&["init"])?;
+    assert!(created.status.success(), "{}", stderr(&created));
+    let room = fixture.room();
+    let read = || -> Result<(String, String)> {
+        Ok((
+            fs::read_to_string(room.join("room.toml"))?,
+            fs::read_to_string(room.join("routing.toml"))?,
+        ))
+    };
+    let before = read()?;
+
+    let got = fixture.roomia(&["room", "get", "vault.wiki"])?;
+    assert!(got.status.success(), "{}", stderr(&got));
+    assert_eq!(stdout(&got).trim(), "true");
+
+    for args in [
+        &["room", "set", "room.chairs", "7"][..],
+        &["profile", "keep", "standard"],
+        &["profile", "apply", "standard"],
+        &["profile", "save-as", "mine"],
+    ] {
+        for marker in ["ROOMIA_JOB", "ROOMIA_ROLE"] {
+            let refused = fixture.run(args, &[(marker, "junior")], None)?;
+            assert!(!refused.status.success(), "{args:?} {marker}");
+            assert!(
+                stderr(&refused).contains("only the user"),
+                "{args:?}: {}",
+                stderr(&refused)
+            );
+        }
+    }
+    assert_eq!(read()?, before);
+    assert!(!fixture.config().join("profiles/mine.toml").exists());
+    Ok(())
+}
+
+#[test]
 fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
     let fixture = Fixture::new()?;
     let plain = fixture.roomia(&["settings", "list"])?;
@@ -166,13 +286,7 @@ fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
         .strip_prefix("poll.room_ms  [advanced]  default: 1000  ")
         .expect("poll.room_ms is marked with its default");
     assert!(!help.is_empty());
-    for key in [
-        "startup.tab",
-        "layout.tabs",
-        "level",
-        "enabled",
-        "call_defaults.ACCOUNT.model",
-    ] {
+    for key in ["startup.tab", "layout.tabs", "level", "enabled"] {
         assert!(!line(key).expect(key).contains("[advanced]"), "{key}");
     }
     for key in [
@@ -217,7 +331,6 @@ fn settings_list_leaves_advanced_keys_out_and_all_marks_them() -> Result<()> {
         "reply_lines",
         "adapter",
         "config_dir",
-        "call_defaults.ACCOUNT.effort",
         "limits.five_hour",
         "limits.weekly",
     ] {
@@ -537,7 +650,11 @@ fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Resul
     assert!(stdout(&output).contains("mine is your default profile"));
     let text = fs::read_to_string(fixture.config().join("profiles/mine.toml"))?;
     assert!(text.contains("leader_may_change = []"), "{text}");
-    assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
+    let chairs = roomia_core::call_policy::RoomPolicy::default().chairs;
+    assert!(
+        text.contains(&format!("[room]\nchairs = {chairs}\n")),
+        "{text}"
+    );
     assert!(!legacy.exists());
     assert_eq!(fs::read_to_string(&archive)?, legacy_text);
     let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
@@ -637,7 +754,8 @@ fn setup_asks_each_setting_with_its_checkbox_and_asks_again_on_a_bad_answer() ->
     let short = fixture.run(&["setup", "--ask"], &[], Some("short\n"))?;
     assert!(short.status.success(), "{}", stderr(&short));
     let text = fs::read_to_string(fixture.config().join("profiles/short.toml"))?;
-    assert!(text.contains("chairs = 4"), "{text}");
+    let chairs = roomia_core::call_policy::RoomPolicy::default().chairs;
+    assert!(text.contains(&format!("chairs = {chairs}")), "{text}");
     assert!(!fixture.config().join("config.toml").exists());
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(fixture.config().join("settings.json"))?)?;

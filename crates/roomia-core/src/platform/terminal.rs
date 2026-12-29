@@ -10,6 +10,15 @@ use super::{AGENT_VARS, AGENTS, UserTerminal};
 
 /// Verify that a foreground command inherited its controlling terminal from a non-agent shell.
 pub fn user_terminal() -> Result<UserTerminal> {
+    verified_terminal(true)
+}
+
+/// [`user_terminal`]'s checks for a command whose standard input may be a pipe or a file.
+pub fn user_terminal_piped() -> Result<()> {
+    verified_terminal(false).map(drop)
+}
+
+fn verified_terminal(typed_input: bool) -> Result<UserTerminal> {
     use std::os::fd::AsRawFd;
 
     let terminal = fs::OpenOptions::new()
@@ -28,7 +37,7 @@ pub fn user_terminal() -> Result<UserTerminal> {
         )
     };
     ensure!(
-        session > 0 && session == input_session && foreground == group,
+        session > 0 && (!typed_input || session == input_session) && foreground == group,
         "requires an interactive terminal in the foreground of its controlling session"
     );
 
@@ -88,7 +97,8 @@ pub(crate) fn verify_user_terminal(pid: u32) -> Result<()> {
         };
         ensure!(
             !agent_command && !agent_env && executable != "script",
-            "requires a user terminal outside agent and script sessions"
+            "requires a user terminal outside agent and script sessions: open a terminal window \
+             yourself (not one started by an AI agent or a script) and run the same command there"
         );
         ensure!(parent != pid, "invalid terminal process ancestry");
         pid = parent;

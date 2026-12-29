@@ -19,7 +19,8 @@ use roomia_core::{
     roles::Role,
     room::Room,
     vault::{
-        NewNote, NoteActor, NoteChange, Vault,
+        Names, NewNote, NoteActor, NoteChange, Vault,
+        affects::{Affects, FileRow, Look},
         claims::{Claim, ClaimCheck},
         explain_run::{Answer, Explained, Progress},
         garden::{self, Batch, GardenAuthor, GardenRun},
@@ -27,7 +28,7 @@ use roomia_core::{
         lint::LintReport,
         metrics,
         note::NoteType,
-        retrieve,
+        obsidian, parts, retrieve,
     },
 };
 
@@ -237,6 +238,254 @@ pub fn change_note(room: &Room, slug: &str, change: NoteChange) -> Result<()> {
         return Ok(());
     }
     with_actor(room, |actor| vault.change_note(actor, slug, change))
+}
+
+fn existing(room: &Room) -> Result<Vault> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
+    Ok(vault)
+}
+
+/// `roomia vault path`.
+pub fn root(room: &Room) -> Result<PathBuf> {
+    Ok(existing(room)?.root().to_owned())
+}
+
+/// `roomia vault open`: the app's "Open this vault in Obsidian".
+pub fn open(room: &Room) -> Result<()> {
+    let root = root(room)?;
+    ensure!(
+        obsidian::status(&root) == obsidian::ObsidianVault::Known,
+        "{}",
+        obsidian::help_text(&root)
+    );
+    roomia_platform::desktop::open(obsidian::open_link(&root).as_ref())
+        .context("could not open Obsidian")
+}
+
+/// `roomia note edit`. The caller has checked that the user runs it.
+pub fn edit_user_note(room: &Room, slug: &str, text: &str) -> Result<()> {
+    let vault = existing(room)?;
+    let path = vault.user_note(slug)?;
+    vault.save_user_note(NoteActor::User, &path, text)
+}
+
+/// `roomia note delete`: returns where the note went. The caller has checked that the user
+/// runs it.
+pub fn delete_user_note(room: &Room, slug: &str) -> Result<PathBuf> {
+    let vault = existing(room)?;
+    let path = vault.user_note(slug)?;
+    vault
+        .delete_note(NoteActor::User, &path)?
+        .context("no vault yet: run `roomia vault init`")
+}
+
+/// `roomia note new-user [TITLE] [--file F]`: creates `user/NAME.md` and returns where it is.
+/// The name comes from the title, else from the time. The caller has checked that the user runs
+/// it.
+pub fn new_user_note(room: &Room, title: Option<&str>, file: Option<&Path>) -> Result<PathBuf> {
+    let vault = existing(room)?;
+    let title = title.map(str::trim).filter(|title| !title.is_empty());
+    let text = match file {
+        Some(file) => std::fs::read_to_string(file)
+            .with_context(|| format!("could not read {}", file.display()))?,
+        None => title.map_or_else(String::new, |title| format!("# {title}\n\n")),
+    };
+    let stem = match title {
+        Some(title) => {
+            // A cut can land on a joining dash.
+            let stem: String = roomia_core::vault::slug(title).chars().take(100).collect();
+            stem.trim_end_matches('-').to_owned()
+        }
+        None => format!("note-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")),
+    };
+    let folder = vault.root().join("user");
+    std::fs::create_dir_all(&folder)
+        .with_context(|| format!("could not create {}", folder.display()))?;
+    for number in 1..=100 {
+        let name = if number == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}-{number}.md")
+        };
+        let path = folder.join(&name);
+        // Taking the name first keeps an existing note from being written over.
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not create {}", path.display()));
+            }
+        }
+        if let Err(error) = vault.save_user_note(NoteActor::User, &format!("user/{name}"), &text) {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        return Ok(path);
+    }
+    bail!("no unused file name for {stem} under user/")
+}
+
+/// `roomia note copy NAME`: returns where the copy is. The caller has checked that the user
+/// runs it.
+pub fn copy_to_user_note(room: &Room, name: &str) -> Result<PathBuf> {
+    existing(room)?
+        .copy_note(NoteActor::User, name, None)?
+        .context("no vault yet: run `roomia vault init`")
+}
+
+/// `roomia vault affects PATH`: for a file or a note, what its file note affects and the notes
+/// that link to the note.
+pub fn affects(room: &Room, cwd: &Path, path: &Path) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let listed = vault.all_notes(false)?;
+    let names = Names::new(
+        listed
+            .iter()
+            .map(|listed| (listed.path.as_str(), listed.note.aliases())),
+    );
+    let relative = workspace_relative(&workspace, cwd, path)
+        .ok()
+        .filter(|relative| !relative.is_empty());
+    let file_note = relative.as_deref().and_then(|file| {
+        listed.iter().position(|listed| {
+            let note = &listed.note;
+            note.note_type() == Some("file")
+                && !note.belongs_to_user()
+                && note.status() != Some("removed")
+                && (note.field("path") == Some(file) || note.paths().contains(&file))
+        })
+    });
+    let found = file_note.or_else(|| path.to_str().and_then(|name| names.named(name)));
+    let Some(at) = found else {
+        let file = relative
+            .filter(|relative| workspace.join(relative).exists())
+            .with_context(|| format!("no file or note matches {}", path.display()))?;
+        let mut out = format!("{file} has no file note, so what it affects is not known.\n");
+        let anchored = vault.notes(&file)?;
+        let anchored: Vec<String> = anchored.iter().map(|found| found.path.clone()).collect();
+        section_all(&mut out, "Notes anchored at it", &anchored);
+        return Ok(out);
+    };
+    let target = &listed[at];
+    let mut out = format!("{}\n", target.path);
+    match vault.affects(&target.path)? {
+        Some(found) => write_affects(&mut out, &found),
+        None => {
+            let anchors: Vec<String> = target.note.paths().into_iter().map(str::to_owned).collect();
+            section_all(&mut out, "Anchored at", &anchors);
+        }
+    }
+    let backlinks: Vec<String> = listed
+        .iter()
+        .enumerate()
+        .filter(|(other, listed)| {
+            *other != at
+                && listed
+                    .note
+                    .links()
+                    .iter()
+                    .any(|link| names.named(link) == Some(at))
+        })
+        .map(|(_, listed)| listed.path.clone())
+        .collect();
+    if backlinks.is_empty() {
+        out.push_str("No backlinks.\n");
+    } else {
+        section_all(&mut out, "Linked from", &backlinks);
+    }
+    Ok(out)
+}
+
+fn write_affects(out: &mut String, found: &Affects) {
+    let count =
+        |lines: &Option<usize>| lines.map_or_else(String::new, |lines| format!(" ({lines} lines)"));
+    let look = match &found.look {
+        Look::Fresh => "fresh".to_owned(),
+        Look::Untied => "names no code".to_owned(),
+        Look::Little { lines } => format!("changed a little{}", count(lines)),
+        Look::Changed { path, lines } => format!("{path} changed{}", count(lines)),
+        Look::Gone { path } => format!("{path} is gone"),
+        Look::Unknown { path } => format!("nothing to compare {path} with"),
+    };
+    let _ = writeln!(out, "File: {} ({look})", found.file);
+    let row = |row: &FileRow| match &row.note {
+        Some(note) => format!("{} ({note})", row.file),
+        None => row.file.clone(),
+    };
+    let users: Vec<String> = found.users.iter().map(row).collect();
+    if users.is_empty() {
+        out.push_str("No file was found that imports it.\n");
+    } else {
+        section_all(out, "Imported by", &users);
+    }
+    if found.further > 0 {
+        let _ = writeln!(out, "{} more files import one of these.", found.further);
+    }
+    if found.tested_inside {
+        out.push_str("The file holds tests of its own.\n");
+    }
+    let tests: Vec<String> = found.tests.iter().map(row).collect();
+    section_all(out, "Tests", &tests);
+    section_all(out, "Commands a job runs for it", &found.commands);
+    if !found.trusted && !found.commands.is_empty() {
+        out.push_str("The workspace is not trusted: jobs land without running them.\n");
+    }
+    section_all(out, "Decisions and problems", &found.tied);
+    section_all(out, "Room rules", &found.room_rules);
+}
+
+/// Like [`section`], with no cap; nothing when `items` is empty.
+fn section_all(out: &mut String, title: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "{title}: {}", items.len());
+    for item in items {
+        let _ = writeln!(out, "- {item}");
+    }
+}
+
+/// `roomia vault explain --list`: one line per wiki part with its state, the age of an outdated
+/// one and its estimated tokens. No model call.
+pub fn list_parts(room: &Room) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.wiki() {
+        return Ok("The wiki is off. Memory keeps working.\n".to_owned());
+    }
+    let options = inventory::Options {
+        room: Some(room.path().to_owned()),
+        ..Default::default()
+    };
+    let records = room.path().join(parts::RECORDS_FILE);
+    let listing = parts::list(&workspace, &records, &options)?;
+    if listing.parts.is_empty() {
+        return Ok("No parts to explain.\n".to_owned());
+    }
+    let now = chrono::Utc::now();
+    let mut out = String::new();
+    for part in &listing.parts {
+        let state = match part.state {
+            parts::State::NeverDone => "never done".to_owned(),
+            parts::State::UpToDate => "up to date".to_owned(),
+            parts::State::OutOfDate { since } => {
+                let minutes = (now - since).num_minutes().max(0);
+                let age = match minutes {
+                    0..60 => format!("{minutes}m"),
+                    60..1440 => format!("{}h", minutes / 60),
+                    _ => format!("{}d", minutes / 1440),
+                };
+                format!("out of date for {age}")
+            }
+        };
+        let _ = writeln!(out, "{}  {state}  ~{} tokens", part.name, part.tokens);
+    }
+    Ok(out)
 }
 
 fn with_actor<T>(room: &Room, run: impl FnOnce(NoteActor<'_>) -> Result<T>) -> Result<T> {
@@ -546,16 +795,44 @@ struct GardenCall {
     text: String,
 }
 
-/// Runs one read-only garden job on `agent` (`auto` routes it by `kind = "vault"`) and waits
-/// for its reply.
-fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Result<GardenCall> {
+/// The agent a garden call goes to and the model it names, if any.
+#[derive(Clone, Copy)]
+struct Writer<'a> {
+    /// `auto` routes the call by `kind = "vault"`.
+    agent: &'a str,
+    model: Option<&'a str>,
+}
+
+impl<'a> Writer<'a> {
+    /// `agent` with its own default model.
+    fn of(agent: &'a str) -> Self {
+        Self { agent, model: None }
+    }
+}
+
+/// The gardeners of a run.
+#[derive(Clone, Copy)]
+struct Gardeners<'a> {
+    /// Agents listing `routes = ["vault"]`, for the retry.
+    names: &'a [String],
+    /// Who each batch goes to first.
+    first: Writer<'a>,
+}
+
+/// Runs one read-only garden job by `writer` and waits for its reply.
+fn call_gardener(
+    room: &Room,
+    writer: Writer<'_>,
+    packet: &str,
+    batch: &Batch,
+) -> Result<GardenCall> {
     call_garden_job(
         room,
-        agent,
+        writer.agent,
         packet,
-        (agent == "auto").then_some(garden::ROUTE_KIND),
+        (writer.agent == "auto").then_some(garden::ROUTE_KIND),
         format!("{}{}", garden::BATCH_REASON_PREFIX, batch.id),
-        None,
+        writer.model,
         false,
         None,
     )
@@ -580,9 +857,8 @@ fn call_garden_job(
         packet,
         crate::calls::Options {
             model: model.map(str::to_owned),
-            model_reason: model.map(|_| {
-                "The person picked this reviewer model in the Memory tab's review card.".to_owned()
-            }),
+            model_reason: model
+                .map(|_| "The person picked this model for the vault work.".to_owned()),
             kind: kind.map(str::to_owned),
             read_only: true,
             role: role.map(|role| role.name().to_owned()),
@@ -833,6 +1109,8 @@ fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Resul
         }
     };
     let language = language.map_or_else(app_language, str::to_owned);
+    // `wiki_model` is read only with a `wiki_agent`, so it never reaches a default agent.
+    let model = vault.wiki_model();
     while vault.wiki() && vault.wiki_auto_update() {
         let Some((parts, files)) = vault.take_wiki_auto()? else {
             break;
@@ -845,7 +1123,8 @@ fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Resul
                 let reason = AUTO_EXPLAIN_REASON.to_owned();
                 // A writer only reads, as in `explain`.
                 let role = Some(roomia_core::roles::Role::Viewer);
-                let call = call_garden_job(room, &agent, prompt, None, reason, None, true, role)?;
+                let model = model.as_deref();
+                let call = call_garden_job(room, &agent, prompt, None, reason, model, true, role)?;
                 Ok(Answer {
                     text: call.text,
                     writer: call.account,
@@ -893,18 +1172,20 @@ fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Resul
     Ok(true)
 }
 
-/// `roomia vault explain --part NAME... [--apply --agent A]`: the wiki pages of the chosen
-/// parts, from one read-only job per planned call, going on from the run log. Without `--apply`
-/// only what is left is shown. Lines are printed as things happen; the app reads them. With
-/// `stop_on_stdin`, a line or the end of standard input stops the run once the call that is out
-/// has its reply.
+/// `roomia vault explain --part NAME... [--apply --agent A]`: wiki pages for the chosen parts
+/// from one read-only job per planned call, continuing from the run log. Without `--apply`,
+/// shows only what is left. Prints lines as they happen for the app. With `stop_on_stdin`, a
+/// line or EOF stops the run once calls in flight finish.
+#[allow(clippy::too_many_arguments)]
 pub fn explain(
     room: &Room,
     parts: &[String],
     agent: Option<&str>,
+    model: Option<&str>,
     language: Option<&str>,
     apply: bool,
     stop_on_stdin: bool,
+    parallel: u8,
 ) -> Result<()> {
     let vault = Vault::at(room.path(), &room.workspace());
     let planned = vault.explain_plan(&parts.iter().cloned().collect())?;
@@ -926,13 +1207,14 @@ pub fn explain(
     if stop_on_stdin {
         stop_on_input(stop.clone());
     }
-    let done = vault.run_explain(
+    let done = vault.run_explain_parallel(
         &planned,
         &language,
+        usize::from(parallel),
         |prompt| {
             let reason = EXPLAIN_REASON.to_owned();
             let role = Some(Role::Viewer);
-            let call = call_garden_job(room, agent, prompt, None, reason, None, true, role)?;
+            let call = call_garden_job(room, agent, prompt, None, reason, model, true, role)?;
             Ok(Answer {
                 text: call.text,
                 writer: call.account,
@@ -1005,24 +1287,36 @@ fn say_review(done: &Explained) {
 fn explain_step(step: Progress<'_>) {
     match step {
         Progress::Calls(total) => say(&format!("Explain: {total} calls to make.")),
-        Progress::LeftOut { file, reason } => say(&format!("  left out {file}: {reason}")),
+        Progress::LeftOut {
+            number,
+            file,
+            reason,
+        } => {
+            let prefix = number.map_or_else(String::new, |n| format!("call {n}: "));
+            say(&format!("  {prefix}left out {file}: {reason}"));
+        }
+        Progress::Failed { number } => say(&format!("  call {number} failed")),
         Progress::Calling {
             number,
             total,
             files,
         } => say(&format!("Explain call {number} of {total}: {files} files")),
         Progress::Answered {
+            number,
             notes,
             claims,
             rejected,
         } => {
-            say(&format!("  {notes} notes, {claims} claims"));
+            say(&format!("  call {number}: {notes} notes, {claims} claims"));
             for refused in rejected {
                 let file = refused.file.as_deref().unwrap_or("the reply");
                 let line = refused
                     .line
                     .map_or_else(String::new, |line| format!(" (reply line {line})"));
-                say(&format!("  refused {file}{line}: {}", refused.reason));
+                say(&format!(
+                    "  call {number}: refused {file}{line}: {}",
+                    refused.reason
+                ));
             }
         }
     }
@@ -1049,14 +1343,14 @@ fn garden_attempt(
     vault: &Vault,
     found: &inventory::Inventory,
     batch: &Batch,
-    agent: &str,
+    writer: Writer<'_>,
     attempt: u32,
     budget: &Mutex<Budget>,
 ) -> Result<Option<GardenRun>> {
     if batch.items.len() == 1 && batch.items[0].refresh {
         let chunks = vault.refresh_chunks(&batch.items[0])?;
         if chunks.len() > 1 {
-            return refresh_attempt(room, vault, found, batch, agent, attempt, budget);
+            return refresh_attempt(room, vault, found, batch, writer, attempt, budget);
         }
     }
     let packet = vault.garden_packet(batch, found)?;
@@ -1079,7 +1373,7 @@ fn garden_attempt(
         notes: notes.clone(),
         ..GardenRun::default()
     };
-    match call_gardener(room, agent, &packet, batch) {
+    match call_gardener(room, writer, &packet, batch) {
         Ok(call) => {
             run.agent = call.agent;
             run.account = call.account;
@@ -1110,7 +1404,7 @@ fn garden_attempt(
             }
         }
         Err(error) => {
-            run.agent = agent.to_owned();
+            run.agent = writer.agent.to_owned();
             run.error = Some(format!("{error:#}"));
             run.rejected = every_note(&notes, "the call failed");
         }
@@ -1169,7 +1463,7 @@ fn refresh_attempt(
     vault: &Vault,
     found: &inventory::Inventory,
     batch: &Batch,
-    agent: &str,
+    writer: Writer<'_>,
     attempt: u32,
     budget: &Mutex<Budget>,
 ) -> Result<Option<GardenRun>> {
@@ -1196,7 +1490,7 @@ fn refresh_attempt(
             }
             budget.spent = budget.spent.saturating_add(estimate);
         }
-        match call_gardener(room, agent, packet, batch) {
+        match call_gardener(room, writer, packet, batch) {
             Ok(call) => {
                 run.agent = call.agent.clone();
                 run.account = call.account.clone();
@@ -1219,7 +1513,7 @@ fn refresh_attempt(
             Err(error) => {
                 let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
                 budget.spent = budget.spent.saturating_sub(estimate);
-                run.agent = agent.to_owned();
+                run.agent = writer.agent.to_owned();
                 run.error = Some(format!("{error:#}"));
                 Err(error)
             }
@@ -1273,7 +1567,7 @@ fn garden_batch(
     vault: &Vault,
     found: &inventory::Inventory,
     batch: &Batch,
-    gardeners: &[String],
+    gardeners: Gardeners<'_>,
     budget: &Mutex<Budget>,
 ) -> Result<BatchReport> {
     let mut report = BatchReport {
@@ -1284,7 +1578,7 @@ fn garden_batch(
         stop_line: false,
     };
     eprintln!("Garden: {} ({} notes)...", batch.id, batch.items.len());
-    let Some(first) = garden_attempt(room, vault, found, batch, "auto", 1, budget)? else {
+    let Some(first) = garden_attempt(room, vault, found, batch, gardeners.first, 1, budget)? else {
         report.halt = Some(Halt::Budget);
         report.stop_line = true;
         return Ok(report);
@@ -1302,6 +1596,7 @@ fn garden_batch(
         return Ok(report);
     }
     let other = gardeners
+        .names
         .iter()
         .find(|agent| **agent != first.agent && **agent != first.account);
     let Some(other) = other else {
@@ -1313,7 +1608,7 @@ fn garden_batch(
         return Ok(report);
     };
     let again = batch.only(&retry);
-    match garden_attempt(room, vault, found, &again, other, 2, budget)? {
+    match garden_attempt(room, vault, found, &again, Writer::of(other), 2, budget)? {
         Some(second) => {
             run_line(&mut report.text, &second);
             review_run(room, vault, &second, &mut report.text);
@@ -1377,11 +1672,13 @@ fn run_line(out: &mut String, run: &GardenRun) {
     }
 }
 
-/// `roomia vault garden [--apply] [--only PATH] [--packet N]`: without `--apply`, the batches
-/// the stubs and queue make and the day's budget (or batch N's prompt); with it, one read-only `kind = "vault"` job per batch, in
-/// parallel up to the free chairs and `garden.max_parallel`, each reply validated and filed,
-/// failed notes retried once on another agent listing `routes = ["vault"]`,
-/// until the batches or `[vault] garden_daily_tokens` run out.
+/// `roomia vault garden [--apply] [--only PATH] [--packet N]`: without `--apply`, shows the
+/// batches from stubs and queue plus the day's budget (or batch N's prompt). With it, runs one
+/// read-only `kind = "vault"` job per batch, in parallel up to free chairs and
+/// `garden.max_parallel`, validating and filing each reply; failed notes retry once on
+/// another agent listing `routes = ["vault"]`, until batches or `[vault] garden_daily_tokens`
+/// run out. `agent` takes each batch first instead of the routed one, with `model` if named.
+#[allow(clippy::too_many_arguments)]
 pub fn garden(
     room: &Room,
     cwd: &Path,
@@ -1389,6 +1686,8 @@ pub fn garden(
     only: Option<&Path>,
     packet: Option<usize>,
     count: Option<usize>,
+    agent: Option<&str>,
+    model: Option<&str>,
 ) -> Result<String> {
     let workspace = room.workspace();
     let vault = Vault::at(room.path(), &workspace);
@@ -1474,7 +1773,20 @@ pub fn garden(
         budget.limit > 0,
         "[vault] garden_daily_tokens is 0 in room.toml: gardening is off"
     );
-    apply_batches(room, &vault, &found, batches, &gardeners, budget, &mut out)?;
+    if let Some(agent) = agent {
+        ensure!(
+            gardeners.iter().any(|name| name == agent),
+            "{agent} does not list routes = [\"vault\"] in routing.toml"
+        );
+    }
+    let gardeners = Gardeners {
+        names: &gardeners,
+        first: Writer {
+            agent: agent.unwrap_or("auto"),
+            model,
+        },
+    };
+    apply_batches(room, &vault, &found, batches, gardeners, budget, &mut out)?;
     Ok(out)
 }
 
@@ -1487,7 +1799,7 @@ fn apply_batches(
     vault: &Vault,
     found: &inventory::Inventory,
     batches: Vec<Batch>,
-    gardeners: &[String],
+    gardeners: Gardeners<'_>,
     budget: Budget,
     out: &mut String,
 ) -> Result<()> {
@@ -1662,7 +1974,10 @@ pub fn run_auto_batches(room: &Room) -> Result<String> {
         &vault,
         &found,
         picked,
-        &gardeners,
+        Gardeners {
+            names: &gardeners,
+            first: Writer::of("auto"),
+        },
         Budget { date, spent, limit },
         &mut out,
     )?;
@@ -1690,6 +2005,38 @@ pub fn find(room: &Room, term: &str) -> Result<String> {
     let hits = vault.find(term)?;
     log_lookup(room, term, !hits.is_empty());
     Ok(retrieve::format_find(term, &hits))
+}
+
+/// What `roomia vault find --all TERM` prints: every match, each with its first section, with
+/// no byte limit.
+pub fn find_all(room: &Room, term: &str) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok(NO_VAULT.to_owned());
+    }
+    let hits = vault.find_all(term)?;
+    log_lookup(room, term, !hits.is_empty());
+    if hits.is_empty() {
+        return Ok(retrieve::format_find(term, &hits));
+    }
+    let mut out = String::new();
+    for hit in &hits {
+        let mut tags = vec![hit.kind.as_str()];
+        tags.extend(hit.status.as_deref());
+        tags.extend(hit.stale);
+        let _ = write!(out, "- {} ({})", hit.path, tags.join(", "));
+        if !hit.markers.is_empty() {
+            let _ = write!(out, " {}", hit.markers);
+        }
+        if !hit.summary.is_empty() {
+            let _ = write!(out, ": {}", hit.summary);
+        }
+        out.push('\n');
+        if !hit.section.is_empty() {
+            let _ = writeln!(out, "  {}", hit.section);
+        }
+    }
+    Ok(out)
 }
 
 /// What `roomia vault log` prints: one line per session that passes `filter`, newest first.

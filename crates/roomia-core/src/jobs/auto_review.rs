@@ -227,8 +227,8 @@ fn pick_reviewer(room: &Room, policy: &MergePolicy, author: &str) -> Result<Pick
             .name()
             .to_owned())
     };
-    let defaults = crate::settings::SettingsFile::load_default()
-        .map(|file| file.settings().call_defaults.clone())
+    let general = crate::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
         .unwrap_or_default();
     let named = policy.auto_review_agent.trim();
     if !named.is_empty() {
@@ -238,7 +238,7 @@ fn pick_reviewer(room: &Room, policy: &MergePolicy, author: &str) -> Result<Pick
         let model = reviewer_model(&adapter, &policy.auto_review_model);
         let runs = model
             .as_deref()
-            .or_else(|| settings.default_model(&agent, &defaults));
+            .or_else(|| settings.default_model(&agent, &general));
         let theirs = provider(&adapter, runs)
             .with_context(|| format!("cannot tell the provider of {agent}"))?;
         ensure!(

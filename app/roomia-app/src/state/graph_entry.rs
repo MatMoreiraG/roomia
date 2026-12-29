@@ -1,12 +1,15 @@
-//! Entry pages of the vault (`index.md`, `Start.md` at the root, `type: index`, `entry: true`).
+//! Entry pages of the vault (`index.md`, `Start.md` at the root, `type: index`, `entry: true`, and
+//! the pages directly under `wiki/`, which list every other page).
 //! They link to nearly everything, so the graph leaves their links out: no springs, no drawn
 //! edges, no backlinks for what they point at. They stay as small, fixed-size nodes.
 
+use super::lands::is_index_page;
 use super::memory::GraphFacts;
 
 /// Whether a note is an entry page. `path` is the path in the vault.
 pub fn is_entry_note(path: &str, note_type: Option<&str>, entry_flag: bool) -> bool {
     entry_flag
+        || is_index_page(path)
         || note_type.is_some_and(|kind| kind.trim().eq_ignore_ascii_case("index"))
         || (!path.contains('/')
             && (path.eq_ignore_ascii_case("index.md") || path.eq_ignore_ascii_case("start.md")))
@@ -45,5 +48,7 @@ mod tests {
         assert!(is_entry_note("concepts/map.md", Some("index"), false));
         assert!(is_entry_note("concepts/map.md", None, true));
         assert!(!is_entry_note("concepts/map.md", Some("rule"), false));
+        assert!(is_entry_note("wiki/All files.md", None, false));
+        assert!(!is_entry_note("wiki/files/README.md.md", None, false));
     }
 }

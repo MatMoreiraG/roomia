@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use chrono::{DateTime, Local};
 use roomia_plugin::activity_log::{self, Decision, Filter, LogError, Record, Status};
 
 const PAGE_SIZE: usize = 200;
@@ -47,11 +48,22 @@ impl From<Record> for Row {
             _ => Outcome::Error,
         };
         Self {
-            at: record.at,
+            at: local_time(record.at),
             call: record.call,
             outcome,
             host,
         }
+    }
+}
+
+/// The log's UTC time in the user's zone; a time that does not parse is shown as stored.
+fn local_time(at: String) -> String {
+    match DateTime::parse_from_rfc3339(&at) {
+        Ok(time) => time
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        Err(_) => at,
     }
 }
 
@@ -152,7 +164,11 @@ mod tests {
             .args("method=GET host=example.org redirect_host=other.org", b"")
             .at(Utc.with_ymd_and_hms(2026, 12, 13, 10, 0, 1).unwrap());
         let row = Row::from(writer.append(entry).unwrap());
-        assert_eq!(row.at, "2026-12-13T10:00:01.000Z");
+        let local = Utc
+            .with_ymd_and_hms(2026, 12, 13, 10, 0, 1)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(row.at, local.format("%Y-%m-%d %H:%M:%S").to_string());
         assert_eq!(row.call, "net.fetch");
         assert_eq!(row.outcome, Outcome::Allowed);
         assert_eq!(row.host.as_deref(), Some("example.org"));

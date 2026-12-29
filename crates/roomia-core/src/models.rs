@@ -1,4 +1,4 @@
-//! The models the Settings "Default model" dropdown knows for an account, and what is known about
+//! The models the Settings "Models and efforts" page knows for an account, and what is known about
 //! the account's access to each ([`ModelState`]).
 //!
 //! Roomia refreshes the CLI catalogs at most once an hour. Picker lookups use the resulting
@@ -57,10 +57,10 @@ impl ModelTier {
     }
 }
 
-/// One entry of the dropdown.
+/// One entry of a catalog list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelChoice {
-    /// What `call_defaults.<account>.model` stores.
+    /// The id a call names.
     pub id: String,
     pub label: String,
     /// `Some(true)` free or included in the plan, `Some(false)` paid, `None` not in the research
@@ -215,8 +215,8 @@ pub fn fit_effort<'a, T: AsRef<str>>(current: Option<&str>, valid: &'a [T]) -> O
 }
 
 const CLAUDE: [&str; 4] = [
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-haiku-5-5",
     "claude-fable-5-2",
 ];
@@ -1323,13 +1323,13 @@ mod tests {
         assert_eq!(
             ids(&models),
             [
-                "claude-opus-5-5",
-                "claude-sonnet-5-5",
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
                 "claude-haiku-5-5",
                 "claude-fable-5-2"
             ]
         );
-        assert_eq!(models[0].label, "Opus 5.5");
+        assert_eq!(models[0].label, "Opus 5.6");
         assert_eq!(models[0].tier, Some(ModelTier::Opus));
         assert_eq!(models[3].free, Some(false));
         assert_eq!(models[3].tier, None);
@@ -1474,6 +1474,8 @@ mod tests {
             // claude
             ("claude-opus-5-5", "Opus 5.5"),
             ("claude-sonnet-5-5", "Sonnet 5.5"),
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-sonnet-5-6", "Sonnet 5.6"),
             ("claude-haiku-5-5", "Haiku 5.5"),
             ("claude-fable-5-2", "Fable 5.2"),
             ("claude-opus-5-5[1m]", "Opus 5.5 [1m]"),

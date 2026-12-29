@@ -1,11 +1,8 @@
-//! Which control edits a setting and the state behind each control, with no GPUI types and no file
-//! I/O.
-//!
-//! The owner's rule, by value type: a switch for a bool; a dropdown for a few fixed choices; a
-//! dropdown with an Other entry that turns into a text field when Other is picked; checkboxes for
-//! a multi-select; a plain text field only as a last resort; an ordered list for a preferred-first
-//! list; a number with a unit. A saved value that the choices do not list is kept and shown, never
-//! dropped or rewritten.
+//! Which control edits a setting and the state behind each, with no GPUI types and no file I/O.
+//! By value type: a switch for a bool; a dropdown for a few fixed choices; a dropdown with an
+//! Other entry turning into a text field when picked; checkboxes for a multi-select; a plain
+//! text field only as a last resort; an ordered list for a preferred-first list; a number with
+//! a unit. A saved value the choices do not list is kept and shown, never dropped or rewritten.
 
 use std::collections::BTreeSet;
 
@@ -103,7 +100,7 @@ pub enum Control {
 /// The control for a value with a closed set of choices. See [`pick_control_free`] for a text
 /// setting that also accepts a value of the user's own.
 // Every settings row allows Other, so callers use `pick_control_free`; this stays for a closed set.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn pick_control(kind: ValueKind, choices: &[Choice]) -> Control {
     pick_control_free(kind, choices, false)
 }
@@ -176,7 +173,7 @@ impl DropdownOtherState {
 
     /// Picks a listed choice. A value that is not listed, or not available, changes nothing.
     // The settings rows save the pick the dropdown reports; nothing calls this yet.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn select(&mut self, value: &str) {
         if self.listed().iter().any(|choice| choice.value == value) {
             self.picked = Picked::Choice(value.to_string());
@@ -379,7 +376,7 @@ impl NumberState {
 
     /// The stored value.
     // The rows save `parse`'s result; nothing reads the stored value back.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn value(&self) -> u64 {
         self.stored
     }
@@ -395,7 +392,7 @@ impl NumberState {
 
     /// The text for the field, such as `5 minutes`.
     // The number field draws `display_value` and `unit` itself; nothing formats the whole text.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn display(&self) -> String {
         format!("{} {}", self.display_value(), self.shown_unit.label())
     }

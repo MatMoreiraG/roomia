@@ -4,7 +4,9 @@ use anyhow::{Context, Result, ensure};
 use chrono::Local;
 use serde::Serialize;
 
-use super::{CODE_WRITER, Vault, generated, note::Note, write::write_numbered};
+#[cfg(test)]
+use super::CODE_WRITER;
+use super::{Vault, generated, note::Note, write::write_numbered};
 use crate::jobs::Jobs;
 
 #[derive(Serialize)]
@@ -173,11 +175,11 @@ impl Vault {
         Ok(())
     }
 
+    #[cfg(test)]
     /// Check whether vault commit `rev` respects note ownership for `path`.
     ///
     /// A commit authored by `roomia` may update an agent-written note only when the change is
     /// confined to generated regions (identical once generated regions are stripped).
-    #[allow(dead_code)]
     pub(crate) fn audit_commit_note(&self, rev: &str, path: &str) -> Result<bool> {
         let author = String::from_utf8(self.git_bytes(&["log", "-1", "--format=%an", rev])?)?;
         let author = author.trim();
@@ -227,8 +229,8 @@ impl Vault {
     }
 }
 
+#[cfg(test)]
 /// Whether `author` may replace `before` with `after` via a region-only edit on a tracked note.
-#[allow(dead_code)]
 pub(crate) fn allows_region_edit(author: &str, before: &str, after: &str) -> bool {
     author == CODE_WRITER
         && has_writer(before.as_bytes())

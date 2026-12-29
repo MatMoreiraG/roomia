@@ -29,7 +29,7 @@ use crate::{
         line_input::{self, LineInput, Outcome},
         project_issues::{
             self, Cited, Detail, Filters, Issue, IssueState, LIMIT, Work, categories, day,
-            gh_reason, parse_detail, parse_issues,
+            gh_reason, other_hosts, parse_detail, parse_issues,
         },
     },
     theme::Theme,
@@ -242,7 +242,27 @@ struct Snapshot {
     git_error: Option<String>,
 }
 
+/// Fails for a repository that is not on GitHub, before `gh` can ask for a login it does not
+/// need. When git cannot list the remotes, `gh` gives the reason.
+fn check_remote(root: &Path) -> Result<(), String> {
+    let Ok(remotes) = git(root, &["remote", "-v"]) else {
+        return Ok(());
+    };
+    let Some(hosts) = other_hosts(&String::from_utf8_lossy(&remotes)) else {
+        return Ok(());
+    };
+    let known = hosts
+        .iter()
+        .any(|host| gh(root, &["auth", "status", "--hostname", host]).is_ok());
+    if known {
+        Ok(())
+    } else {
+        Err(project_issues::NOT_ON_GITHUB.to_owned())
+    }
+}
+
 fn fetch(root: &Path) -> Result<Snapshot, String> {
+    check_remote(root)?;
     let limit = LIMIT.to_string();
     let json = gh(
         root,

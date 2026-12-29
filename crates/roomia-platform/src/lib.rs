@@ -5,7 +5,7 @@
 //! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
 //! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
 //!
-//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`desktop`], [`memory`], [`load`].
+//! Modules: [`dirs`], [`process`], [`crash`], [`fs`], [`lock`], [`shell`], [`programs`], [`pty`], [`host`], [`desktop`], [`memory`], [`load`].
 //!
 //! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
 
@@ -226,6 +226,12 @@ pub mod process {
     /// The arguments of `pid`; `None` when they cannot be read.
     pub fn command_line(pid: u32) -> Option<Vec<OsString>> {
         imp::command_line(pid)
+    }
+
+    /// The working folder of `pid`; `None` when it cannot be read, and so always where there is
+    /// no `/proc`.
+    pub fn working_dir(pid: u32) -> Option<std::path::PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
 
     /// Every process the platform lists (empty where it cannot list them).
@@ -1796,6 +1802,14 @@ pub mod pty {
     }
 }
 
+/// The computer itself.
+pub mod host {
+    /// Its network name; `None` when the system does not say.
+    pub fn name() -> Option<String> {
+        crate::imp::host_name().filter(|name| !name.is_empty())
+    }
+}
+
 /// Thin, optional desktop integrations.
 pub mod desktop {
     use std::{
@@ -1943,51 +1957,38 @@ mod tests {
     }
 
     #[test]
-    fn home_is_the_fallback() {
-        let dirs = dirs::resolve_unix(&env(&[("HOME", "/home/u")]));
-        assert_eq!(
-            dirs.config_root.as_deref(),
-            Some(Path::new("/home/u/.config/roomia"))
-        );
-        assert_eq!(
-            dirs.state_root.as_deref(),
-            Some(Path::new("/home/u/.local/state/roomia"))
-        );
-        assert_eq!(
-            dirs.cache_root.as_deref(),
-            Some(Path::new("/home/u/.cache/roomia"))
-        );
-    }
-
-    #[test]
-    fn empty_config_and_relative_state_and_cache_are_ignored() {
-        let dirs = dirs::resolve_unix(&env(&[
-            ("HOME", "/home/u"),
-            ("XDG_CONFIG_HOME", ""),
-            ("XDG_STATE_HOME", "relative"),
-            ("XDG_CACHE_HOME", "relative"),
-        ]));
-        assert_eq!(
-            dirs.config_root.as_deref(),
-            Some(Path::new("/home/u/.config/roomia"))
-        );
-        assert_eq!(
-            dirs.state_root.as_deref(),
-            Some(Path::new("/home/u/.local/state/roomia"))
-        );
-        assert_eq!(
-            dirs.cache_root.as_deref(),
-            Some(Path::new("/home/u/.cache/roomia"))
-        );
-    }
-
-    #[test]
-    fn nothing_resolves_without_home_or_xdg() {
-        let dirs = dirs::resolve_unix(&env(&[]));
-        assert_eq!(dirs.home, None);
-        assert_eq!(dirs.config_root, None);
-        assert_eq!(dirs.state_root, None);
-        assert_eq!(dirs.cache_root, None);
+    fn home_is_the_fallback_and_nothing_resolves_without_it() {
+        let under_home = [
+            Some("/home/u"),
+            Some("/home/u/.config/roomia"),
+            Some("/home/u/.local/state/roomia"),
+            Some("/home/u/.cache/roomia"),
+        ];
+        type Case<'a> = (&'a [(&'a str, &'a str)], [Option<&'a str>; 4]);
+        let cases: [Case; 3] = [
+            (&[("HOME", "/home/u")], under_home),
+            // An empty config home and relative state and cache homes are ignored.
+            (
+                &[
+                    ("HOME", "/home/u"),
+                    ("XDG_CONFIG_HOME", ""),
+                    ("XDG_STATE_HOME", "relative"),
+                    ("XDG_CACHE_HOME", "relative"),
+                ],
+                under_home,
+            ),
+            (&[], [None; 4]),
+        ];
+        for (vars, expected) in cases {
+            let dirs = dirs::resolve_unix(&env(vars));
+            let resolved = [
+                dirs.home.as_deref(),
+                dirs.config_root.as_deref(),
+                dirs.state_root.as_deref(),
+                dirs.cache_root.as_deref(),
+            ];
+            assert_eq!(resolved, expected.map(|p| p.map(Path::new)), "{vars:?}");
+        }
     }
 
     #[test]

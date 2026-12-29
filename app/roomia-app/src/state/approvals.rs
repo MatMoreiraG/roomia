@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use roomia_core::{
     call_approval::{self, Answer, Request},
-    models::display_name,
     names::Names,
 };
 
@@ -30,29 +29,6 @@ impl Pending {
     /// `72%` when the request carries a reading.
     pub fn percent(&self) -> Option<String> {
         self.request.percent.map(|percent| format!("{percent:.0}%"))
-    }
-
-    /// The request's detail with its model ids by their short names. The file keeps the ids.
-    pub fn detail(&self) -> String {
-        self.request
-            .detail
-            .split(", ")
-            .map(|part| {
-                part.strip_prefix("model ")
-                    .and_then(|rest| rest.strip_suffix(')')?.split_once(" (default "))
-                    .map_or_else(
-                        || part.to_owned(),
-                        |(got, want)| {
-                            format!(
-                                "model {} (default {})",
-                                display_name(got),
-                                display_name(want)
-                            )
-                        },
-                    )
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 }
 
@@ -269,30 +245,5 @@ mod tests {
             State::Denied
         );
         assert!(read(&rooms, Utc::now()).is_empty());
-
-        let override_req = call_approval::file(
-            &room,
-            New {
-                kind: Kind::CallDefault,
-                agent: "claude2",
-                account: "claude2",
-                detail: "model opus (default sonnet)".into(),
-                percent: None,
-                role: None,
-                reason: Some("Needs deeper architectural reasoning."),
-                task: "Design the queue",
-            },
-        )
-        .unwrap();
-        let found = read(&rooms, Utc::now());
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].request.id, override_req.id);
-        assert_eq!(found[0].account, "claude2");
-        assert_eq!(found[0].request.detail, "model opus (default sonnet)");
-        assert_eq!(found[0].detail(), "model Opus (default Sonnet)");
-        assert_eq!(
-            found[0].request.reason.as_deref(),
-            Some("Needs deeper architectural reasoning.")
-        );
     }
 }

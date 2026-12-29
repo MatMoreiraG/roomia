@@ -2,7 +2,7 @@
 
 use roomia_core::platform::os::fs::FileLock as _;
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
@@ -810,13 +810,7 @@ impl Quota {
     fn open(config: &Path, id: &str, scope: &manifest::Net, deadline: Instant) -> Result<Self> {
         let dir = config.join("net-quota");
         fs::create_dir_all(&dir).map_err(quota_error)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(format!("{id}.lock")))
-            .map_err(quota_error)?;
+        let lock = crate::open_lock_file(dir.join(format!("{id}.lock"))).map_err(quota_error)?;
         loop {
             match lock.try_lock_file() {
                 Ok(()) => break,

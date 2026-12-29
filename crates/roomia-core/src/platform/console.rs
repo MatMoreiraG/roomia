@@ -1,20 +1,16 @@
-//! The Windows check that a command runs at a user's own terminal, the counterpart of
-//! `terminal.rs`. Windows has no controlling terminal, session or foreground group, so the
-//! check is:
-//!
+//! The Windows check that a command runs at a user's own terminal, the counterpart of `terminal.rs`. Windows has no
+//! controlling terminal, session or foreground group, so:
 //! 1. standard input is a console;
 //! 2. the parent process is attached to that console, so this process inherited it;
-//! 3. the chain of parents is complete up to the desktop shell (Explorer), every link is a
-//!    live process older than its child that can be read, and none of them is an agent, a
-//!    script session or carries an agent's variables.
+//! 3. the parent chain is complete up to the desktop shell (Explorer), every link a live readable process older than
+//!    its child, and none an agent, script session or carrying an agent's variables.
 //!
-//! A chain that cannot be followed is refused, which also refuses SSH sessions, services,
-//! scheduled tasks and terminals whose launcher has exited.
+//! A chain that cannot be followed is refused, also refusing SSH sessions, services, scheduled tasks and terminals
+//! whose launcher exited.
 //!
-//! It does not prove that a person typed the answer. A process of the same user can choose
-//! another parent for a process it starts (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), write
-//! keys into a console or a window, and rewrite its own arguments and environment. It stops
-//! an agent that runs the command from its shell, not one that sets out to forge a terminal.
+//! It does not prove a person typed the answer. A process of the same user can choose another parent
+//! (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), write keys into a console or window, and rewrite its arguments and
+//! environment. It stops an agent running the command from its shell, not one that sets out to forge a terminal.
 
 use std::path::Path;
 
@@ -62,7 +58,9 @@ pub(crate) fn verify_chain(
     shell: (u32, u64),
     inspect: impl Fn(u32) -> std::io::Result<Process>,
 ) -> Result<()> {
-    const OUTSIDE: &str = "requires a user terminal outside agent and script sessions";
+    const OUTSIDE: &str = "requires a user terminal outside agent and script sessions: open a \
+         terminal window yourself (not one started by an AI agent or a script) and run the same \
+         command there";
 
     let mut child = inspect(own).context("checking terminal ancestry")?;
     ensure!(!has_agent_variables(&child), OUTSIDE);

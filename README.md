@@ -103,6 +103,8 @@ Before you switch, the outgoing leader writes `.roomia/deliverables/handoff-lead
 
 `roomia lead claude --resume` continues the last session that account led, `--resume ID` names one, and `--fork` resumes a copy under a new id and leaves the original alone.
 
+From your own terminal, `roomia leader stop` ends the room's running leader (`--pid` picks one of several), and `roomia lead claude --take-over` ends it and resumes its session here. Both are refused inside an agent job or a leader session. `roomia update check` asks GitHub for the newest release, only when you run it, and `roomia crash list` and `roomia crash show` read the desktop app's crash reports.
+
 The desktop app can end a leader that is still running, on Linux, macOS and Windows. On Windows that ends the leader's whole process tree at once, apart from the room's running jobs. `roomia rooms rename NAME` renames the project folder on macOS and Linux (on Linux it needs GNU libc), once no leader is running in the room. Renaming a room is not available on Windows yet.
 
 ## All your AIs, working at the same time
@@ -161,6 +163,14 @@ A new job does not get the vault pasted into its prompt. It gets a pointer, and 
 - `roomia vault notes PATH` lists the active notes attached to a file or folder. Agents run it before they edit a file.
 - `roomia vault find TERM` finds the notes a term names or contains (a note, a path, an alias or a word) and answers in at most 600 bytes of pointers. The agent then opens only the notes it needs and follows their links.
 
+Your own notes live under `user/` in the vault. From your terminal you can do with them what the app does:
+
+- `roomia note edit NAME --file new.md` replaces a note's text; without `--file` it reads standard input.
+- `roomia note delete NAME` moves a note to the vault's `.trash/`.
+- `roomia vault path` prints the vault's folder, and `roomia vault open` opens it in Obsidian.
+
+`note edit` and `note delete` are refused inside an agent job or a leader session.
+
 The board and the minutes carry the current goal and the decisions across sessions, providers and leader changes.
 
 ### A wiki of your repo
@@ -210,9 +220,9 @@ Early. The core and the CLI work on Linux. The desktop app is being built: the l
 
 Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy, Devin) and other distributions should work, but they have had much less use, so expect rough edges and please report them. Windows works through an installer script, new and checked only in CI so far (see "Install" below). macOS builds and its tests run in CI, but it is not supported yet.
 
-The app has a Settings window with top tabs (General, Room, Agents, Appearance, Performance, Misc, About) and sub-tabs. Agents > Models marks each model and effort as Blocked, Ask or Direct and sets a default with a star. Room > Agent routing sets the highest role an agent may take without your approval. Misc > Budgets sets a cap and an ask level per account and period. Clicking a chair opens that job's chat in the centre panel; Back or Esc returns. `crates/NOTES.md` describes each page, and `docs/themes.md` covers the `[chat]` section of a theme.
+The app has a Settings window with top tabs (General, Room, Agents, Appearance, Performance, Misc, About) and sub-tabs. Each tab has an Advanced sub-tab for the options only a few people change. Agents > Models marks each model and effort as Blocked, Ask or Direct and sets a default with a star. Room > Agent routing sets the highest role an agent may take without your approval. Misc > Budgets sets a cap and an ask level per account and period. Clicking a chair opens that job's chat in the centre panel; Back or Esc returns. `crates/NOTES.md` describes each page, and `docs/themes.md` covers the `[chat]` section of a theme.
 
-Some defaults: `close.cancel_wait_s` is 35, `garden.max_parallel` 1, `posture.remind_minutes` 0, `statusline.icons` `text`, `on_finish.channel` false, `poll.files_ms` 2000 and `poll.memory_ms` 5000. `quota.near_cap_points` has no effect.
+Some defaults: `close.cancel_wait_s` is 35, `garden.max_parallel` 1, `posture.remind_minutes` 0, `statusline.icons` `text`, `on_finish.channel` true, `poll.files_ms` 2000 and `poll.memory_ms` 5000. `quota.near_cap_points` has no effect.
 
 If a senior agent would run without a required sandbox, `roomia sandbox status` lists it and `roomia sandbox confirm AGENT` confirms it from a terminal. The app asks the same question in a dialog.
 
@@ -387,7 +397,13 @@ Guides for the files you are most likely to edit: [themes](docs/themes.md), [tra
 
 ### Advanced settings
 
-Settings shows a small set of rows by default. To see every Settings key with its default and a short description, run `roomia settings list --all`. The listing marks advanced keys and shows which file to edit. Add a key to `settings.json`, `hardware.toml`, the selected theme file, or the room’s `routing.toml` as listed, and its row appears in Settings. Turning a switch off saves `false`. Reset on an advanced row saves its default explicitly, keeping the row visible.
+Each Settings tab lists the common rows first and the rest under its Advanced sub-tab. To see every Settings key with its default and a short description, run `roomia settings list --all`. The listing marks advanced keys and shows which file to edit. Turning a switch off saves `false`. Reset removes the key, so the default applies again.
+
+To read or change `settings.json` from a terminal, use `roomia settings get KEY`, `roomia settings set KEY VALUE` and `roomia settings unset KEY`. They take the keys listed for `settings.json` (with the agent's name for `AGENT`) and the model and effort marks `model_permissions.accounts.ACCOUNT.models.MODEL` and `model_permissions.accounts.ACCOUNT.efforts.EFFORT` (`blocked`, `ask` or `direct`), with the same checks as the app. `unset` removes the key, so the default applies. `set` and `unset` run only from your own terminal, not from an agent job or a leader session.
+
+For the theme and hardware settings, `roomia theme list` shows the default theme and the files in the `themes` folder, `roomia theme show` prints the one in use and `roomia theme set NAME` chooses one (`default` goes back to `theme.toml`). Keys inside a theme file are edited in the app or by hand. `roomia hardware show` prints the Performance keys of `hardware.toml` and `roomia hardware set KEY VALUE` changes one, for example `roomia hardware set level light`. Both `set` commands run only from your own terminal. `roomia job log ID` prints a job's log, the file the app's Open log button opens.
+
+For the room's settings, `roomia room get KEY` prints one, such as `room.chairs`, `vault.wiki` or `routing.claude.weight` (a routing key shows what `routing.toml` holds), and `roomia room set KEY VALUE` changes it with the same checks as the app. `roomia profile keep NAME` puts the room on a profile and keeps its values, `roomia profile apply NAME` takes all of the profile's values, and `roomia profile save-as NAME` saves the room's settings as a new profile. `set`, `keep`, `apply` and `save-as` run only from your own terminal, not from an agent job or a leader session.
 
 ## Safety
 

@@ -1,21 +1,14 @@
 //! Language specs: one data-only TOML file per language (issue 112).
 //!
-//! A spec tells the inventory which extensions a language has, which folders to skip, where its
-//! packages start, how to find imports, file docs and outline items with regexes, and how the
-//! test gate finds a test command. Nothing in a spec runs code except `test_command`, and that one
-//! is only used without asking when it comes from a built-in spec (see [`CommandTrust`]).
+//! A spec tells the inventory which extensions a language has, folders to skip, where packages start, how to
+//! find imports, file docs and outline items with regexes, and how the test gate finds a test command. Nothing
+//! in a spec runs code except `test_command`, used without asking only from a built-in spec (see [`CommandTrust`]).
 //!
-//! Specs come from three places, later ones replacing earlier ones with the same id (the file
-//! name without `.toml`):
-//! - built in: `src/languages/builtin/*.toml`, embedded with `include_str!` in [`BUILT_IN`];
-//! - the user: `<config>/roomia/languages/*.toml` (`$XDG_CONFIG_HOME/roomia` or
-//!   `~/.config/roomia`);
-//! - the room: `<room>/languages/*.toml` (`.roomia/languages/` in a project).
-//!
-//! A file that does not parse or check is skipped with a reason in [`LanguageSet::invalid`],
-//! which `roomia languages` prints. Loading never fails.
-//!
-//! The writing guide is `docs/languages.md`.
+//! Specs come from three places, later ones replacing earlier ones with the same id (file name without `.toml`):
+//! built in (`src/languages/builtin/*.toml`, embedded via `include_str!` in [`BUILT_IN`]); the user
+//! (`<config>/roomia/languages/*.toml`); and the room (`<room>/languages/*.toml`, `.roomia/languages/` in a
+//! project). A file that does not parse or check is skipped with a reason in [`LanguageSet::invalid`], printed by
+//! `roomia languages`; loading never fails. The writing guide is `docs/languages.md`.
 
 use roomia_platform::fs::FileLock as _;
 use std::{

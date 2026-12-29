@@ -1,17 +1,13 @@
 //! The 'leader may change' checkbox (#67, part 2).
 //!
-//! A profile marks settings with `leader_may_change = ["room.chairs", "routing.claude.weight"]`.
-//! The leader may change a marked setting at any time ([`change`]): roomia writes the new value
-//! to the room file every reader uses (room.toml, or routing.toml for `routing.AGENT.KEY`),
-//! checks the file with the room's readers, and appends what, when, why and by whom to the
-//! room's [`LOG`]. The room still follows its profile: [`super::custom`] does not count a marked
-//! setting as a custom difference. An unmarked setting is fixed and the attempt is refused with
-//! the reason ('room.chairs is fixed by profile X').
-//!
-//! Only reversible settings are offered ([`never_offered`]): quota, folder trust, the sandbox and
-//! the senior switch (`roles.senior`), commit or push permission (an agent's role, its CLI
-//! arguments and the merge rules that land commits), `[tests]`, the workspace path and the leader
-//! itself never are, and a profile that marks one is refused.
+//! A profile marks settings with `leader_may_change = ["room.chairs", "routing.claude.weight"]`. The leader may change
+//! a marked setting at any time ([`change`]): roomia writes the new value to the room file every reader uses
+//! (room.toml, or routing.toml for `routing.AGENT.KEY`), checks it with the room's readers, and appends what, when,
+//! why and by whom to [`LOG`]. [`super::custom`] does not count a marked difference as custom. An unmarked setting is
+//! fixed and refused with the reason ('room.chairs is fixed by profile X').
+//! Only reversible settings are offered ([`never_offered`]): quota, folder trust, sandbox, senior switch
+//! (`roles.senior`), commit/push permission (role, CLI arguments, merge rules landing commits), `[tests]`, workspace
+//! path and the leader itself; a profile marking one is refused.
 
 use roomia_platform::fs::FileLock as _;
 use std::{
@@ -151,8 +147,9 @@ pub(crate) fn target(setting: &str) -> Result<(RoomFile, Vec<String>)> {
         );
         return Ok((RoomFile::Routing, parts[1..].to_vec()));
     }
+    // `[admission]` is in no profile, but the user sets it in the room's own room.toml.
     ensure!(
-        ROOM_TABLES.contains(&parts[0].as_str()),
+        ROOM_TABLES.contains(&parts[0].as_str()) || parts[0] == "admission",
         "{setting:?} is not a setting: it starts with routing or a room table ({})",
         ROOM_TABLES.join(", ")
     );

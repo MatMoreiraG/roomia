@@ -14,20 +14,17 @@ This module defines how Roomia evaluates and configures a call before it is disp
 - `DEFAULT_BUILD_RETENTION_DAYS` — 7; days a blocked, failed or cancelled job keeps its build folders after its record ended.
 - `DEFAULT_CARD_READ_MINUTES` — 30; a leader must have read an agent's card within this window to call it.
 
-### `CallDefaultDiff`
-Captures the difference between a call's requested model/effort and the account's `call_defaults` (the "star" entry in `settings.json`). Fields: `default_model`, `requested_model`, `default_effort`, `requested_effort`. Method `detail()` returns a human-readable string for the approval card.
-
-### `check_call_default(account, default, model, effort, model_reason)`
-Compares the call's model and effort against the account's `call_defaults`. If the call matches the default (or an `approved_models` entry at the default effort), returns `Ok(None)`. If it differs and no `model_reason` is given, refuses with a precise error message. With a non-empty `model_reason`, returns `Ok(Some(diff))` so the caller can ask for approval.
-
 ### `CallVerdict`
 Result of `model_verdict`:
-- `Direct` — both model and effort marks are `Direct`; the call runs without asking.
-- `Ask { reason }` — the call needs approval; `reason` explains why.
+- `Direct` — every value the call names is marked `Direct`; the call runs without a reason.
+- `Ask { reason }` — the call needs a written reason; `reason` names the values that need it.
 - `Refuse { reason }` — the call is blocked; `reason` says what is blocked.
 
-### `model_verdict(settings, account, default, model, effort)`
-Judges a call by the account's `model_permissions` marks. A missing model or effort falls back to `call_defaults`. The stricter mark wins: any `Blocked` refuses; `Direct` requires both marks to be `Direct` (an unnamed effort counts as `Direct`); anything else asks. A missing model with no default asks.
+### `model_verdict(settings, account, model, effort)`
+Judges the model and effort a call names by the account's `model_permissions` marks. The stricter mark wins: any `Blocked` refuses; all `Direct` runs; anything else asks. A value the call leaves out is not judged, so a call that names neither is `Direct`.
+
+### `direct_models(settings, account)`
+The models of the account marked `Direct`, built-in marks included, for the refusal of a call that needs a reason.
 
 ### `validate_outside_plan_reason(reason)`
 Accepts any non-empty trimmed string as a reason for a call made outside a plan; returns the trimmed reason or an error.
@@ -115,15 +112,13 @@ Reads `[sandbox]` home and hide lists from a parsed `room.toml`.
 1. A caller provides explicit options (model, effort, timeout, preset, etc.).
 2. `CallPreset::resolve` merges explicit values with the chosen preset, dropping effort for agents that don't take it.
 3. `RoomPolicy::load` reads the room's `room.toml` and builds the full policy, including defaults for missing tables.
-4. `check_call_default` enforces the account's `call_defaults`: a deviation without a `model_reason` is refused; with a reason it yields a `CallDefaultDiff` for the approval flow.
-5. `model_verdict` checks `model_permissions` marks and returns a `CallVerdict` (`Direct`, `Ask`, `Refuse`).
-6. `RoomPolicy` methods (`background`, `report_form`, `worktrees`, `runner`) turn the parsed policy into decisions the dispatcher uses.
-7. `MergePolicy`, `TestPolicy`, `CheckPolicy`, `AdmissionPolicy`, `LeaderPolicy` are sub-policies used by the merge queue, test runner, check and fix rounds, admission gate, and leader logic respectively.
+4. `model_verdict` checks `model_permissions` marks and returns a `CallVerdict` (`Direct`, `Ask`, `Refuse`). The caller refuses an `Ask` without a written reason and starts it at once with one.
+5. `RoomPolicy` methods (`background`, `report_form`, `worktrees`, `runner`) turn the parsed policy into decisions the dispatcher uses.
+6. `MergePolicy`, `TestPolicy`, `CheckPolicy`, `AdmissionPolicy`, `LeaderPolicy` are sub-policies used by the merge queue, test runner, check and fix rounds, admission gate, and leader logic respectively.
 
 ## What It Refuses and Why
 
-- `check_call_default` refuses a model/effort change without a `model_reason` (prevents silent deviation from the account's configured defaults).
-- `model_verdict` refuses when a model or effort is marked `Blocked` for the account.
+- `model_verdict` refuses when a named model or effort is marked `Blocked` for the account.
 - `MergePolicy::take` refuses an empty `resolver_agent` when `on_conflict = "resolver"`.
 - `CheckPolicy::take` refuses `error_lines = 0`.
 - `RoomPolicy::parse` refuses unknown top-level keys in `room.toml`, non-positive `chairs`, invalid `min_free_mem`, `max_parallel_gates < 1`, and `gate_test_threads < 1`.
@@ -148,20 +143,11 @@ let runner = policy.runner()?;
 let mode = Mode::Auto;
 let background = policy.background(mode, values.timeout);
 
-// Check account defaults
-let diff = check_call_default(
-    "codex1",
-    settings.call_defaults.get("codex1"),
-    Some("gpt-4"),
-    Some("high"),
-    Some("need deeper reasoning"),
-)?;
-
 // Check model permissions
-let verdict = model_verdict(&settings, "codex1", settings.call_defaults.get("codex1"), Some("gpt-4"), Some("high"));
+let verdict = model_verdict(&settings, "codex1", Some("gpt-4"), Some("high"));
 match verdict {
     CallVerdict::Direct => { /* dispatch */ }
-    CallVerdict::Ask { reason } => { /* request approval */ }
+    CallVerdict::Ask { reason } => { /* dispatch with a written reason, else refuse */ }
     CallVerdict::Refuse { reason } => { /* refuse */ }
 }
 ```

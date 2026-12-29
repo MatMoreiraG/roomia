@@ -188,7 +188,9 @@ pub fn command_language(command: &str) -> &'static str {
 pub struct Gate {
     pub dir: PathBuf,
     pub policy: Policy,
-    /// Most gate commands that may run at once across the room; 0 means no cap.
+    /// Most gates that may hold a slot at once across the room; 0 means no cap. A gate takes
+    /// its slot under the ledger lock and keeps it for its whole run, so the cap counts gates,
+    /// not commands (issue 268).
     pub max_parallel: usize,
     /// Whether this gate gives way to a waiting one that does not: `roomia check` yields, the
     /// merge gate does not (#342). Gates that yield also take turns among themselves, oldest
@@ -241,6 +243,11 @@ const WAITING: &str = "waiting";
 /// it waits. It holds `PEAK_MB UNIX_SECS PROCESS_BIRTH ARRIVAL_NANOS boot=BOOT`.
 const QUEUED: &str = "queued";
 
+/// The extension of the file `<pid>.slot`, by which a gate holds its parallel-gate slot for the
+/// whole run. It holds `0 UNIX_SECS PROCESS_BIRTH boot=BOOT`, like a ledger entry with no
+/// reserved memory. One process runs one gate at a time, so the pid names the gate.
+const SLOT: &str = "slot";
+
 /// A mark not rewritten for this long no longer counts, so a waiter that stopped asking without
 /// removing it (cancelled between asks, hung) cannot hold others back for good. It is well over
 /// [`MAX_BACKOFF`], the longest a waiter goes between two asks.
@@ -255,6 +262,10 @@ fn mark_path(dir: &Path, pid: u32) -> PathBuf {
 
 fn queued_path(dir: &Path, pid: u32) -> PathBuf {
     dir.join(format!("{pid}.{QUEUED}"))
+}
+
+fn slot_path(dir: &Path, pid: u32) -> PathBuf {
+    dir.join(format!("{pid}.{SLOT}"))
 }
 
 /// When a waiter arrived; a lower number is older.
@@ -395,6 +406,11 @@ fn turn_refusal(
     running: usize,
     arrived: u64,
 ) -> Option<String> {
+    // Once this gate holds a slot, its command takes no new slot, and yielding to a waiter
+    // that has no slot yet could deadlock if that waiter needs this gate's own slot.
+    let holds_slot = slot_path(&gate.dir, std::process::id()).exists();
+    let max_parallel = if holds_slot { 0 } else { gate.max_parallel };
+    let counts = |mark: &Mark| !holds_slot || slot_path(&gate.dir, mark.pid).exists();
     let delays = |ahead_mb, ahead_slots| {
         would_delay(
             ahead_mb,
@@ -404,12 +420,13 @@ fn turn_refusal(
             cost,
             &gate.policy,
             running,
-            gate.max_parallel,
+            max_parallel,
         )
     };
     let merge_mb = live_marks(&gate.dir, WAITING, birth)
         .unwrap_or_default()
         .iter()
+        .filter(|mark| counts(mark))
         .map(|mark| mark.peak_mb)
         .max();
     if let Some(peak_mb) = merge_mb
@@ -421,7 +438,7 @@ fn turn_refusal(
     let older: Vec<u64> = live_marks(&gate.dir, QUEUED, birth)
         .unwrap_or_default()
         .iter()
-        .filter(|mark| mark.arrived.is_some_and(|then| (then, mark.pid) < me))
+        .filter(|mark| counts(mark) && mark.arrived.is_some_and(|then| (then, mark.pid) < me))
         .map(|mark| mark.peak_mb)
         .collect();
     if older.is_empty() {
@@ -439,6 +456,19 @@ fn turn_refusal(
     })
 }
 
+/// The reserved MB of a live ledger record written by `pid`: written this boot, the pid still
+/// runs and its birth matches the recorded one. `None` for a dead, reused or earlier-boot pid.
+fn live_record(pid: u32, text: &str, process_birth: impl Fn(u32) -> Option<u64>) -> Option<u64> {
+    let mut fields = text.split_whitespace();
+    let mb = fields.next()?.parse::<u64>().ok()?;
+    let recorded_birth = fields.nth(1).and_then(|field| field.parse::<u64>().ok());
+    (!written_before_reboot(text)
+        && pid_is_running(pid)
+        && recorded_birth
+            .is_none_or(|recorded| process_birth(pid).is_none_or(|current| current == recorded)))
+    .then_some(mb)
+}
+
 /// The sum and count of live ledger entries. Entries for dead or reused pids are deleted.
 fn live_entries(
     dir: &Path,
@@ -447,11 +477,10 @@ fn live_entries(
     let (mut reserved_mb, mut running) = (0, 0);
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        // Marks are not running gates; `live_marks` reads and cleans them.
-        if path
-            .extension()
-            .is_some_and(|extension| extension == WAITING || extension == QUEUED)
-        {
+        // Marks and slots are not running commands; `live_marks` and `live_slots` read them.
+        if path.extension().is_some_and(|extension| {
+            extension == WAITING || extension == QUEUED || extension == SLOT
+        }) {
             continue;
         }
         let pid = path
@@ -459,32 +488,48 @@ fn live_entries(
             .and_then(|name| name.to_str())
             .and_then(|name| name.parse::<u32>().ok());
         let text = fs::read_to_string(&path).ok();
-        if let (Some(pid), Some(text)) = (pid, text) {
-            let mut fields = text.split_whitespace();
-            let mb = fields.next().and_then(|field| field.parse::<u64>().ok());
-            let recorded_birth = fields.nth(1).and_then(|field| field.parse::<u64>().ok());
-            if let Some(mb) = mb
-                && !written_before_reboot(&text)
-                && pid_is_running(pid)
-                && recorded_birth.is_none_or(|recorded| {
-                    process_birth(pid).is_none_or(|current| current == recorded)
-                })
-            {
-                reserved_mb += mb;
-                running += 1;
-                continue;
-            }
+        let live = pid
+            .zip(text)
+            .and_then(|(pid, text)| live_record(pid, &text, &process_birth));
+        if let Some(mb) = live {
+            reserved_mb += mb;
+            running += 1;
+        } else {
+            let _ = fs::remove_file(&path);
         }
-        let _ = fs::remove_file(&path);
     }
     Ok((reserved_mb, running))
 }
 
+/// How many gate slots are held now: live `<pid>.slot` files, the caller's own included.
+/// Slots of dead or reused pids are deleted.
+fn live_slots(dir: &Path, process_birth: impl Fn(u32) -> Option<u64>) -> io::Result<usize> {
+    let mut held = 0;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != SLOT) {
+            continue;
+        }
+        let pid = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<u32>().ok());
+        let text = fs::read_to_string(&path).ok();
+        let live = pid
+            .zip(text)
+            .and_then(|(pid, text)| live_record(pid, &text, &process_birth));
+        if live.is_some() {
+            held += 1;
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(held)
+}
+
 /// How many gate commands run now under the room's ledger (dead entries are cleaned). A ledger
 /// that cannot be used counts as none.
-///
-/// The merge queue asks this while it holds its gate back, before [`acquire`], so for a gate
-/// that does not yield each ask also leaves a waiting mark with an unknown cost.
+#[cfg(test)]
 pub fn running_gates(gate: &Gate) -> usize {
     let count = || -> io::Result<usize> {
         fs::create_dir_all(&gate.dir)?;
@@ -500,14 +545,32 @@ pub fn running_gates(gate: &Gate) -> usize {
     count().unwrap_or(0)
 }
 
-/// The gate commands admitted now, the caller's own included. Unlike [`running_gates`] it
-/// leaves no waiting mark. A ledger that cannot be used counts as none.
-pub(crate) fn admitted_gates(gate: &Gate) -> usize {
+/// How many gate slots are held now under the room's ledger (dead holders are cleaned), the
+/// caller's own included once it took one. Like `running_gates`, each ask of a gate that
+/// does not yield also leaves its waiting mark. A ledger that cannot be used counts as none.
+pub fn gate_slots(gate: &Gate) -> usize {
+    let count = || -> io::Result<usize> {
+        fs::create_dir_all(&gate.dir)?;
+        let lock = roomia_platform::fs::open_dir_lock(&gate.dir)?;
+        lock.lock_file()?;
+        let _lock = UnlockOnDrop(lock);
+        if !gate.yields {
+            let mark = mark_path(&gate.dir, std::process::id());
+            let _ = fs::write(mark, own_record(UNKNOWN_PEAK, None));
+        }
+        live_slots(&gate.dir, birth)
+    };
+    count().unwrap_or(0)
+}
+
+/// The gate slots held now, the caller's own included; unlike [`gate_slots`] it leaves no
+/// waiting mark. A ledger that cannot be used counts as none.
+pub(crate) fn held_gate_slots(gate: &Gate) -> usize {
     let count = || -> io::Result<usize> {
         let lock = roomia_platform::fs::open_dir_lock(&gate.dir)?;
         lock.lock_file()?;
         let _lock = UnlockOnDrop(lock);
-        Ok(live_entries(&gate.dir, birth)?.1)
+        live_slots(&gate.dir, birth)
     };
     count().unwrap_or(0)
 }
@@ -516,6 +579,13 @@ pub(crate) fn admitted_gates(gate: &Gate) -> usize {
 pub(crate) fn waiting_guard(gate: &Gate) -> Option<Reservation> {
     (!gate.yields).then(|| Reservation {
         path: mark_path(&gate.dir, std::process::id()),
+    })
+}
+
+/// Removes this process's queue mark when dropped, for a gate that yields.
+pub(crate) fn queued_guard(gate: &Gate) -> Option<Reservation> {
+    gate.yields.then(|| Reservation {
+        path: queued_path(&gate.dir, std::process::id()),
     })
 }
 
@@ -577,17 +647,96 @@ fn try_admit(
     Ok(Ok(Reservation { path }))
 }
 
-/// Waits until a command that costs `cost` may start under the room's ledger, and reserves its
-/// memory. The caller picks the cost: [`default_cost`] of [`command_language`], or what the room
-/// learned (`admission_costs::cost_for`).
+/// Why a gate that yields must wait for its slot: taking it would leave none for a gate that
+/// does not yield and waits, or for the gates that yield and arrived before `arrived`. While
+/// slots remain for all of them there is no wait; memory is not counted here, the commands'
+/// own admission checks it.
+fn slot_turn_refusal(gate: &Gate, held: usize, arrived: u64) -> Option<String> {
+    let Gate {
+        dir, max_parallel, ..
+    } = gate;
+    if *max_parallel == 0 {
+        return None;
+    }
+    // A waiter that already holds a slot is already counted in `held`.
+    let needs_slot = |mark: &Mark| !slot_path(dir, mark.pid).exists();
+    let merge_waiting = live_marks(dir, WAITING, birth)
+        .unwrap_or_default()
+        .iter()
+        .any(needs_slot);
+    if merge_waiting && held + 1 >= *max_parallel {
+        return Some("waiting for the merge gate, which is waiting to start".to_owned());
+    }
+    let me = (arrived, std::process::id());
+    let older = live_marks(dir, QUEUED, birth)
+        .unwrap_or_default()
+        .iter()
+        .filter(|mark| needs_slot(mark) && mark.arrived.is_some_and(|then| (then, mark.pid) < me))
+        .count();
+    let ahead = older + usize::from(merge_waiting);
+    (held + ahead >= *max_parallel)
+        .then(|| format!("waiting for its turn: {older} older `roomia check` runs wait to start"))
+}
+
+/// Takes this process's gate slot under the ledger lock when fewer than `max_parallel` gates
+/// hold one (`0` takes it unconditionally) and writes `<pid>.slot`, so the count and the take
+/// are atomic: gates cannot all see a free slot before any of them registers (issue 268). The
+/// slot is kept until the reservation drops, for the gate's whole run rather than one command,
+/// and a dead holder's slot is freed by the ledger's pid checks. A gate that yields refuses
+/// the slot its take would leave none for the gates ahead of it. Each refusal leaves this
+/// process's mark like [`try_admit`]. A ledger that cannot be used admits with no reservation.
+fn try_slot(gate: &Gate, arrived: u64) -> io::Result<Result<Reservation, String>> {
+    let Gate {
+        dir,
+        max_parallel,
+        yields,
+        ..
+    } = gate;
+    fs::create_dir_all(dir)?;
+    let lock = roomia_platform::fs::open_dir_lock(dir)?;
+    lock.lock_file()?;
+    let _lock = UnlockOnDrop(lock);
+    let held = live_slots(dir, birth)?;
+    let refusal = if *max_parallel > 0 && held >= *max_parallel {
+        Some(format!(
+            "waiting for a gate slot, {held} gates running, limit {max_parallel}"
+        ))
+    } else if *yields {
+        slot_turn_refusal(gate, held, arrived)
+    } else {
+        None
+    };
+    let pid = std::process::id();
+    if let Some(reason) = refusal {
+        // Best effort: an error here would read as an unusable ledger and admit the gate.
+        let _ = if *yields {
+            fs::write(
+                queued_path(dir, pid),
+                own_record(UNKNOWN_PEAK, Some(arrived)),
+            )
+        } else {
+            fs::write(mark_path(dir, pid), own_record(UNKNOWN_PEAK, None))
+        };
+        return Ok(Err(reason));
+    }
+    let path = slot_path(dir, pid);
+    fs::write(&path, own_record(0, None))?;
+    let _ = fs::remove_file(if *yields {
+        queued_path(dir, pid)
+    } else {
+        mark_path(dir, pid)
+    });
+    Ok(Ok(Reservation { path }))
+}
+
+/// Waits until a command that costs `cost` may start under the room's ledger, and reserves its memory. The caller
+/// picks the cost: [`default_cost`] of [`command_language`], or what the room learned (`admission_costs::cost_for`).
 ///
-/// Gates that yield are admitted in the order of `arrived` ([`arrival_now`], taken once per run
-/// so its later commands keep the run's place): a younger one starts first only when it and
-/// every older waiter fit together.
-///
-/// Each refusal is passed to `waiting` (the job phase); the wait between asks doubles from
-/// `backoff.0` up to `backoff.1`. `cancelled` is checked while waiting. A host without a
-/// snapshot, or a ledger that cannot be used, admits at once.
+/// Gates that yield are admitted in the order of `arrived` ([`arrival_now`], taken once per run so its later
+/// commands keep the run's place): a younger one starts first only when it and every older waiter fit together.
+/// Each refusal is passed to `waiting` (the job phase); the wait between asks doubles from `backoff.0` up to
+/// `backoff.1`. `cancelled` is checked while waiting. A host without a snapshot, or a ledger that cannot be used,
+/// admits at once.
 pub fn acquire(
     gate: &Gate,
     cost: &Cost,
@@ -609,6 +758,39 @@ pub fn acquire(
         }
         let snapshot = snapshot().ok();
         match try_admit(gate, snapshot.as_ref(), cost, arrived) {
+            Ok(Ok(reservation)) => return Admission::Admitted(Some(reservation)),
+            Ok(Err(reason)) => waiting(&reason),
+            Err(_) => return Admission::Admitted(None),
+        }
+        let until = Instant::now() + delay;
+        while !cancelled() && Instant::now() < until {
+            std::thread::sleep(until.saturating_duration_since(Instant::now()).min(POLL));
+        }
+        delay = (delay * 2).min(backoff.1);
+    }
+}
+
+/// Waits until this process may hold a gate slot and takes it for the gate's whole run, not
+/// one command: the parallel cap counts gates (issue 268). The slot is kept until the returned
+/// reservation drops; a dead holder's slot is freed by the ledger's pid checks, so a gate that
+/// dies cannot block the others. `waiting` gets each refusal, `cancelled` ends the wait, and a
+/// ledger that cannot be used admits at once with no reservation.
+pub fn acquire_slot(
+    gate: &Gate,
+    arrived: u64,
+    waiting: impl Fn(&str),
+    cancelled: impl Fn() -> bool,
+    backoff: (Duration, Duration),
+) -> Admission {
+    // Removes this gate's mark however the wait ends.
+    let _mark = waiting_guard(gate);
+    let _place = queued_guard(gate);
+    let mut delay = backoff.0;
+    loop {
+        if cancelled() {
+            return Admission::Cancelled;
+        }
+        match try_slot(gate, arrived) {
             Ok(Ok(reservation)) => return Admission::Admitted(Some(reservation)),
             Ok(Err(reason)) => waiting(&reason),
             Err(_) => return Admission::Admitted(None),
@@ -734,113 +916,87 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_memory() {
-        let snapshot = Snapshot {
-            mem_available_mb: 6172,
-            cpu_pressure_avg10: 0.0,
-            mem_pressure_avg10: 0.0,
+    fn waits_for_memory_or_pressure() {
+        let cost = |peak_mb, learned_runs| Cost {
+            peak_mb,
+            learned_runs,
         };
-        assert_eq!(
-            admit(
-                &snapshot,
+        let rust = || default_cost("rust");
+        // (available MB, CPU and memory pressure, held MB, cost, wait reason or `None` to admit)
+        for (mem_available_mb, cpu_pressure_avg10, mem_pressure_avg10, held, cost, reason) in [
+            (
+                6172,
+                0.0,
+                0.0,
                 0,
-                &Cost {
-                    peak_mb: 4500,
-                    learned_runs: 0
-                },
-                &Policy::default(),
-                1
+                cost(4500, 0),
+                Some(
+                    "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop",
+                ),
             ),
-            Decision::Wait {
-                reason: "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop"
-                    .to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn says_when_the_cost_was_learned() {
-        let snapshot = Snapshot {
-            mem_available_mb: 6172,
-            cpu_pressure_avg10: 0.0,
-            mem_pressure_avg10: 0.0,
-        };
-        let cost = Cost {
-            peak_mb: 4500,
-            learned_runs: 7,
-        };
-        assert_eq!(
-            admit(&snapshot, 0, &cost, &Policy::default(), 1),
-            Decision::Wait {
-                reason: "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop, learned from 7 runs"
-                    .to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn says_when_the_free_memory_clamps_to_zero() {
-        let snapshot = Snapshot {
-            mem_available_mb: 1000,
-            cpu_pressure_avg10: 0.0,
-            mem_pressure_avg10: 0.0,
-        };
-        let cost = Cost {
-            peak_mb: 4096,
-            learned_runs: 0,
-        };
-        assert_eq!(
-            admit(&snapshot, 4096, &cost, &Policy::default(), 1),
-            Decision::Wait {
-                reason: "waiting for memory: needs 4096 MB; 1000 MB available, 3072 MB kept for the desktop, 4096 MB held by other test runs"
-                    .to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn waits_at_pressure_limits() {
-        let mut snapshot = Snapshot {
-            mem_available_mb: 8192,
-            cpu_pressure_avg10: 40.0,
-            mem_pressure_avg10: 0.0,
-        };
-        let policy = Policy::default();
-        let cost = default_cost("rust");
-        assert_eq!(
-            admit(&snapshot, 0, &cost, &policy, 1),
-            Decision::Wait {
-                reason: "waiting for CPU pressure, 40% avg10, limit 40%".to_owned(),
-            }
-        );
-
-        snapshot.cpu_pressure_avg10 = 39.9;
-        snapshot.mem_pressure_avg10 = 10.0;
-        assert_eq!(
-            admit(&snapshot, 0, &cost, &policy, 1),
-            Decision::Wait {
-                reason: "waiting for memory pressure, 10% avg10, limit 10%".to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn counts_reserved_memory() {
-        let snapshot = Snapshot {
-            mem_available_mb: 8192,
-            cpu_pressure_avg10: 0.0,
-            mem_pressure_avg10: 0.0,
-        };
-        let policy = Policy::default();
-        let cost = default_cost("rust");
-        assert_eq!(admit(&snapshot, 1024, &cost, &policy, 1), Decision::Admit);
-        assert_eq!(
-            admit(&snapshot, 1025, &cost, &policy, 1),
-            Decision::Wait {
-                reason: "waiting for memory: needs 4096 MB; 8192 MB available, 3072 MB kept for the desktop, 1025 MB held by other test runs"
-                    .to_owned(),
-            }
-        );
+            (
+                6172,
+                0.0,
+                0.0,
+                0,
+                cost(4500, 7),
+                Some(
+                    "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop, learned from 7 runs",
+                ),
+            ),
+            // Free memory clamps to zero.
+            (
+                1000,
+                0.0,
+                0.0,
+                4096,
+                cost(4096, 0),
+                Some(
+                    "waiting for memory: needs 4096 MB; 1000 MB available, 3072 MB kept for the desktop, 4096 MB held by other test runs",
+                ),
+            ),
+            (
+                8192,
+                40.0,
+                0.0,
+                0,
+                rust(),
+                Some("waiting for CPU pressure, 40% avg10, limit 40%"),
+            ),
+            (
+                8192,
+                39.9,
+                10.0,
+                0,
+                rust(),
+                Some("waiting for memory pressure, 10% avg10, limit 10%"),
+            ),
+            // Reserved memory counts, up to the last megabyte.
+            (8192, 0.0, 0.0, 1024, rust(), None),
+            (
+                8192,
+                0.0,
+                0.0,
+                1025,
+                rust(),
+                Some(
+                    "waiting for memory: needs 4096 MB; 8192 MB available, 3072 MB kept for the desktop, 1025 MB held by other test runs",
+                ),
+            ),
+        ] {
+            let snapshot = Snapshot {
+                mem_available_mb,
+                cpu_pressure_avg10,
+                mem_pressure_avg10,
+            };
+            let expected = reason.map_or(Decision::Admit, |reason: &str| Decision::Wait {
+                reason: reason.to_owned(),
+            });
+            assert_eq!(
+                admit(&snapshot, held, &cost, &Policy::default(), 1),
+                expected
+            );
+        }
     }
 
     use std::{
@@ -1177,6 +1333,127 @@ mod tests {
         (child, path)
     }
 
+    /// A live process other than the test, holding a gate slot.
+    fn other_slot(gate: &Gate) -> (Child, PathBuf) {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        fs::create_dir_all(&gate.dir).unwrap();
+        let path = slot_path(&gate.dir, child.id());
+        fs::write(&path, "0 0\n").unwrap();
+        (child, path)
+    }
+
+    #[test]
+    fn a_gate_slot_is_taken_atomically_and_a_dead_holder_frees_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let merge = Gate {
+            max_parallel: 1,
+            ..gate(dir.path())
+        };
+        let (child, slot) = other_slot(&merge);
+        // The count and the take happen under the ledger lock, so at the cap the slot is
+        // refused before this process writes anything (issue 268).
+        let refused = try_slot(&merge, arrival_now()).unwrap().unwrap_err();
+        assert!(refused.contains("gate slot"), "{refused}");
+        assert!(!slot_path(&merge.dir, std::process::id()).exists());
+        end(child);
+        // The dead holder's slot was cleaned, so this gate takes it and keeps it until the
+        // reservation drops.
+        let reservation = try_slot(&merge, arrival_now()).unwrap().unwrap();
+        assert!(!slot.exists());
+        assert_eq!(held_gate_slots(&merge), 1);
+        assert_eq!(gate_slots(&merge), 1);
+        drop(reservation);
+        assert_eq!(held_gate_slots(&merge), 0);
+    }
+
+    #[test]
+    fn a_check_gate_respects_the_same_slot_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = Gate {
+            max_parallel: 1,
+            ..roomia_check(dir.path())
+        };
+        let (child, _slot) = other_slot(&check);
+        let refused = try_slot(&check, arrival_now()).unwrap().unwrap_err();
+        end(child);
+        assert!(refused.contains("gate slot"), "{refused}");
+        assert!(try_slot(&check, arrival_now()).unwrap().is_ok());
+        // Without a cap a slot is taken even beside other holders.
+        let uncapped = roomia_check(dir.path());
+        assert!(try_slot(&uncapped, arrival_now()).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_check_gate_leaves_the_last_slot_to_a_waiting_merge_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = Gate {
+            max_parallel: 1,
+            ..roomia_check(dir.path())
+        };
+        let (child, _mark) = other_waiter(&check, UNKNOWN_PEAK, 0);
+        let refused = try_slot(&check, arrival_now()).unwrap().unwrap_err();
+        end(child);
+        assert!(refused.contains("merge gate"), "{refused}");
+        assert!(try_slot(&check, arrival_now()).unwrap().is_ok());
+    }
+
+    #[test]
+    fn the_last_slot_goes_to_the_older_check_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = Gate {
+            max_parallel: 1,
+            ..roomia_check(dir.path())
+        };
+        let (child, _mark) = other_queued(&check, UNKNOWN_PEAK, 1);
+        let refused = try_slot(&check, 100).unwrap().unwrap_err();
+        end(child);
+        assert!(refused.contains("its turn"), "{refused}");
+        // The older waiter is gone, so the younger one takes the slot.
+        assert!(try_slot(&check, 100).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_merge_gate_does_not_yield_its_slot_to_waiting_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let merge = Gate {
+            max_parallel: 1,
+            ..gate(dir.path())
+        };
+        let (other_merge, _wait) = other_waiter(&merge, UNKNOWN_PEAK, 0);
+        let (older_check, _queued) = other_queued(&merge, UNKNOWN_PEAK, 1);
+        let admitted = try_slot(&merge, 100).unwrap();
+        end(other_merge);
+        end(older_check);
+        assert!(admitted.is_ok());
+    }
+
+    #[test]
+    fn a_slot_holder_does_not_deadlock_on_a_waiter_without_a_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = Gate {
+            max_parallel: 1,
+            ..roomia_check(dir.path())
+        };
+        let _own_slot = try_slot(&check, 100).unwrap().unwrap();
+        // A merge gate waiting for a slot has no `.slot` file yet; yielding here would deadlock
+        // because this check holds the only slot.
+        let (waiting_merge, _mark) = other_waiter(&check, UNKNOWN_PEAK, 0);
+        let admitted = ask(&check, 8192);
+        end(waiting_merge);
+        assert!(admitted.is_ok());
+        drop(admitted);
+
+        // A merge gate that already holds its own slot and waits for memory is still yielded to.
+        let (slotted_merge, _mark) = other_waiter(&check, 7400, 0);
+        fs::write(slot_path(&check.dir, slotted_merge.id()), "0 0\n").unwrap();
+        let refused = ask(&check, 14_567);
+        let fits = ask(&check, 14_568);
+        end(slotted_merge);
+        let reason = refused.unwrap_err();
+        assert!(reason.contains("merge gate"), "{reason}");
+        assert!(fits.is_ok());
+    }
+
     #[test]
     fn names_the_language_of_a_command() {
         for (command, language) in [
@@ -1233,20 +1510,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn keeps_entries_with_matching_births() {
-        let dir = tempfile::tempdir().unwrap();
-        let entry = write_own_entry(dir.path(), "4096 0 123\n");
-        assert_eq!(live_entries(dir.path(), |_| Some(123)).unwrap(), (4096, 1));
-        assert!(entry.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn removes_entries_with_different_births() {
-        let dir = tempfile::tempdir().unwrap();
-        let entry = write_own_entry(dir.path(), "4096 0 123\n");
-        assert_eq!(live_entries(dir.path(), |_| Some(124)).unwrap(), (0, 0));
-        assert!(!entry.exists());
+    fn keeps_only_entries_with_matching_births() {
+        for (birth, live, kept) in [(123, (4096, 1), true), (124, (0, 0), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let entry = write_own_entry(dir.path(), "4096 0 123\n");
+            assert_eq!(live_entries(dir.path(), |_| Some(birth)).unwrap(), live);
+            assert_eq!(entry.exists(), kept);
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -1,26 +1,25 @@
 //! The automatic linker: term table, matching, plan and apply.
-//!
-//! [`term_table`] turns every note into the forms that name it (title, aliases and forms generated
-//! by kind). [`plan`] finds those forms in the unprotected text of one note and lists the edits;
-//! [`apply`] writes them. Front matter, fenced code, headings, existing links, URLs, comments,
-//! generated regions and inline code (unless it is exactly a file, command or setting form) are
-//! never changed, and user notes are never edited at all. Links written by a run are protected on
-//! the next run, so `link(link(x)) == link(x)`.
-
-// Ingest and `roomia vault link` drive the linker; the lint dry run and scaffold arrive later.
-#![allow(dead_code)]
+//! [`term_table`] turns every note into forms naming it (title, aliases and kind-generated forms). [`plan`] finds
+//! those forms in one note's unprotected text and lists edits; [`apply`] writes them. Front matter, fenced code,
+//! headings, existing links, URLs, comments, generated regions and inline code (unless exactly a file, command or
+//! setting form) are never changed; user notes are never edited. Links written by a run are protected next run, so
+//! `link(link(x)) == link(x)`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     ops::Range,
+    path::Path,
 };
 
 use anyhow::Result;
 use serde::Deserialize;
 
 use super::{
-    CODE_WRITER, Vault, atomic_write, list_notes,
+    CODE_WRITER, Vault, atomic_write,
+    lint::list_markdown,
+    list_notes,
     note::{Note, frontmatter_range, wikilinks},
+    pages::{WIKI_FOLDER, page_key},
 };
 
 /// The vault file that lists linker exceptions.
@@ -170,6 +169,7 @@ pub(crate) struct Terms {
 }
 
 impl Terms {
+    #[cfg(test)]
     /// Forms claimed by several notes, sorted by form.
     pub(crate) fn ambiguous(&self) -> &[Ambiguous] {
         &self.ambiguous
@@ -747,17 +747,241 @@ pub(crate) fn apply(text: &str, plan: &LinkPlan) -> String {
     out
 }
 
+#[cfg(test)]
 /// `apply(text, plan(...))`.
 pub(crate) fn link(terms: &Terms, path: &str, text: &str) -> String {
     apply(text, &plan(terms, path, text))
 }
 
+/// Turns the links that open no note into links to wiki pages, or into code spans.
+#[derive(Debug, Default)]
+pub(super) struct Repair {
+    names: Names,
+    /// The wiki's file pages: folded path below `wiki/files/` (no `.md`) to the page's vault path
+    /// without `.md`.
+    pages: BTreeMap<String, String>,
+    /// The folded vault path (no `.md`) of every wiki page: a link by that path opens it.
+    wiki: BTreeSet<String>,
+}
+
+impl Repair {
+    /// Indexes the vault under `root`. `coming` are notes about to be written, which count as
+    /// existing.
+    pub(super) fn read(root: &Path, coming: &[&str]) -> Self {
+        let mut files = Vec::new();
+        list_markdown(root, root, &mut files);
+        let mut notes: Vec<(String, Note)> = files
+            .iter()
+            .filter_map(|file| {
+                let rel = file.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+                let text = std::fs::read_to_string(file).ok()?;
+                Some((rel, Note::parse(&text)))
+            })
+            .collect();
+        notes.extend(
+            coming
+                .iter()
+                .map(|rel| ((*rel).to_owned(), Note::parse(""))),
+        );
+        let mut wiki = Vec::new();
+        list_wiki(&root.join(WIKI_FOLDER), WIKI_FOLDER, &mut wiki);
+        Self::new(&notes, &wiki)
+    }
+
+    fn new(notes: &[(String, Note)], wiki: &[String]) -> Self {
+        let names = Names::new(
+            notes
+                .iter()
+                .map(|(rel, note)| (rel.as_str(), note.list("aliases"))),
+        );
+        let prefix = format!("{WIKI_FOLDER}/files/");
+        let pages = wiki
+            .iter()
+            .filter_map(|rel| {
+                let page = rel.strip_suffix(".md")?;
+                Some((fold(page.strip_prefix(&prefix)?), page.to_owned()))
+            })
+            .collect();
+        let wiki = wiki
+            .iter()
+            .filter_map(|rel| rel.strip_suffix(".md").map(fold))
+            .collect();
+        Self { names, pages, wiki }
+    }
+
+    /// The link from a touched file to its own wiki page, when it has one.
+    pub(super) fn page(&self, path: &str) -> Option<String> {
+        let page = self.pages.get(&fold(&page_key(&normalize(path))))?;
+        let label = path.replace('[', "(").replace(']', ")");
+        Some(format!("[[{page}|{label}]]"))
+    }
+
+    /// The page a link target means: a source path, a shorter end of one that only one page has,
+    /// or a page name of an older wiki.
+    fn covering(&self, target: &str) -> Option<&str> {
+        let mut name = target.split('#').next().unwrap_or_default();
+        name = name.trim().trim_end_matches('\\').trim();
+        if let Some((path, lines)) = name.rsplit_once(':')
+            && !lines.is_empty()
+            && lines.chars().all(|c| c.is_ascii_digit() || c == '-')
+        {
+            name = path;
+        }
+        let name = normalize(name);
+        let mut name = name.as_str();
+        for folder in [WIKI_FOLDER, "files"] {
+            name = name
+                .strip_prefix(folder)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(name);
+        }
+        [Some(name), name.strip_suffix(".md")]
+            .into_iter()
+            .flatten()
+            .filter(|name| !name.is_empty())
+            .find_map(|name| {
+                let key = fold(&page_key(name));
+                if let Some(page) = self.pages.get(&key) {
+                    return Some(page.as_str());
+                }
+                let end = format!("/{key}");
+                let mut found = self.pages.iter().filter(|(path, _)| path.ends_with(&end));
+                let (_, page) = found.next()?;
+                found.next().is_none().then_some(page.as_str())
+            })
+    }
+
+    /// `text` with every broken link of its body repaired, and how many there were. Links are
+    /// found as lint finds them: not in fenced code or inline code spans.
+    pub(super) fn text(&self, text: &str) -> (String, usize) {
+        let body = frontmatter_range(text).map_or(0, |(_, body)| body);
+        let mut out = text[..body].to_owned();
+        let (mut fenced, mut code, mut count) = (false, None, 0);
+        for line in text[body..].split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                fenced = !fenced;
+                out.push_str(line);
+            } else if fenced {
+                out.push_str(line);
+            } else {
+                count += self.line(line, &mut code, &mut out);
+            }
+        }
+        (out, count)
+    }
+
+    fn line(&self, line: &str, code: &mut Option<usize>, out: &mut String) -> usize {
+        let table = line.trim_start().starts_with('|');
+        let mut count = 0;
+        let mut at = 0;
+        while let Some(c) = line[at..].chars().next() {
+            let rest = &line[at..];
+            if c == '`' {
+                let ticks = rest.len() - rest.trim_start_matches('`').len();
+                match *code {
+                    Some(open) if open == ticks => *code = None,
+                    Some(_) => {}
+                    None => *code = Some(ticks),
+                }
+                out.push_str(&rest[..ticks]);
+                at += ticks;
+                continue;
+            }
+            if code.is_none()
+                && let Some(inner) = rest
+                    .strip_prefix("[[")
+                    .and_then(|rest| rest.split_once("]]"))
+                    .map(|(inner, _)| inner)
+            {
+                let end = at + inner.len() + 4;
+                match self.replacement(inner, table) {
+                    Some(replacement) => {
+                        // An embed of nothing is not left as `!` before the replacement.
+                        if out.ends_with('!') {
+                            out.pop();
+                        }
+                        out.push_str(&replacement);
+                        count += 1;
+                    }
+                    None => out.push_str(&line[at..end]),
+                }
+                at = end;
+                continue;
+            }
+            out.push(c);
+            at += c.len_utf8();
+        }
+        count
+    }
+
+    /// What replaces `[[inner]]`; `None` when the link opens something or cannot be rewritten.
+    fn replacement(&self, inner: &str, table: bool) -> Option<String> {
+        let (target, label) = match inner.split_once('|') {
+            Some((target, label)) => (target.trim_end_matches('\\'), Some(label)),
+            None => (inner, None),
+        };
+        let name = target.split('#').next().unwrap_or_default().trim();
+        if name.is_empty() || self.names.named(inner).is_some() || inner.contains('`') {
+            return None;
+        }
+        let path = link_name(inner);
+        if self
+            .wiki
+            .contains(path.strip_suffix(".md").unwrap_or(&path))
+        {
+            return None;
+        }
+        let label = label.unwrap_or(target).trim();
+        Some(match self.covering(target) {
+            Some(page) => {
+                let pipe = if table { "\\|" } else { "|" };
+                format!("[[{page}{pipe}{label}]]")
+            }
+            None => format!("`{label}`"),
+        })
+    }
+}
+
+/// The non-empty pages below `folder`, whose vault path is `rel`.
+fn list_wiki(folder: &Path, rel: &str, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let rel = format!("{rel}/{name}");
+        if kind.is_dir() {
+            list_wiki(&entry.path(), &rel, out);
+        } else if kind.is_file()
+            && name.ends_with(".md")
+            && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+        {
+            out.push(rel);
+        }
+    }
+}
+
+/// True for the notes whose broken links are repaired: those roomia wrote, decisions aside.
+fn repairable(path: &str, text: &str) -> bool {
+    path != EXCEPTIONS_FILE
+        && !path.starts_with("user/")
+        && !path.starts_with("decisions/")
+        && Note::parse(text).writer() == Some(CODE_WRITER)
+}
+
 /// What one linker run changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkRun {
-    /// Vault-relative paths that gained links, in vault order.
+    /// Vault-relative paths that gained or repaired links, in vault order.
     pub changed: Vec<String>,
-    /// Links added across every changed note.
+    /// Links added or repaired across every changed note.
     pub added: usize,
 }
 
@@ -790,6 +1014,15 @@ impl Vault {
     /// saved and committed as `roomia` with the `Roomia-Kind: link` trailer; without it only
     /// the would-be changes are counted (`roomia vault link` without `--apply`).
     pub(crate) fn link_locked(&self, only: Option<&[String]>, write: bool) -> Result<LinkRun> {
+        self.link_run(only, write, None)
+    }
+
+    fn link_run(
+        &self,
+        only: Option<&[String]>,
+        write: bool,
+        repair: Option<&Repair>,
+    ) -> Result<LinkRun> {
         let (terms, notes) = self.link_terms()?;
         let wanted: Option<BTreeSet<&str>> =
             only.map(|paths| paths.iter().map(String::as_str).collect());
@@ -802,13 +1035,17 @@ impl Vault {
             {
                 continue;
             }
-            let planned = plan(&terms, rel, text);
-            if planned.is_empty() {
+            let (text, repaired) = match repair {
+                Some(repair) if repairable(rel, text) => repair.text(text),
+                _ => (text.clone(), 0),
+            };
+            let planned = plan(&terms, rel, &text);
+            if planned.is_empty() && repaired == 0 {
                 continue;
             }
-            run.added += planned.len();
+            run.added += repaired + planned.len();
             run.changed.push(rel.clone());
-            edits.push((rel.clone(), apply(text, &planned)));
+            edits.push((rel.clone(), apply(&text, &planned)));
         }
         if write && !edits.is_empty() {
             for (rel, text) in &edits {
@@ -820,13 +1057,15 @@ impl Vault {
         Ok(run)
     }
 
-    /// [`Vault::link_locked`] under the vault lock; does nothing without a vault.
+    /// [`Vault::link_locked`] under the vault lock, also repairing the broken links of the notes
+    /// roomia wrote; does nothing without a vault.
     pub fn link(&self, only: Option<&[String]>, write: bool) -> Result<LinkRun> {
         if !self.exists() {
             return Ok(LinkRun::default());
         }
         let _lock = self.lock()?;
-        self.link_locked(only, write)
+        let repair = Repair::read(&self.root, &[]);
+        self.link_run(only, write, Some(&repair))
     }
 }
 
@@ -1533,6 +1772,49 @@ mod tests {
                  a <!-- chair\nvault.rs --> [[Chair|chair]] #chair\nSetext chair\n---\n> ```\n> chair\n> ```\n"
             )
         );
+    }
+
+    #[test]
+    fn broken_links_become_page_links_or_code() {
+        let notes = [("concepts/Chair.md".to_owned(), Note::parse(""))];
+        let wiki = [
+            "wiki/files/crates/a/src/unix.rs.md".to_owned(),
+            "wiki/files/crates/a/src/lib.rs.md".to_owned(),
+            "wiki/files/crates/b/src/lib.rs.md".to_owned(),
+        ];
+        let repair = Repair::new(&notes, &wiki);
+        let text = format!(
+            "{NOTE}[[Chair]] [[crates/a/src/unix.rs]] [[src/unix.rs:12|here]] \
+             [[wiki/crates/a/src/unix.rs]]\n[[full/path]] [[lib.rs]] `[[full/path]]`\n\
+             | [[unix.rs]] |\n```\n[[full/path]]\n```\n"
+        );
+        let page = "wiki/files/crates/a/src/unix.rs";
+        let (repaired, count) = repair.text(&text);
+        assert_eq!(
+            repaired,
+            format!(
+                "{NOTE}[[Chair]] [[{page}|crates/a/src/unix.rs]] [[{page}|here]] \
+                 [[{page}|wiki/crates/a/src/unix.rs]]\n`full/path` `lib.rs` `[[full/path]]`\n\
+                 | [[{page}\\|unix.rs]] |\n```\n[[full/path]]\n```\n"
+            )
+        );
+        assert_eq!(count, 6);
+        assert_eq!(repair.text(&repaired), (repaired.clone(), 0));
+        assert_eq!(
+            repair.page("crates/a/src/unix.rs"),
+            Some(format!("[[{page}|crates/a/src/unix.rs]]"))
+        );
+        assert_eq!(repair.page("src/unix.rs"), None);
+    }
+
+    #[test]
+    fn only_roomia_notes_are_repaired() {
+        let roomia = "---\nwriter: roomia\n---\n";
+        assert!(repairable("sessions/2026-12/Job a.md", roomia));
+        assert!(!repairable("user/a.md", roomia));
+        assert!(!repairable("decisions/a.md", roomia));
+        assert!(!repairable("knowledge/a.md", NOTE));
+        assert!(!repairable("knowledge/a.md", "no front matter\n"));
     }
 
     #[test]

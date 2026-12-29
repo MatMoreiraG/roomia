@@ -1,13 +1,11 @@
-//! Syntax highlighting for the Project tab's file view: a hand-written lexer that emits token
+//! Syntax highlighting for the Project tab's file view: a hand-written lexer emitting token
 //! classes, never colours. `class_color` maps a class to the theme's `terminal.ansi` and
 //! `colors` keys, so a later tree-sitter `Highlighter` needs no theme change.
-//!
-//! - One state value (`LexState`) is carried from line to line: block comments, Rust raw strings,
-//!   triple-quoted and template strings, and Markdown fences with the fenced language's own state.
-//! - `Checkpoints` keeps that state every `CHECKPOINT_LINES` lines, so a viewport lexes from the
-//!   nearest checkpoint, never from the top of the file.
-//! - Tokens are byte ranges into the line. Text no token covers is plain.
-//! - Edge cases (nested generics, interpolation, heredocs, regex literals) fall back to plain.
+//! `LexState` carries one state across lines (block comments, Rust raw strings, triple-quoted
+//! and template strings, Markdown fences with the fenced language's state); `Checkpoints` keeps
+//! it every `CHECKPOINT_LINES` lines so a viewport lexes from the nearest checkpoint, not the
+//! top. Tokens are byte ranges; uncovered text is plain. Edge cases (nested generics,
+//! interpolation, heredocs, regex literals) fall back to plain.
 
 use std::ops::Range;
 

@@ -1,17 +1,16 @@
-//! State of the Project tab, pure: the folder shown, back/forward history that keeps scroll and
-//! selection, the open file, the line cursor, the blame state with generation counters, the pinned
-//! job, and the key table. No I/O here: a key returns an [`Action`] for the view to carry out
-//! (read a file, start git, save a layout key, spawn the editor).
+//! State of the Project tab, pure: folder shown, back/forward history keeping scroll and
+//! selection, open file, line cursor, blame state with generation counters, pinned job, key
+//! table. No I/O: a key returns an [`Action`] for the view (read file, start git, save layout,
+//! spawn editor).
 //!
-//! **Blame generations.** Every change of what blame is about (a file opened, closed or edited,
-//! blame started or cancelled) bumps `blame_gen`. A result carries the generation it was started
-//! with; if it differs it is dropped, so a slow git for an old file never paints on a new one.
-//!
-//! **Esc order** (file view): the blame card, else the pinned job, else back to the folder.
-//! In the listing Esc does nothing.
-#![allow(dead_code)]
+//! **Blame generations:** every change of what blame is about (file opened, closed, edited,
+//! started or cancelled) bumps `blame_gen`; a result carrying another generation is dropped, so
+//! a slow git for an old file never paints on a new one. **Esc order** (file view): blame card,
+//! else pinned job, else back to folder; in the listing Esc does nothing.
 
-use roomia_core::blame::{BlameEvent, BlameMap};
+#[cfg(test)]
+use roomia_core::blame::BlameEvent;
+use roomia_core::blame::BlameMap;
 
 use super::project_tree::{Child, PathIndex};
 
@@ -207,9 +206,6 @@ impl ProjectTab {
     pub fn cursor(&self) -> u32 {
         self.cursor
     }
-    pub fn file_scroll(&self) -> u32 {
-        self.file_scroll
-    }
     pub fn blame_on(&self) -> bool {
         self.blame_on
     }
@@ -224,12 +220,6 @@ impl ProjectTab {
     }
     pub fn pinned_job(&self) -> Option<&str> {
         self.pinned_job.as_deref()
-    }
-    pub fn can_back(&self) -> bool {
-        self.file.is_some() || !self.back.is_empty()
-    }
-    pub fn can_forward(&self) -> bool {
-        self.file.is_none() && !self.forward.is_empty()
     }
     pub fn selected_child(&self) -> Option<&Child> {
         self.rows.get(self.selected)
@@ -469,6 +459,7 @@ impl ProjectTab {
     }
 
     /// A parsed event from git. Returns false when `generation` is stale and the event was dropped.
+    #[cfg(test)]
     pub fn blame_event(&mut self, generation: u64, event: BlameEvent) -> bool {
         if generation != self.blame_gen {
             return false;
@@ -917,15 +908,5 @@ mod tests {
         assert_eq!(tab.start_blame(), None);
         assert_eq!(tab.key(Key::Enter, &idx), Action::None);
         assert_eq!(tab.key(Key::Char('c'), &idx), Action::None);
-    }
-
-    #[test]
-    fn deleted_folder_moves_up_on_refresh() {
-        let idx = index();
-        let mut tab = ProjectTab::new(true);
-        tab.open_dir("src/sub", &idx);
-        let smaller = PathIndex::new(vec!["src/a.rs".into()], 100);
-        tab.refresh(&smaller);
-        assert_eq!(tab.dir(), "src");
     }
 }

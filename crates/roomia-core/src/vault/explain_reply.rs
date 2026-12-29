@@ -25,10 +25,14 @@ const RULES: &str = "
 In each note:
 - Start with one paragraph that someone who does not program can follow: what the file is for.
 - Then say how it works and why, in a few short paragraphs. Say only what the source shown \
-supports. When only part of a file is shown, write about that part.
+supports.
+- A heading like \"lines 900 to 1800 of 4000\" means the file is explained in parts, one after \
+the other on the same page. For a part that does not start at line 1, do not introduce the file \
+again: start with what these lines are for. In no part mention line numbers, other parts or what \
+was not shown.
 - Link other files as [[full/path]], about 4 links.
-- Add claims: one statement each about what the code does and what breaks if it changes, each \
-with the lines that decide it.
+- Add claims: one statement each about what the code does, each with the lines that decide it. \
+Say what breaks if they change only when the source shown makes it certain.
 
 Reply with notes in this form and nothing else:
 
@@ -43,7 +47,8 @@ Prose.
 Quotes: give the first and last line numbers, then every one of those lines, each starting with | \
 followed by the line copied exactly, indentation included, without its number. Quote only lines \
 shown below, and enough of them to be found only once in the file. A claim may have several \
-@@quote blocks. A claim with a quote that does not match the source is thrown away.
+@@quote blocks. A claim with a quote that does not match the source is thrown away. Put \
+@@end once per note, after its last claim.
 ";
 
 /// How a claim-refresh reply is written, after the claim and the source.
@@ -390,6 +395,8 @@ struct Block<'a> {
     file: &'a str,
     line: usize,
     body: Vec<(usize, &'a str)>,
+    /// How much of `body` the last `@@end` closed.
+    ended: Option<usize>,
 }
 
 /// A claim as written, not yet checked.
@@ -407,7 +414,8 @@ struct Quote<'a> {
 }
 
 /// Reads the reply to `prompt`. A note must be of a file the prompt showed and must end with
-/// `@@end`; a claim is taken only when all of its quotes match the working tree. Nothing is filed.
+/// `@@end`. Some models end every claim that way, so a claim after `@@end` still belongs to the
+/// note. A claim is taken only when all of its quotes match the working tree. Nothing is filed.
 pub fn read_reply(vault: &Vault, prompt: &Prompt, reply: &str) -> Reply {
     let mut out = Reply::default();
     let mut seen = BTreeSet::new();
@@ -420,25 +428,27 @@ pub fn read_reply(vault: &Vault, prompt: &Prompt, reply: &str) -> Reply {
                 file,
                 line: number,
                 body: Vec::new(),
+                ended: None,
             };
-            if let Some(cut) = open.replace(next) {
-                out.reject(Some(cut.file), Some(cut.line), "the note has no @@end");
+            if let Some(block) = open.replace(next) {
+                close(vault, prompt, block, "", &mut out);
             }
         } else if line.trim_end() == "@@end" {
-            match open.take() {
-                Some(block) => read_note(vault, prompt, block, &mut out),
-                None => out.reject(None, Some(number), "@@end without a note"),
+            match &mut open {
+                Some(block) if block.ended != Some(block.body.len()) => {
+                    block.ended = Some(block.body.len());
+                }
+                _ => out.reject(None, Some(number), "@@end without a note"),
             }
         } else if let Some(block) = &mut open {
-            block.body.push((number, line));
+            // After an `@@end` only a claim goes on with the note.
+            if block.ended != Some(block.body.len()) || line.starts_with("@@claim ") {
+                block.body.push((number, line));
+            }
         }
     }
-    if let Some(cut) = open {
-        out.reject(
-            Some(cut.file),
-            Some(cut.line),
-            "the note has no @@end: the reply was cut off",
-        );
+    if let Some(block) = open {
+        close(vault, prompt, block, ": the reply was cut off", &mut out);
     }
     let sent: BTreeSet<&str> = prompt
         .ranges
@@ -449,6 +459,25 @@ pub fn read_reply(vault: &Vault, prompt: &Prompt, reply: &str) -> Reply {
         out.reject(Some(*file), None, "the reply has no note for this file");
     }
     out
+}
+
+/// Reads a note up to its last `@@end`. What follows that was cut off and is left out.
+fn close(vault: &Vault, prompt: &Prompt, mut block: Block<'_>, why: &str, out: &mut Reply) {
+    let Some(ended) = block.ended else {
+        let reason = format!("the note has no @@end{why}");
+        return out.reject(Some(block.file), Some(block.line), reason);
+    };
+    let cut = block.body.get(ended).map(|&(line, _)| line);
+    let file = block.file;
+    block.body.truncate(ended);
+    read_note(vault, prompt, block, out);
+    if let Some(line) = cut {
+        out.reject(
+            Some(file),
+            Some(line),
+            format!("the claim has no @@end{why}"),
+        );
+    }
 }
 
 fn read_note(vault: &Vault, prompt: &Prompt, block: Block<'_>, out: &mut Reply) {
@@ -583,6 +612,114 @@ fn checked_quote(vault: &Vault, prompt: &Prompt, quote: &Quote<'_>) -> Result<Ev
         "the quoted text is not what lines {first} to {last} of {file} hold"
     );
     Ok(found)
+}
+
+/// A report gives coordinates only. The sealed revision stays fixed through merge retries.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct JobFact {
+    pub number: usize,
+    pub text: String,
+    pub file: String,
+    pub first: usize,
+    pub last: usize,
+    pub revision: Option<String>,
+}
+
+/// Only the trailing section counts. Examples in a fenced answer are ordinary prose.
+pub(super) fn split_job_facts(reply: &str) -> (&str, &str) {
+    let mut end = reply.len();
+    let mut start = reply.len();
+    for line in reply.split_inclusive('\n').rev() {
+        end -= line.len();
+        let trimmed = line.trim();
+        if trimmed.starts_with("@@claim ") {
+            start = end;
+        } else if !(trimmed.is_empty()
+            || trimmed == "@@end"
+            || trimmed == "@@quote"
+            || trimmed.starts_with("@@quote "))
+        {
+            break;
+        }
+    }
+    reply.split_at(start)
+}
+
+pub(crate) fn job_facts(reply: &str, revision: Option<&str>) -> (Vec<JobFact>, Vec<String>) {
+    let mut facts = Vec::new();
+    let mut warnings = Vec::new();
+    let mut lines = split_job_facts(reply)
+        .1
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .peekable();
+    let mut number = 0;
+    while let Some(line) = lines.next() {
+        let Some(text) = line.strip_prefix("@@claim ") else {
+            continue;
+        };
+        number += 1;
+        if number > 5 {
+            warnings.push("Job facts after the first 5 refused".into());
+            break;
+        }
+        let text = text.trim();
+        let quote = lines.next_if(|line| line.starts_with("@@quote "));
+        let parse = || -> Result<JobFact> {
+            ensure!(
+                text.chars().count() <= 300,
+                "sentence exceeds 300 characters"
+            );
+            ensure!(
+                scan_secrets(text).is_empty(),
+                "sentence may contain a secret"
+            );
+            let (file, first, last) = quote
+                .and_then(|line| place(line["@@quote ".len()..].trim()))
+                .context("missing or invalid @@quote file first-last lines")?;
+            ensure!(scan_secrets(file).is_empty(), "path may contain a secret");
+            let file = super::index::normalize(file)
+                .filter(|s| !s.is_empty())
+                .context("path outside workspace")?;
+            ensure!(first > 0 && first <= last, "invalid line range");
+            Ok(JobFact {
+                number,
+                text: text.into(),
+                file,
+                first,
+                last,
+                revision: revision.map(str::to_owned),
+            })
+        };
+        match parse() {
+            Ok(fact) => facts.push(fact),
+            Err(reason) => warnings.push(format!("Job fact {number} refused: {reason}")),
+        }
+    }
+    (facts, warnings)
+}
+
+#[test]
+fn report_facts_are_independent_and_bounded() {
+    let example = "Arguments:\n```\n@@claim Example\n@@quote x 1-2\n```\nDone: documented.";
+    assert_eq!(split_job_facts(example), (example, ""));
+    let reply = format!(
+        "Done: yes\n@@claim Missing\n@@claim Valid\n@@quote src/a b.rs 2-4\n@@claim {}\n@@quote x 1-1\n@@claim Outside\n@@quote ../x 1-1\n@@claim Fifth\n@@quote x 1-1\n@@claim Sixth\n@@quote x 1-1",
+        "é".repeat(301)
+    );
+    let (facts, warnings) = job_facts(&reply, Some("commit"));
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[0].file, "src/a b.rs");
+    assert_eq!((facts[0].first, facts[0].last), (2, 4));
+    assert_eq!(facts[1].number, 5);
+    assert_eq!(warnings.len(), 4);
+    for (warning, reason) in warnings
+        .iter()
+        .zip(["missing", "300", "outside", "first 5"])
+    {
+        assert!(warning.contains(reason), "{warning}");
+    }
 }
 
 /// `PATH FIRST-LAST`, or `PATH LINE`.
@@ -828,6 +965,45 @@ Cut
         assert_eq!(found.notes, []);
         let missing = (None, "the reply has no note for this file");
         assert_eq!(refusals(&found), [missing, missing]);
+        Ok(())
+    }
+
+    #[test]
+    fn claims_that_each_have_an_end_stay_with_their_note() -> Result<()> {
+        let fixture = project()?;
+        let prompt = fixture.prompt()?;
+        let reply = "@@note src/lock.rs
+Text.
+@@claim First.
+@@quote src/lock.rs 1-1
+|pub fn lock() -> u32 {
+@@end
+Not part of anything.
+@@claim Second.
+@@quote src/lock.rs 2-3
+|    let first = open();
+|    wait(first);
+@@end
+
+@@note src/other.rs
+Other.
+@@end
+@@claim Cut
+";
+        let found = read_reply(&fixture.vault, &prompt, reply);
+
+        assert_eq!(found.notes.len(), 2);
+        let texts: Vec<&str> = found.notes[0]
+            .claims
+            .iter()
+            .map(|claim| claim.text.as_str())
+            .collect();
+        assert_eq!(texts, ["First.", "Second."]);
+        assert_eq!(found.notes[1].text, "Other.");
+        assert_eq!(
+            refusals(&found),
+            [(Some(17), "the claim has no @@end: the reply was cut off")]
+        );
         Ok(())
     }
 

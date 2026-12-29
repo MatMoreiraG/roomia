@@ -1,14 +1,10 @@
 //! One participant's mailbox: a folder of numbered messages.
 //!
-//! The folder holds `inbox/` (unread messages, one `<number>.json` each, the number zero padded
-//! to 12 digits so names sort), `log/` (read messages, pruned by age), `counter` (the highest
-//! number ever assigned, which only grows and survives reading and pruning) and `mark` (the
-//! number of the last message read). Mail is pending when the counter is above the mark.
-//!
-//! Writers and readers share the folder's file lock. A writer renames a complete message into
-//! `inbox/` before publishing its number in the counter. A reader moves its messages to the log
-//! and records the highest number it took before releasing the lock.
-//!
+//! The folder holds `inbox/` (unread, one `<number>.json` each, zero padded to 12 digits so names sort), `log/` (read,
+//! pruned by age), `counter` (highest number ever assigned, grows and survives reading/pruning) and `mark` (last
+//! message read). Mail is pending when the counter is above the mark.
+//! Writers and readers share the file lock. A writer renames a complete message into `inbox/` before publishing its
+//! number in the counter. A reader moves its messages to the log and records the highest number taken before unlocking.
 //! The counter can also be watched without taking the folder lock.
 
 use roomia_platform::fs::FileLock as _;
@@ -479,6 +475,14 @@ mod tests {
     fn a_message_delivered_between_the_listing_and_the_mark_is_still_pending() -> Result<()> {
         let (_root, mailbox) = mailbox()?;
         mailbox.deliver(job("a"))?;
+        assert_eq!(
+            mailbox.watermark()?,
+            Watermark {
+                unread: Some(1),
+                acknowledged: 0,
+            }
+        );
+        // Take the first batch, then deliver another mail before recording the read mark.
         let listed = {
             let _lock = mailbox.lock()?;
             mailbox.take()?
@@ -492,10 +496,24 @@ mod tests {
         }
         assert_eq!(mailbox.mark()?, 1);
         assert!(mailbox.pending()?);
+        let expected = Watermark {
+            unread: Some(2),
+            acknowledged: 1,
+        };
+        assert_eq!(mailbox.watermark()?, expected);
+        assert_eq!(watermark_in(mailbox.dir())?, expected);
         let next = mailbox.read()?;
         assert_eq!(next.len(), 1);
+        assert_eq!(next[0].number, 2);
         assert_eq!(next[0].jobs, ["b"]);
         assert!(!mailbox.pending()?);
+        assert_eq!(
+            mailbox.watermark()?,
+            Watermark {
+                unread: None,
+                acknowledged: 2,
+            }
+        );
         Ok(())
     }
 
@@ -673,48 +691,6 @@ mod tests {
             mailbox.set_mark(1)?;
         }
         assert_eq!(mailbox.watermark()?, expected);
-        Ok(())
-    }
-
-    #[test]
-    fn mail_arriving_while_a_read_is_in_progress_stays_unread() -> Result<()> {
-        let (_root, mailbox) = mailbox()?;
-        mailbox.deliver(job("a"))?;
-        assert_eq!(
-            mailbox.watermark()?,
-            Watermark {
-                unread: Some(1),
-                acknowledged: 0,
-            }
-        );
-        // Take the first batch, then deliver another mail before recording the read mark.
-        let batch = {
-            let _lock = mailbox.lock()?;
-            mailbox.take()?
-        };
-        assert_eq!(batch.len(), 1);
-        assert_eq!(mailbox.deliver(job("b"))?, 2);
-        {
-            let _lock = mailbox.lock()?;
-            mailbox.set_mark(batch[0].number)?;
-        }
-        let expected = Watermark {
-            unread: Some(2),
-            acknowledged: 1,
-        };
-        assert_eq!(mailbox.watermark()?, expected);
-        assert_eq!(watermark_in(mailbox.dir())?, expected);
-
-        let next = mailbox.read()?;
-        assert_eq!(next.len(), 1);
-        assert_eq!(next[0].number, 2);
-        assert_eq!(
-            mailbox.watermark()?,
-            Watermark {
-                unread: None,
-                acknowledged: 2,
-            }
-        );
         Ok(())
     }
 }
