@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use super::{
     CODE_WRITER, Vault,
     claims::{self, ClaimCheck, ClaimKey, Verdict},
+    ensure_folder,
     explain::Plan,
     explain_log::{RunLog, key},
     explain_reply::{ReplyClaim, ReplyNote, map_links},
@@ -284,11 +285,7 @@ impl Vault {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
-            ensure!(
-                fs::symlink_metadata(&folder)?.is_dir(),
-                "invalid vault folder {}",
-                folder.display()
-            );
+            ensure_folder(&folder)?;
         }
         Ok(folder.join(name))
     }

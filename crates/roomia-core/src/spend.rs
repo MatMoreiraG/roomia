@@ -160,11 +160,7 @@ pub fn path(home: &Path) -> PathBuf {
 }
 
 pub fn load(path: &Path) -> Vec<Unexplained> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    crate::state::read_json_lines(path)
 }
 
 /// Append the entries of `found` not kept yet, under a lock on the folder (briefings of several

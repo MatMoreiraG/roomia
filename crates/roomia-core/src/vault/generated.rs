@@ -13,7 +13,6 @@
 //! inside front matter or fenced code blocks are ignored.
 
 // Some helpers wait for callers in later vault tasks (session, scaffold, route, lint).
-#![allow(dead_code)]
 
 use std::{collections::HashSet, ops::Range};
 
@@ -309,6 +308,7 @@ pub(crate) fn set_region(text: &str, name: &str, body: &str) -> String {
     insert_region(&base, base_body_start, &block, nl)
 }
 
+#[cfg(test)]
 /// Removes every region (and any orphan marker) named `name`, cleaning up separator blank lines.
 pub(crate) fn remove_region(text: &str, name: &str) -> String {
     let Some(name) = valid_name(name) else {

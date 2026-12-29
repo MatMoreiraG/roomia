@@ -641,10 +641,7 @@ impl Jobs {
         job.plan = None;
         job.seen_at = None;
         job.stages.record_ended(Utc::now());
-        job.end_conversation();
-        if let Some(chair) = job.chair.take() {
-            job.vacated_chairs.insert(chair, job.started);
-        }
+        job.vacate_chair();
         job.yielded_chair = None;
         self.save(job)?;
         self.note_vault_completion(job);

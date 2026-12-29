@@ -509,6 +509,13 @@ struct ProviderCache {
     busy: std::collections::BTreeMap<String, DateTime<Utc>>,
 }
 
+impl ProviderCache {
+    /// Whether no clearing and no limit is recorded after `now`.
+    fn settled_by(&self, now: DateTime<Utc>) -> bool {
+        self.cleared_at.is_none_or(|at| at <= now) && self.limited_at.is_none_or(|at| at <= now)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct CapacitySample {
     at: DateTime<Utc>,
@@ -800,9 +807,7 @@ fn record_out(
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>> {
     edit_json(path, |cache: &mut ProviderCache| {
-        if cache.cleared_at.is_none_or(|at| at <= now)
-            && cache.limited_at.is_none_or(|at| at <= now)
-        {
+        if cache.settled_by(now) {
             cache.limited_at = Some(now);
             cache.until = None;
             cache.wait_ms = None;
@@ -920,9 +925,7 @@ fn record_mark(
     stated: Option<DateTime<Utc>>,
 ) -> Result<Option<DateTime<Utc>>> {
     edit_json(path, |cache: &mut ProviderCache| {
-        if cache.cleared_at.is_none_or(|at| at <= now)
-            && cache.limited_at.is_none_or(|at| at <= now)
-        {
+        if cache.settled_by(now) {
             mark_provider(cache, now, stated.unwrap_or(now + PROVIDER_DEFAULT_WAIT));
         }
         Ok(cache.until)
@@ -979,9 +982,7 @@ fn record_provider_success(
     tokens: u64,
 ) -> Result<bool> {
     edit_json(path, |cache: &mut ProviderCache| {
-        if cache.cleared_at.is_none_or(|at| at <= now)
-            && cache.limited_at.is_none_or(|at| at <= now)
-        {
+        if cache.settled_by(now) {
             cache.limited_at = None;
             cache.until = None;
             cache.wait_ms = None;

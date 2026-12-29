@@ -41,10 +41,8 @@ const STUB_SESSIONS: usize = 2;
 
 /// Refresh queue priorities, most urgent first (§6.4). The person's marks and staleness are
 /// queued by `after_landing` (T23).
-#[allow(dead_code)]
 pub(crate) const PRIORITY_MARKED: u8 = 0;
 pub(crate) const PRIORITY_CONTRADICTED: u8 = 1;
-#[allow(dead_code)]
 pub(crate) const PRIORITY_STALE: u8 = 2;
 pub(crate) const PRIORITY_FACTS: u8 = 3;
 pub(crate) const PRIORITY_STUB: u8 = 4;

@@ -219,16 +219,6 @@ impl Vault {
         }
     }
 
-    #[allow(dead_code)]
-    pub(super) fn pending_changes(
-        &self,
-        writer: &str,
-        job: &str,
-        checked: Option<&str>,
-    ) -> Result<BTreeMap<String, PendingNote>> {
-        Ok(self.pending_and_skipped(writer, job, checked)?.0)
-    }
-
     /// The job's queued note changes that still apply, and one line per change that no longer
     /// does (the note was edited or its status changed since), so the landing can record what
     /// was dropped instead of losing it with the queue.

@@ -8,7 +8,6 @@ use crate::call_policy::DEFAULT_TIMEOUT;
 use crate::call_policy::PromptOptions;
 use crate::call_policy::SessionOptions;
 use crate::jobs;
-use crate::platform::SandboxHome;
 use crate::platform::SandboxMode;
 use crate::quota;
 use crate::roles;
@@ -200,11 +199,7 @@ impl Config {
     ) -> Result<()> {
         let mode = settings.sandbox_mode(self.agent(adapter), policy.trusted);
         if adapter == "agy" && role == roles::Role::Operator {
-            let home = if policy.trusted {
-                crate::call_policy::sandbox_home(room.path())?.0
-            } else {
-                SandboxHome::HideSecrets
-            };
+            let home = crate::call_policy::trusted_sandbox_home(room.path(), policy.trusted)?;
             crate::adapters::agy::check_tool_role(role, mode, home)?;
         }
         // Read-only and deliverables calls force Required in effective_sandbox_mode.
@@ -222,11 +217,7 @@ impl Config {
             "cursor" => require_sandbox(adapter, "--trust", effective),
             "copilot" => require_sandbox(adapter, "--allow-all-tools", effective),
             "devin" => {
-                let home = if policy.trusted {
-                    crate::call_policy::sandbox_home(room.path())?.0
-                } else {
-                    SandboxHome::HideSecrets
-                };
+                let home = crate::call_policy::trusted_sandbox_home(room.path(), policy.trusted)?;
                 crate::adapters::devin::check_sandbox(effective, home)
             }
             _ => Ok(()),

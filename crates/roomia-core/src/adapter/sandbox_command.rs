@@ -39,11 +39,7 @@ pub(crate) fn worker_read_only(
         return Ok(paths);
     }
     // As in `role_command_with`: an untrusted room doesn't choose the mode.
-    let home = if role.trusted {
-        crate::call_policy::sandbox_home(room.path())?.0
-    } else {
-        SandboxHome::HideSecrets
-    };
+    let home = crate::call_policy::trusted_sandbox_home(room.path(), role.trusted)?;
     // As in `linux::native_workspace`.
     let writable_root = cfg!(target_os = "linux")
         && role.protection.isolated.is_none()

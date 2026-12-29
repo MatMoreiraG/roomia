@@ -7,6 +7,7 @@ use crate::call_policy::PromptOptions;
 use crate::call_policy::RoomPolicy;
 use crate::instances::Instance;
 use crate::jobs::Jobs;
+use crate::jobs::SessionJob;
 use crate::roles;
 use crate::roles::Resolved;
 use crate::room::Room;
@@ -26,6 +27,23 @@ thread_local! {
     pub(super) static MERGE_FIX: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+/// The session `job` continues, refused when `config` is on another account than the job's.
+fn previous_session(
+    room: &Room,
+    jobs: &Jobs,
+    job: &str,
+    agent: &str,
+    adapter: &str,
+    config: &Config,
+) -> Result<SessionJob> {
+    let previous = jobs.session_job_with_costs(job, Some(agent), &room.costs()?)?;
+    anyhow::ensure!(
+        config.matches_account(adapter, &previous),
+        "the original account for job {job} changed"
+    );
+    Ok(previous)
+}
+
 /// The agent of `job` and the call that resumes its session for a fix round, or why that is not
 /// possible.
 fn fix_author(room: &Room, jobs: &Jobs, job: &str) -> Result<(Instance, Config)> {
@@ -37,11 +55,7 @@ fn fix_author(room: &Room, jobs: &Jobs, job: &str) -> Result<(Instance, Config)>
     // approved that before the job started.
     config.role_approved = true;
     let adapter = instance.adapter().name();
-    let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
-    anyhow::ensure!(
-        config.matches_account(adapter, &previous),
-        "the original account for job {job} changed"
-    );
+    let previous = previous_session(room, jobs, job, &agent, adapter, &config)?;
     let role = call_role(room, adapter, &config)?;
     if let Some(reason) = crate::check::cannot_resume(
         adapter,
@@ -139,11 +153,7 @@ fn revise(room: &Room, jobs: &Jobs, job: &str, note: &str) -> Result<Value> {
     let (agent, config) = jobs.conflict_author(job)?;
     let (instance, config) = checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
     let adapter = instance.adapter().name();
-    let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
-    anyhow::ensure!(
-        config.matches_account(adapter, &previous),
-        "the original account for job {job} changed"
-    );
+    previous_session(room, jobs, job, &agent, adapter, &config)?;
     let prompt = format!(
         "The leader sent your work back for revision. Continue in this checkout and address their \
          note.\n\n{}",
@@ -174,11 +184,7 @@ pub fn conversation_turn(room: &Room, selector: &str, task: &str) -> Result<Valu
         let (instance, config) =
             checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
         let adapter = instance.adapter().name();
-        let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
-        anyhow::ensure!(
-            config.matches_account(adapter, &previous),
-            "the original account for job {job} changed"
-        );
+        previous_session(room, &jobs, job, &agent, adapter, &config)?;
         instance
             .adapter()
             .adapter(config.clone())

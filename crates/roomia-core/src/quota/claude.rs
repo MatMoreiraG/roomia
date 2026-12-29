@@ -248,10 +248,6 @@ fn update_status(
     Ok(changed.then_some(new_api_activity))
 }
 
-pub fn read_claude(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    read_claude_account(home, room, None, now)
-}
-
 pub(crate) fn read_claude_cached(cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
     read_claude_windows(cache, Some(room), now)
 }
@@ -268,11 +264,6 @@ pub fn read_claude_account(
     } else {
         read_claude_windows(&cache, None, now)
     }
-}
-
-/// The account's saved status line and event readings only, without any room's legacy cache.
-pub fn read_claude_saved(home: &Path, dir: Option<&Path>, now: DateTime<Utc>) -> Quota {
-    read_claude_windows(&claude_cache_dir(home, dir), None, now)
 }
 
 fn read_claude_windows(cache: &Path, room: Option<&Path>, now: DateTime<Utc>) -> Quota {

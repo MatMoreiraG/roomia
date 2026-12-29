@@ -1251,6 +1251,15 @@ fn parse_duration_inner(mut value: &str) -> Result<Duration> {
     Ok(total)
 }
 
+/// The sandbox home a call gets: an untrusted room doesn't choose it.
+pub(crate) fn trusted_sandbox_home(room: &Path, trusted: bool) -> Result<SandboxHome> {
+    Ok(if trusted {
+        sandbox_home(room)?.0
+    } else {
+        SandboxHome::HideSecrets
+    })
+}
+
 pub(crate) fn sandbox_home(room: &Path) -> Result<(SandboxHome, Vec<PathBuf>)> {
     let mut root: toml::Table = match fs::read_to_string(room.join("room.toml")) {
         Ok(text) => toml::from_str(&text)?,

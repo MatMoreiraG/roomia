@@ -9,7 +9,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::Path,
-    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -21,7 +20,7 @@ use super::{
     ranges::{self, SourceRange, Split},
     text,
 };
-use crate::{languages::LanguageSet, room::atomic_write};
+use crate::room::atomic_write;
 
 /// The name of the record file; the caller chooses its folder.
 pub const RECORDS_FILE: &str = "wiki-parts.json";
@@ -87,12 +86,7 @@ pub fn list(workspace: &Path, records: &Path, options: &inventory::Options) -> R
         }
     }
 
-    let langs = options.languages.clone().unwrap_or_else(|| {
-        Arc::new(match options.room.as_deref() {
-            Some(room) => LanguageSet::load(Some(room)),
-            None => LanguageSet::built_in(),
-        })
-    });
+    let langs = options.language_set();
     let ignores = inventory::compile_ignore_patterns(&options.ignore);
     // Parts written together share a commit, so git is asked once for each.
     let mut histories = BTreeMap::new();
@@ -197,12 +191,7 @@ pub fn changed(
     if listed.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let langs = options.languages.clone().unwrap_or_else(|| {
-        Arc::new(match options.room.as_deref() {
-            Some(room) => LanguageSet::load(Some(room)),
-            None => LanguageSet::built_in(),
-        })
-    });
+    let langs = options.language_set();
     let ignores = inventory::compile_ignore_patterns(&options.ignore);
     let mut out = BTreeSet::new();
     for raw in paths {

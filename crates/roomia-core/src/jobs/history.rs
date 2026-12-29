@@ -589,10 +589,7 @@ impl Jobs {
             if waiting
                 || !self.agent_available_with(agent, active, job.continues, &settings, caps)?
             {
-                job.end_conversation();
-                if let Some(chair) = job.chair.take() {
-                    job.vacated_chairs.insert(chair, job.started);
-                }
+                job.vacate_chair();
                 job.status = Status::Queued;
                 job.uncapped = true;
                 job.started = Utc::now();

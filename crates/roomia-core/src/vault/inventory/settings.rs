@@ -51,6 +51,18 @@ fn extract_string_const(source: &str, const_name: &str) -> Option<String> {
     None
 }
 
+/// Adds `table`, keeping the order tables first appear in.
+fn open_table(
+    tables: &mut BTreeMap<String, Vec<SettingKey>>,
+    order: &mut Vec<String>,
+    table: &str,
+) {
+    if !tables.contains_key(table) {
+        tables.insert(table.to_owned(), Vec::new());
+        order.push(table.to_owned());
+    }
+}
+
 /// Parses active and commented-out TOML tables and keys along with their preceding or inline
 /// `#` explanation comments.
 fn parse_toml_settings(text: &str, file_label: &str, source: &str) -> Vec<SettingTable> {
@@ -68,10 +80,7 @@ fn parse_toml_settings(text: &str, file_label: &str, source: &str) -> Vec<Settin
 
         if let Some(table_name) = parse_table_header(trimmed) {
             current_table = table_name;
-            if !tables.contains_key(&current_table) {
-                tables.insert(current_table.clone(), Vec::new());
-                order.push(current_table.clone());
-            }
+            open_table(&mut tables, &mut order, &current_table);
             pending_comments.clear();
             continue;
         }
@@ -80,20 +89,14 @@ fn parse_toml_settings(text: &str, file_label: &str, source: &str) -> Vec<Settin
             let body = comment_body.trim();
             if let Some(table_name) = parse_table_header(body) {
                 current_table = table_name;
-                if !tables.contains_key(&current_table) {
-                    tables.insert(current_table.clone(), Vec::new());
-                    order.push(current_table.clone());
-                }
+                open_table(&mut tables, &mut order, &current_table);
                 pending_comments.clear();
                 continue;
             }
             if let Some((key, val, inline)) = parse_key_value_line(body, true) {
                 let description = merge_comment(&pending_comments, inline);
                 pending_comments.clear();
-                if !tables.contains_key(&current_table) {
-                    tables.insert(current_table.clone(), Vec::new());
-                    order.push(current_table.clone());
-                }
+                open_table(&mut tables, &mut order, &current_table);
                 tables.get_mut(&current_table).unwrap().push(SettingKey {
                     name: key,
                     default_value: val,
@@ -113,10 +116,7 @@ fn parse_toml_settings(text: &str, file_label: &str, source: &str) -> Vec<Settin
         if let Some((key, val, inline)) = parse_key_value_line(trimmed, false) {
             let description = merge_comment(&pending_comments, inline);
             pending_comments.clear();
-            if !tables.contains_key(&current_table) {
-                tables.insert(current_table.clone(), Vec::new());
-                order.push(current_table.clone());
-            }
+            open_table(&mut tables, &mut order, &current_table);
             tables.get_mut(&current_table).unwrap().push(SettingKey {
                 name: key,
                 default_value: val,
