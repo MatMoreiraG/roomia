@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace;
 
+pub mod write_guard;
+
 /// Default maximum number of bytes read from a single diff command before truncating.
 pub const DEFAULT_MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
