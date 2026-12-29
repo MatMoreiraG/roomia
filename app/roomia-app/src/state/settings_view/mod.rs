@@ -1,12 +1,10 @@
-//! The Settings view's state, with no GPUI types: its pages, the rows each page shows, the edit in
-//! progress and what the last save did.
-//!
-//! One page is one file. General lists `roomia_core::settings::FIELDS` (settings.json); Appearance
-//! lists [`APPEARANCE`] (the theme file); Performance lists [`PERFORMANCE`] (hardware.toml) plus
-//! the Graphics card row ([`gpu_row`]), a settings.json key the renderer reads at start; Room
-//! lists `roomia_core::profile::fields` for the selected room's room.toml, compared with the
-//! room's profile ([`RoomPage`]). Misc has one sub-tab per file. About has no file: the build and the
-//! update check (`super::updates`).
+//! The Settings view's state, no GPUI types: pages, rows each page shows, edit in progress and
+//! what the last save did. One page is one file: General lists `roomia_core::settings::FIELDS`
+//! (settings.json); Appearance lists [`APPEARANCE`] (theme file); Performance lists
+//! [`PERFORMANCE`] (hardware.toml) plus the Graphics card row ([`gpu_row`]), a settings.json key
+//! the renderer reads at start; Room lists `roomia_core::profile::fields` for the selected
+//! room's room.toml, compared with its profile ([`RoomPage`]); Misc has one sub-tab per file;
+//! About has no file, only the build and update check (`super::updates`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},

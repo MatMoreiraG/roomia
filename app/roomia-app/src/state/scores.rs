@@ -1,12 +1,11 @@
-//! The model test screen's state, with no GPUI types: what is picked, the plan, the run that is
-//! going and the notes. The test itself is `roomia scores test`, and the notes are those of
-//! `roomia scores`; this module only runs the two commands and reads their JSON.
+//! The model test screen's state, no GPUI types: what is picked, the plan, the running test and
+//! notes. The test is `roomia scores test` and notes are `roomia scores`; this module runs both
+//! and reads their JSON.
 //!
-//! A test spends quota, so nothing runs before its plan was shown and confirmed, and none
-//! outlives the app: the CLI stops when the standard input held by [`Runner`] closes.
-//!
-//! A result stays here unless the person sends it: [`Offer`] shows the file that
-//! `roomia scores send` built, and only a confirmation of that very file sends it.
+//! A test spends quota, so nothing runs before its plan is shown and confirmed, and none
+//! outlives the app: the CLI stops when the stdin held by [`Runner`] closes. A result stays here
+//! unless the person sends it: [`Offer`] shows the file `roomia scores send` built, and only
+//! confirmation of that very file sends it.
 
 use std::{
     collections::BTreeMap,

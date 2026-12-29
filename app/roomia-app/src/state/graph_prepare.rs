@@ -1,17 +1,14 @@
 //! Preparing the Memory graph off the UI thread (T45).
 //!
-//! A vault read gives a [`Snapshot`]. Everything the graph derives from it (edges, importance,
-//! neighbours, per-note draw facts, sim input) is O(notes + links); at 50k notes this took
-//! hundreds of milliseconds on the UI thread. [`GraphJob::run`] runs it as a pure function on a
-//! background task; the UI thread only swaps the finished [`PreparedGraph`] in
-//! (`GraphState::apply`, a few pointer swaps).
+//! A vault read gives a [`Snapshot`]; the derived graph data (edges, importance, neighbours,
+//! draw facts, sim input) is O(notes + links) and took hundreds of milliseconds at 50k notes on
+//! the UI thread. [`GraphJob::run`] runs it as a pure function on a background task; the UI
+//! only swaps the finished [`PreparedGraph`] in (`GraphState::apply`).
 //!
-//! A burst of changes (polled writes, a double-clicked toggle) must not rebuild per change:
-//! [`RebuildGate`] starts at most one every [`REBUILD_INTERVAL`] (ten a second), runs one at a
-//! time and keeps only the latest request.
-//!
-//! The sidebar card never drives physics. With no physics state to draw it asks for a
-//! [`PreviewJob`]: a bounded, seeded layout computed once per graph (`PreviewLayout`).
+//! [`RebuildGate`] starts at most one rebuild every [`REBUILD_INTERVAL`] (ten a second), runs
+//! one at a time and keeps only the latest request, so bursts do not rebuild per change. The
+//! sidebar card never drives physics: with no physics state it uses a [`PreviewJob`], a bounded
+//! seeded layout computed once per graph (`PreviewLayout`).
 
 use std::{
     collections::HashMap,

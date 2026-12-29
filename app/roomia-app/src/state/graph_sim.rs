@@ -1,28 +1,18 @@
 //! The Memory tab graph's physics and camera, with no GPUI types.
 //!
-//! [`GraphSim`] is a force-directed layout: link springs, many-body repulsion via a Barnes-Hut
-//! quadtree, damping and cooling (`alpha`). Each [`GraphSim::step`] is a fixed tick; the same
-//! seed, graph and inputs give the same positions. It sleeps once cooled and barely moving,
-//! until woken (drag, new data, resize).
+//! [`GraphSim`] is a deterministic force-directed layout: link springs, Barnes-Hut repulsion,
+//! damping and cooling (`alpha`); each step is a fixed tick. It sleeps once cooled and barely
+//! moving, until woken (drag, new data, resize).
 //!
-//! With a biome map (`GraphInput::map`, normally), the layout uses map units and each note lives
-//! in its folder's region:
-//! - new notes spawn at [`BiomeMap::spawn`] inside their region (important notes nearer the
-//!   core), so a graph too big for physics is laid out without any step;
-//! - repulsion acts within a region, and a weak pull draws notes toward its core;
-//! - the coast is a wall: a step that would leave slides along it or stops; a note dragged
-//!   outside is pulled back in, cooled or not;
-//! - links across regions pull with a capped force, leaning notes toward facing coasts
-//!   without dragging regions together;
-//! - each region scales repulsion and link length to its note count and area, so crowded
-//!   regions pack tighter and sparse ones spread out.
-//!
-//! Without a map (tests, empty graph) nodes spread freely around the origin with a weak
-//! centre pull.
-//!
-//! [`SimRunner`] steps a sim on its own thread at a fixed rate and publishes positions; while
-//! asleep the thread blocks on its command channel, so an idle graph costs nothing.
-//!
+//! With a biome map, each note lives in its folder's region: new notes spawn at
+//! [`BiomeMap::spawn`] (important ones nearer the core), so a graph too big for physics is laid
+//! out without a step; repulsion stays within a region with a weak pull to its core; the coast
+//! is a wall (a step that would leave slides or stops; a dragged note outside is pulled back
+//! in, cooled or not); cross-region links pull with a capped force toward facing coasts
+//! without dragging regions together; and each region scales repulsion and link length to its
+//! note count and area. Without a map, nodes spread freely around the origin with a weak
+//! centre pull. [`SimRunner`] steps a sim on its own thread at a fixed rate, publishing
+//! positions while asleep blocked on its command channel, so an idle graph costs nothing.
 //! [`Camera`] maps world to screen and back, and animates zoom, inertia and fitting.
 
 use std::{

@@ -1,15 +1,12 @@
 //! The Memory tab's Finder: Ctrl+F over the whole vault. No GPUI types and no file reads; the
-//! caller hands in what it knows of each note.
+//! caller hands in each note.
 //!
-//! Matching is case and accent insensitive. A word of the query matches a field when the field
-//! contains it, when its letters appear in order in a short field (a subsequence), or, for a word
-//! of [`TYPO_MIN_CHARS`] or more characters, when a word of the field is one edit away (a missing,
-//! extra or wrong letter, or two letters swapped). A query of several words needs every word to
-//! match somewhere in the note, not always in the same field.
-//!
-//! Every hit lists the reasons it matched, strongest first (see [`Reason`]). Hits are ordered by
-//! one weighted score, see [`score`]: match strength first, then notes the person opened or wrote,
-//! then the most recent, with the number of mentions as a minor term. Equal scores go to the path.
+//! Matching is case and accent insensitive: a query word matches when a field contains it, when
+//! its letters appear in order in a short field, or, for [`TYPO_MIN_CHARS`] or more characters,
+//! when a field word is one edit away. A multi-word query needs every word somewhere in the
+//! note, not always in one field. Every hit lists `Reason`s strongest first; hits rank by one
+//! weighted [`score`]: strength, then notes opened or written, then recency, with mentions minor;
+//! ties go to the path.
 
 mod words {
     use roomia_i18n::t;

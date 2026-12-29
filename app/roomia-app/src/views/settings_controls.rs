@@ -1,14 +1,12 @@
-//! GPUI drawing for the typed settings controls (switch, dropdown with Other, checkboxes, ordered
+//! GPUI drawing for typed settings controls (switch, dropdown with Other, checkboxes, ordered
 //! list, number, collapsible group header).
 //!
-//! Every helper is stateless: it takes the state from `state::settings_controls` plus plain flags
-//! such as "is the menu open", draws the control from the theme, and reports what the user did
-//! through a callback that receives a small event enum. The caller owns the state, applies the
-//! event, and re-renders. Nothing here is wired into the settings window yet.
-//!
-//! Keyboard: Enter or Space activates; Up and Down move the focus in a list; Shift+Up and
-//! Shift+Down move the focused item; Delete or Backspace removes it. Key handlers sit on the
-//! control's own element, so the caller must give that element keyboard focus to receive keys.
+//! Helpers are stateless: they take state from `state::settings_controls` plus plain flags such
+//! as "is the menu open", draw from the theme, and report through a callback receiving a small
+//! event enum; the caller owns state, applies the event and re-renders. Nothing here is wired
+//! into the settings window yet. Keyboard: Enter or Space activates; Up/Down move focus in a
+//! list; Shift+Up/Down move the focused item; Delete/Backspace removes it. Key handlers sit on
+//! the control's element, so the caller must give that element keyboard focus.
 
 use std::rc::Rc;
 

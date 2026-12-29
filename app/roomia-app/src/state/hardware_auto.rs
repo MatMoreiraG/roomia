@@ -1,13 +1,10 @@
-//! Pure Auto hardware controller (H3; wired into the app in H4b).
-//!
-//! Three independent dials ([`Dial::Graph`], [`Dial::Motion`], [`Dial::Live`]) each sit at a
-//! [`Preset`] bounded by [`AutoBounds`]: Auto never steps above `ceiling`, so it never reaches
-//! `Max` unless `ceiling == Max`. [`AutoController::record_frame`] reacts to sustained slow /
-//! fast frames with hysteresis; [`AutoController::record_sys`] reacts to sustained system load.
-//! Upward moves are probes, rate-limited by a 600 s cooldown with back-off: a probe that is
-//! immediately followed by slow frames freezes frame-driven moves instead of flapping.
-//! [`AutoController::effective_knobs`] merges the dials onto a base config while leaving every
-//! pinned (`[custom]`) knob untouched.
+//! Pure Auto hardware controller (H3; wired in the app in H4b).
+//! Three dials ([`Dial::Graph`], [`Dial::Motion`], [`Dial::Live`]) each sit at a [`Preset`]
+//! bounded by [`AutoBounds`]: Auto never steps above `ceiling`, so it never reaches `Max` unless
+//! `ceiling == Max`. `record_frame` reacts to sustained slow/fast frames with hysteresis;
+//! `record_sys` to sustained system load. Upward probes are limited by a 600 s cooldown with
+//! back-off: a probe followed by slow frames freezes frame-driven moves instead of flapping.
+//! `effective_knobs` merges dials onto a base config, leaving pinned (`[custom]`) knobs untouched.
 
 use std::collections::BTreeSet;
 
@@ -54,11 +51,9 @@ pub enum Gpu {
 
 /// Pure GPU decision for the first-start hardware probe.
 ///
-/// `cards` is a list of `(name, is_discrete)` pairs.
-/// - With no discrete card, pick [`Gpu::Integrated`].
-/// - On a desktop (`!is_laptop`) with a discrete card, pick [`Gpu::Discrete`].
-/// - On a laptop (`is_laptop`) with a discrete card, pick [`Gpu::Discrete`] on mains power
-///   (`on_mains`) and [`Gpu::Integrated`] on battery (`!on_mains`).
+/// `cards` holds `(name, is_discrete)` pairs. No discrete card picks [`Gpu::Integrated`]; a
+/// desktop (`!is_laptop`) with a discrete card picks [`Gpu::Discrete`]; a laptop (`is_laptop`)
+/// picks [`Gpu::Discrete`] on mains (`on_mains`) and [`Gpu::Integrated`] on battery (`!on_mains`).
 pub fn choose_gpu(cards: &[(&str, bool)], on_mains: bool, is_laptop: bool) -> Gpu {
     let has_discrete = cards.iter().any(|(_, is_discrete)| *is_discrete);
     if !has_discrete {
@@ -332,14 +327,13 @@ impl AutoController {
         }
     }
 
-    /// Records one frame time. Sustained slow frames (over [`SLOW_FRAME_MS`] for
-    /// [`SLOW_STREAK_FRAMES`] in a row) step `graph`, then `motion`, down toward `floor`;
-    /// brief spikes never reach the streak and change nothing. Sustained fast frames
-    /// (under [`FAST_FRAME_MS`] for [`FAST_STREAK_FRAMES`] in a row) probe one dial back
-    /// up toward `ceiling`, at most once per [`PROBE_COOLDOWN_S`]; a probe followed by
-    /// sustained slow frames freezes frame-driven moves for a back-off that doubles per
-    /// failed probe (capped at [`MAX_PROBE_BACKOFF_S`]), so a borderline machine changes
-    /// at most once in any 600 s window. Returns whether any dial changed.
+    /// Records one frame time. Sustained slow frames ([`SLOW_FRAME_MS`] for
+    /// [`SLOW_STREAK_FRAMES`] in a row) step `graph`, then `motion`, toward `floor`; spikes
+    /// change nothing. Sustained fast frames ([`FAST_FRAME_MS`] for [`FAST_STREAK_FRAMES`] in a
+    /// row) probe one dial toward `ceiling` once per [`PROBE_COOLDOWN_S`], with back-off doubling
+    /// per failed probe (capped at [`MAX_PROBE_BACKOFF_S`]); a probe then slow frames freezes
+    /// frame-driven moves, so a borderline machine changes at most once per 600 s. Returns
+    /// whether a dial changed.
     pub fn record_frame(&mut self, frame_ms: f32, now_s: f64) -> bool {
         if !frame_ms.is_finite() || !now_s.is_finite() {
             return false;

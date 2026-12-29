@@ -1,21 +1,15 @@
-//! Keeping the disk index (plan H12, `vault_index.rs`) in step with the vault: the writer lock,
-//! which files belong in it, the stat walk, the `git diff` since the index's HEAD, reading changed
-//! notes from disk, and the pure decision of what a refresh must read again.
-//!
-//! `memory_read::refresh` runs all of this on a background thread at every poll and builds the
-//! snapshot from the index; `memory_read::read_from_index` only opens the file (the early paint).
-//!
-//! Bodies on demand (H13): a snapshot holds stubs (frontmatter from the index's schema-2 record,
-//! the title line, no body) plus `GraphNote` facts; backlinks, filters and the graph read the
-//! facts. A refresh reads only the notes the stat walk or `git diff` names; an unchanged vault
-//! reads no `.md` at all. The note view and the search read bodies through `note_body` (one
-//! file per open note, held in an LRU sized by `Knobs::memory_body_cache`; search scans chunks
-//! on a background thread). The one lazy full read left is the staleness pass
-//! (`memory_read::staleness`, core's `all_notes`): staleness depends on the project's code,
-//! which no note file shows, so it runs on a room's first refresh and then once a minute
-//! (`STALENESS_EVERY`), and its bodies are dropped once the states are in the index. A note made
-//! between passes shows `Unknown` until the next one. When the index cannot be used, the
-//! refresh falls back to the full read and keeps only stubs from it.
+//! Keeps the disk index (`vault_index.rs`) in step with the vault: writer lock, file set, stat
+//! walk, `git diff` since HEAD, reading changed notes, and the refresh read plan. A snapshot
+//! holds stubs (frontmatter, title, no body) plus `GraphNote` facts; a refresh reads only notes
+//! named by the stat walk or `git diff`, so an unchanged vault reads no `.md`. Note view and
+//! search read bodies through `note_body` (one file per open note in an LRU sized by
+//! `Knobs::memory_body_cache`; search scans chunks off the UI thread). The remaining lazy full
+//! read is staleness (`memory_read::staleness`, core's `all_notes`): it depends on project code
+//! that no note shows, so it runs on a room's first refresh then once a minute
+//! (`STALENESS_EVERY`), dropping bodies once indexed; a note made between passes shows `Unknown`
+//! until the next. `memory_read::refresh` runs this on a background thread at every poll and
+//! builds the snapshot; `memory_read::read_from_index` only opens the file (early paint). If the
+//! index cannot be used, refresh falls back to the full read and keeps only stubs.
 
 use std::{
     collections::{BTreeSet, HashMap},

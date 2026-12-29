@@ -1,16 +1,13 @@
-//! The file the Project tab has open: reading and classifying it (text, binary, image, too large),
-//! its lines, their highlight, and the pure helpers the file view draws with.
+//! The file the Project tab has open: reading and classifying it (text, binary, image, too
+//! large), its lines, their highlight, and pure helpers for the file view.
 //!
-//! - [`load`] runs off the UI thread. It never reads more than the limits allow: a file above
-//!   `max_file_mb` gives only its first [`TOO_LARGE_LINES`] lines, and a binary or an image is
-//!   never read past its first [`BINARY_PROBE`] bytes here (an image is read by the renderer).
-//! - [`FileData`] keeps one `String` and the start of every line. A row borrows its slice, so the
-//!   cost of showing the file is O(visible lines), never O(file).
-//! - [`row_spans`] turns one line and its lexer tokens into the text a row shows (tabs expanded,
-//!   a very long line cut) and contiguous classed spans over that text. The view maps the classes
-//!   to colours; this module knows no colour.
-//! - [`GoTo`] is the small line-number input behind the `l` key.
-//! - [`ImageSlot`] says when the decoded copy of the open image is released.
+//! [`load`] runs off the UI thread and respects limits: a file above `max_file_mb` gives only
+//! its first [`TOO_LARGE_LINES`] lines, and binary or image files are probed only up to
+//! [`BINARY_PROBE`] bytes (the renderer reads images). [`FileData`] keeps one `String` and line
+//! starts so a row borrows its slice, costing O(visible lines). [`row_spans`] turns a line and
+//! its lexer tokens into text (tabs expanded, very long lines cut) and classed spans; the view
+//! maps classes to colours. [`GoTo`] is the small line-number input behind `l`, and
+//! [`ImageSlot`] says when the decoded copy of the open image is released.
 
 use std::{
     fs::File,
@@ -300,13 +297,11 @@ pub struct Row {
 
 /// The text and classed spans of one line.
 ///
-/// - `tokens` are the lexer's byte ranges into `line`, in order and not overlapping; text no token
-///   covers is [`TokenClass::Plain`]. A range outside the line or inside a character is clamped.
-/// - A tab becomes spaces up to the next multiple of [`TAB_COLS`]; they take the class of the tab.
-/// - A control character shows as `·`, so it cannot disturb the layout.
-/// - A line longer than [`MAX_LINE_CHARS`] characters is cut and ends with [`ELLIPSIS`], as a
-///   comment.
-/// - Neighbouring runs of one class are one span.
+/// `tokens` are lexer byte ranges into `line`, ordered and non-overlapping; uncovered text is
+/// [`TokenClass::Plain`], and a range outside the line or inside a character is clamped. A tab
+/// becomes spaces up to the next multiple of [`TAB_COLS`] with the tab's class; a control
+/// character shows as `·` so it cannot disturb layout; a line longer than [`MAX_LINE_CHARS`] is
+/// cut and ends with [`ELLIPSIS`] as a comment; neighbouring runs of one class merge.
 pub fn row_spans(line: &str, tokens: &[Token]) -> Row {
     let mut text = String::with_capacity(line.len().min(MAX_LINE_CHARS + 8));
     let mut spans: Vec<Span> = Vec::new();

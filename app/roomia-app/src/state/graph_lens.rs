@@ -1,10 +1,8 @@
-//! A fisheye lens over the graph: the middle of the view looks bigger than the corners while the
-//! world keeps its real size. Pure maths on screen points (pixels from the view's top left), with
-//! no GPUI types.
-//!
-//! Radial Sarkar-Brown around the middle of the viewport: with `x = r / R`, `R` half the
-//! diagonal, a point moves along its own direction to radius `g(x) * R`, where
-//! `g(x) = (1 + d) x / (1 + d x)`. The corners (`x = 1`) stay where they are.
+//! A fisheye lens over the graph: the middle looks bigger than the corners while the world keeps
+//! its real size. Pure maths on screen points (pixels from the view's top left), no GPUI types.
+//! Radial Sarkar-Brown around the viewport middle: with `x = r / R`, `R` half the diagonal, a
+//! point moves along its direction to radius `g(x) * R`, `g(x) = (1 + d) x / (1 + d x)`, and
+//! corners (`x = 1`) stay put.
 
 use super::graph_sim::Vec2;
 

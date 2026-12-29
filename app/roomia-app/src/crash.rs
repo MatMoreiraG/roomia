@@ -1,14 +1,12 @@
 //! Crash evidence at near-zero cost: a panic hook, a run marker, a heartbeat, a rotated log,
-//! signal handlers, an exit hook and a parent that waits for the app. Everything lands in `$XDG_STATE_HOME/roomia` (default
-//! `~/.local/state/roomia`, or `%LOCALAPPDATA%\roomia\state` on Windows without `HOME`). See
-//! `docs/crash-report.md` for the report format.
+//! signal handlers, an exit hook and a waiting parent, all under `$XDG_STATE_HOME/roomia`
+//! (default `~/.local/state/roomia`, or `%LOCALAPPDATA%\roomia\state` on Windows without
+//! `HOME`). See `docs/crash-report.md` for the report format. The heartbeat also reads the crash
+//! folder's free space; [`low_disk`] hands a low reading to the UI, which never touches the disk.
 //!
-//! The heartbeat also reads the free space of the crash folder's volume; [`low_disk`] hands a
-//! low reading to the UI, which never touches the disk for it.
-//!
-//! Call [`supervise`] first in `main`, then [`init`] once, after `gpu::prepare` (which must run before any thread
-//! starts), and [`finish`] on a clean exit. Other code calls [`event`], [`set_room`], [`frame`],
-//! [`tick`] and [`watch_window`].
+//! Call [`supervise`] first in `main`, then [`init`] once after `gpu::prepare` (which must run
+//! before any thread starts), and [`finish`] on clean exit. Other code calls [`event`],
+//! [`set_room`], [`frame`], [`tick`] and [`watch_window`].
 
 use std::{
     collections::VecDeque,

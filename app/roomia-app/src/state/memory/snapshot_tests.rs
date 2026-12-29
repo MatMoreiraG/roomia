@@ -76,13 +76,11 @@ fn graph_note_bytes() {
 }
 
 /// Timing of what the UI thread pays for a vault read and a sessions toggle (`set_snapshot`,
-/// `apply_graph`, the toggle) next to what the background pays (`Snapshot::new`,
-/// `GraphJob::run`, the card's `PreviewJob`), on 5k, 25k and 50k mixed-folder notes.
-/// `set_snapshot` is O(1) (it swaps an `Arc`), so the snapshot is built before the timer
-/// starts: in the app `Snapshot::new` runs on the background executor (`memory_read::refresh`).
-/// The plan's target is `set_snapshot` <= 0.1 ms at every size.
-/// "UI total" is only those three calls: the view's `prepare_map_level`, which the UI thread
-/// also pays after an apply, is not in it (`t54_scale_check_5k_and_50k` times it).
+/// `apply_graph`, the toggle) next to the background (`Snapshot::new`, `GraphJob::run`, the
+/// card's `PreviewJob`), on 5k, 25k and 50k mixed-folder notes. `set_snapshot` is O(1) (swaps an
+/// `Arc`), so the snapshot is built before the timer starts, as the app builds it on the
+/// background executor (`memory_read::refresh`). Target: `set_snapshot` <= 0.1 ms at every size.
+/// "UI total" excludes the view's `prepare_map_level`, timed by `t54_scale_check_5k_and_50k`.
 /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml set_snapshot_sync_graph_cost -- --ignored --nocapture`.
 #[test]
 #[ignore]

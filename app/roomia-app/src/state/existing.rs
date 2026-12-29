@@ -1,12 +1,11 @@
-//! Leaders that already run for a room outside this window: found from core's records
-//! (`roomia_core::leaders`), and the two ways to take one over here. No GPUI types.
+//! Leaders already running for a room outside this window: found from core's records
+//! (`roomia_core::leaders`), with two ways to take one over here. No GPUI types.
 //!
-//! - **Resume here and end the other.** End the other leader (core checks it is the recorded
-//!   process before every signal), and resume its session here only once it is confirmed gone.
-//! - **Resume here as a branch.** The other keeps running; the session is resumed as a copy.
-//!
-//! Each needs the program's support (`leaders::support`); where it is missing, the reason is
-//! shown instead of the choice.
+//! **Resume here and end the other:** end the other leader (core checks it is the recorded
+//! process before every signal), and resume its session here only once confirmed gone.
+//! **Resume here as a branch:** the other keeps running; the session resumes as a copy.
+//! Both need the program's support (`leaders::support`); where missing, the reason is shown
+//! instead of the choice.
 
 use std::{
     collections::BTreeSet,

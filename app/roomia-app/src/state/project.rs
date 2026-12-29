@@ -1,14 +1,12 @@
-//! State of the Project tab, pure: the folder shown, back/forward history that keeps scroll and
-//! selection, the open file, the line cursor, the blame state with generation counters, the pinned
-//! job, and the key table. No I/O here: a key returns an [`Action`] for the view to carry out
-//! (read a file, start git, save a layout key, spawn the editor).
+//! State of the Project tab, pure: folder shown, back/forward history keeping scroll and
+//! selection, open file, line cursor, blame state with generation counters, pinned job, key
+//! table. No I/O: a key returns an [`Action`] for the view (read file, start git, save layout,
+//! spawn editor).
 //!
-//! **Blame generations.** Every change of what blame is about (a file opened, closed or edited,
-//! blame started or cancelled) bumps `blame_gen`. A result carries the generation it was started
-//! with; if it differs it is dropped, so a slow git for an old file never paints on a new one.
-//!
-//! **Esc order** (file view): the blame card, else the pinned job, else back to the folder.
-//! In the listing Esc does nothing.
+//! **Blame generations:** every change of what blame is about (file opened, closed, edited,
+//! started or cancelled) bumps `blame_gen`; a result carrying another generation is dropped, so
+//! a slow git for an old file never paints on a new one. **Esc order** (file view): blame card,
+//! else pinned job, else back to folder; in the listing Esc does nothing.
 
 #[cfg(test)]
 use roomia_core::blame::BlameEvent;

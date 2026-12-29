@@ -381,20 +381,15 @@ fn stub_of(note: &NoteRef<'_>) -> MemoryNote {
     )
 }
 
-/// The periodic read of the Memory tab (plan H13): bring the disk index up to date and build the
-/// snapshot from it. Under the index's writer lock it stats every note and reads again only
-/// what [`refresh_plan`] names (the `git diff` since the index's HEAD, the files whose size or
-/// mtime moved, the notes whose staleness in `states` differs); an unchanged vault reads no
-/// `.md` at all. `states` comes from a [`staleness`] pass when one ran; without it each record
-/// keeps its staleness.
+/// The periodic read of the Memory tab: bring the disk index up to date and build the snapshot.
+/// Under the index's writer lock it stats every note and rereads only what [`refresh_plan`]
+/// names (`git diff` since HEAD, moved size or mtime, changed staleness in `states`); an
+/// unchanged vault reads no `.md`. `Ok(None)` when the snapshot would keep stamp `previous`.
 ///
-/// `Ok(None)` when the snapshot would have the stamp `previous` (nothing changed). Without a
-/// cache folder, or when the index can be neither written nor opened, it falls back to the full
-/// read ([`read`]) and keeps only its stubs.
-///
-/// On Light the periodic refresh does not stat the vault: when the index already exists, the
-/// whole sync step is skipped and nothing is read, so the refresh returns `None`. The first
-/// build (no index yet) and the first refresh after the wiki was turned on or off always walk.
+/// Without a cache folder, or when the index can be neither written nor opened, it falls back
+/// to the full [`read`] and keeps only its stubs. On Light the periodic refresh does not stat
+/// the vault: if the index exists the whole sync step is skipped and it returns `None`; the
+/// first build and the first refresh after turning the wiki on or off always walk.
 pub fn refresh(
     room_path: &Path,
     include_logs: bool,

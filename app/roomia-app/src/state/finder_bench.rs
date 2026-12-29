@@ -1,10 +1,7 @@
 //! Latency benchmark for the Finder (`finder::search`) on a synthetic vault (issue #201).
-//!
-//! `finder_latency` builds deterministic candidates at 10k, 100k and 1M notes, types a few
-//! queries one character at a time — an exact one, a subsequence, a typo and one that matches
-//! nothing — and times every keystroke. It prints p50 and worst latency per keystroke and per
-//! size, next to the core count of the machine it ran on.
-//!
+//! `finder_latency` builds deterministic candidates at 10k, 100k and 1M notes, types queries
+//! (exact, subsequence, typo and no match) one character at a time and times every keystroke,
+//! printing p50 and worst latency per keystroke and size next to the machine's core count.
 //! `cargo test --release --manifest-path app/roomia-app/Cargo.toml finder_latency -- --ignored --nocapture`.
 
 use std::time::Instant;

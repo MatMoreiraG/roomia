@@ -199,12 +199,11 @@ fn frame_cost(
     cost
 }
 
-/// Frame cost on the UI thread for 300, 5,000, 25,000 and 50,000 notes under each hardware
-/// profile (Light, Medium, High, Max: `Budget::from_knobs`, and the profile's knobs on the
-/// graph so the physics follows its `graph_sim_node_cap`), on the overview, zoomed in until
-/// every name shows, and while zooming there. Prints one table, a row per size, profile and
-/// view. The plan's CPU gate: scene + paths + shape <= 6 ms at 50k, first frame <= 16 ms at
-/// Max. Run with
+/// Frame cost on the UI thread for 300, 5,000, 25,000 and 50,000 notes under each profile (Light,
+/// Medium, High, Max: `Budget::from_knobs`, profile knobs on the graph for `graph_sim_node_cap`),
+/// on the overview, zoomed in until every name shows, and while zooming there. Prints one table,
+/// a row per size, profile and view. CPU gate: scene + paths + shape <= 6 ms at 50k, first
+/// frame <= 16 ms at Max. Run with
 /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml graph_frame_cost -- --ignored --nocapture --test-threads=1`.
 #[test]
 #[ignore = "timing; run by hand in release"]
@@ -693,14 +692,12 @@ fn drawn_counts(scene: &Scene) -> (usize, usize, usize) {
     )
 }
 
-/// T54 scale check on a realistic vault (the folder skew and hub links of
-/// `memory::tests::realistic_vault`), at 5,000, 25,000 and 50,000 notes under each hardware
-/// profile (Light, Medium, High, Max; the profile's knobs go on the graph, its
-/// `Budget::from_knobs` builds the scenes). Per size and profile: prepare and apply, the
-/// biome map, the per-apply UI cost (`card_notes` + `MapLevel`), `Space::build` +
-/// `Clusters::build`, time to the first Region-level frame, and scene + paths at the Map and
-/// Region levels. One table. The plan's CPU gate: a frame (scene + paths) <= 6 ms and the
-/// per-apply UI cost <= 8 ms at 50k. Run with
+/// T54 scale check on a realistic vault (`memory::tests::realistic_vault`), at 5,000, 25,000 and
+/// 50,000 notes under each profile (Light, Medium, High, Max; profile knobs on the graph,
+/// `Budget::from_knobs` for scenes). Per size and profile: prepare and apply, biome map,
+/// per-apply UI cost (`card_notes` + `MapLevel`), `Space::build` + `Clusters::build`, time to
+/// first Region-level frame, and scene + paths at Map and Region, in one table. CPU gate: frame
+/// (scene + paths) <= 6 ms and per-apply UI cost <= 8 ms at 50k. Run with
 /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml t54_scale_check_5k_and_50k -- --ignored --nocapture --test-threads=1`.
 #[test]
 #[ignore = "timing; run by hand in release"]

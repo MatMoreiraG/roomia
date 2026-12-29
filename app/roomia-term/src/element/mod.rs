@@ -1,19 +1,14 @@
 //! The GPUI view that hosts one [`Session`].
 //!
-//! Render path, per frame:
-//!
-//! 1. Size: last painted bounds give the grid size; a change reflows the grid and schedules
-//!    the debounced PTY resize ([`Session::request_resize`]).
-//! 2. Snapshot: one grid-lock hold copies rows whose cells, cursor or selection changed
-//!    ([`grid::snapshot`]).
-//! 3. Shape: changed rows become [`row::Row`]s after the lock is released, replacing their
-//!    slot in the row cache.
-//! 4. Paint: a canvas paints cached rows, the scrollbar and bell flash; changed bounds
-//!    schedule another render so step 1 sees them.
+//! Render path, per frame: size from last painted bounds (a change reflows the grid and
+//! schedules the debounced PTY resize, [`Session::request_resize`]); snapshot copies changed
+//! rows under one grid-lock hold ([`grid::snapshot`]); shape turns changed rows into [`row::Row`]s
+//! after releasing the lock, replacing their row-cache slot; paint draws cached rows, the
+//! scrollbar and bell flash, and changed bounds schedule another render.
 //!
 //! The view re-renders on reader output ([`crate::Updates`]) and on a housekeeping tick
-//! ([`HOUSEKEEPING`]) only when something visible changed: blink phase, bell flash, exit.
-//! The tick also applies debounced resizes, drag autoscroll, OSC 52 copies and title changes.
+//! ([`HOUSEKEEPING`]) only when something visible changed: blink phase, bell flash, exit. The
+//! tick also applies debounced resizes, drag autoscroll, OSC 52 copies and title changes.
 
 mod fonts;
 #[cfg(target_os = "linux")]

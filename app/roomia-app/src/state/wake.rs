@@ -1,20 +1,16 @@
 //! In-app host for `roomia_core::wake::Watcher`. No GPUI types.
-//!
-//! Owns one `Watcher` per room that has a live leader pane in this window, loads persisted state
-//! with `Watcher::load`, registers a leader only once its `leaders::Record` carries an exact
-//! provider session id (using `Registry::highest_generation + 1` as the monotonic launch
-//! generation, the app-owned OpenCode endpoint and a Codex leader's `CODEX_HOME`), revokes by
-//! generation on every exit/close path, ticks with the app's Codex and OpenCode transports, and
-//! reconciles persisted registrations against `leaders::running_for` on app start.
-//!
-//! A Codex leader has no session id at launch: `roomia lead` cannot pick one for a new session.
-//! Its thread UUID appears in the `session_meta` line of its rollout under the account's Codex
-//! sessions folder only after the first turn, so the pane stays [`BindState::Pending`] until
-//! [`wake_codex::find_thread`] binds the rollout whose working directory and start time match
-//! this launch — never the newest rollout on disk, and never a job's. It stays pending when the
-//! leader's thread cannot be told apart, as after a resume from Codex's own list.
-//!
-//! A wake that was given up on is kept as the room's [`WakeHost::failure`] for the pane to show.
+//! Owns one `Watcher` per room with a live leader pane here: loads persisted state
+//! (`Watcher::load`), registers a leader only once its `leaders::Record` has an exact provider
+//! session id (using `Registry::highest_generation + 1` as monotonic launch generation, the
+//! app-owned OpenCode endpoint and a Codex leader's `CODEX_HOME`), revokes by generation on
+//! every exit/close path, ticks with the app's Codex and OpenCode transports, and reconciles
+//! persisted registrations against `leaders::running_for` on start.
+//! A Codex leader has no session id at launch: its thread UUID appears in the rollout's
+//! `session_meta` line only after the first turn, so the pane stays [`BindState::Pending`] until
+//! [`wake_codex::find_thread`] binds the rollout matching this launch's working directory and
+//! start time, never the newest on disk and never a job's; it stays pending when the thread
+//! cannot be told apart, as after a resume from Codex's own list. A wake given up on is kept in
+//! [`WakeHost::failure`] for the pane to show.
 
 use std::{
     collections::{BTreeSet, HashMap},

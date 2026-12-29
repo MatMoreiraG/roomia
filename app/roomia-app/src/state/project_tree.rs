@@ -1,11 +1,9 @@
-//! Pure file tree for the Project tab: a sorted path index built from git output (or a plain walk),
-//! folder listings in GitHub order, change marks and the ignored list. Nothing here spawns a
-//! process; callers run `git` off the UI thread and pass the bytes in.
-//!
-//! Inputs:
-//! - `git -c core.quotePath=false ls-files -z --cached --others --exclude-standard`
-//! - `git status --porcelain=v2 -z`
-//! - `git ls-files -z --others --ignored --exclude-standard --directory`
+//! Pure file tree for the Project tab: a sorted path index built from git output (or a plain
+//! walk), folder listings in GitHub order, change marks and the ignored list. Nothing spawns a
+//! process; callers run `git` off the UI thread and pass bytes in.
+//! Inputs: `git -c core.quotePath=false ls-files -z --cached --others --exclude-standard`,
+//! `git status --porcelain=v2 -z`, and
+//! `git ls-files -z --others --ignored --exclude-standard --directory`.
 
 // No caller until the Project tab view (P9a) lands.
 

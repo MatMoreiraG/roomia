@@ -141,16 +141,14 @@ impl SceneCache {
     }
 }
 
-/// What a scene needs that depends on neither the camera nor the pointer, made once per base:
-/// the land colours the nodes ask for and the Map level's region colours (each a string-keyed
-/// lookup, asked for again by every node, link and dot of every frame before).
+/// What a scene needs that depends on neither camera nor pointer, made once per base: the land
+/// colours nodes ask for and the Map level's region colours (each a string-keyed lookup, asked
+/// for again by every node, link and dot every frame before).
 ///
-/// What is left to each frame, because it is in screen pixels or follows the zoom or the hover
-/// (and cannot move here without changing the picture): the projection through the camera and
-/// the lens, the culling and the point-mode clusters, the choice and order of the links (lit
-/// ones first), the link widths, the curve limit, the label thresholds and their placement, the
-/// land rings, and the paths tessellated from them (a land keeps its paths only when its rings
-/// did not move; see [`Prior`]).
+/// Per-frame work that is in screen pixels or follows zoom or hover stays out: camera and lens
+/// projection, culling and point-mode clusters, link choice and order (lit first), widths and
+/// curve limit, label thresholds and placement, land rings and paths tessellated from them (a
+/// land keeps its paths only when its rings did not move; see [`Prior`]).
 pub(super) struct SceneBase {
     /// The colour of each of the vault's lands (`GraphState::lands`).
     pub(super) lands: Vec<Color>,

@@ -1,13 +1,9 @@
-//! The running app's side of Auto mode (H4b): owns the [`AutoController`], the knobs in effect and
-//! the knobs waiting for a gesture to end, and the once-a-second frame statistics line.
-//!
-//! No GPUI and no clock of its own. The caller passes `now_s` (seconds on any monotonic
-//! clock) and says whether a drag, pan or zoom is running.
-//!
-//! Persistence: with an [`AutoStore`], Auto starts from the dials it remembered last time
-//! (`hardware-auto.toml` in the cache folder), or from the first-start probe when none are
-//! remembered, and [`AutoDriver::take_pending`] (the periodic poll, never the render path) writes
-//! the dials back when they changed. Nothing here ever writes `hardware.toml`.
+//! The running app's side of Auto mode (H4b): owns the [`AutoController`], knobs in effect, knobs
+//! waiting for a gesture to end, and the once-a-second frame statistics line. No GPUI and no
+//! clock: the caller passes `now_s` (seconds on any monotonic clock) and says whether a drag,
+//! pan or zoom runs. With an [`AutoStore`], Auto starts from last remembered dials
+//! (`hardware-auto.toml` in the cache folder) or the first-start probe; `take_pending` (periodic
+//! poll, never the render path) writes dials back when changed. Nothing here writes `hardware.toml`.
 
 use super::hardware::{HardwareConfig, HardwareLevel, Knobs};
 use super::hardware_auto::{AutoController, Dial};
@@ -146,14 +142,12 @@ impl AutoDriver {
         &self.controller
     }
 
-    /// The file was read again: the controller restarts from the new bounds and pins, and the new
-    /// effective knobs are returned when they differ from the ones in effect. A file edit is the
-    /// owner's act, not a gesture's side effect, so it applies at once and drops anything pending.
-    ///
-    /// When Auto was on and still is, the dials keep the presets Auto had reached (clamped into
-    /// the new bounds), no first-start probe runs again, and the new knobs wait for the gesture
-    /// hold like any other Auto change (`None` is returned; [`AutoDriver::take_pending`] hands
-    /// them over). When the file turns Auto on, the dials start from the remembered ones, if any.
+    /// The file was read again: the controller restarts from new bounds and pins, and new effective
+    /// knobs are returned when they differ from those in effect. A file edit is the owner's act, not
+    /// a gesture's side effect, so it applies at once and drops anything pending. When Auto was on
+    /// and still is, dials keep reached presets (clamped into new bounds), no first-start probe
+    /// reruns, and new knobs wait for the gesture hold (`None` returned; [`AutoDriver::take_pending`]
+    /// hands them over). When the file turns Auto on, dials start from remembered ones, if any.
     pub fn reload(&mut self, config: &HardwareConfig) -> Option<Knobs> {
         let keep = self.auto && config.level == HardwareLevel::Auto;
         let mut controller = AutoController::from_config(config);
@@ -188,13 +182,11 @@ impl AutoDriver {
     }
 
     /// Says what the render about to finish follows: a paint that `requested` another frame, a
-    /// drag in progress (`dragging`), or neither. With either, the time since the previous render
-    /// counts as an interval in the statistics; with neither the app went idle, and the gap is
-    /// not a slow frame.
-    ///
-    /// Auto only judges a requested frame's interval, as a still pointer mid-drag renders
-    /// nothing, and not while the window is `throttled` (GPUI caps an inactive or low-power
-    /// window at 30 fps, just past [`SLOW_INTERVAL_MS`]).
+    /// drag (`dragging`), or neither. With either, time since the previous render counts as an
+    /// interval; with neither the app went idle and the gap is not a slow frame. Auto only judges
+    /// a requested frame's interval (a still pointer mid-drag renders nothing), and not while the
+    /// window is `throttled` (GPUI caps an inactive or low-power window at 30 fps, just past
+    /// [`SLOW_INTERVAL_MS`]).
     pub fn note_continuing(&mut self, requested: bool, dragging: bool, throttled: bool) {
         self.continuing = requested || dragging;
         self.paced = requested && !throttled;

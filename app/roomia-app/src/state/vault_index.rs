@@ -1,26 +1,17 @@
-//! Disk index v1 for big vaults (plan H12, pure part): one versioned binary file per vault that
-//! holds what the graph and the map need of every note, so the Memory tab can open without
-//! reading a single `.md`. The `.md` files stay the truth; this file is a discardable cache under
-//! `$XDG_CACHE_HOME/roomia/vault-index/<vault-id>/`.
-//!
-//! Format (all integers little endian):
-//! - header: magic, schema, app version, vault id, git HEAD, build time, note count, `map_seed`,
-//!   hash of `critical_paths`, body length, body hash, header hash;
-//! - body: an interned string table (end offsets + one UTF-8 blob), one fixed 64-byte record per
-//!   note sorted by path, then the aliases and the link targets as CSR arrays of string ids.
-//!
-//! Schema 2 (plan H13) adds each note's raw frontmatter block (fences included) as a string, so
-//! the Memory tab can answer every frontmatter question (writer, outcome, session fields...) from
-//! the index and read a note's body only when it is opened or searched. Schema 4 adds, right after
-//! the schema, whether the index holds the wiki's pages ([`BuildMeta::wiki`]).
-//!
-//! Open reads the file once, checks both hashes and every offset and id, and then serves the
-//! records straight from the bytes: there is no per-note decode or allocation, which is what makes
-//! a 1M-note open cost one read plus one linear check. Anything wrong is an [`Invalid`], and the
-//! caller rebuilds ([`open_or_rebuild`]); a bad file never panics and is never partly trusted.
-//!
-//! The wiring (lock, stat walk, git diff, which paths to read again) is `vault_index_sync.rs`;
-//! `memory_read.rs` opens the Memory tab from it and keeps it current.
+//! Disk index v1 for big vaults: one versioned binary file per vault holding what the graph and
+//! map need of every note, so the Memory tab opens without reading any `.md`. The `.md` files
+//! stay the truth; this is a discardable cache under `$XDG_CACHE_HOME/roomia/vault-index/<vault-id>/`.
+//! Format (integers little endian): a header (magic, schema, app version, vault id, git HEAD,
+//! build time, note count, `map_seed`, hash of `critical_paths`, body length, body hash, header
+//! hash); a body with an interned string table (end offsets + one UTF-8 blob), one fixed 64-byte
+//! record per note sorted by path, then aliases and link targets as CSR arrays of string ids.
+//! Schema 2 adds each note's raw frontmatter block (fences included) as a string; schema 4 adds
+//! whether the wiki holds pages ([`BuildMeta::wiki`]).
+//! Open reads the file once, checks both hashes and every offset and id, then serves records
+//! straight from the bytes with no per-note decode or allocation, so a 1M-note open costs one
+//! read plus one linear check. Anything wrong is an [`Invalid`] and the caller rebuilds
+//! ([`open_or_rebuild`]); a bad file never panics and is never partly trusted. Wiring is
+//! `vault_index_sync.rs`; `memory_read.rs` opens the Memory tab from it and keeps it current.
 
 use std::{
     collections::{BTreeSet, HashMap},

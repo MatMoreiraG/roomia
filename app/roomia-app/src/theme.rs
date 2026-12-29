@@ -1,11 +1,8 @@
 //! The theme: every colour, font, size, radius, transparency and animation time the app draws
-//! with. Views read only this object; nothing else in the app names a colour or a font.
-//!
-//! The defaults use Tokyo Night Storm. A theme file (TOML) may set any subset of the keys;
-//! the rest keep their defaults. `roomia-app --print-theme` prints the full default file.
-//! Unknown keys are refused so a typo is reported instead of silently ignored.
-//!
-//! This module has no GPUI types, so it can be tested and reused by another front end.
+//! with; views read only this object, nothing else names a colour or font. Defaults use Tokyo
+//! Night Storm; a TOML theme file may set any subset of keys, the rest keep defaults, and
+//! `roomia-app --print-theme` prints the full default file. Unknown keys are refused so typos
+//! are reported. No GPUI types, so it can be tested and reused by another front end.
 
 use std::{
     collections::BTreeMap,

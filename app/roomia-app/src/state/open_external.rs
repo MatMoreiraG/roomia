@@ -1,11 +1,9 @@
-//! Opening a file of the room in the user's own editor (`editor.command` in settings.json).
-//!
-//! Everything here is pure except [`Spawner`], the one place a program starts, so tests hand in
-//! a recorder. The template is split into arguments without a shell: `;`, `&`, `|` and `$` are
-//! plain characters, and each argument reaches the program exactly as built. Quotes group words
-//! (`'...'` is literal; in `"..."` only `\"` and `\\` are escapes) and the placeholders `{file}`,
-//! `{line}` and `{col}` are replaced everywhere, quotes or not. A template without `{line}`
-//! appends nothing. An empty template means the system's default app for the file.
+//! Opening a file of the room in the user's editor (`editor.command` in settings.json).
+//! Pure except [`Spawner`], where a program starts, so tests hand in a recorder. The template
+//! splits into arguments without a shell: `;`, `&`, `|` and `$` are plain characters and each
+//! argument reaches the program as built. Quotes group words (`'...'` literal; in `"..."` only
+//! `\"` and `\\` escape); `{file}`, `{line}` and `{col}` are replaced everywhere, quoted or not.
+//! A template without `{line}` appends nothing; an empty template means the system's default app.
 
 use std::{
     fmt::Write as _,

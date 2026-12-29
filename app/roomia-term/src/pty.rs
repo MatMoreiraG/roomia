@@ -1,19 +1,14 @@
 //! A program on a pseudo-terminal, its grid and its I/O threads. No GUI types.
-//!
-//! Threads and locks:
-//!
-//! - The **reader thread** reads chunks of up to [`READ_CHUNK`] bytes. For each chunk it takes
-//!   the grid lock, parses, collects the program's requests, and releases the lock
-//!   ([`emulator::advance`]), then hands on replies, clipboard and title notices.
-//! - The **writer thread** owns the PTY writer. Keys, pastes and query replies reach it through
-//!   a channel, so neither UI nor reader blocks on a full PTY input buffer, and writes never
-//!   happen under the grid lock.
+//! - The **reader thread** reads chunks of up to [`READ_CHUNK`] bytes: takes the grid lock,
+//!   parses and collects program requests ([`emulator::advance`]), releases it, then hands on
+//!   replies, clipboard and title notices.
+//! - The **writer thread** owns the PTY writer; input and replies reach it by channel so neither
+//!   UI nor reader blocks on a full input buffer, and writes never happen under the grid lock.
 //! - The **UI** takes the grid lock once per frame to copy changed rows
-//!   ([`crate::grid::snapshot`]), and briefly for selection and scrolling. It wakes through
+//!   ([`crate::grid::snapshot`]) and briefly for selection and scrolling, and wakes through
 //!   [`Updates`], one message per clean-to-dirty change, re-armed by [`Session::rearm`].
-//!
-//! Resizes reflow the grid at once and reach the PTY after [`RESIZE_DEBOUNCE`], so a window drag
-//! sends one `SIGWINCH` per pause instead of one per pixel.
+//! Resizes reflow the grid at once and reach the PTY after [`RESIZE_DEBOUNCE`], sending one
+//! `SIGWINCH` per pause instead of one per pixel.
 
 use crate::{
     emulator::{self, Answers, Listener, lock},

@@ -552,16 +552,12 @@ fn short_tokens(tokens: u64) -> String {
 
 /// Words in the local helper's status text that stop the local agent, as short reasons.
 ///
-/// The contract is English: `socket=on|off`, `lid=open|closed`, `server=running|stopped` and
-/// `gpu=NN°C`. `socket=off` means on battery, `lid=closed` means the lid is shut, and a `gpu`
-/// reading at or above the limit means too hot. `server=stopped` names no reason: the server
-/// starts on demand. The English phrases `on battery`, `lid closed` and `too hot` count too when
-/// one stands alone between `,` `;` `:` or a line break. The temperature limit is the helper's
-/// default.
-///
-/// Legacy, kept until the helper script is migrated: the Portuguese words `tomada=off`,
-/// `tampa=closed|fechada|fechado` and `servidor=parado|rodando` mean the same as their English
-/// counterparts above.
+/// Contract: English `socket=on|off`, `lid=open|closed`, `server=running|stopped`, `gpu=NN°C`;
+/// `socket=off` means battery, `lid=closed` means shut lid, and `gpu` at or above the limit
+/// means too hot. `server=stopped` names no reason: the server starts on demand. Standalone
+/// `on battery`, `lid closed` and `too hot` between `,` `;` `:` or a line break count too. The
+/// limit is the helper's default. Legacy Portuguese `tomada=off`,
+/// `tampa=closed|fechada|fechado` and `servidor=parado|rodando` mean the same.
 pub fn local_reasons(raw: &str) -> Vec<&'static str> {
     const TOO_HOT_C: u32 = 87;
     const ENGLISH: [&str; 3] = ["on battery", "lid closed", "too hot"];

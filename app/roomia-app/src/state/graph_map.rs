@@ -1,21 +1,15 @@
 //! Biome map behind the Memory graph: pure functions, no I/O, no GPU.
-//!
-//! Each vault folder (category) is a region of land on a 256×256 grid; regions are loose land
-//! masses in the dark, with no planet outline. Every category has a fixed anchor on a hexagonal
-//! lattice (thinking on top, code on the left and bottom, activity on the right), the same in
-//! every vault, so the user always finds a folder in the same place. The vault seed only bends
-//! the coasts, with low-amplitude domain-warp noise that never moves an anchor.
-//!
+//! Each vault folder (category) is a land region on a 256×256 grid with no planet outline.
+//! Every category has a fixed anchor on a hexagonal lattice (thinking top, code left and bottom,
+//! activity right), the same in every vault; the seed only bends coasts with low-amplitude
+//! domain-warp noise that never moves an anchor.
 //! A region's radius grows with the square root of its total note importance, up to
-//! [`MAX_GROWTH`] times the starting area; above that the extra weight becomes `density` for the
-//! physics. Ownership is a weighted Voronoi on warped points, cut at distance 1. Fragments the
-//! warp splits off a region become ocean, or go to the neighbour that surrounds them. Weights are
-//! quantized in 5% steps, so a new note moves a coast by a cell or two at most and the same
-//! input gives the same map, bit for bit.
-//!
-//! A known folder without notes, and the wiki without pages, still show as the smallest land
-//! ([`BiomeMap::blank`]), so the whole map is there from the first day. Those are only drawn:
-//! they are no region, and move no coast and no note.
+//! [`MAX_GROWTH`] times the starting area; extra weight becomes `density` for physics.
+//! Ownership is a weighted Voronoi on warped points cut at distance 1; fragments split off by
+//! the warp become ocean or join the surrounding neighbour. Weights are quantized in 5% steps,
+//! so a new note moves a coast by a cell or two and the same input gives the same map bit for
+//! bit. A known folder without notes, and the wiki without pages, still show as the smallest
+//! land ([`BiomeMap::blank`]), drawn only: no region, and move no coast or note.
 
 use std::{collections::BTreeMap, fmt, sync::Arc};
 

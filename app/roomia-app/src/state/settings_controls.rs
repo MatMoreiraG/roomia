@@ -1,11 +1,8 @@
-//! Which control edits a setting and the state behind each control, with no GPUI types and no file
-//! I/O.
-//!
-//! The owner's rule, by value type: a switch for a bool; a dropdown for a few fixed choices; a
-//! dropdown with an Other entry that turns into a text field when Other is picked; checkboxes for
-//! a multi-select; a plain text field only as a last resort; an ordered list for a preferred-first
-//! list; a number with a unit. A saved value that the choices do not list is kept and shown, never
-//! dropped or rewritten.
+//! Which control edits a setting and the state behind each, with no GPUI types and no file I/O.
+//! By value type: a switch for a bool; a dropdown for a few fixed choices; a dropdown with an
+//! Other entry turning into a text field when picked; checkboxes for a multi-select; a plain
+//! text field only as a last resort; an ordered list for a preferred-first list; a number with
+//! a unit. A saved value the choices do not list is kept and shown, never dropped or rewritten.
 
 use std::collections::BTreeSet;
 

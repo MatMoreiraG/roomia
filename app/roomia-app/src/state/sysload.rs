@@ -1,12 +1,8 @@
-//! System load snapshots for hardware sizing (H4a; wired into the app in H4b).
-//!
-//! On Linux the sampler reads the small `/proc` files of its own process and of the
-//! system. On macOS and Windows it reads through `roomia_platform::load`, so callers
-//! stay platform-agnostic. The `parse_*` functions take `&str`, so tests run on
-//! fixture text and never touch live `/proc` files.
-//!
-//! Memory is reported in MiB (1024 KiB each, truncated). On Linux, CPU time is in
-//! clock ticks from `/proc/self/stat` (utime + stime), converted with the rate from
+//! System load snapshots for hardware sizing (H4a; wired in the app in H4b).
+//! Linux reads `/proc` for its own process and the system; macOS and Windows use
+//! `roomia_platform::load`, so callers stay platform-agnostic. `parse_*` takes `&str` so tests
+//! use fixture text and never live `/proc`. Memory is MiB (1024 KiB each, truncated); Linux CPU
+//! time is clock ticks from `/proc/self/stat` (utime + stime), converted with the rate from
 //! `sysconf(_SC_CLK_TCK)`.
 
 #[cfg(target_os = "linux")]
