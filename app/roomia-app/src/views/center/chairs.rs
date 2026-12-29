@@ -263,7 +263,12 @@ impl RoomiaApp {
             .text_size(px(s.text_label))
             .line_height(px(s.chair_line_height()))
             .whitespace_nowrap();
-        let content = div().flex_1().min_h_0().px(px(s.pad_small)).py(px(s.tiny));
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .px(px(s.pad_small))
+            .py(px(s.tiny));
         let Some(job) = &chair.job else {
             return base
                 .h(px(s.free_chair_height()))
@@ -302,12 +307,13 @@ impl RoomiaApp {
             .filter(|minutes| !finished && !merging && *minutes > 0.0)
             .map(|minutes| (job.elapsed_seconds as f64 / (minutes * 60.0)).clamp(0.0, 1.0) as f32);
         // Model and effort say what is working now, so a finished job no longer shows them.
-        let model = job.model.as_deref().filter(|_| !finished).map(|model| {
-            let mut model = display_name(model);
-            if let Some(effort) = job.effort {
-                model.push_str(&format!(" · {}", effort.name()));
+        let model = job.model.as_deref().filter(|_| !finished).map(display_name);
+        let effort = job.effort.filter(|_| !finished).map(|effort| {
+            if model.is_some() {
+                format!(" · {}", effort.name())
+            } else {
+                effort.name().to_owned()
             }
-            model
         });
         // The phase of a job waiting for review says more than the state's word.
         let status = job
@@ -326,9 +332,12 @@ impl RoomiaApp {
         // The characters that fit on a line of the narrowest tile.
         let indent = 2.0 * (s.pad_small + s.card_border_width);
         let chars = chat_preview::activity_chars(s.chair_min_width, s.text_small, indent);
-        // The hover also says what the agent is doing right now.
+        // The hover also says the plan and what the agent is doing right now.
         let mut hover_identity =
             chat_preview::identity(job, job.model.as_deref().map(display_name));
+        if let Some(plan) = plan_label::plan_label(&job.agent, Some(&job.program)) {
+            hover_identity.push_str(&format!(" · {plan}"));
+        }
         if !finished && !merging {
             let activity = self.chat_activity(room, &job.id, usize::MAX);
             let activity = if activity.is_empty() {
@@ -427,12 +436,6 @@ impl RoomiaApp {
             self.home.as_deref(),
             s.chair_folder_chars,
         );
-        // A line that stays still is cut on a word; the marquee scrolls the whole one.
-        let still_text = if job.title.chars().count() > chars {
-            clip_words(&job.title, chars)
-        } else {
-            job_text.clone()
-        };
         let line = || {
             div()
                 .flex_none()
@@ -454,17 +457,6 @@ impl RoomiaApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(job.agent.clone()),
             )
-            .when_some(
-                plan_label::plan_label(&job.agent, Some(&job.program)),
-                |el, plan| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .text_color(hsla(c.faint))
-                            .child(format!("· {plan}")),
-                    )
-                },
-            )
             .when_some(job.role.clone(), |el, role| {
                 el.child(
                     div()
@@ -474,15 +466,18 @@ impl RoomiaApp {
                         .child(role),
                 )
             })
-            .child(div().flex_1())
-            .children(mark);
-        let task = div().flex_none().child(
+            .when_some(mark, |el, mark| {
+                el.child(div().flex_none().ml_auto().child(mark))
+            });
+        let task = div().flex_none().min_w_0().child(
             div()
                 .id(SharedString::from(format!(
                     "chair-job-{}-{}",
                     self.shell.selection, job.id
                 )))
+                .min_w_0()
                 .overflow_hidden()
+                .whitespace_nowrap()
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.text))
                 .tooltip(wrapped_tip(
@@ -493,7 +488,7 @@ impl RoomiaApp {
                 ))
                 .when(
                     finished || !theme.motion.chair_marquee || !super::motion::moving(),
-                    |el| el.text_ellipsis().child(still_text.clone()),
+                    |el| el.text_ellipsis().child(job_text.clone()),
                 )
                 .when(
                     !finished && theme.motion.chair_marquee && super::motion::moving(),
@@ -534,11 +529,21 @@ impl RoomiaApp {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
+                        .flex()
+                        .items_center()
                         .text_color(hsla(c.faint))
-                        .children(model),
+                        .when_some(model, |el, model| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(model),
+                            )
+                        })
+                        .when_some(effort, |el, effort| {
+                            el.child(div().flex_none().child(effort))
+                        }),
                 )
                 .child(
                     div()
