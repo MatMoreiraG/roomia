@@ -9,6 +9,7 @@ pub mod blame_cache;
 pub mod chair_x;
 pub mod chat;
 pub mod closing;
+pub mod composer;
 pub mod dropdown;
 pub mod editor;
 pub mod existing;
