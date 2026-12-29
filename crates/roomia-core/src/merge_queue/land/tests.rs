@@ -288,6 +288,63 @@ fn no_fix(_: &Room, _: &str, _: &str) -> Result<adapter::Turn> {
     bail!("the agent must not be resumed")
 }
 
+/// #390: a job that only wrote under `deliverables/` is resumed once, also when it then removes
+/// that file, and never again.
+#[test]
+fn a_job_that_only_wrote_deliverables_is_sent_back_once() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config("[merge]\nsandbox_tests = false\n")?;
+    let jobs = Jobs::new(&fx.room);
+    let prompts = std::cell::RefCell::new(Vec::new());
+    let idle = |room: &Room, id: &str, prompt: &str| {
+        prompts.borrow_mut().push(prompt.to_owned());
+        fs::remove_file(Worktree::load(room, id)?.path.join("deliverables/README.md"))?;
+        fix_turn()
+    };
+    let (id, outcome) = jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit",
+        |id| {
+            let record = jobs.path(id, "json")?;
+            let mut job: serde_json::Value = serde_json::from_slice(&fs::read(&record)?)?;
+            job["access"] = json!({"edit": ["README.md"]});
+            fs::write(&record, serde_json::to_vec(&job)?)?;
+            let worktree = Worktree::create(&fx.room, id)?;
+            fs::create_dir_all(worktree.path.join("deliverables"))?;
+            fs::write(worktree.path.join("deliverables/README.md"), "readme\n")?;
+            let head = worktree.seal(id, &[])?;
+            jobs.save_reply(id, "reply")?;
+            jobs.save_merge_result(id, json!({}))?;
+            jobs.enter_merge(id)?;
+            let pending = PendingMerge::new(worktree, head);
+            let outcome = settle(&fx, id, pending, None, &idle)?.outcome;
+            jobs.finish_merge(id, false, outcome.reason.clone())?;
+            Ok((id.to_owned(), outcome))
+        },
+        |_| json!({"text": "reply"}),
+    )?;
+
+    assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+    let copy = fx.room.path().join("deliverables/README.md");
+    let reason = outcome.reason.unwrap_or_default();
+    assert!(reason.contains(&copy.display().to_string()), "{reason}");
+    assert_eq!(prompts.borrow().len(), 1);
+    assert!(prompts.borrow()[0].contains("declared README.md"));
+    let selector = format!("id {id}");
+    assert_eq!(jobs.status(Some(&selector))?["status"], "blocked");
+
+    let (id, pending) = jobs.begin_merge_retry(&fx.room, &id)?;
+    fs::create_dir_all(pending.worktree.path.join("deliverables"))?;
+    fs::write(
+        pending.worktree.path.join("deliverables/README.md"),
+        "readme\n",
+    )?;
+    let outcome = settle(&fx, &id, pending, None, &no_fix)?.outcome;
+    assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+    Ok(())
+}
+
 /// #355: a landed job read `done` before its `check` was saved.
 #[test]
 fn the_check_result_is_saved_with_the_merge_outcome() -> Result<()> {

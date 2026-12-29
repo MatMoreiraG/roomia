@@ -1108,6 +1108,8 @@ pub struct Rounds {
     pub fix_tokens: u64,
     /// The failures the last fix round was asked to fix.
     pub digest: Option<String>,
+    /// The session was resumed once because the job only wrote under `deliverables/` (#390).
+    pub sent_back: bool,
 }
 
 /// What follows a test run: the agent's session resumes with this prompt, or the rounds are over.
