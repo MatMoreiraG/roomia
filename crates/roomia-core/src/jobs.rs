@@ -125,7 +125,7 @@ const QUEUE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_QUEUE_INTERVAL: Duration = Duration::from_secs(2);
 /// The most jobs of a room that run, are fixed or merge at once (#350): a merging job holds no
 /// chair, so chairs alone would let sealed jobs pile up behind the merge queue.
-const MAX_UNFINISHED: usize = 8;
+const MAX_UNFINISHED: usize = 20;
 const OWED_IDS: usize = 3;
 const CANCELLED_ERROR: &str = "cancelled";
 /// How long a Gemini handoff waits for its result file before it counts as failed.
