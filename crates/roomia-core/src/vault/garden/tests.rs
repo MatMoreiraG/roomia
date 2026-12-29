@@ -1298,7 +1298,7 @@ fn a_garden_selection_leaves_out_empty_or_stale_notes() -> Result<()> {
     fixture.put("files/merge_queue.rs.md", STUB);
     fixture.put(
         "concepts/Gate.md",
-        "---\ntype: concept\nstatus: written\n---\n# Gate\n",
+        "---\ntype: concept\nwriter: roomia\nstatus: written\n---\n# Gate\n",
     );
     queue_notes(
         &fixture.room,
