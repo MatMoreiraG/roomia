@@ -1,7 +1,7 @@
 use super::*;
 
-/// Graphs with at least this many nodes keep a grid of their positions, so a frame only looks
-/// at what is on screen. Smaller ones look at every node, as before.
+/// Graphs with at least this many nodes index positions in a grid so a frame only looks at
+/// what is on screen; smaller ones look at every node.
 pub const GRID_MIN: usize = 2_000;
 
 /// The group of a node that counts in no folder's halo or name: an open region's ghosts.
@@ -17,9 +17,9 @@ pub struct Space {
     pub(super) clusters: std::cell::RefCell<Vec<(i32, Rc<Clusters>)>>,
 }
 
-/// The nodes merged by world cell (`2^level` world units a side) for a far view of a big
-/// graph, with the links between cells once each. Built once per layout and level, so a far
-/// frame walks the cells on screen instead of every node and link.
+/// Nodes merged by world cell (`2^level` world units a side) for a far view of a big graph,
+/// with links between cells once each. Built once per layout and level, so a far frame walks
+/// the cells on screen instead of every node and link.
 #[derive(Debug)]
 pub struct Clusters {
     cell: f32,
@@ -349,16 +349,14 @@ impl Space {
     }
 }
 
-/// The longest a big graph's position index may lag the physics while it moves at the default
-/// rate: the index is a sort of every node, so it is rebuilt ten times a second at most, not
-/// every frame. The hardware knobs change it (`Budget::space_hz`).
+/// Longest a big graph's position index may lag physics at the default rate: it sorts every
+/// node, so it rebuilds at most ten times a second, not every frame (`Budget::space_hz`).
 #[cfg(test)]
 pub const SPACE_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Whether the position index should be rebuilt now. Small graphs always (it is cheap and the
-/// folder labels follow the nodes); big ones while moving at most every `interval`, and
-/// at once when they stop or when the number of nodes changed (the old index would point past
-/// the end).
+/// Whether the position index should rebuild now. Small graphs always (cheap, and folder labels
+/// follow the nodes); big ones while moving at most every `interval`, and at once when stopped
+/// or the node count changed (the old index would point past the end).
 pub(super) fn space_due(
     len: usize,
     built_for: usize,

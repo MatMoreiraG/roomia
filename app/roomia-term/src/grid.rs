@@ -1,10 +1,10 @@
-//! Grid to rows: the part of the render path that runs under the grid lock. No GUI types.
+//! Grid to rows: the render path under the grid lock. No GUI types.
 //!
-//! A renderer keeps one [`RowContent`] per visible line. Each frame, [`snapshot`] walks the
-//! visible lines under the lock, compares each against the renderer's copy (cells, cursor and
-//! selection) and copies out only the lines that differ. The renderer then shapes those lines
-//! after the lock is released. Comparing cell slices is a memory compare of a few kilobytes per
-//! frame, cheaper than shaping, and needs no damage bookkeeping shared with the parser.
+//! A renderer keeps one [`RowContent`] per visible line. Each frame, [`snapshot`] walks visible
+//! lines under the lock, compares each with the renderer's copy (cells, cursor, selection) and
+//! copies only lines that differ; the renderer shapes them after releasing the lock. Comparing
+//! cell slices is a memory compare of a few kilobytes per frame, cheaper than shaping and
+//! without damage bookkeeping shared with the parser.
 
 use crate::emulator::Listener;
 use alacritty_terminal::{

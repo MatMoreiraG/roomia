@@ -1,8 +1,8 @@
-//! Keystroke encoding for the PTY: legacy xterm sequences, plus the subset of the kitty keyboard
-//! protocol that the program pushed (press events only).
+//! Keystroke encoding for the PTY: legacy xterm sequences plus the kitty keyboard protocol
+//! subset the program pushed (press events only).
 //!
-//! The table covers what the agent CLIs need (Phase 0a). The full table, keypad application
-//! mode and kitty release/repeat events are listed as follow-up in NOTES.md.
+//! The table covers what the agent CLIs need (Phase 0a); the full table, keypad application
+//! mode and kitty release/repeat events are follow-up in NOTES.md.
 
 use alacritty_terminal::term::TermMode;
 use gpui::Keystroke;

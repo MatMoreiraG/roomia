@@ -1,6 +1,5 @@
-//! Drawing of the chair chat: bubbles, collapsed command and file rows, the thinking dots, the
-//! scroll container and the header. Stateless helpers over `ChatState` and the theme; clicks
-//! come out as [`ChatEvent`]s through the `emit` callback of [`ChatCtx`].
+//! Drawing of the chair chat: bubbles, command and file rows, thinking dots, scroll container
+//! and header. Stateless over `ChatState` and theme; clicks emit [`ChatEvent`]s via [`ChatCtx`].
 
 use std::{
     rc::Rc,
@@ -195,8 +194,7 @@ pub fn at_bottom(offset_y: f32, max_y: f32) -> bool {
     max_y <= 0.0 || -offset_y >= max_y - BOTTOM_SLACK
 }
 
-/// Feeds the scroll container's position into the state. Call when [`ChatEvent::Scrolled`]
-/// arrives.
+/// Feeds the scroll container's position into the state; call on [`ChatEvent::Scrolled`].
 pub fn report_scroll(state: &mut ChatState, handle: &ScrollHandle) {
     let offset = f32::from(handle.offset().y);
     let max = f32::from(handle.max_offset().y);

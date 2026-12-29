@@ -80,14 +80,14 @@ pub struct VaultResult {
 #[derive(Debug)]
 pub struct MemoryTab {
     room: Option<PathBuf>,
-    /// The snapshot the lists and the graph show. Replaced together with the graph built from
-    /// it (see [`MemoryTab::apply_graph`]), so a node always maps to its note.
+    /// The snapshot the lists and graph show, replaced with its graph (see
+    /// [`MemoryTab::apply_graph`]) so a node always maps to its note.
     snapshot: Option<Arc<Result<Snapshot, String>>>,
     /// The latest read, waiting for its graph to be built.
     pending: Option<Arc<Result<Snapshot, String>>>,
-    /// A pending read replaced by a newer one before it was used; freed by the next job.
+    /// A pending read replaced before use; freed by the next job.
     displaced: Vec<Arc<Result<Snapshot, String>>>,
-    /// Counts the snapshots applied (and room changes); keys the caches in `derived`.
+    /// Counts applied snapshots (and room changes); keys the caches in `derived`.
     generation: u64,
     /// Counts changes to `open_folders`; keys the flattened tree.
     folders_rev: u64,
@@ -95,18 +95,18 @@ pub struct MemoryTab {
     derived: RefCell<Derived>,
     /// Starts graph rebuilds, ten a second at most.
     pub(super) gate: RebuildGate,
-    /// Counts rooms shown, so a rebuild for a room that has been left is dropped.
+    /// Counts rooms shown, so a rebuild for a left room is dropped.
     epoch: u64,
     selected: Option<String>,
     pub search: String,
-    /// The Finder box text, the row the arrows are on, and the notes opened lately. Not persisted.
+    /// Finder box text, arrow row and recent notes. Not persisted.
     pub finder_query: String,
     pub finder_row: usize,
     pub recents: Recents,
     pub view: MemoryView,
     /// Read sessions, bulletin and logs by default; `views::mod` passes this to `memory_read`.
     pub show_logs: bool,
-    /// Graph visibility filter ("heat without node": filters drawing/interaction, not physics).
+    /// Graph visibility filter ("heat without node": drawing/interaction only, not physics).
     pub graph_filter: GraphFilter,
     /// Where `graph_filter` is saved when changed (`None` in tests so user config is untouched).
     graph_filter_path: Option<PathBuf>,
@@ -117,38 +117,38 @@ pub struct MemoryTab {
     graph_indices: Vec<usize>,
     pub editor: Option<Editor>,
     pub saving: bool,
-    /// The vault folder to show the "Open folder as vault" help for, after a click on the
-    /// Obsidian button found the vault unknown or Obsidian's config unreadable. Not persisted.
+    /// Vault folder for "Open folder as vault" help, after the Obsidian button found the vault
+    /// unknown or its config unreadable. Not persisted.
     pub obsidian_help: Option<PathBuf>,
-    /// The "Rebuild day and agent pages" button's run and last result. Not persisted.
+    /// "Rebuild day and agent pages" run and last result. Not persisted.
     pub page_rebuild: PageRebuild,
-    /// The "Refresh notes with AI" button's card, run and last result. Not persisted.
+    /// "Refresh notes with AI" card, run and last result. Not persisted.
     pub note_refresh: NoteRefresh,
     /// That card's writer and model, read with its plan.
     pub garden_pick: GardenPick,
-    /// The "Review pending notes" button's card, run and last result. Not persisted.
+    /// "Review pending notes" card, run and last result. Not persisted.
     pub note_review: NoteReview,
-    /// The review card was opened from the rebuild button and shows the stale section first.
+    /// The review card opened from the rebuild button shows the stale section first.
     pub rebuild_choice: bool,
-    /// The latest result for this room, in completion order.
+    /// Latest result for this room, in completion order.
     pub vault_result: Option<VaultResult>,
-    /// The wiki parts screen's read and picks. Not persisted.
+    /// Wiki parts screen's read and picks. Not persisted.
     pub wiki: WikiParts,
     pub error: Option<String>,
     pub graph: GraphState,
-    /// The sidebar card's mode. A preference of the app: it survives a change of room.
+    /// Sidebar card mode; app preference kept across room changes.
     pub preview: VaultPreview,
-    /// Paths of the folders open in the note list. Kept across vault refreshes.
+    /// Paths of folders open in the note list. Kept across vault refreshes.
     open_folders: HashSet<String>,
     /// The selection whose parents were last opened (see `reveal_selected`).
     revealed: Option<String>,
     /// Bodies read for the note view (plan H13); the snapshot keeps none.
     bodies: RefCell<BodyCache>,
-    /// The body hits of the current search, streamed in by the view's search job.
+    /// Body hits of the current search, streamed in by the view's search job.
     body_search: BodySearch,
     /// When this room's last staleness pass started (see [`MemoryTab::take_staleness_due`]).
     staleness_at: Option<Instant>,
-    /// What the file of the selected file note affects (see [`MemoryTab::request_affects`]).
+    /// What the selected file note's file affects (see [`MemoryTab::request_affects`]).
     affects: RefCell<AffectsSlot>,
 }
 

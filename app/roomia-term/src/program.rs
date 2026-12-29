@@ -92,16 +92,15 @@ pub fn scrubbed(name: &OsStr, agent: bool) -> bool {
 impl Program {
     /// The `sh -c` script for [`Program::Command`].
     ///
-    /// The trailing `exit $?` keeps the shell as session leader and parent, as in a terminal
-    /// where the user types the command: `sh -c` would otherwise exec a single command, which
-    /// would then lead its own session with this app as its parent, and `roomia lead`'s
-    /// user-terminal check would refuse it ("inherited from a user shell").
+    /// The trailing `exit $?` keeps the shell as session leader and parent, as when typing a
+    /// command: otherwise `sh -c` execs a lone command, which leads its own session with this
+    /// app as parent, and `roomia lead`'s user-terminal check refuses it ("inherited from a
+    /// user shell").
     ///
-    /// Ctrl+C signals the whole foreground group, the shell included. A shell with no INT trap
-    /// re-raises SIGINT on itself after a child dies of it, so the session would end with
-    /// "signal Interrupt" instead of the child's status. A no-op trap keeps the shell alive to
-    /// run `exit $?` and, unlike `trap ''`, is reset on exec, so the command still gets the
-    /// default SIGINT action.
+    /// Ctrl+C signals the whole foreground group, shell included. A shell with no INT trap
+    /// re-raises SIGINT on itself after a child dies of it, ending the session with "signal
+    /// Interrupt" instead of the child's status. A no-op trap keeps the shell alive for
+    /// `exit $?`, and unlike `trap ''` resets on exec, so the command gets default SIGINT.
     pub fn shell_script(line: &str) -> String {
         format!("trap : INT\n{line}\nexit $?")
     }
