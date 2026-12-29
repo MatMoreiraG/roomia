@@ -1,6 +1,6 @@
 //! Session-bound message requests to a running leader, under `<room state>/leader_input/`.
 //!
-//! A [`Request`] binds one message to one exact leader session ([`Target`]). Nothing here sends to a CLI: a sender
+//! A [`Request`] binds one message to one exact leader session ([`Target`]). A sender
 //! calls [`Store::begin`], which persists [`State::Sending`] before it touches the session, then reports an
 //! [`Outcome`] with [`Store::finish`]. A request is acknowledged, unavailable (definitely not sent, so it may be
 //! tried again) or ambiguous (it may have reached the session, so it is never sent again). A sender that died is
@@ -8,6 +8,8 @@
 //!
 //! Duplicate protection: the caller's id names one request, and a message identical to one the same session has not
 //! yet acknowledged, and that was not dismissed, returns that request instead of making another.
+
+pub mod codex;
 
 use std::{
     fmt, fs, io,
