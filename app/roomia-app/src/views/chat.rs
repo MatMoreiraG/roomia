@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, ElementId, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString, Styled, Task, Window,
-    div, ease_in_out, px,
+    div, ease_in_out, prelude::FluentBuilder, px,
 };
 use roomia_core::{
     chat::{ChatItem, ChatKind},
@@ -830,7 +830,7 @@ impl RoomiaApp {
     }
 
     /// A modal that has the keyboard and takes Escape before the chat does.
-    fn chat_modal_open(&self) -> bool {
+    pub(super) fn chat_modal_open(&self) -> bool {
         self.sidebar_state.room_menu.is_some()
             || self.sidebar_state.rename_dialog.is_some()
             || !matches!(self.closing, Closing::Open)
@@ -838,9 +838,21 @@ impl RoomiaApp {
             || self.takeover.is_some()
     }
 
+    /// The chat opened from the Leader tab, shown in the raised chairs dock instead of over
+    /// the center area: its room and job.
+    pub(super) fn docked_chat(&self) -> Option<(&Path, &str)> {
+        self.chat
+            .as_ref()
+            .filter(|chat| {
+                Tab::from_setting(&chat.state.origin_tab) == Tab::Leader
+                    && self.shown_tab() == Tab::Leader
+            })
+            .map(|chat| chat.state.key())
+    }
+
     /// Escape: an open dropdown first, then a modal; otherwise the chat closes. Always consumed,
     /// so it never reaches a terminal.
-    fn chat_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    pub(super) fn chat_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if event.keystroke.key != "escape" {
             return;
         }
@@ -862,7 +874,8 @@ impl RoomiaApp {
         true
     }
 
-    /// The chat as the content of the center area, `None` while no chat is open.
+    /// The open chat, `None` while no chat is open. A docked one is drawn beside the rail of
+    /// chairs; any other covers the center area.
     pub(super) fn chat_view(
         &mut self,
         window: &mut Window,
@@ -871,6 +884,7 @@ impl RoomiaApp {
         if self.chat.as_ref().is_some_and(|chat| chat.focus_pending) {
             self.focus_chat(window, cx);
         }
+        let docked = self.docked_chat().is_some();
         let chat = self.chat.as_ref()?;
         let theme = self.theme.clone();
         let width = center_width(
@@ -878,6 +892,11 @@ impl RoomiaApp {
             self.sidebar_open,
             theme.sizes.sidebar_width,
         );
+        let width = if docked {
+            self.dock_conversation_width(width)
+        } else {
+            width
+        };
         let this = cx.entity().downgrade();
         let emit: Emit = Rc::new(move |event, _, app| {
             let _ = this.update(app, |app, cx| app.chat_event(event, cx));
@@ -909,7 +928,11 @@ impl RoomiaApp {
             .overflow_hidden()
             .bg(hsla(theme.backdrop(c.base)))
             .track_focus(&chat.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.chat_key(event, cx)))
+            .when(!docked, |el| {
+                el.on_key_down(
+                    cx.listener(|this, event: &KeyDownEvent, _, cx| this.chat_key(event, cx)),
+                )
+            })
             .child(chat_header(&ctx, &chat.state, &header))
             .child(chat_body(&ctx, &chat.state, &chat.scroll))
             .children(chat.toast.as_ref().map(|(_, text)| {

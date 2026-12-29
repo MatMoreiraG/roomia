@@ -41,6 +41,18 @@ pub fn chairs_waiting_review(count: usize) -> String {
 pub fn chairs_testing(count: usize) -> String {
     t("center.chairs_testing", "{count} testing").replace("{count}", &count.to_string())
 }
+pub fn open_chairs() -> &'static str {
+    t("center.open_chairs", "Open chairs")
+}
+pub fn collapse_chairs() -> &'static str {
+    t("center.collapse_chairs", "Collapse chairs")
+}
+pub fn expand_leader() -> &'static str {
+    t("center.expand_leader", "Expand leader")
+}
+pub fn rail_working(count: usize) -> String {
+    t("center.rail_working", "{count} working").replace("{count}", &count.to_string())
+}
 pub fn drop_open_room() -> &'static str {
     t("center.drop_open_room", "Open room")
 }

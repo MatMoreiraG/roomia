@@ -33,6 +33,7 @@ use crate::{
     state::{
         Details, DetailsChange,
         agent_icon::{self, ChairGlyph},
+        chair_dock::ChairDock,
         chair_x,
         dropdown::{MenuRow, TopCard, merge_rows},
         icon_style,
@@ -52,6 +53,7 @@ use crate::{
 };
 
 mod chairs;
+mod dock;
 mod grid;
 mod layout;
 mod leader_switch;
@@ -71,6 +73,7 @@ pub(super) struct Center {
     busy_elsewhere: Vec<BusyChair>,
     focus: FocusHandle,
     divider_origin: Rc<Cell<Pixels>>,
+    dock: ChairDock,
     room_drag_preview: Option<WeakEntity<RoomPaneDrag>>,
     close_prompt: Option<PaneClosePrompt>,
 }
@@ -112,6 +115,7 @@ impl Center {
             busy_elsewhere: Vec::new(),
             focus: cx.focus_handle(),
             divider_origin: Rc::new(Cell::new(px(0.0))),
+            dock: ChairDock::default(),
             room_drag_preview: None,
             close_prompt: None,
         }
@@ -205,7 +209,12 @@ impl Center {
 }
 
 impl RoomiaApp {
-    pub(super) fn leader_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `conversation` is the chair chat while the chairs are raised (`dock.rs`).
+    pub(super) fn leader_view(
+        &self,
+        conversation: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let dot = hsla(theme.colors.canvas_dot);
@@ -260,6 +269,51 @@ impl RoomiaApp {
             .and_then(|layout| layout.panes.get(layout.focused))
             .map(|pane| pane.room.as_path());
 
+        // The leader and the chairs, which the grip on the chairs sizes.
+        let panes = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(s.gap))
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<dock::DockDrag>, _, cx| {
+                    let changed = this.center.dock.drag_to(
+                        f32::from(event.event.position.y),
+                        f32::from(event.bounds.origin.y),
+                        f32::from(event.bounds.size.height),
+                    );
+                    // Dragging lowered chairs up raises them.
+                    if this.raised_chair().is_none() {
+                        this.raise_focused_dock(cx);
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                },
+            ));
+        let panes = match self.raised_chair().zip(conversation) {
+            Some(((room, job_id), conversation)) => {
+                panes.children(self.raised_dock(&room, &job_id, conversation, cx))
+            }
+            None => panes
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .p(px(s.pad_small + s.tiny))
+                        .rounded(px(theme.radii.region))
+                        .border_1()
+                        .border_color(hsla(theme.colors.line_soft))
+                        .bg(hsla(theme.colors.region))
+                        .child(self.pane_grid(layout, cx)),
+                )
+                .child(self.lowered_chairs(focused_room, cx)),
+        };
+
         div()
             .flex_1()
             .min_h_0()
@@ -280,19 +334,6 @@ impl RoomiaApp {
                     .map(|layout| self.minimized_tabs(layout, cx)),
             )
             .children(top)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .p(px(s.pad_small + s.tiny))
-                    .rounded(px(theme.radii.region))
-                    .border_1()
-                    .border_color(hsla(theme.colors.line_soft))
-                    .bg(hsla(theme.colors.region))
-                    .child(self.pane_grid(layout, cx)),
-            )
-            .child(self.chairs_strip(focused_room, cx))
+            .child(panes)
     }
 }
