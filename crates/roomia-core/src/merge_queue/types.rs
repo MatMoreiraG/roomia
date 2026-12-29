@@ -268,6 +268,9 @@ pub struct QueuedMerge {
     pub state: QueuedState,
     /// The sealed job head.
     pub head: String,
+    /// Under test or landing in the batch now running (`[merge] batch`); only one runs at a
+    /// time, so every entry with this set is in the same one.
+    pub batch: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

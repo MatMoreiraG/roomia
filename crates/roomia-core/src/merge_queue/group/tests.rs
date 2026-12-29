@@ -129,6 +129,43 @@ impl Pair {
 }
 
 #[test]
+fn the_snapshot_shows_every_member_of_a_running_batch_as_testing() -> Result<()> {
+    let fx = Fixture::new()?;
+    let pair = Pair::of(&fx, &QUEUED[..3])?;
+    // The first job's process is this one; the others' processes are gone.
+    let mut owner = read_entry(&pair.entries[0])?.context("the entry")?;
+    owner.pid = process::id();
+    owner.birth = jobs::process_birth(owner.pid);
+    owner.boot = jobs::current_boot();
+    write_entry(&pair.entries[0], &owner)?;
+    let shown = || -> Result<Vec<(QueuedState, bool)>> {
+        let view = snapshot(&fx.room)?;
+        Ok(view.entries.iter().map(|e| (e.state, e.batch)).collect())
+    };
+    let turn = pair.turn()?;
+    let mut members = Vec::new();
+    for path in &pair.entries[..2] {
+        let entry = read_entry(path)?.context("the entry")?;
+        let pending = PendingMerge::load(&fx.room, &entry.id)?;
+        members.push(batch::Member::new(path, &entry, &pending)?);
+    }
+    let mut running = batch::Batch::create(&fx.room, &pair.queue, &turn, &fx.base, members)?;
+    let candidate = pair.candidate.clone();
+    running.start_tests(&candidate)?;
+    let waiting = (QueuedState::Queued, false);
+    let testing = (QueuedState::Testing, true);
+    assert_eq!(shown()?, [testing, testing, waiting]);
+
+    // Once the owner is gone, nothing is under test.
+    owner = read_entry(&pair.entries[0])?.context("the entry")?;
+    owner.pid = u32::MAX - 1;
+    owner.birth = Some(1);
+    write_entry(&pair.entries[0], &owner)?;
+    assert_eq!(shown()?, [waiting, waiting, waiting]);
+    Ok(())
+}
+
+#[test]
 fn a_batch_that_did_not_land_goes_back_and_each_job_lands_alone() -> Result<()> {
     for stage in [
         batch::Stage::Building,
