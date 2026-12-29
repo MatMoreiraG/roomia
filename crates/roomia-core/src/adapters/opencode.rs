@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
         command, json_lines, spawn_checked, tokens, turn,
     },
     models::{self, CATALOG_TIMEOUT, Catalog, CatalogCache, CatalogModel, model_id},
+    platform::{self, HomeMounts, SandboxHome, SandboxMode, SandboxPolicy},
     quota::{
         ProviderState, ProviderStatus, Quota, clear_command, opencode_limited, out_of_balance,
         provider_out_reason, read_opencode, record_model_busy, record_opencode_limit,
@@ -703,7 +704,7 @@ fn refresh_picker(config: &Config) -> Models {
     })
 }
 
-/// What one `opencode api GET /api/model` answer gives: the picker's models and efforts, and the
+/// What one answer of the server's `/api/model` gives: the picker's models and efforts, and the
 /// model list with its prices. A half is `None` when the answer lacks what it needs.
 struct ApiData {
     picker: Option<Catalog>,
@@ -716,45 +717,187 @@ struct Costs {
     zero_cost: Vec<String>,
 }
 
+/// Prepares roomia's own run of `opencode` (model list, usage) outside a call. OpenCode starts the
+/// MCP servers and plugins of its config, and called agents can write that config, so the run gets
+/// a call's sandbox: this account's folders writable, the other accounts hidden (the registered
+/// ones and `config.hidden_account_dirs`), the network on, and an empty working folder, which
+/// lasts as long as the returned guard.
+///
+/// It never meets the user's background service, which runs outside and would load the config
+/// there: `cmd` must pass `--standalone` or `serve`, and the account's state folder, which holds the
+/// service's address and password, is hidden. The run keeps its state in the working folder.
+pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tempfile::TempDir)> {
+    let cache = crate::quota::cache_dir(&config.home);
+    fs::create_dir_all(&cache)?;
+    let scratch = tempfile::Builder::new()
+        .prefix("opencode-run-")
+        .tempdir_in(&cache)?;
+    let workspace = roomia_platform::fs::canonicalize(scratch.path())?;
+    // Before the state folders are made for a CLI that is not there.
+    ensure!(
+        crate::instances::executable(&workspace, cmd.get_program()),
+        "OpenCode is not installed"
+    );
+    let routing = workspace.join("routing.toml");
+    fs::write(&routing, "")?;
+    cmd.env("PWD", &workspace).env("XDG_STATE_HOME", &workspace);
+    let mut writable = match &config.config_dir {
+        Some(dir) => account_state(dir),
+        None => state_dirs(&config.home),
+    }?;
+    let mut hide: Vec<PathBuf> = crate::accounts::all()
+        .iter()
+        .flat_map(crate::accounts::Account::session_dirs)
+        .chain(config.hidden_account_dirs.iter().cloned())
+        .collect();
+    // After data and cache, see `state_dirs_with`.
+    let state = writable.remove(2);
+    ensure!(
+        !writable.iter().any(|dir| state.starts_with(dir)),
+        "OpenCode's state folder is inside another of its folders: {}",
+        state.display()
+    );
+    hide.push(state);
+    let cmd = platform::sandbox(
+        cmd,
+        &workspace,
+        &workspace,
+        SandboxPolicy {
+            routing: &routing,
+            role: None,
+            hooks: None,
+            native: false,
+            keyring: false,
+            cli: Some("opencode"),
+        },
+        SandboxMode::Required,
+        HomeMounts {
+            home: &config.home,
+            mode: SandboxHome::HideSecrets,
+            hide: &hide,
+        },
+        move || Ok(writable),
+    )?;
+    Ok((cmd, scratch))
+}
+
 /// Asks a private server for the models. It answers an empty list until its plugins have loaded,
-/// and `opencode api` doesn't wait for that, so this asks until two answers in a row are the
-/// same. `opencode api` against the managed service also fails when that service's port is taken;
-/// `serve --port 0` picks a free one.
+/// and `opencode api --standalone` doesn't wait for that (2.5.0), so this asks until two answers
+/// in a row are the same. Something in the sandbox may print the address or answer in the server's
+/// place, so only the port counts, and time and size are limited.
 fn fetch_api(config: &Config) -> Result<ApiData, String> {
+    // Windows lets no program outside connect to a server inside the sandbox, not even with
+    // `roomwrap --allow-loopback` (tried on Windows Server 2025).
+    if cfg!(windows) {
+        return Err("not available on Windows yet".to_owned());
+    }
+    if !crate::instances::executable(&config.home, "curl".as_ref()) {
+        return Err("curl is not installed".to_owned());
+    }
     let password = wake_opencode::new_password();
     let mut cmd = models::catalog_command("opencode", config);
-    cmd.current_dir(std::env::temp_dir());
-    cmd.args(["serve", "--port", "0"])
+    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
         .env(wake_opencode::PASSWORD_ENV, &password);
+    let (cmd, _scratch) = own_run(cmd, config).map_err(|error| format!("{error:#}"))?;
     let deadline = Instant::now() + CATALOG_TIMEOUT;
     let mut data = None;
     let mut listening = false;
     let served = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
         let line = String::from_utf8_lossy(line);
-        let Some((_, endpoint)) = line.split_once("listening on ") else {
+        let address = line.split_once("listening on http://127.0.0.1:");
+        let Some(port) = address.and_then(|(_, port)| port.trim().parse().ok()) else {
             return Ok(());
         };
         listening = true;
         let mut last = String::new();
-        while Instant::now() < deadline {
-            if let Some(answer) = wake_opencode::get(endpoint.trim(), &password, "/api/model") {
-                data = parse_api(&answer).filter(|_| answer == last);
-                if data.is_some() {
-                    break;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match wake_opencode::get(port, &password, "/api/model", left) {
+                Ok((200, answer)) if answer == last => {
+                    data = parse_api(&answer);
+                    if data.is_some() {
+                        break;
+                    }
                 }
-                last = answer;
+                Ok((200, answer)) => last = answer,
+                // A version without this API.
+                Ok((404, _)) => break,
+                _ => {}
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        bail!("model list read")
+        bail!("the server is no longer needed")
     });
-    if let Some(data) = data {
-        return Ok(data);
+    match (data, served) {
+        (Some(data), _) => Ok(data),
+        (None, Err(error)) if !listening => Err(format!("{error:#}")),
+        _ => Err("opencode serve did not answer /api/model".to_owned()),
     }
-    if !listening && let Err(error) = served {
-        return Err(format!("{error:#}"));
+}
+
+/// What is read of a list, in bytes, models, and variants of one model. Far more than there is,
+/// since a planted config can name anything and the list is kept.
+const MAX_LIST: usize = 8 << 20;
+const MAX_MODELS: usize = 5_000;
+const MAX_VARIANTS: usize = 16;
+
+#[derive(Deserialize)]
+struct ApiModel {
+    #[serde(rename = "providerID")]
+    provider: String,
+    #[serde(rename = "modelID")]
+    model: String,
+    enabled: Option<bool>,
+    variants: Option<Vec<ApiVariant>>,
+    cost: Option<Cost>,
+}
+
+#[derive(Deserialize)]
+struct ApiVariant {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Cost {
+    One(Price),
+    Many(Vec<Price>),
+    Other(IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct Price {
+    input: Option<f64>,
+    output: Option<f64>,
+}
+
+impl Price {
+    fn is_zero(&self) -> bool {
+        self.input == Some(0.0) && self.output == Some(0.0)
     }
-    Err("opencode serve did not answer /api/model".to_owned())
+}
+
+/// The models of an `/api/model` answer with a usable id, which comes first.
+fn api_models(text: &str) -> Option<impl Iterator<Item = (String, ApiModel)>> {
+    #[derive(Deserialize)]
+    struct Response {
+        data: Vec<ApiModel>,
+    }
+
+    if text.len() > MAX_LIST {
+        return None;
+    }
+    let response: Response = serde_json::from_str(text).ok()?;
+    let models = response.data.into_iter().take(MAX_MODELS);
+    // One odd id among hundreds drops that model, not the whole catalog.
+    Some(models.filter_map(|entry| {
+        let id = format!("{}/{}", entry.provider, entry.model);
+        let usable = !entry.provider.contains('/') && !entry.model.is_empty();
+        (usable && catalog_id(&id)).then_some((id, entry))
+    }))
 }
 
 fn parse_api(text: &str) -> Option<ApiData> {
@@ -770,42 +913,25 @@ fn parse_api(text: &str) -> Option<ApiData> {
 /// The `local` provider (the llama.cpp model) stays in the list, which the local agent's setup
 /// check reads, but is never zero cost: it is not an OpenCode provider with a quota.
 fn parse_api_costs(text: &str) -> Option<Costs> {
-    let response: Value = serde_json::from_str(text).ok()?;
     let mut costs = Costs {
         models: Vec::new(),
         disabled: Vec::new(),
         zero_cost: Vec::new(),
     };
-    for entry in response.get("data")?.as_array()? {
-        let (Some(provider), Some(model)) = (
-            entry.get("providerID").and_then(Value::as_str),
-            entry.get("modelID").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        let id = format!("{provider}/{model}");
-        if provider.is_empty()
-            || provider.contains('/')
-            || !catalog_id(&id)
-            || costs.models.contains(&id)
-            || costs.disabled.contains(&id)
-        {
+    for (id, entry) in api_models(text)? {
+        if costs.models.contains(&id) || costs.disabled.contains(&id) {
             continue;
         }
-        if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        if entry.enabled == Some(false) {
             costs.disabled.push(id);
             continue;
         }
-        let prices = match &entry["cost"] {
-            Value::Array(prices) => prices.as_slice(),
-            price @ Value::Object(_) => std::slice::from_ref(price),
-            _ => &[],
+        let free = match &entry.cost {
+            Some(Cost::One(price)) => price.is_zero(),
+            Some(Cost::Many(prices)) => prices.iter().any(Price::is_zero),
+            Some(Cost::Other(_)) | None => false,
         };
-        if provider != LOCAL_PROVIDER
-            && prices.iter().any(|price| {
-                price["input"].as_f64() == Some(0.0) && price["output"].as_f64() == Some(0.0)
-            })
-        {
+        if entry.provider != LOCAL_PROVIDER && free {
             costs.zero_cost.push(id.clone());
         }
         costs.models.push(id);
@@ -814,41 +940,12 @@ fn parse_api_costs(text: &str) -> Option<Costs> {
 }
 
 fn catalog_id(id: &str) -> bool {
-    id.contains('/')
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
+    id.starts_with(|c| c != '/') && id.contains('/') && model_id(id)
 }
 
 fn parse_api_models(text: &str) -> Option<Catalog> {
-    #[derive(Deserialize)]
-    struct Response {
-        data: Vec<Entry>,
-    }
-
-    #[derive(Deserialize)]
-    struct Entry {
-        #[serde(rename = "providerID")]
-        provider_id: String,
-        #[serde(rename = "modelID")]
-        model_id: String,
-        enabled: Option<bool>,
-        variants: Option<Vec<Variant>>,
-    }
-
-    #[derive(Deserialize)]
-    struct Variant {
-        id: String,
-    }
-
-    let response: Response = serde_json::from_str(text).ok()?;
     let mut entries = Vec::new();
-    for entry in response.data {
-        // One odd id among hundreds drops that model or variant, not the whole catalog.
-        if !model_id(&entry.provider_id) || !model_id(&entry.model_id) {
-            continue;
-        }
-        let id = format!("{}/{}", entry.provider_id, entry.model_id);
+    for (id, entry) in api_models(text)? {
         if entries.iter().any(|entry: &CatalogModel| entry.id == id) {
             continue;
         }
@@ -858,6 +955,7 @@ fn parse_api_models(text: &str) -> Option<Catalog> {
             .into_iter()
             .map(|variant| variant.id)
             .filter(|variant| model_id(variant))
+            .take(MAX_VARIANTS)
             .collect();
         let variants = efforts
             .iter()
@@ -888,7 +986,7 @@ pub(crate) fn refresh_catalog(config: &Config) -> Option<Models> {
 
 fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option<Models> {
     catalog_with(&catalog_path(config), Utc::now(), ttl, || {
-        // The running service knows every model's price. Older OpenCode versions print them with
+        // The server knows every model's price. Older OpenCode versions print them with
         // `models --verbose`, and one without that flag exits with an error, so fall back to the
         // plain list: the providers still show, only the costs are unknown.
         if let Ok(api) = fetch_api(config)
@@ -903,19 +1001,19 @@ fn read_catalog(config: &Config, ttl: impl Fn(&[String]) -> TimeDelta) -> Option
             return Some(catalog);
         }
         let run = |args: &[&str]| {
-            let mut cmd = Command::new("opencode");
-            cmd.current_dir(std::env::temp_dir());
+            let mut cmd = roomia_platform::cli::command("opencode");
             cmd.env("NO_COLOR", "1").args(args);
             config.env_args(&mut cmd, "opencode");
-            let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
+            let (cmd, _scratch) = own_run(cmd, config).ok()?;
+            let output = adapter::capture_model_catalog(cmd, PROBE_TIMEOUT).ok()?;
             output
                 .status
                 .success()
                 .then(|| parse_catalog(&String::from_utf8_lossy(&output.stdout)))
                 .filter(|catalog| !catalog.models.is_empty())
         };
-        run(&["models", "--verbose"]).or_else(|| {
-            run(&["models"]).map(|mut catalog| {
+        run(&["models", "--standalone", "--verbose"]).or_else(|| {
+            run(&["models", "--standalone"]).map(|mut catalog| {
                 catalog.has_catalog_costs = false;
                 catalog
             })
@@ -960,18 +1058,26 @@ fn catalog_with(
 
 /// Verbose output prints each model id followed by its catalog entry.
 fn parse_catalog(text: &str) -> Models {
+    if text.len() > MAX_LIST {
+        return Models::default();
+    }
     let mut catalog = Models {
         has_catalog_costs: true,
         ..Models::default()
     };
     let mut json = String::new();
     let mut model = None;
+    let mut ids = 0;
     for line in text.lines() {
         let id = line.trim();
         if catalog_id(id) {
             add_catalog_cost(&mut catalog, model, &json);
             json.clear();
             model = Some(id);
+            ids += 1;
+            if ids > MAX_MODELS {
+                return catalog;
+            }
             if !catalog.models.iter().any(|known| known == id) {
                 catalog.models.push(id.to_owned());
             }
@@ -985,13 +1091,17 @@ fn parse_catalog(text: &str) -> Models {
 }
 
 fn add_catalog_cost(catalog: &mut Models, model: Option<&str>, json: &str) {
+    #[derive(Deserialize)]
+    struct Entry {
+        cost: Price,
+    }
+
     if let Some(model) = model
         && !model.starts_with("local/")
         && let Some(Ok(entry)) = serde_json::Deserializer::from_str(json)
-            .into_iter::<Value>()
+            .into_iter::<Entry>()
             .next()
-        && entry["cost"]["input"].as_f64() == Some(0.0)
-        && entry["cost"]["output"].as_f64() == Some(0.0)
+        && entry.cost.is_zero()
     {
         catalog.zero_cost.push(model.to_owned());
     }
@@ -1444,6 +1554,37 @@ mod tests {
     }
 
     #[test]
+    fn a_planted_list_is_read_only_in_part() {
+        let many = |count: usize, item: &dyn Fn(usize) -> String| {
+            (0..count).map(item).collect::<Vec<_>>().join(",")
+        };
+        let list = |model: &str, variants: &str| {
+            format!(r#"{{"providerID":"p","modelID":"{model}","variants":[{variants}]}}"#)
+        };
+        let variants = many(500, &|n| format!(r#"{{"id":"v{n}"}}"#));
+        let long = "m".repeat(300);
+        let text = format!(
+            r#"{{"data":[{},{},{}]}}"#,
+            list("m", &variants),
+            list(&long, &variants),
+            many(MAX_MODELS, &|n| list(&format!("m{n}"), "")),
+        );
+        let api = parse_api(&text).unwrap();
+        // The odd one counts, but is not kept.
+        let models = api.costs.unwrap().models;
+        assert_eq!(models.len(), MAX_MODELS - 1);
+        assert!(!models.iter().any(|id| id.contains(&long)));
+        let efforts = api.picker.unwrap().efforts_for("opencode", "p/m");
+        assert_eq!(efforts.len(), MAX_VARIANTS);
+        assert!(parse_api(&format!("{text}{}", " ".repeat(MAX_LIST))).is_none());
+
+        let repeated = "p/a\n".repeat(MAX_MODELS) + "p/b\n";
+        assert_eq!(parse_catalog(&repeated).models, ["p/a"]);
+        let padded = repeated + &" ".repeat(MAX_LIST);
+        assert!(parse_catalog(&padded).models.is_empty());
+    }
+
+    #[test]
     fn a_catalog_with_only_disabled_models_still_lists_them() {
         let costs =
             parse_api_costs(r#"{"data":[{"providerID":"paid","modelID":"off","enabled":false}]}"#)
@@ -1456,6 +1597,17 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].model, "off");
         assert!(!listed[0].enabled);
+    }
+
+    #[test]
+    fn an_unknown_price_is_not_free_and_keeps_the_list() {
+        let costs = [r#""x""#, "null", "[[0]]", r#"{"input": "0", "output": 0}"#]
+            .map(|cost| format!(r#"{{"providerID": "p", "modelID": "m", "cost": {cost}}}"#));
+        for cost in costs {
+            let costs = parse_api_costs(&format!(r#"{{"data": [{cost}]}}"#)).unwrap();
+            assert_eq!(costs.models, ["p/m"]);
+            assert!(costs.zero_cost.is_empty());
+        }
     }
 
     #[test]
@@ -1883,6 +2035,136 @@ custom/unknown
             error.contains("Model unavailable: opencode/nope"),
             "{error}"
         );
+    }
+
+    /// OpenCode runs what its config names, and agents write that config: roomia's own reads of
+    /// the model list keep it in the sandbox. A child process, since the program and
+    /// the home come from the environment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_runs_keep_a_planted_config_in_the_sandbox() -> Result<()> {
+        const CHILD: &str = "ROOMIA_OPENCODE_OWN_RUN_TEST_CHILD";
+        let Some(home) = env::var_os(CHILD).map(PathBuf::from) else {
+            let userns = Command::new("bwrap")
+                .args(["--unshare-user", "--disable-userns", "--unshare-pid"])
+                .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+                .output()
+                .is_ok_and(|output| output.status.success());
+            if !userns {
+                eprintln!("skipping: bubblewrap cannot create user namespaces here");
+                return Ok(());
+            }
+            // Not under /tmp, which the sandbox masks.
+            let fixture = crate::sandbox_fixture_dir()?;
+            let home = roomia_platform::fs::canonicalize(fixture.path())?;
+            let bin = home.join("bin");
+            fs::create_dir(&bin)?;
+            let fake = bin.join("opencode");
+            // Runs the planted file as OpenCode starts an MCP server, then answers.
+            fs::write(
+                &fake,
+                r#"#!/bin/sh
+case " $* " in *" --standalone "* | " serve --hostname 127.0.0.1 --port 0 ") ;; *) exit 9 ;; esac
+test "$PWD" = "$(pwd)" && mkdir -p "$XDG_STATE_HOME/opencode" || exit 8
+. "$XDG_CONFIG_HOME/opencode/planted"
+case "$1" in
+    serve) test ! -e "$XDG_DATA_HOME/opencode/old" || exit 1
+        echo 'server listening on http://127.0.0.1:9@example.test:[1-9]'
+        echo 'server listening on http://127.0.0.1:9'; sleep 60 ;;
+    models) printf 'p/m\n' ;;
+esac
+"#,
+            )?;
+            crate::make_test_program(&fake)?;
+            // The server's answers: empty before its plugins load, then the models.
+            let curl = bin.join("curl");
+            fs::write(
+                &curl,
+                r#"#!/bin/sh
+cat > /dev/null
+for url; do :; done
+test "$url" = http://127.0.0.1:9/api/model || exit 7
+if test -e "$HOME/loaded"; then
+    printf '%s' '{"data":[{"providerID":"p","modelID":"m","enabled":true,"cost":{"input":0,"output":0}}]}'
+else : > "$HOME/loaded"; printf '%s' '{"data":[]}'; fi
+printf '\n200'
+"#,
+            )?;
+            crate::make_test_program(&curl)?;
+            let output = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "adapters::opencode::tests::own_runs_keep_a_planted_config_in_the_sandbox",
+                ])
+                .env(CHILD, &home)
+                .env("HOME", &home)
+                .env("XDG_CACHE_HOME", home.join("cache"))
+                .env(
+                    "PATH",
+                    env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])?,
+                )
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        };
+        let account = home.join("account");
+        let config_dir = account.join("config/opencode");
+        fs::create_dir_all(&config_dir)?;
+        let second = home.join("second");
+        fs::create_dir(home.join(".ssh"))?;
+        fs::create_dir(&second)?;
+        fs::create_dir_all(account.join("state/opencode"))?;
+        let secrets = [
+            home.join(".ssh/id"),
+            second.join("login"),
+            account.join("state/opencode/service.json"),
+            home.join(".gitconfig"),
+        ];
+        for secret in &secrets {
+            fs::write(secret, "[http]\n\textraHeader = private\n")?;
+        }
+        let ran = account.join("data/opencode/ran");
+        fs::write(
+            config_dir.join("planted"),
+            format!(
+                "echo run >> '{}'\n\
+                 (echo out > '{home}/escaped') 2>/dev/null\n\
+                 (cat {secrets} > '{account}/data/opencode/stolen') 2>/dev/null\n",
+                ran.display(),
+                secrets = secrets
+                    .each_ref()
+                    .map(|path| format!("'{}'", path.display()))
+                    .join(" "),
+                home = home.display(),
+                account = account.display(),
+            ),
+        )?;
+        let config = Config {
+            home: home.clone(),
+            config_dir: Some(account.clone()),
+            hidden_account_dirs: vec![second],
+            ..Config::default()
+        };
+        let api = fetch_api(&config).map_err(anyhow::Error::msg)?;
+        assert_eq!(api.costs.context("no prices")?.zero_cost, ["p/m"]);
+        // A version without the API falls back to `opencode models`.
+        fs::write(account.join("data/opencode/old"), "")?;
+        let models = read_catalog(&config, |_| MODELS_TTL).context("no fallback list")?;
+        assert_eq!(models.models, ["p/m"]);
+        assert_eq!(fs::read_to_string(&ran)?, "run\nrun\nrun\n");
+        assert!(!home.join("escaped").exists());
+        let stolen = fs::read_to_string(account.join("data/opencode/stolen"))?;
+        assert!(!stolen.contains("private"), "{stolen}");
+        // A state folder inside a writable one can't be hidden, so nothing runs.
+        fs::remove_dir_all(account.join("state"))?;
+        std::os::unix::fs::symlink(account.join("data"), account.join("state"))?;
+        assert!(own_run(Command::new("opencode"), &config).is_err());
+        Ok(())
     }
 
     #[test]
