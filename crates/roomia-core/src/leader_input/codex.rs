@@ -136,7 +136,10 @@ mod tests {
         }
 
         Registry::load(room.path())?.revoke(live.generation)?;
-        store.submit("revoked", live.clone(), "unverified", Utc::now())?;
+        assert!(matches!(
+            store.submit("revoked", live.clone(), "after revocation", Utc::now())?,
+            crate::leader_input::Submitted::New(_)
+        ));
         assert!(matches!(
             deliver_with(&store, "revoked", &live, &Fake)?.state,
             State::Unavailable { .. }
