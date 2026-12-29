@@ -1,6 +1,6 @@
 //! `roomia profile list/show/set/diff/reset/keep/apply/save-as`, `roomia room get/set`,
-//! `roomia setup`, `roomia init [NAME]` and the check that runs before a room comes up. The profile format, configuration readers and agent
-//! checks live in `roomia_core::profile`.
+//! `roomia setup`, `roomia init [NAME]`, and the pre-start room check. Profile format,
+//! configuration readers and agent checks live in `roomia_core::profile`.
 
 use std::{
     io::{BufRead, Write},
