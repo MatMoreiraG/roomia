@@ -259,6 +259,8 @@ pub struct GardenPlan {
     /// The notes as `(batch, item)` in the order a count takes them ([`plan_order`]); empty is
     /// plan order.
     pub order: Vec<(usize, usize)>,
+    /// Notes of the plan already written and queued again; the others are stubs.
+    pub refresh: usize,
 }
 
 /// The plan for the first `count` notes, as [`garden_summary`] reports it.

@@ -120,16 +120,14 @@ pub struct MemoryTab {
     /// Vault folder for "Open folder as vault" help, after the Obsidian button found the vault
     /// unknown or its config unreadable. Not persisted.
     pub obsidian_help: Option<PathBuf>,
-    /// "Rebuild day and agent pages" run and last result. Not persisted.
+    /// "Update summaries" dialog, run and last result. Not persisted.
     pub page_rebuild: PageRebuild,
-    /// "Refresh notes with AI" card, run and last result. Not persisted.
+    /// "Update notes" dialog, run and last result. Not persisted.
     pub note_refresh: NoteRefresh,
     /// That card's writer and model, read with its plan.
     pub garden_pick: GardenPick,
-    /// "Review pending notes" card, run and last result. Not persisted.
+    /// "Verify notes" dialog, run and last result. Not persisted.
     pub note_review: NoteReview,
-    /// The review card opened from the rebuild button shows the stale section first.
-    pub rebuild_choice: bool,
     /// Latest result for this room, in completion order.
     pub vault_result: Option<VaultResult>,
     /// Wiki parts screen's read and picks. Not persisted.
@@ -242,7 +240,6 @@ impl Default for MemoryTab {
             note_refresh: NoteRefresh::Idle,
             garden_pick: GardenPick::default(),
             note_review: NoteReview::Idle,
-            rebuild_choice: false,
             vault_result: None,
             wiki: WikiParts::default(),
             error: None,

@@ -2,41 +2,7 @@ use super::*;
 use crate::views::widgets::card_shadow;
 
 impl RoomiaApp {
-    /// While the card is open and nothing runs yet: an invisible layer over the window that
-    /// closes it on a click outside the card or on Escape, as the dropdowns do.
-    pub(in crate::views) fn note_refresh_backdrop(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let state = &self.memory.note_refresh;
-        if !state.card_open() || state.is_running() {
-            return None;
-        }
-        Some(
-            div()
-                .id("memory-refresh-backdrop")
-                .absolute()
-                .inset_0()
-                .track_focus(&self.note_refresh_focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.close_note_refresh(cx);
-                    }
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.close_note_refresh(cx)),
-                )
-                .occlude()
-                .into_any_element(),
-        )
-    }
-
-    fn close_note_refresh(&mut self, cx: &mut Context<Self>) {
-        self.memory.note_refresh.close();
-        cx.notify();
-    }
-
+    /// The progress card while the run goes on, otherwise the "Update notes" dialog.
     pub(super) fn note_refresh_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
@@ -44,57 +10,56 @@ impl RoomiaApp {
         let state = &self.memory.note_refresh;
         let line = |text: String| div().text_size(px(s.text_small)).child(text);
         let faint = |text: String| line(text).text_color(hsla(c.faint));
-        let mut card = self.note_card("memory-refresh-card");
+        if let NoteRefresh::Running {
+            count,
+            done,
+            tokens,
+        } = state
+        {
+            return self
+                .note_card("memory-refresh-card")
+                .child(line(words::refreshing_progress(
+                    &thousands(*done as u64),
+                    &thousands(*count as u64),
+                )))
+                .child(faint(words::tokens_spent(&thousands(*tokens))))
+                .into_any_element();
+        }
+        let mut card = self.vault_dialog_card(
+            "memory-refresh-dialog",
+            words::update_notes(),
+            words::about_update_notes(),
+        );
         match state {
             NoteRefresh::Planning => {
-                card = card.child(faint(words::computing_plan().into()));
+                card = card
+                    .child(faint(words::computing_plan().into()))
+                    .child(self.vault_buttons(None, cx));
             }
             NoteRefresh::NeedsSetup => {
-                card = card.child(line(words::refresh_needs_setup().into())).child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(s.small))
-                        .child(
-                            button(&theme, "memory-refresh-cancel", words::cancel(), false)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.close_note_refresh(cx)),
-                                ),
-                        )
-                        .child(
-                            button(&theme, "memory-refresh-setup", words::build_notes(), true)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.memory.note_refresh.set_up() {
-                                        this.plan_note_refresh(true, cx);
-                                    }
-                                })),
-                        ),
-                );
-            }
-            NoteRefresh::Running {
-                count,
-                done,
-                tokens,
-            } => {
+                let setup = button(&theme, "memory-refresh-setup", words::build_notes(), true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.memory.note_refresh.set_up() {
+                            this.plan_note_refresh(true, cx);
+                        }
+                    }));
                 card = card
-                    .child(line(words::refreshing_progress(
-                        &thousands(*done as u64),
-                        &thousands(*count as u64),
-                    )))
-                    .child(faint(words::tokens_spent(&thousands(*tokens))));
-            }
-            NoteRefresh::Planned { .. } if state.nothing_to_refresh() => {
-                card = card.child(line(words::nothing_to_refresh().into())).child(
-                    div().flex().justify_end().child(
-                        button(&theme, "memory-refresh-cancel", words::cancel(), false)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_note_refresh(cx))),
-                    ),
-                );
+                    .child(line(words::refresh_needs_setup().into()))
+                    .child(self.vault_buttons(Some(setup), cx));
             }
             NoteRefresh::Planned { plan, .. } => {
+                let notes = plan.notes();
+                card = card
+                    .child(self.vault_count(words::empty_notes(), notes - plan.refresh.min(notes)))
+                    .child(self.vault_count(words::outdated_notes(), plan.refresh));
+                if state.nothing_to_refresh() {
+                    return card
+                        .child(line(words::nothing_to_refresh().into()))
+                        .child(self.vault_buttons(None, cx))
+                        .into_any_element();
+                }
                 let count = state.count().unwrap_or_default();
                 let summary = state.summary().unwrap_or_default();
-                let notes = plan.notes();
                 let (stepper, choices) = self.count_controls(
                     "memory-refresh",
                     count,
@@ -104,67 +69,40 @@ impl RoomiaApp {
                     |this, choice| this.memory.note_refresh.set_count(choice),
                     cx,
                 );
-                let estimate = if summary.over_budget {
-                    words::refresh_estimate_over_budget(
-                        &thousands(summary.tokens),
-                        &thousands(summary.batches as u64),
-                    )
-                } else {
-                    words::refresh_estimate(
-                        &thousands(summary.tokens),
-                        &thousands(summary.batches as u64),
-                    )
-                };
-                let agents = if plan.agents.is_empty() {
-                    line(words::no_vault_route_agent().into()).text_color(hsla(c.warn))
-                } else {
-                    faint(words::agents_route_vault(&plan.agents.join(", ")))
-                };
-                let run = button(&theme, "memory-refresh-run", words::run(), state.can_run());
-                let run = if state.can_run() {
-                    run.on_click(cx.listener(|this, _, _, cx| this.run_note_refresh(cx)))
-                } else {
-                    run.text_color(hsla(c.faint))
-                };
                 let pick = &self.memory.garden_pick;
-                let writers = (!pick.agents.is_empty()).then(|| {
-                    let picked = pick.agent().map(|agent| agent.agent.as_str());
-                    let routed = button(
-                        &theme,
-                        "memory-refresh-writer-routed",
-                        words::writer_routed(),
-                        picked.is_none(),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_garden_agent(None, cx)));
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(s.tiny))
-                        .child(routed)
-                        .children(pick.agents.iter().enumerate().map(|(index, agent)| {
-                            let mut label = if agent.quota_left {
-                                agent.agent.clone()
-                            } else {
-                                words::agent_no_quota(&agent.agent)
-                            };
-                            if agent.leader {
-                                label.push_str(words::agent_leader_suffix());
-                            }
-                            let name = agent.agent.clone();
-                            button(
-                                &theme,
-                                ElementId::NamedInteger(
-                                    "memory-refresh-writer".into(),
-                                    index as u64,
-                                ),
-                                label,
-                                picked == Some(agent.agent.as_str()),
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| this.pick_garden_agent(Some(&name), cx),
-                            ))
+                let picked = pick.agent().map(|agent| agent.agent.as_str());
+                let routed = button(
+                    &theme,
+                    "memory-refresh-writer-routed",
+                    words::writer_routed(),
+                    picked.is_none(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.pick_garden_agent(None, cx)));
+                let writers = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(s.tiny))
+                    .child(routed)
+                    .children(pick.agents.iter().enumerate().map(|(index, agent)| {
+                        let mut label = if agent.quota_left {
+                            agent.agent.clone()
+                        } else {
+                            words::agent_no_quota(&agent.agent)
+                        };
+                        if agent.leader {
+                            label.push_str(words::agent_leader_suffix());
+                        }
+                        let name = agent.agent.clone();
+                        button(
+                            &theme,
+                            ElementId::NamedInteger("memory-refresh-writer".into(), index as u64),
+                            label,
+                            picked == Some(agent.agent.as_str()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick_garden_agent(Some(&name), cx)
                         }))
-                });
+                    }));
                 let models = pick.agent().map(|agent| {
                     self.model_picks(
                         "memory-refresh-model",
@@ -174,43 +112,54 @@ impl RoomiaApp {
                         cx,
                     )
                 });
+                let tokens = thousands(summary.tokens);
+                let calls = thousands(summary.batches as u64);
+                let cost = if summary.over_budget {
+                    words::refresh_estimate_over_budget(&tokens, &calls)
+                } else {
+                    words::refresh_estimate(&tokens, &calls)
+                };
+                let start = button(
+                    &theme,
+                    "memory-refresh-run",
+                    words::start_writing(),
+                    state.can_run(),
+                );
+                let start = if state.can_run() {
+                    start.on_click(cx.listener(|this, _, _, cx| this.run_note_refresh(cx)))
+                } else {
+                    start.text_color(hsla(c.faint))
+                };
                 card = card
-                    .child(line(words::notes_need_writing(&thousands(notes as u64))))
                     .child(faint(words::how_many_refresh().into()))
                     .child(stepper)
                     .child(choices)
+                    .child(faint(words::writer().into()))
+                    .child(writers)
+                    .map(|el| match models {
+                        Some(models) => el.child(models),
+                        None => el.child(faint(words::model_needs_writer().into())),
+                    })
+                    .when(plan.agents.is_empty(), |el| {
+                        el.child(
+                            line(words::no_vault_route_agent().into()).text_color(hsla(c.warn)),
+                        )
+                    })
                     .child(
-                        line(estimate).when(summary.over_budget, |el| el.text_color(hsla(c.warn))),
+                        self.vault_cost(cost)
+                            .when(summary.over_budget, |el| el.text_color(hsla(c.warn))),
                     )
                     .child(faint(words::today_budget(
                         &thousands(plan.spent),
                         &thousands(plan.limit),
                         &thousands(summary.budget_left),
                     )))
-                    .child(agents)
-                    .when_some(writers, |el, writers| {
-                        el.child(faint(words::writer().into())).child(writers).map(
-                            |el| match models {
-                                Some(models) => el.child(models),
-                                None => el.child(faint(words::model_needs_writer().into())),
-                            },
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(s.small))
-                            .child(
-                                button(&theme, "memory-refresh-cancel", words::cancel(), false)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.close_note_refresh(cx)),
-                                    ),
-                            )
-                            .child(run),
-                    );
+                    .child(self.vault_buttons(Some(start), cx));
             }
-            NoteRefresh::Idle | NoteRefresh::Done { .. } | NoteRefresh::Failed(_) => {}
+            NoteRefresh::Running { .. }
+            | NoteRefresh::Idle
+            | NoteRefresh::Done { .. }
+            | NoteRefresh::Failed(_) => {}
         }
         card.into_any_element()
     }
@@ -269,7 +218,7 @@ impl RoomiaApp {
         self.save_garden_writer(cx);
     }
 
-    /// Saves the refresh card's writer and model for the room.
+    /// Saves the dialog's writer and model for the room.
     fn save_garden_writer(&mut self, cx: &mut Context<Self>) {
         if let Some(room) = self.shell.selected().map(Path::to_owned) {
             let pick = &self.memory.garden_pick;
@@ -290,7 +239,7 @@ impl RoomiaApp {
         cx.notify();
     }
 
-    /// A click on "Refresh notes with AI": opens the card and computes the plan on a background
+    /// A click on "Update notes": opens the dialog and computes the plan on a background
     /// thread. No agent is called.
     pub(super) fn open_note_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // One card at a time: the review card's run or plan keeps this one shut.
@@ -300,7 +249,7 @@ impl RoomiaApp {
         {
             return;
         }
-        self.note_refresh_focus.focus(window, cx);
+        self.vault_dialog_focus.focus(window, cx);
         self.plan_note_refresh(false, cx);
     }
 
