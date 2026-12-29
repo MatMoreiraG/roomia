@@ -1,6 +1,6 @@
 use super::*;
 
-/// The header's "Refresh notes with AI" button and its card: the garden plan computed off the
+/// The "Update notes" action and its dialog: the garden plan computed off the
 /// UI thread (no agent), the count the person picks, then `roomia vault garden --apply --count
 /// N` run off the UI thread with its progress, and the one line it leaves behind. Pure, so a
 /// test drives it without a window.
@@ -32,7 +32,7 @@ pub enum NoteRefresh {
 
 impl NoteRefresh {
     /// The card's quick counts; `None` is "All".
-    pub const CHOICES: [Option<usize>; 4] = [Some(100), Some(500), Some(1_000), None];
+    pub const CHOICES: [Option<usize>; 3] = [None, Some(20), Some(5)];
 
     /// Marks a click on the button: opens the card and asks for a plan. `false` while a plan is
     /// computed or a run goes on (the click is ignored) and when the card is already open.
@@ -225,7 +225,7 @@ pub fn model_choices(agent: &ReviewAgent, current: Option<&str>) -> Vec<Option<S
     choices
 }
 
-/// The writer of the "Refresh notes with AI" card. Without an agent routing picks one, and no
+/// The writer of the "Update notes" dialog. Without an agent routing picks one, and no
 /// model is named.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GardenPick {
@@ -338,6 +338,7 @@ mod note_refresh_tests {
             limit: 1_000 + left,
             agents: vec!["opencode".into()],
             order: Vec::new(),
+            refresh: 0,
         }
     }
 
@@ -411,7 +412,7 @@ mod note_refresh_tests {
     #[test]
     fn idle_shows_the_label_and_no_card() {
         let state = NoteRefresh::default();
-        assert_eq!(state.label(), "Refresh notes with AI");
+        assert_eq!(state.label(), "Update notes");
         assert!(!state.card_open());
         assert!(!state.is_running());
         assert_eq!(state.message(), None);
@@ -531,7 +532,7 @@ mod note_refresh_tests {
         state.run();
         state.finish(Ok((3_000, 2)));
         assert!(!state.card_open());
-        assert_eq!(state.label(), "Refresh notes with AI");
+        assert_eq!(state.label(), "Update notes");
         assert_eq!(
             state.message(),
             Some(("Refreshed 3,000 notes, 2 failed".to_owned(), false))

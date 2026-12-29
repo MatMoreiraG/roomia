@@ -314,7 +314,9 @@ setting and animation time. Views take all of them from it. The defaults use Tok
 - Fonts: the first installed family of `fonts.ui` and `fonts.mono`; the other installed ones are
   fallbacks.
 - `[terminal]`: `background`, `foreground`, `cursor`, `selection` (laid over the background),
-  `ansi` (16 colours), `font` (families, first installed wins; installed Nerd Fonts and CJK fonts
+  `ansi` (16 colours). A colour the file leaves out follows `[colors]`: the surface is
+  `colors.sidebar`, and the derived text, cursor and ANSI colours (all but black) are made
+  lighter or darker until they read on it. A colour the file sets is used as written. `font` (families, first installed wins; installed Nerd Fonts and CJK fonts
   are added as fallbacks), `font_size` and `line_height` (a multiple of the size). The cell width
   is measured from the font. A change reaches running terminals without a restart: rows are
   shaped again and query replies (OSC 10/11) report the new colours.

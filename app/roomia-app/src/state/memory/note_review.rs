@@ -1,5 +1,8 @@
 use super::*;
 
+/// The `--agent` value that leaves the reviewer to routing.
+const AUTOMATIC_REVIEWER: &str = "auto";
+
 /// What the review card's Run sends to `roomia vault review --apply`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewRun {
@@ -9,7 +12,7 @@ pub struct ReviewRun {
     pub model: Option<String>,
 }
 
-/// The header's "Review pending notes" button and its card: the review plan computed off the
+/// The "Verify notes" action and its dialog: the review plan computed off the
 /// UI thread (no agent), the count and reviewer the person picks, then `roomia vault review
 /// --apply --count N --agent A [--model M]` run off the UI thread with its progress from
 /// `vault-reviews.jsonl`, and the one line it leaves behind. Pure, so a test drives it without a
@@ -20,12 +23,14 @@ pub enum NoteReview {
     Idle,
     Planning,
     /// The card shows `plan`, the chosen `count`, and the reviewer: an index into
-    /// `plan.agents` and a model (`None`: no model is named).
+    /// `plan.agents` and a model (`None`: no model is named), or `automatic`: routing picks
+    /// the agent.
     Planned {
         plan: ReviewPlan,
         count: usize,
         reviewer: Option<usize>,
         model: Option<String>,
+        automatic: bool,
     },
     /// The reviewer runs for `count` notes; `done` notes and `tokens` so far.
     Running {
@@ -40,34 +45,9 @@ pub enum NoteReview {
     Failed(String),
 }
 
-/// The vault section (first folder of the path) with the most notes found stale, and how many.
-/// Ties go to the first name in alphabetical order. `None` when no note is stale.
-pub fn stale_section(notes: &[MemoryNote]) -> Option<(String, usize)> {
-    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    for note in notes.iter().filter(|note| is_stale(note)) {
-        let section = note.path.split_once('/').map_or("", |(dir, _)| dir);
-        *counts.entry(section).or_default() += 1;
-    }
-    counts
-        .into_iter()
-        .max_by_key(|(name, count)| (*count, std::cmp::Reverse(*name)))
-        .map(|(name, count)| {
-            let name = if name.is_empty() {
-                words::top_level()
-            } else {
-                name
-            };
-            (name.to_owned(), count)
-        })
-}
-
-fn is_stale(note: &MemoryNote) -> bool {
-    !is_wiki(&note.path) && matches!(note.state, Staleness::MaybeOutdated | Staleness::AnchorLost)
-}
-
 impl NoteReview {
     /// The card's quick counts, as the refresh card's; `None` is "All".
-    pub const CHOICES: [Option<usize>; 4] = NoteRefresh::CHOICES;
+    pub const CHOICES: [Option<usize>; 3] = NoteRefresh::CHOICES;
 
     /// Marks a click on the button: opens the card and asks for a plan. `false` while the card
     /// is open (planning, planned or running).
@@ -95,6 +75,7 @@ impl NoteReview {
                     count,
                     reviewer,
                     model,
+                    automatic: false,
                 }
             }
             Err(error) => Self::Failed(error),
@@ -123,13 +104,42 @@ impl NoteReview {
             plan,
             reviewer,
             model,
+            automatic,
             ..
         } = self
             && let Some(agent) = plan.agents.get(index)
         {
+            *automatic = false;
             *reviewer = Some(index);
             *model = agent.model.clone();
         }
+    }
+
+    /// Leaves the reviewer to routing (`--agent auto`), with no model named.
+    pub fn set_automatic(&mut self) {
+        if let Self::Planned {
+            plan,
+            reviewer,
+            model,
+            automatic,
+            ..
+        } = self
+            && !plan.agents.is_empty()
+        {
+            *automatic = true;
+            *reviewer = None;
+            *model = None;
+        }
+    }
+
+    pub fn is_automatic(&self) -> bool {
+        matches!(
+            self,
+            Self::Planned {
+                automatic: true,
+                ..
+            }
+        )
     }
 
     /// Picks the reviewer's model; `None` names none.
@@ -183,7 +193,7 @@ impl NoteReview {
     pub fn can_run(&self) -> bool {
         self.summary()
             .is_some_and(|summary| summary.notes > 0 && !summary.over_budget)
-            && self.reviewer().is_some()
+            && (self.is_automatic() || self.reviewer().is_some())
     }
 
     /// Marks a click on Run. Returns what to send, or `None` when Run is disabled.
@@ -192,11 +202,14 @@ impl NoteReview {
             return None;
         }
         let count = self.summary()?.notes;
-        let (agent, model) = self.reviewer()?;
+        let (agent, model) = match self.reviewer() {
+            Some((agent, model)) => (agent.agent.clone(), model.map(str::to_owned)),
+            None => (AUTOMATIC_REVIEWER.to_owned(), None),
+        };
         let run = ReviewRun {
             count,
-            agent: agent.agent.clone(),
-            model: model.map(str::to_owned),
+            agent,
+            model,
         };
         *self = Self::Running {
             count,
@@ -284,8 +297,7 @@ pub fn review_progress(reviews: &[ReviewRecord]) -> (usize, u64) {
 
 #[cfg(test)]
 mod note_review_tests {
-    use super::{MemoryNote, NoteReview, ReviewRun, Staleness, review_progress, stale_section};
-    use roomia_core::vault::note::Note;
+    use super::{NoteReview, ReviewRun, review_progress};
     use roomia_core::vault::{
         garden::{PendingReview, ReviewAgent, ReviewPlan, ReviewState},
         metrics::ReviewRecord,
@@ -336,7 +348,7 @@ mod note_review_tests {
     #[test]
     fn idle_shows_the_label_and_no_card() {
         let state = NoteReview::default();
-        assert_eq!(state.label(), "Review pending notes");
+        assert_eq!(state.label(), "Verify notes");
         assert!(!state.card_open());
         assert_eq!(state.message(), None);
         assert_eq!(state.summary(), None);
@@ -366,24 +378,6 @@ mod note_review_tests {
         assert!(!state.can_run());
         state.set_reviewer(0);
         assert!(state.can_run(), "a choice runs");
-    }
-
-    #[test]
-    fn the_stale_section_is_the_folder_with_most_stale_notes() {
-        let made = |path: &str, state| MemoryNote {
-            path: path.into(),
-            note: Note::parse("---\n---\nx"),
-            state,
-        };
-        let stale = |path: &str| made(path, Staleness::MaybeOutdated);
-        let notes = vec![
-            stale("concepts/a.md"),
-            stale("problems/b.md"),
-            stale("problems/c.md"),
-            made("decisions/d.md", Staleness::Fresh),
-        ];
-        assert_eq!(stale_section(&notes), Some(("problems".to_owned(), 2)));
-        assert_eq!(stale_section(&notes[3..]), None);
     }
 
     #[test]
@@ -471,6 +465,16 @@ mod note_review_tests {
             Some(("Reviewed 11 notes, 1 failed".to_owned(), false))
         );
         assert!(state.open(), "a click after the end opens a new card");
+    }
+
+    #[test]
+    fn automatic_leaves_the_reviewer_to_routing() {
+        let mut state = planned(3, 100_000);
+        state.set_automatic();
+        assert!(state.reviewer().is_none());
+        assert!(state.can_run());
+        let run = state.run().expect("a run");
+        assert_eq!((run.agent.as_str(), run.model), ("auto", None));
     }
 
     #[test]

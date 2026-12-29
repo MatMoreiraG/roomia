@@ -36,7 +36,7 @@ mod words {
         t("memory_state.view_last_note", "Last note")
     }
     pub fn rebuild_pages() -> &'static str {
-        t("memory_state.rebuild_pages", "Rebuild day and agent pages")
+        t("memory_state.rebuild_pages", "Update summaries")
     }
     pub fn rebuilding() -> &'static str {
         t("memory_state.rebuilding", "Rebuilding...")
@@ -53,7 +53,7 @@ mod words {
         .replace("{agents}", &agents.to_string())
     }
     pub fn refresh_notes() -> &'static str {
-        t("memory_state.refresh_notes", "Refresh notes with AI")
+        t("memory_state.refresh_notes", "Update notes")
     }
     pub fn refreshing() -> &'static str {
         t("memory_state.refreshing", "Refreshing...")
@@ -66,11 +66,8 @@ mod words {
         .replace("{filed}", filed)
         .replace("{failed}", failed)
     }
-    pub fn top_level() -> &'static str {
-        t("memory_state.top_level", "(top level)")
-    }
     pub fn review_notes() -> &'static str {
-        t("memory_state.review_notes", "Review pending notes")
+        t("memory_state.review_notes", "Verify notes")
     }
     pub fn reviewing() -> &'static str {
         t("memory_state.reviewing", "Reviewing...")

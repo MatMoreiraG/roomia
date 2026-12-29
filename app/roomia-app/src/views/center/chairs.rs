@@ -1,4 +1,9 @@
+use roomia_core::jobs::Status;
+
 use super::*;
+
+/// Bars of a working chair's waveform.
+const WAVE_BARS: usize = 12;
 
 impl RoomiaApp {
     pub(super) fn chairs_strip(&self, room: Option<&Path>, cx: &mut Context<Self>) -> Div {
@@ -231,11 +236,6 @@ impl RoomiaApp {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
-        let tint = chair
-            .job
-            .as_ref()
-            .map(|job| theme.tint(&job.program))
-            .unwrap_or(c.neutral);
         let (glyph, icon_color) = agent_icon::chair_icon(
             chair.job.as_ref().map(|job| job.program.as_str()),
             chair.job.as_ref().map(|job| job.state),
@@ -251,9 +251,9 @@ impl RoomiaApp {
             .flex_col()
             .rounded(px(theme.radii.chair))
             .overflow_hidden()
-            .bg(hsla(tint.alpha(theme.card.head)))
+            .bg(hsla(c.raised))
             .border(px(s.card_border_width))
-            .border_color(hsla(tint.alpha(theme.card.border * 0.9)))
+            .border_color(hsla(c.line))
             .text_size(px(s.text_label))
             .line_height(px(s.chair_line_height()))
             .whitespace_nowrap();
@@ -295,40 +295,45 @@ impl RoomiaApp {
             .estimate_minutes
             .filter(|minutes| !finished && !merging && *minutes > 0.0)
             .map(|minutes| (job.elapsed_seconds as f64 / (minutes * 60.0)).clamp(0.0, 1.0) as f32);
-        let mut detail = job
-            .model
-            .as_deref()
-            .map(display_name)
-            .or_else(|| job.progress.clone())
-            .unwrap_or_default();
-        if let Some(effort) = job.effort
-            && job.model.is_some()
-        {
-            detail.push_str(&format!(" · {}", effort.name()));
-        }
-        if let Some(role) = &job.role {
-            if !detail.is_empty() {
-                detail.push(' ');
+        // Model and effort say what is working now, so a finished job no longer shows them.
+        let model = job.model.as_deref().filter(|_| !finished).map(|model| {
+            let mut model = display_name(model);
+            if let Some(effort) = job.effort {
+                model.push_str(&format!(" · {}", effort.name()));
             }
-            detail.push_str(&format!("({role})"));
-        }
-        // The characters that fit under the agent's name on the narrowest tile.
-        let indent = 2.0 * s.pad_small + s.icon_small + s.icon_gap + 2.0 * s.card_border_width;
+            model
+        });
+        // The phase of a job waiting for review says more than the state's word.
+        let status = job
+            .phase
+            .as_deref()
+            .filter(|phase| job.state == JobState::Review && !phase.is_empty())
+            .unwrap_or_else(|| job.state_text())
+            .to_owned();
+        let status_color = if over {
+            c.warn
+        } else if job.testing() || job.state == JobState::Review {
+            c.muted
+        } else {
+            fg
+        };
+        // The characters that fit on a line of the narrowest tile.
+        let indent = 2.0 * (s.pad_small + s.card_border_width);
         let chars = chat_preview::activity_chars(s.chair_min_width, s.text_small, indent);
-        // Model, effort and role move to the hover once the job has something to show live.
-        let hover_identity = chat_preview::identity(job, job.model.as_deref().map(display_name));
-        if !finished {
-            if merging {
-                // Review, gate and blocked phases stay visible even when the agent is silent.
-                if let Some(phase) = job.phase.as_deref().filter(|phase| !phase.is_empty()) {
-                    detail = phase.to_owned();
-                }
+        // The hover also says what the agent is doing right now.
+        let mut hover_identity =
+            chat_preview::identity(job, job.model.as_deref().map(display_name));
+        if !finished && !merging {
+            let activity = self.chat_activity(room, &job.id, usize::MAX);
+            let activity = if activity.is_empty() {
+                job.progress.clone().unwrap_or_default()
             } else {
-                // Cut below, on a word, once the markup is gone.
-                let activity = self.chat_activity(room, &job.id, usize::MAX);
-                if !activity.is_empty() {
-                    detail = activity;
-                }
+                activity
+            };
+            if !activity.is_empty() {
+                let activity =
+                    without_checkout(&activity, &job.folder, workspace, self.home.as_deref());
+                hover_identity.push_str(&format!(" · {}", plain(&activity)));
             }
         }
         let focused = self.shell.selected() == Some(room);
@@ -339,16 +344,33 @@ impl RoomiaApp {
         let action = chair_x::action(job.state);
         let asking =
             focused && action == Some(JobCommand::Cancel) && self.chair_prompt.asks(&job.id);
-        if running {
-            detail = match action {
-                Some(JobCommand::Dismiss) => words::freeing_chair().into(),
-                _ => words::cancelling().into(),
-            };
-        } else if let Some(error) = command_error {
-            detail = error.lines().next().unwrap_or(error).to_owned();
-        }
-        let detail = without_checkout(&detail, &job.folder, workspace, self.home.as_deref());
-        let detail = clip_words(&plain(&detail), chars);
+        // A command on its way, or its error, takes the status line.
+        let notice = if running {
+            Some(match action {
+                Some(JobCommand::Dismiss) => words::freeing_chair().to_owned(),
+                _ => words::cancelling().to_owned(),
+            })
+        } else {
+            command_error.map(|error| {
+                let line = error.lines().next().unwrap_or(error);
+                let line = without_checkout(line, &job.folder, workspace, self.home.as_deref());
+                clip_words(&plain(&line), chars)
+            })
+        };
+        // Bars that move while the job is worked on or merged; a tick once it is done.
+        let mark = match job.state {
+            JobState::Working | JobState::Merging => {
+                Some(self.waveform(chair.number, if over { c.warn } else { fg }))
+            }
+            JobState::Finished(Status::Done) => Some(
+                div()
+                    .flex_none()
+                    .text_color(hsla(fg))
+                    .child("✓")
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
         // Hidden until the pointer is over the tile; it overlays the right edge, so nothing moves.
         let x = action.filter(|_| !asking && !running).map(|action| {
             let (id, state) = (job.id.clone(), job.state);
@@ -405,130 +427,137 @@ impl RoomiaApp {
         } else {
             job_text.clone()
         };
+        let line = || {
+            div()
+                .flex_none()
+                .h(px(s.chair_line_height()))
+                .flex()
+                .items_center()
+                .gap(px(s.small))
+                .min_w_0()
+                .overflow_hidden()
+        };
+        let name = line()
+            .gap(px(s.icon_gap))
+            .child(chair_glyph(theme, glyph, s.icon_small, icon_color))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(job.agent.clone()),
+            )
+            .when_some(
+                plan_label::plan_label(&job.agent, Some(&job.program)),
+                |el, plan| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(c.faint))
+                            .child(format!("· {plan}")),
+                    )
+                },
+            )
+            .when_some(job.role.clone(), |el, role| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(role),
+                )
+            })
+            .child(div().flex_1())
+            .children(mark);
+        let task = div().flex_none().child(
+            div()
+                .id(SharedString::from(format!(
+                    "chair-job-{}-{}",
+                    self.shell.selection, job.id
+                )))
+                .overflow_hidden()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.text))
+                .tooltip(wrapped_tip(
+                    tooltip.into(),
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                    s.chair_tooltip_width,
+                ))
+                .when(
+                    finished || !theme.motion.chair_marquee || !super::motion::moving(),
+                    |el| el.text_ellipsis().child(still_text.clone()),
+                )
+                .when(
+                    !finished && theme.motion.chair_marquee && super::motion::moving(),
+                    |el| {
+                        el.child(marquee::line(
+                            job_text.into(),
+                            theme,
+                            self.motion_frame.clone(),
+                        ))
+                    },
+                ),
+        );
+        let state = line().text_size(px(s.text_small));
+        let state = match notice {
+            Some(notice) => state
+                .text_color(hsla(if command_error.is_some() {
+                    c.bad
+                } else {
+                    c.faint
+                }))
+                .child(notice),
+            None => state
+                .child(
+                    div()
+                        .size(px(s.tint_dot))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(hsla(fg)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_color(hsla(status_color))
+                        .child(status),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_color(hsla(c.faint))
+                        .children(model),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font(self.fonts.mono.clone())
+                        .text_color(hsla(status_color))
+                        .child(if finished {
+                            duration(job.elapsed_seconds)
+                        } else {
+                            clock(job.elapsed_seconds)
+                        }),
+                ),
+        };
         base.h(px(s.busy_chair_height()))
             .relative()
             .group(chair_group)
+            .hover(|style| style.border_color(hsla(c.accent_2)))
             .child(
                 content
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(s.icon_gap))
-                            .child(chair_glyph(theme, glyph, s.icon_small, icon_color))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(job.agent.clone())
-                                    .when_some(
-                                        plan_label::plan_label(&job.agent, Some(&job.program)),
-                                        |el, plan| {
-                                            el.child(
-                                                div()
-                                                    .ml(px(s.tiny))
-                                                    .flex_none()
-                                                    .text_color(hsla(c.faint))
-                                                    .child(format!("· {plan}")),
-                                            )
-                                        },
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .gap(px(s.small))
-                                    .text_size(px(s.text_small))
-                                    .items_center()
-                                    .text_color(hsla(if over {
-                                        c.warn
-                                    } else if job.testing() || job.state == JobState::Review {
-                                        c.muted
-                                    } else {
-                                        fg
-                                    }))
-                                    .when(finished, |el| {
-                                        el.child(
-                                            div()
-                                                .size(px(s.tint_dot))
-                                                .flex_none()
-                                                .rounded_full()
-                                                .bg(hsla(fg)),
-                                        )
-                                    })
-                                    .child(job.state_text().to_owned())
-                                    .child(div().font(self.fonts.mono.clone()).child(
-                                        if finished {
-                                            duration(job.elapsed_seconds)
-                                        } else {
-                                            clock(job.elapsed_seconds)
-                                        },
-                                    )),
-                            ),
-                    )
+                    .child(name)
                     .when(asking, |el| el.child(self.chair_question(room, job, cx)))
-                    .when(!asking, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .h(px(s.chair_line_height()))
-                                .pl(px(s.icon_small + s.icon_gap))
-                                .font(self.fonts.mono.clone())
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(if command_error.is_some() {
-                                    c.bad
-                                } else {
-                                    c.faint
-                                }))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(detail),
-                        )
-                        .child(
-                            div().flex_none().pl(px(s.icon_small + s.icon_gap)).child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "chair-job-{}-{}",
-                                        self.shell.selection, job.id
-                                    )))
-                                    .overflow_hidden()
-                                    .text_size(px(s.text_small))
-                                    .text_color(hsla(c.muted))
-                                    .tooltip(wrapped_tip(
-                                        tooltip.into(),
-                                        theme.clone(),
-                                        self.fonts.ui.clone(),
-                                        s.chair_tooltip_width,
-                                    ))
-                                    .when(
-                                        finished
-                                            || !theme.motion.chair_marquee
-                                            || !super::motion::moving(),
-                                        |el| el.text_ellipsis().child(still_text.clone()),
-                                    )
-                                    .when(
-                                        !finished
-                                            && theme.motion.chair_marquee
-                                            && super::motion::moving(),
-                                        |el| {
-                                            el.child(marquee::line(
-                                                job_text.into(),
-                                                theme,
-                                                self.motion_frame.clone(),
-                                            ))
-                                        },
-                                    ),
-                            ),
-                        )
-                    }),
+                    .when(!asking, |el| el.child(task).child(state)),
             )
             .when_some(x, |el, x| el.child(x))
             .child(
@@ -565,6 +594,67 @@ impl RoomiaApp {
             ))
             .into_any_element()
     }
+
+    /// The bars beside a working chair's name. They move only where repeating animations may run
+    /// (`motion::pulsing`), and stand still elsewhere.
+    fn waveform(&self, seed: usize, color: Color) -> AnyElement {
+        let theme = &self.theme;
+        let height = theme.sizes.chair_line_height() * 0.8;
+        let period = Duration::from_millis(theme.motion.merge_pulse_ms.max(1)).as_secs_f64();
+        let frame = self.motion_frame.clone();
+        let moving = super::motion::pulsing();
+        let color = hsla(color);
+        // Each bar is 1.65 wide, 3 apart.
+        div()
+            .id(ElementId::NamedInteger("chair-wave".into(), seed as u64))
+            .flex_none()
+            .w(px(WAVE_BARS as f32 * 3.0))
+            .h(px(height))
+            .child(
+                canvas(
+                    |_, window, cx| {
+                        let start = window.use_keyed_state("start", cx, |_, _| Instant::now());
+                        *start.read(cx)
+                    },
+                    move |bounds, start, window, _| {
+                        if bounds.is_empty() || !bounds.intersects(&window.content_mask().bounds) {
+                            return;
+                        }
+                        let now = Instant::now();
+                        let elapsed = now.duration_since(start).as_secs_f64();
+                        let ease = pulsating_between(0.35, 1.0);
+                        for bar in 0..WAVE_BARS {
+                            let i = bar as f32;
+                            let seed = seed as f32;
+                            let shape = (i * 1.74 + seed).sin() * (i * 0.28 + seed).cos();
+                            let mut tall = height * (3.0 + 14.0 * shape.abs()) / 17.0;
+                            if moving {
+                                let phase = (elapsed / period + f64::from(i) * 0.11) % 1.0;
+                                tall *= ease(phase as f32);
+                            }
+                            let origin =
+                                bounds.origin + point(px(i * 3.0), px((height - tall) * 0.5));
+                            window.paint_quad(
+                                fill(
+                                    gpui::Bounds {
+                                        origin,
+                                        size: size(px(1.65), px(tall)),
+                                    },
+                                    color,
+                                )
+                                .corner_radii(px(0.8)),
+                            );
+                        }
+                        if moving && window.is_visible() {
+                            frame.painted(now + MOTION_FRAME);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
     /// "Cancel this job?" with Cancel job / Keep, in the two lines under the agent's name.
     fn chair_question(&self, room: &Path, job: &JobLine, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
@@ -590,7 +680,6 @@ impl RoomiaApp {
         let (room, id, state) = (room.to_owned(), job.id.clone(), job.state);
         div()
             .flex_none()
-            .pl(px(s.icon_small + s.icon_gap))
             .flex()
             .flex_col()
             .text_size(px(s.text_small))

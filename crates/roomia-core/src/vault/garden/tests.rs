@@ -937,6 +937,7 @@ fn plan(sizes: &[usize], spent: u64, limit: u64) -> GardenPlan {
         limit,
         agents: vec!["opencode".into()],
         order: Vec::new(),
+        refresh: 0,
     }
 }
 
@@ -1168,6 +1169,7 @@ fn take_notes_follows_the_order_and_keeps_batch_ids() {
         limit: 1_000_000,
         agents: Vec::new(),
         order,
+        refresh: 0,
     };
     let summary = garden_summary(&plan, 4);
     assert_eq!((summary.notes, summary.batches), (4, 2));

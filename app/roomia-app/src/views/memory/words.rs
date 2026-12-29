@@ -57,6 +57,63 @@ pub fn obsidian_not_installed() -> &'static str {
         "Obsidian is not installed.",
     )
 }
+pub fn update_summaries() -> &'static str {
+    t("memory.update_summaries", "Update summaries")
+}
+pub fn update_notes() -> &'static str {
+    t("memory.update_notes", "Update notes")
+}
+pub fn verify_notes() -> &'static str {
+    t("memory.verify_notes", "Verify notes")
+}
+pub fn about_summaries() -> &'static str {
+    t(
+        "memory.about_summaries",
+        "Roomia writes one page per day and one per agent from your past sessions. Nothing is sent to an AI and your notes are not changed.",
+    )
+}
+pub fn about_update_notes() -> &'static str {
+    t(
+        "memory.about_update_notes",
+        "Each note describes a part of your code. When the code changes, the note gets old. An AI reads the code and writes these notes again.",
+    )
+}
+pub fn about_verify_notes() -> &'static str {
+    t(
+        "memory.about_verify_notes",
+        "A second AI compares notes with the code. It checks a sample: every decision and about one in ten of the other notes. A good note is marked as verified. A wrong one goes back to be written again.",
+    )
+}
+pub fn day_pages() -> &'static str {
+    t("memory.day_pages", "Day pages")
+}
+pub fn agent_pages() -> &'static str {
+    t("memory.agent_pages", "Agent pages")
+}
+pub fn empty_notes() -> &'static str {
+    t("memory.empty_notes", "Empty notes")
+}
+pub fn outdated_notes() -> &'static str {
+    t("memory.outdated_notes", "Written notes to update")
+}
+pub fn never_checked() -> &'static str {
+    t("memory.never_checked", "Never checked")
+}
+pub fn changed_since_check() -> &'static str {
+    t("memory.changed_since_check", "Changed since the last check")
+}
+pub fn free() -> &'static str {
+    t("memory.free", "Free")
+}
+pub fn start_rebuild() -> &'static str {
+    t("memory.start_rebuild", "Rebuild")
+}
+pub fn start_writing() -> &'static str {
+    t("memory.start_writing", "Start writing")
+}
+pub fn start_checking() -> &'static str {
+    t("memory.start_checking", "Start checking")
+}
 pub fn computing_plan() -> &'static str {
     t(
         "memory.computing_plan",
@@ -111,21 +168,11 @@ pub fn no_vault_route_agent() -> &'static str {
         "No agent lists routes = [\"vault\"] in routing.toml",
     )
 }
-pub fn agents_route_vault(agents: &str) -> String {
-    t(
-        "memory.agents_route_vault",
-        "Agents (route vault): {agents}",
-    )
-    .replace("{agents}", agents)
-}
-pub fn run() -> &'static str {
-    t("memory.run", "Run")
-}
-pub fn notes_need_writing(count: &str) -> String {
-    t("memory.notes_need_writing", "{count} notes need writing").replace("{count}", count)
-}
 pub fn how_many_refresh() -> &'static str {
-    t("memory.how_many_refresh", "How many to refresh now:")
+    t(
+        "memory.how_many_refresh",
+        "How many (changed code first, then the oldest):",
+    )
 }
 pub fn today_budget(spent: &str, limit: &str, left: &str) -> String {
     t(
@@ -138,14 +185,6 @@ pub fn today_budget(spent: &str, limit: &str, left: &str) -> String {
 }
 pub fn all() -> &'static str {
     t("memory.all", "All")
-}
-pub fn stale_section(section: &str, count: &str) -> String {
-    t(
-        "memory.stale_section",
-        "Stale section: {section} ({count} notes maybe outdated)",
-    )
-    .replace("{section}", section)
-    .replace("{count}", count)
 }
 pub fn anchor_lost() -> &'static str {
     t(
@@ -165,18 +204,6 @@ pub fn not_tied_to_code() -> &'static str {
         "not tied to code, nothing checks it",
     )
 }
-pub fn rebuild_local() -> &'static str {
-    t(
-        "memory.rebuild_local",
-        "Rebuild day and agent pages (free, no agent)",
-    )
-}
-pub fn redo_with_agent() -> &'static str {
-    t(
-        "memory.redo_with_agent",
-        "Or redo the notes with an agent (default: a cheap one, never the leader's account):",
-    )
-}
 pub fn reviewing_progress(done: &str, count: &str) -> String {
     t(
         "memory.reviewing_progress",
@@ -184,15 +211,6 @@ pub fn reviewing_progress(done: &str, count: &str) -> String {
     )
     .replace("{done}", done)
     .replace("{count}", count)
-}
-pub fn review_counts(current: &str, never: &str, changed: &str) -> String {
-    t(
-            "memory.review_counts",
-            "Reviewed and current: {current} · never reviewed: {never} · changed since the last review: {changed}",
-        )
-        .replace("{current}", current)
-        .replace("{never}", never)
-        .replace("{changed}", changed)
 }
 pub fn nothing_to_review() -> &'static str {
     t("memory.nothing_to_review", "Nothing to review")
@@ -203,9 +221,6 @@ pub fn agent_no_quota(agent: &str) -> String {
 pub fn agent_leader_suffix() -> &'static str {
     t("memory.agent_leader_suffix", " (leader)")
 }
-pub fn agent_tokens_suffix(tokens: &str) -> String {
-    t("memory.agent_tokens_suffix", " · ~{tokens} tokens").replace("{tokens}", tokens)
-}
 pub fn model_default() -> &'static str {
     t("memory.model_default", "Default")
 }
@@ -213,10 +228,10 @@ pub fn model_cli_default() -> &'static str {
     t("memory.model_cli_default", "CLI default")
 }
 pub fn writer() -> &'static str {
-    t("memory.writer", "Writer:")
+    t("memory.writer", "Written by:")
 }
 pub fn writer_routed() -> &'static str {
-    t("memory.writer_routed", "Routed")
+    t("memory.writer_routed", "Automatic")
 }
 pub fn model_needs_writer() -> &'static str {
     t(
@@ -242,14 +257,8 @@ pub fn review_estimate_over_budget(notes: &str, calls: &str, tokens: &str) -> St
     .replace("{calls}", calls)
     .replace("{tokens}", tokens)
 }
-pub fn notes_pending(count: &str) -> String {
-    t("memory.notes_pending", "{count} notes pending").replace("{count}", count)
-}
-pub fn how_many_review() -> &'static str {
-    t("memory.how_many_review", "How many to review now:")
-}
 pub fn reviewer() -> &'static str {
-    t("memory.reviewer", "Reviewer:")
+    t("memory.reviewer", "Checked by:")
 }
 pub fn no_reviewer_agent() -> &'static str {
     t(

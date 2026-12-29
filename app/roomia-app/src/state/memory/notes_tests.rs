@@ -138,7 +138,6 @@ fn a_wiki_page_never_counts_as_a_note_to_look_at() {
     page.state = Staleness::AnchorLost;
     assert!(!is_proposed(&page) && !is_unverified(&page) && !is_faded(&page));
     assert!(newest_note(std::slice::from_ref(&page)).is_none());
-    assert_eq!(stale_section(&[page]), None);
 
     // Links between pages ask for no concept; the same links from notes do.
     let concepts = |folder: &str| {

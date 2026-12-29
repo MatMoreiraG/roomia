@@ -1,4 +1,6 @@
 use super::*;
+use crate::state::memory::PageRebuild;
+use crate::views::widgets::{modal_backdrop, modal_buttons, modal_card, modal_title};
 
 impl RoomiaApp {
     pub(super) fn vault_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -17,14 +19,14 @@ impl RoomiaApp {
                     this.toggle_dropdown(TopCard::VaultActions, true, window, cx);
                 })),
             )
-            .when(self.memory.note_refresh.card_open(), |el| {
+            .when(self.memory.note_refresh.is_running(), |el| {
                 el.child(deferred(self.note_refresh_card(cx)).with_priority(1))
             })
-            .when(self.memory.note_review.card_open(), |el| {
+            .when(self.memory.note_review.is_running(), |el| {
                 el.child(deferred(self.note_review_card(cx)).with_priority(1))
             })
             .when(open, |el| {
-                // A running refresh or review can still have its card open.
+                // A running refresh or review still shows its progress card.
                 el.child(deferred(self.vault_actions_menu(cx)).with_priority(1))
             })
     }
@@ -53,7 +55,6 @@ impl RoomiaApp {
             .px_0()
             .py(px(self.theme.sizes.tiny))
             .gap_0()
-            .child(obsidian)
             .child(
                 self.vault_action_row(
                     "memory-rebuild-pages",
@@ -63,7 +64,8 @@ impl RoomiaApp {
                 .when(!rebuild.is_running(), |el| {
                     el.on_click(cx.listener(|this, _, window, cx| {
                         this.dropdown.close();
-                        this.rebuild_or_choose(window, cx);
+                        this.open_summaries(window, cx);
+                        cx.notify();
                     }))
                 }),
             )
@@ -90,6 +92,11 @@ impl RoomiaApp {
                             cx.notify();
                         }))
                     }),
+            )
+            .child(
+                obsidian
+                    .border_t_1()
+                    .border_color(hsla(self.theme.colors.line)),
             )
     }
 
@@ -127,23 +134,145 @@ impl RoomiaApp {
         cx.notify();
     }
 
-    /// A click on the rebuild button: when some section is stale, opens the review card with the
-    /// stale section named, the free local rebuild and the agents to redo it; otherwise rebuilds
-    /// the pages at once.
-    fn rebuild_or_choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let stale = self
-            .memory
-            .snapshot()
-            .and_then(|snapshot| snapshot.as_ref().ok())
-            .and_then(|snapshot| memory::stale_section(&snapshot.notes));
-        if stale.is_none() {
-            self.close_dropdown(cx);
-            self.rebuild_memory_pages(cx);
+    /// The dialog of the open vault action over the window, closed by Cancel, Escape or a click
+    /// outside it. `None` when no dialog is open.
+    pub(in crate::views) fn vault_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = if self.memory.page_rebuild.dialog_open() {
+            self.summaries_card(cx)
+        } else if self.memory.note_refresh.card_open() && !self.memory.note_refresh.is_running() {
+            self.note_refresh_card(cx)
+        } else if self.memory.note_review.card_open() && !self.memory.note_review.is_running() {
+            self.note_review_card(cx)
+        } else {
+            return None;
+        };
+        Some(
+            modal_backdrop(&self.theme, "memory-vault-backdrop")
+                .track_focus(&self.vault_dialog_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_vault_dialog(cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_vault_dialog(cx)),
+                )
+                .occlude()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    fn close_vault_dialog(&mut self, cx: &mut Context<Self>) {
+        self.memory.page_rebuild.close();
+        self.memory.note_refresh.close();
+        self.memory.note_review.close();
+        cx.notify();
+    }
+
+    /// A vault action's dialog card: its title and what it does, in plain words.
+    pub(super) fn vault_dialog_card(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        about: &'static str,
+    ) -> gpui::Stateful<gpui::Div> {
+        modal_card(&self.theme, NOTE_REFRESH_CARD_WIDTH)
+            .id(id)
+            .max_h(gpui::relative(0.9))
+            .overflow_y_scroll()
+            .occlude()
+            // A click inside the card must not reach the backdrop.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(modal_title(&self.theme, title))
+            .child(div().child(about))
+    }
+
+    /// One real count of a dialog: what it counts, and how many.
+    pub(super) fn vault_count(&self, name: &'static str, count: usize) -> gpui::Div {
+        div()
+            .flex()
+            .justify_between()
+            .gap(px(self.theme.sizes.pad_small))
+            .child(div().text_color(hsla(self.theme.colors.text)).child(name))
+            .child(thousands(count as u64))
+    }
+
+    pub(super) fn vault_cost(&self, cost: String) -> gpui::Div {
+        div()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(hsla(self.theme.colors.text))
+            .child(cost)
+    }
+
+    /// Cancel, then the start button when the action has something to start.
+    pub(super) fn vault_buttons(
+        &self,
+        start: Option<gpui::Stateful<gpui::Div>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        modal_buttons(&self.theme)
+            .child(
+                button(&self.theme, "memory-vault-cancel", words::cancel(), false)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_vault_dialog(cx))),
+            )
+            .children(start)
+    }
+
+    fn summaries_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let card = self.vault_dialog_card(
+            "memory-summaries-dialog",
+            words::update_summaries(),
+            words::about_summaries(),
+        );
+        let PageRebuild::Planned { days, agents } = self.memory.page_rebuild else {
+            return card
+                .child(words::computing_plan())
+                .child(self.vault_buttons(None, cx))
+                .into_any_element();
+        };
+        let start = button(
+            &self.theme,
+            "memory-summaries-run",
+            words::start_rebuild(),
+            true,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.rebuild_memory_pages(cx)));
+        card.child(self.vault_count(words::day_pages(), days))
+            .child(self.vault_count(words::agent_pages(), agents))
+            .child(self.vault_cost(words::free().to_owned()))
+            .child(self.vault_buttons(Some(start), cx))
+            .into_any_element()
+    }
+
+    /// A click on "Update summaries": opens the dialog and counts the pages on a background
+    /// thread. Nothing is written.
+    fn open_summaries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        if !self.memory.page_rebuild.open() {
             return;
         }
-        self.open_note_review(window, cx);
-        self.memory.rebuild_choice = self.memory.note_review.card_open();
-        cx.notify();
+        self.vault_dialog_focus.focus(window, cx);
+        cx.spawn(async move |this, cx| {
+            let count_room = room.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::state::memory_read::summary_counts(&count_room) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.shell.selected() == Some(room.as_path())
+                    && matches!(app.memory.page_rebuild, PageRebuild::Planning)
+                {
+                    app.memory.page_rebuild.planned(result);
+                    app.memory.record_vault_result(VaultResultKind::Rebuild);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// `Vault::rebuild` on a background thread, then reads the notes again.
