@@ -14,7 +14,7 @@ use gpui::{
     AnyElement, Context, IntoElement, ParentElement, ScrollHandle, StatefulInteractiveElement,
     Styled, Task, Window, div, prelude::FluentBuilder, px,
 };
-use roomia_core::settings::LeaderViewMode;
+use roomia_core::{chat::transcript::Unsupported, settings::LeaderViewMode};
 
 use super::{
     RoomiaApp, Tab, hsla,
@@ -45,8 +45,6 @@ struct Follow {
     generation: u64,
     /// The start of a long transcript was not read.
     truncated: bool,
-    /// The last read failed.
-    failed: bool,
 }
 
 /// The chat views of the leader panes.
@@ -58,6 +56,10 @@ pub(super) struct LeaderChats {
     chosen: HashMap<PathBuf, LeaderViewMode>,
     /// The transcript each pane's session last reported.
     transcripts: HashMap<PathBuf, PathBuf>,
+    /// The panes that went back to their terminal, by room: the transcript that could not be
+    /// shown and why. It holds until the session reports another one or the user asks again,
+    /// so the view does not flip back and forth.
+    fallbacks: HashMap<PathBuf, (PathBuf, Unsupported)>,
     /// Window width at the last render, for the bubble widths.
     window_width: f32,
     next_generation: u64,
@@ -71,6 +73,7 @@ impl LeaderChats {
     pub(super) fn forget(&mut self, room: &Path) {
         self.panes.remove(room);
         self.transcripts.remove(room);
+        self.fallbacks.remove(room);
     }
 
     pub(super) fn set_hide_content(&mut self, hide: bool) {
@@ -94,6 +97,35 @@ impl LeaderChats {
 impl RoomiaApp {
     /// Whether the pane of `room` shows the chat view instead of its terminal.
     pub(super) fn shows_leader_chat(&self, room: &Path) -> bool {
+        self.wants_leader_chat(room) && self.leader_chat_fallback(room).is_none()
+    }
+
+    /// Why the pane of `room` cannot show the chat of its current transcript.
+    fn leader_chat_fallback(&self, room: &Path) -> Option<Unsupported> {
+        let (path, reason) = self.leader_chats.fallbacks.get(room)?;
+        (self.leader_chats.transcripts.get(room) == Some(path)).then_some(*reason)
+    }
+
+    /// The line over a terminal that stands in for the chat.
+    pub(super) fn leader_chat_fallback_line(&self, room: &Path) -> Option<AnyElement> {
+        let reason = self
+            .leader_chat_fallback(room)
+            .filter(|_| self.wants_leader_chat(room))?;
+        let s = &self.theme.sizes;
+        Some(
+            div()
+                .flex_none()
+                .px(px(s.pad))
+                .py(px(s.tiny))
+                .text_size(px(s.text_small))
+                .text_color(hsla(self.theme.colors.warn))
+                .child(words::fallback(reason))
+                .into_any_element(),
+        )
+    }
+
+    /// Whether the pane of `room` is set to the chat view.
+    fn wants_leader_chat(&self, room: &Path) -> bool {
         let Some(pane) = self.leaders.get(room) else {
             return false;
         };
@@ -156,7 +188,6 @@ impl RoomiaApp {
                 tail: path.map(|path| Arc::new(Mutex::new(TranscriptTail::new(path)))),
                 generation: self.leader_chats.next_generation,
                 truncated: false,
-                failed: false,
             };
             let selected = self.shell.selected() == Some(room.as_path());
             if self.leader_chats.panes.insert(room, follow).is_none() && selected {
@@ -226,16 +257,25 @@ impl RoomiaApp {
         else {
             return false;
         };
-        let before = (follow.truncated, follow.failed);
+        if let Some(reason) = read.fallback {
+            // A reader without a path never runs.
+            let Some(path) = follow.path.clone() else {
+                return false;
+            };
+            self.leader_chats
+                .fallbacks
+                .insert(room.to_owned(), (path, reason));
+            return true;
+        }
+        let before = follow.truncated;
         if read.outcome.reset {
             follow.truncated = false;
         }
         follow.truncated |= read.skipped;
-        follow.failed = read.failed;
         let mut changed = follow.state.apply(read.outcome);
         // An ended leader thinks no more.
         changed |= follow.state.drop_thinking(live);
-        changed || before != (follow.truncated, follow.failed)
+        changed || before != follow.truncated
     }
 
     /// The chat view of the pane of `room`, `None` while it shows the terminal.
@@ -307,8 +347,6 @@ impl RoomiaApp {
             note(words::waiting()).into_any_element()
         } else if !follow.state.is_empty() {
             chat_body(&ctx, &follow.state, &follow.scroll)
-        } else if follow.failed {
-            div().into_any_element()
         } else {
             note(words::empty()).into_any_element()
         };
@@ -322,7 +360,6 @@ impl RoomiaApp {
                 .overflow_hidden()
                 .child(bar)
                 .when(follow.truncated, |el| el.child(note(words::older_hidden())))
-                .when(follow.failed, |el| el.child(note(words::unreadable())))
                 .child(body)
                 .into_any_element(),
         )
@@ -399,6 +436,10 @@ impl RoomiaApp {
             LeaderViewMode::Chat
         };
         self.leader_chats.chosen.insert(room.to_owned(), next);
+        // Asking for the chat again reads the transcript anew.
+        if next == LeaderViewMode::Chat {
+            self.leader_chats.fallbacks.remove(room);
+        }
         if self.shell.selected() == Some(room) {
             self.focus_leader_pane(window, cx);
         }
@@ -407,7 +448,54 @@ impl RoomiaApp {
 }
 
 mod words {
+    use roomia_core::chat::transcript::Unsupported;
     use roomia_i18n::t;
+
+    pub fn fallback(reason: Unsupported) -> String {
+        let reason = match reason {
+            Unsupported::Unreadable => t(
+                "leader_chat.unreadable",
+                "The conversation transcript cannot be read",
+            ),
+            Unsupported::Malformed => t(
+                "leader_chat.fallback.malformed",
+                "A transcript record is damaged",
+            ),
+            Unsupported::TooLarge => t(
+                "leader_chat.fallback.too_large",
+                "A transcript record is too large to read",
+            ),
+            Unsupported::TooLong => t(
+                "leader_chat.fallback.too_long",
+                "A message is too long to show in full",
+            ),
+            Unsupported::UnknownRecord => t(
+                "leader_chat.fallback.unknown_record",
+                "The transcript has a record the chat does not know",
+            ),
+            Unsupported::UnknownContent => t(
+                "leader_chat.fallback.unknown_content",
+                "A message has content the chat does not know",
+            ),
+            Unsupported::Mismatch => t(
+                "leader_chat.fallback.mismatch",
+                "A message would not match the original",
+            ),
+            Unsupported::Interactive => t(
+                "leader_chat.fallback.interactive",
+                "Claude Code asked something only the terminal shows",
+            ),
+            Unsupported::ShellCommand => t(
+                "leader_chat.fallback.shell_command",
+                "A ! command was run, which the chat does not show",
+            ),
+            Unsupported::Attachment => t(
+                "leader_chat.fallback.attachment",
+                "A message has an attachment the chat cannot show",
+            ),
+        };
+        t("leader_chat.fallback", "Showing the terminal. {reason}.").replace("{reason}", reason)
+    }
 
     pub fn read_only() -> &'static str {
         t(
@@ -423,12 +511,6 @@ mod words {
     }
     pub fn empty() -> &'static str {
         t("leader_chat.empty", "No messages yet")
-    }
-    pub fn unreadable() -> &'static str {
-        t(
-            "leader_chat.unreadable",
-            "The conversation transcript cannot be read",
-        )
     }
     pub fn older_hidden() -> &'static str {
         t("leader_chat.older_hidden", "Older messages are not shown")
