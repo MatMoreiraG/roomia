@@ -149,7 +149,8 @@ fn upgrades_keep_the_origin_and_other_sources_request_adoption() -> Result<()> {
 }
 
 #[test]
-fn url_install_refuses_non_https_ip_literals_and_local_hosts() {
+fn url_install_accepts_only_https_public_domains() {
+    validate_url(&Url::parse("https://example.com/p.tar.gz").unwrap()).unwrap();
     let error = validate_url(&Url::parse("http://example.com/p.tar.gz").unwrap()).unwrap_err();
     assert!(error.to_string().contains("HTTPS"), "{error}");
     for url in [
@@ -164,11 +165,6 @@ fn url_install_refuses_non_https_ip_literals_and_local_hosts() {
             "{url}: {error}"
         );
     }
-}
-
-#[test]
-fn url_install_accepts_a_public_domain() {
-    validate_url(&Url::parse("https://example.com/p.tar.gz").unwrap()).unwrap();
 }
 
 #[test]

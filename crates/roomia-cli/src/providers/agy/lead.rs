@@ -196,39 +196,36 @@ mod tests {
     }
 
     #[test]
-    fn detects_new_conversations() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let before = snapshot_conversations(dir.path());
-        fs::write(dir.path().join("new.db"), b"")?;
-        assert_eq!(
-            detect_session_id(dir.path(), &before).as_deref(),
-            Some("new")
-        );
-        Ok(())
-    }
+    fn detects_only_new_or_modified_conversations() -> Result<()> {
+        for (existing, written, expected) in [
+            (None, Some("new.db"), Some("new")),
+            (
+                Some("existing.db"),
+                Some("existing.db-wal"),
+                Some("existing"),
+            ),
+            (Some("existing.db"), None, None),
+        ] {
+            let dir = tempfile::tempdir()?;
+            if let Some(file) = existing {
+                fs::write(dir.path().join(file), b"")?;
+            }
+            let before = snapshot_conversations(dir.path());
+            if let Some(file) = written {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                fs::write(dir.path().join(file), b"")?;
+            }
+            assert_eq!(
+                detect_session_id(dir.path(), &before).as_deref(),
+                expected,
+                "{existing:?} then {written:?}"
+            );
+        }
 
-    #[test]
-    fn detects_a_modified_conversation_without_new_files() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let db = dir.path().join("existing.db");
-        fs::write(&db, b"")?;
-        let before = snapshot_conversations(dir.path());
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        fs::write(dir.path().join("existing.db-wal"), b"")?;
-        assert_eq!(
-            detect_session_id(dir.path(), &before).as_deref(),
-            Some("existing")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn unchanged_or_missing_store_has_no_detected_conversation() -> Result<()> {
+        // A missing store, compared with a snapshot that had a conversation.
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("existing.db"), b"")?;
         let before = snapshot_conversations(dir.path());
-        assert_eq!(detect_session_id(dir.path(), &before), None);
-
         let missing = dir.path().join("missing");
         assert_eq!(snapshot_conversations(&missing), BTreeMap::new());
         assert_eq!(detect_session_id(&missing, &before), None);

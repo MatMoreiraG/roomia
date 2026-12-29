@@ -1957,51 +1957,37 @@ mod tests {
     }
 
     #[test]
-    fn home_is_the_fallback() {
-        let dirs = dirs::resolve_unix(&env(&[("HOME", "/home/u")]));
-        assert_eq!(
-            dirs.config_root.as_deref(),
-            Some(Path::new("/home/u/.config/roomia"))
-        );
-        assert_eq!(
-            dirs.state_root.as_deref(),
-            Some(Path::new("/home/u/.local/state/roomia"))
-        );
-        assert_eq!(
-            dirs.cache_root.as_deref(),
-            Some(Path::new("/home/u/.cache/roomia"))
-        );
-    }
-
-    #[test]
-    fn empty_config_and_relative_state_and_cache_are_ignored() {
-        let dirs = dirs::resolve_unix(&env(&[
-            ("HOME", "/home/u"),
-            ("XDG_CONFIG_HOME", ""),
-            ("XDG_STATE_HOME", "relative"),
-            ("XDG_CACHE_HOME", "relative"),
-        ]));
-        assert_eq!(
-            dirs.config_root.as_deref(),
-            Some(Path::new("/home/u/.config/roomia"))
-        );
-        assert_eq!(
-            dirs.state_root.as_deref(),
-            Some(Path::new("/home/u/.local/state/roomia"))
-        );
-        assert_eq!(
-            dirs.cache_root.as_deref(),
-            Some(Path::new("/home/u/.cache/roomia"))
-        );
-    }
-
-    #[test]
-    fn nothing_resolves_without_home_or_xdg() {
-        let dirs = dirs::resolve_unix(&env(&[]));
-        assert_eq!(dirs.home, None);
-        assert_eq!(dirs.config_root, None);
-        assert_eq!(dirs.state_root, None);
-        assert_eq!(dirs.cache_root, None);
+    fn home_is_the_fallback_and_nothing_resolves_without_it() {
+        let under_home = [
+            Some("/home/u"),
+            Some("/home/u/.config/roomia"),
+            Some("/home/u/.local/state/roomia"),
+            Some("/home/u/.cache/roomia"),
+        ];
+        let cases: [(&[(&str, &str)], [Option<&str>; 4]); 3] = [
+            (&[("HOME", "/home/u")], under_home),
+            // An empty config home and relative state and cache homes are ignored.
+            (
+                &[
+                    ("HOME", "/home/u"),
+                    ("XDG_CONFIG_HOME", ""),
+                    ("XDG_STATE_HOME", "relative"),
+                    ("XDG_CACHE_HOME", "relative"),
+                ],
+                under_home,
+            ),
+            (&[], [None; 4]),
+        ];
+        for (vars, expected) in cases {
+            let dirs = dirs::resolve_unix(&env(vars));
+            let resolved = [
+                dirs.home.as_deref(),
+                dirs.config_root.as_deref(),
+                dirs.state_root.as_deref(),
+                dirs.cache_root.as_deref(),
+            ];
+            assert_eq!(resolved, expected.map(|p| p.map(Path::new)), "{vars:?}");
+        }
     }
 
     #[test]
