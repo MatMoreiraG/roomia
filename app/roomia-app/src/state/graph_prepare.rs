@@ -433,7 +433,7 @@ impl PreparedGraph {
         let paths: Vec<&str> = notes.iter().map(|note| note.path()).collect();
         let lands = Lands::decide(&paths, &edges);
         let land_of = |index: usize| lands.land_of(index).unwrap_or(0);
-        let info = notes
+        let info: Vec<NodeInfo> = notes
             .iter()
             .enumerate()
             .map(|(index, note)| NodeInfo {
@@ -460,7 +460,7 @@ impl PreparedGraph {
         let land_groups: Vec<usize> = (0..lands.list.len()).map(|i| lands.group(i)).collect();
         let groups = (0..notes.len()).map(|i| land_groups[land_of(i)]).collect();
         let today = chrono::Utc::now().date_naive();
-        let recent = notes
+        let recent: Vec<bool> = notes
             .iter()
             .map(|note| {
                 [note.created(), note.checked()]
@@ -962,16 +962,25 @@ mod tests {
         }
     }
 
+    fn test_note(path: &str, body: &str, front: &str) -> MemoryNote {
+        use roomia_core::vault::{note::Note, stale::Staleness};
+
+        MemoryNote {
+            path: path.into(),
+            note: Note::parse(&format!("---\n{front}\n---\n{body}")),
+            state: Staleness::Fresh,
+        }
+    }
+
     #[test]
     fn graph_job_prepares_immutable_shape_and_note_buffers_with_adjacency_and_filtering() {
-        use super::super::memory::tests::note;
         use std::path::PathBuf;
 
         let notes = vec![
-            note("decisions/a.md", "[[modules/b]]", ""),
-            note("modules/b.md", "[[decisions/a]] [[sessions/s1]]", ""),
-            note("sessions/s1.md", "[[decisions/a]]", ""),
-            note("Start.md", "[[decisions/a]] [[modules/b]]", ""),
+            test_note("decisions/a.md", "[[modules/b]]", ""),
+            test_note("modules/b.md", "[[decisions/a]] [[sessions/s1]]", ""),
+            test_note("sessions/s1.md", "[[decisions/a]]", ""),
+            test_note("Start.md", "[[decisions/a]] [[modules/b]]", ""),
         ];
         let snapshot = Arc::new(Ok(Snapshot::new(
             PathBuf::new(),
@@ -1029,12 +1038,10 @@ mod tests {
 
     #[test]
     fn shape_buffer_with_shape_preserves_regions_order_and_round_trips() {
-        use super::super::memory::tests::note;
-
         let notes = vec![
-            note("decisions/one.md", "[[modules/two]]", ""),
-            note("modules/two.md", "[[concepts/three]]", ""),
-            note("concepts/three.md", "", ""),
+            test_note("decisions/one.md", "[[modules/two]]", ""),
+            test_note("modules/two.md", "[[concepts/three]]", ""),
+            test_note("concepts/three.md", "", ""),
         ];
         let prepared = PreparedGraph::build_with_shape(
             &notes,
