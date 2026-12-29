@@ -300,6 +300,9 @@ impl RoomiaApp {
                     .child(folder),
             );
         let style = &theme.card;
+        // A pane with a leader session is a plain surface, so the terminal in it does not sit
+        // in a tinted frame; the agent's hue stays on the dot and the pane border.
+        let plain = terminal.is_some();
         let close_room = selected.to_owned();
         let minimize_room = selected.to_owned();
         let head = div()
@@ -310,9 +313,11 @@ impl RoomiaApp {
             .gap(px(s.tiny))
             .pl(px(s.pad))
             .pr(px(s.pad_small))
-            .bg(hsla(tint.alpha(style.pane_head)))
-            .border_b_1()
-            .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
+            .when(!plain, |el| {
+                el.bg(hsla(tint.alpha(style.pane_head)))
+                    .border_b_1()
+                    .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
+            })
             .text_size(px(s.text_small))
             .child(head_content)
             .when_some(terminal.map(|pane| pane.program.as_str()), |el, program| {
@@ -409,7 +414,7 @@ impl RoomiaApp {
             } else {
                 tint.alpha(style.pane_border)
             }))
-            .bg(hsla(c.card_base))
+            .bg(hsla(if plain { c.base } else { c.card_base }))
             .when(super::motion::shadow(), |el| {
                 let mut shadows = Vec::with_capacity(2);
                 if super::motion::glow() {
@@ -424,28 +429,36 @@ impl RoomiaApp {
                 );
                 el.shadow(shadows)
             })
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex_none()
-                            .h(gpui::relative(style.pane_wash_middle))
-                            .bg(gpui::linear_gradient(
-                                180.,
-                                gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[0])), 0.),
-                                gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[1])), 1.),
-                            )),
-                    )
-                    .child(div().flex_1().bg(gpui::linear_gradient(
-                        180.,
-                        gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[1])), 0.),
-                        gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[2])), 1.),
-                    ))),
-            )
+            .when(!plain, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex_none()
+                                .h(gpui::relative(style.pane_wash_middle))
+                                .bg(gpui::linear_gradient(
+                                    180.,
+                                    gpui::linear_color_stop(
+                                        hsla(tint.alpha(style.pane_wash[0])),
+                                        0.,
+                                    ),
+                                    gpui::linear_color_stop(
+                                        hsla(tint.alpha(style.pane_wash[1])),
+                                        1.,
+                                    ),
+                                )),
+                        )
+                        .child(div().flex_1().bg(gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[1])), 0.),
+                            gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[2])), 1.),
+                        ))),
+                )
+            })
             .child(head.relative())
             .children(
                 self.center
