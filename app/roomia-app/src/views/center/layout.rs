@@ -403,6 +403,12 @@ impl RoomiaApp {
             cx.stop_propagation();
             return;
         }
+        // The raised chairs hide the panes, so their shortcuts wait.
+        let raised = self.raised_chair().is_some();
+        if self.dock_shortcut(event, window, cx) || raised {
+            return;
+        }
+        let key = &event.keystroke;
         let modifiers = key.modifiers;
         if !modifiers.control
             || modifiers.alt
