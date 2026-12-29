@@ -605,6 +605,17 @@ pub fn states_of(snapshot: &Snapshot) -> HashMap<String, Staleness> {
 
 /// `roomia vault rebuild` for the Memory tab's button: writes the day and agent pages again from
 /// the session notes and commits them. Runs no agent. Blocking: call it off the UI thread.
+/// The day and agent pages "Update summaries" covers. Writes nothing. Blocking: call it off the
+/// UI thread.
+pub fn summary_counts(room_path: &Path) -> Result<(usize, usize), String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Err(words::no_vault().to_owned());
+    }
+    Ok(vault.rebuild_counts())
+}
+
 pub fn rebuild_pages(room_path: &Path) -> Result<RebuildReport, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
@@ -615,9 +626,8 @@ pub fn rebuild_pages(room_path: &Path) -> Result<RebuildReport, String> {
 }
 
 /// Builds what the garden plan reads when the room has no readable inventory: `roomia vault
-/// inventory`, then `roomia vault scaffold --apply`. The scaffold regenerates parts of the notes
-/// roomia owns, written ones included, so with any of those `false` is returned and nothing runs
-/// unless `confirmed`. Calls no agent. Blocking: call it off the UI thread.
+/// inventory`, then `roomia vault scaffold --apply`. The scaffold writes notes, so without
+/// `confirmed` `false` is returned and nothing runs. Calls no agent. Blocking: call it off the UI thread.
 pub fn prepare_garden(
     binary: Result<PathBuf, String>,
     room_path: &Path,
@@ -630,14 +640,7 @@ pub fn prepare_garden(
     if !vault.exists() || inventory::load(&file).is_ok() {
         return Ok(true);
     }
-    let notes = vault
-        .all_notes(false)
-        .map_err(|error| format!("{error:#}"))?;
-    if !confirmed
-        && notes
-            .iter()
-            .any(|listed| is_written_code_note(&listed.note))
-    {
+    if !confirmed {
         return Ok(false);
     }
     let binary = binary.map_err(|error| words::no_binary(&error))?;
@@ -657,12 +660,6 @@ pub fn prepare_garden(
     Ok(true)
 }
 
-/// A note the scaffold may rewrite parts of that is past its first stub.
-fn is_written_code_note(note: &Note) -> bool {
-    roomia_core::vault::is_code_writer(note.writer())
-        && !matches!(note.status(), None | Some("stub" | "brief"))
-}
-
 fn vault_command(binary: &Path, room: &Path, args: &[&str]) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
     command
@@ -674,7 +671,7 @@ fn vault_command(binary: &Path, room: &Path, args: &[&str]) -> std::process::Com
     command
 }
 
-/// The garden plan for the Memory tab's "Refresh notes with AI" card: the batches `roomia vault
+/// The garden plan for the Memory tab's "Update notes" dialog: the batches `roomia vault
 /// garden --plan` lists, each packet measured once, today's spending and limit, and the agents
 /// routing `vault`. Calls no agent. Blocking: call it off the UI thread.
 pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
@@ -697,6 +694,11 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
         limit: vault.garden_daily_tokens(),
         agents: garden::gardeners(&settings),
         order: garden::plan_order(&batches, &ages),
+        refresh: batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter(|item| item.refresh)
+            .count(),
     })
 }
 
@@ -735,7 +737,7 @@ pub fn set_garden_writer(
     )
 }
 
-/// The plan for the Memory tab's "Review pending notes" card: the notes never reviewed or
+/// The plan for the Memory tab's "Verify notes" dialog: the notes never reviewed or
 /// changed since their last review, in the garden's order, each packet measured, today's
 /// spending and limit, and the agents the room can call (quotas read from disk). Calls no
 /// agent. Blocking: call it off the UI thread.
@@ -1213,21 +1215,6 @@ fn open_room(path: &Path) -> Result<Room, String> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
-
-    #[test]
-    fn only_written_notes_of_roomia_hold_the_scaffold_back() {
-        for (writer, status, expected) in [
-            ("roomia", "written", true),
-            ("roomia", "removed", true),
-            ("roomia", "stub", false),
-            ("roomia", "brief", false),
-            ("claude", "written", false),
-        ] {
-            let text = format!("---\nwriter: {writer}\nstatus: {status}\n---\n");
-            let note = super::Note::parse(&text);
-            assert_eq!(super::is_written_code_note(&note), expected, "{text}");
-        }
-    }
 
     #[test]
     fn garden_command_runs_the_cli_apply_path_for_count_notes() {
@@ -1944,7 +1931,7 @@ mod tests {
     fn wiki_pages_on_disk_become_lands_while_the_wiki_is_on() {
         use crate::state::{
             graph_prepare::PreparedGraph,
-            memory::{MemoryTab, is_proposed, is_unverified, stale_section},
+            memory::{MemoryTab, is_proposed, is_unverified},
             memory_index::ResolveIndex,
         };
         let temp = tempfile::tempdir().unwrap();
@@ -1979,7 +1966,6 @@ mod tests {
             assert_eq!(shown.state, Staleness::Fresh);
             assert!(!is_proposed(shown) && !is_unverified(shown));
         }
-        assert_eq!(stale_section(&on.notes), None);
         let rows = rows_of(&on);
         for index_page in ["wiki/Home.md", "wiki/All files.md"] {
             assert!(rows.iter().any(|row| row == index_page), "{index_page}");
