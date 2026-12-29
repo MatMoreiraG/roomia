@@ -1008,32 +1008,6 @@ fn fitting_count_is_capped_by_the_budget_left_and_the_notes() {
     assert_eq!(plan(&[], 0, 300_000).fitting_count(), 0);
 }
 
-#[test]
-fn take_notes_keeps_whole_batches_then_part_of_the_last() {
-    let first = Batch {
-        id: "src".into(),
-        group: "src".into(),
-        items: vec![merge_item(), concept_item("Gate")],
-    };
-    let second = Batch {
-        id: "concepts".into(),
-        group: "concepts".into(),
-        items: vec![
-            concept_item("Lane"),
-            concept_item("Seal"),
-            concept_item("Mark"),
-        ],
-    };
-    let batches = [first.clone(), second];
-    assert!(take_notes(&batches, &[], 0).is_empty());
-    assert_eq!(take_notes(&batches, &[], 2), [first]);
-    let three = take_notes(&batches, &[], 3);
-    assert_eq!(three.len(), 2);
-    assert_eq!(three[1].id, "concepts", "the part keeps its batch id");
-    assert_eq!(three[1].items, [concept_item("Lane")]);
-    assert_eq!(take_notes(&batches, &[], 9), batches);
-}
-
 fn age(note: &str, first: bool, touched: i64) -> NoteAge {
     NoteAge {
         note: note.into(),
@@ -1144,6 +1118,14 @@ fn take_notes_follows_the_order_and_keeps_batch_ids() {
         ],
     };
     let batches = [first.clone(), second.clone()];
+    // Without an order: whole batches, then part of the last.
+    assert!(take_notes(&batches, &[], 0).is_empty());
+    assert_eq!(take_notes(&batches, &[], 2), std::slice::from_ref(&first));
+    let part = take_notes(&batches, &[], 3);
+    assert_eq!(part.len(), 2);
+    assert_eq!(part[1].id, "concepts", "the part keeps its batch id");
+    assert_eq!(part[1].items, [concept_item("Lane")]);
+    assert_eq!(take_notes(&batches, &[], 9), batches);
     let note = |index: usize, batch: &Batch| batch.items[index].note.clone();
     let ages = [
         age(&note(0, &first), false, 500),
@@ -1404,6 +1386,27 @@ fn a_diff_over_the_cap_is_cut_into_chunks_that_cover_it() {
     let small = "diff --git a/x b/x\n@@ -1 +1 @@\n-a\n+b\n";
     assert_eq!(diff_chunks(small), vec![small.to_owned()]);
     assert!(diff_chunks("").is_empty());
+
+    // 2.5 * DIFF_LINES diff lines and no hunk or file boundary inside: three chunks of
+    // 300, 300 and 150 lines, in order, with no line lost or repeated.
+    let mut diff = String::from("diff --git a/src/x.rs b/src/x.rs\n");
+    for n in 0..(DIFF_LINES * 5 / 2 - 1) {
+        diff.push_str(&format!("+line {n}\n"));
+    }
+    assert_eq!(diff.lines().count(), DIFF_LINES * 5 / 2);
+    let chunks = diff_chunks(&diff);
+    assert_eq!(chunks.len(), 3, "{chunks:?}");
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk.lines().count() <= DIFF_LINES),
+        "{chunks:?}"
+    );
+    assert_eq!(chunks.join("\n"), diff.trim_end_matches('\n'));
+
+    // A diff under the cap is still one chunk, byte for byte.
+    let small = diff.lines().take(DIFF_LINES).collect::<Vec<_>>().join("\n");
+    assert_eq!(diff_chunks(&small), vec![small]);
 }
 
 /// A written file note anchored at `src/merge_queue.rs`, checked at the workspace's first
@@ -1497,30 +1500,6 @@ fn a_refresh_within_the_cap_stays_one_chunk() -> Result<()> {
 }
 
 #[test]
-fn a_diff_of_two_and_a_half_times_the_cap_is_three_ordered_chunks() {
-    // 2.5 * DIFF_LINES diff lines and no hunk or file boundary inside: three chunks of
-    // 300, 300 and 150 lines, in order, with no line lost or repeated.
-    let mut diff = String::from("diff --git a/src/x.rs b/src/x.rs\n");
-    for n in 0..(DIFF_LINES * 5 / 2 - 1) {
-        diff.push_str(&format!("+line {n}\n"));
-    }
-    assert_eq!(diff.lines().count(), DIFF_LINES * 5 / 2);
-    let chunks = diff_chunks(&diff);
-    assert_eq!(chunks.len(), 3, "{chunks:?}");
-    assert!(
-        chunks
-            .iter()
-            .all(|chunk| chunk.lines().count() <= DIFF_LINES),
-        "{chunks:?}"
-    );
-    assert_eq!(chunks.join("\n"), diff.trim_end_matches('\n'));
-
-    // A diff under the cap is still one chunk, byte for byte.
-    let small = diff.lines().take(DIFF_LINES).collect::<Vec<_>>().join("\n");
-    assert_eq!(diff_chunks(&small), vec![small]);
-}
-
-#[test]
 fn the_plan_estimate_counts_every_chunk_of_a_large_refresh() -> Result<()> {
     let fixture = refresh_fixture(700)?;
     let mut item = merge_item();
@@ -1589,13 +1568,10 @@ fn folder_batch(folder: &str, count: usize) -> Batch {
 }
 
 #[test]
-fn seven_queued_notes_of_a_folder_start_no_batch() {
+fn a_folder_starts_a_batch_only_at_the_note_threshold() {
     let batches = [folder_batch("src", AUTO_BATCH_NOTES - 1)];
     assert!(auto_batches(&batches, 2, 4, 300_000, &|_| 1).is_empty());
-}
 
-#[test]
-fn eight_queued_notes_of_a_folder_start_one_batch() {
     let batches = [folder_batch("src", AUTO_BATCH_NOTES)];
     let started = auto_batches(&batches, 2, 4, 300_000, &|_| 1);
     assert_eq!(started, batches);

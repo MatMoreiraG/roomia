@@ -1222,27 +1222,23 @@ mod gpu {
 
         #[test]
         fn variable_whose_value_differs_from_marker_is_kept() {
-            let mut vars = FakeVars::default();
-            run(Preference::Integrated, Power::Mains, &mut vars, &works);
-            vars.set("ZED_DEVICE_ID", "beef");
+            // With a marker from an earlier run, and with no marker at all.
+            for (earlier_run, preference) in [
+                (true, Preference::Discrete),
+                (false, Preference::Integrated),
+            ] {
+                let mut vars = FakeVars::default();
+                if earlier_run {
+                    run(Preference::Integrated, Power::Mains, &mut vars, &works);
+                }
+                vars.set("ZED_DEVICE_ID", "beef");
 
-            let (choice, _) = run(Preference::Discrete, Power::Mains, &mut vars, &works);
-            assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
-            assert!(choice.set.is_empty());
-            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
-            assert!(!vars.is_set(MARKER));
-        }
-
-        #[test]
-        fn variables_with_no_marker_are_kept() {
-            let mut vars = FakeVars::default();
-            vars.set("ZED_DEVICE_ID", "beef");
-
-            let (choice, _) = run(Preference::Integrated, Power::Mains, &mut vars, &works);
-            assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
-            assert!(choice.set.is_empty());
-            assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
-            assert!(!vars.is_set(MARKER));
+                let (choice, _) = run(preference, Power::Mains, &mut vars, &works);
+                assert_eq!(choice.kept, ["ZED_DEVICE_ID"]);
+                assert!(choice.set.is_empty());
+                assert_eq!(vars.get("ZED_DEVICE_ID").as_deref(), Some("beef"));
+                assert!(!vars.is_set(MARKER));
+            }
         }
 
         #[test]

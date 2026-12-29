@@ -197,55 +197,42 @@ fn a_job_with_no_change_does_not_enter_the_queue() -> Result<()> {
 }
 
 #[test]
-fn a_documentation_change_lands_without_tests_and_says_so() -> Result<()> {
-    let fx = Fixture::new()?;
-    fx.config(
-        "[merge]\nsandbox_tests = false\nskip_docs_tests = true\n\
-             [tests]\ncommand = \"exit 1\"\n",
-    )?;
+fn a_documentation_change_skips_tests_only_when_the_room_says_so() -> Result<()> {
+    // (code includes the file, [merge] lines, lands without tests)
+    for (included, merge, skipped) in [
+        (false, "skip_docs_tests = true", true),
+        // Markdown that the code includes is tested all the same.
+        (true, "retry_failed_test = false\nskip_docs_tests = true", false),
+        (false, "retry_failed_test = false", false),
+    ] {
+        let fx = Fixture::new()?;
+        if included {
+            // Assembled so that this source does not itself include the file.
+            let source = format!("const DOC: &str = {}!(\"notes.md\");\n", "include_str");
+            commit(&fx.project, "lib.rs", &source)?;
+        }
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\n{merge}\n[tests]\ncommand = \"exit 1\"\n"
+        ))?;
 
-    let outcome = fx.process("doc", fx.pending("doc", "notes.md", "# Notes\n")?);
+        let outcome = fx.process("doc", fx.pending("doc", "notes.md", "# Notes\n")?);
 
-    assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
-    assert!(outcome.tests.is_empty());
-    assert!(!outcome.gate_passed);
-    assert_eq!(outcome.tests_run, Some(0));
-    let reason = outcome.reason.as_deref().unwrap();
-    assert!(reason.contains("only documentation"), "{reason}");
-    assert_ne!(fx.head()?, fx.base);
-    Ok(())
-}
-
-#[test]
-fn markdown_that_the_code_includes_is_tested() -> Result<()> {
-    let fx = Fixture::new()?;
-    // Assembled so that this source does not itself include the file.
-    let source = format!("const DOC: &str = {}!(\"notes.md\");\n", "include_str");
-    commit(&fx.project, "lib.rs", &source)?;
-    fx.config(
-        "[merge]\nsandbox_tests = false\nretry_failed_test = false\nskip_docs_tests = true\n\
-             [tests]\ncommand = \"exit 1\"\n",
-    )?;
-
-    let outcome = fx.process("doc", fx.pending("doc", "notes.md", "# Notes\n")?);
-
-    assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
-    Ok(())
-}
-
-#[test]
-fn a_documentation_change_is_tested_unless_the_room_skips_it() -> Result<()> {
-    let fx = Fixture::new()?;
-    fx.config(
-        "[merge]\nsandbox_tests = false\nretry_failed_test = false\n\
-             [tests]\ncommand = \"exit 1\"\n",
-    )?;
-
-    let outcome = fx.process("doc", fx.pending("doc", "notes.md", "# Notes\n")?);
-
-    assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
-    assert_eq!(outcome.tests.len(), 1);
-    assert_eq!(fx.head()?, fx.base);
+        if skipped {
+            assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+            assert!(outcome.tests.is_empty());
+            assert!(!outcome.gate_passed);
+            assert_eq!(outcome.tests_run, Some(0));
+            let reason = outcome.reason.as_deref().unwrap();
+            assert!(reason.contains("only documentation"), "{reason}");
+            assert_ne!(fx.head()?, fx.base);
+        } else {
+            assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
+            if !included {
+                assert_eq!(outcome.tests.len(), 1);
+                assert_eq!(fx.head()?, fx.base);
+            }
+        }
+    }
     Ok(())
 }
 

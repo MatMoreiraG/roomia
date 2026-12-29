@@ -1018,22 +1018,13 @@ mod tests {
 
     #[test]
     fn chair_commit_names_its_job() -> Result<()> {
-        let fx = Fixture::new()?;
-        let sha = fx.commit(ROOMIA, "a", "a\n", &chair_subject("ab12c", false))?;
-        let origin = fx.origin(&sha)?;
-        assert_eq!(origin, job_origin("ab12c", JobMark::Subject));
-        assert_eq!(origin.label(), "Roomia job ab12c");
-        Ok(())
-    }
-
-    #[test]
-    fn staged_changes_commit_names_its_job() -> Result<()> {
-        let fx = Fixture::new()?;
-        let sha = fx.commit(ROOMIA, "a", "a\n", &chair_subject("ab12c", true))?;
-        assert_eq!(
-            fx.origin(&sha)?,
-            job_origin("ab12c", JobMark::StagedSubject)
-        );
+        for (staged, mark) in [(false, JobMark::Subject), (true, JobMark::StagedSubject)] {
+            let fx = Fixture::new()?;
+            let sha = fx.commit(ROOMIA, "a", "a\n", &chair_subject("ab12c", staged))?;
+            let origin = fx.origin(&sha)?;
+            assert_eq!(origin, job_origin("ab12c", mark));
+            assert_eq!(origin.label(), "Roomia job ab12c");
+        }
         Ok(())
     }
 

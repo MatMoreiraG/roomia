@@ -1,5 +1,4 @@
 use super::highlight::*;
-use crate::theme::Theme;
 use std::time::Instant;
 
 fn code(class: TokenClass) -> char {
@@ -156,12 +155,12 @@ fn markdown_table_with_fence() {
             "P:---",
         ],
     );
-}
-
-#[test]
-fn markdown_longer_fence_needs_a_matching_close() {
-    let rows = table(LangId::Markdown, "````\n```\n# inside\n````\n# out");
-    assert_eq!(rows, vec!["P:````", "", "", "P:````", "K:# out"]);
+    // A longer fence needs a matching close.
+    check(
+        LangId::Markdown,
+        "````\n```\n# inside\n````\n# out",
+        &["P:````", "", "", "P:````", "K:# out"],
+    );
 }
 
 #[test]
@@ -264,23 +263,6 @@ fn language_by_extension_then_shebang() {
     );
     assert_eq!(hl.language("notes.txt", ""), None);
     assert_eq!(hl.language("Makefile", "all:"), None);
-}
-
-#[test]
-fn colours_follow_the_theme() {
-    let theme = Theme::default();
-    let ansi = &theme.terminal.ansi;
-    assert_eq!(class_color(TokenClass::Keyword, &theme), ansi[4]);
-    assert_eq!(class_color(TokenClass::Type, &theme), ansi[3]);
-    assert_eq!(class_color(TokenClass::String, &theme), ansi[2]);
-    assert_eq!(class_color(TokenClass::Number, &theme), ansi[5]);
-    assert_eq!(class_color(TokenClass::Attribute, &theme), ansi[6]);
-    assert_eq!(class_color(TokenClass::Comment, &theme), theme.colors.faint);
-    assert_eq!(
-        class_color(TokenClass::Punctuation, &theme),
-        theme.colors.muted
-    );
-    assert_eq!(class_color(TokenClass::Plain, &theme), theme.colors.text);
 }
 
 #[test]

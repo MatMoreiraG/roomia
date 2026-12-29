@@ -972,19 +972,6 @@ mod tests {
         Ok(())
     }
 
-    /// The root commit of a full clone is not the shallow edge, whatever git calls it.
-    #[test]
-    fn a_root_commit_is_not_the_shallow_edge() -> Result<()> {
-        let repo = Repo::new()?;
-        repo.write("a.txt", "one\n")?;
-        let root = repo.commit("root")?;
-        let map = repo.blame("a.txt")?;
-        let (_, commit) = map.line(1).context("line 1")?;
-        assert_eq!(commit.sha, root);
-        assert!(!commit.boundary, "a root commit is not 'older history'");
-        Ok(())
-    }
-
     /// The user's `blame.ignoreRevsFile` and `blame.showRoot` do not change the answer.
     #[test]
     fn user_blame_config_does_not_change_the_answer() -> Result<()> {

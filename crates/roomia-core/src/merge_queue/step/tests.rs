@@ -222,49 +222,38 @@ fn excerpt_keeps_the_last_lines_and_at_most_2000_characters() {
 }
 
 #[test]
-fn empty_reply_without_work_fails() -> Result<()> {
-    let fx = Fixture::new()?;
-    fx.config("[merge]\nsandbox_tests = false\n")?;
-    // Ensure jobs directory exists (normally created when job is registered).
-    fs::create_dir_all(fx.room.path().join("jobs"))?;
-    let worktree = Worktree::create(&fx.room, "empty")?;
-    // No commits made in the worktree.
-    let head = worktree.seal("empty", &[])?;
-    let pending = PendingMerge::new(worktree, head);
-    // Write an empty reply file.
-    fs::write(fx.room.path().join("jobs/empty.md"), "")?;
-    let outcome = fx.process("empty", pending);
-    assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
-    assert_eq!(
-        outcome.reason.as_deref(),
-        Some("the agent returned an empty reply and changed nothing")
-    );
-    // Room branch should not have moved.
-    assert_eq!(fx.head()?, fx.base);
-    Ok(())
-}
-
-#[test]
-fn non_empty_reply_without_work_is_accepted() -> Result<()> {
-    let fx = Fixture::new()?;
-    fx.config("[merge]\nsandbox_tests = false\n")?;
-    // Ensure jobs directory exists (normally created when job is registered).
-    fs::create_dir_all(fx.room.path().join("jobs"))?;
-    let worktree = Worktree::create(&fx.room, "review")?;
-    // No commits made in the worktree.
-    let head = worktree.seal("review", &[])?;
-    let pending = PendingMerge::new(worktree, head);
-    // Write a non-empty reply file (simulating a review).
-    fs::write(fx.room.path().join("jobs/review.md"), "Review: looks good!")?;
-    let outcome = fx.process("review", pending);
-    // Should be accepted (the room branch already holds the job's work).
-    assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
-    assert_eq!(
-        outcome.reason.as_deref(),
-        Some("the room branch already holds the job's work")
-    );
-    // Room branch should not have moved (still at base).
-    assert_eq!(fx.head()?, fx.base);
+fn a_reply_without_work_fails_only_when_it_is_empty() -> Result<()> {
+    // (job, reply, state, reason)
+    for (id, reply, state, reason) in [
+        (
+            "empty",
+            "",
+            MergeState::Blocked,
+            "the agent returned an empty reply and changed nothing",
+        ),
+        // A review: the room branch already holds the job's work.
+        (
+            "review",
+            "Review: looks good!",
+            MergeState::Accepted,
+            "the room branch already holds the job's work",
+        ),
+    ] {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\n")?;
+        // Ensure jobs directory exists (normally created when job is registered).
+        fs::create_dir_all(fx.room.path().join("jobs"))?;
+        let worktree = Worktree::create(&fx.room, id)?;
+        // No commits made in the worktree.
+        let head = worktree.seal(id, &[])?;
+        let pending = PendingMerge::new(worktree, head);
+        fs::write(fx.room.path().join(format!("jobs/{id}.md")), reply)?;
+        let outcome = fx.process(id, pending);
+        assert_eq!(outcome.state, state, "{outcome:?}");
+        assert_eq!(outcome.reason.as_deref(), Some(reason));
+        // Room branch should not have moved (still at base).
+        assert_eq!(fx.head()?, fx.base);
+    }
     Ok(())
 }
 

@@ -409,7 +409,7 @@ fn typed_values_parse_by_kind() {
 fn the_performance_page_lists_level_and_the_custom_knobs() {
     let level = find_row(Page::Performance, "level").unwrap();
     assert_eq!(level.kind, RowKind::Choice(settings::LEVELS));
-    let keys: Vec<&str> = PERFORMANCE.iter().map(|row| row.key).collect();
+    let listed: Vec<&str> = PERFORMANCE.iter().map(|row| row.key).collect();
     for key in [
         "custom.graph.label_limit",
         "custom.graph.shadow_limit",
@@ -419,7 +419,7 @@ fn the_performance_page_lists_level_and_the_custom_knobs() {
         "custom.terminal.scrollback",
         "custom.memory.body_cache",
     ] {
-        assert!(keys.contains(&key), "{key} missing from {keys:?}");
+        assert!(listed.contains(&key), "{key} missing from {listed:?}");
     }
     assert_eq!(
         find_row(Page::Performance, "custom.live.poll_scale")
@@ -433,10 +433,7 @@ fn the_performance_page_lists_level_and_the_custom_knobs() {
             .kind,
         RowKind::Choice(&["flat", "soft", "full"])
     );
-}
-
-#[test]
-fn the_performance_page_carries_the_graphics_card_row() {
+    // The Graphics card row.
     let rows = performance_rows();
     let gpu = rows
         .iter()

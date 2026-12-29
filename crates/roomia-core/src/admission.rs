@@ -919,113 +919,87 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_memory() {
-        let snapshot = Snapshot {
-            mem_available_mb: 6172,
-            cpu_pressure_avg10: 0.0,
-            mem_pressure_avg10: 0.0,
+    fn waits_for_memory_or_pressure() {
+        let cost = |peak_mb, learned_runs| Cost {
+            peak_mb,
+            learned_runs,
         };
-        assert_eq!(
-            admit(
-                &snapshot,
+        let rust = || default_cost("rust");
+        // (available MB, CPU and memory pressure, held MB, cost, wait reason or `None` to admit)
+        for (mem_available_mb, cpu_pressure_avg10, mem_pressure_avg10, held, cost, reason) in [
+            (
+                6172,
+                0.0,
+                0.0,
                 0,
-                &Cost {
-                    peak_mb: 4500,
-                    learned_runs: 0
-                },
-                &Policy::default(),
-                1
+                cost(4500, 0),
+                Some(
+                    "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop",
+                ),
             ),
-            Decision::Wait {
-                reason: "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop"
-                    .to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn says_when_the_cost_was_learned() {
-        let snapshot = Snapshot {
-            mem_available_mb: 6172,
-            cpu_pressure_avg10: 0.0,
-            mem_pressure_avg10: 0.0,
-        };
-        let cost = Cost {
-            peak_mb: 4500,
-            learned_runs: 7,
-        };
-        assert_eq!(
-            admit(&snapshot, 0, &cost, &Policy::default(), 1),
-            Decision::Wait {
-                reason: "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop, learned from 7 runs"
-                    .to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn says_when_the_free_memory_clamps_to_zero() {
-        let snapshot = Snapshot {
-            mem_available_mb: 1000,
-            cpu_pressure_avg10: 0.0,
-            mem_pressure_avg10: 0.0,
-        };
-        let cost = Cost {
-            peak_mb: 4096,
-            learned_runs: 0,
-        };
-        assert_eq!(
-            admit(&snapshot, 4096, &cost, &Policy::default(), 1),
-            Decision::Wait {
-                reason: "waiting for memory: needs 4096 MB; 1000 MB available, 3072 MB kept for the desktop, 4096 MB held by other test runs"
-                    .to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn waits_at_pressure_limits() {
-        let mut snapshot = Snapshot {
-            mem_available_mb: 8192,
-            cpu_pressure_avg10: 40.0,
-            mem_pressure_avg10: 0.0,
-        };
-        let policy = Policy::default();
-        let cost = default_cost("rust");
-        assert_eq!(
-            admit(&snapshot, 0, &cost, &policy, 1),
-            Decision::Wait {
-                reason: "waiting for CPU pressure, 40% avg10, limit 40%".to_owned(),
-            }
-        );
-
-        snapshot.cpu_pressure_avg10 = 39.9;
-        snapshot.mem_pressure_avg10 = 10.0;
-        assert_eq!(
-            admit(&snapshot, 0, &cost, &policy, 1),
-            Decision::Wait {
-                reason: "waiting for memory pressure, 10% avg10, limit 10%".to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn counts_reserved_memory() {
-        let snapshot = Snapshot {
-            mem_available_mb: 8192,
-            cpu_pressure_avg10: 0.0,
-            mem_pressure_avg10: 0.0,
-        };
-        let policy = Policy::default();
-        let cost = default_cost("rust");
-        assert_eq!(admit(&snapshot, 1024, &cost, &policy, 1), Decision::Admit);
-        assert_eq!(
-            admit(&snapshot, 1025, &cost, &policy, 1),
-            Decision::Wait {
-                reason: "waiting for memory: needs 4096 MB; 8192 MB available, 3072 MB kept for the desktop, 1025 MB held by other test runs"
-                    .to_owned(),
-            }
-        );
+            (
+                6172,
+                0.0,
+                0.0,
+                0,
+                cost(4500, 7),
+                Some(
+                    "waiting for memory: needs 4500 MB; 6172 MB available, 3072 MB kept for the desktop, learned from 7 runs",
+                ),
+            ),
+            // Free memory clamps to zero.
+            (
+                1000,
+                0.0,
+                0.0,
+                4096,
+                cost(4096, 0),
+                Some(
+                    "waiting for memory: needs 4096 MB; 1000 MB available, 3072 MB kept for the desktop, 4096 MB held by other test runs",
+                ),
+            ),
+            (
+                8192,
+                40.0,
+                0.0,
+                0,
+                rust(),
+                Some("waiting for CPU pressure, 40% avg10, limit 40%"),
+            ),
+            (
+                8192,
+                39.9,
+                10.0,
+                0,
+                rust(),
+                Some("waiting for memory pressure, 10% avg10, limit 10%"),
+            ),
+            // Reserved memory counts, up to the last megabyte.
+            (8192, 0.0, 0.0, 1024, rust(), None),
+            (
+                8192,
+                0.0,
+                0.0,
+                1025,
+                rust(),
+                Some(
+                    "waiting for memory: needs 4096 MB; 8192 MB available, 3072 MB kept for the desktop, 1025 MB held by other test runs",
+                ),
+            ),
+        ] {
+            let snapshot = Snapshot {
+                mem_available_mb,
+                cpu_pressure_avg10,
+                mem_pressure_avg10,
+            };
+            let expected = reason.map_or(Decision::Admit, |reason: &str| Decision::Wait {
+                reason: reason.to_owned(),
+            });
+            assert_eq!(
+                admit(&snapshot, held, &cost, &Policy::default(), 1),
+                expected
+            );
+        }
     }
 
     use std::{
@@ -1539,20 +1513,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn keeps_entries_with_matching_births() {
-        let dir = tempfile::tempdir().unwrap();
-        let entry = write_own_entry(dir.path(), "4096 0 123\n");
-        assert_eq!(live_entries(dir.path(), |_| Some(123)).unwrap(), (4096, 1));
-        assert!(entry.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn removes_entries_with_different_births() {
-        let dir = tempfile::tempdir().unwrap();
-        let entry = write_own_entry(dir.path(), "4096 0 123\n");
-        assert_eq!(live_entries(dir.path(), |_| Some(124)).unwrap(), (0, 0));
-        assert!(!entry.exists());
+    fn keeps_only_entries_with_matching_births() {
+        for (birth, live, kept) in [(123, (4096, 1), true), (124, (0, 0), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let entry = write_own_entry(dir.path(), "4096 0 123\n");
+            assert_eq!(live_entries(dir.path(), |_| Some(birth)).unwrap(), live);
+            assert_eq!(entry.exists(), kept);
+        }
     }
 
     #[cfg(target_os = "linux")]

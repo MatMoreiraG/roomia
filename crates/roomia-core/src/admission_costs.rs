@@ -371,6 +371,9 @@ mod tests {
     fn a_corrupt_file_gives_defaults_and_is_set_aside_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
+        // A wrong shape counts as corrupt too.
+        fs::write(&path, "[\"k\"]\nsamples = \"many\"\n").unwrap();
+        assert_eq!(load(dir.path()), Costs::default());
         fs::write(&path, "this is [not toml").unwrap();
         assert_eq!(load(dir.path()), Costs::default());
         assert_eq!(
@@ -385,13 +388,6 @@ mod tests {
             "this is [not toml"
         );
         assert_eq!(peaks(&load(dir.path()), "k"), vec![500]);
-    }
-
-    #[test]
-    fn a_wrong_shape_counts_as_corrupt() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(FILE), "[\"k\"]\nsamples = \"many\"\n").unwrap();
-        assert_eq!(load(dir.path()), Costs::default());
     }
 
     #[test]
@@ -427,10 +423,8 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(sampler.finish(), Some(300));
-    }
 
-    #[test]
-    fn the_sampler_without_a_reading_gives_none() {
+        // Without a reading there is no peak.
         let sampler = Sampler::start_with(Duration::from_millis(1), || None);
         thread::sleep(Duration::from_millis(10));
         assert_eq!(sampler.finish(), None);
