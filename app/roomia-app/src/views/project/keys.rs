@@ -21,6 +21,38 @@ impl ProjectView {
         handle.set_offset(point(x, offset.y));
     }
 
+    /// Keys of the "Find a file" box. Up, Down and Enter go on to the tree.
+    pub(super) fn on_find_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stroke = &event.keystroke;
+        let mods = stroke.modifiers;
+        match stroke.key.as_str() {
+            "up" | "down" => return,
+            "enter" => return self.focus(window, cx),
+            _ if mods.control || mods.platform || mods.alt => return,
+            _ => {}
+        }
+        let Some(Ok(read)) = &self.read else { return };
+        if stroke.key == "escape" {
+            self.listing.clear_find(&read.index);
+            self.focus.focus(window, cx);
+        } else {
+            let typed = line_input::typed(stroke.key_char.as_deref(), mods.control, mods.platform);
+            self.listing.find_key(&stroke.key, typed, &read.index);
+        }
+        self.scroll
+            .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
+        if self.listing.file().is_none() {
+            self.select_preview(cx);
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+
     pub(super) fn on_key(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -99,7 +131,8 @@ impl ProjectView {
         let key = match (stroke.key.as_str(), alt_only, mods.modified()) {
             ("up", true, true) => Key::AltUp,
             ("left", true, true) => Key::AltLeft,
-            ("right", true, true) => Key::AltRight,
+            ("left", false, false) => Key::Left,
+            ("right", false, false) => Key::Right,
             ("up", false, false) => Key::Up,
             ("down", false, false) => Key::Down,
             ("pageup", false, false) => Key::PageUp,
@@ -127,15 +160,6 @@ impl ProjectView {
         match action {
             Action::None => return,
             Action::Redraw => {
-                let history = matches!(
-                    key,
-                    Key::AltLeft
-                        | Key::AltRight
-                        | Key::AltUp
-                        | Key::Backspace
-                        | Key::Enter
-                        | Key::Esc
-                );
                 if self.listing.file().is_some() {
                     if self.listing.cursor() != before {
                         self.file_scroll.scroll_to_item(
@@ -143,11 +167,8 @@ impl ProjectView {
                             ScrollStrategy::Nearest,
                         );
                     }
-                } else if history && !in_file {
-                    self.scroll
-                        .scroll_to_item_strict(self.listing.scroll(), ScrollStrategy::Top);
                 } else {
-                    // A moved selection, or a closed file whose listing stayed on screen.
+                    // A moved selection, or a closed file whose tree stayed on screen.
                     self.scroll
                         .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
                 }

@@ -17,10 +17,13 @@ impl ProjectView {
                 .await;
             let mut previous = None;
             loop {
-                let Ok((dir, image, limits)) = this.read_with(cx, |view, _| {
+                let Ok((dirs, image, limits)) = this.read_with(cx, |view, _| {
                     let image = view.image.file().and(view.listing.file());
                     (
-                        view.listing.dir().to_owned(),
+                        view.listing
+                            .open_dirs()
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>(),
                         image.map(|file| file.path().to_owned()),
                         view.limits,
                     )
@@ -36,13 +39,13 @@ impl ProjectView {
                                 let now = project_file::load(&root, &path, limits).ok();
                                 (path, now)
                             });
-                            let stamp = FolderStamp::read(&root, &dir, git.as_deref());
-                            let changed = previous.as_ref().is_none_or(|(old_dir, old_stamp)| {
-                                stamp.changed_since(old_stamp, old_dir == &dir)
-                            });
+                            let stamp = FolderStamp::read(&root, &dirs, git.as_deref());
+                            let changed = previous
+                                .as_ref()
+                                .is_none_or(|previous| stamp.changed_since(previous));
                             let read =
                                 changed.then(|| ProjectRead::load(&root, git.as_deref(), file_cap));
-                            ((dir, stamp), read, image)
+                            (stamp, read, image)
                         }
                     })
                     .await;
@@ -57,8 +60,8 @@ impl ProjectView {
                         if let Ok(read) = &read {
                             view.remember_scroll();
                             let scroll = view.listing.scroll();
-                            let moved = view.listing.refresh(&read.index);
-                            if moved || scroll != view.listing.scroll() {
+                            view.listing.refresh(&read.index);
+                            if scroll != view.listing.scroll() {
                                 view.scroll.scroll_to_item_strict(
                                     view.listing.scroll(),
                                     ScrollStrategy::Top,
@@ -115,20 +118,20 @@ impl ProjectView {
 // text file will use the same active tab lifecycle.
 struct FolderStamp {
     workspace: [Option<SystemTime>; 2],
-    folder: [Option<SystemTime>; 2],
+    /// The folders shown open.
+    folders: HashMap<String, [Option<SystemTime>; 2]>,
     git: [Option<SystemTime>; 4],
 }
 
 impl FolderStamp {
-    fn read(root: &Path, dir: &str, git: Option<&GitFolder>) -> Self {
+    fn read(root: &Path, dirs: &[String], git: Option<&GitFolder>) -> Self {
         let mtime = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
         let folder_times = |path: &Path| [mtime(path), mtime(&path.join(".gitignore"))];
         let workspace = folder_times(root);
-        let folder = if dir.is_empty() {
-            workspace
-        } else {
-            folder_times(&root.join(dir))
-        };
+        let folders = dirs
+            .iter()
+            .map(|dir| (dir.clone(), folder_times(&root.join(dir))))
+            .collect();
         let git = git.map_or([None; 4], |git| {
             let head = git.dir.join("HEAD");
             let head_time = mtime(&head);
@@ -145,16 +148,21 @@ impl FolderStamp {
         });
         Self {
             workspace,
-            folder,
+            folders,
             git,
         }
     }
 
-    fn changed_since(&self, previous: &Self, same_folder: bool) -> bool {
-        // Navigation starts a new baseline for the shown folder's timestamps.
+    fn changed_since(&self, previous: &Self) -> bool {
+        // Opening a folder starts a new baseline for its timestamps.
         self.workspace != previous.workspace
             || self.git != previous.git
-            || (same_folder && self.folder != previous.folder)
+            || self.folders.iter().any(|(dir, times)| {
+                previous
+                    .folders
+                    .get(dir)
+                    .is_some_and(|previous| previous != times)
+            })
     }
 }
 
@@ -330,10 +338,28 @@ impl ProjectView {
                 ..Default::default()
             };
         }
-        let dir = self.listing.dir();
-        if self.history.loading.is_some() || self.history.folders.contains_key(dir) {
+        if self.history.loading.is_some() {
             return;
         }
+        // Only the folders of the rows on screen, one walk at a time.
+        let (top, page) = {
+            let scroll = self.scroll.0.borrow();
+            let row = px(self.list_row_height());
+            let top = -scroll.base_handle.offset().y / row;
+            let page = scroll.base_handle.bounds().size.height / row;
+            (top.max(0.) as usize, page.max(0.) as usize)
+        };
+        let Some(dir) = self
+            .listing
+            .rows()
+            .iter()
+            .skip(top)
+            .take(page + 2)
+            .map(|row| parent_dir(&row.child.path))
+            .find(|dir| !self.history.folders.contains_key(*dir))
+        else {
+            return;
+        };
         let dir = dir.to_owned();
         let room = self.room_dir(root);
         let root = root.clone();
@@ -360,6 +386,11 @@ impl ProjectView {
             .ok();
         }));
     }
+}
+
+/// The folder a `/`-separated path is in; `""` at the root.
+pub(super) fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
 fn folder_history(
@@ -553,24 +584,27 @@ mod tests {
     }
 
     #[test]
-    fn listing_stamp_uses_folder_times_only_for_the_same_folder() {
+    fn listing_stamp_compares_the_folders_open_both_times() {
         let mut previous = FolderStamp {
             workspace: [None; 2],
-            folder: [None; 2],
+            folders: HashMap::new(),
             git: [None; 4],
         };
         let stamp = FolderStamp {
-            folder: [Some(SystemTime::UNIX_EPOCH), None],
-            ..previous
+            workspace: [None; 2],
+            folders: [("src".to_owned(), [Some(SystemTime::UNIX_EPOCH), None])].into(),
+            git: [None; 4],
         };
-        assert!(!stamp.changed_since(&previous, false));
-        assert!(stamp.changed_since(&previous, true));
+        assert!(!stamp.changed_since(&previous));
+        previous.folders.insert("src".to_owned(), [None; 2]);
+        assert!(stamp.changed_since(&previous));
 
+        previous.folders = stamp.folders.clone();
         previous.workspace[1] = Some(SystemTime::UNIX_EPOCH);
-        assert!(stamp.changed_since(&previous, false));
+        assert!(stamp.changed_since(&previous));
         previous.workspace = stamp.workspace;
         previous.git[0] = Some(SystemTime::UNIX_EPOCH);
-        assert!(stamp.changed_since(&previous, false));
+        assert!(stamp.changed_since(&previous));
     }
 
     #[test]

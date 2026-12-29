@@ -2060,8 +2060,12 @@ impl RoomiaApp {
             None => (ProjectSource::NoRoom, None),
         };
         let knobs = self.auto.knobs();
+        let title = room
+            .as_deref()
+            .map_or_else(String::new, |room| self.room_name(room));
         let config = project::ProjectConfig {
             room,
+            title,
             every: self.poll_every(self.settings.poll.files_ms),
             file_cap: knobs.project_file_cap,
             editor: self.settings.editor.command.clone(),
