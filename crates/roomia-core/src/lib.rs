@@ -29,6 +29,7 @@ pub mod instances;
 pub mod jobs;
 pub mod landed_outside;
 pub mod languages;
+pub mod leader_input;
 pub mod leader_mail;
 pub mod leader_switch;
 pub mod leader_usage;
