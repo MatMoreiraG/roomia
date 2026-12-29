@@ -35,6 +35,7 @@ pub mod leader_usage;
 pub mod leaders;
 pub mod lessons;
 pub mod mailbox;
+pub mod meeting;
 pub mod merge_queue;
 pub mod models;
 pub mod names;
