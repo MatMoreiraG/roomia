@@ -1172,10 +1172,10 @@ fn drain_wiki_queue(room: &Room, vault: &Vault, language: Option<&str>) -> Resul
     Ok(true)
 }
 
-/// `roomia vault explain --part NAME... [--apply --agent A]`: the wiki pages of the chosen
-/// parts, from one read-only job per planned call, going on from the run log. Without `--apply`
-/// only what is left is shown. Lines are printed as things happen; the app reads them. With
-/// `stop_on_stdin`, a line or the end of standard input stops the run once all calls in flight finish.
+/// `roomia vault explain --part NAME... [--apply --agent A]`: wiki pages for the chosen parts
+/// from one read-only job per planned call, continuing from the run log. Without `--apply`,
+/// shows only what is left. Prints lines as they happen for the app. With `stop_on_stdin`, a
+/// line or EOF stops the run once calls in flight finish.
 #[allow(clippy::too_many_arguments)]
 pub fn explain(
     room: &Room,
@@ -1672,12 +1672,12 @@ fn run_line(out: &mut String, run: &GardenRun) {
     }
 }
 
-/// `roomia vault garden [--apply] [--only PATH] [--packet N]`: without `--apply`, the batches
-/// the stubs and queue make and the day's budget (or batch N's prompt); with it, one read-only `kind = "vault"` job per batch, in
-/// parallel up to the free chairs and `garden.max_parallel`, each reply validated and filed,
-/// failed notes retried once on another agent listing `routes = ["vault"]`,
-/// until the batches or `[vault] garden_daily_tokens` run out. `agent` takes each batch first
-/// instead of the routed one, with `model` when named.
+/// `roomia vault garden [--apply] [--only PATH] [--packet N]`: without `--apply`, shows the
+/// batches from stubs and queue plus the day's budget (or batch N's prompt). With it, runs one
+/// read-only `kind = "vault"` job per batch, in parallel up to free chairs and
+/// `garden.max_parallel`, validating and filing each reply; failed notes retry once on
+/// another agent listing `routes = ["vault"]`, until batches or `[vault] garden_daily_tokens`
+/// run out. `agent` takes each batch first instead of the routed one, with `model` if named.
 #[allow(clippy::too_many_arguments)]
 pub fn garden(
     room: &Room,

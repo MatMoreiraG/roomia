@@ -1,17 +1,17 @@
 //! Preparing the Memory graph off the UI thread (T45).
 //!
-//! Reading a vault gives a [`Snapshot`]. Everything the graph derives from it (the edge list,
-//! importance, neighbours, per-note draw facts, the sim's input) is O(notes + links), and at 50k
-//! notes it took hundreds of milliseconds on the UI thread. Here that work is a pure function a
-//! background task runs ([`GraphJob::run`]); the UI thread only swaps the finished
-//! [`PreparedGraph`] in (`GraphState::apply`, a handful of pointer swaps).
+//! A vault read gives a [`Snapshot`]. Everything the graph derives from it (edges, importance,
+//! neighbours, per-note draw facts, sim input) is O(notes + links); at 50k notes this took
+//! hundreds of milliseconds on the UI thread. [`GraphJob::run`] runs it as a pure function on a
+//! background task; the UI thread only swaps the finished [`PreparedGraph`] in
+//! (`GraphState::apply`, a few pointer swaps).
 //!
-//! A burst of changes (a vault polled while an agent writes notes, a toggle clicked twice)
-//! must not start a rebuild per change: [`RebuildGate`] starts at most one every
-//! [`REBUILD_INTERVAL`] (ten a second), runs one at a time and keeps only the latest request.
+//! A burst of changes (polled writes, a double-clicked toggle) must not rebuild per change:
+//! [`RebuildGate`] starts at most one every [`REBUILD_INTERVAL`] (ten a second), runs one at a
+//! time and keeps only the latest request.
 //!
-//! The sidebar card never drives the physics. When there is no physics state to draw it asks for
-//! a [`PreviewJob`]: a bounded, seeded layout computed once per graph (`PreviewLayout`).
+//! The sidebar card never drives physics. With no physics state to draw it asks for a
+//! [`PreviewJob`]: a bounded, seeded layout computed once per graph (`PreviewLayout`).
 
 use std::{
     collections::HashMap,
@@ -270,10 +270,8 @@ impl GraphJob {
         }
     }
 
-    /// The whole preparation. Runs on a background thread.
-    ///
-    /// Edges and importance are computed once over the entire vault ("heat without node"),
-    /// so backlinks from hidden sessions/notes still contribute to importance and toggling
+    /// The whole preparation, run on a background thread. Edges and importance cover the whole
+    /// vault ("heat without node"), so hidden notes still count toward importance and toggling
     /// [`super::graph_filter::GraphFilter`] never rebuilds physics.
     pub fn run(self) -> BuiltGraph {
         let Self {
@@ -490,9 +488,8 @@ pub fn bounds_of(points: &[Vec2]) -> (Vec2, Vec2) {
     }
 }
 
-/// The dots the sidebar card draws for `positions`. A big graph is drawn as the
-/// layout's clusters about 160 to the side (`clusters` builds them for a cell level), hubs on
-/// top.
+/// The dots the sidebar card draws for `positions`. A big graph uses the layout's clusters
+/// about 160 to the side (`clusters` builds them for a cell level), hubs on top.
 pub fn card_dots(
     positions: &[Vec2],
     bounds: (Vec2, Vec2),

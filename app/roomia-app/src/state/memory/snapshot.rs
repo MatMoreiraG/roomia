@@ -7,8 +7,8 @@ pub struct MemoryNote {
     pub state: Staleness,
 }
 
-/// What the graph, the biome map and the prepare step read of a note. [`MemoryNote`] answers
-/// from its parsed note; [`GraphNote`] answers from facts copied out once, without the body.
+/// What the graph, biome map and prepare step read of a note. [`MemoryNote`] answers from its
+/// parsed note; [`GraphNote`] answers from facts copied once, without the body.
 pub trait GraphFacts {
     fn path(&self) -> &str;
     fn note_type(&self) -> Option<&str>;
@@ -168,13 +168,13 @@ pub struct Snapshot {
     pub critical: Vec<String>,
     /// Stable per-vault seed for the region map (see `memory_read::map_seed`).
     pub map_seed: u64,
-    /// A cheap fingerprint of everything above (see [`Snapshot::new`]): two reads with the same
-    /// stamp are the same read, so the poll compares one number instead of every note body.
+    /// A cheap fingerprint of everything above (see [`Snapshot::new`]): equal stamps mean the
+    /// same read, so the poll compares one number instead of every note body.
     pub stamp: u64,
-    /// The graph facts of `notes`, same order, on every snapshot the app reads (plan H13): its
-    /// `notes` are then stubs (the frontmatter, the title as the only body line when there is no
-    /// summary, no body), and the links, backlinks and the graph come from here. `None` only on
-    /// a snapshot of full notes ([`Snapshot::new`], the tests' reference).
+    /// The graph facts of `notes`, same order, on every snapshot the app reads (plan H13):
+    /// `notes` are stubs (frontmatter, title as the only body line without a summary, no body),
+    /// and links, backlinks and the graph come from here. `None` only on a snapshot of full
+    /// notes ([`Snapshot::new`], the tests' reference).
     pub facts: Option<Arc<Vec<GraphNote>>>,
     /// Link targets and backlinks, built with the snapshot off the UI thread.
     pub(super) links: Arc<Backlinks>,
@@ -182,7 +182,7 @@ pub struct Snapshot {
     /// for the note view is kept while it matches. Empty when unknown (no index).
     pub hashes: Vec<u64>,
     /// Painted from the disk index before this room's first refresh (`read_from_index`); the
-    /// refresh that follows always replaces it.
+    /// following refresh always replaces it.
     pub early: bool,
 }
 
@@ -193,8 +193,8 @@ pub struct IndexedNotes {
     pub hashes: Vec<u64>,
 }
 
-/// A note as the snapshot keeps it (plan H13): its frontmatter and staleness, no body. When it
-/// has no summary its one body line is `title`, so [`note_title`] answers as for the read note.
+/// A note as the snapshot keeps it (plan H13): frontmatter and staleness, no body. Without a
+/// summary its one body line is `title`, so [`note_title`] answers as for the read note.
 pub fn stub_note(
     path: String,
     frontmatter: Option<Frontmatter>,

@@ -1,10 +1,9 @@
-//! How much each note matters in the graph: pure functions, no GPU. The score drives the node
-//! size, draw order, cluster representative and label priority, so they cannot disagree.
+//! How much each note matters in the graph: pure functions, no GPU. The score drives node size,
+//! draw order, cluster representative and label priority, so they cannot disagree.
 //!
 //! `score = ln(1 + backlinks) + type weight + lookup_weight·ln(1 + lookups) + fresh`, where
-//! backlinks are incoming links only (a module listing files links out a lot, but is not
-//! referenced). `fresh` only helps notes with few backlinks. Notes under a critical path sit
-//! above everything else.
+//! backlinks are incoming links only (a module listing files is not referenced). `fresh` only
+//! helps notes with few backlinks; notes under a critical path rank above everything.
 
 use std::collections::HashMap;
 

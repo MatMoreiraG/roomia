@@ -1,11 +1,9 @@
 use super::*;
 
-/// Lays out one frame: culls what is off screen, picks the level of detail, and colours
-/// everything for the hover and selection. Pure, so its cost can be measured in tests.
-///
-/// Its cost follows what is on screen, not the whole graph: big graphs find the visible nodes
-/// through the position grid and their links through each node's own list, and a crowded
-/// view turns into binned points with a bounded number of links and labels.
+/// Lays out one frame: culls off-screen content, picks level of detail and colours for hover and
+/// selection. Pure, so tests can measure its cost, which follows what is on screen, not the whole
+/// graph: big graphs find visible nodes via the position grid and links via each node's list; a
+/// crowded view turns into binned points with bounded links and labels.
 #[cfg(test)]
 pub(in crate::views) fn build_scene(
     graph: &GraphState,

@@ -1,7 +1,6 @@
-//! Sign in: the screen where the user logs in to the AI provider CLIs. It opens by itself once
-//! per app start on a first run or when no account is signed in, and from the Accounts buttons
-//! later. A provider's login runs in an embedded terminal, so the user can copy its URL; the app
-//! only polls the login's exit-code state (`state::login`) and never reads the terminal's text.
+//! Sign in: logs in to the AI provider CLIs. It opens once per app start on first run or with no
+//! account signed in, and from Accounts later. A provider's login runs in an embedded terminal
+//! (to copy its URL); the app only polls its exit-code state (`state::login`), never its text.
 
 use std::path::PathBuf;
 
@@ -141,8 +140,7 @@ pub(super) struct LoginScreen {
     /// Why the last login could not start.
     error: Option<String>,
     focus: gpui::FocusHandle,
-    /// Take the keys on the next frame (opened from the Settings window, which has no handle
-    /// on this one).
+    /// Take the keys next frame (opened from Settings, which has no handle on this one).
     focus_pending: bool,
 }
 

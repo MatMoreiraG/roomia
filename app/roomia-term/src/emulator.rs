@@ -1,9 +1,9 @@
 //! Parsing PTY output into the grid and answering the program's queries.
 //!
-//! Alacritty reports what a program asked for through [`EventListener`]. [`Listener`] collects
-//! those events while the parser holds the grid lock, and [`advance`] turns them into reply bytes
-//! and notices ([`Output`]) before returning. The caller writes the replies after the lock is
-//! released, so a PTY write never runs under it.
+//! Alacritty reports program requests through [`EventListener`]. [`Listener`] collects them
+//! while the parser holds the grid lock, and [`advance`] turns them into reply bytes and
+//! notices ([`Output`]). The caller writes replies after releasing the lock, so a PTY write
+//! never runs under it.
 
 use crate::{palette::Palette, pty::GridSize, settings::TermSettings};
 use alacritty_terminal::{

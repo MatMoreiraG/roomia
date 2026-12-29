@@ -2,19 +2,18 @@
 //!
 //! Render path, per frame:
 //!
-//! 1. Size: the last painted bounds give the grid size. A change reflows the grid at once and
-//!    schedules the debounced PTY resize ([`Session::request_resize`]).
-//! 2. Snapshot: one hold of the grid lock copies out the rows whose cells, cursor or selection
-//!    changed ([`grid::snapshot`]).
-//! 3. Shape: changed rows are shaped into [`row::Row`]s after the lock is released, and replace
-//!    their slot in the row cache.
-//! 4. Paint: a canvas paints every cached row, the scrollbar and the bell flash. If its bounds
-//!    differ from the last paint, it schedules another render so step 1 sees them.
+//! 1. Size: last painted bounds give the grid size; a change reflows the grid and schedules
+//!    the debounced PTY resize ([`Session::request_resize`]).
+//! 2. Snapshot: one grid-lock hold copies rows whose cells, cursor or selection changed
+//!    ([`grid::snapshot`]).
+//! 3. Shape: changed rows become [`row::Row`]s after the lock is released, replacing their
+//!    slot in the row cache.
+//! 4. Paint: a canvas paints cached rows, the scrollbar and bell flash; changed bounds
+//!    schedule another render so step 1 sees them.
 //!
-//! The view re-renders when the reader thread signals new output ([`crate::Updates`]) and on a
-//! housekeeping tick ([`HOUSEKEEPING`]) only when something visible changed: a blink phase, the
-//! bell flash, an exit. The tick also applies debounced resizes, drag autoscroll, OSC 52 copies
-//! and title changes.
+//! The view re-renders on reader output ([`crate::Updates`]) and on a housekeeping tick
+//! ([`HOUSEKEEPING`]) only when something visible changed: blink phase, bell flash, exit.
+//! The tick also applies debounced resizes, drag autoscroll, OSC 52 copies and title changes.
 
 mod fonts;
 #[cfg(target_os = "linux")]
@@ -259,9 +258,8 @@ impl TerminalView {
         &self.config
     }
 
-    /// Change the font, cell size or colours while the program runs, for example after a theme
-    /// change. Every row is shaped again; the grid follows a new cell size on the next frame, and
-    /// query replies report the new colours from now on.
+    /// Change font, cell size or colours at runtime (for example after a theme change). Rows
+    /// reshape, the grid follows a new cell size next frame, query replies use the new colours.
     pub fn set_config(&mut self, config: TerminalConfig, cx: &mut Context<Self>) {
         self.session.set_answers(config.answers());
         self.session.set_history(config.settings.history());

@@ -1,10 +1,11 @@
 //! Extra accounts for the same service: `claude2`, `codex2`, ...
 //!
-//! An account is a name, a service and a config directory. roomia only points the child process at that
-//! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the CLI's credential files inside it.
-//! An account set up earlier with a saved token or key keeps it: core reads that file for each
-//! call (`roomia_core::accounts`), and nothing here adds, changes or deletes one. What differs
-//! per CLI lives in `providers/claude_code/account.rs` and `providers/codex/account.rs`.
+//! An account is a name, a service and a config directory. roomia only points the child at
+//! that directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the CLI's credential files
+//! inside it. An account earlier set up with a saved token or key keeps it: core reads that
+//! file per call (`roomia_core::accounts`), and nothing here adds, changes or deletes one.
+//! Per-CLI differences live in `providers/claude_code/account.rs` and
+//! `providers/codex/account.rs`.
 use anyhow::{Context, Result, bail, ensure};
 pub use roomia_core::accounts::{
     AUTH_VARS, Account, all, canonical, conventional_dir, find, preference, raw, store,

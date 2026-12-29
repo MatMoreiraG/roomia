@@ -105,9 +105,8 @@ pub(super) struct LabelKey {
     pub(super) color: (u32, u32),
 }
 
-/// Shaped label lines kept across frames. GPUI's own line cache only keeps the last frame's
-/// lines; this one keeps a label shaped while it stays on screen or comes back soon, so
-/// panning and zooming (with sizes snapped to `LABEL_SIZE_STEP`) shape almost nothing.
+/// Shaped label lines kept across frames. GPUI's cache keeps only the last frame's; this keeps
+/// labels on screen or returning soon, so pan/zoom (snapped to `LABEL_SIZE_STEP`) shapes little.
 #[derive(Default)]
 pub(super) struct LabelLines {
     frame: u64,
@@ -118,8 +117,7 @@ pub(super) struct LabelLines {
     pub(super) keep: usize,
 }
 
-/// Lines kept before old ones are dropped, until a label limit is set: four frames of the Max
-/// label limit.
+/// Lines kept before old ones drop, until a label limit is set: four frames at the Max limit.
 const LABEL_LINES_KEEP: usize = 4 * 600;
 /// Frames of labels the cache keeps, as a multiple of the label limit.
 const LABEL_CACHE_FRAMES: usize = 4;
