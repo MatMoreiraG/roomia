@@ -14,6 +14,8 @@
 //! [`Actor`] is what the caller says it is: a surface that serves agents (CLI, MCP) must pass
 //! [`Actor::Leader`] for them, never [`Actor::Person`].
 
+pub mod events;
+pub mod slots;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -183,6 +185,9 @@ pub struct Meeting {
     incomplete: bool,
     running_since: Option<DateTime<Utc>>,
     ran_seconds: u64,
+    slot: Option<String>,
+    events: Vec<events::Event>,
+    event_sequence: u64,
     turns: Vec<Turn>,
     minutes: String,
     plan: Option<ProposedPlan>,
@@ -207,6 +212,9 @@ impl Meeting {
             incomplete: false,
             running_since: None,
             ran_seconds: 0,
+            slot: None,
+            events: Vec::new(),
+            event_sequence: 0,
             turns: Vec::new(),
             minutes: String::new(),
             plan: None,
