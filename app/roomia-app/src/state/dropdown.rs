@@ -112,7 +112,7 @@ pub fn merge_rows(queue: &MergeSummary, diffs: &MergeDiffs, theme: &Theme) -> Ve
                 since: entry
                     .since
                     .filter(|_| !matches!(entry.state, QueueState::LandedOutside(..))),
-                note: Some(entry.why(queue.branch())),
+                note: Some(queue.why(entry)),
                 changes: match (diff, &entry.head) {
                     (Some(diff), _) => Some(diff.summary()),
                     (None, Some(_)) => None,

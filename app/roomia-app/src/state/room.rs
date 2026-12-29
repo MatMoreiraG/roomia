@@ -933,8 +933,9 @@ impl RoomDetails {
                 return None;
             }
             merge
-                .head()
-                .filter(|entry| entry.id == job.id)
+                .entries
+                .iter()
+                .find(|entry| entry.state.is_head() && entry.id == job.id)
                 .and_then(|entry| entry.since)
         };
         // Core's visible list keeps a finished job while it is its chair's latest assignment;
