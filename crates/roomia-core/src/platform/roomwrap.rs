@@ -63,6 +63,16 @@ mod os {
         ("LOCALAPPDATA", "AppData/Local"),
     ];
 
+    /// Variables a Windows logon sets that the base allow list leaves out, and that Windows
+    /// PowerShell may need. They name the machine, the user and system folders, never a login.
+    pub const SYSTEM_VARS: &[&str] = &[
+        "COMPUTERNAME",
+        "DriverData",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USERDOMAIN",
+    ];
+
     /// Whether Claude Code needs a temporary folder named for it: no, it uses the app
     /// container's own TEMP.
     pub const CLAUDE_TEMP: bool = false;
@@ -112,6 +122,8 @@ mod os {
     pub const HOME_VARS: &[&str] = &["HOME"];
 
     pub const HOME_DIR_VARS: &[(&str, &str)] = &[];
+
+    pub const SYSTEM_VARS: &[&str] = &[];
 
     /// Whether Claude Code needs a temporary folder named for it: yes, it makes its own under
     /// `/tmp` whatever TMPDIR says, outside the sandbox, unless CLAUDE_CODE_TMPDIR names another.
@@ -342,6 +354,11 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
     // roomwrap hands its whole environment to the command, and the wrapper would inherit all of
     // roomia's (provider keys, tokens): as with bubblewrap on Linux, only the base allow list,
     // the sandbox's own variables and what the command sets explicitly go through.
+    for key in os::SYSTEM_VARS {
+        if let Some(value) = std::env::var_os(key) {
+            wrapper.env(key, value);
+        }
+    }
     for (key, value) in &mounts.env {
         wrapper.env(key, value);
     }
@@ -394,6 +411,12 @@ fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>) -> Result<(PathBuf, Op
                 let dir = private.join(dir);
                 std::fs::create_dir_all(&dir)?;
                 mounts.env.push((key.into(), dir.into()));
+            }
+            // The same home split in drive and path, over the real one in `os::SYSTEM_VARS`.
+            #[cfg(windows)]
+            if let Some((drive, path)) = private.to_str().and_then(|home| home.split_once(':')) {
+                mounts.env.push(("HOMEDRIVE".into(), format!("{drive}:").into()));
+                mounts.env.push(("HOMEPATH".into(), path.into()));
             }
             Ok((base, Some(private)))
         }
@@ -1217,8 +1240,7 @@ mod roomwrap_tests {
     }
 
     /// `cmd.exe /c LINE`: roomwrap takes the line as one argument. Values go in through
-    /// variables, never into the line. PowerShell finds none of its own commands inside the
-    /// sandbox.
+    /// variables, never into the line.
     #[cfg(windows)]
     fn cmd_line(line: &str) -> Command {
         let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
@@ -1272,6 +1294,52 @@ mod roomwrap_tests {
             fs::read_to_string(home.join(".ssh").join("id_ed25519"))?,
             "secret-key"
         );
+        Ok(())
+    }
+
+    /// Windows PowerShell loads `Get-Content` and `Write-Output` from its own modules on first
+    /// use.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_finds_its_built_in_cmdlets() -> Result<()> {
+        if !roomwrap_or_skip() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let home = roomia_platform::fs::canonicalize(dir.path())?.join("home");
+        let checkout = home.join("repo");
+        fs::create_dir_all(&checkout)?;
+        fs::write(home.join("notes.txt"), "host notes")?;
+
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut cmd = Command::new(
+            Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        );
+        // The first two lines need no cmdlet, so they say why if the last one fails.
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "'mode=' + $ExecutionContext.SessionState.LanguageMode; \
+             'modules=' + $env:PSModulePath; \
+             Write-Output ('notes=' + (Get-Content -LiteralPath $env:NOTES))",
+        ])
+        .env("NOTES", home.join("notes.txt"))
+        .current_dir(&checkout);
+        let wrap = prepare_test_sandbox(
+            &checkout,
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: &[],
+            },
+        )?;
+
+        let output = wrap(cmd).output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("notes=host notes"), "{stdout}\n{stderr}");
         Ok(())
     }
 
