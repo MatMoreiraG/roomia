@@ -335,8 +335,9 @@ pub struct RoomiaApp {
     jobs: JobsTab,
     /// The chair tile asking "Cancel this job?" after its X was pressed.
     chair_prompt: ChairPrompt,
-    /// The chair chat while it is open. It replaces the tab content; the leader terminals and
-    /// `center.layout` stay as they are (`views::chat`).
+    /// The chair chat while it is open: in the Leader tab's chairs dock, or over the tab content
+    /// when opened elsewhere. The leader terminals and `center.layout` stay as they are
+    /// (`views::chat`).
     chat: Option<chat::ChatController>,
     /// Counts chat opens; a read result is only used for the open it started with.
     chat_generation: u64,
@@ -2275,9 +2276,12 @@ impl Render for RoomiaApp {
             .flex_col()
             .child(self.tab_bar(cx))
             .child(match self.chat_view(window, cx) {
+                Some(chat) if self.docked_chat().is_some() => {
+                    self.leader_view(Some(chat), cx).into_any_element()
+                }
                 Some(chat) => chat,
                 None => match shown {
-                    Tab::Leader => self.leader_view(cx).into_any_element(),
+                    Tab::Leader => self.leader_view(None, cx).into_any_element(),
                     Tab::Jobs => self.jobs_view(window, cx),
                     Tab::Memory => self.memory_view(cx).into_any_element(),
                     Tab::Project => self.project.clone().into_any_element(),

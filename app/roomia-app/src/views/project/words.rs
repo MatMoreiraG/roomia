@@ -57,8 +57,38 @@ pub fn copied_path_line(path: &str, line: u32) -> String {
 pub fn sub_files() -> &'static str {
     t("project.sub_files", "Files")
 }
+pub fn sub_changes() -> &'static str {
+    t("project.sub_changes", "Changes")
+}
 pub fn sub_issues() -> &'static str {
     t("project.sub_issues", "Issues")
+}
+pub fn sub_prs() -> &'static str {
+    t("project.sub_prs", "PRs")
+}
+pub fn sub_ci() -> &'static str {
+    t("project.sub_ci", "CI")
+}
+pub fn sub_commits() -> &'static str {
+    t("project.sub_commits", "Commits")
+}
+pub fn changes_empty() -> &'static str {
+    t(
+        "project.changes_empty",
+        "The list of changes is not shown here yet.",
+    )
+}
+pub fn prs_empty() -> &'static str {
+    t("project.prs_empty", "Pull requests are not shown here yet.")
+}
+pub fn ci_empty() -> &'static str {
+    t("project.ci_empty", "CI runs are not shown here yet.")
+}
+pub fn commits_empty() -> &'static str {
+    t(
+        "project.commits_empty",
+        "The commit history is not shown here yet.",
+    )
 }
 pub fn open_file() -> &'static str {
     t("project.open_file", "Open file")

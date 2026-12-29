@@ -35,11 +35,15 @@ use super::{
 };
 
 mod blame;
+mod changes;
+mod ci;
 mod claims;
+mod commits;
 mod file_view;
 mod header;
 mod keys;
 mod listing;
+mod pulls;
 mod watch;
 use blame::{BlameAttribution, BlameWork, blame_label, hunk_starts_at, relative_age};
 pub(super) use claims::render_claims_panel;
@@ -137,6 +141,11 @@ pub(super) struct ProjectView {
     pub(super) preview: ProjectPreview,
     /// The sub-tab shown, kept while the app runs.
     sub: ProjectSub,
+    /// Controller slots of the sub-tabs that have no content yet.
+    changes: changes::ProjectChanges,
+    prs: pulls::ProjectPrs,
+    ci: ci::ProjectCi,
+    commits: commits::ProjectCommits,
     pub(super) issues: ProjectIssues,
     /// The open text file's lines; `None` for the listing and for files without text.
     data: Option<FileData>,
@@ -179,6 +188,10 @@ impl ProjectView {
             code: Code::new(&theme, cx),
             preview: ProjectPreview::default(),
             sub: ProjectSub::default(),
+            changes: Default::default(),
+            prs: Default::default(),
+            ci: Default::default(),
+            commits: Default::default(),
             issues: ProjectIssues::new(cx),
             theme,
             data: None,
@@ -451,9 +464,20 @@ impl Render for ProjectView {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        if self.sub == ProjectSub::Issues {
+        let body = match self.sub {
+            ProjectSub::Files => None,
+            ProjectSub::Changes => Some(self.changes.render(self).into_any_element()),
+            ProjectSub::Issues => Some(
+                self.issues
+                    .render(&theme, &self.source, cx)
+                    .into_any_element(),
+            ),
+            ProjectSub::Prs => Some(self.prs.render(self).into_any_element()),
+            ProjectSub::Ci => Some(self.ci.render(self).into_any_element()),
+            ProjectSub::Commits => Some(self.commits.render(self).into_any_element()),
+        };
+        if let Some(body) = body {
             let header = self.header_bar().child(self.sub_switch(cx));
-            let issues = self.issues.render(&theme, &self.source, cx);
             return div()
                 .id("project")
                 .track_focus(&self.focus)
@@ -465,7 +489,7 @@ impl Render for ProjectView {
                 .flex_col()
                 .bg(hsla(theme.backdrop(c.base)))
                 .child(header)
-                .child(issues);
+                .child(body);
         }
         self.load_history(cx);
         let file = self.listing.file().cloned();
