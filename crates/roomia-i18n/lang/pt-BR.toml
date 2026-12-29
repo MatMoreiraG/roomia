@@ -342,6 +342,8 @@
 "project.unavailable" = "Não foi possível ler o workspace da sala."
 "project.reading_project" = "Lendo projeto…"
 "project.folder_empty" = "Esta pasta está vazia. O trabalho feito pelas tarefas aparece aqui depois de integrado."
+"project.find_a_file" = "Localizar arquivo"
+"project.no_files_match" = "Nenhum arquivo encontrado."
 "project.showing_up_to" = "Mostrando até {cap} caminhos."
 "project.workspace_unavailable" = "O workspace do projeto está indisponível."
 "project.could_not_run_git" = "Não foi possível executar o git: {error}"

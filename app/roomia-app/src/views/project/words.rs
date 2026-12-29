@@ -182,6 +182,12 @@ pub fn folder_empty() -> &'static str {
         "This folder is empty. Work done by jobs appears here after it lands.",
     )
 }
+pub fn find_a_file() -> &'static str {
+    t("project.find_a_file", "Find a file")
+}
+pub fn no_files_match() -> &'static str {
+    t("project.no_files_match", "No files match.")
+}
 pub fn showing_up_to(cap: usize) -> String {
     t("project.showing_up_to", "Showing up to {cap} paths.").replace("{cap}", &cap.to_string())
 }

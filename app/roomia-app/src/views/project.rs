@@ -48,8 +48,8 @@ mod watch;
 use blame::{BlameAttribution, BlameWork, blame_label, hunk_starts_at, relative_age};
 pub(super) use claims::render_claims_panel;
 use file_view::{Code, OpenImageCache, TokenWindow};
-use watch::ProjectRead;
 pub(super) use watch::git;
+use watch::{ProjectRead, parent_dir};
 mod words;
 use crate::{
     state::{
@@ -58,6 +58,7 @@ use crate::{
         line_claims::{
             self, EvidenceStatus, LineClaim, LineClaimsLoad, LineClaimsState, LineEvidence,
         },
+        line_input,
         open_external::{self, ProcessSpawner, Spawner},
         project::{Action, BlameState, Key, OpenFile, ProjectTab},
         project_file::{self, FileData, GoTo, GoToKey, ImageSlot, Limits, Loaded},
@@ -70,6 +71,8 @@ use crate::{
 /// What the Project pane takes from the app's settings and hardware level.
 pub(super) struct ProjectConfig {
     pub room: Option<PathBuf>,
+    /// The room's name, as the sidebar shows it.
+    pub title: String,
     pub every: Duration,
     pub file_cap: usize,
     /// `editor.command`, used when `project_editor` is empty.
@@ -124,11 +127,13 @@ pub(super) enum ProjectSource {
 pub(super) struct ProjectView {
     source: ProjectSource,
     room: Option<PathBuf>,
+    title: String,
     theme: Arc<Theme>,
     listing: ProjectTab,
     read: Option<Result<ProjectRead, String>>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    find_focus: FocusHandle,
     every: Duration,
     file_cap: usize,
     watch: Option<Task<()>>,
@@ -174,10 +179,12 @@ impl ProjectView {
         Self {
             source: ProjectSource::NoRoom,
             room: None,
+            title: String::new(),
             listing: ProjectTab::new(theme.layout.project_blame),
             read: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            find_focus: cx.focus_handle(),
             every: Duration::ZERO,
             file_cap: 0,
             watch: None,
@@ -224,6 +231,7 @@ impl ProjectView {
     ) {
         let ProjectConfig {
             room,
+            title,
             every,
             file_cap,
             editor,
@@ -233,6 +241,10 @@ impl ProjectView {
         let layout_changed = theme.layout.project_blame != self.theme.layout.project_blame;
         let room_changed = self.room != room;
         self.room = room;
+        if self.title != title {
+            self.title = title;
+            cx.notify();
+        }
         self.theme = theme.clone();
         self.every = every;
         self.editor = editor;
@@ -339,35 +351,17 @@ impl ProjectView {
         self.listing.set_page(page.floor() as usize);
     }
 
-    /// A folder row was clicked. Beside an open file only the listing moves and the file stays.
-    fn browse_dir(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.listing.file().is_none() {
-            return self.open_dir(dir, window, cx);
-        }
-        self.focus(window, cx);
-        if self.listing.dir() == dir {
-            return;
-        }
-        self.remember_scroll();
-        if let Some(Ok(read)) = &self.read {
-            self.listing.browse_dir(dir, &read.index);
-            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
-            cx.notify();
-        }
-    }
-
-    fn open_dir(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// A folder row was clicked: it opens or closes in place; an open file stays beside it.
+    fn toggle_dir(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.focus(window, cx);
         self.loading = None;
-        if self.listing.dir() == dir && self.listing.file().is_none() {
-            return;
-        }
         self.remember_scroll();
         if let Some(Ok(read)) = &self.read {
-            self.listing.open_dir(dir, &read.index);
-            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
-            self.drop_file();
-            self.select_preview(cx);
+            self.listing.toggle(row, &read.index);
+            if self.listing.file().is_none() {
+                self.drop_file();
+                self.select_preview(cx);
+            }
             cx.notify();
         }
     }
@@ -439,6 +433,9 @@ impl ProjectView {
     fn file_loaded(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
         self.remember_scroll();
         self.drop_file();
+        if let Some(Ok(read)) = &self.read {
+            self.listing.reveal(loaded.open.path(), &read.index);
+        }
         self.listing.show_file(loaded.open);
         self.preview = ProjectPreview::default();
         self.data = loaded.data;
@@ -459,7 +456,7 @@ impl ProjectView {
 }
 
 impl Render for ProjectView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = Instant::now();
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -507,26 +504,18 @@ impl Render for ProjectView {
         };
         let index = self.read.as_ref().and_then(|read| read.as_ref().ok());
         let header = match &self.source {
-            ProjectSource::Workspace(root) => Some(
-                self.header_bar()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(s.pad_small))
-                            .min_w_0()
-                            .child(self.sub_switch(cx))
-                            .child(self.breadcrumb(root, cx)),
-                    )
-                    .children(index.and_then(|read| read.git_label.as_ref()).map(|label| {
+            ProjectSource::Workspace(_) => {
+                Some(self.header_bar().child(self.sub_switch(cx)).children(
+                    index.and_then(|read| read.git_label.as_ref()).map(|label| {
                         div()
                             .min_w_0()
                             .truncate()
                             .text_color(hsla(c.faint))
                             .text_size(px(s.text_small))
                             .child(label.clone())
-                    })),
-            ),
+                    }),
+                ))
+            }
             _ => None,
         };
 
@@ -539,7 +528,12 @@ impl Render for ProjectView {
             (_, None) => self.message(words::reading_project()).into_any_element(),
             (_, Some(Err(error))) => self.message(error.clone()).into_any_element(),
             (_, Some(Ok(_))) if self.listing.rows().is_empty() => {
-                self.message(words::folder_empty()).into_any_element()
+                let text = if self.listing.find().text().is_empty() {
+                    words::folder_empty()
+                } else {
+                    words::no_files_match()
+                };
+                self.message(text).into_any_element()
             }
             (_, Some(Ok(_))) => uniform_list(
                 "project-rows",
@@ -580,6 +574,7 @@ impl Render for ProjectView {
                     el.flex_1().min_w_0()
                 }
             })
+            .children(index.map(|_| self.tree_head(window, cx)))
             .children(listing_notice)
             .child(list);
         // Beside the listing, split from it by a line: the file's bar and its body.

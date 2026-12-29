@@ -15,11 +15,12 @@ impl ProjectView {
         let now = Utc::now();
         let open = self.listing.file().map(OpenFile::path);
         range
-            .filter_map(|ix| self.listing.rows().get(ix).map(|child| (ix, child)))
-            .map(|(ix, child)| {
+            .filter_map(|ix| self.listing.rows().get(ix).map(|row| (ix, row)))
+            .map(|(ix, row)| {
+                let child = &row.child;
                 let last = self
                     .history
-                    .get(self.listing.dir(), &child.name)
+                    .get(parent_dir(&child.path), &child.name)
                     .filter(|_| read.index.has_history(child));
                 let changed = if child.is_dir {
                     read.index.dir_changed(&child.path)
@@ -52,18 +53,37 @@ impl ProjectView {
                     .rounded(px(theme.radii.row))
                     .text_size(px(s.project_list_text))
                     .when(highlighted, |el| el.bg(hsla(c.raised)))
-                    .child(icon(
-                        glyph,
-                        s.icon,
-                        if child.is_dir { c.accent } else { c.faint },
-                    ))
                     .child(
                         div()
-                            .when(last.is_some(), |el| el.w(relative(0.33)))
+                            .flex()
+                            .items_center()
+                            .gap(px(s.icon_gap))
                             .min_w_0()
-                            .truncate()
-                            .text_color(hsla(name))
-                            .child(child.name.clone()),
+                            .when(last.is_some(), |el| el.flex_none().w(relative(0.4)))
+                            .pl(px(row.depth as f32 * s.icon))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(s.icon))
+                                    .text_color(hsla(c.faint))
+                                    .children(child.is_dir.then_some(if row.open {
+                                        "▾"
+                                    } else {
+                                        "▸"
+                                    })),
+                            )
+                            .child(icon(
+                                glyph,
+                                s.icon,
+                                if child.is_dir { c.accent } else { c.faint },
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(hsla(name))
+                                    .child(child.name.clone()),
+                            ),
                     )
                     .when(changed, |el| {
                         el.child(div().flex_none().text_color(hsla(c.warn)).child("•"))
@@ -136,7 +156,7 @@ impl ProjectView {
                         let is_dir = child.is_dir;
                         cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
                             if is_dir {
-                                view.browse_dir(&path, window, cx);
+                                view.toggle_dir(ix, window, cx);
                             } else {
                                 view.focus(window, cx);
                                 if event.click_count() >= 2 {
@@ -159,6 +179,64 @@ impl ProjectView {
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// The room's name with the "Find a file" box beside it.
+    pub(super) fn tree_head(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let focused = self.find_focus.is_focused(window);
+        let (before, after) = self.listing.find().split();
+        let empty = before.is_empty() && after.is_empty();
+        let shown = match (focused, empty) {
+            (true, _) => format!("{before}▏{after}"),
+            (false, true) => words::find_a_file().to_owned(),
+            (false, false) => format!("{before}{after}"),
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.pad))
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::BOLD)
+                    .child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .id("project-find")
+                    .track_focus(&self.find_focus)
+                    .flex_1()
+                    .min_w(relative(0.4))
+                    .h(px(s.button + s.small))
+                    .px(px(s.pad_small))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .rounded(px(theme.radii.button))
+                    .border_1()
+                    .border_color(hsla(if focused { c.accent } else { c.line }))
+                    .cursor_text()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(if empty && !focused { c.faint } else { c.text }))
+                    .child(shown)
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|view, _, window, cx| {
+                            view.find_focus.focus(window, cx);
+                            window.prevent_default();
+                            cx.notify();
+                        }),
+                    )
+                    .on_key_down(cx.listener(Self::on_find_key)),
+            )
     }
 
     pub(super) fn message(&self, text: impl Into<SharedString>) -> Div {
