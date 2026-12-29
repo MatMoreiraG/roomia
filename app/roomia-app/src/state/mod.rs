@@ -17,6 +17,7 @@ pub mod finder;
 mod finder_bench;
 pub mod frame_stats;
 pub mod free_tokens;
+pub mod graph_camera;
 pub mod graph_density;
 pub mod graph_entry;
 pub mod graph_filter;
