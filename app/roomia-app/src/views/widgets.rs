@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 pub mod chat;
+pub mod composer;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context, Div, Font, FontFallbacks,

@@ -12,6 +12,7 @@ pub mod chat;
 pub mod chat_activity;
 pub mod chat_format;
 pub mod closing;
+pub mod composer;
 pub mod dropdown;
 pub mod editor;
 pub mod existing;
