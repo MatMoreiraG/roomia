@@ -1,4 +1,3 @@
-
 use roomia_core::leaders::{WakeClass, wake_class};
 use roomia_i18n::t;
 

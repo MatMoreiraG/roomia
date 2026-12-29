@@ -1,4 +1,3 @@
-
 use roomia_i18n::t;
 
 pub fn could_not_attribute_commits(error: &str) -> String {

@@ -1,4 +1,3 @@
-
 use roomia_i18n::t;
 
 pub fn title() -> &'static str {

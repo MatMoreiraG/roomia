@@ -158,9 +158,6 @@ pub(super) fn read_adopt_marker(path: &Path) -> Result<AdoptMarker> {
     })
 }
 
-/// The newest installed version of `id`, for a command that then writes the plugin's settings,
-/// grants or storage. An interrupted adoption is finished first: until then the old
-
 pub(super) fn recover_adoption(paths: &Paths) -> Result<bool> {
     let marker_path = paths.plugins.join(ADOPT_MARKER);
     if !marker_path.try_exists()? {

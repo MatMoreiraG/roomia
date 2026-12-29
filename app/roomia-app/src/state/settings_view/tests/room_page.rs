@@ -13,8 +13,6 @@ fn room_rows_follow_core_fields() {
     assert_eq!(Value::Whole(3).to_toml_value(), toml::Value::Integer(3));
 }
 
-/// Runs `action` on the room as `page` read it.
-
 #[test]
 fn room_advanced_groups_into_sections_and_filters() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;

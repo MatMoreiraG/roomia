@@ -1,5 +1,7 @@
 use super::*;
 
+/// The platform's text shaper (cosmic-text on Linux) and a UI font, as the paint uses them,
+/// for timing label shaping without a window. `None` when no font can be resolved.
 fn bench_text() -> Option<(std::sync::Arc<dyn gpui::PlatformTextSystem>, gpui::FontId)> {
     let text = gpui_platform::current_platform(true).text_system();
     let theme = crate::theme::Theme::default();

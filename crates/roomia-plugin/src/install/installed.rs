@@ -265,6 +265,9 @@ fn remove_inner(paths: &Paths, id: &str, shown: Option<&RemovalPlan>) -> Result<
     list_file::update(paths, id, None);
     Ok(())
 }
+
+/// The newest installed version of `id`, for a command that then writes the plugin's settings,
+/// grants or storage. An interrupted adoption is finished first: until then the old
 /// version is still in place, and anything written under its key would make every later replay
 /// refuse. A replay that fails is an error, so the caller stops before writing.
 pub fn current(paths: &Paths, id: &str) -> Result<(PathBuf, Manifest)> {

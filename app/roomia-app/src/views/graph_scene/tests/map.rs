@@ -612,9 +612,6 @@ fn a_crowded_map_bins_its_dots() {
     assert!(scene.nodes.iter().all(|node| node.ring_width == 0.0));
 }
 
-/// The platform's text shaper (cosmic-text on Linux) and a UI font, as the paint uses them,
-/// for timing label shaping without a window. `None` when no font can be resolved.
-
 #[test]
 fn large_region_renders_subregion_lands_hover_and_drills_in_on_click() {
     let theme = crate::theme::Theme::default();

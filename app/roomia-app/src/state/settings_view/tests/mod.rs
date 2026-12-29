@@ -26,6 +26,7 @@ fn mapped_row(kind: RowKind) -> Row {
     }
 }
 
+/// Runs `action` on the room as `page` read it.
 fn run(action: RoomAction, page: &RoomPage) -> anyhow::Result<()> {
     let current = page.profile.as_deref();
     action.run(&page.room, Some(page.seen.clone()), current)
