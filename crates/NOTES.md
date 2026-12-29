@@ -110,7 +110,7 @@ account setup with `claude-account-settings.json`, the finished-job channel and 
 `--claude-channel` flag), `codex` (`lead`, extra account setup), `opencode`, `copilot`, `agy` and `devin`
 (`lead`; agy also the Gemini handoff hint on quota refusals). In core it is `adapters/<program>.rs`
 for calls and `quota/<program>.rs` for quota readers. Shared files (`lead.rs`, `account.rs`,
-`mcp.rs`, `calls.rs`, `quota.rs`, `statusline.rs`) dispatch by adapter name and stay neutral.
+`mcp.rs` and `mcp/`, `calls.rs` and `calls/`, `quota.rs`, `statusline.rs`) dispatch by adapter name and stay neutral.
 
 What the code shows per program; "no" means roomia has no code for it, "not verified" means the
 code exists but was not run against the real CLI here.
@@ -220,7 +220,7 @@ Init writes a commented `routing.toml` and preserves edits. Rooms without it use
 
 Calls use the explicit model; without one the CLI uses its own, and the local adapter takes `Settings::local_model`. Legacy `model` keys in old `routing.toml` files are ignored.
 
-Model permissions live in `crates/roomia-core/src/settings.rs` as `ModelPermission` (`Blocked`, `Ask`, `Direct`), `AccountPermissions` (`models` and `efforts` maps keyed by exact id), and the top-level `Settings.model_permissions` field (stored as `{"model_permissions": {"accounts": {...}}}`, so older versions accept it as an unknown key). `Settings::model_mark` checks the file first, then `builtin_model_mark` (`Direct` for `gpt-6.3-astra` on codex, `claude-sonnet-5-5` and `claude-haiku-5-5` on claude, and `gemini-4-neon` or `gemini-4-neon-*` on agy), and falls back to `Ask`; `Settings::effort_mark` checks the file and falls back to `Ask`. In `crates/roomia-core/src/call_policy.rs`, `model_verdict` returns a `CallVerdict` (`Direct`, `Ask`, `Refuse`) by taking the stricter of the model and effort marks: any `Blocked` refuses, `Direct` needs both marks to be `Direct` (a value the call leaves out is not judged), and anything else asks. Older files' per-account defaults become direct marks when read (`settings.rs::convert_old_defaults`).
+Model permissions live in `crates/roomia-core/src/settings/types.rs` as `ModelPermission` (`Blocked`, `Ask`, `Direct`), `AccountPermissions` (`models` and `efforts` maps keyed by exact id), and the top-level `Settings.model_permissions` field (stored as `{"model_permissions": {"accounts": {...}}}`, so older versions accept it as an unknown key). `Settings::model_mark` checks the file first, then `builtin_model_mark` (`Direct` for `gpt-6.3-astra` on codex, `claude-sonnet-5-5` and `claude-haiku-5-5` on claude, and `gemini-4-neon` or `gemini-4-neon-*` on agy), and falls back to `Ask`; `Settings::effort_mark` checks the file and falls back to `Ask`. In `crates/roomia-core/src/call_policy.rs`, `model_verdict` returns a `CallVerdict` (`Direct`, `Ask`, `Refuse`) by taking the stricter of the model and effort marks: any `Blocked` refuses, `Direct` needs both marks to be `Direct` (a value the call leaves out is not judged), and anything else asks. Older files' per-account defaults become direct marks when read (`settings/check.rs::convert_old_defaults`).
 
 Set `args = ["--search"]` or `effort = "high"` under an agent in `routing.toml`. Trusted rooms
 pass extra arguments to both headless calls and `open`. The CLI `--effort` and MCP `effort` override
@@ -239,7 +239,7 @@ the settings.
 
 Routing only looks at installed, enabled adapters that take the task's tier (given explicitly, or inferred as light or heavy from the task text). An agent table without a tier list accepts all three tiers. It skips accounts at cap, usage at 90% of a 5 h window or OpenCode’s estimated free allowance, and usage at 95% of a weekly window. It reads ranges by their high end, then sorts by weight and uses quota headroom to break ties. If usage is known but the reset time isn't, it assumes seven days. Unknown quota leaves agents eligible when they have no configured cap. On a weight tie, unknown free or local usage ranks first and unknown paid usage ranks last.
 
-Kinds of work: `routes = ["review", "explain"]` under an agent lists what the user picked it for (lowercase letters, digits, `-`, `_`). `roomia route --kind review`, MCP `route` and `call_agent` with `kind`, and `Options.kind` in `calls.rs` make auto routing consider only enabled agents listing that kind, ranked as usual. With a kind, the tier is not guessed from the task text (the user's list decides), but an explicit `tier` still narrows it. Without a kind, `routes` has no effect. A kind absent from all `routes` lists gives an error suggesting an entry in `routing.toml`. If the kind is configured and every matching agent is unavailable, routing reports that no installed agent is eligible for that kind. The key is `routes`, and the call field is `kind`, because `roles` and `role` already mean permission roles (`lock_role`, the allowed list, `call_agent` `role`); those are unchanged.
+Kinds of work: `routes = ["review", "explain"]` under an agent lists what the user picked it for (lowercase letters, digits, `-`, `_`). `roomia route --kind review`, MCP `route` and `call_agent` with `kind`, and `Options.kind` in `calls/options.rs` make auto routing consider only enabled agents listing that kind, ranked as usual. With a kind, the tier is not guessed from the task text (the user's list decides), but an explicit `tier` still narrows it. Without a kind, `routes` has no effect. A kind absent from all `routes` lists gives an error suggesting an entry in `routing.toml`. If the kind is configured and every matching agent is unavailable, routing reports that no installed agent is eligible for that kind. The key is `routes`, and the call field is `kind`, because `roles` and `role` already mean permission roles (`lock_role`, the allowed list, `call_agent` `role`); those are unchanged.
 
 `roomia route` and MCP `route` report the pick. `roomia call auto` calls the first. MCP can try the next candidate for a junior call after a spawn failure, quota or power refusal, or a failure without a reply. A successful CLI exit or detected workspace changes normally stop fallback. A structured OpenCode free-limit refusal before work starts permits fallback in both CLI and MCP auto calls, even if OpenCode exits successfully. A reply survives later bookkeeping errors. Failures are written to the minutes, and an explicit `model` is passed unchanged to every attempt.
 
@@ -320,7 +320,7 @@ other method. An account set up earlier with a saved token or key (`"auth": "tok
 `accounts::saved_login_env` is the only reader: it refuses a symlink or a file others can read, and
 returns the CLI's sign-in variables (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, or
 `OPENAI_API_KEY` and `CODEX_API_KEY`). Its two callers are `account::env` in `roomia-cli` and
-`checkout_call_config` in `adapter.rs`; the value goes only into the child's environment.
+`checkout_call_config` in `adapter/follow_up.rs`; the value goes only into the child's environment.
 `login_state` reports such an account as logged in without running a status command. `roomia account
 login NAME` runs the CLI's own login and, once it succeeds, sets `auth` to `login`; the file stays
 and is not read again. A login account never reads the file. Nothing in roomia writes or deletes the
@@ -528,7 +528,7 @@ checkout.
 
 Leader review (`[merge] review`, #350 3f). `leader` (default) holds a job only when it left what it
 declared; `always` holds every job that changed something (the old `leader`); `none` holds none.
-`Jobs::review_reason` in `jobs.rs` is the one place that decides, and its line is kept on the job
+`Jobs::review_reason` in `jobs/review_policy.rs` is the one place that decides, and its line is kept on the job
 as `review_reason` (job result, `job_status`, the waiting outcome). Under `leader` a job that
 changed or left out something waits when: it has no `paths` or `access` to compare with; a changed
 path, or an untracked file the seal left out (kept deliverables aside), is not covered by `paths`,
@@ -561,7 +561,7 @@ the app's Jobs tab. An approval sets the approver's mark, and an approved record
 counts as the leader's. A landed job with no mark reads "not reviewed"; a job that did not run in its
 own checkout keeps no diff and gets no tag. A landed job's changed files and diff start at its
 recorded `source.base`, or at the newer room commit it took in since (`own_start` in
-`workspace.rs`), never just at its fork from the room branch, which would count a pending parent's
+`workspace/diff.rs`), never just at its fork from the room branch, which would count a pending parent's
 files. A send-back drops both marks. `[merge] approver = "user"`
 (default `any`) lets only the user approve; the leader can still send back and reject. The CLI is the
 user only from the user's own terminal, MCP is always the leader, and the app is the user.
@@ -672,7 +672,7 @@ folders only while the job may return to its session there (queued, running, mer
 failed and waiting for a retry). `build_cache::release` deletes them once `Job::session_ended`
 holds: the merge landed, the job is done, it was cancelled with no session, or its finished
 result was dismissed (`job_dismiss`). Hooks: the merge queue's `finish` and `recover`, `cancel`
-and `dismiss_as` in `jobs.rs`. A build folder is a real folder named `target` holding
+in `jobs/wait.rs` and `dismiss_as` in `jobs/conversation.rs`. A build folder is a real folder named `target` holding
 `CACHEDIR.TAG`, `.rustc_info.json` or a `debug`/`release` folder, with no file Git tracks;
 symlinks are never followed, `.git`, `node_modules` and the outbox are not searched, and nothing
 is deleted while a process's current folder is in the checkout (Linux `/proc`) or a Cargo
@@ -700,7 +700,7 @@ any thread starts. The pid in `app-run.json` is the child's.
 Check (#88, #350, `roomia-core/src/check.rs`). The merge queue is the only automatic test run: a
 finished job is never tested in its own checkout, and nothing lands without passing on the exact
 commit that lands. Every writing call's prompt lists the commands the gate will run
-(`gate_commands_block` in `adapter.rs`, the same `plan_with_closure` resolution over the paths
+(`gate_commands_block` in `adapter/prompt.rs`, the same `plan_with_closure` resolution over the paths
 the call declared it may change, capped at 480 tokens), so the agent knows they run
 automatically; an unconfigured `[tests]` or an empty plan adds nothing.
 `[check] enabled = true` decides what follows when the queue's tests fail;
@@ -709,7 +709,7 @@ on. Two failures in a row give a digest: per failing command its line, then per 
 (`---- NAME stdout ----`, `test NAME ... FAILED`), a compiler or clippy `error`, or a rustfmt
 `Diff in`, each with at most `error_lines` lines, at most 10 failures and 1500 characters.
 The merge attempt is discarded and roomia resumes the agent's session with the digest
-(`process_and_fix` in `merge_queue.rs`, `fix_failed_merge` and `fix_round` in `adapter.rs`). The
+(`process_and_fix` in `merge_queue/land.rs`, `fix_failed_merge` in `adapter/follow_up.rs` and `fix_round` in `adapter/fix.rs`). The
 job has left the queue by then: `Jobs::begin_fix` waits for a chair without a time
 limit and gets the next free one before any queued call (`wants_chair_since` on the job record,
 longest wait first; a dead process keeps no place). A waiter whose agent is busy, or whose declared
@@ -746,24 +746,24 @@ passed, 1 failed, 2 did not run. Fix rounds run under the same quota share watch
 checkout jobs (`worktrees = false`) are not tested. Progress shows as the job's phase (`testing ...`, `fixing round N`).
 
 No change and documentation only (#350): a job whose `base..head` changes no tracked file skips
-the merge queue (`finish_unchanged` in `merge_queue.rs`: deliverables kept,
+the merge queue (`finish_unchanged` in `merge_queue/pipeline.rs`: deliverables kept,
 checkout removed, `accepted`), unless it left a queue entry behind; so does a job whose fix round
 reverted every change. A change of documentation only is tested like any other, unless the room
 sets `[merge] skip_docs_tests = true` (#359, default `false`). With it on, such a change
-(`documentation_only` in `workspace.rs`: `*.md`/`*.markdown`, pages and pictures under the root
+(`documentation_only` in `workspace/candidate.rs`: `*.md`/`*.markdown`, pages and pictures under the root
 `docs/`, nothing in `test`, `tests`, `fixtures` or `testdata` folders)
 lands `accepted_unverified` with `tests_run` 0 and a reason saying
 why. A file whose name is inside an `include_str!`, `include_bytes!` or `include!` of any `*.rs`
 file is tested as usual. Reads at run time are not detected. `roomia check` run by hand
 ignores the setting and keeps the root command fallback.
 
-Covered folder commands (#359, `drop_covered` in `test_runner.rs`): a `[tests.folders]` or
+Covered folder commands (#359, `drop_covered` in `test_runner/closure.rs`): a `[tests.folders]` or
 detected `cargo test` that the planned root `cargo test --workspace` already runs is left out.
 The merge record names each one in `skipped` (`folder`, `command`, `reason`), the merge log
 and `roomia check` print the same line.
 
-Start from pending work (#350 slice 4a, `Jobs::pin_parents` in `jobs.rs`, `pin_parents`, `stack` and
-`Worktree::create_with` in `workspace.rs`): a fresh call starts its checkout from the room branch
+Start from pending work (#350 slice 4a, `Jobs::pin_parents` in `jobs/history.rs`, `pin_parents` and `stack` in `workspace/parents.rs` and
+`Worktree::create_with` in `workspace/create.rs`): a fresh call starts its checkout from the room branch
 plus the sealed commits of the pending jobs that changed a file it declared it writes (`paths`,
 `access.edit`, `access.move`), oldest first. Pending means `review` or `merging` with a sealed checkout;
 a blocked or parked job may never land, so it is left out, as are rejected, dismissed and landed
@@ -774,7 +774,7 @@ alone, with a warning. The job keeps its parents (`parents`: job, commit, base) 
 `worktree.json`, and `job_status` and `room_status` show them. The start commit is the job's `base`,
 so its diff, review, declared-file check and saved patch leave the parents' files out.
 
-A child never lands before its parents. `wait_parents` in `merge_queue.rs` holds it before it gets a
+A child never lands before its parents. `wait_parents` in `merge_queue/pipeline.rs` holds it before it gets a
 queue entry, with the reason as `phase` and `parent_wait` (`waiting for job X: it is blocked`), until
 Git shows each pinned commit, or the same file contents, on the room branch, or until every parent
 still missing has ended (see the replay below). A job record that says accepted is not enough. The
@@ -795,8 +795,8 @@ workspace lock is shared for senior roles. The job record keeps `isolated`, deci
 queued and cleared if the run falls back to the shared checkout; a fallback does not pause jobs
 that already run. Records of older builds have no `isolated` and wait as before.
 
-Replay of a child (#350 slice 4b, `replay_patch` in `merge_queue.rs`, `Worktree::replay` in
-`workspace.rs`). Once no missing parent can land any more (`Jobs::parent_state`), the child's own
+Replay of a child (#350 slice 4b, `replay_patch` in `merge_queue/pipeline.rs`, `Worktree::replay` in
+`workspace/parents.rs`). Once no missing parent can land any more (`Jobs::parent_state`), the child's own
 change (`base..head`) is applied to the room head as one new commit, and the checkout moves there:
 the room head is its new `base`, it has no parents, and none of their commits is left under it. Files
 are matched by path only, never by rename. The old sealed commit stays at `refs/roomia/before-replay`
@@ -851,7 +851,7 @@ Landing, for one job and for a batch (`Worktree::land_members`, #350 slice 6c):
   not resumed; `after_queue_test` replaces that, or `begin_fix` removes it for a fix round. A
   recovery ran no tests and saves no `check`.
 
-Batches (#350 slices 5b and 6b, `run_batch` in `merge_queue.rs`) form only with `[merge] batch = true`
+Batches (#350 slices 5b and 6b, `run_batch` in `merge_queue/group.rs`) form only with `[merge] batch = true`
 (off by default). With the turn, the first job looks at the entries right behind it in queue order
 (`find_batch`, which changes nothing) and takes up to three of them. Each one joins when: it comes from the same room and targets the same branch, its
 process is alive, it holds exactly the commit it was queued with, it does not wait for a review, was
@@ -899,7 +899,7 @@ split makes the parts smaller and a job alone never joins again, so a batch of f
 most three failed shared runs. Jobs started from a member have no queue entry; they wait for it as
 for any parent.
 
-Naming the job that broke a batch (#350 slice 6a, `culprit.rs`, `name_culprit` in `merge_queue.rs`).
+Naming the job that broke a batch (#350 slice 6a, `culprit.rs`, `name_culprit` in `merge_queue/group.rs`).
 When a test command of a batch fails, every merge log of the batch gets one line: the job the failure
 points to and why, or why it points to none. `find_culprit` is a function of the failed commands'
 output, the checkout path, the Cargo root of each command's folder (`test_runner::cargo_root`) and,
@@ -920,7 +920,7 @@ match means the job changed the file, not that its lines broke it: a test in a c
 fails because of the other job's library change still names the file's job. That is why the named job
 is tested by itself before it fails.
 
-Batch record (#350 slice 5a, `mod batch` in `merge_queue.rs`). The process with the turn saves the
+Batch record (#350 slice 5a, `mod batch` in `merge_queue/batch.rs`). The process with the turn saves the
 batch as `batch.json` in the queue folder, at most one per workspace: the owner process, the target
 branch, the room head it is built on, the candidate commit, the stage, and each member (2 to 4) with
 its queue entry, room, job, sealed head, approval time (none when it was queued without a review)
@@ -974,7 +974,7 @@ the scheduler holds back conflicting queued jobs only where one writes the room 
 above), shown as `waiting_on_files`.
 
 A junior or senior call with no entry is refused before any spend (`access::require`, checked in
-`calls.rs` `authorize_attempt` on the role after every default and downgrade; a dry run lists it;
+`calls/checks.rs` `authorize_attempt` on the role after every default and downgrade; a dry run lists it;
 intern is exempt; an unqualified fallback is left out). `--continue JOB` and `from_saved` inherit
 that job's declaration (as reads for a read-only call); `continue: true` does not. Plan dispatch
 declares the task's paths (edits, or reads for a read-only task), garden and review jobs read `.`,
@@ -1101,7 +1101,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   critical_paths` by vault path or source folder) before group 2, oldest first inside a group
   (later of the note's last vault commit and last review in `vault-reviews.jsonl`), ties stable
   (`Vault::note_ages`: one `git log --name-only` in the vault and one in the project). The app's
-  Memory tab button "Refresh notes with AI" (`NoteRefresh` in `state/memory.rs`) computes
+  Memory tab button "Refresh notes with AI" (`NoteRefresh` in `state/memory/note_refresh.rs`) computes
   `GardenPlan` off the UI thread (`Vault::garden_costs` measures each note's packet once and
   `GardenPlan::order` holds the order, so `garden_summary(plan, N)` prices any count without
   files), starts at `GardenPlan::fitting_count`, and Run spawns `roomia vault garden --apply
@@ -1127,10 +1127,10 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
 - **Outbox** (`vault/outbox.rs`, T29). `Worktree::create` makes `<checkout>/.roomia-outbox/` and
   adds `/.roomia-outbox/` to the file `git rev-parse --git-path info/exclude` names (a worktree's
   `.git` is a file; the line lands in the job's private common Git dir). Right before both
-  `seal()` calls in `adapter.rs` (first seal and each check fix round) `harvest_outbox` moves
+  `seal()` calls in `adapter/checkout.rs` (first seal and each check fix round) `harvest_outbox` moves
   `<Title>.md` files (regular, ≤64 KiB, ≤20) to `<room>/vault/.drafts/<id>/outbox/` and removes
   anything else, so the outbox is empty at seal time even if the exclude line was removed. When the
-  job's merge has landed, `record_vault_completion` (`jobs.rs`) calls `ingest_outbox`. A title
+  job's merge has landed, `record_vault_completion` (`jobs/vault_facts.rs`) calls `ingest_outbox`. A title
   that names a gardened vault note (matched like a garden reply title) rewrites it: the note
   becomes a `=== note: ===` block (frontmatter `summary` → summary line, a leading `# ` title
   dropped) and goes through `garden_ingest` as the job's account. A title that names no vault
@@ -1158,7 +1158,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   replaced), status defaulting to `active`, `proposed` or `open`. The name is the summary's first
   six words in lowercase (accents dropped); a taken name, even a user's file, gets `-2`, `-3`...
   Files are created with `create_new` and never renamed.
-- **The report** (`call_policy::ReportForm`, `adapter.rs` `report_form`): in a room with a
+- **The report** (`call_policy::ReportForm`, `adapter/prompt.rs` `report_form`): in a room with a
   vault, a call's prompt ends with the report suffix: the final reply is the job's report
   (`Done`, `Went wrong`, `Learned`, `Decisions`, `Left`, at most `reply_lines + 3` lines), or the
   two-line form when `requires_short_report(estimate)` is false. With a built-in role
@@ -1253,7 +1253,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
     Lines not found for certain lead to no claim.
   - `Vault::stale_claims()` lists every claim that needs a look, with its check. It stores no list
     of its own, so changes made while the app was closed are in it. `after_landing` calls it and
-    `jobs.rs` prints the ids; the app does not show it yet.
+    `jobs/vault_facts.rs` prints the ids; the app does not show it yet.
   - `Vault::select_facts(checkout, task, paths)` (`vault/select.rs`, slice 3.2; `adapter.rs` adds
     its text to every called agent's prompt except conflict resolution, with the job's declared
     paths and own checkout; a failure only warns on the job) picks the facts of one call: claims checked in `checkout`, only current ones, served by a
@@ -1276,7 +1276,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
 - Tests: `vault/tests.rs` covers Git and plain projects. `roomia-cli/tests/vault.rs` covers
   lookup, initialization, job facts, draft handling and direct filing with temporary projects
   under `/var/tmp`.
-- **Job pointers and ranking** (`vault/retrieve.rs`, `adapter.rs`, `jobs.rs`): candidate paths
+- **Job pointers and ranking** (`vault/retrieve.rs`, `adapter.rs`, `jobs/vault_facts.rs`): candidate paths
   come from the plan task (`plan::dispatch`), an optional `paths` field on `call_agent` /
   `Submission`, path tokens extracted from the task text, and files changed by the previous job
   of the same plan. Up to 3 active `scope: room` rules plus up to 5 matched notes (path prefix
@@ -1353,7 +1353,7 @@ Chair chat transcript modules (#266) are in place but not wired into any screen 
 
 Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with absolute paths. Stdio uses newline-delimited JSON-RPC. Tool calls run concurrently and replies can arrive in any order. Match them by JSON-RPC ID. Supported revisions are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`, negotiated at initialize.
 
-- Server lifetime (issue 245): the server ends only when stdin closes or fails. A panic in one request gets a JSON-RPC -32603 reply and the server goes on (poisoned locks are recovered; the job channel restarts after 5 s). A leader's server (no `ROOMIA_ROLE`) appends to `mcp.log` in the room dir (`mcp.log.old` past 256 KB): `start` with its parent pid and `oom_score_adj`, `exit:` with the reason, each `panic:` and the first `stdout write failed:`. A `start` with no `exit` after it was killed by a signal; check `journalctl -k` for the OOM killer. Claude Code does not restart a stdio server that exited: `/mcp` reconnects it. Test commands (`test_runner.rs`, `OOM_FIRST`) raise their shell's `oom_score_adj` to 500 so the OOM killer takes builds before the leader, the app or this server. A check command that hits `merge.test_timeout` is `CheckRun::TimedOut`, not `Failed`: the digest and the fix-round prompt (`check::timeout_prompt`) say it is not a code failure, and a block sets `GateOutcome.timed_out` so the error adds that `roomia merge retry ID` is safe. The status line adds `roomia tools down, run /mcp` when `server_log::killed` finds the newest leader server killed by a signal (its `start` has no `exit`, and no unfinished server's process is alive), so the user knows the tools are gone.
+- Server lifetime (issue 245): the server ends only when stdin closes or fails. A panic in one request gets a JSON-RPC -32603 reply and the server goes on (poisoned locks are recovered; the job channel restarts after 5 s). A leader's server (no `ROOMIA_ROLE`) appends to `mcp.log` in the room dir (`mcp.log.old` past 256 KB): `start` with its parent pid and `oom_score_adj`, `exit:` with the reason, each `panic:` and the first `stdout write failed:`. A `start` with no `exit` after it was killed by a signal; check `journalctl -k` for the OOM killer. Claude Code does not restart a stdio server that exited: `/mcp` reconnects it. Test commands (`test_runner/exec.rs`, `OOM_FIRST`) raise their shell's `oom_score_adj` to 500 so the OOM killer takes builds before the leader, the app or this server. A check command that hits `merge.test_timeout` is `CheckRun::TimedOut`, not `Failed`: the digest and the fix-round prompt (`check::timeout_prompt`) say it is not a code failure, and a block sets `GateOutcome.timed_out` so the error adds that `roomia merge retry ID` is safe. The status line adds `roomia tools down, run /mcp` when `server_log::killed` finds the newest leader server killed by a signal (its `start` has no `exit`, and no unfinished server's process is alive), so the user knows the tools are gone.
 
 - Allocator limits (#321, Linux with glibc only): `mcp::serve` first calls `roomia_platform::memory::limit_allocator` (`mallopt` `M_ARENA_MAX` 2, `M_MMAP_THRESHOLD` 131072; not environment variables, so children and gates don't inherit them; a user's `MALLOC_ARENA_MAX` or `MALLOC_MMAP_THRESHOLD_` wins).
 - `room_status {n?, compact?, sections?}` returns the workspace path, board, last `n` minutes entries in order (default 20), chairs and queued jobs, adapters on PATH, stored session IDs and quotas. With `compact: true` it returns paths to the board and minutes, active jobs, and up to 10 unread background or handoff finishes from the past day. This includes finishes whose chairs have been reused. Older records without a saved call mode can also appear. With `sections` (`jobs`, `chairs`, `unread`, `queue`; unknown names error), the reply carries only those sections plus always `cap_alerts` and actionable `warnings` (untrusted room, refused caps, role downgrades, blocked/failed job counts), leaving out quota windows, role tables and briefing (#264).
@@ -1603,7 +1603,7 @@ re-runs the agent on the same record with the job's session (`adapter::conversat
 `Jobs::run_conversation_turn`, like `run_review_revision`), refuses a job holding no conversation,
 a write job or one at its limit, and increments `round_trips`. At the limit, `on_limit = "cancel"`
 refuses the turn and ends the conversation in `run_conversation_turn` (chair freed). `on_limit = "ask"`
-files a `Kind::ConversationLimit` card (`calls.rs` `approve_conversation_limit`, through
+files a `Kind::ConversationLimit` card (`calls/approvals.rs` `approve_conversation_limit`, through
 `approve_reasoned_card`) that needs `conversation_reason` (CLI `--conversation-reason`, MCP
 `conversation_reason`); approved, `Jobs::raise_conversation_limit` adds the agent's
 `conversation_round_trips` once and the turn runs. Denied or unanswered
@@ -1615,10 +1615,10 @@ Where calls start (map before C11):
 
 | Entry point | Code | Path before C11 | Unread lock | `check_quota` (100%) |
 |---|---|---|---|---|
-| MCP `call_agent` | `mcp.rs` `"call_agent"` → `calls::call` (`mcp: true`) | `start_with` (background) or `run_sync_with` in the MCP server | yes | yes, preflight and in `execute` |
-| CLI `roomia call` | `main.rs` `Action::Call` → `calls::call` | `run_sync_with` in the shell, `start_with` with `--background` | no | no (caps and `check_limited` only) |
+| MCP `call_agent` | `mcp/tool_calls.rs` `"call_agent"` → `calls::call` (`mcp: true`) | `start_with` (background) or `run_sync_with` in the MCP server | yes | yes, preflight and in `execute` |
+| CLI `roomia call` | `cli/dispatch.rs` `Action::Call` → `calls::call` | `run_sync_with` in the shell, `start_with` with `--background` | no | no (caps and `check_limited` only) |
 | `plan_dispatch` (MCP) / `roomia plan dispatch` | `plan.rs` `dispatch` → `calls::call` (`background: Some(true)`) | `start_with` | only from MCP | only from MCP |
-| `roomia worker` (backlog) | `main.rs` `Action::Worker` closure → `adapter.call` per routed name | no `calls::call`: `adapter::run_call` makes its own `run_sync` job in the worker process | no | no (the adapter's dispatch checks only) |
+| `roomia worker` (backlog) | `cli/dispatch.rs` `Action::Worker` closure → `adapter.call` per routed name | no `calls::call`: `adapter::run_call` makes its own `run_sync` job in the worker process | no | no (the adapter's dispatch checks only) |
 | `vault garden` | `vault.rs` `call_garden_job` → `calls::call` (`background: Some(true)`) + `Jobs::wait` | `start_with` (C4) | no | no |
 | detached runner | `roomia job-run ID` → `calls::run_job` → `execute` | runs the attempts a `start_with` stored | – | per the stored `mcp` flag |
 | review decision (MCP) | `Jobs::hand_off_approval`, `adapter::hand_off_send_back` → `roomia job-run ID` → `Jobs::review_work` | added by #326; runs the approved merge or the send-back | – | no (the adapter's dispatch checks only) |
@@ -1749,18 +1749,18 @@ for the channel notice or run `awaitmail` (up to 30 seconds), then `readmail`, a
 next interaction. The optional Claude Code plugin shows a visual toast to the user.
 
 Provisional results (#350 slice 1b): when the agent of a job in its own checkout stops, and again
-after each fix round, `adapter.rs` `record_provisional` copies the reply and the sealed
+after each fix round, `adapter/checkout.rs` `record_provisional` copies the reply and the sealed
 diff to `jobs/ID.provisional.md` and `.diff` and records `provisional: {at, base, commit}`. Until
 the job lands, stops or enters leader review, `job_result` returns them with `provisional: true`
 (never marked read, no review receipt), `job_status` shows the paths, and `roomia jobs
 --wait-finish ID --provisional` returns. A background job also logs one `provisional` event per
 agent run, dropped from `inbox` once the job moves on; the job's own notice still follows. Mail
 that only holds provisional results does not hold back the leader's next tool call (#370):
-`mcp.rs` `gated_call` runs it and returns the mail with the reply (`unread_mail` on an object,
+`mcp/tool_calls.rs` `gated_call` runs it and returns the mail with the reply (`unread_mail` on an object,
 else at the end of the text), and marks it read only after that reply is written. Jobs in the
 shared checkout finish when their agent does, so they have none.
 
-Stage times (#350, `StageTimes` in `jobs.rs`, `stages` in a job view): each is written once. `commit_sealed`
+Stage times (#350, `StageTimes` in `jobs/record.rs`, `stages` in a job view): each is written once. `commit_sealed`
 is the first seal of the agent's own checkout (`provisional.at` moves and is cleared).
 `entered_merge_queue` is the first queue entry. `gate_memory_granted` is when admission first let a
 merge gate command start, and stays empty without admission. `test_commands` lists each merge gate
@@ -1799,7 +1799,7 @@ Headless Linux calls default to `/usr/bin/bwrap` with working user namespaces. T
 
 Set `sandbox` in an agent routing table in a trusted room to `"off"`, `"best-effort"` (runs without the sandbox when its setup fails, but still refuses a layout that would leave a program folder writable, see #307 below) or `"required"` (the default). The native Claude, Codex and agy wrappers keep their own tool sandboxes and bind role-protected paths and Git metadata as needed. Codex gets a separate room as `--add-dir` only when the role sandbox mounts it writable (`Resolved::room_writable`): its own bubblewrap creates mount points such as `.aws` in every writable root, which fails on the read-only room of an isolated checkout (#79). The merge queue blocks a job whose diff only adds files in `.tmp*` folders or paths the room checkout ignores, with no other change. OpenCode also applies role tool rules and limits access to external directories through `OPENCODE_CONFIG_CONTENT`. `roomia open opencode` is interactive.
 
-Linux bubblewrap sandboxes (`crates/roomia-core/src/platform/linux.rs`, #248) mark inherited descriptors `>= 3` close-on-exec in the child before exec via `roomia_platform::process::close_extra_fds_on_exec`, leaving only stdin, stdout, stderr, `bind_codex_login`'s pinned `O_PATH` `--ro-bind-fd` (which `bwrap` consumes during mount setup) and, for a call with the keyring, the proxy's socket (`--ro-bind-fd`) and `--sync-fd`. Every private `--tmpfs` mount repeats its own `--perms 0700` immediately before `--tmpfs` (or before `--size`).
+Linux bubblewrap sandboxes (`crates/roomia-core/src/platform/linux/`, #248) mark inherited descriptors `>= 3` close-on-exec in the child before exec via `roomia_platform::process::close_extra_fds_on_exec`, leaving only stdin, stdout, stderr, `bind_codex_login`'s pinned `O_PATH` `--ro-bind-fd` (which `bwrap` consumes during mount setup) and, for a call with the keyring, the proxy's socket (`--ro-bind-fd`) and `--sync-fd`. Every private `--tmpfs` mount repeats its own `--perms 0700` immediately before `--tmpfs` (or before `--size`).
 In `sandbox_command`, `hidden_paths` canonicalizes `required` and `agent_dirs` and omits masks at or under provider `writable_dirs` on purpose; masks on ancestors of `writable_dirs` run before those `--bind` mounts so only the deliberate provider exception is bound inside the empty `tmpfs`.
 All remaining hide mounts run last, after role draft, `deliverables` and read-only protection binds, so later binds cannot re-expose hidden paths beneath them.
 `sandbox_root` hides the host's `/run` (`private_run`) before every other bind, because a read-only root does not stop a connection to a host Unix socket by path. A CLI that keeps its login in the desktop keyring reaches only the Secret Service, through a filtered bus proxy (`platform::keyring`). Copilot and agy fetch their own login there: roomia never reads it and never runs `secret-tool` (#322, guarded by `tests/no_credential_reads.rs`). Where there is a session bus, a missing `xdg-dbus-proxy` refuses agy calls; Copilot runs without the keyring, with a warning, since its token can come from `secret-tool` or a plain file. Not checked live: that the real Copilot CLI reads and refreshes its login with only the allowed calls. When the sandbox probe fails with the keyring mounts (a `bwrap` without `--ro-bind-fd`), `probe_mounts` probes again without them and the call runs sandboxed without the keyring, with a warning; only a failure without them counts as a sandbox setup failure. A `/var/run` that is a folder of its own, not a link to `/run`, is hidden as well, here and in a Codex review (`review_scratch`).
@@ -1900,7 +1900,7 @@ A job is parked instead of queued for landing only when `vault::session::declare
 
 ## Settings window
 
-The window has seven top tabs, each with sub-tabs (`Tab` and `SubTab` in `app/roomia-app/src/state/settings_view.rs`). Every tab ends in an Advanced sub-tab with the options only a few people change (`Row::advanced`, and `profile::fields::is_advanced` for `room.toml`). Each is listed whether or not its file has the key; Reset removes the key. The window remembers the last sub-tab open in each tab while it stays open. What each sub-tab edits:
+The window has seven top tabs, each with sub-tabs (`Tab` and `SubTab` in `app/roomia-app/src/state/settings_view/tabs.rs`). Every tab ends in an Advanced sub-tab with the options only a few people change (`Row::advanced`, and `profile::fields::is_advanced` for `room.toml`). Each is listed whether or not its file has the key; Reset removes the key. The window remembers the last sub-tab open in each tab while it stays open. What each sub-tab edits:
 
 - General: App and rooms edits `settings.json` and lists the hidden rooms. Notifications and terminal holds the common `statusline.*` and `on_finish.*` rows. Advanced holds the other `settings.json` rows.
 - Room: This room edits `room.toml`. Agent routing edits `routing.toml`. Profile file holds the room's profile bar (the profile, Reset all and Save as profile). Advanced holds the other `room.toml` rows. Neither shows the status line and finish notice keys that General shows (`RoomPage::shown_rows`); `room.toml` still overrides them.
@@ -1912,7 +1912,7 @@ The window has seven top tabs, each with sub-tabs (`Tab` and `SubTab` in `app/ro
 
 Not there yet: there is no Usage tab (Budgets sits under Misc, though the code comments call it Usage).
 
-Choosers. A text setting roomia can fill (room at start, default profile, leader account, the resolver, reviewer, wiki and note agents and their models) is a dropdown with "Other..." (`chooser` in `state/settings_view.rs`, filled by `Known::read`). An unset value shows an entry naming its default, and picking it removes the key. Agent routing has no default effort row (#373), and of the role keys only `role`: saving it removes `default_role`, `max_role`, `lock_role` and `roles` from that agent.
+Choosers. A text setting roomia can fill (room at start, default profile, leader account, the resolver, reviewer, wiki and note agents and their models) is a dropdown with "Other..." (`chooser` in `state/settings_view/choosers.rs`, filled by `Known::read`). An unset value shows an entry naming its default, and picking it removes the key. Agent routing has no default effort row (#373), and of the role keys only `role`: saving it removes `default_role`, `max_role`, `lock_role` and `roles` from that agent.
 
 Models and efforts (`state/settings_models.rs`, `views/settings_models.rs`). Each registered account gets an expandable block, in alphabetical order, listing every known model and every supported effort. Each model and each effort carries a mark: Blocked, Ask or Direct, saved under `model_permissions` in `settings.json`. A row with no saved mark shows the built-in starting mark (`builtin_model_mark`, see Routing above) with a tip saying it is not set in `settings.json`. A model or effort that is saved in the marks but missing from the current catalog stays listed as Unavailable and can still be edited. The catalog is read in the background when the app starts, at most once an hour (`CATALOG_REFRESH_INTERVAL`), with one refresh running at a time. A failed or empty refresh keeps the last good list for that account, and the page shows how old the list is or the last error.
 
@@ -1968,7 +1968,7 @@ Auth is HTTP basic with user `opencode`. An in-process host supplies the passwor
 
 `roomia lead opencode` starts one `opencode serve --stdio --hostname 127.0.0.1 --port PORT` for that leader (`OpenCodeLeaderServer` in `crates/roomia-cli/src/lead.rs`) and starts the TUI with `--session ID --server URL`. Everything here was measured on OpenCode 2.5.0 with an empty home and no prompt.
 
-The app picks the port (a loopback bind to port 0 that is released again) and the password (`wake_opencode::new_password`), because it also delivers the wakes. It hands them to `roomia lead` in `ROOMIA_OPENCODE_SERVER_PORT` and `ROOMIA_OPENCODE_SERVER_PASSWORD`; without them `roomia lead` picks its own. `lead::base` removes these variables from every CLI. The server and the TUI get the password as `OPENCODE_SERVER_PASSWORD`, and a launch without the server leaves the user's own value of that variable alone. `Config::env_args` and `restrict_for` in `adapter.rs` remove it from called agents and catalog checks, since the OpenCode adapter otherwise passes on every `OPENCODE_` variable.
+The app picks the port (a loopback bind to port 0 that is released again) and the password (`wake_opencode::new_password`), because it also delivers the wakes. It hands them to `roomia lead` in `ROOMIA_OPENCODE_SERVER_PORT` and `ROOMIA_OPENCODE_SERVER_PASSWORD`; without them `roomia lead` picks its own. `lead::base` removes these variables from every CLI. The server and the TUI get the password as `OPENCODE_SERVER_PASSWORD`, and a launch without the server leaves the user's own value of that variable alone. `Config::env_args` in `adapter/config.rs` and `restrict_for` in `adapter/environment.rs` remove it from called agents and catalog checks, since the OpenCode adapter otherwise passes on every `OPENCODE_` variable.
 
 The server, not the TUI, runs the leader's shell commands and MCP servers. So it gets `OPENCODE_CONFIG_CONTENT`, `ROOMIA_LEADER` and `ROOMIA_LEADER_RUN` too.
 
@@ -1984,13 +1984,13 @@ When the server is not ready within 10 s, ends early or cannot create the sessio
 
 `app/roomia-app/src/state/wake.rs` (#301 slices A and C) hosts one `wake::Watcher` per room that has a live leader pane in the desktop app, wrapped in `WakeHostHandle` for background tasks and exit hooks. Registration runs after `RoomiaApp::launch` and again whenever `leaders::Record.session` appears or changes (detected via `leaders::running_for` matched to the pane's session processes): a leader registers only once its `Record` carries a non-empty exact provider `session_id` (never by guessing the newest session on disk), with the app-owned endpoint for OpenCode and, for Codex, `codex_home` filled in. Because Claude Code and Copilot write `Record.session` at start they register immediately (Claude is skipped by `wake::plan` as channel-owned and Copilot is `WakeClass::Recurring`). A Codex leader registers once `wake_codex::find_thread` binds its rollout after the first turn. An app-launched OpenCode leader stays `wake pending` until the record written by this launch carries its generated or resumed `ses_` id, then registers that id with this launch's loopback endpoint. Each new launch takes `Registry::highest_generation + 1` (starting at `1`) at register time and keeps it on `LeaderPane::wake_generation`; an exact session change on the same live pane updates in place at that generation, and every exit or close path (`TerminalEvent::Exited`, `close_leader`, `end_and_close`, `end_leaders_now`, `confirm_pane_close`/`end_room_session`, and `finish_switch`/`end_for_switch`) revokes it. On app start, `watch_rooms` reconciles persisted `<room>/wake/registry.json` entries against `leaders::running_for`, revoking any active registration whose `(program, session_id)` has no live leader.
 
-`RoomiaApp::watch_wake` in `app/roomia-app/src/views/mod.rs` polls live leader panes across all rooms at `poll.wake_ms` (`crates/roomia-core/src/settings.rs`, default `1000` ms, range `200..=600_000` ms, advanced, live, scaled by `poll_every`). It returns before touching disk when no leader pane is live or nothing watchable is registered, skips `Watcher::tick` when there is no unread mail and no open delivery, and otherwise reads `leader_mail::watermark` on the background executor and calls `Watcher::tick` with `AppTransports`. Codex uses `CodexTransport`; OpenCode uses `OpenCodeTransport` with the endpoint and password from `OpenCodeServers`, and refuses a registration with another endpoint. `OpenCodeServers` has a lock of its own, because a delivery holds the host's lock for up to 30 s and `RoomiaApp::launch` runs on the UI thread. The UI thread sets the entry at every launch and clears it when the leader ends; `revoke_and_remove` leaves it alone, since it runs in the background and may come after the next launch. `EmptyTransports` exists only in tests. After each tick `WakeHost::failure` holds the reason of a wake that was given up on while its mail is unread; the pane header shows it as a `wake failed` pill with the reason in the tooltip, next to `wake pending`. A launch without the private OpenCode server shows `wake unavailable` instead (`LeaderPane::wake_unavailable`), with the reason in the tooltip, and has no wake registration.
+`RoomiaApp::watch_wake` in `app/roomia-app/src/views/mod.rs` polls live leader panes across all rooms at `poll.wake_ms` (`crates/roomia-core/src/settings/fields.rs`, default `1000` ms, range `200..=600_000` ms, advanced, live, scaled by `poll_every`). It returns before touching disk when no leader pane is live or nothing watchable is registered, skips `Watcher::tick` when there is no unread mail and no open delivery, and otherwise reads `leader_mail::watermark` on the background executor and calls `Watcher::tick` with `AppTransports`. Codex uses `CodexTransport`; OpenCode uses `OpenCodeTransport` with the endpoint and password from `OpenCodeServers`, and refuses a registration with another endpoint. `OpenCodeServers` has a lock of its own, because a delivery holds the host's lock for up to 30 s and `RoomiaApp::launch` runs on the UI thread. The UI thread sets the entry at every launch and clears it when the leader ends; `revoke_and_remove` leaves it alone, since it runs in the background and may come after the next launch. `EmptyTransports` exists only in tests. After each tick `WakeHost::failure` holds the reason of a wake that was given up on while its mail is unread; the pane header shows it as a `wake failed` pill with the reason in the tooltip, next to `wake pending`. A launch without the private OpenCode server shows `wake unavailable` instead (`LeaderPane::wake_unavailable`), with the reason in the tooltip, and has no wake registration.
 
 The tooltip of the pane's status line names the mechanism by program and, for Codex and OpenCode, the stage of the newest delivery record of the registered session (`WakeHost::delivery`): nothing sent yet, queued, requested (attempted, not confirmed), confirmed (`Accepted`), consumed or failed. The app does not send or track the other programs' wakes. It does not check whether Claude Code's job channel is on, so the tooltip says "if enabled".
 
 ## Plugin origin adoption
 
-`crates/roomia-plugin/src/{install.rs,grants.rs,manifest.rs,cli.rs}` (#153 point 3, slice 1) replaces the hard origin-mismatch error with an explicit, confirmed adopt-origin step for storage, settings and grants. Inside `.install.lock`, `Package::install` and `Package::install_with_permissions` return `InstallOutcome::NeedsAdoption(Box<Adoption>)` when the plugin ID is installed under another origin, when a legacy install (`.roomia-pin.toml` without `origin`) adopts its first real origin, or when a local origin (`folder-`/`archive-`, still path-hashed rather than content-hashed) already has state on disk that does not belong to `id`'s current pin. Incompatible `authors` (disjoint non-empty sets, or empty versus non-empty) and target-key state conflicts are refused before any prompt (`Package::check_adoption`, `manifest::authors_compatible`); URL origins require `https`.
+`crates/roomia-plugin/src/{install.rs,install/,grants.rs,manifest.rs,cli.rs}` (#153 point 3, slice 1) replaces the hard origin-mismatch error with an explicit, confirmed adopt-origin step for storage, settings and grants. Inside `.install.lock`, `Package::install` and `Package::install_with_permissions` return `InstallOutcome::NeedsAdoption(Box<Adoption>)` when the plugin ID is installed under another origin, when a legacy install (`.roomia-pin.toml` without `origin`) adopts its first real origin, or when a local origin (`folder-`/`archive-`, still path-hashed rather than content-hashed) already has state on disk that does not belong to `id`'s current pin. Incompatible `authors` (disjoint non-empty sets, or empty versus non-empty) and target-key state conflicts are refused before any prompt (`Package::check_adoption`, `manifest::authors_compatible`); URL origins require `https`.
 
 The CLI (`cli.rs`) displays old and new origin kind and digest, version, commit and module SHA-256 of both, and what moves (storage records, settings file and grants). Cancel leaves disk byte-identical. Adoption revokes every old grant before applying the confirmed list, and dangerous permissions require explicit re-confirmation even when `module_sha256` is unchanged; legacy adoption writes `adopted_from = "legacy"` (and origin switches write `adopted_from = "<old_origin>"`) into `.roomia-pin.toml` and is one-way. Move order under `.install.lock`: stage the new payload (`.adopt-stage-*`) with the updated pin, refuse if `new_key` already has state, atomically write `plugins/.adopt-origin.toml` (`schema = 1`, `old_key`, `new_key`, and staged payload fields `id`, `version`, `staged`, `by`, `permissions`), rename `plugin-data/<old_key>` to `<new_key>`, rename `plugins/<old_key>.toml` to `<new_key>.toml`, re-key the grants table inside `Grants::update` (`Grants::rekey`; `Grants::revoke_id` still cleans both keys), install the staged payload replacing old-origin versions, and delete `.adopt-origin.toml`. `install::list`, `install`, `adopt`, `remove` and `install::current` replay any existing `.adopt-origin.toml` idempotently under `.install.lock` and delete it. A command that writes plugin state must get the plugin from `install::current`, not `broker::installed`: writing under the old key makes every later replay refuse. Slice 3 is the app adoption dialog: `InstallReview::install` in `app/roomia-app/src/state/plugins.rs` returns `InstallStep::Adopt` on `NeedsAdoption`, and the Plugins window (`views/plugins.rs`, dialog in `views/plugin_adopt.rs`) shows `plugins::adoption_facts` (the CLI's facts). Dangerous permissions start unchecked, common ones carry over from the install review, and `plugins::confirm_adoption` runs only on Confirm; a failure stays in the dialog, and the adoption is spent after it.
 
