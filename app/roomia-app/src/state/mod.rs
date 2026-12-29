@@ -68,6 +68,7 @@ pub mod plugins;
 pub mod project;
 pub mod project_file;
 pub mod project_issues;
+pub mod project_repo;
 pub mod project_tree;
 pub mod quota_refresh;
 pub mod read;
