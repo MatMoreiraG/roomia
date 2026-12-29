@@ -10,6 +10,8 @@ pub enum NoteRefresh {
     Idle,
     /// The card is open and the plan is being computed.
     Planning,
+    /// The inventory is missing and building it would touch written notes: the card asks first.
+    NeedsSetup,
     /// The card shows `plan` and the chosen `count`.
     Planned {
         plan: GardenPlan,
@@ -54,6 +56,22 @@ impl NoteRefresh {
             }
             Err(error) => Self::Failed(error),
         };
+    }
+
+    /// Nothing was built: the open card offers to. Ignored when the card was closed meanwhile.
+    pub fn needs_setup(&mut self) {
+        if matches!(self, Self::Planning) {
+            *self = Self::NeedsSetup;
+        }
+    }
+
+    /// A click on the card's build button. `false` when the card does not offer it.
+    pub fn set_up(&mut self) -> bool {
+        if !matches!(self, Self::NeedsSetup) {
+            return false;
+        }
+        *self = Self::Planning;
+        true
     }
 
     /// Picks how many notes to refresh, capped at the notes that need writing; `None` is all.
@@ -144,7 +162,10 @@ impl NoteRefresh {
 
     /// Cancel, Escape or a click outside: closes the card without running. A run goes on.
     pub fn close(&mut self) {
-        if matches!(self, Self::Planning | Self::Planned { .. }) {
+        if matches!(
+            self,
+            Self::Planning | Self::NeedsSetup | Self::Planned { .. }
+        ) {
             *self = Self::Idle;
         }
     }
@@ -163,7 +184,7 @@ impl NoteRefresh {
     pub fn card_open(&self) -> bool {
         matches!(
             self,
-            Self::Planning | Self::Planned { .. } | Self::Running { .. }
+            Self::Planning | Self::NeedsSetup | Self::Planned { .. } | Self::Running { .. }
         )
     }
 
@@ -405,6 +426,20 @@ mod note_refresh_tests {
         assert!(state.card_open());
         assert!(!state.can_run());
         assert!(!state.open(), "a second click while planning is ignored");
+    }
+
+    #[test]
+    fn setup_is_asked_before_the_plan() {
+        let mut state = NoteRefresh::Planning;
+        state.needs_setup();
+        assert!(state.card_open());
+        assert!(!state.can_run(), "no plan yet, nothing spends");
+        assert!(state.set_up());
+        assert_eq!(state, NoteRefresh::Planning);
+        assert!(!state.set_up());
+        state.needs_setup();
+        state.close();
+        assert_eq!(state, NoteRefresh::Idle);
     }
 
     #[test]

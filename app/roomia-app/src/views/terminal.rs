@@ -120,7 +120,7 @@ mod words {
     pub fn no_leader_set() -> &'static str {
         t(
             "terminal.no_leader_set",
-            "No leader is set for this room ([posture] leader in room.toml).",
+            "No leader is set for this room. Pick one in Settings > Room > Leader.",
         )
     }
     pub fn leader_setting_problem(problem: &str) -> String {

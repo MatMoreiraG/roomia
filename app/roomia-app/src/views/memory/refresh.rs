@@ -49,6 +49,28 @@ impl RoomiaApp {
             NoteRefresh::Planning => {
                 card = card.child(faint(words::computing_plan().into()));
             }
+            NoteRefresh::NeedsSetup => {
+                card = card.child(line(words::refresh_needs_setup().into())).child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(s.small))
+                        .child(
+                            button(&theme, "memory-refresh-cancel", words::cancel(), false)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.close_note_refresh(cx)),
+                                ),
+                        )
+                        .child(
+                            button(&theme, "memory-refresh-setup", words::build_notes(), true)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.memory.note_refresh.set_up() {
+                                        this.plan_note_refresh(true, cx);
+                                    }
+                                })),
+                        ),
+                );
+            }
             NoteRefresh::Running {
                 count,
                 done,
@@ -271,20 +293,37 @@ impl RoomiaApp {
     /// A click on "Refresh notes with AI": opens the card and computes the plan on a background
     /// thread. No agent is called.
     pub(super) fn open_note_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(room) = self.shell.selected().map(Path::to_owned) else {
-            return;
-        };
         // One card at a time: the review card's run or plan keeps this one shut.
-        if self.memory.note_review.card_open() || !self.memory.note_refresh.open() {
+        if self.shell.selected().is_none()
+            || self.memory.note_review.card_open()
+            || !self.memory.note_refresh.open()
+        {
             return;
         }
         self.note_refresh_focus.focus(window, cx);
+        self.plan_note_refresh(false, cx);
+    }
+
+    /// Builds the missing inventory and computes the plan in the background. `confirmed` lets
+    /// the build touch written notes.
+    fn plan_note_refresh(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let binary = self.roomia.clone();
         let plan_room = room.clone();
         cx.spawn(async move |this, cx| {
             let (result, pick) = cx
                 .background_executor()
                 .spawn(async move {
-                    let plan = crate::state::memory_read::garden_plan(&plan_room);
+                    // `None`: the card has to ask before anything is built.
+                    let plan = match crate::state::memory_read::prepare_garden(
+                        binary, &plan_room, confirmed,
+                    ) {
+                        Ok(true) => Some(crate::state::memory_read::garden_plan(&plan_room)),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    };
                     let pick = crate::state::memory_read::garden_pick(&plan_room)
                         .inspect_err(|error| {
                             eprintln!("Warning: could not list the note writers: {error}");
@@ -299,7 +338,10 @@ impl RoomiaApp {
                     && matches!(app.memory.note_refresh, NoteRefresh::Planning)
                 {
                     app.memory.garden_pick = pick;
-                    app.memory.note_refresh.planned(result);
+                    match result {
+                        Some(result) => app.memory.note_refresh.planned(result),
+                        None => app.memory.note_refresh.needs_setup(),
+                    }
                     app.memory.record_vault_result(VaultResultKind::Refresh);
                     cx.notify();
                 }

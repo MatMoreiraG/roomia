@@ -1104,7 +1104,9 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   Memory tab button "Refresh notes with AI" (`NoteRefresh` in `state/memory/note_refresh.rs`) computes
   `GardenPlan` off the UI thread (`Vault::garden_costs` measures each note's packet once and
   `GardenPlan::order` holds the order, so `garden_summary(plan, N)` prices any count without
-  files), starts at `GardenPlan::fitting_count`, and Run spawns `roomia vault garden --apply
+  files), starts at `GardenPlan::fitting_count`. Without a readable inventory the card first
+  runs `roomia vault inventory` and `vault scaffold --apply` (`prepare_garden`), and asks before
+  doing so when a roomia-written note is past `stub`/`brief`. Run spawns `roomia vault garden --apply
   --count N`, reading `vault-garden.jsonl` each second for progress. Estimates leave out retries
   and reviews. The card also saves `[vault] garden_agent` / `garden_model` (`GardenPick`) and
   passes `--agent A [--model M]`: A must list `routes = ["vault"]`, takes each batch first and is

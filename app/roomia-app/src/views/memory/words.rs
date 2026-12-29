@@ -63,6 +63,15 @@ pub fn computing_plan() -> &'static str {
         "Computing the plan (no agent is called)...",
     )
 }
+pub fn refresh_needs_setup() -> &'static str {
+    t(
+        "memory.refresh_needs_setup",
+        "This room has no file inventory. Building it also updates the generated parts of your notes. No agent is called.",
+    )
+}
+pub fn build_notes() -> &'static str {
+    t("memory.build_notes", "Build and show plan")
+}
 pub fn refreshing_progress(done: &str, count: &str) -> String {
     t(
         "memory.refreshing_progress",
