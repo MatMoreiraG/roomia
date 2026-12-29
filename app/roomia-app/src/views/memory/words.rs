@@ -1,0 +1,473 @@
+
+use roomia_i18n::t;
+
+pub fn title() -> &'static str {
+    t("memory.title", "Memory")
+}
+pub fn view_notes() -> &'static str {
+    t("memory.view_notes", "Notes")
+}
+pub fn view_bulletin() -> &'static str {
+    t("memory.view_bulletin", "Bulletin")
+}
+pub fn view_graph() -> &'static str {
+    t("memory.view_graph", "Graph")
+}
+pub fn view_wiki() -> &'static str {
+    t("memory.view_wiki", "Wiki")
+}
+pub fn list() -> &'static str {
+    t("memory.list", "List")
+}
+pub fn new_note() -> &'static str {
+    t("memory.new_note", "New note")
+}
+pub fn new_note_disabled_tip() -> &'static str {
+    t(
+        "memory.new_note_disabled_tip",
+        "Save or close the current editor first.",
+    )
+}
+pub fn note_title_placeholder() -> &'static str {
+    t("memory.note_title_placeholder", "Title of the new note")
+}
+pub fn note_title_hint() -> &'static str {
+    t(
+        "memory.note_title_hint",
+        "Enter creates the note, Esc cancels.",
+    )
+}
+pub fn reading_vault() -> &'static str {
+    t("memory.reading_vault", "Reading vault…")
+}
+pub fn copy_path() -> &'static str {
+    t("memory.copy_path", "Copy path")
+}
+pub fn close() -> &'static str {
+    t("memory.close", "Close")
+}
+pub fn vault_actions() -> &'static str {
+    t("memory.vault_actions", "Vault actions")
+}
+pub fn open_obsidian() -> &'static str {
+    t("memory.open_obsidian", "Open this vault in Obsidian")
+}
+pub fn obsidian_not_installed() -> &'static str {
+    t(
+        "memory.obsidian_not_installed",
+        "Obsidian is not installed.",
+    )
+}
+pub fn computing_plan() -> &'static str {
+    t(
+        "memory.computing_plan",
+        "Computing the plan (no agent is called)...",
+    )
+}
+pub fn refreshing_progress(done: &str, count: &str) -> String {
+    t(
+        "memory.refreshing_progress",
+        "Refreshing: {done} of {count} notes done",
+    )
+    .replace("{done}", done)
+    .replace("{count}", count)
+}
+pub fn tokens_spent(tokens: &str) -> String {
+    t("memory.tokens_spent", "{tokens} tokens spent so far").replace("{tokens}", tokens)
+}
+pub fn nothing_to_refresh() -> &'static str {
+    t("memory.nothing_to_refresh", "Nothing to refresh")
+}
+pub fn cancel() -> &'static str {
+    t("memory.cancel", "Cancel")
+}
+pub fn refresh_estimate(tokens: &str, calls: &str) -> String {
+    t(
+        "memory.refresh_estimate",
+        "Estimated: {tokens} tokens in {calls} calls",
+    )
+    .replace("{tokens}", tokens)
+    .replace("{calls}", calls)
+}
+pub fn refresh_estimate_over_budget(tokens: &str, calls: &str) -> String {
+    t(
+        "memory.refresh_estimate_over_budget",
+        "Estimated: {tokens} tokens in {calls} calls, over today's budget",
+    )
+    .replace("{tokens}", tokens)
+    .replace("{calls}", calls)
+}
+pub fn no_vault_route_agent() -> &'static str {
+    t(
+        "memory.no_vault_route_agent",
+        "No agent lists routes = [\"vault\"] in routing.toml",
+    )
+}
+pub fn agents_route_vault(agents: &str) -> String {
+    t(
+        "memory.agents_route_vault",
+        "Agents (route vault): {agents}",
+    )
+    .replace("{agents}", agents)
+}
+pub fn run() -> &'static str {
+    t("memory.run", "Run")
+}
+pub fn notes_need_writing(count: &str) -> String {
+    t("memory.notes_need_writing", "{count} notes need writing").replace("{count}", count)
+}
+pub fn how_many_refresh() -> &'static str {
+    t("memory.how_many_refresh", "How many to refresh now:")
+}
+pub fn today_budget(spent: &str, limit: &str, left: &str) -> String {
+    t(
+        "memory.today_budget",
+        "Today: {spent} of {limit} tokens used, {left} left after this",
+    )
+    .replace("{spent}", spent)
+    .replace("{limit}", limit)
+    .replace("{left}", left)
+}
+pub fn all() -> &'static str {
+    t("memory.all", "All")
+}
+pub fn stale_section(section: &str, count: &str) -> String {
+    t(
+        "memory.stale_section",
+        "Stale section: {section} ({count} notes maybe outdated)",
+    )
+    .replace("{section}", section)
+    .replace("{count}", count)
+}
+pub fn anchor_lost() -> &'static str {
+    t(
+        "memory.stale_anchor_lost",
+        "anchor lost: the code it points to is gone",
+    )
+}
+pub fn staleness_unknown() -> &'static str {
+    t(
+        "memory.stale_unknown",
+        "unknown: nothing to compare its code with",
+    )
+}
+pub fn not_tied_to_code() -> &'static str {
+    t(
+        "memory.not_tied_to_code",
+        "not tied to code, nothing checks it",
+    )
+}
+pub fn rebuild_local() -> &'static str {
+    t(
+        "memory.rebuild_local",
+        "Rebuild day and agent pages (free, no agent)",
+    )
+}
+pub fn redo_with_agent() -> &'static str {
+    t(
+        "memory.redo_with_agent",
+        "Or redo the notes with an agent (default: a cheap one, never the leader's account):",
+    )
+}
+pub fn reviewing_progress(done: &str, count: &str) -> String {
+    t(
+        "memory.reviewing_progress",
+        "Reviewing: {done} of {count} notes reviewed",
+    )
+    .replace("{done}", done)
+    .replace("{count}", count)
+}
+pub fn review_counts(current: &str, never: &str, changed: &str) -> String {
+    t(
+            "memory.review_counts",
+            "Reviewed and current: {current} · never reviewed: {never} · changed since the last review: {changed}",
+        )
+        .replace("{current}", current)
+        .replace("{never}", never)
+        .replace("{changed}", changed)
+}
+pub fn nothing_to_review() -> &'static str {
+    t("memory.nothing_to_review", "Nothing to review")
+}
+pub fn agent_no_quota(agent: &str) -> String {
+    t("memory.agent_no_quota", "{agent} (no quota)").replace("{agent}", agent)
+}
+pub fn agent_leader_suffix() -> &'static str {
+    t("memory.agent_leader_suffix", " (leader)")
+}
+pub fn agent_tokens_suffix(tokens: &str) -> String {
+    t("memory.agent_tokens_suffix", " · ~{tokens} tokens").replace("{tokens}", tokens)
+}
+pub fn model_default() -> &'static str {
+    t("memory.model_default", "Default")
+}
+pub fn model_cli_default() -> &'static str {
+    t("memory.model_cli_default", "CLI default")
+}
+pub fn writer() -> &'static str {
+    t("memory.writer", "Writer:")
+}
+pub fn writer_routed() -> &'static str {
+    t("memory.writer_routed", "Routed")
+}
+pub fn model_needs_writer() -> &'static str {
+    t(
+        "memory.model_needs_writer",
+        "Model: CLI default. Pick a writer to choose one.",
+    )
+}
+pub fn review_estimate(notes: &str, calls: &str, tokens: &str) -> String {
+    t(
+        "memory.review_estimate",
+        "Estimated: {notes} notes in {calls} calls, {tokens} tokens",
+    )
+    .replace("{notes}", notes)
+    .replace("{calls}", calls)
+    .replace("{tokens}", tokens)
+}
+pub fn review_estimate_over_budget(notes: &str, calls: &str, tokens: &str) -> String {
+    t(
+        "memory.review_estimate_over_budget",
+        "Estimated: {notes} notes in {calls} calls, {tokens} tokens, over today's budget",
+    )
+    .replace("{notes}", notes)
+    .replace("{calls}", calls)
+    .replace("{tokens}", tokens)
+}
+pub fn notes_pending(count: &str) -> String {
+    t("memory.notes_pending", "{count} notes pending").replace("{count}", count)
+}
+pub fn how_many_review() -> &'static str {
+    t("memory.how_many_review", "How many to review now:")
+}
+pub fn reviewer() -> &'static str {
+    t("memory.reviewer", "Reviewer:")
+}
+pub fn no_reviewer_agent() -> &'static str {
+    t(
+        "memory.no_reviewer_agent",
+        "No installed, enabled agent to review with",
+    )
+}
+pub fn model() -> &'static str {
+    t("memory.model", "Model:")
+}
+pub fn find_note_placeholder() -> &'static str {
+    t("memory.find_note_placeholder", "Find a note")
+}
+pub fn recent_notes() -> &'static str {
+    t("memory.recent_notes", "Recent notes")
+}
+pub fn no_notes_opened() -> &'static str {
+    t("memory.no_notes_opened", "No notes opened yet.")
+}
+pub fn no_note_matches() -> &'static str {
+    t("memory.no_note_matches", "No note matches.")
+}
+pub fn missing_notes() -> &'static str {
+    t("memory.missing_notes", "Missing notes")
+}
+pub fn missing_note_detail(count: &dyn std::fmt::Display) -> String {
+    t(
+        "memory.missing_note_detail",
+        "linked from {count} notes, no note explains it",
+    )
+    .replace("{count}", &count.to_string())
+}
+pub fn search_notes_placeholder() -> &'static str {
+    t("memory.search_notes_placeholder", "Search notes")
+}
+pub fn searching_bodies() -> &'static str {
+    t("memory.searching_bodies", "Searching note bodies…")
+}
+pub fn filter_about_placeholder() -> &'static str {
+    t(
+        "memory.filter_about_placeholder",
+        "Filter about (file, concept, term)…",
+    )
+}
+pub fn agent_label() -> &'static str {
+    t("memory.agent_label", "Agent:")
+}
+pub fn outcome_label() -> &'static str {
+    t("memory.outcome_label", "Outcome:")
+}
+pub fn clear() -> &'static str {
+    t("memory.clear", "Clear")
+}
+pub fn no_sessions() -> &'static str {
+    t("memory.no_sessions", "No sessions recorded yet.")
+}
+pub fn no_matching_sessions() -> &'static str {
+    t(
+        "memory.no_matching_sessions",
+        "No sessions match these filters.",
+    )
+}
+pub fn select_or_create() -> &'static str {
+    t(
+        "memory.select_or_create",
+        "Select a note or create a new one.",
+    )
+}
+pub fn reading_note() -> &'static str {
+    t("memory.reading_note", "Reading note…")
+}
+pub fn edit_note() -> &'static str {
+    t("memory.edit_note", "Edit note")
+}
+pub fn no_backlinks() -> &'static str {
+    t("memory.no_backlinks", "No backlinks.")
+}
+pub fn back() -> &'static str {
+    t("memory.back", "← Back")
+}
+pub fn unverified() -> &'static str {
+    t("memory.unverified", "unverified")
+}
+pub fn linked_from() -> &'static str {
+    t("memory.linked_from", "Linked from")
+}
+pub fn affects_title() -> &'static str {
+    t("memory.affects_title", "What this affects")
+}
+pub fn affects_title_of(file: &str) -> String {
+    t("memory.affects_title_of", "What this affects: {file}").replace("{file}", file)
+}
+pub fn affects_reading() -> &'static str {
+    t("memory.affects_reading", "Reading the project…")
+}
+pub fn affects_failed(error: &str) -> String {
+    t("memory.affects_failed", "Could not be read: {error}").replace("{error}", error)
+}
+pub fn affects_untied() -> &'static str {
+    t(
+        "memory.affects_untied",
+        "Not tied to code, nothing checks it",
+    )
+}
+pub fn affects_little(lines: Option<usize>) -> String {
+    match lines {
+        Some(1) => t("memory.affects_little_line", "Changed a little: 1 line").to_owned(),
+        Some(count) => t(
+            "memory.affects_little_lines",
+            "Changed a little: {count} lines",
+        )
+        .replace("{count}", &count.to_string()),
+        None => t("memory.affects_little", "Changed a little").to_owned(),
+    }
+}
+pub fn affects_needs_look(reason: &str) -> String {
+    t("memory.affects_needs_look", "Needs a look: {reason}").replace("{reason}", reason)
+}
+pub fn affects_changed(path: &str, lines: Option<usize>) -> String {
+    match lines {
+        Some(1) => t("memory.affects_changed_line", "1 line of {path} changed").to_owned(),
+        Some(count) => t(
+            "memory.affects_changed_lines",
+            "{count} lines of {path} changed",
+        )
+        .replace("{count}", &count.to_string()),
+        None => t("memory.affects_changed", "{path} changed").to_owned(),
+    }
+    .replace("{path}", path)
+}
+pub fn affects_gone(path: &str) -> String {
+    t("memory.affects_gone", "{path} is gone").replace("{path}", path)
+}
+pub fn affects_unknown(path: &str) -> String {
+    t(
+        "memory.affects_unknown",
+        "nothing to compare {path} with, so changes are not seen",
+    )
+    .replace("{path}", path)
+}
+pub fn affects_used_by() -> &'static str {
+    t(
+        "memory.affects_used_by",
+        "Used by (imports only; other kinds of use are not seen)",
+    )
+}
+pub fn affects_further(count: usize) -> String {
+    match count {
+        1 => t("memory.affects_further_one", "and 1 more file uses those").to_owned(),
+        _ => t("memory.affects_further", "and {count} more files use those")
+            .replace("{count}", &count.to_string()),
+    }
+}
+pub fn affects_tests() -> &'static str {
+    t(
+        "memory.affects_tests",
+        "Tests that use it (not a coverage measure)",
+    )
+}
+pub fn affects_inside() -> &'static str {
+    t("memory.affects_inside", "Inside this file")
+}
+pub fn affects_command(command: &str) -> String {
+    t(
+        "memory.affects_command",
+        "A job that changes this file is tested with: {command}",
+    )
+    .replace("{command}", command)
+}
+pub fn affects_no_command() -> &'static str {
+    t(
+        "memory.affects_no_command",
+        "Test command for a job that changes this file: none found",
+    )
+}
+pub fn affects_untrusted() -> &'static str {
+    t(
+        "memory.affects_untrusted",
+        "The workspace is not trusted, so jobs land without running it",
+    )
+}
+pub fn affects_decisions() -> &'static str {
+    t("memory.affects_decisions", "Decisions, rules and problems")
+}
+pub fn affects_tied() -> &'static str {
+    t("memory.affects_tied", "Tied to or linking to this file")
+}
+pub fn affects_room_rules() -> &'static str {
+    t("memory.affects_room_rules", "Room rules (apply everywhere)")
+}
+pub fn affects_none(what: &str) -> String {
+    t("memory.affects_none", "{what}: none found").replace("{what}", what)
+}
+pub fn affects_none_found() -> &'static str {
+    t("memory.affects_none_found", "none found")
+}
+pub fn saving() -> &'static str {
+    t("memory.saving", "Saving…")
+}
+pub fn save() -> &'static str {
+    t("memory.save", "Save")
+}
+pub fn no_notes_yet() -> &'static str {
+    t("memory.no_notes_yet", "No notes yet")
+}
+pub fn select_room_before_creating() -> &'static str {
+    t(
+        "memory.select_room_before_creating",
+        "Select a room before creating a note.",
+    )
+}
+pub fn mark_wrong() -> &'static str {
+    t("memory.mark_wrong", "Mark wrong")
+}
+pub fn mark_outdated() -> &'static str {
+    t("memory.mark_outdated", "Mark outdated")
+}
+pub fn comment() -> &'static str {
+    t("memory.comment", "Comment")
+}
+pub fn copy_to_user_note() -> &'static str {
+    t("memory.copy_to_user_note", "Copy to user note")
+}
+pub fn action_unavailable() -> &'static str {
+    t(
+        "memory.action_unavailable",
+        "This action is not available yet.",
+    )
+}
