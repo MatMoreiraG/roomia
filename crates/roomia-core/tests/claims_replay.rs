@@ -9,6 +9,7 @@
 //!   `Current` verdicts are wrong and listed to read by hand;
 //! - `NeedsLook` is a false alarm when the diff shows the lines untouched in their own file; counted by reason and
 //!   never failing the gate, since symbol changes or gained copies need a look by design.
+//!
 //! Renames are the one thing judge and check both take from `git diff -M`. Three in four claims come from files
 //! that changed afterwards, so alarms are more frequent than for evenly picked claims.
 //!

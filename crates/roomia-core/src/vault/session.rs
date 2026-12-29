@@ -33,6 +33,7 @@
 //! - agent sections (Done, Went wrong, Learned, Decisions, Left), only those present;
 //! - *Reply* (`reply`, first 60 lines): answer before the report; *Raw reply* (`raw-reply`, first 40 lines): only
 //!   when the report is missing.
+//!
 //! Day pages (`bulletin/<date>.md`, region `sessions`) and agent pages (`agents/<account>.md`, region `jobs`, newest
 //! [`AGENT_JOBS`] rows) regenerate from session notes; a page with another writer is left alone.
 //!

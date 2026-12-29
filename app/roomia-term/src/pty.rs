@@ -1,4 +1,5 @@
 //! A program on a pseudo-terminal, its grid and its I/O threads. No GUI types.
+//!
 //! - The **reader thread** reads chunks of up to [`READ_CHUNK`] bytes: takes the grid lock,
 //!   parses and collects program requests ([`emulator::advance`]), releases it, then hands on
 //!   replies, clipboard and title notices.
@@ -7,6 +8,7 @@
 //! - The **UI** takes the grid lock once per frame to copy changed rows
 //!   ([`crate::grid::snapshot`]) and briefly for selection and scrolling, and wakes through
 //!   [`Updates`], one message per clean-to-dirty change, re-armed by [`Session::rearm`].
+//!
 //! Resizes reflow the grid at once and reach the PTY after [`RESIZE_DEBOUNCE`], sending one
 //! `SIGWINCH` per pause instead of one per pixel.
 
