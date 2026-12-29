@@ -79,6 +79,14 @@ pub struct ReviewComment {
     pub html_url: String,
 }
 
+/// One review discussion: the comment that started it, then its replies, oldest first.
+#[derive(Debug)]
+pub struct ReviewThread {
+    /// The id that [`Github::reply_to_review`] takes.
+    pub root: u64,
+    pub comments: Vec<ReviewComment>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum MergeMethod {
     Merge,
@@ -126,6 +134,24 @@ impl Github {
         cmd.args(["--paginate", "--slurp"]);
         let pages: Vec<Vec<ReviewComment>> = self.json("read review comments", cmd)?;
         Ok(pages.into_iter().flatten().collect())
+    }
+
+    /// [`Github::review_comments`] grouped by discussion, oldest discussion first.
+    pub fn review_threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
+        let mut comments = self.review_comments(number)?;
+        comments.sort_by_key(|comment| comment.id);
+        let mut threads: Vec<ReviewThread> = Vec::new();
+        for comment in comments {
+            let root = comment.in_reply_to_id.unwrap_or(comment.id);
+            match threads.iter_mut().find(|thread| thread.root == root) {
+                Some(thread) => thread.comments.push(comment),
+                None => threads.push(ReviewThread {
+                    root,
+                    comments: vec![comment],
+                }),
+            }
+        }
+        Ok(threads)
     }
 
     /// Head must already be published. Creating a pull never pushes a local branch.
