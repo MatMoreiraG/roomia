@@ -312,25 +312,17 @@ mod tests {
     #[test]
     fn cancel_passes_room_and_id_as_separate_arguments() {
         let binary = Path::new("/opt/roomia app/roomia");
-        let room = Path::new("/work/room $(foo)");
-        let command = job_command(binary, room, JobCommand::Cancel, "ab12c");
-        assert_eq!(command.get_program(), binary.as_os_str());
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["--room", room.to_str().unwrap(), "job", "cancel", "ab12c"].map(OsStr::new),
-        );
-    }
-
-    #[test]
-    fn dismiss_passes_room_and_id_as_separate_arguments() {
-        let binary = Path::new("/opt/roomia app/roomia");
-        let room = Path::new("/work/room; rm -rf x");
-        let command = job_command(binary, room, JobCommand::Dismiss, "ab12c");
-        assert_eq!(command.get_program(), binary.as_os_str());
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["--room", room.to_str().unwrap(), "job", "dismiss", "ab12c"].map(OsStr::new),
-        );
+        for (job, word, room) in [
+            (JobCommand::Cancel, "cancel", "/work/room $(foo)"),
+            (JobCommand::Dismiss, "dismiss", "/work/room; rm -rf x"),
+        ] {
+            let command = job_command(binary, Path::new(room), job, "ab12c");
+            assert_eq!(command.get_program(), binary.as_os_str());
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                ["--room", room, "job", word, "ab12c"].map(OsStr::new),
+            );
+        }
     }
 
     #[test]

@@ -1,23 +1,5 @@
 use super::*;
 
-#[test]
-fn a_light_scene_has_no_shadows_and_at_most_label_limit_labels() {
-    let notes = synthetic_notes(300, 4);
-    let theme = crate::theme::Theme::default();
-    let mut graph = settled(&notes);
-    let light = budget(Density::Light);
-    // Zoomed in until the labels are all shown, so only the limit holds them back.
-    graph.camera.zoom_at([600.0, 400.0], 3.0);
-    settle_camera(&mut graph);
-    let scene = build_scene(&graph, None, &theme, &light);
-    assert!(!scene.nodes.is_empty());
-    assert!(scene.nodes.iter().all(|node| node.shadow.is_none()));
-    assert!(scene.labels.len() <= light.label_limit);
-    // The same view at High has more detail to draw.
-    let high = build_scene(&graph, None, &theme, &budget(Density::High));
-    assert!(high.labels.len() >= scene.labels.len());
-}
-
 fn knob_budget(preset: crate::state::hardware::Preset) -> Budget {
     let knobs = crate::state::hardware::presets()
         .into_iter()
@@ -28,19 +10,33 @@ fn knob_budget(preset: crate::state::hardware::Preset) -> Budget {
 }
 
 #[test]
-fn a_scene_built_from_light_knobs_has_no_shadows_and_at_most_60_labels() {
+fn a_light_scene_has_no_shadows_and_at_most_label_limit_labels() {
     use crate::state::hardware::Preset;
     let notes = synthetic_notes(300, 4);
     let theme = crate::theme::Theme::default();
     let mut graph = settled(&notes);
+    // Zoomed in until the labels are all shown, so only the limit holds them back.
     graph.camera.zoom_at([600.0, 400.0], 3.0);
     settle_camera(&mut graph);
-    let light = knob_budget(Preset::Light);
-    assert!(!light.shadows);
-    let scene = build_scene(&graph, None, &theme, &light);
-    assert!(!scene.nodes.is_empty());
-    assert!(scene.nodes.iter().all(|node| node.shadow.is_none()));
-    assert!(scene.labels.len() <= 60);
+    let knobs = knob_budget(Preset::Light);
+    assert!(!knobs.shadows);
+    let density = budget(Density::Light);
+    let density_labels = density.label_limit;
+    for (source, light, label_limit) in [
+        ("density", density, density_labels),
+        ("knobs", knobs, 60),
+    ] {
+        let scene = build_scene(&graph, None, &theme, &light);
+        assert!(!scene.nodes.is_empty(), "{source}");
+        assert!(
+            scene.nodes.iter().all(|node| node.shadow.is_none()),
+            "{source}"
+        );
+        assert!(scene.labels.len() <= label_limit, "{source}");
+        // The same view at High has more detail to draw.
+        let high = build_scene(&graph, None, &theme, &budget(Density::High));
+        assert!(high.labels.len() >= scene.labels.len(), "{source}");
+    }
     // High knobs give the High density's budget.
     assert_eq!(knob_budget(Preset::High), budget(Density::High));
 }

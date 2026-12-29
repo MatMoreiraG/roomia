@@ -159,25 +159,22 @@ mod tests {
         assert_eq!(dropdown.open(), Some(startup));
         dropdown.toggle(sidebar, true);
         assert_eq!(dropdown.open(), Some(sidebar));
-        // The sidebar's Rooms menu is one more: it closes the open one, and a second click
-        // closes it.
-        dropdown.toggle(TopCard::Rooms, true);
-        assert_eq!(dropdown.open(), Some(TopCard::Rooms));
-        dropdown.toggle(TopCard::Rooms, true);
-        assert_eq!(dropdown.open(), None);
-    }
-
-    #[test]
-    fn vault_actions_replaces_the_open_menu_and_can_be_dismissed() {
-        let mut dropdown = Dropdown::default();
-        dropdown.toggle(TopCard::Rooms, true);
-        dropdown.toggle(TopCard::VaultActions, true);
-        assert_eq!(dropdown.open(), Some(TopCard::VaultActions));
-        dropdown.toggle(TopCard::VaultActions, true);
-        assert_eq!(dropdown.open(), None);
-        dropdown.toggle(TopCard::VaultActions, true);
-        assert!(dropdown.close());
-        assert_eq!(dropdown.open(), None);
+        // The sidebar's Rooms menu and the vault actions are two more: each closes the open
+        // one, a second click closes it, and it can be dismissed.
+        for (open, menu) in [
+            (sidebar, TopCard::Rooms),
+            (TopCard::Rooms, TopCard::VaultActions),
+        ] {
+            let mut dropdown = Dropdown::default();
+            dropdown.toggle(open, true);
+            dropdown.toggle(menu, true);
+            assert_eq!(dropdown.open(), Some(menu));
+            dropdown.toggle(menu, true);
+            assert_eq!(dropdown.open(), None);
+            dropdown.toggle(menu, true);
+            assert!(dropdown.close());
+            assert_eq!(dropdown.open(), None);
+        }
     }
 
     #[test]

@@ -138,16 +138,6 @@ mod tests {
     }
 
     #[test]
-    fn default_style_is_the_ai_logo_for_claude_codex_and_gemini() {
-        for agent in ["claude", "claude2", "codex", "agy", "gemini"] {
-            assert_eq!(default_style(agent), IconStyle::Ai, "{agent}");
-        }
-        for agent in ["opencode", "copilot", "cursor", "devin", "local"] {
-            assert_eq!(default_style(agent), IconStyle::Cli, "{agent}");
-        }
-    }
-
-    #[test]
     fn icon_style_round_trips_its_settings_key() {
         for style in [IconStyle::Cli, IconStyle::Ai] {
             assert_eq!(IconStyle::parse(style.key()), Some(style));

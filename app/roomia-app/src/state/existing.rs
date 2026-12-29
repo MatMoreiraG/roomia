@@ -156,15 +156,6 @@ mod tests {
         leaders::filter_leftovers(own, runners, &parents, job_processes, worktrees, leftovers)
     }
 
-    fn filter_leftovers(
-        own: u32,
-        runners: &[u32],
-        processes: &[roomia_term::reap::Process],
-        leftovers: Vec<LeftoverProcess>,
-    ) -> Leftovers {
-        filter_leftovers_with_job_processes(own, runners, processes, &[], &[], leftovers)
-    }
-
     fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
         while start.elapsed() < limit {
@@ -332,313 +323,291 @@ mod tests {
         }
     }
 
+    /// One split of leftovers by the app (pid 100). A `None` expectation is not checked.
+    #[derive(Default)]
+    struct Split {
+        case: &'static str,
+        runners: Vec<u32>,
+        processes: Vec<roomia_term::reap::Process>,
+        details: Vec<ProcessDetails>,
+        worktrees: Vec<PathBuf>,
+        leftovers: Vec<LeftoverProcess>,
+        remaining: Option<Vec<LeftoverProcess>>,
+        jobs: Option<Vec<LeftoverProcess>>,
+        replaced: Option<Vec<LeftoverProcess>>,
+        resume: Option<Resume>,
+    }
+
     #[test]
     fn filter_leftovers_drops_the_app_and_everything_under_it() {
-        let processes = [
-            fake_process(100, 1),   // the app
-            fake_process(101, 100), // a terminal it started
-            fake_process(102, 101), // the leader's CLI
-            fake_process(103, 102), // the new session's MCP server
-            fake_process(200, 1),   // the old leader's process
+        let app_alone = || vec![fake_process(100, 1)];
+
+        // A job runner (400) with the merge gate's test processes under it, plus an unrelated
+        // process (200) the old leader started.
+        let gate = vec![
+            leftover(400, "roomia"),
+            leftover(401, "cargo"),
+            leftover(402, "rustc"),
+            leftover(403, "bwrap"),
+            leftover(404, "opencode"),
         ];
-        let split = filter_leftovers(
-            100,
-            &[],
-            &processes,
+
+        let without_runner = vec![leftover(401, "cargo"), leftover(402, "rustc")];
+
+        let directory = PathBuf::from("/home/user/.local/state/roomia/worktrees");
+        let checkout = directory.join("room-a1b2c/checkout");
+        let integration = directory.join("workspace-key.integration/checkout");
+        let worktrees = vec![checkout.clone(), integration.clone()];
+        let worktree_processes = || {
             vec![
-                leftover(100, "roomia-app"),
-                leftover(101, "sh"),
-                leftover(103, "roomia"),
-                leftover(200, "sleep"),
-            ],
-        );
-        assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
-        assert!(split.jobs.is_empty());
-        assert!(split.replaced.is_empty());
-    }
-
-    #[test]
-    fn filter_leftovers_skips_what_is_not_the_old_leaders() {
-        let processes = [fake_process(100, 1)];
-        let details = [job_process(500, &["/usr/bin/roomia", "mcp"], None)];
-        let split = filter_leftovers_with_job_processes(
-            100,
-            &[],
-            &processes,
-            &details,
-            &[],
+                fake_process(100, 1),
+                fake_process(400, 1),   // an agent in this job's checkout
+                fake_process(401, 400), // a subprocess that changed its working folder
+                fake_process(600, 1),   // the merge gate in the integration checkout
+                fake_process(601, 600), // cargo
+                fake_process(500, 1),   // an unrelated process in a neighboring checkout
+            ]
+        };
+        let worktree_details = || {
             vec![
-                leftover(900, "roomia-app"),
-                leftover(500, "roomia"),
-                leftover(501, "cargo"),
-                leftover(502, "rustc"),
-                leftover(503, "roomia (deleted)"),
-                leftover(200, "sleep"),
-            ],
-        );
-        assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
-        assert_eq!(split.replaced, vec![leftover(503, "roomia (deleted)")]);
-        let none = filter_leftovers(100, &[], &processes, vec![leftover(501, "cargo")]);
-        assert_eq!(none.into_resume(), Resume::Ready);
-    }
-
-    #[test]
-    fn filter_leftovers_separates_a_binary_replaced_by_an_install() {
-        let processes = [fake_process(100, 1)];
-        let split = filter_leftovers(
-            100,
-            &[],
-            &processes,
-            vec![leftover(300, "roomia (deleted)"), leftover(301, "claude")],
-        );
-        assert_eq!(split.remaining, vec![leftover(301, "claude")]);
-        assert_eq!(split.replaced, vec![leftover(300, "roomia (deleted)")]);
-    }
-
-    #[test]
-    fn a_replaced_binary_that_can_still_write_blocks() {
-        let details = [
-            job_process(
-                300,
-                &["/usr/bin/roomia", "--room", "/r", "call", "codex"],
-                None,
-            ),
-            job_process(301, &["/usr/bin/roomia", "worker"], None),
+                job_process(400, &["agent"], Some(&checkout.join("src"))),
+                job_process(401, &["cargo"], None),
+                job_process(600, &["sh"], Some(&integration)),
+                job_process(601, &["cargo"], None),
+                job_process(
+                    500,
+                    &["cargo"],
+                    Some(Path::new(
+                        "/home/user/.local/state/roomia/worktrees-old/room-other/checkout",
+                    )),
+                ),
+            ]
+        };
+        let in_worktrees = vec![
+            leftover(400, "opencode"),
+            leftover(401, "rustc"),
+            leftover(600, "bwrap"),
+            leftover(601, "cargo"),
         ];
-        let leftovers = vec![
+
+        let still_writing = vec![
             leftover(300, "roomia (deleted)"),
             leftover(301, "roomia (deleted)"),
             leftover(302, "claude (deleted)"),
         ];
-        let split = filter_leftovers_with_job_processes(
-            100,
-            &[],
-            &[fake_process(100, 1)],
-            &details,
-            &[],
-            leftovers.clone(),
-        );
-        assert_eq!(split.remaining, leftovers);
-        assert!(split.replaced.is_empty());
-    }
 
-    #[test]
-    fn a_replaced_binary_alone_does_not_block() {
-        let split = filter_leftovers(
-            100,
-            &[],
-            &[fake_process(100, 1)],
-            vec![leftover(300, "roomia (deleted)")],
-        );
-        assert!(split.remaining.is_empty());
-        assert_eq!(split.replaced, vec![leftover(300, "roomia (deleted)")]);
-        assert_eq!(split.into_resume(), Resume::Ready);
-    }
-
-    #[test]
-    fn filter_leftovers_groups_a_job_runner_and_its_descendants() {
-        // A job runner (400) with the merge gate's test processes under it, plus an unrelated
-        // process (200) the old leader started.
-        let processes = [
-            fake_process(100, 1),   // the app
-            fake_process(400, 1),   // the job runner (`roomia job-run`)
-            fake_process(401, 400), // cargo
-            fake_process(402, 401), // rustc
-            fake_process(403, 400), // bwrap
-            fake_process(404, 403), // opencode
-            fake_process(200, 1),   // the old leader's process
-        ];
-        let split = filter_leftovers(
-            100,
-            &[400],
-            &processes,
-            vec![
-                leftover(400, "roomia"),
-                leftover(401, "cargo"),
-                leftover(402, "rustc"),
-                leftover(403, "bwrap"),
-                leftover(404, "opencode"),
-                leftover(200, "sleep"),
-            ],
-        );
-        assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
-        assert_eq!(
-            split.jobs,
-            vec![
-                leftover(400, "roomia"),
-                leftover(401, "cargo"),
-                leftover(402, "rustc"),
-                leftover(403, "bwrap"),
-                leftover(404, "opencode"),
-            ]
-        );
-        assert!(split.replaced.is_empty());
-    }
-
-    #[test]
-    fn a_job_runner_tree_alone_does_not_block() {
-        let processes = [
-            fake_process(100, 1),
-            fake_process(400, 1),
-            fake_process(401, 400),
-        ];
-        let split = filter_leftovers(
-            100,
-            &[400],
-            &processes,
-            vec![leftover(400, "roomia"), leftover(401, "cargo")],
-        );
-        assert!(split.remaining.is_empty());
-        assert_eq!(split.jobs.len(), 2);
-        assert_eq!(split.into_resume(), Resume::Ready);
-    }
-
-    #[test]
-    fn groups_a_roomia_job_run_and_its_descendants_without_a_recorded_runner() {
-        let processes = [
-            fake_process(100, 1),
-            fake_process(400, 1),   // a `roomia job-run` process
-            fake_process(401, 400), // cargo
-            fake_process(402, 401), // rustc
-            fake_process(200, 1),   // the old leader's process
-        ];
-        let job_processes = [job_process(
-            400,
-            &["/usr/bin/roomia", "--room", "/room", "job-run", "a1b2c"],
-            None,
-        )];
-        let split = filter_leftovers_with_job_processes(
-            100,
-            &[],
-            &processes,
-            &job_processes,
-            &[],
-            vec![
-                leftover(401, "cargo"),
-                leftover(402, "rustc"),
-                leftover(200, "sleep"),
-            ],
-        );
-        assert_eq!(
-            split.jobs,
-            vec![leftover(401, "cargo"), leftover(402, "rustc")]
-        );
-        assert_eq!(split.remaining, vec![leftover(200, "sleep")]);
-        assert_eq!(
-            split.into_resume(),
-            Resume::AskAbout(Leftovers {
-                remaining: vec![leftover(200, "sleep")],
-                jobs: vec![leftover(401, "cargo"), leftover(402, "rustc")],
-                replaced: Vec::new(),
-            })
-        );
-    }
-
-    #[test]
-    fn groups_worktree_processes_and_descendants_but_keeps_unrelated_processes() {
-        let directory = PathBuf::from("/home/user/.local/state/roomia/worktrees");
-        let checkout = directory.join("room-a1b2c/checkout");
-        let integration = directory.join("workspace-key.integration/checkout");
-        let processes = [
-            fake_process(100, 1),
-            fake_process(400, 1),   // an agent in this job's checkout
-            fake_process(401, 400), // a subprocess that changed its working folder
-            fake_process(600, 1),   // the merge gate in the integration checkout
-            fake_process(601, 600), // cargo
-            fake_process(500, 1),   // an unrelated process in a neighboring checkout
-        ];
-        let job_processes = [
-            job_process(400, &["agent"], Some(&checkout.join("src"))),
-            job_process(401, &["cargo"], None),
-            job_process(600, &["sh"], Some(&integration)),
-            job_process(601, &["cargo"], None),
-            job_process(
-                500,
-                &["cargo"],
-                Some(Path::new(
-                    "/home/user/.local/state/roomia/worktrees-old/room-other/checkout",
-                )),
-            ),
-        ];
-        let split = filter_leftovers_with_job_processes(
-            100,
-            &[],
-            &processes,
-            &job_processes,
-            &[checkout.clone(), integration.clone()],
-            vec![
-                leftover(400, "opencode"),
-                leftover(401, "rustc"),
-                leftover(600, "bwrap"),
-                leftover(601, "cargo"),
-                leftover(500, "make"),
-            ],
-        );
-        assert_eq!(
-            split.jobs,
-            vec![
-                leftover(400, "opencode"),
-                leftover(401, "rustc"),
-                leftover(600, "bwrap"),
-                leftover(601, "cargo"),
-            ]
-        );
-        assert_eq!(split.remaining, vec![leftover(500, "make")]);
-
-        let jobs_only = filter_leftovers_with_job_processes(
-            100,
-            &[],
-            &processes,
-            &job_processes,
-            &[checkout, integration],
-            vec![
-                leftover(400, "opencode"),
-                leftover(401, "rustc"),
-                leftover(600, "bwrap"),
-                leftover(601, "cargo"),
-            ],
-        );
-        assert_eq!(jobs_only.into_resume(), Resume::Ready);
-    }
-
-    /// A process is a job's only while it is under the runner; an unrelated process, or one
-    /// under a runner that is not a live job, still needs a decision.
-    #[test]
-    fn a_process_outside_every_live_runner_still_remains() {
-        let processes = [
-            fake_process(100, 1),
-            fake_process(400, 1),   // a live job runner
-            fake_process(401, 400), // its child
-            fake_process(500, 1),   // a runner of a finished job, not passed in
-            fake_process(501, 500),
-        ];
-        let split = filter_leftovers(
-            100,
-            &[400],
-            &processes,
-            vec![
-                leftover(401, "cargo"),
-                leftover(500, "roomia"),
-                leftover(501, "make"),
-            ],
-        );
-        assert_eq!(
-            split.remaining,
-            vec![leftover(500, "roomia"), leftover(501, "make")]
-        );
-        assert_eq!(split.jobs, vec![leftover(401, "cargo")]);
-    }
-
-    /// A process under the app is dropped even when its pid is also named as a job runner.
-    #[test]
-    fn own_processes_win_over_job_grouping() {
-        let processes = [
-            fake_process(100, 1),
-            fake_process(400, 100),
-            fake_process(401, 400),
-        ];
-        let split = filter_leftovers(100, &[400], &processes, vec![leftover(401, "cargo")]);
-        assert_eq!(split, Leftovers::default());
+        for split in [
+            Split {
+                case: "the app and everything under it is dropped",
+                processes: vec![
+                    fake_process(100, 1),   // the app
+                    fake_process(101, 100), // a terminal it started
+                    fake_process(102, 101), // the leader's CLI
+                    fake_process(103, 102), // the new session's MCP server
+                    fake_process(200, 1),   // the old leader's process
+                ],
+                leftovers: vec![
+                    leftover(100, "roomia-app"),
+                    leftover(101, "sh"),
+                    leftover(103, "roomia"),
+                    leftover(200, "sleep"),
+                ],
+                remaining: Some(vec![leftover(200, "sleep")]),
+                jobs: Some(Vec::new()),
+                replaced: Some(Vec::new()),
+                ..Split::default()
+            },
+            Split {
+                case: "what is not the old leader's is skipped",
+                processes: app_alone(),
+                details: vec![job_process(500, &["/usr/bin/roomia", "mcp"], None)],
+                leftovers: vec![
+                    leftover(900, "roomia-app"),
+                    leftover(500, "roomia"),
+                    leftover(501, "cargo"),
+                    leftover(502, "rustc"),
+                    leftover(503, "roomia (deleted)"),
+                    leftover(200, "sleep"),
+                ],
+                remaining: Some(vec![leftover(200, "sleep")]),
+                replaced: Some(vec![leftover(503, "roomia (deleted)")]),
+                ..Split::default()
+            },
+            Split {
+                case: "a build tool alone is ready",
+                processes: app_alone(),
+                leftovers: vec![leftover(501, "cargo")],
+                resume: Some(Resume::Ready),
+                ..Split::default()
+            },
+            Split {
+                case: "a binary replaced by an install is set apart",
+                processes: app_alone(),
+                leftovers: vec![leftover(300, "roomia (deleted)"), leftover(301, "claude")],
+                remaining: Some(vec![leftover(301, "claude")]),
+                replaced: Some(vec![leftover(300, "roomia (deleted)")]),
+                ..Split::default()
+            },
+            Split {
+                case: "a replaced binary that can still write blocks",
+                processes: app_alone(),
+                details: vec![
+                    job_process(
+                        300,
+                        &["/usr/bin/roomia", "--room", "/r", "call", "codex"],
+                        None,
+                    ),
+                    job_process(301, &["/usr/bin/roomia", "worker"], None),
+                ],
+                leftovers: still_writing.clone(),
+                remaining: Some(still_writing),
+                replaced: Some(Vec::new()),
+                ..Split::default()
+            },
+            Split {
+                case: "a replaced binary alone does not block",
+                processes: app_alone(),
+                leftovers: vec![leftover(300, "roomia (deleted)")],
+                remaining: Some(Vec::new()),
+                replaced: Some(vec![leftover(300, "roomia (deleted)")]),
+                resume: Some(Resume::Ready),
+                ..Split::default()
+            },
+            Split {
+                case: "a job runner and its descendants are grouped",
+                runners: vec![400],
+                processes: vec![
+                    fake_process(100, 1),   // the app
+                    fake_process(400, 1),   // the job runner (`roomia job-run`)
+                    fake_process(401, 400), // cargo
+                    fake_process(402, 401), // rustc
+                    fake_process(403, 400), // bwrap
+                    fake_process(404, 403), // opencode
+                    fake_process(200, 1),   // the old leader's process
+                ],
+                leftovers: [gate.clone(), vec![leftover(200, "sleep")]].concat(),
+                remaining: Some(vec![leftover(200, "sleep")]),
+                jobs: Some(gate),
+                replaced: Some(Vec::new()),
+                ..Split::default()
+            },
+            Split {
+                case: "a job runner's tree alone does not block",
+                runners: vec![400],
+                processes: vec![
+                    fake_process(100, 1),
+                    fake_process(400, 1),
+                    fake_process(401, 400),
+                ],
+                leftovers: vec![leftover(400, "roomia"), leftover(401, "cargo")],
+                remaining: Some(Vec::new()),
+                jobs: Some(vec![leftover(400, "roomia"), leftover(401, "cargo")]),
+                resume: Some(Resume::Ready),
+                ..Split::default()
+            },
+            Split {
+                case: "a `roomia job-run` without a recorded runner is grouped",
+                processes: vec![
+                    fake_process(100, 1),
+                    fake_process(400, 1),   // a `roomia job-run` process
+                    fake_process(401, 400), // cargo
+                    fake_process(402, 401), // rustc
+                    fake_process(200, 1),   // the old leader's process
+                ],
+                details: vec![job_process(
+                    400,
+                    &["/usr/bin/roomia", "--room", "/room", "job-run", "a1b2c"],
+                    None,
+                )],
+                leftovers: [without_runner.clone(), vec![leftover(200, "sleep")]].concat(),
+                remaining: Some(vec![leftover(200, "sleep")]),
+                jobs: Some(without_runner.clone()),
+                resume: Some(Resume::AskAbout(Leftovers {
+                    remaining: vec![leftover(200, "sleep")],
+                    jobs: without_runner,
+                    replaced: Vec::new(),
+                })),
+                ..Split::default()
+            },
+            Split {
+                case: "worktree processes are grouped and unrelated ones kept",
+                processes: worktree_processes(),
+                details: worktree_details(),
+                worktrees: worktrees.clone(),
+                leftovers: [in_worktrees.clone(), vec![leftover(500, "make")]].concat(),
+                remaining: Some(vec![leftover(500, "make")]),
+                jobs: Some(in_worktrees.clone()),
+                ..Split::default()
+            },
+            Split {
+                case: "worktree processes alone do not block",
+                processes: worktree_processes(),
+                details: worktree_details(),
+                worktrees,
+                leftovers: in_worktrees,
+                resume: Some(Resume::Ready),
+                ..Split::default()
+            },
+            // A process is a job's only while it is under the runner; an unrelated process, or
+            // one under a runner that is not a live job, still needs a decision.
+            Split {
+                case: "a process outside every live runner remains",
+                runners: vec![400],
+                processes: vec![
+                    fake_process(100, 1),
+                    fake_process(400, 1),   // a live job runner
+                    fake_process(401, 400), // its child
+                    fake_process(500, 1),   // a runner of a finished job, not passed in
+                    fake_process(501, 500),
+                ],
+                leftovers: vec![
+                    leftover(401, "cargo"),
+                    leftover(500, "roomia"),
+                    leftover(501, "make"),
+                ],
+                remaining: Some(vec![leftover(500, "roomia"), leftover(501, "make")]),
+                jobs: Some(vec![leftover(401, "cargo")]),
+                ..Split::default()
+            },
+            // A process under the app is dropped even when its pid is also named as a job
+            // runner.
+            Split {
+                case: "own processes win over job grouping",
+                runners: vec![400],
+                processes: vec![
+                    fake_process(100, 1),
+                    fake_process(400, 100),
+                    fake_process(401, 400),
+                ],
+                leftovers: vec![leftover(401, "cargo")],
+                remaining: Some(Vec::new()),
+                jobs: Some(Vec::new()),
+                replaced: Some(Vec::new()),
+                ..Split::default()
+            },
+        ] {
+            let case = split.case;
+            let got = filter_leftovers_with_job_processes(
+                100,
+                &split.runners,
+                &split.processes,
+                &split.details,
+                &split.worktrees,
+                split.leftovers,
+            );
+            if let Some(remaining) = split.remaining {
+                assert_eq!(got.remaining, remaining, "{case}");
+            }
+            if let Some(jobs) = split.jobs {
+                assert_eq!(got.jobs, jobs, "{case}");
+            }
+            if let Some(replaced) = split.replaced {
+                assert_eq!(got.replaced, replaced, "{case}");
+            }
+            if let Some(resume) = split.resume {
+                assert_eq!(got.into_resume(), resume, "{case}");
+            }
+        }
     }
 
     /// The whole "resume here and end the other" path with stand-ins: the other leader (started

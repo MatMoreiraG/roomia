@@ -97,36 +97,36 @@ fn warm_cache() -> (GraphState, SceneCache, Arc<crate::theme::Theme>, Budget) {
 #[test]
 fn a_camera_change_reuses_the_base_and_builds_a_scene_equal_to_a_direct_one() {
     let (mut graph, mut cache, theme, high) = warm_cache();
-    graph.camera.zoom_at([600.0, 400.0], 1.5);
-    settle_camera(&mut graph);
-    let (zoomed, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(!kept && cache.base_builds == 1, "a zoom");
-    graph.camera.pan_by([40.0, -25.0]);
-    settle_camera(&mut graph);
-    let (panned, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(!kept && cache.base_builds == 1, "a pan");
-    assert!(!Rc::ptr_eq(&zoomed, &panned));
-    graph.lens = Lens { d: 0.3 };
-    let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(!kept && cache.base_builds == 1, "the lens");
-}
-
-#[test]
-fn a_hover_or_a_held_node_reuses_the_base() {
-    let (mut graph, mut cache, theme, high) = warm_cache();
-    for hover in [Some(3), Some(7), None] {
-        graph.hover = hover;
-        let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
-        assert!(!kept && cache.base_builds == 1, "hover {hover:?}");
+    let changes: [(&str, fn(&mut GraphState)); 7] = [
+        ("a zoom", |graph| {
+            graph.camera.zoom_at([600.0, 400.0], 1.5);
+            settle_camera(graph);
+        }),
+        ("a pan", |graph| {
+            graph.camera.pan_by([40.0, -25.0]);
+            settle_camera(graph);
+        }),
+        ("the lens", |graph| graph.lens = Lens { d: 0.3 }),
+        ("a hover", |graph| graph.hover = Some(3)),
+        ("another hover", |graph| graph.hover = Some(7)),
+        ("the hover leaving", |graph| graph.hover = None),
+        ("a held node", |graph| {
+            graph.drag = Drag::Node {
+                node: 1,
+                grab: [0.0, 0.0],
+                last: [300.0, 300.0],
+                moved: 0.0,
+            };
+        }),
+    ];
+    let mut last = None;
+    for (what, change) in changes {
+        change(&mut graph);
+        let (scene, kept) = cached(&mut cache, &graph, None, &theme, &high);
+        assert!(!kept && cache.base_builds == 1, "{what}");
+        assert!(last.is_none_or(|last| !Rc::ptr_eq(&last, &scene)), "{what}");
+        last = Some(scene);
     }
-    graph.drag = Drag::Node {
-        node: 1,
-        grab: [0.0, 0.0],
-        last: [300.0, 300.0],
-        moved: 0.0,
-    };
-    let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(!kept && cache.base_builds == 1, "a held node");
     // Back to a view seen before the base changed nothing: the scene is kept again.
     let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
     assert!(kept && cache.base_builds == 1);
@@ -184,6 +184,9 @@ fn the_map_level_reuses_its_base_for_a_region_hover_and_rebuilds_for_a_new_level
     let (mut graph, mut cache, theme, snapshot) = map_cache();
     let high = budget(Density::High);
     assert_eq!(cache.base_builds, 1);
+    // Nothing changed: the scene is kept, lands and all.
+    let (scene, kept) = cached(&mut cache, &graph, None, &theme, &high);
+    assert!(kept && !scene.lands.is_empty());
     for hover in [Some(0), Some(1), None] {
         graph.hover_region = hover;
         let (scene, kept) = cached(&mut cache, &graph, None, &theme, &high);
@@ -193,6 +196,10 @@ fn the_map_level_reuses_its_base_for_a_region_hover_and_rebuilds_for_a_new_level
     settle_camera(&mut graph);
     let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
     assert!(!kept && cache.base_builds == 1, "a pan");
+    // A rebuilt Map level (a filter or a new layout) is a new scene.
+    graph.map_level = graph.map_level.as_ref().map(|level| level.clone());
+    let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
+    assert!(kept, "the same Map level");
     let (_, _, level) = apply_ui_cost(&graph, &snapshot);
     graph.map_level = Some(Rc::new(level));
     let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
@@ -369,42 +376,4 @@ fn a_kept_scene_keeps_its_paths_for_one_window_position() {
     // The paths hold window positions, so a moved graph makes them again.
     let moved = scene.paths_at(point(px(30.0), px(20.0)));
     assert!(!Rc::ptr_eq(&first, &moved));
-}
-
-#[test]
-fn the_map_level_scene_is_kept_with_its_lands_and_cables() {
-    let theme = Arc::new(crate::theme::Theme::default());
-    let high = budget(Density::High);
-    let notes = realistic_vault(400, 3);
-    let snapshot = Snapshot::new(
-        std::path::PathBuf::from("/tmp/vault"),
-        notes.clone(),
-        false,
-        Vec::new(),
-        0,
-    );
-    let mut graph = settled(&notes);
-    let (_, _, level) = apply_ui_cost(&graph, &snapshot);
-    graph.map_level = Some(Rc::new(level));
-    graph
-        .camera
-        .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
-    settle_camera(&mut graph);
-    assert_eq!(graph.level(), Level::Map);
-    let mut cache = SceneCache::default();
-    let (scene, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(!kept && !scene.lands.is_empty());
-    let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(kept);
-    graph.hover_region = Some(0);
-    let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(!kept, "a land hovered");
-    // A rebuilt Map level (a filter or a new layout) is a new scene.
-    graph.map_level = graph.map_level.as_ref().map(|level| level.clone());
-    let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(kept, "the same Map level");
-    let (_, _, level) = apply_ui_cost(&graph, &snapshot);
-    graph.map_level = Some(Rc::new(level));
-    let (_, kept) = cached(&mut cache, &graph, None, &theme, &high);
-    assert!(!kept, "a new Map level");
 }

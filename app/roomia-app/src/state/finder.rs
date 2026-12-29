@@ -998,43 +998,39 @@ mod tests {
         let a = links(&["Idea", "idea", "Idea#Part"]);
         let b = links(&["idea|shown", " IDEA ", ""]);
         let c = links(&["Idea#x|y"]);
-        let notes = [linking("a", &a), linking("b", &b), linking("c", &c)];
-        assert_eq!(missing_concepts(&notes, 3), vec![mc("Idea", 3)]);
-        assert!(missing_concepts(&notes, 4).is_empty());
-    }
+        let normalised = [linking("a", &a), linking("b", &b), linking("c", &c)];
 
-    #[test]
-    fn explained_targets_are_not_missing() {
+        // Targets a title, an alias or a stem explains are not missing.
         let l = links(&["Graph View", "Maps", "stem-note", "Nothing"]);
         let aliases = ["maps"];
         let mut titled = note("stem-note", "graph view");
         titled.aliases = &aliases;
-        let notes = [linking("a", &l), linking("b", &l), linking("c", &l), titled];
-        assert_eq!(missing_concepts(&notes, 3), vec![mc("Nothing", 3)]);
-    }
+        let explained = [linking("a", &l), linking("b", &l), linking("c", &l), titled];
 
-    #[test]
-    fn a_self_link_does_not_count() {
+        // A self link does not count.
         let own = links(&["Me"]);
         let mut me = note("me", "Me");
         me.links = &own;
         let other = links(&["Ghost"]);
         let ghost = links(&["Ghost", "Me"]);
-        let notes = [me, linking("a", &other), linking("b", &ghost)];
-        assert!(missing_concepts(&notes, 1).iter().all(|c| c.term != "Me"));
-        assert_eq!(missing_concepts(&notes, 2), vec![mc("Ghost", 2)]);
-    }
+        let selfish = [me, linking("a", &other), linking("b", &ghost)];
+        assert!(missing_concepts(&selfish, 1).iter().all(|c| c.term != "Me"));
 
-    #[test]
-    fn missing_concepts_sort_by_count_then_term() {
-        let a = links(&["beta", "alpha", "gamma"]);
-        let b = links(&["beta", "alpha"]);
-        let c = links(&["beta"]);
-        let notes = [linking("a", &a), linking("b", &b), linking("c", &c)];
-        assert_eq!(
-            missing_concepts(&notes, 2),
-            vec![mc("beta", 3), mc("alpha", 2)]
-        );
+        // Sorted by count, then term.
+        let d = links(&["beta", "alpha", "gamma"]);
+        let e = links(&["beta", "alpha"]);
+        let f = links(&["beta"]);
+        let counted = [linking("a", &d), linking("b", &e), linking("c", &f)];
+
+        for (notes, min_notes, expected) in [
+            (&normalised[..], 3, vec![mc("Idea", 3)]),
+            (&normalised[..], 4, Vec::new()),
+            (&explained[..], 3, vec![mc("Nothing", 3)]),
+            (&selfish[..], 2, vec![mc("Ghost", 2)]),
+            (&counted[..], 2, vec![mc("beta", 3), mc("alpha", 2)]),
+        ] {
+            assert_eq!(missing_concepts(notes, min_notes), expected);
+        }
     }
 
     #[test]

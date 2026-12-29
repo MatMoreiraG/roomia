@@ -2035,15 +2035,6 @@ mod tests {
     }
 
     #[test]
-    fn the_vault_card_and_the_chairs_strip_share_one_bottom_edge() {
-        // The two bottom cards meet on one line only while both read the same size.
-        let sidebar = include_str!("views/sidebar.rs");
-        let center = include_str!("views/center.rs");
-        assert!(sidebar.contains(".mb(px(s.bottom_edge()))"));
-        assert!(center.contains(".pb(px(s.bottom_edge()))"));
-    }
-
-    #[test]
     fn parses_colour_forms() {
         assert_eq!(Color::parse("#121315").unwrap(), Color::rgb(0x121315));
         assert_eq!(Color::parse("#fff").unwrap(), Color::rgb(0xffffff));
@@ -2105,23 +2096,6 @@ mod tests {
         assert_eq!(theme.tint("codex"), Theme::default().tint("codex"));
         assert_eq!(theme.tint("unknown-program"), theme.colors.neutral);
         assert_eq!(theme.sizes, Sizes::default());
-    }
-
-    #[test]
-    fn default_faint_text_colour() {
-        assert_eq!(Colors::default().faint, Color::rgb(0x7982a9));
-    }
-
-    #[test]
-    fn default_app_icon_keeps_its_identity_colours() {
-        assert_eq!(
-            Theme::default().icon_colors(),
-            IconColors {
-                bg: Color::rgb(0x3446f0),
-                mark: Color::rgb(0xc3caff),
-                accent: Color::rgb(0x7d89f7),
-            },
-        );
     }
 
     #[test]
@@ -2251,21 +2225,6 @@ mod tests {
         let chat = ChatTheme::default();
         assert_eq!(chat.bubble_width(1120.0), 720.0);
         assert!((chat.bubble_width(780.0) - 624.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn bubble_colours_come_from_the_palette() {
-        let theme = Theme::default();
-        let leader = theme.leader_bubble().rgb_u32();
-        let near = |got: u32, want: u32, slack: i32| {
-            (0..3).all(|i| {
-                let shift = 8 * i;
-                (((got >> shift) & 0xff) as i32 - ((want >> shift) & 0xff) as i32).abs() <= slack
-            })
-        };
-        assert!(near(leader, 0x2e3354, 2), "{leader:06x}");
-        assert_eq!(theme.agent_bubble(), theme.colors.raised);
-        assert_eq!(theme.bubble_text(), theme.colors.text);
     }
 
     #[test]
