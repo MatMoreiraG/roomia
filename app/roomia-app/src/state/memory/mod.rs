@@ -95,8 +95,10 @@ use super::graph_map::{
     BiomeMap, OCEAN, SUBREGION_MIN, assign_subregions, label_propagate, subdivide,
 };
 use super::graph_prepare::{
-    BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate, link_lists,
+    BuiltGraph, BuiltShape, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate,
+    ShapeBuffer, ShapeSwitchJob, link_lists,
 };
+use super::graph_shape::GraphShape;
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
 use super::hardware::Knobs;
 use super::lands::{Lands, is_wiki};

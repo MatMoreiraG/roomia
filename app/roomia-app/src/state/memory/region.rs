@@ -678,6 +678,7 @@ impl GraphState {
                 .map(|(i, key)| (key, i))
                 .collect(),
             input,
+            shape_buffer: self.shape_buffer.clone(),
         }
     }
 
