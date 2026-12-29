@@ -30,6 +30,7 @@ const GUARDED_MODULES: &[&str] = &[
     "crates/roomia-core/src/platform/linux/test_support.rs", // platform/mod.rs loads it on Linux.
     "crates/roomia-core/src/platform/terminal.rs", // platform/mod.rs loads it on Linux and macOS.
     "crates/roomia-core/src/room_locator/journal.rs", // room_locator.rs loads it on Linux GNU.
+    "crates/roomia-core/src/room_locator/journal/tests.rs", // journal.rs loads it in Unix tests.
 ];
 
 // In these files, only items with an explicit Linux cfg get the exception.
