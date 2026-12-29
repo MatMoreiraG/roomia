@@ -121,13 +121,7 @@ fn read_blame(
             if cancel.is_cancelled() {
                 return Ok(None);
             }
-            let agent = match &origin {
-                Origin::Job { id, agent, .. } => {
-                    let facts = jobs.get(id);
-                    facts.agent.or(facts.account).or_else(|| agent.clone())
-                }
-                _ => None,
-            };
+            let agent = origin_agent(&origin, &mut jobs);
             attribution.insert(sha, CommitAttribution { origin, agent });
         }
     }
@@ -194,11 +188,28 @@ pub(super) fn relative_age(seconds: i64) -> String {
     words::age_just_now().into()
 }
 
-pub(super) fn heat_bucket(seconds: i64) -> usize {
-    [365 * DAY, 90 * DAY, 30 * DAY, 7 * DAY]
-        .into_iter()
-        .filter(|age| seconds < *age)
-        .count()
+pub(super) fn origin_agent(origin: &Origin, jobs: &mut JobFactsCache) -> Option<String> {
+    match origin {
+        Origin::Job { id, agent, .. } => {
+            let facts = jobs.get(id);
+            facts.agent.or(facts.account).or_else(|| agent.clone())
+        }
+        Origin::Leader { account } => Some(account.clone()),
+        Origin::OutsideAi { tool } => Some(tool.clone()),
+        _ => None,
+    }
+}
+
+pub(super) fn program(agent: &str) -> String {
+    crate::state::room::program_of(&agent.to_ascii_lowercase()).to_owned()
+}
+
+impl CommitAttribution {
+    pub(super) fn color(&self, theme: &Theme) -> crate::theme::Color {
+        self.agent
+            .as_deref()
+            .map_or(theme.colors.faint, |agent| theme.tint(&program(agent)))
+    }
 }
 
 pub(super) fn hunk_starts_at(hunk: &BlameHunk, line: u32) -> bool {
@@ -257,11 +268,17 @@ mod tests {
     }
 
     #[test]
-    fn heat_increases_for_newer_commits() {
-        for (age, bucket) in [(365 * DAY, 0), (90 * DAY, 1), (30 * DAY, 2), (7 * DAY, 3)] {
-            assert_eq!(heat_bucket(age), bucket);
-            assert_eq!(heat_bucket(age - 1), bucket + 1);
-        }
+    fn gutter_uses_the_program_tint_for_agent_instances() {
+        let theme = Theme::default();
+        let mut attribution = CommitAttribution {
+            origin: Origin::Leader {
+                account: "codex2".into(),
+            },
+            agent: Some("codex2".into()),
+        };
+        assert_eq!(attribution.color(&theme), theme.tint("codex"));
+        attribution.agent = None;
+        assert_eq!(attribution.color(&theme), theme.colors.faint);
     }
 
     #[test]

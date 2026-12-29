@@ -1,4 +1,9 @@
 use super::*;
+use roomia_core::attribution::{self, Ancestry, CommitFacts};
+use std::{
+    io::{BufRead, BufReader},
+    process::Stdio,
+};
 
 impl ProjectView {
     pub(super) fn watch(root: PathBuf, file_cap: usize, cx: &mut Context<Self>) -> Task<()> {
@@ -183,7 +188,8 @@ impl GitFolder {
 }
 
 pub(super) struct ProjectRead {
-    pub(super) index: PathIndex,
+    pub(super) index: Arc<PathIndex>,
+    head: Option<String>,
     pub(super) git_label: Option<String>,
     pub(super) took: Duration,
 }
@@ -194,6 +200,7 @@ impl ProjectRead {
         if !root.is_dir() {
             return Err(words::workspace_unavailable().into());
         }
+        let mut head = None;
         let (index, git_label) = if let Some(repo) = repo {
             let paths = git(
                 root,
@@ -217,6 +224,12 @@ impl ProjectRead {
                     ".",
                 ],
             )?;
+            head = status
+                .split(|b| *b == 0)
+                .take_while(|line| line.starts_with(b"#"))
+                .find_map(|line| line.strip_prefix(b"# branch.oid "))
+                .filter(|oid| !oid.is_empty() && oid.iter().all(u8::is_ascii_hexdigit))
+                .map(|oid| String::from_utf8_lossy(oid).into_owned());
             let mut changes = project_tree::parse_status(&status);
             changes.retain_mut(|change| {
                 let Some(path) = change.path.strip_prefix(&repo.prefix) else {
@@ -249,7 +262,8 @@ impl ProjectRead {
             (project_tree::walk_dir(root, cap), None)
         };
         Ok(Self {
-            index,
+            index: Arc::new(index),
+            head,
             git_label,
             took: start.elapsed(),
         })
@@ -257,10 +271,7 @@ impl ProjectRead {
 }
 
 pub(in crate::views) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = roomia_platform::programs::git()
-        .current_dir(root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
+    let output = git_command(root)
         .args(args)
         .output()
         .map_err(|error| words::could_not_run_git(&error.to_string()))?;
@@ -269,6 +280,222 @@ pub(in crate::views) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Strin
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
     }
+}
+
+fn git_command(root: &Path) -> std::process::Command {
+    let mut command = roomia_platform::programs::git();
+    command
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"]);
+    command
+}
+
+// Owned by one workspace and room. Replacing the cache also cancels publication
+// from the previous HEAD. Only one folder walk runs at a time.
+#[derive(Default)]
+pub(super) struct History {
+    head: String,
+    folders: HashMap<String, FolderHistory>,
+    loading: Option<Task<()>>,
+}
+
+type FolderHistory = HashMap<String, Arc<LastCommit>>;
+
+pub(super) struct LastCommit {
+    pub subject: String,
+    pub author: String,
+    pub agent: Option<String>,
+    pub time: DateTime<Utc>,
+}
+
+impl History {
+    pub(super) fn get(&self, dir: &str, name: &str) -> Option<&LastCommit> {
+        self.folders.get(dir)?.get(name).map(Arc::as_ref)
+    }
+}
+
+impl ProjectView {
+    pub(super) fn load_history(&mut self, cx: &mut Context<Self>) {
+        let (ProjectSource::Workspace(root), Some(Ok(read))) = (&self.source, &self.read) else {
+            return;
+        };
+        let Some(head) = &read.head else {
+            self.history = History::default();
+            return;
+        };
+        if self.history.head != *head {
+            self.history = History {
+                head: head.clone(),
+                ..Default::default()
+            };
+        }
+        let dir = self.listing.dir();
+        if self.history.loading.is_some() || self.history.folders.contains_key(dir) {
+            return;
+        }
+        let dir = dir.to_owned();
+        let room = self.room_dir(root);
+        let root = root.clone();
+        let head = head.clone();
+        let index = read.index.clone();
+        self.history.loading = Some(cx.spawn(async move |this, cx| {
+            let (dir, commits) = cx
+                .background_spawn(async move {
+                    let names = index
+                        .children(&dir)
+                        .into_iter()
+                        .filter(|child| index.has_history(child))
+                        .map(|child| child.name)
+                        .collect();
+                    let commits = folder_history(&root, &room, &dir, &head, names);
+                    (dir, commits)
+                })
+                .await;
+            this.update(cx, |view, cx| {
+                view.history.folders.insert(dir, commits);
+                view.history.loading = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+}
+
+fn folder_history(
+    root: &Path,
+    room: &Path,
+    dir: &str,
+    head: &str,
+    mut names: HashSet<String>,
+) -> FolderHistory {
+    if names.is_empty() {
+        return HashMap::new();
+    }
+    let path = if dir.is_empty() { "." } else { dir };
+    let Ok(mut child) = git_command(root)
+        .args([
+            "--literal-pathspecs",
+            "log",
+            "--no-show-signature",
+            "--no-notes",
+            "--no-renames",
+            "--diff-merges=combined",
+            "--relative",
+            "--name-only",
+            "-z",
+            "--format=%x00%ct%x00%P%x00%an%x00%s%x00%(trailers:only,unfold)",
+            head,
+            "--",
+            path,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return HashMap::new();
+    };
+    let stdout = child.stdout.take().expect("piped stdout");
+    let commits = read_history(BufReader::new(stdout), room, dir, &mut names);
+    if names.is_empty() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    if names.is_empty() || status.is_ok_and(|status| status.success()) {
+        commits
+    } else {
+        HashMap::new()
+    }
+}
+
+// Git separates names with NUL and prefixes each header with an extra NUL.
+// A merge may have no paths. Strip only Git's first newline, never path whitespace.
+fn read_history(
+    input: impl BufRead,
+    room: &Path,
+    dir: &str,
+    names: &mut HashSet<String>,
+) -> FolderHistory {
+    let mut fields = input.split(0).map_while(Result::ok);
+    let mut jobs = JobFactsCache::new(room);
+    let mut commits = HashMap::new();
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let ancestry = Ancestry::default();
+    while !names.is_empty() {
+        let Some(seconds) = fields.find(|field| !field.is_empty()) else {
+            break;
+        };
+        let Some(time) = std::str::from_utf8(&seconds)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .and_then(|t| DateTime::from_timestamp(t, 0))
+        else {
+            break;
+        };
+        let (Some(parents), Some(author), Some(subject), Some(trailers)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            break;
+        };
+        // Combined merge diffs use an extra NUL where ordinary diffs use a newline.
+        let merge = parents.contains(&b' ');
+        if merge && !fields.next().is_some_and(|field| field.is_empty()) {
+            break;
+        }
+        let mut commit = None;
+        for (i, raw) in fields
+            .by_ref()
+            .take_while(|field| !field.is_empty())
+            .enumerate()
+        {
+            let raw = if !merge && i == 0 {
+                raw.strip_prefix(b"\n").unwrap_or(&raw)
+            } else {
+                &raw
+            };
+            let path = String::from_utf8_lossy(raw);
+            let Some(name) = path.strip_prefix(&prefix).and_then(|p| p.split('/').next()) else {
+                continue;
+            };
+            if !names.remove(name) {
+                continue;
+            }
+            let last = commit.get_or_insert_with(|| {
+                let facts = CommitFacts {
+                    subject: String::from_utf8_lossy(&subject).into_owned(),
+                    author: String::from_utf8_lossy(&author).into_owned(),
+                    trailers: String::from_utf8_lossy(&trailers)
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                        .collect(),
+                    parents: String::from_utf8_lossy(&parents)
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect(),
+                    ..Default::default()
+                };
+                // Only direct evidence here. Building merge ancestry would issue additional git logs.
+                let agent =
+                    blame::origin_agent(&attribution::resolve(&facts, &ancestry), &mut jobs);
+                Arc::new(LastCommit {
+                    subject: facts.subject,
+                    author: facts.author,
+                    agent,
+                    time,
+                })
+            });
+            commits.insert(name.to_owned(), Arc::clone(last));
+            if names.is_empty() {
+                break;
+            }
+        }
+    }
+    commits
 }
 
 fn git_label(status: &[u8], changes: usize) -> String {
@@ -304,6 +531,26 @@ fn git_label(status: &[u8], changes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_touch_per_child_including_combined_merges_and_literal_names() {
+        let room = tempfile::tempdir().unwrap();
+        let log = b"\x00100\0a b\0Owner\0Merge\0\0\0src/lib/a\0\
+                    \x0099\0a b\0Owner\0Empty merge\0\0\0\
+                    \x0098\0a\0Owner\0Fix\0Roomia-Job: abc12\nRoomia-Agent: codex2\n\0\nsrc/lib/b\0src/a b\0\
+                    \x0097\0\0Claude Martin\0Start\0\0\nsrc/a b\0src/new\nline\0";
+        let mut names = ["lib", "a b", "new\nline"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let commits = read_history(&log[..], room.path(), "src", &mut names);
+        assert!(names.is_empty());
+        assert_eq!(commits["lib"].subject, "Merge");
+        assert_eq!(commits["a b"].subject, "Fix");
+        assert_eq!(commits["a b"].agent.as_deref(), Some("codex2"));
+        assert_eq!(commits["new\nline"].author, "Claude Martin");
+        assert!(commits["new\nline"].agent.is_none());
+    }
 
     #[test]
     fn listing_stamp_uses_folder_times_only_for_the_same_folder() {

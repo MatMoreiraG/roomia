@@ -239,6 +239,25 @@ impl PathIndex {
             .or_else(|| self.in_untracked_dir(path).then_some(Change::Untracked))
     }
 
+    /// Exclude new paths even when an older, deleted file had the same name.
+    pub fn has_history(&self, child: &Child) -> bool {
+        let tracked = |path: &str| {
+            !matches!(
+                self.change(path),
+                Some(Change::Untracked | Change::Added | Change::Renamed)
+            )
+        };
+        if !child.is_dir {
+            return tracked(&child.path);
+        }
+        let prefix = format!("{}/", child.path);
+        let start = self.paths.partition_point(|p| p < &prefix);
+        self.paths[start..]
+            .iter()
+            .take_while(|p| p.starts_with(&prefix))
+            .any(|p| tracked(p))
+    }
+
     /// True when any file under `dir` carries a mark (the dot on a folder row).
     pub fn dir_changed(&self, dir: &str) -> bool {
         let prefix = format!("{}/", dir.trim_end_matches('/'));
@@ -465,6 +484,9 @@ mod tests {
     fn files_in_an_untracked_folder_are_marked() {
         let mut i = idx(&["dir/a.txt", "dir/sub/b.txt", "dirt.txt", "top.txt"]);
         i.apply_status(&parse_status(b"? dir/\0? top.txt\0"));
+        for child in i.children("") {
+            assert_eq!(i.has_history(&child), child.name == "dirt.txt");
+        }
         assert_eq!(i.change("dir/a.txt"), Some(Change::Untracked));
         assert_eq!(i.change("dir/sub/b.txt"), Some(Change::Untracked));
         assert_eq!(i.change("top.txt"), Some(Change::Untracked));

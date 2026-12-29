@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    state::{icon_style, wiki_parts},
+    views::widgets::{agent_icon, wrapped_tip},
+};
 
 impl ProjectView {
     pub(super) fn rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -8,10 +12,15 @@ impl ProjectView {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
+        let now = Utc::now();
         let open = self.listing.file().map(OpenFile::path);
         range
             .filter_map(|ix| self.listing.rows().get(ix).map(|child| (ix, child)))
             .map(|(ix, child)| {
+                let last = self
+                    .history
+                    .get(self.listing.dir(), &child.name)
+                    .filter(|_| read.index.has_history(child));
                 let changed = if child.is_dir {
                     read.index.dir_changed(&child.path)
                 } else {
@@ -50,6 +59,7 @@ impl ProjectView {
                     ))
                     .child(
                         div()
+                            .when(last.is_some(), |el| el.w(relative(0.33)))
                             .min_w_0()
                             .truncate()
                             .text_color(hsla(name))
@@ -57,6 +67,67 @@ impl ProjectView {
                     )
                     .when(changed, |el| {
                         el.child(div().flex_none().text_color(hsla(c.warn)).child("•"))
+                    })
+                    .when_some(last, |el, last| {
+                        let who = last.agent.as_deref().unwrap_or(&last.author);
+                        let mark = if let Some(agent) = &last.agent {
+                            let program = blame::program(agent);
+                            agent_icon(
+                                icon_style::icon(theme, agent, &program),
+                                s.icon,
+                                theme.tint(&program),
+                            )
+                            .into_any_element()
+                        } else {
+                            div()
+                                .text_color(hsla(c.muted))
+                                .child(
+                                    last.author
+                                        .trim()
+                                        .chars()
+                                        .next()
+                                        .unwrap_or('?')
+                                        .to_uppercase()
+                                        .to_string(),
+                                )
+                                .into_any_element()
+                        };
+                        el.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(last.subject.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.faint))
+                                .child(wiki_parts::age(last.time, now)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(s.icon))
+                                .flex()
+                                .justify_center()
+                                .child(mark),
+                        )
+                        .tooltip(wrapped_tip(
+                            format!(
+                                "{} · {} · {}",
+                                last.subject,
+                                who,
+                                relative_age((now - last.time).num_seconds())
+                            )
+                            .into(),
+                            theme.clone(),
+                            self.code.font.clone(),
+                            s.project_list_width,
+                        ))
                     })
                     .cursor_pointer()
                     .hover(|style| style.bg(hsla(c.hover)))

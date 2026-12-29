@@ -41,7 +41,7 @@ mod header;
 mod keys;
 mod listing;
 mod watch;
-use blame::{BlameAttribution, BlameWork, blame_label, heat_bucket, hunk_starts_at, relative_age};
+use blame::{BlameAttribution, BlameWork, blame_label, hunk_starts_at, relative_age};
 pub(super) use claims::render_claims_panel;
 use file_view::{Code, OpenImageCache, TokenWindow};
 use watch::ProjectRead;
@@ -128,6 +128,7 @@ pub(super) struct ProjectView {
     every: Duration,
     file_cap: usize,
     watch: Option<Task<()>>,
+    history: watch::History,
 
     editor: String,
     project_editor: String,
@@ -171,6 +172,7 @@ impl ProjectView {
             every: Duration::ZERO,
             file_cap: 0,
             watch: None,
+            history: Default::default(),
             editor: String::new(),
             project_editor: String::new(),
             limits: Limits::from_knobs(2, 20_000),
@@ -225,6 +227,9 @@ impl ProjectView {
         self.limits = limits;
         if self.code.key != Code::key(theme) {
             self.code = Code::new(theme, cx);
+        }
+        if self.source != source || room_changed || self.file_cap != file_cap {
+            self.history = Default::default();
         }
         if self.source != source {
             self.source = source;
@@ -462,6 +467,7 @@ impl Render for ProjectView {
                 .child(header)
                 .child(issues);
         }
+        self.load_history(cx);
         let file = self.listing.file().cloned();
         if file.is_none() && (self.data.is_some() || self.image.file().is_some()) {
             self.drop_file();
@@ -543,8 +549,9 @@ impl Render for ProjectView {
             .map(|el| {
                 if file_view.is_some() || preview_pane.is_some() {
                     el.flex_none()
-                        .w(px(s.project_list_width))
-                        .max_w(relative(0.65))
+                        .w(relative(0.42))
+                        .min_w(px(s.project_list_width))
+                        .max_w(px(720.0))
                 } else {
                     el.flex_1().min_w_0()
                 }

@@ -27,8 +27,9 @@ impl ProjectView {
         let color = if uncommitted {
             c.warn
         } else {
-            c.accent
-                .fade([0.18, 0.32, 0.50, 0.72, 1.0][heat_bucket(age)])
+            self.attribution
+                .get(&commit.sha)
+                .map_or(c.faint, |who| who.color(&self.theme))
         };
         gutter
             .child(div().flex_none().w(px(s.tiny)).h_full().bg(hsla(color)))
