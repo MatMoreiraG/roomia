@@ -24,6 +24,7 @@ pub mod graph_importance;
 pub mod graph_lens;
 pub mod graph_map;
 pub mod graph_prepare;
+pub mod graph_shape;
 pub mod graph_sim;
 pub mod hardware;
 pub mod hardware_auto;
