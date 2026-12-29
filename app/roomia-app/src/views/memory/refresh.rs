@@ -1,3 +1,5 @@
+use roomia_core::vault::garden::GardenSelection;
+
 use super::*;
 use crate::views::widgets::card_shadow;
 
@@ -40,7 +42,7 @@ impl RoomiaApp {
                 let setup = button(&theme, "memory-refresh-setup", words::build_notes(), true)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.memory.note_refresh.set_up() {
-                            this.plan_note_refresh(true, cx);
+                            this.plan_note_refresh(true, GardenSelection::default(), cx);
                         }
                     }));
                 card = card
@@ -250,12 +252,17 @@ impl RoomiaApp {
             return;
         }
         self.vault_dialog_focus.focus(window, cx);
-        self.plan_note_refresh(false, cx);
+        self.plan_note_refresh(false, GardenSelection::default(), cx);
     }
 
-    /// Builds the missing inventory and computes the plan in the background. `confirmed` lets
-    /// the build touch written notes.
-    fn plan_note_refresh(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+    /// Builds the missing inventory and computes the plan for the notes `selection` takes in the
+    /// background. `confirmed` lets the build touch written notes.
+    fn plan_note_refresh(
+        &mut self,
+        confirmed: bool,
+        selection: GardenSelection,
+        cx: &mut Context<Self>,
+    ) {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
         };
@@ -269,7 +276,9 @@ impl RoomiaApp {
                     let plan = match crate::state::memory_read::prepare_garden(
                         binary, &plan_room, confirmed,
                     ) {
-                        Ok(true) => Some(crate::state::memory_read::garden_plan(&plan_room)),
+                        Ok(true) => Some(crate::state::memory_read::garden_plan(
+                            &plan_room, selection,
+                        )),
                         Ok(false) => None,
                         Err(error) => Some(Err(error)),
                     };
@@ -288,7 +297,7 @@ impl RoomiaApp {
                 {
                     app.memory.garden_pick = pick;
                     match result {
-                        Some(result) => app.memory.note_refresh.planned(result),
+                        Some(result) => app.memory.note_refresh.planned(selection, result),
                         None => app.memory.note_refresh.needs_setup(),
                     }
                     app.memory.record_vault_result(VaultResultKind::Refresh);
@@ -306,6 +315,7 @@ impl RoomiaApp {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
         };
+        let selection = self.memory.note_refresh.selection().unwrap_or_default();
         let Some(count) = self.memory.note_refresh.run() else {
             return;
         };
@@ -330,7 +340,7 @@ impl RoomiaApp {
                         .as_ref()
                         .map(|(agent, model)| (agent.as_str(), model.as_deref()));
                     let result = crate::state::memory_read::run_garden(
-                        binary, &run_room, count, writer, log_start,
+                        binary, &run_room, count, selection, writer, log_start,
                     );
                     if let Ok(mut slot) = run_outcome.lock() {
                         *slot = Some(result);

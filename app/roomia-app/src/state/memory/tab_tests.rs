@@ -34,7 +34,8 @@ fn vault_result_follows_completion_order_and_clears_on_room_change() {
         tab.vault_result.as_ref().unwrap().kind,
         VaultResultKind::Rebuild
     );
-    tab.note_refresh.planned(Err("Refresh plan failed".into()));
+    tab.note_refresh
+        .planned(Default::default(), Err("Refresh plan failed".into()));
     tab.record_vault_result(VaultResultKind::Refresh);
     assert_eq!(
         tab.vault_result.as_ref().unwrap().kind,

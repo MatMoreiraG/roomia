@@ -1,3 +1,5 @@
+use roomia_core::vault::garden::ReviewSelection;
+
 use super::*;
 
 /// The `--agent` value that leaves the reviewer to routing.
@@ -10,6 +12,8 @@ pub struct ReviewRun {
     pub agent: String,
     /// `None`: no model is named.
     pub model: Option<String>,
+    /// The notes Run takes: `--category` when it is not all of them.
+    pub selection: ReviewSelection,
 }
 
 /// The "Verify notes" action and its dialog: the review plan computed off the
@@ -24,9 +28,11 @@ pub enum NoteReview {
     Planning,
     /// The card shows `plan`, the chosen `count`, and the reviewer: an index into
     /// `plan.agents` and a model (`None`: no model is named), or `automatic`: routing picks
-    /// the agent.
+    /// the agent. `plan` is `full` cut to the notes `selection` takes.
     Planned {
+        full: ReviewPlan,
         plan: ReviewPlan,
+        selection: ReviewSelection,
         count: usize,
         reviewer: Option<usize>,
         model: Option<String>,
@@ -66,12 +72,16 @@ impl NoteReview {
             return;
         }
         *self = match result {
-            Ok(plan) => {
+            Ok(full) => {
+                let selection = ReviewSelection::default();
+                let plan = full.selected(selection);
                 let count = plan.fitting_count();
                 let reviewer = cheap_reviewer(&plan.agents);
                 let model = reviewer.and_then(|index| plan.agents[index].model.clone());
                 Self::Planned {
+                    full,
                     plan,
+                    selection,
                     count,
                     reviewer,
                     model,
@@ -80,6 +90,37 @@ impl NoteReview {
             }
             Err(error) => Self::Failed(error),
         };
+    }
+
+    /// Picks which pending notes Run reviews, as `--category` does in the CLI. The plan is cut to
+    /// them with the same order and estimates; a count that was "All" follows the notes, any
+    /// other count is capped at them. Nothing is read again. Ignored unless planned.
+    pub fn set_selection(&mut self, selection: ReviewSelection) {
+        if let Self::Planned {
+            full,
+            plan,
+            selection: chosen,
+            count,
+            ..
+        } = self
+        {
+            let was_all = *count == plan.notes();
+            *plan = full.selected(selection);
+            *count = if was_all {
+                plan.notes()
+            } else {
+                (*count).min(plan.notes())
+            };
+            *chosen = selection;
+        }
+    }
+
+    /// The notes Run takes, as [`Self::set_selection`] picked them.
+    pub fn selection(&self) -> Option<ReviewSelection> {
+        match self {
+            Self::Planned { selection, .. } => Some(*selection),
+            _ => None,
+        }
     }
 
     /// Picks how many pending notes to review, capped at the pending notes; `None` is all.
@@ -202,6 +243,7 @@ impl NoteReview {
             return None;
         }
         let count = self.summary()?.notes;
+        let selection = self.selection()?;
         let (agent, model) = match self.reviewer() {
             Some((agent, model)) => (agent.agent.clone(), model.map(str::to_owned)),
             None => (AUTOMATIC_REVIEWER.to_owned(), None),
@@ -210,6 +252,7 @@ impl NoteReview {
             count,
             agent,
             model,
+            selection,
         };
         *self = Self::Running {
             count,
@@ -299,7 +342,7 @@ pub fn review_progress(reviews: &[ReviewRecord]) -> (usize, u64) {
 mod note_review_tests {
     use super::{NoteReview, ReviewRun, review_progress};
     use roomia_core::vault::{
-        garden::{PendingReview, ReviewAgent, ReviewPlan, ReviewState},
+        garden::{PendingReview, ReviewAgent, ReviewPlan, ReviewSelection, ReviewState},
         metrics::ReviewRecord,
     };
 
@@ -434,6 +477,7 @@ mod note_review_tests {
                 count: 12,
                 agent: "claude2".into(),
                 model: Some("opus".into()),
+                selection: ReviewSelection::default(),
             })
         );
         assert_eq!(state.label(), "Reviewing...");
@@ -465,6 +509,53 @@ mod note_review_tests {
             Some(("Reviewed 11 notes, 1 failed".to_owned(), false))
         );
         assert!(state.open(), "a click after the end opens a new card");
+    }
+
+    #[test]
+    fn the_chosen_categories_cut_the_plan_the_count_and_the_run() {
+        // Four pending notes, the last two changed since their review.
+        let mut mixed = plan(4, 100_000_000);
+        for note in &mut mixed.pending[2..] {
+            note.state = ReviewState::Changed;
+        }
+        mixed.never = 2;
+        mixed.changed = 2;
+        let mut state = NoteReview::default();
+        assert!(state.open());
+        state.planned(Ok(mixed));
+        assert_eq!(state.selection(), Some(ReviewSelection::default()));
+        assert_eq!(state.count(), Some(4));
+
+        let never_only = ReviewSelection {
+            never: true,
+            changed: false,
+        };
+        state.set_selection(never_only);
+        let plan = state.plan().expect("planned");
+        assert_eq!((plan.notes(), plan.never, plan.changed), (2, 2, 0));
+        assert_eq!(state.count(), Some(2), "All follows the notes");
+        assert_eq!(state.summary().unwrap().tokens, 2_000);
+        state.set_count(Some(1));
+        state.set_selection(ReviewSelection::default());
+        assert_eq!(state.count(), Some(1), "a count below All stays");
+        assert_eq!(state.plan().unwrap().notes(), 4);
+
+        state.set_selection(ReviewSelection {
+            never: false,
+            changed: false,
+        });
+        assert_eq!(state.count(), Some(0));
+        assert!(!state.can_run(), "no category, nothing to review");
+        assert_eq!(state.run(), None);
+
+        state.set_selection(ReviewSelection {
+            never: false,
+            changed: true,
+        });
+        state.set_count(None);
+        let run = state.run().expect("a run");
+        assert_eq!((run.count, run.selection.changed), (2, true));
+        assert!(!run.selection.never);
     }
 
     #[test]
