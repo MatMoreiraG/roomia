@@ -377,6 +377,7 @@ fn a_batch_is_refused_beside_another_or_with_one_job_or_a_foreign_candidate() ->
 
 /// As [`fork_merge`], for a job with a record that names the child as its process. The child
 /// also ends the job, as a call does. Exit code 0 means accepted, else see [`code_of`].
+#[cfg(unix)]
 fn fork_job(fx: &Fixture, id: &str, pending: PendingMerge) -> Result<Pid> {
     // SAFETY: the child never returns into the test harness; it leaves with `_exit`.
     match unsafe { fork() }? {

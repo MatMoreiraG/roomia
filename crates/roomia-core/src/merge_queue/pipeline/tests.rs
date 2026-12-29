@@ -55,6 +55,7 @@ fn a_job_that_only_adds_test_fixture_folders_is_refused() -> Result<()> {
 }
 
 #[test]
+#[cfg(unix)]
 fn landing_removes_a_checkout_with_an_ignored_nested_worktree() -> Result<()> {
     let fx = Fixture::new()?;
     fx.config("[merge]\nsandbox_tests = false\n")?;

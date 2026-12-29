@@ -3,6 +3,7 @@ use crate::merge_queue::test_support::git;
 use crate::merge_queue::test_support::*;
 
 #[test]
+#[cfg(unix)]
 fn cargo_workspaces_run_from_their_own_folders_in_both_gates() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -114,6 +115,7 @@ fn unavailable_test_sandbox_parks_the_merge_and_skips_the_command() -> Result<()
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(unix)]
 fn sandboxed_merge_tests_use_the_candidate_and_isolate_writes_and_network() -> Result<()> {
     let fx = Fixture::new()?;
     let checkout = workspace::integration_checkout(&fx.room)?;

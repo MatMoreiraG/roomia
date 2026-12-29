@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(unix)]
 pub(super) use nix::{
     sys::{
         signal::{Signal, kill, killpg},
@@ -230,6 +231,7 @@ pub(super) const CHILD_LIMIT: Duration = Duration::from_secs(240);
 ///   file/directory locks (`flock`) held by concurrent tests. The child never execs, so it
 ///   would hold those descriptors open until it exits. `Fixture` and `PendingMerge` hold no
 ///   open descriptors, and the child has opened none yet.
+#[cfg(unix)]
 pub(super) fn bound_forked_child() {
     // SAFETY: `alarm`, `prctl` and `close` are plain async-signal-safe system calls.
     unsafe {
@@ -250,6 +252,7 @@ pub(super) fn bound_forked_child() {
 
 /// Runs `process` for the job in a forked child, which shares this thread's state root
 /// (the test state directory is per thread). Exit code 0 means accepted.
+#[cfg(unix)]
 pub(super) fn fork_merge(fixture: &Fixture, id: &str, pending: PendingMerge) -> Result<Pid> {
     // SAFETY: the child never returns into the test harness; it leaves with `_exit`.
     match unsafe { fork() }? {

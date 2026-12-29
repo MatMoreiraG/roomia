@@ -547,6 +547,7 @@ fn a_cancel_saved_just_before_the_branch_moves_stops_the_landing() -> Result<()>
 
 /// Kills a process that has the turn while its Git command, which stands for a slow
 /// `git merge`, runs on. That command ends once the returned file exists.
+#[cfg(unix)]
 fn kill_owner_during_git(fx: &Fixture, queue: &Queue) -> Result<PathBuf> {
     let (started, go) = (fx.dir.join("started"), fx.dir.join("go"));
     // The loop also ends once a failed test has removed its directory.
