@@ -284,17 +284,17 @@ mod tests {
 
     #[test]
     fn loadavg_parses_the_one_minute_field() {
-        assert_eq!(parse_loadavg(LOADAVG), Some(0.52));
-        assert_eq!(parse_loadavg("4 3 2"), Some(4.0));
-    }
-
-    #[test]
-    fn loadavg_rejects_malformed_input() {
-        assert_eq!(parse_loadavg(""), None);
-        assert_eq!(parse_loadavg("soon 0.5 0.5"), None);
-        assert_eq!(parse_loadavg("-1 0.5 0.5"), None);
-        assert_eq!(parse_loadavg("inf 0.5 0.5"), None);
-        assert_eq!(parse_loadavg("NaN 0.5 0.5"), None);
+        for (text, expected) in [
+            (LOADAVG, Some(0.52)),
+            ("4 3 2", Some(4.0)),
+            ("", None),
+            ("soon 0.5 0.5", None),
+            ("-1 0.5 0.5", None),
+            ("inf 0.5 0.5", None),
+            ("NaN 0.5 0.5", None),
+        ] {
+            assert_eq!(parse_loadavg(text), expected, "{text:?}");
+        }
     }
 
     #[test]
@@ -308,115 +308,117 @@ mod tests {
 
     #[test]
     fn mem_available_parses_to_mebibytes() {
-        assert_eq!(parse_mem_available_mb(MEMINFO), Some(12));
-        assert_eq!(parse_mem_available_mb("MemAvailable: 1024 kB\n"), Some(1));
-        // Sub-MiB remainders truncate, as everywhere in this module.
-        assert_eq!(parse_mem_available_mb("MemAvailable: 1536 kB\n"), Some(1));
-    }
-
-    #[test]
-    fn mem_available_rejects_malformed_input() {
-        assert_eq!(parse_mem_available_mb(""), None);
-        assert_eq!(parse_mem_available_mb("MemTotal: 16384 kB\n"), None);
-        assert_eq!(parse_mem_available_mb("MemAvailable: soon kB\n"), None);
-        assert_eq!(parse_mem_available_mb("MemAvailable:\n"), None);
-        assert_eq!(parse_mem_available_mb("MemAvailable: -1 kB\n"), None);
+        for (text, expected) in [
+            (MEMINFO, Some(12)),
+            ("MemAvailable: 1024 kB\n", Some(1)),
+            // Sub-MiB remainders truncate, as everywhere in this module.
+            ("MemAvailable: 1536 kB\n", Some(1)),
+            ("", None),
+            ("MemTotal: 16384 kB\n", None),
+            ("MemAvailable: soon kB\n", None),
+            ("MemAvailable:\n", None),
+            ("MemAvailable: -1 kB\n", None),
+        ] {
+            assert_eq!(parse_mem_available_mb(text), expected, "{text:?}");
+        }
     }
 
     #[test]
     fn rss_parses_vm_rss_to_mebibytes() {
-        assert_eq!(parse_rss_mb(STATUS), Some(20));
-        assert_eq!(parse_rss_mb("VmRSS: 1024 kB\n"), Some(1));
-        assert_eq!(parse_rss_mb("VmRSS: 0 kB\n"), Some(0));
-    }
-
-    #[test]
-    fn rss_rejects_malformed_input() {
-        assert_eq!(parse_rss_mb(""), None);
-        assert_eq!(parse_rss_mb("VmHWM: 20480 kB\n"), None);
-        assert_eq!(parse_rss_mb("VmRSS: soon kB\n"), None);
-        assert_eq!(parse_rss_mb("VmRSS:\n"), None);
-        assert_eq!(parse_rss_mb("VmRSS: -1 kB\n"), None);
+        for (text, expected) in [
+            (STATUS, Some(20)),
+            ("VmRSS: 1024 kB\n", Some(1)),
+            ("VmRSS: 0 kB\n", Some(0)),
+            ("", None),
+            ("VmHWM: 20480 kB\n", None),
+            ("VmRSS: soon kB\n", None),
+            ("VmRSS:\n", None),
+            ("VmRSS: -1 kB\n", None),
+        ] {
+            assert_eq!(parse_rss_mb(text), expected, "{text:?}");
+        }
     }
 
     #[test]
     fn cpu_ticks_sum_utime_and_stime_after_the_command() {
-        assert_eq!(parse_proc_cpu_ticks(STAT), Some(200));
-        assert_eq!(
-            parse_proc_cpu_ticks("(x) R 1 2 3 4 5 6 7 8 9 10 7 8"),
-            Some(15)
-        );
-    }
-
-    #[test]
-    fn cpu_ticks_reject_malformed_input() {
-        assert_eq!(parse_proc_cpu_ticks(""), None);
-        assert_eq!(parse_proc_cpu_ticks("4321 roomia R 1 2 3"), None);
-        assert_eq!(parse_proc_cpu_ticks("(x) R 1 2 3"), None);
-        assert_eq!(
-            parse_proc_cpu_ticks("(x) R 1 2 3 4 5 6 7 8 9 10 x 60"),
-            None
-        );
-        assert_eq!(parse_proc_cpu_ticks("(x) R 1 2 3 4 5 6 7 8 9 10 7 x"), None);
         let overflow = format!("(x) R 1 2 3 4 5 6 7 8 9 10 {} 1", u64::MAX);
-        assert_eq!(parse_proc_cpu_ticks(&overflow), None);
+        for (text, expected) in [
+            (STAT, Some(200)),
+            ("(x) R 1 2 3 4 5 6 7 8 9 10 7 8", Some(15)),
+            ("", None),
+            ("4321 roomia R 1 2 3", None),
+            ("(x) R 1 2 3", None),
+            ("(x) R 1 2 3 4 5 6 7 8 9 10 x 60", None),
+            ("(x) R 1 2 3 4 5 6 7 8 9 10 7 x", None),
+            (overflow.as_str(), None),
+        ] {
+            assert_eq!(parse_proc_cpu_ticks(text), expected, "{text:?}");
+        }
     }
 
     #[test]
     fn cpu_pct_measures_the_delta_over_the_interval() {
-        // 100 ticks at 100 Hz for 1 s is one whole core busy.
-        assert_eq!(
-            cpu_pct(1000, 1100, Duration::from_secs(1), 100),
-            Some(100.0)
-        );
-        // 50 ticks is 0.5 s of CPU spread over a 2 s interval.
-        assert_eq!(cpu_pct(100, 150, Duration::from_secs(2), 100), Some(25.0));
-        assert_eq!(cpu_pct(100, 100, Duration::from_secs(1), 100), Some(0.0));
-        // Half a second at 50 Hz: 25 ticks is 0.5 s of CPU in 0.5 s.
-        assert_eq!(cpu_pct(0, 25, Duration::from_millis(500), 50), Some(100.0));
-    }
-
-    #[test]
-    fn cpu_pct_rejects_unusable_intervals() {
-        assert_eq!(cpu_pct(100, 200, Duration::ZERO, 100), None);
-        assert_eq!(cpu_pct(100, 200, Duration::from_secs(1), 0), None);
-        assert_eq!(cpu_pct(200, 100, Duration::from_secs(1), 100), None);
+        let secs = Duration::from_secs;
+        for (before, after, interval, hz, expected) in [
+            // 100 ticks at 100 Hz for 1 s is one whole core busy.
+            (1000, 1100, secs(1), 100, Some(100.0)),
+            // 50 ticks is 0.5 s of CPU spread over a 2 s interval.
+            (100, 150, secs(2), 100, Some(25.0)),
+            (100, 100, secs(1), 100, Some(0.0)),
+            // Half a second at 50 Hz: 25 ticks is 0.5 s of CPU in 0.5 s.
+            (0, 25, Duration::from_millis(500), 50, Some(100.0)),
+            (100, 200, Duration::ZERO, 100, None),
+            (100, 200, secs(1), 0, None),
+            (200, 100, secs(1), 100, None),
+        ] {
+            assert_eq!(
+                cpu_pct(before, after, interval, hz),
+                expected,
+                "{before} {after} {interval:?} {hz}"
+            );
+        }
     }
 
     #[test]
     fn a_sample_comes_from_fixture_texts() {
-        let sample = sample_from_texts(
-            Some(12.5),
-            Some("4.0 0.5 0.5 1/2 3"),
-            Some(MEMINFO),
-            Some(STATUS),
-            Some(4),
-        );
-        assert_eq!(
-            sample,
-            SysSample {
-                cpu_pct: Some(12.5),
-                load_ratio: Some(1.0),
-                mem_available_mb: Some(12),
-                rss_mb: Some(20),
-            }
-        );
-    }
-
-    #[test]
-    fn malformed_texts_give_an_empty_sample() {
-        let sample = sample_from_texts(None, Some("junk"), Some("junk"), Some("junk"), Some(4));
-        assert_eq!(sample, SysSample::default());
-        // Without a core count the load ratio alone drops out.
-        let sample = sample_from_texts(None, Some(LOADAVG), Some(MEMINFO), Some(STATUS), None);
-        assert_eq!(sample.cpu_pct, None);
-        assert_eq!(sample.load_ratio, None);
-        assert_eq!(sample.mem_available_mb, Some(12));
-        assert_eq!(sample.rss_mb, Some(20));
-        assert_eq!(
-            sample_from_texts(None, None, None, None, None),
-            SysSample::default()
-        );
+        let junk = Some("junk");
+        for (cpu, loadavg, meminfo, status, cores, expected) in [
+            (
+                Some(12.5),
+                Some("4.0 0.5 0.5 1/2 3"),
+                Some(MEMINFO),
+                Some(STATUS),
+                Some(4),
+                SysSample {
+                    cpu_pct: Some(12.5),
+                    load_ratio: Some(1.0),
+                    mem_available_mb: Some(12),
+                    rss_mb: Some(20),
+                },
+            ),
+            // Malformed texts give an empty sample.
+            (None, junk, junk, junk, Some(4), SysSample::default()),
+            // Without a core count the load ratio alone drops out.
+            (
+                None,
+                Some(LOADAVG),
+                Some(MEMINFO),
+                Some(STATUS),
+                None,
+                SysSample {
+                    cpu_pct: None,
+                    load_ratio: None,
+                    mem_available_mb: Some(12),
+                    rss_mb: Some(20),
+                },
+            ),
+            (None, None, None, None, None, SysSample::default()),
+        ] {
+            assert_eq!(
+                sample_from_texts(cpu, loadavg, meminfo, status, cores),
+                expected
+            );
+        }
     }
 
     #[test]

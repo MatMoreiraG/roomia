@@ -1862,44 +1862,42 @@ mod tests {
     }
 
     #[test]
-    fn opencode_is_available_without_a_limit() {
-        let now = Utc::now();
-        let account = opencode_account(FreeAllowance::Open);
-        let row = QuotaRow::from_account(&account, &now).unwrap();
-        assert_eq!(row.account, "Zen");
-        assert_eq!(availability(&row), (true, "Available"));
-    }
-
-    #[test]
     fn opencode_waits_for_a_future_limit_and_ignores_a_past_one() {
         let now = Local.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
         let later = now + TimeDelta::hours(3);
-        let account = opencode_account(FreeAllowance::Until(later.to_utc()));
-        let row = QuotaRow::from_account(&account, &now).unwrap();
-        assert_eq!(availability(&row), (false, "Not available until 15:00"));
-
         let other_day = Local.with_ymd_and_hms(2026, 12, 13, 3, 4, 0).unwrap();
-        let account = opencode_account(FreeAllowance::Until(other_day.to_utc()));
-        let row = QuotaRow::from_account(&account, &now).unwrap();
-        assert_eq!(
-            availability(&row),
-            (
-                false,
-                format!("Not available until {}", other_day.format("%a 03:04")).as_str()
-            )
-        );
-
         let past = now - TimeDelta::minutes(1);
-        let account = opencode_account(FreeAllowance::Until(past.to_utc()));
-        let row = QuotaRow::from_account(&account, &now).unwrap();
-        assert_eq!(availability(&row), (true, "Available"));
-    }
-
-    #[test]
-    fn opencode_shows_an_error_only_when_the_cache_is_unreadable() {
-        let account = opencode_account(FreeAllowance::Unreadable("cache broken\nmore".into()));
-        let row = QuotaRow::from_account(&account, &Utc::now()).unwrap();
-        assert_eq!(row.status, QuotaStatus::Error("cache broken".into()));
+        let line = |available: bool, text: &str| {
+            QuotaStatus::Availability(Availability {
+                available,
+                text: text.into(),
+            })
+        };
+        for (allowance, expected) in [
+            (FreeAllowance::Open, line(true, "Available")),
+            (
+                FreeAllowance::Until(later.to_utc()),
+                line(false, "Not available until 15:00"),
+            ),
+            (
+                FreeAllowance::Until(other_day.to_utc()),
+                line(
+                    false,
+                    &format!("Not available until {}", other_day.format("%a 03:04")),
+                ),
+            ),
+            (FreeAllowance::Until(past.to_utc()), line(true, "Available")),
+            // An error only when the cache is unreadable.
+            (
+                FreeAllowance::Unreadable("cache broken\nmore".into()),
+                QuotaStatus::Error("cache broken".into()),
+            ),
+        ] {
+            let account = opencode_account(allowance);
+            let row = QuotaRow::from_account(&account, &now).unwrap();
+            assert_eq!(row.account, "Zen");
+            assert_eq!(row.status, expected);
+        }
     }
 
     #[test]
@@ -1971,12 +1969,8 @@ mod tests {
             let blocked = local_view(false, reason);
             assert_eq!(availability(&rows(Some(&blocked))[0]), (false, text));
         }
-    }
-
-    #[test]
-    fn local_row_shows_the_first_failing_setup_line() {
+        // The setup check's first failing line comes before the reason's words.
         use roomia_core::adapters::local::{LocalSetup, SetupCheck};
-        let account = account_quota("local", Agent::Local, &[], None);
         let check = |ok: bool, line: &str| SetupCheck {
             ok,
             line: line.into(),
@@ -1988,10 +1982,8 @@ mod tests {
             opencode: check(false, provider),
             power: check(false, "on battery"),
         });
-        let rows =
-            QuotaRow::from_accounts(std::slice::from_ref(&account), &Utc::now(), Some(&view));
         assert_eq!(
-            availability(&rows[0]),
+            availability(&rows(Some(&view))[0]),
             (false, format!("Not available: {provider}").as_str())
         );
     }
@@ -2019,17 +2011,47 @@ mod tests {
             windows_row("agy", &["5 h"]),
             windows_row("claude", &["5 h"]),
         ]);
-        let tree = group_quotas(&rows);
-        let names: Vec<_> = tree.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "agy", "claude", "codex", "copilot", "cursor", "devin", "local", "opencode"
-            ]
-        );
-        let last = tree.last().unwrap();
-        assert!(last.boxed);
-        assert_eq!(last.blocks[0].title, "Zen");
+        let error = QuotaStatus::Error("No login".into());
+        let with_error = vec![
+            QuotaRow {
+                account: "codex".into(),
+                program: "codex".into(),
+                status: error.clone(),
+            },
+            windows_row("claude2", &["5 h"]),
+            windows_row("agy", &["5 h Claude", "5 h Gemini"]),
+            windows_row("claude", &["5 h"]),
+        ];
+        // Rows, program names, some programs' boxes, and one program's first block.
+        for (rows, expected, boxed, (program, title, status)) in [
+            (
+                rows,
+                vec![
+                    "agy", "claude", "codex", "copilot", "cursor", "devin", "local", "opencode",
+                ],
+                vec![(7, true)],
+                (7, "Zen", None),
+            ),
+            // Errors stay in their account.
+            (
+                with_error,
+                vec!["agy", "claude", "codex"],
+                vec![(0, true), (1, true), (2, false)],
+                (2, "codex", Some(error)),
+            ),
+        ] {
+            let tree = group_quotas(&rows);
+            let names: Vec<_> = tree.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, expected);
+            for (index, is_boxed) in boxed {
+                assert_eq!(tree[index].boxed, is_boxed, "{}", tree[index].name);
+            }
+            let block = &tree[program].blocks[0];
+            assert_eq!(block.title, title);
+            if let Some(status) = status {
+                assert_eq!(block.status, status);
+            }
+        }
     }
 
     #[test]
@@ -2244,92 +2266,70 @@ mod tests {
     }
 
     #[test]
-    fn a_single_account_with_one_family_has_no_program_block() {
-        let tree = group_quotas(&[windows_row("codex", &["5 h", "Weekly"])]);
-        assert_eq!(tree.len(), 1);
-        assert!(!tree[0].boxed);
-        assert_eq!(block_shape(&tree[0]), [("codex", vec!["5 h", "Weekly"])]);
-    }
-
-    #[test]
     fn several_accounts_of_one_program_share_a_program_block() {
-        let tree = group_quotas(&[
-            windows_row("claude3", &["5 h", "Weekly"]),
-            windows_row("claude", &["5 h", "Weekly"]),
-            windows_row("claude2", &["5 h", "Weekly"]),
-        ]);
-        assert_eq!(tree.len(), 1);
-        assert_eq!(tree[0].name, "claude");
-        assert!(tree[0].boxed);
-        let titles: Vec<_> = tree[0].blocks.iter().map(|b| b.title.as_str()).collect();
-        assert_eq!(titles, ["claude", "claude2", "claude3"]);
-    }
-
-    #[test]
-    fn agy_families_become_blocks_with_short_window_names() {
-        let tree = group_quotas(&[windows_row(
-            "agy",
-            &["5 h Gemini", "Weekly Gemini", "5 h Claude", "Weekly Claude"],
-        )]);
-        assert_eq!(tree.len(), 1);
-        assert!(tree[0].boxed);
-        assert_eq!(
-            block_shape(&tree[0]),
-            [
-                ("Claude", vec!["5 h", "Weekly"]),
-                ("Gemini", vec!["5 h", "Weekly"]),
-            ]
-        );
-    }
-
-    #[test]
-    fn programs_are_alphabetical_and_errors_stay_in_their_account() {
-        let error = QuotaRow {
-            account: "codex".into(),
-            program: "codex".into(),
-            status: QuotaStatus::Error("No login".into()),
-        };
-        let tree = group_quotas(&[
-            error,
-            windows_row("claude2", &["5 h"]),
-            windows_row("agy", &["5 h Claude", "5 h Gemini"]),
-            windows_row("claude", &["5 h"]),
-        ]);
-        let names: Vec<_> = tree.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["agy", "claude", "codex"]);
-        assert_eq!(
-            [tree[0].boxed, tree[1].boxed, tree[2].boxed],
-            [true, true, false]
-        );
-        assert_eq!(tree[2].blocks[0].title, "codex");
-        assert_eq!(
-            tree[2].blocks[0].status,
-            QuotaStatus::Error("No login".into())
-        );
-    }
-
-    #[test]
-    fn names_without_a_family_suffix_are_unchanged() {
-        let names = ["5 h", "Weekly", "Month", "Usage", "Free", "Weekly  "];
-        let tree = group_quotas(&[windows_row("copilot", &names)]);
-        assert_eq!(
-            block_shape(&tree[0]),
-            [(
+        let both = ["5 h", "Weekly"];
+        let unchanged = ["5 h", "Weekly", "Month", "Usage", "Free", "Weekly  "];
+        // Rows, the one program's name, whether it is boxed, and its blocks.
+        for (rows, name, boxed, shape) in [
+            (
+                vec![windows_row("codex", &both)],
+                "codex",
+                false,
+                vec![("codex", both.to_vec())],
+            ),
+            (
+                vec![
+                    windows_row("claude3", &both),
+                    windows_row("claude", &both),
+                    windows_row("claude2", &both),
+                ],
+                "claude",
+                true,
+                vec![
+                    ("claude", both.to_vec()),
+                    ("claude2", both.to_vec()),
+                    ("claude3", both.to_vec()),
+                ],
+            ),
+            // Families become blocks with short window names.
+            (
+                vec![windows_row(
+                    "agy",
+                    &["5 h Gemini", "Weekly Gemini", "5 h Claude", "Weekly Claude"],
+                )],
+                "agy",
+                true,
+                vec![("Claude", both.to_vec()), ("Gemini", both.to_vec())],
+            ),
+            // Names without a family suffix are unchanged.
+            (
+                vec![windows_row("copilot", &unchanged)],
                 "copilot",
-                vec!["5 h", "Weekly", "Month", "Usage", "Free", "Weekly  "]
-            )]
-        );
+                false,
+                vec![("copilot", unchanged.to_vec())],
+            ),
+            // With other accounts, a family title names its account.
+            (
+                vec![
+                    windows_row("agy2", &["5 h Claude", "5 h Gemini"]),
+                    windows_row("agy", &["5 h"]),
+                ],
+                "agy",
+                true,
+                vec![
+                    ("agy", vec!["5 h"]),
+                    ("agy2 Claude", vec!["5 h"]),
+                    ("agy2 Gemini", vec!["5 h"]),
+                ],
+            ),
+        ] {
+            let tree = group_quotas(&rows);
+            assert_eq!(tree.len(), 1, "{name}");
+            assert_eq!(tree[0].name, name);
+            assert_eq!(tree[0].boxed, boxed, "{name}");
+            assert_eq!(block_shape(&tree[0]), shape);
+        }
         assert_eq!(split_family("5 h Gemini"), ("5 h", Some("Gemini")));
         assert_eq!(split_family("Premium requests"), ("Premium requests", None));
-    }
-
-    #[test]
-    fn two_accounts_with_families_name_the_account_in_each_title() {
-        let tree = group_quotas(&[
-            windows_row("agy2", &["5 h Claude", "5 h Gemini"]),
-            windows_row("agy", &["5 h"]),
-        ]);
-        let titles: Vec<_> = tree[0].blocks.iter().map(|b| b.title.as_str()).collect();
-        assert_eq!(titles, ["agy", "agy2 Claude", "agy2 Gemini"]);
     }
 }

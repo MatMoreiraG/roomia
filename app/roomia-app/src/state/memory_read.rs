@@ -1168,62 +1168,69 @@ mod tests {
 
     #[test]
     fn garden_command_runs_the_cli_apply_path_for_count_notes() {
-        let command = super::garden_command(
-            std::path::Path::new("/opt/roomia"),
-            std::path::Path::new("/work/room x"),
-            1_000,
-            None,
-        );
-        let args: Vec<_> = command.get_args().collect();
-        assert_eq!(
-            args,
-            [
-                "--room",
-                "/work/room x",
-                "vault",
-                "garden",
-                "--apply",
-                "--count",
-                "1000"
-            ]
-        );
-    }
-
-    #[test]
-    fn garden_command_names_the_picked_agent_and_its_model() {
-        let args = |writer| {
+        // The room, the note count, the picked agent and model, and the arguments after those.
+        for (room, count, writer, picked) in [
+            ("/work/room x", 1_000, None, &[][..]),
+            (
+                "/work/room",
+                8,
+                Some(("cheap", None)),
+                &["--agent", "cheap"][..],
+            ),
+            (
+                "/work/room",
+                8,
+                Some(("cheap", Some("small"))),
+                &["--agent", "cheap", "--model", "small"][..],
+            ),
+        ] {
             let command = super::garden_command(
                 std::path::Path::new("/opt/roomia"),
-                std::path::Path::new("/work/room"),
-                8,
+                std::path::Path::new(room),
+                count,
                 writer,
             );
-            command
+            let args: Vec<_> = command
                 .get_args()
-                .skip(7)
                 .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(args(Some(("cheap", None))), ["--agent", "cheap"]);
-        assert_eq!(
-            args(Some(("cheap", Some("small")))),
-            ["--agent", "cheap", "--model", "small"]
-        );
+                .collect();
+            let count = count.to_string();
+            let mut expected = vec![
+                "--room", room, "vault", "garden", "--apply", "--count", &count,
+            ];
+            expected.extend_from_slice(picked);
+            assert_eq!(args, expected);
+        }
     }
 
     #[test]
     fn explain_command_runs_the_cli_apply_path_for_the_parts() {
-        let command = super::explain_command(
-            std::path::Path::new("/opt/roomia"),
-            std::path::Path::new("/work/room"),
-            "codex",
-            None,
-            &["crates/core".to_owned(), ".".to_owned()],
-        );
-        let args: Vec<_> = command.get_args().collect();
-        assert_eq!(
-            args,
-            [
+        // The picked model, the parts, and the arguments after the agent.
+        for (model, parts, rest) in [
+            (
+                None,
+                &["crates/core", "."][..],
+                &["--part=crates/core", "--part=."][..],
+            ),
+            (
+                Some("small"),
+                &["."][..],
+                &["--model", "small", "--part=."][..],
+            ),
+        ] {
+            let parts: Vec<String> = parts.iter().map(|part| (*part).to_owned()).collect();
+            let command = super::explain_command(
+                std::path::Path::new("/opt/roomia"),
+                std::path::Path::new("/work/room"),
+                "codex",
+                model,
+                &parts,
+            );
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let mut expected = vec![
                 "--room",
                 "/work/room",
                 "vault",
@@ -1232,23 +1239,10 @@ mod tests {
                 "--stop-on-stdin",
                 "--agent",
                 "codex",
-                "--part=crates/core",
-                "--part=."
-            ]
-        );
-    }
-
-    #[test]
-    fn explain_command_passes_the_picked_model() {
-        let command = super::explain_command(
-            std::path::Path::new("/opt/roomia"),
-            std::path::Path::new("/work/room"),
-            "codex",
-            Some("small"),
-            &[".".to_owned()],
-        );
-        let args: Vec<_> = command.get_args().skip(7).collect();
-        assert_eq!(args, ["codex", "--model", "small", "--part=."]);
+            ];
+            expected.extend_from_slice(rest);
+            assert_eq!(args, expected);
+        }
     }
 
     #[test]

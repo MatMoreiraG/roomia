@@ -1675,17 +1675,28 @@ mod tests {
 
     #[test]
     fn the_same_seed_gives_the_same_layout_and_another_seed_does_not() {
-        let input = synthetic(120, 5, 7);
-        let mut first = GraphSim::new(&input, 42, Params::default());
-        let mut second = GraphSim::new(&input, 42, Params::default());
-        let mut other = GraphSim::new(&input, 43, Params::default());
-        for _ in 0..150 {
-            first.step();
-            second.step();
-            other.step();
+        for (case, input, other_input, other_seed) in [
+            ("no map", synthetic(120, 5, 7), synthetic(120, 5, 7), 43),
+            // On a map, another vault seed draws another map, so another layout.
+            (
+                "a map",
+                mapped(synthetic(240, 4, 7), 4, 3),
+                mapped(synthetic(240, 4, 7), 4, 4),
+                42,
+            ),
+        ] {
+            let mut first = GraphSim::new(&input, 42, Params::default());
+            let mut second = GraphSim::new(&input, 42, Params::default());
+            assert_eq!(first.positions(), second.positions(), "{case}");
+            let mut other = GraphSim::new(&other_input, other_seed, Params::default());
+            for _ in 0..150 {
+                first.step();
+                second.step();
+                other.step();
+            }
+            assert_eq!(first.positions(), second.positions(), "{case}");
+            assert_ne!(first.positions(), other.positions(), "{case}");
         }
-        assert_eq!(first.positions(), second.positions());
-        assert_ne!(first.positions(), other.positions());
     }
 
     #[test]
@@ -1874,26 +1885,6 @@ mod tests {
             .collect();
         let far_home = far.iter().filter(|&&node| !crosses(node)).count();
         assert!(far_home * 50 <= 600, "{far_home} of 600 notes on the coast");
-    }
-
-    #[test]
-    fn the_same_seed_gives_the_same_layout_on_the_map() {
-        let input = mapped(synthetic(240, 4, 7), 4, 3);
-        let mut first = GraphSim::new(&input, 42, Params::default());
-        let mut second = GraphSim::new(&input, 42, Params::default());
-        assert_eq!(first.positions(), second.positions());
-        for _ in 0..150 {
-            first.step();
-            second.step();
-        }
-        assert_eq!(first.positions(), second.positions());
-        // Another vault seed draws another map, so another layout.
-        let other_map = mapped(synthetic(240, 4, 7), 4, 4);
-        let mut other = GraphSim::new(&other_map, 42, Params::default());
-        for _ in 0..150 {
-            other.step();
-        }
-        assert_ne!(first.positions(), other.positions());
     }
 
     #[test]

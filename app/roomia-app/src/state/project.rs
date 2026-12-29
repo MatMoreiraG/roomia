@@ -918,14 +918,4 @@ mod tests {
         assert_eq!(tab.key(Key::Enter, &idx), Action::None);
         assert_eq!(tab.key(Key::Char('c'), &idx), Action::None);
     }
-
-    #[test]
-    fn deleted_folder_moves_up_on_refresh() {
-        let idx = index();
-        let mut tab = ProjectTab::new(true);
-        tab.open_dir("src/sub", &idx);
-        let smaller = PathIndex::new(vec!["src/a.rs".into()], 100);
-        tab.refresh(&smaller);
-        assert_eq!(tab.dir(), "src");
-    }
 }

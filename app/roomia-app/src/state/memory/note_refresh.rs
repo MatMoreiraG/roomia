@@ -351,21 +351,13 @@ mod note_refresh_tests {
 
     #[test]
     fn model_choices_start_with_the_cli_default() {
-        let agent = ReviewAgent {
+        let listed = ReviewAgent {
             models: vec!["small".into(), "big".into()],
             model: Some("big".into()),
             ..ReviewAgent::default()
         };
-        let named = |name: &str| Some(name.to_owned());
-        assert_eq!(
-            model_choices(&agent, Some("other")),
-            [None, named("big"), named("small"), named("other")]
-        );
-    }
-
-    #[test]
-    fn model_choices_offer_cached_opencode_models_without_routing_list() {
-        let agent = ReviewAgent {
+        // Cached OpenCode models without a routing list, with a repeat.
+        let cached = ReviewAgent {
             agent: "opencode".into(),
             models: vec![
                 "cheapllm/deepseek-v4".into(),
@@ -375,14 +367,24 @@ mod note_refresh_tests {
             ..ReviewAgent::default()
         };
         let named = |name: &str| Some(name.to_owned());
-        assert_eq!(
-            model_choices(&agent, Some("opencode/big-pickle")),
-            [
-                None,
-                named("cheapllm/deepseek-v4"),
-                named("opencode/big-pickle"),
-            ]
-        );
+        for (agent, current, expected) in [
+            (
+                listed,
+                "other",
+                vec![None, named("big"), named("small"), named("other")],
+            ),
+            (
+                cached,
+                "opencode/big-pickle",
+                vec![
+                    None,
+                    named("cheapllm/deepseek-v4"),
+                    named("opencode/big-pickle"),
+                ],
+            ),
+        ] {
+            assert_eq!(model_choices(&agent, Some(current)), expected, "{current}");
+        }
     }
 
     #[test]

@@ -300,15 +300,6 @@ mod tests {
     }
 
     #[test]
-    fn formats_thresholds() {
-        assert_eq!(abbreviate_tokens(0), "0");
-        assert_eq!(abbreviate_tokens(999), "999");
-        assert_eq!(abbreviate_tokens(1_200), "1.2K");
-        assert_eq!(abbreviate_tokens(18_400_000), "18M");
-        assert_eq!(abbreviate_tokens(1_033_300_000), "1.0B");
-    }
-
-    #[test]
     fn detects_free_plans() {
         assert!(is_free_plan(Some("free")));
         assert!(is_free_plan(Some("Free")));

@@ -1037,34 +1037,23 @@ mod tests {
 
     #[test]
     fn choose_gpu_picks_discrete_on_laptop_mains_with_discrete_card() {
-        let cards = [("Intel", false), ("NVIDIA", true)];
-        assert_eq!(choose_gpu(&cards, true, true), Gpu::Discrete);
-    }
-
-    #[test]
-    fn choose_gpu_picks_integrated_on_laptop_battery() {
-        let cards = [("Intel", false), ("NVIDIA", true)];
-        assert_eq!(choose_gpu(&cards, false, true), Gpu::Integrated);
-    }
-
-    #[test]
-    fn choose_gpu_picks_integrated_when_no_discrete_card() {
-        let cards = [("Intel", false)];
-        assert_eq!(choose_gpu(&cards, true, true), Gpu::Integrated);
-        assert_eq!(choose_gpu(&[], true, true), Gpu::Integrated);
-    }
-
-    #[test]
-    fn choose_gpu_picks_discrete_on_desktop_with_discrete_card() {
-        let cards = [("Intel", false), ("NVIDIA", true)];
-        assert_eq!(choose_gpu(&cards, true, false), Gpu::Discrete);
-        assert_eq!(choose_gpu(&cards, false, false), Gpu::Discrete);
-    }
-
-    #[test]
-    fn choose_gpu_picks_integrated_on_desktop_without_discrete_card() {
-        let cards = [("Intel", false)];
-        assert_eq!(choose_gpu(&cards, true, false), Gpu::Integrated);
+        let both: &[(&str, bool)] = &[("Intel", false), ("NVIDIA", true)];
+        let integrated: &[(&str, bool)] = &[("Intel", false)];
+        for (cards, on_mains, is_laptop, expected) in [
+            (both, true, true, Gpu::Discrete),
+            (both, false, true, Gpu::Integrated),
+            (integrated, true, true, Gpu::Integrated),
+            (&[][..], true, true, Gpu::Integrated),
+            (both, true, false, Gpu::Discrete),
+            (both, false, false, Gpu::Discrete),
+            (integrated, true, false, Gpu::Integrated),
+        ] {
+            assert_eq!(
+                choose_gpu(cards, on_mains, is_laptop),
+                expected,
+                "{cards:?} mains {on_mains} laptop {is_laptop}"
+            );
+        }
     }
 
     #[test]
