@@ -250,10 +250,25 @@ impl Vault {
 
     /// The batches the vault's stubs and queue make now (see the module docs).
     pub fn garden_plan(&self, inventory: &Inventory, only: Option<&str>) -> Result<Vec<Batch>> {
+        self.garden_plan_selected(inventory, only, GardenSelection::default())
+    }
+
+    /// [`Vault::garden_plan`] of the notes `selection` takes. Notes are left out before batches
+    /// are cut, so counts, order and estimates cover the selected notes only.
+    pub fn garden_plan_selected(
+        &self,
+        inventory: &Inventory,
+        only: Option<&str>,
+        selection: GardenSelection,
+    ) -> Result<Vec<Batch>> {
         let notes: Vec<(String, Note)> = self
             .note_texts()
             .into_iter()
             .map(|(rel, text)| (rel, Note::parse(&text)))
+            .filter(|(_, note)| match note.status() {
+                Some("stub") => selection.empty,
+                _ => selection.stale,
+            })
             .collect();
         let queue = read_queue(self.room_dir())?;
         Ok(plan_batches(inventory, &notes, &queue, only))

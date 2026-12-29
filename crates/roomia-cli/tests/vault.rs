@@ -1332,6 +1332,36 @@ fn vault_garden_takes_a_model_only_with_a_gardener() -> Result<()> {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn vault_garden_category_limits_what_is_listed_and_sent() -> Result<()> {
+    let project = Project::without_git(roomia_core::test_fixture_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )?)?;
+    let room = project.path().join(".roomia");
+    garden_fixture(
+        &project,
+        &format!(
+            "workspace = {:?}\n[vault]\ngarden_daily_tokens = 300000\n",
+            project.path().display().to_string()
+        ),
+        None,
+        GARDEN_FAKE_SLOW,
+    )?;
+    // Every note of the fixture is a stub.
+    let all = project.stdout(".", &["vault", "garden"])?;
+    for chosen in ["empty", "empty,stale"] {
+        let listed = project.stdout(".", &["vault", "garden", "--category", chosen])?;
+        assert_eq!(listed, all, "{chosen}");
+    }
+    let stale = project.stdout(".", &["vault", "garden", "--category", "stale"])?;
+    assert!(stale.starts_with("Garden: 0 batches, 0 notes;"), "{stale}");
+    project.stdout(".", &["vault", "garden", "--apply", "--category", "stale"])?;
+    assert!(garden::runs(&room).is_empty());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn vault_garden_a_failing_batch_does_not_stop_its_neighbour() -> Result<()> {
     let project = Project::without_git(roomia_core::test_fixture_dir(
         Path::new(env!("CARGO_MANIFEST_DIR")),

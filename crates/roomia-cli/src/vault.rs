@@ -19,11 +19,11 @@ use roomia_core::{
     roles::Role,
     room::Room,
     vault::{
-        Names, NewNote, NoteActor, NoteChange, Vault,
+        Names, NewNote, NoteActor, NoteChange, RebuildSelection, Vault,
         affects::{Affects, FileRow, Look},
         claims::{Claim, ClaimCheck},
         explain_run::{Answer, Explained, Progress},
-        garden::{self, Batch, GardenAuthor, GardenRun},
+        garden::{self, Batch, GardenAuthor, GardenRun, GardenSelection, ReviewSelection},
         install_block, inventory,
         lint::LintReport,
         metrics,
@@ -125,11 +125,11 @@ pub fn migrate(room: &Room, apply: bool) -> Result<String> {
 }
 
 /// `roomia vault rebuild`: write the day and agent pages again from the session notes.
-pub fn rebuild(room: &Room) -> Result<String> {
+pub fn rebuild(room: &Room, selection: RebuildSelection) -> Result<String> {
     let workspace = room.workspace();
     let vault = Vault::at(room.path(), &workspace);
     ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
-    let report = vault.rebuild()?;
+    let report = vault.rebuild_selected(selection)?;
     Ok(format!(
         "Rebuilt {} day pages and {} agent pages{}.\n",
         report.days,
@@ -965,13 +965,14 @@ fn call_reviewer(room: &Room, packet: &str, note: &str) -> Result<GardenCall> {
 pub fn review(
     room: &Room,
     apply: bool,
+    selection: ReviewSelection,
     count: Option<usize>,
     agent: Option<&str>,
     model: Option<&str>,
 ) -> Result<String> {
     let vault = Vault::at(room.path(), &room.workspace());
     ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
-    let plan = vault.review_plan()?;
+    let plan = vault.review_plan()?.selected(selection);
     let notes = plan.take(count.unwrap_or(plan.notes()));
     let mut out = format!(
         "Review: {} pending ({} never reviewed, {} changed since), {} current; today {} of {} tokens spent.\n",
@@ -1694,6 +1695,7 @@ pub fn garden(
     cwd: &Path,
     apply: bool,
     only: Option<&Path>,
+    selection: GardenSelection,
     packet: Option<usize>,
     count: Option<usize>,
     agent: Option<&str>,
@@ -1707,7 +1709,7 @@ pub fn garden(
     let only = only
         .map(|path| workspace_relative(&workspace, cwd, path))
         .transpose()?;
-    let mut batches = vault.garden_plan(&found, only.as_deref())?;
+    let mut batches = vault.garden_plan_selected(&found, only.as_deref(), selection)?;
     if let Some(count) = count {
         let ages = vault.plan_ages(&batches);
         batches = garden::take_notes(&batches, &ages, count);

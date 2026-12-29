@@ -455,6 +455,24 @@ fn catalog_callable_ids(program: &str, catalog: &crate::models::Catalog) -> Vec<
         .collect()
 }
 
+/// The pending notes [`ReviewPlan::selected`] keeps; the default is both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReviewSelection {
+    /// Notes never reviewed ([`ReviewState::Never`]).
+    pub never: bool,
+    /// Notes changed since their last review ([`ReviewState::Changed`]).
+    pub changed: bool,
+}
+
+impl Default for ReviewSelection {
+    fn default() -> Self {
+        Self {
+            never: true,
+            changed: true,
+        }
+    }
+}
+
 /// Everything the review card needs, computed once off the UI thread; [`review_summary`] then
 /// answers for any count without reading a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -506,6 +524,24 @@ impl ReviewPlan {
                 used <= left
             })
             .count()
+    }
+
+    /// This plan with only the pending notes `selection` takes, in the same order and with
+    /// the same estimates; the `never` or `changed` count of a state left out is 0. Pure.
+    pub fn selected(&self, selection: ReviewSelection) -> Self {
+        let mut plan = self.clone();
+        plan.pending.retain(|note| match note.state {
+            ReviewState::Never => selection.never,
+            ReviewState::Changed => selection.changed,
+            ReviewState::Current => false,
+        });
+        if !selection.never {
+            plan.never = 0;
+        }
+        if !selection.changed {
+            plan.changed = 0;
+        }
+        plan
     }
 
     /// The first `count` pending notes, in order.

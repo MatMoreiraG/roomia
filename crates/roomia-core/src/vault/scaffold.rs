@@ -17,7 +17,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use super::{
     CODE_WRITER, Vault,
@@ -41,6 +41,24 @@ pub struct MigrateReport {
     pub skipped: Vec<String>,
     /// Whether a commit was made.
     pub committed: bool,
+}
+
+/// The pages [`Vault::rebuild_selected`] writes; the default is both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RebuildSelection {
+    /// Day pages (`bulletin/`).
+    pub days: bool,
+    /// Agent pages (`agents/`).
+    pub agents: bool,
+}
+
+impl Default for RebuildSelection {
+    fn default() -> Self {
+        Self {
+            days: true,
+            agents: true,
+        }
+    }
 }
 
 /// What [`Vault::rebuild`] wrote.
@@ -210,18 +228,38 @@ impl Vault {
 
     /// Rewrites the day pages and agent pages from the session notes.
     pub fn rebuild(&self) -> Result<RebuildReport> {
+        self.rebuild_selected(RebuildSelection::default())
+    }
+
+    /// [`Vault::rebuild`] of the pages `selection` takes; the others are not written and count
+    /// as 0. Refuses a selection that takes none.
+    pub fn rebuild_selected(&self, selection: RebuildSelection) -> Result<RebuildReport> {
+        let message = match (selection.days, selection.agents) {
+            (true, true) => "Rebuild day and agent pages",
+            (true, false) => "Rebuild day pages",
+            (false, true) => "Rebuild agent pages",
+            (false, false) => bail!("no pages selected to rebuild"),
+        };
         let _lock = self.lock()?;
         if self.head().is_some() {
             self.audit_locked(None, None)?;
         }
         let mut report = RebuildReport {
-            days: self.write_days(&[])?,
-            agents: self.write_agents()?,
+            days: if selection.days {
+                self.write_days(&[])?
+            } else {
+                0
+            },
+            agents: if selection.agents {
+                self.write_agents()?
+            } else {
+                0
+            },
             ..RebuildReport::default()
         };
         if self.stage_all()? {
             super::run(
-                self.commit_command(CODE_WRITER, "Rebuild day and agent pages", Some("rebuild"))
+                self.commit_command(CODE_WRITER, message, Some("rebuild"))
                     .arg("--allow-empty"),
             )?;
             report.committed = true;
@@ -1117,5 +1155,29 @@ mod tests {
         }
         let again = vault.rebuild().unwrap();
         assert!(!again.committed, "{again:?}");
+    }
+
+    #[test]
+    fn rebuild_selected_writes_only_the_chosen_pages() {
+        let (_dir, vault) = old_vault();
+        vault.migrate(true).unwrap();
+        let root = vault.root().to_owned();
+        let (day, agent) = (
+            root.join("bulletin/2026-12-07.md"),
+            root.join("agents/codex.md"),
+        );
+        fs::remove_file(&day).unwrap();
+        fs::remove_file(&agent).unwrap();
+        vault.commit(CODE_WRITER, "lose the pages").unwrap();
+        let only = |days, agents| RebuildSelection { days, agents };
+        assert!(vault.rebuild_selected(only(false, false)).is_err());
+
+        let report = vault.rebuild_selected(only(true, false)).unwrap();
+        assert_eq!((report.days, report.agents, report.committed), (1, 0, true));
+        assert!(day.exists() && !agent.exists());
+
+        let report = vault.rebuild_selected(only(false, true)).unwrap();
+        assert_eq!((report.days, report.agents, report.committed), (0, 1, true));
+        assert!(agent.exists());
     }
 }

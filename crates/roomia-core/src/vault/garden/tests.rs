@@ -1263,6 +1263,79 @@ fn the_default_reviewer_is_the_strongest_with_quota_left() {
 }
 
 #[test]
+fn a_review_selection_keeps_the_chosen_states_in_order() {
+    let note = |name: &str, state, tokens| PendingReview {
+        state,
+        ..pending(name, tokens)
+    };
+    let plan = ReviewPlan {
+        pending: vec![
+            note("a", ReviewState::Changed, 1_000),
+            note("b", ReviewState::Never, 2_000),
+            note("c", ReviewState::Changed, 3_000),
+        ],
+        never: 1,
+        changed: 2,
+        limit: 10_000,
+        ..ReviewPlan::default()
+    };
+    assert_eq!(plan.selected(ReviewSelection::default()), plan);
+    let only = |never, changed| plan.selected(ReviewSelection { never, changed });
+    let changed = only(false, true);
+    assert_eq!((changed.never, changed.changed, changed.notes()), (0, 2, 2));
+    assert_eq!(changed.pending[0].note, "a");
+    assert_eq!(changed.pending[1].note, "c");
+    assert_eq!(review_summary(&changed, 9).tokens, 4_000);
+    let never = only(true, false);
+    assert_eq!((never.never, never.changed, never.notes()), (1, 0, 1));
+    assert_eq!(review_summary(&never, 9).tokens, 2_000);
+    assert_eq!(only(false, false).notes(), 0);
+}
+
+#[test]
+fn a_garden_selection_leaves_out_empty_or_stale_notes() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.put("files/merge_queue.rs.md", STUB);
+    fixture.put(
+        "concepts/Gate.md",
+        "---\ntype: concept\nwriter: roomia\nstatus: written\n---\n# Gate\n",
+    );
+    queue_notes(
+        &fixture.room,
+        fixture.vault.root(),
+        vec![entry(
+            "concepts/Gate.md",
+            PRIORITY_STALE,
+            "stale".into(),
+            None,
+            "2026-12-07T00:00:00Z",
+        )],
+    )?;
+    let notes = |empty, stale| -> Result<Vec<String>> {
+        let selection = GardenSelection { empty, stale };
+        let batches = fixture
+            .vault
+            .garden_plan_selected(&inventory(), None, selection)?;
+        assert!(batches.iter().all(|batch| !batch.items.is_empty()));
+        let mut notes: Vec<String> = batches
+            .into_iter()
+            .flat_map(|batch| batch.items)
+            .map(|item| item.note)
+            .collect();
+        notes.sort();
+        Ok(notes)
+    };
+    assert_eq!(
+        notes(true, true)?,
+        ["concepts/Gate.md", "files/merge_queue.rs.md"]
+    );
+    assert_eq!(notes(true, false)?, ["files/merge_queue.rs.md"]);
+    assert_eq!(notes(false, true)?, ["concepts/Gate.md"]);
+    assert!(notes(false, false)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn last_commits_take_the_newest_sighting() {
     let log = "\u{1}300\n\nsrc/a.rs\n\u{1}200\n\nsrc/a.rs\nsrc/b.rs\n";
     let times = parse_last_commits(log);
