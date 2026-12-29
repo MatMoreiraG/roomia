@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 pub mod chat;
+pub mod chat_activity;
 pub mod chat_prose;
 pub mod composer;
 
