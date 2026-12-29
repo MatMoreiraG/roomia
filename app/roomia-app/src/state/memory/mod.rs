@@ -131,6 +131,10 @@ pub const FOLDERS: [&str; 16] = [
     "user",
 ];
 
+/// The folders of the old vault layout (`roomia vault migrate` moves their notes): the graph
+/// draws one only when it has notes.
+pub const LEGACY_FOLDERS: [&str; 3] = ["knowledge", "open", "log"];
+
 /// Entry map opened by default when present in the vault.
 pub const START_NOTE: &str = "Start.md";
 
