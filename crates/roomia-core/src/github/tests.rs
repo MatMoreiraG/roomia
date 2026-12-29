@@ -195,6 +195,50 @@ fn workflow_jobs_log_and_rerun_scope() -> Result<()> {
 }
 
 #[test]
+fn review_threads_group_replies_and_reply_targets_the_root() -> Result<()> {
+    let github = fake(|cmd| match args(&cmd)[..] {
+        [
+            "api",
+            ..,
+            "repos/example/project/pulls/8/comments?per_page=100",
+            "--paginate",
+            "--slurp",
+        ] => {
+            let comment = |id: u64, reply_to: &str| {
+                format!(
+                    r#"{{"id":{id},"in_reply_to_id":{reply_to},"path":"lib.rs","line":3,"body":"note","user":null,"created_at":"2026-01-01T00:00:00Z","html_url":"https://github.com/example/project/pull/8"}}"#
+                )
+            };
+            Ok(format!(
+                "[[{},{}],[{}]]",
+                comment(1, "null"),
+                comment(2, "null"),
+                comment(3, "1")
+            )
+            .into_bytes())
+        }
+        [
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            "POST",
+            "repos/example/project/pulls/8/comments/1/replies",
+            "--raw-field",
+            "body=@done",
+        ] => Ok(b"{}".to_vec()),
+        _ => panic!("unexpected review command"),
+    });
+    let threads = github.review_threads(8)?;
+    let ids: Vec<(u64, Vec<u64>)> = threads
+        .iter()
+        .map(|thread| (thread.root, thread.comments.iter().map(|c| c.id).collect()))
+        .collect();
+    assert_eq!(ids, [(1, vec![1, 3]), (2, vec![2])]);
+    github.reply_to_review(8, threads[0].root, "@done")
+}
+
+#[test]
 fn diagnostics_do_not_echo_responses() {
     for (message, reason) in [
         ("gh auth login", "not logged"),

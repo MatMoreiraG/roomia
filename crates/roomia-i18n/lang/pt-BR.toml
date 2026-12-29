@@ -348,6 +348,16 @@
 "project.workspace_unavailable" = "O workspace do projeto está indisponível."
 "project.could_not_run_git" = "Não foi possível executar o git: {error}"
 "project.changed_count" = "{count} alterados"
+"pull_threads.could_not_load" = "Não foi possível ler as conversas de revisão: {error}"
+"pull_threads.empty" = "Este pull request não tem conversas de revisão."
+"pull_threads.loading" = "Lendo as conversas de revisão…"
+"pull_threads.refresh" = "Atualizar"
+"pull_threads.reply" = "Responder"
+"pull_threads.reply_failed" = "A resposta não foi confirmada: {error}. Seu rascunho foi mantido. Confira a conversa depois da atualização antes de enviar de novo."
+"pull_threads.reply_placeholder" = "Escreva uma resposta. Enter envia."
+"pull_threads.send" = "Enviar"
+"pull_threads.sending" = "Enviando…"
+"pull_threads.unknown_author" = "Autor desconhecido"
 
 # Project issues sub-tab
 "project_issues.could_not_run_gh" = "Não foi possível executar o gh: {error}"
