@@ -1052,6 +1052,7 @@ impl RoomiaApp {
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .children(self.leader_chat_fallback_line(room))
                 .child(self.leader_chat_body(room, cx).unwrap_or_else(|| {
                     div()
                         .flex_1()

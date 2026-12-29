@@ -4,7 +4,10 @@
 use std::{fs, io, path::PathBuf};
 
 use roomia_core::{
-    chat::{ChatItem, ChatKind, ChatParseState, transcript::read_transcript},
+    chat::{
+        ChatItem, ChatKind, ChatParseState,
+        transcript::{Unsupported, line_start, read_transcript},
+    },
     settings::LeaderViewMode,
 };
 
@@ -43,8 +46,8 @@ pub struct TailRead {
     pub outcome: ReadOutcome,
     /// The first read started past the beginning of the file.
     pub skipped: bool,
-    /// The file is there and cannot be read.
-    pub failed: bool,
+    /// Why the chat cannot stand in for the terminal, when what was read says so.
+    pub fallback: Option<Unsupported>,
 }
 
 /// Reader of one transcript file. It opens that file and nothing else.
@@ -74,7 +77,7 @@ impl TranscriptTail {
             // Claude Code creates the file with its first record.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return read,
             Err(_) => {
-                read.failed = true;
+                read.fallback = Some(Unsupported::Unreadable);
                 return read;
             }
         };
@@ -84,22 +87,34 @@ impl TranscriptTail {
             read.outcome.reset = true;
         }
         if !self.started {
+            // The line cut by the limit is not a record: start at the next one.
+            match line_start(&self.path, len.saturating_sub(INITIAL_BYTES)) {
+                Ok(Some(start)) => self.offset = start,
+                Ok(None) => return read,
+                Err(_) => {
+                    read.fallback = Some(Unsupported::Unreadable);
+                    return read;
+                }
+            }
             self.started = true;
-            // A line cut by this offset is not a record and gives no items.
-            self.offset = len.saturating_sub(INITIAL_BYTES);
             read.skipped = self.offset > 0;
         }
         for _ in 0..READS_PER_CALL {
             let Ok(chunk) = read_transcript(&self.path, &mut self.parse, self.offset) else {
-                read.failed = true;
+                read.fallback = Some(Unsupported::Unreadable);
                 break;
             };
             self.offset = chunk.next_offset;
-            retain_items(
-                &mut read.outcome.items,
-                chunk.items.into_iter().filter_map(shown).collect(),
-            );
-            if !chunk.more {
+            read.fallback = chunk.unsupported;
+            let mut items = Vec::new();
+            for item in chunk.items {
+                match shown(item) {
+                    Ok(item) => items.extend(item),
+                    Err(reason) => read.fallback = read.fallback.or(Some(reason)),
+                }
+            }
+            retain_items(&mut read.outcome.items, items);
+            if !chunk.more || read.fallback.is_some() {
                 break;
             }
         }
@@ -107,16 +122,21 @@ impl TranscriptTail {
     }
 }
 
-/// The item as the view keeps it: no token counts (they draw nothing), and long texts cut.
-fn shown(mut item: ChatItem) -> Option<ChatItem> {
+/// The item as the view keeps it: no token counts (they draw nothing), and long commands and
+/// paths cut, as the terminal cuts them. A message is never cut: one too long is refused.
+fn shown(mut item: ChatItem) -> Result<Option<ChatItem>, Unsupported> {
     match &mut item.kind {
-        ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => clip(text),
+        ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => {
+            if text.len() > MAX_ITEM_BYTES {
+                return Err(Unsupported::TooLong);
+            }
+        }
         ChatKind::Command { command, .. } => clip(command),
         ChatKind::FileChange { path, .. } => clip(path),
         ChatKind::Thinking => {}
-        ChatKind::Usage { .. } => return None,
+        ChatKind::Usage { .. } => return Ok(None),
     }
-    Some(item)
+    Ok(Some(item))
 }
 
 /// Cuts `text` to at most [`MAX_ITEM_BYTES`] on a char boundary, ending in `…` when cut.
@@ -184,12 +204,12 @@ mod tests {
         let path = dir.path().join("s.jsonl");
         let mut tail = TranscriptTail::new(&path);
         let missing = tail.read();
-        assert!(!missing.failed && missing.outcome.items.is_empty());
+        assert!(missing.fallback.is_none() && missing.outcome.items.is_empty());
 
         fs::write(&path, prompt(1, "one") + &prompt(2, "two")).unwrap();
         let first = tail.read();
         assert_eq!(texts(&first), ["one", "two"]);
-        assert!(!first.skipped && !first.outcome.reset && !first.failed);
+        assert!(!first.skipped && !first.outcome.reset && first.fallback.is_none());
         assert!(tail.read().outcome.items.is_empty());
 
         append(&path, &prompt(3, "three"));
@@ -205,7 +225,7 @@ mod tests {
     fn a_large_transcript_is_read_from_its_end() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("s.jsonl");
-        let filler = "x".repeat(64 * 1024);
+        let filler = "x".repeat(MAX_ITEM_BYTES);
         let mut all = String::new();
         let mut count = 0;
         while all.len() as u64 <= 2 * INITIAL_BYTES {
@@ -215,9 +235,23 @@ mod tests {
         all.push_str(&prompt(count, "last"));
         fs::write(&path, &all).unwrap();
         let read = TranscriptTail::new(&path).read();
-        assert!(read.skipped);
+        assert!(read.skipped && read.fallback.is_none());
         assert!(read.outcome.items.len() < count);
         assert_eq!(texts(&read).last(), Some(&"last"));
+    }
+
+    #[test]
+    fn a_message_too_long_to_keep_falls_back_and_a_line_being_written_does_not() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let line = prompt(1, "one");
+        fs::write(&path, &line[..10]).unwrap();
+        let mut tail = TranscriptTail::new(&path);
+        assert!(tail.read().fallback.is_none());
+        append(&path, &line[10..]);
+        assert_eq!(texts(&tail.read()), ["one"]);
+        append(&path, &prompt(2, &"x".repeat(MAX_ITEM_BYTES + 1)));
+        assert_eq!(tail.read().fallback, Some(Unsupported::TooLong));
     }
 
     #[test]
