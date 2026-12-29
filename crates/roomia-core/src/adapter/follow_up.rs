@@ -322,6 +322,7 @@ fn checkout_call_config(
     config.hidden_account_dirs = crate::accounts::all()
         .iter()
         .flat_map(crate::accounts::Account::session_dirs)
+        .chain(settings.config_dirs())
         .collect();
     Ok((instance, config))
 }

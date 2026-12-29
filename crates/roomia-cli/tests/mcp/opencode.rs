@@ -2,7 +2,12 @@ use super::*;
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "roomia's own OpenCode runs need the sandbox"
+)]
 fn opencode_catalog_is_read_only_when_listed_or_named() -> Result<()> {
+    skip_without_nested_bwrap!();
     let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
@@ -10,10 +15,10 @@ fn opencode_catalog_is_read_only_when_listed_or_named() -> Result<()> {
     write_fixture_script(
         &home.join("opencode"),
         r#"#!/bin/sh
-if test "$1" = models; then : > "$HOME/catalog-read"; fi
+if test "$1" = models; then : > "$HOME/.local/share/opencode/catalog-read"; fi
 "#,
     )?;
-    let marker = home.join("catalog-read");
+    let marker = home.join(".local/share/opencode/catalog-read");
     let quota = |args: &[&str]| -> Result<()> {
         let output = cli(&room, home).arg("quota").args(args).output()?;
         assert!(

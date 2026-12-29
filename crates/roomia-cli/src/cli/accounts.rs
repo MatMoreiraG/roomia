@@ -326,7 +326,7 @@ pub(crate) fn quota_command(
         .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
     instances::refresh_quotas(path, &workspace, &settings, &selected)?;
     // A named account is read even when the room does not list it.
-    core_instances::learn_opencode_providers(agent.is_none().then_some(&settings), &selected);
+    core_instances::learn_opencode_providers(&settings, &selected, agent.is_some());
     if refresh {
         for line in instances::refresh_accounts(
             path,
