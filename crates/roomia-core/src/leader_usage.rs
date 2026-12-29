@@ -350,11 +350,7 @@ pub fn for_room(
 }
 
 pub fn load(path: &Path) -> Vec<Entry> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    crate::state::read_json_lines(path)
 }
 
 fn is_throttled(existing: &Entry, now_unix: i64) -> bool {

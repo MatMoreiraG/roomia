@@ -62,7 +62,6 @@ impl Worktree {
 
     /// Paths the job changed since it started (`base..head`). `head` must be in the project,
     /// which `candidate` ensures for any head it did not report as up to date.
-    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
     pub(crate) fn changed_paths(&self, head: &str) -> Result<Vec<PathBuf>> {
         let output = worktree_git(
             &self.project,

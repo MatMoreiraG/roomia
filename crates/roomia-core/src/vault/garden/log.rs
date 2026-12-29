@@ -47,11 +47,7 @@ pub fn record_run(room: &Path, run: &GardenRun) -> Result<()> {
 
 /// Every run in the garden log of `room`; unreadable lines are skipped.
 pub fn runs(room: &Path) -> Vec<GardenRun> {
-    fs::read_to_string(room.join(LOG_FILE))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    crate::state::read_json_lines(&room.join(LOG_FILE))
 }
 
 /// Tokens garden runs spent on `date` (`YYYY-MM-DD`).

@@ -5,7 +5,7 @@
 //! once. Files are read from the working tree, as [`Vault::quote`](super::Vault::quote) reads
 //! them. No model is involved, and the same tree gives the same split.
 
-use std::{collections::BTreeMap, fmt, fs, io, path::Path, sync::Arc};
+use std::{collections::BTreeMap, fmt, fs, io, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,6 @@ use super::{
     inventory::{self, Ignored},
     project_git,
 };
-use crate::languages::LanguageSet;
 
 /// The most bytes of one range. A file is cut only between lines.
 pub const RANGE_BYTES: usize = 32 << 10;
@@ -128,12 +127,7 @@ impl Split {
 /// Splits the paths git tracks in `workspace`. Of `options`, only the ignore patterns, the room
 /// and the languages count.
 pub fn split(workspace: &Path, options: &inventory::Options) -> Result<Split> {
-    let langs = options.languages.clone().unwrap_or_else(|| {
-        Arc::new(match options.room.as_deref() {
-            Some(room) => LanguageSet::load(Some(room)),
-            None => LanguageSet::built_in(),
-        })
-    });
+    let langs = options.language_set();
     let ignores = inventory::compile_ignore_patterns(&options.ignore);
     let root = roomia_platform::fs::canonicalize(workspace)
         .with_context(|| format!("could not open {}", workspace.display()))?;

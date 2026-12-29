@@ -191,13 +191,19 @@ fn unchanged(path: &Path) -> bool {
     roomia_platform::fs::canonicalize(path).ok().as_deref() == Some(path)
 }
 
-/// Removes the named entries of the room folder that exist.
-fn remove_in_room(room: &Room, project: &Path, names: &[&str]) -> Result<(), String> {
+/// Refuses when the room folder is no longer the one that was opened.
+fn check_unchanged(room: &Room) -> Result<(), String> {
     if !unchanged(room.path()) {
         return Err(words::room_folder_changed(
             &room.path().display().to_string(),
         ));
     }
+    Ok(())
+}
+
+/// Removes the named entries of the room folder that exist.
+fn remove_in_room(room: &Room, project: &Path, names: &[&str]) -> Result<(), String> {
+    check_unchanged(room)?;
     let mut removed = Vec::new();
     for name in names {
         let target = room.path().join(name);
@@ -254,11 +260,7 @@ pub fn remove_vault(room: &Room, project: &Path) -> Result<(), String> {
 pub fn reset_settings(room: &Room, project: &Path) -> Result<(), String> {
     let config = room.path().join("room.toml");
     check_in_room(room.path(), project, &config)?;
-    if !unchanged(room.path()) {
-        return Err(words::room_folder_changed(
-            &room.path().display().to_string(),
-        ));
-    }
+    check_unchanged(room)?;
     let kept = match fs::read_to_string(&config) {
         Ok(text) => workspace_only(&text)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -333,11 +335,7 @@ pub fn settings_targets(room: &Room, project: &Path) -> Result<Vec<PathBuf>, Str
 
 /// The named entries of the room folder that exist, refused as [`remove_in_room`] refuses them.
 fn in_room_targets(room: &Room, project: &Path, names: &[&str]) -> Result<Vec<PathBuf>, String> {
-    if !unchanged(room.path()) {
-        return Err(words::room_folder_changed(
-            &room.path().display().to_string(),
-        ));
-    }
+    check_unchanged(room)?;
     let mut found = Vec::new();
     for name in names {
         let target = room.path().join(name);

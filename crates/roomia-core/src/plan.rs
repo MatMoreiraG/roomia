@@ -27,7 +27,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    jobs::{JobSummary, Status},
+    jobs::JobSummary,
     room::{CostEntry, atomic_write},
 };
 
@@ -443,28 +443,6 @@ fn size(workspace: &Path, areas: &[Area], budget: &mut usize) -> (usize, u64, bo
         }
     }
     (files, total, false)
-}
-
-/// Median minutes of the agent's last ten finished jobs, and how many there were.
-pub fn median_minutes(history: &[JobSummary], agent: &str) -> Option<(f64, usize)> {
-    let mut minutes: Vec<f64> = history
-        .iter()
-        .filter(|job| job.agent == agent && job.status == Status::Done)
-        .filter_map(|job| {
-            let finished = job.finished.filter(|finished| *finished >= job.started)?;
-            Some((finished - job.started).num_milliseconds() as f64 / 60_000.0)
-        })
-        .take(10)
-        .collect();
-    if minutes.is_empty() {
-        return None;
-    }
-    minutes.sort_by(f64::total_cmp);
-    let mid = minutes.len() / 2;
-    Some((
-        (minutes[(minutes.len() - 1) / 2] + minutes[mid]) / 2.0,
-        minutes.len(),
-    ))
 }
 
 /// The task text an agent gets: the goal, its part, the parts others hold and the rule to stay

@@ -354,6 +354,14 @@ impl Job {
         self.end_conversation();
     }
 
+    /// Ends the conversation and gives up the chair, remembering that this run held it.
+    pub(super) fn vacate_chair(&mut self) {
+        self.end_conversation();
+        if let Some(chair) = self.chair.take() {
+            self.vacated_chairs.insert(chair, self.started);
+        }
+    }
+
     pub(super) fn end_conversation(&mut self) {
         self.conversation = None;
     }

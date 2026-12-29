@@ -202,11 +202,6 @@ pub fn sessions_for_located(
     sessions
 }
 
-/// Rooms with saved leader sessions, including rooms that have never had a job.
-pub fn saved_rooms(dir: &Path) -> BTreeSet<PathBuf> {
-    saved_in(dir).map(|saved| saved.room).collect()
-}
-
 /// Saved leader rooms mapped to their verified current paths.
 pub fn saved_rooms_located(dir: &Path, paths: &RoomPaths) -> BTreeSet<PathBuf> {
     saved_in(dir)

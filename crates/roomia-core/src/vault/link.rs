@@ -8,7 +8,6 @@
 //! the next run, so `link(link(x)) == link(x)`.
 
 // Ingest and `roomia vault link` drive the linker; the lint dry run and scaffold arrive later.
-#![allow(dead_code)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
@@ -174,6 +173,7 @@ pub(crate) struct Terms {
 }
 
 impl Terms {
+    #[cfg(test)]
     /// Forms claimed by several notes, sorted by form.
     pub(crate) fn ambiguous(&self) -> &[Ambiguous] {
         &self.ambiguous
@@ -751,6 +751,7 @@ pub(crate) fn apply(text: &str, plan: &LinkPlan) -> String {
     out
 }
 
+#[cfg(test)]
 /// `apply(text, plan(...))`.
 pub(crate) fn link(terms: &Terms, path: &str, text: &str) -> String {
     apply(text, &plan(terms, path, text))

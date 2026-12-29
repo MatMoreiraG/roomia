@@ -21,7 +21,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::{
     CODE_WRITER, Vault,
@@ -198,13 +198,7 @@ impl Vault {
         }
         self.write_agents()?;
         self.rewrite_links(&links)?;
-        self.git(&["add", "--all", "--", "."])?;
-        let staged = self
-            .vault_git()
-            .args(["diff", "--cached", "--quiet"])
-            .status()
-            .context("could not run git in the vault")?;
-        if !staged.success() {
+        if self.stage_all()? {
             super::run(
                 self.commit_command(
                     CODE_WRITER,
@@ -229,13 +223,7 @@ impl Vault {
             agents: self.write_agents()?,
             ..RebuildReport::default()
         };
-        self.git(&["add", "--all", "--", "."])?;
-        let staged = self
-            .vault_git()
-            .args(["diff", "--cached", "--quiet"])
-            .status()
-            .context("could not run git in the vault")?;
-        if !staged.success() {
+        if self.stage_all()? {
             super::run(
                 self.commit_command(CODE_WRITER, "Rebuild day and agent pages", Some("rebuild"))
                     .arg("--allow-empty"),
