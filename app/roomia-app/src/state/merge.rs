@@ -14,7 +14,7 @@ use roomia_core::{
 };
 use serde_json::Value;
 
-use super::jobs::title;
+use super::{jobs::title, room::program_of};
 use crate::theme::{Color, Theme};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +73,8 @@ pub struct MergeEntry {
     pub title: String,
     /// Empty when the job's record is neither in the room's snapshot nor readable on disk.
     pub agent: String,
+    /// The program behind the agent (`claude`, `codex`...), for its mark; empty without a record.
+    pub program: String,
     /// The model the job ran on, when the record names one.
     pub model: Option<String>,
     pub state: QueueState,
@@ -81,6 +83,9 @@ pub struct MergeEntry {
     pub phase: Option<String>,
     /// When the job entered the merge queue, when its record says so.
     pub since: Option<DateTime<Utc>>,
+    /// What is right ahead of this entry in the workspace queue: a job id of this room, or
+    /// `another room's job`.
+    pub ahead: Option<String>,
     /// The sealed job head, when known: the key of its changed files.
     pub head: Option<String>,
     /// The changed files core recorded with a landing outside the queue, so they show even
@@ -108,6 +113,25 @@ impl MergeEntry {
         self.diff
             .as_ref()
             .or_else(|| diffs.get(self.head.as_deref()?))
+    }
+
+    /// Why the entry is where it is, on its way to `branch`: the parked or landed reason, core's
+    /// phase text, or else what its place in the queue says.
+    pub fn why(&self, branch: &str) -> String {
+        match (&self.state, &self.phase, &self.ahead) {
+            (QueueState::Parked(reason) | QueueState::LandedOutside(reason, _), _, _) => {
+                reason.clone()
+            }
+            (_, Some(phase), _) => phase.clone(),
+            (QueueState::Testing, ..) => {
+                format!("running the room's checks before merging into {branch}")
+            }
+            (QueueState::Landing, ..) => format!("applying the changes to {branch}"),
+            (QueueState::Waiting, _, Some(ahead)) => {
+                format!("waiting for {ahead} to land on {branch}")
+            }
+            (QueueState::Waiting, _, None) => "waiting for the merge queue to take it".into(),
+        }
     }
 }
 
@@ -167,12 +191,16 @@ impl MergeSummary {
                 id: id.to_owned(),
                 title: job.map_or_else(|| id.to_owned(), |job| title(&job.full_task)),
                 agent: job.map(agent).unwrap_or_default(),
+                program: job
+                    .map(|job| program_of(&job.agent).to_owned())
+                    .unwrap_or_default(),
                 model: job.and_then(|job| job.model.clone()),
                 phase: job
                     .filter(|job| job.status == Status::Merging)
                     .and_then(|job| job.phase.clone())
                     .filter(|phase| !phase.trim().is_empty()),
                 since: job.and_then(|job| job.merge_started),
+                ahead: None,
                 state,
                 head,
                 diff: None,
@@ -195,7 +223,18 @@ impl MergeSummary {
                 if outside(&queued.id) {
                     continue;
                 }
-                entries.push(entry(&queued.id, state, Some(queued.head.clone())));
+                let ahead = index.checked_sub(1).map(|index| {
+                    let ahead = &queue.entries[index];
+                    if here(&ahead.room) {
+                        ahead.id.clone()
+                    } else {
+                        "another room's job".to_owned()
+                    }
+                });
+                entries.push(MergeEntry {
+                    ahead,
+                    ..entry(&queued.id, state, Some(queued.head.clone()))
+                });
             } else {
                 other_rooms += 1;
                 testing_elsewhere |= state.is_head();
@@ -274,7 +313,8 @@ impl MergeSummary {
         !self.entries.is_empty() || self.other_rooms > 0
     }
 
-    fn branch(&self) -> &str {
+    /// The branch the queue lands on, in words when it could not be read.
+    pub fn branch(&self) -> &str {
         self.branch.as_deref().unwrap_or("the branch")
     }
 
@@ -292,8 +332,16 @@ impl MergeSummary {
         })
     }
 
-    /// The card's closed line: `codex2 testing "Fix the panel" -> main · 2 waiting · 1 parked ·
-    /// 1 landed outside`, or `empty` when nothing is on its way, parked or landed outside.
+    /// Entries still to land: the one under test and those waiting, of this room and the others,
+    /// and this room's parked ones.
+    pub fn queued(&self) -> usize {
+        let testing = usize::from(self.head().is_some() || self.testing_elsewhere);
+        testing + self.waiting() + self.parked()
+    }
+
+    /// The bar's line beside the count and the branch: `codex2 testing "Fix the panel" ·
+    /// 2 waiting · 1 parked · 1 landed outside`, or `no jobs waiting for main` when nothing is on
+    /// its way, parked or landed outside.
     pub fn line(&self) -> String {
         if let Some(error) = &self.error {
             return format!("unreadable: {error}");
@@ -305,14 +353,9 @@ impl MergeSummary {
             } else {
                 entry.agent.as_str()
             };
-            parts.push(format!(
-                "{who} {} \"{}\" -> {}",
-                entry.state.label(),
-                entry.title,
-                self.branch()
-            ));
+            parts.push(format!("{who} {} \"{}\"", entry.state.label(), entry.title));
         } else if self.testing_elsewhere {
-            parts.push(format!("another room's job testing -> {}", self.branch()));
+            parts.push("another room's job testing".into());
         }
         let waiting = self.waiting();
         if waiting > 0 {
@@ -327,7 +370,7 @@ impl MergeSummary {
             parts.push(format!("{outside} landed outside"));
         }
         if parts.is_empty() {
-            "empty".into()
+            format!("no jobs waiting for {}", self.branch())
         } else {
             parts.join(" · ")
         }
@@ -597,7 +640,7 @@ pub(crate) mod tests {
     #[test]
     fn an_empty_queue_reads_empty_and_opens_nothing() {
         let summary = MergeSummary::build(&Ok(queue(&[], &[])), Path::new("/r"), &[]);
-        assert_eq!(summary.line(), "empty");
+        assert_eq!(summary.line(), "no jobs waiting for main");
         assert!(!summary.has_items());
         assert_eq!(summary.other_rooms_line(), None);
         let failed = MergeSummary::build(&Err("no state\nfolder".into()), Path::new("/r"), &[]);
@@ -653,9 +696,14 @@ pub(crate) mod tests {
         assert_eq!(summary.entries[3].agent, "");
         assert_eq!(summary.other_rooms, 1);
         assert_eq!(summary.waiting(), 2);
+        assert_eq!(summary.queued(), 5);
+        assert_eq!(
+            summary.entries[1].why("main"),
+            "waiting for another room's job to land on main"
+        );
         assert_eq!(
             summary.line(),
-            "work testing \"Task a\" -> main · 2 waiting · 2 parked"
+            "work testing \"Task a\" · 2 waiting · 2 parked"
         );
         assert_eq!(
             summary.other_rooms_line().as_deref(),
@@ -679,10 +727,7 @@ pub(crate) mod tests {
         assert_eq!(summary.head().unwrap().id, "hidden");
         assert_eq!(summary.entries[1].state, QueueState::Waiting);
         assert_eq!(summary.entries[1].head, None);
-        assert_eq!(
-            summary.line(),
-            "hidden landing \"hidden\" -> main · 1 waiting"
-        );
+        assert_eq!(summary.line(), "hidden landing \"hidden\" · 1 waiting");
     }
 
     /// Issue 122: a parked entry of an older job, absent from the loaded job list, takes its
@@ -752,10 +797,7 @@ pub(crate) mod tests {
         let summary = MergeSummary::build(&Ok(view), Path::new("/r"), &jobs);
         assert!(summary.testing_elsewhere);
         assert_eq!(summary.waiting(), 1);
-        assert_eq!(
-            summary.line(),
-            "another room's job testing -> the branch · 1 waiting"
-        );
+        assert_eq!(summary.line(), "another room's job testing · 1 waiting");
         assert_eq!(
             summary.other_rooms_line().as_deref(),
             Some("1 entry of another room, one under test")

@@ -388,7 +388,7 @@ mod tests {
         let details = room_details_or_panic(room.path());
         let merge = &details.merge;
         assert_eq!(merge.error, None);
-        assert_ne!(merge.line(), "empty", "{merge:?}");
+        assert!(merge.has_items(), "{merge:?}");
         assert_eq!(merge.head().map(|entry| entry.id.as_str()), Some("m1"));
         assert_eq!(merge.waiting(), 1);
         let phases: Vec<_> = merge
