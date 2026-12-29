@@ -23,7 +23,7 @@ use super::{
     plugin_approval::ApprovalDialog,
     plugin_install,
     plugin_log::ActivityPanel,
-    widgets::{Fonts, Icon, button, hsla, icon, note, tip, toggle},
+    widgets::{Fonts, Icon, apply_appearance, button, hsla, icon, note, tip, toggle},
 };
 use crate::{
     state::{
@@ -1454,15 +1454,8 @@ impl PluginsWindow {
 impl Render for PluginsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        let appearance = if theme.transparency.enabled {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
-        if self.applied_appearance != Some(appearance) {
-            window.set_background_appearance(appearance);
-            self.applied_appearance = Some(appearance);
-        }
+        let transparent = theme.transparency.enabled;
+        apply_appearance(window, &mut self.applied_appearance, transparent);
         let content = match self.tab {
             Tab::Marketplace => div()
                 .flex_1()

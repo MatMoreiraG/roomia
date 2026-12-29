@@ -2,14 +2,14 @@
 //! stay. Which rooms count and which jobs get cancelled is decided in `state::closing`.
 
 use gpui::{
-    AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, ParentElement, Styled, Window, div,
-    prelude::*, px,
+    AnyElement, Context, KeyDownEvent, MouseButton, ParentElement, Styled, Window, div, prelude::*,
+    px,
 };
 
 use super::{
     RoomiaApp,
     terminal::Closing,
-    widgets::{button, hsla},
+    widgets::{button, hsla, modal_backdrop, modal_buttons, modal_card, modal_title},
 };
 use crate::state::{Details, closing, settings::secs};
 
@@ -133,33 +133,10 @@ impl RoomiaApp {
             .map(|room| self.room_name(room))
             .collect();
         rooms.sort();
-        let card = div()
-            .w(px(s.sidebar_width * 1.8))
-            .p(px(s.pad + s.small))
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
+        let card = modal_card(theme, s.sidebar_width * 1.8)
             // A click on the card is not a click outside it.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(title),
-            )
+            .child(modal_title(theme, title))
             .child(text::prompt())
             .children(rooms.into_iter().map(|room| {
                 div()
@@ -177,12 +154,7 @@ impl RoomiaApp {
             })
             .when(!cancelling, |el| {
                 el.child(
-                    div()
-                        .pt(px(s.small))
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(s.pad_small))
+                    modal_buttons(theme)
                         .child(
                             button(theme, "close-jobs-stay", text::stay(), false)
                                 .on_click(cx.listener(|this, _, _, cx| this.stay_open(cx))),
@@ -204,14 +176,7 @@ impl RoomiaApp {
                 )
             });
         Some(
-            div()
-                .id("closing-jobs")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(hsla(c.shadow))
+            modal_backdrop(theme, "closing-jobs")
                 .track_focus(&self.close_focus)
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" {

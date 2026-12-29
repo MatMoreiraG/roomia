@@ -1876,14 +1876,18 @@ pub fn check_file(path: &Path) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// The default theme file in the roomia config folder
-/// (`$XDG_CONFIG_HOME/roomia`, default `~/.config/roomia`).
-pub fn default_path() -> Option<PathBuf> {
+/// `name` in the roomia config folder (`$XDG_CONFIG_HOME/roomia`, default `~/.config/roomia`).
+pub fn config_file(name: &str) -> Option<PathBuf> {
     let config = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(config.join("roomia").join("theme.toml"))
+    Some(config.join("roomia").join(name))
+}
+
+/// The default theme file in the roomia config folder.
+pub fn default_path() -> Option<PathBuf> {
+    config_file("theme.toml")
 }
 
 /// What the theme file held at the last check.

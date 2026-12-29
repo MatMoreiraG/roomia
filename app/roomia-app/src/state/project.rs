@@ -9,9 +9,10 @@
 //!
 //! **Esc order** (file view): the blame card, else the pinned job, else back to the folder.
 //! In the listing Esc does nothing.
-#![allow(dead_code)]
 
-use roomia_core::blame::{BlameEvent, BlameMap};
+#[cfg(test)]
+use roomia_core::blame::BlameEvent;
+use roomia_core::blame::BlameMap;
 
 use super::project_tree::{Child, PathIndex};
 
@@ -207,9 +208,6 @@ impl ProjectTab {
     pub fn cursor(&self) -> u32 {
         self.cursor
     }
-    pub fn file_scroll(&self) -> u32 {
-        self.file_scroll
-    }
     pub fn blame_on(&self) -> bool {
         self.blame_on
     }
@@ -224,12 +222,6 @@ impl ProjectTab {
     }
     pub fn pinned_job(&self) -> Option<&str> {
         self.pinned_job.as_deref()
-    }
-    pub fn can_back(&self) -> bool {
-        self.file.is_some() || !self.back.is_empty()
-    }
-    pub fn can_forward(&self) -> bool {
-        self.file.is_none() && !self.forward.is_empty()
     }
     pub fn selected_child(&self) -> Option<&Child> {
         self.rows.get(self.selected)
@@ -469,6 +461,7 @@ impl ProjectTab {
     }
 
     /// A parsed event from git. Returns false when `generation` is stale and the event was dropped.
+    #[cfg(test)]
     pub fn blame_event(&mut self, generation: u64, event: BlameEvent) -> bool {
         if generation != self.blame_gen {
             return false;

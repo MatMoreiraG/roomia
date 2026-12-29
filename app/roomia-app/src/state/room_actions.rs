@@ -241,7 +241,11 @@ mod words {
         )
         .replace("{error}", error)
     }
-    #[allow(dead_code)]
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    )))]
     pub fn rename_linux_only() -> &'static str {
         t(
             "room_actions.rename_linux_only",

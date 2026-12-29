@@ -23,7 +23,7 @@ use std::{
 
 use super::graph_entry::{entry_flags, without_entry_edges};
 use super::graph_filter::GraphFilter;
-use super::graph_importance::{Importance, ImportanceParams, WORLD_RADIUS, importance};
+use super::graph_importance::{Importance, ImportanceParams, importance};
 use super::graph_map::{BiomeMap, MapCache};
 use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
 use super::lands::Lands;
@@ -421,9 +421,9 @@ pub struct PreviewJob {
 /// The card's picture, computed once per graph. The card now draws the biome map, so only the
 /// tests read this layout.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct PreviewLayout {
     pub(super) build: u64,
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests
     pub dots: CardDots,
 }
 
@@ -432,18 +432,15 @@ pub struct PreviewLayout {
 pub struct CardLimits {
     /// Above this many notes the card draws clusters instead of notes.
     pub point_limit: usize,
-    /// Most links the clustered card draws.
-    pub point_edges: usize,
 }
 
-/// What the card draws: dots as (world position, node whose colour and size it takes) and links
-/// between dots.
+/// What the card draws: dots as (world position, node whose colour and size it takes).
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct CardDots {
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests
     pub nodes: Vec<(Vec2, usize)>,
-    pub edges: Vec<(usize, usize)>,
     /// The world rectangle the nodes span.
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests
     pub bounds: (Vec2, Vec2),
 }
 
@@ -461,22 +458,15 @@ impl PreviewJob {
         }
         let positions = sim.positions();
         let bounds = bounds_of(positions);
-        let dots = card_dots(
-            positions,
-            bounds,
-            &self.importance,
-            &self.input.edges,
-            limits,
-            |level| {
-                Rc::new(Clusters::build(
-                    positions,
-                    &self.importance,
-                    &self.input.edges,
-                    &[],
-                    2f32.powi(level),
-                ))
-            },
-        );
+        let dots = card_dots(positions, bounds, &self.importance, limits, |level| {
+            Rc::new(Clusters::build(
+                positions,
+                &self.importance,
+                &self.input.edges,
+                &[],
+                2f32.powi(level),
+            ))
+        });
         PreviewLayout {
             build: self.build,
             dots,
@@ -500,14 +490,13 @@ pub fn bounds_of(points: &[Vec2]) -> (Vec2, Vec2) {
     }
 }
 
-/// The dots and links the sidebar card draws for `positions`. A big graph is drawn as the
+/// The dots the sidebar card draws for `positions`. A big graph is drawn as the
 /// layout's clusters about 160 to the side (`clusters` builds them for a cell level), hubs on
-/// top, a link per pair of clusters.
+/// top.
 pub fn card_dots(
     positions: &[Vec2],
     bounds: (Vec2, Vec2),
     importance: &Importance,
-    edges: &[(usize, usize)],
     limits: CardLimits,
     clusters: impl FnOnce(i32) -> Rc<Clusters>,
 ) -> CardDots {
@@ -515,7 +504,6 @@ pub fn card_dots(
     if positions.len() <= limits.point_limit {
         return CardDots {
             nodes: positions.iter().copied().zip(0..).collect(),
-            edges: edges.to_vec(),
             bounds,
         };
     }
@@ -524,37 +512,11 @@ pub fn card_dots(
     let points = &clusters.points;
     let mut order: Vec<usize> = (0..points.len()).collect();
     order.sort_by_key(|&k| (std::cmp::Reverse(importance.rank_of(points[k].best)), k));
-    let mut slot = vec![0; points.len()];
-    for (at, &k) in order.iter().enumerate() {
-        slot[k] = at;
-    }
     let nodes = order
         .iter()
         .map(|&k| (points[k].at, points[k].best))
         .collect();
-    let edges = (0..points.len())
-        .flat_map(|k| {
-            let slot = &slot;
-            clusters
-                .links(k)
-                .iter()
-                .filter(move |&&(other, _)| k < other as usize)
-                .map(move |&(other, _)| (slot[k], slot[other as usize]))
-        })
-        .take(limits.point_edges)
-        .collect();
-    CardDots {
-        nodes,
-        edges,
-        bounds,
-    }
-}
-
-#[allow(dead_code)] // The card paints a globe now; only tests read the dot radius.
-/// The card's dot radius for a node: 1.6 to 3.6 px across the world radius range.
-pub fn card_radius(score: f32) -> f32 {
-    let (small, large) = WORLD_RADIUS;
-    1.6 + 2.0 * (super::graph_importance::world_radius(score) - small) / (large - small)
+    CardDots { nodes, bounds }
 }
 
 #[cfg(test)]

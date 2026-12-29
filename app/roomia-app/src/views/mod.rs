@@ -83,7 +83,7 @@ use roomia_core::{
     settings::{Settings, SettingsFile, TomlFile},
 };
 use terminal::{Closing, LeaderPane};
-use widgets::{Fonts, Icon, hsla, icon};
+use widgets::{Fonts, Icon, apply_appearance, hsla, icon};
 
 // The read beats come from `poll.*` in settings.json (`roomia_core::settings`). Each loop reads
 // its interval again after every pass, so a change applies without a restart. The registry read
@@ -2237,16 +2237,9 @@ impl Render for RoomiaApp {
         );
         self.motion_frame.set_deadline(None);
         globe::set_spinning(self.globe_can_spin());
-        let appearance =
-            if motion::transparency_allowed(self.auto.knobs(), self.theme.transparency.enabled) {
-                WindowBackgroundAppearance::Transparent
-            } else {
-                WindowBackgroundAppearance::Opaque
-            };
-        if self.applied_appearance != Some(appearance) {
-            window.set_background_appearance(appearance);
-            self.applied_appearance = Some(appearance);
-        }
+        let transparent =
+            motion::transparency_allowed(self.auto.knobs(), self.theme.transparency.enabled);
+        apply_appearance(window, &mut self.applied_appearance, transparent);
         let shown = self.shown_tab();
         let room_menu_focused =
             self.sidebar_state.room_menu.is_some() || self.sidebar_state.rename_dialog.is_some();

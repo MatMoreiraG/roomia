@@ -1,4 +1,5 @@
 use super::*;
+use crate::views::widgets::disclosure;
 
 impl SettingsWindow {
     /// Runs a Room page change through roomia-core off the UI thread, then reads the room again
@@ -597,12 +598,7 @@ impl SettingsWindow {
                     }
                     cx.notify();
                 }))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(hsla(c.muted))
-                        .child(if expanded { "▾" } else { "▸" }),
-                )
+                .child(disclosure(&theme, expanded))
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)

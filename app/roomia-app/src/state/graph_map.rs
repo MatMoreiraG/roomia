@@ -411,13 +411,13 @@ fn key_of(seed: u64, sites: &[Site], links: &[(String, String, u32)]) -> u64 {
 }
 
 /// Hash of the quantized input, the [`BiomeMap::key`] [`build`] would produce.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn key(input: &MapInput) -> u64 {
     key_of(input.seed, &resolve(input), &input.links)
 }
 
 /// Builds the map without a cache (the app goes through [`MapCache`]).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn build(input: &MapInput) -> BiomeMap {
     let sites = resolve(input);
     let key = key_of(input.seed, &sites, &input.links);
@@ -1268,7 +1268,7 @@ impl BiomeMap {
     }
 
     /// Region id per cell, row by row, [`OCEAN`] for none.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn owners(&self) -> &[u8] {
         &self.owner
     }

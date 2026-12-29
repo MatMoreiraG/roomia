@@ -1,4 +1,5 @@
 use super::*;
+use crate::views::widgets::menu_card;
 
 impl RoomiaApp {
     /// A top card: one line, and its dropdown under it while open.
@@ -222,30 +223,7 @@ impl RoomiaApp {
                 .text_color(hsla(c.faint))
                 .child(text)
         };
-        let style = &theme.card;
-        div()
-            .id("top-menu")
-            .absolute()
-            .top(gpui::relative(1.))
-            .left_0()
-            .right_0()
-            .mt(px(s.tiny))
-            .max_h(px(s.top_menu_max_height))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .py(px(s.tiny))
-            .rounded(px(theme.radii.card))
-            .border(px(s.card_border_width))
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(style.shadow_blur)),
-                ])
-            })
-            .occlude()
+        menu_card(&theme, "top-menu")
             .child(caption(head))
             .children(
                 rows.iter()

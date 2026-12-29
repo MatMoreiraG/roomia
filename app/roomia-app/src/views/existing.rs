@@ -13,7 +13,7 @@ use roomia_core::leaders::{Activity, Grace, LeftoverReason, TakeOver};
 
 use super::{
     RoomiaApp,
-    widgets::{button, hsla, tint_dot},
+    widgets::{button, hsla, modal_backdrop, modal_buttons, modal_card, modal_title, tint_dot},
 };
 use crate::state::{
     existing::{self, ExistingLeader, Leftovers, Resume},
@@ -623,32 +623,9 @@ impl RoomiaApp {
             Stage::Checking | Stage::Ending | Stage::CheckingLeftovers
         );
         let has_leftovers = matches!(takeover.stage, Stage::LeftOver(_));
-        let card = div()
-            .w(px(s.sidebar_width * 1.9))
+        let card = modal_card(theme, s.sidebar_width * 1.9)
             .max_h_full()
-            .p(px(s.pad + s.small))
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
-            .child(
-                div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(title),
-            )
+            .child(modal_title(theme, title))
             .child(
                 div()
                     .font(self.fonts.mono.clone())
@@ -732,12 +709,7 @@ impl RoomiaApp {
             )
             .when(!busy, |el| {
                 el.child(
-                    div()
-                        .pt(px(s.small))
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(s.pad_small))
+                    modal_buttons(theme)
                         .child(
                             button(theme, "takeover-cancel", text::cancel(), false).on_click(
                                 cx.listener(|this, _, _, cx| {
@@ -766,15 +738,8 @@ impl RoomiaApp {
                 )
             });
         Some(
-            div()
-                .id("takeover")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
+            modal_backdrop(theme, "takeover")
                 .p(px(s.pad))
-                .bg(hsla(c.shadow))
                 .occlude()
                 .child(
                     // The card fits the window; the leftover list inside it scrolls.

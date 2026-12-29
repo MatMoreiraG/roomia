@@ -5,14 +5,12 @@
 use std::{path::PathBuf, time::Duration};
 
 use chrono::Utc;
-use gpui::{
-    AnyElement, Context, FontWeight, ParentElement, SharedString, Styled, Task, div, prelude::*, px,
-};
+use gpui::{AnyElement, Context, ParentElement, SharedString, Styled, Task, div, prelude::*, px};
 use roomia_core::call_approval::{Answer, Kind};
 
 use super::{
     RoomiaApp,
-    widgets::{button, hsla, toggle},
+    widgets::{button, hsla, modal_backdrop, modal_buttons, modal_card, modal_title, toggle},
 };
 use crate::state::approvals;
 
@@ -191,31 +189,8 @@ impl RoomiaApp {
                 .child(text)
         };
         let all_label: SharedString = text::apply_to_all(self.approvals.count()).into();
-        let card = div()
-            .w(px(s.sidebar_width * 1.8))
-            .p(px(s.pad + s.small))
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
-            .child(
-                div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(text::title()),
-            )
+        let card = modal_card(theme, s.sidebar_width * 1.8)
+            .child(modal_title(theme, text::title()))
             .child(who)
             .child(why)
             .child(mono(pending.request.detail.clone()))
@@ -247,12 +222,7 @@ impl RoomiaApp {
                 )
             })
             .child(
-                div()
-                    .pt(px(s.small))
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap(px(s.pad_small))
+                modal_buttons(theme)
                     .child(
                         button(theme, "approval-deny", text::deny(), false).on_click(
                             cx.listener(|this, _, _, cx| this.answer_approval(Answer::Deny, cx)),
@@ -265,14 +235,7 @@ impl RoomiaApp {
                     ),
             );
         Some(
-            div()
-                .id("call-approval")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(hsla(c.shadow))
+            modal_backdrop(theme, "call-approval")
                 // Keep clicks and scrolls from reaching the window under the dialog.
                 .occlude()
                 .child(card)

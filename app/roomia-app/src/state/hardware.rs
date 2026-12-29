@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Hardware presets: pure configuration plus the file watcher; the knobs take effect in
 //! later slices.
 //!
@@ -10,7 +9,7 @@
 
 use std::{
     collections::BTreeSet,
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -281,11 +280,7 @@ pub fn presets() -> [(Preset, Knobs); 4] {
 /// The hardware file the app reads: `hardware.toml` in the roomia config folder
 /// (`$XDG_CONFIG_HOME/roomia`, default `~/.config/roomia`), as in `theme::default_path`.
 pub fn default_path() -> Option<PathBuf> {
-    let config = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(config.join("roomia").join("hardware.toml"))
+    crate::theme::config_file("hardware.toml")
 }
 
 /// Parses `text` leniently. A TOML syntax error returns all defaults plus one warning

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Pure Auto hardware controller (H3; wired into the app in H4b).
 //!
 //! Three independent dials ([`Dial::Graph`], [`Dial::Motion`], [`Dial::Live`]) each sit at a
@@ -236,14 +235,8 @@ impl AutoController {
         Self::with_pinned(base.auto, base.pinned.clone())
     }
 
-    /// Starts from a config and applies the first-start probe for `sample`.
-    pub fn from_config_with_probe(base: &HardwareConfig, sample: &SysSample) -> Self {
-        let mut controller = Self::from_config(base);
-        controller.first_start_probe(sample);
-        controller
-    }
-
     /// Starts with `bounds` / `pinned` and applies the first-start probe for `sample`.
+    #[cfg(test)]
     pub fn new_with_probe(
         bounds: AutoBounds,
         pinned: BTreeSet<String>,
@@ -386,11 +379,7 @@ impl AutoController {
                 return false;
             }
             self.last_up_at = None;
-            self.last_reason = Some(format!(
-                "slow frames: {} lowered to {}",
-                dial.name(),
-                preset_name(self.preset(dial))
-            ));
+            self.explain("slow frames", dial, "lowered");
             return true;
         }
         if frame_ms < FAST_FRAME_MS {
@@ -413,17 +402,22 @@ impl AutoController {
                 return false;
             }
             self.note_up(now_s);
-            self.last_reason = Some(format!(
-                "fast frames: {} raised to {}",
-                dial.name(),
-                preset_name(self.preset(dial))
-            ));
+            self.explain("fast frames", dial, "raised");
             return true;
         }
         // The 8..=20 ms deadband resets both streaks: borderline frames change nothing.
         self.slow_streak = 0;
         self.fast_streak = 0;
         false
+    }
+
+    /// Records why `dial` last moved.
+    fn explain(&mut self, cause: &str, dial: Dial, moved: &str) {
+        self.last_reason = Some(format!(
+            "{cause}: {} {moved} to {}",
+            dial.name(),
+            preset_name(self.preset(dial))
+        ));
     }
 
     /// Records one system-load sample. Sustained high CPU / load ratio or low available
@@ -466,11 +460,7 @@ impl AutoController {
             }
             self.last_up_at = None;
             self.next_up_at = self.next_up_at.max(now_s + PROBE_COOLDOWN_S);
-            self.last_reason = Some(format!(
-                "high system load: {} lowered to {}",
-                dial.name(),
-                preset_name(self.preset(dial))
-            ));
+            self.explain("high system load", dial, "lowered");
             return true;
         }
         self.sys_bad_streak = 0;
@@ -492,11 +482,7 @@ impl AutoController {
             return false;
         }
         self.note_up(now_s);
-        self.last_reason = Some(format!(
-            "system load recovered: {} raised to {}",
-            dial.name(),
-            preset_name(self.preset(dial))
-        ));
+        self.explain("system load recovered", dial, "raised");
         true
     }
 

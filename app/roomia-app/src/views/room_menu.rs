@@ -5,14 +5,14 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use gpui::{
-    AnyElement, Bounds, BoxShadow, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, Point, Render, SharedString, Styled, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*, px, size,
+    AnyElement, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, ParentElement,
+    Pixels, Point, Render, SharedString, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowKind, WindowOptions, div, point, prelude::*, px, size,
 };
 
 use super::{
     RoomiaApp,
-    widgets::{Fonts, button, hsla},
+    widgets::{Fonts, button, card_shadow, hsla, menu_surface},
 };
 use crate::{
     state::{
@@ -201,12 +201,7 @@ fn dialog_card(theme: &Theme) -> gpui::Div {
         .border(px(s.card_border_width))
         .border_color(hsla(c.line))
         .bg(hsla(c.card_base))
-        .when(super::motion::shadow(), |el| {
-            el.shadow(vec![
-                BoxShadow::new(Pixels::ZERO, px(theme.card.shadow_offset), hsla(c.shadow))
-                    .blur_radius(px(theme.card.shadow_blur)),
-            ])
-        })
+        .map(|el| card_shadow(el, theme))
         .text_size(px(s.text_label))
         .text_color(hsla(c.muted))
         // A click on the card is not a click outside it.
@@ -604,26 +599,13 @@ impl RoomiaApp {
                 .hover(|style| style.bg(hsla(c.hover)))
                 .child(label)
         };
-        let flyout = div()
+        let flyout = menu_surface(theme)
             .id("room-menu")
             .absolute()
             .left(menu.at.x)
             .top(menu.at.y)
             .w(px(s.room_menu_width))
-            .flex()
-            .flex_col()
-            .py(px(s.tiny))
-            .rounded(px(theme.radii.card))
-            .border(px(s.card_border_width))
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
             .text_color(hsla(c.text))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    BoxShadow::new(Pixels::ZERO, px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(

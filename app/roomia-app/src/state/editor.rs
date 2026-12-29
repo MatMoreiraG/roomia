@@ -1,6 +1,6 @@
 //! Which editor "Open in editor" in the Project tab starts, and its arguments.
 //!
-//! Pure apart from [`default_template`], which reads `$VISUAL`, `$EDITOR` and `PATH`. A template
+//! Pure apart from [`default_editor`], which reads `$VISUAL`, `$EDITOR` and `PATH`. A template
 //! is split into a program and its arguments by [`Template`], never by a shell, so the file path
 //! always reaches the program as one argument.
 
@@ -40,13 +40,8 @@ pub fn command(template: &str, file: &Path, line: usize) -> Vec<String> {
     }
 }
 
-/// The first of `$VISUAL`, `$EDITOR`, then zed, code and subl on `PATH`.
-#[allow(dead_code)]
-pub fn default_template() -> Option<String> {
-    default_editor().map(|found| found.template)
-}
-
-/// Like [`default_template`], and whether the editor needs a terminal.
+/// The first of `$VISUAL`, `$EDITOR`, then zed, code and subl on `PATH`, and whether the
+/// editor needs a terminal.
 pub fn default_editor() -> Option<Found> {
     let visual = env::var("VISUAL").ok();
     let editor = env::var("EDITOR").ok();

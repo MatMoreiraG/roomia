@@ -14,7 +14,7 @@ use super::{
     RoomiaApp,
     center::RoomPaneDrag,
     new_room_dialog::Dialog,
-    widgets::{Icon, button, card, card_head, hsla, icon, tip},
+    widgets::{Icon, button, card, card_head, hsla, icon, menu_surface, tip},
 };
 use crate::{
     state::{
@@ -28,9 +28,9 @@ use crate::{
 };
 use chrono::{TimeDelta, Utc};
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Context, ElementId, FontWeight, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, SharedString, Styled, Task,
-    Window, deferred, div, ease_in_out, prelude::*, px, uniform_list,
+    Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, PathPromptOptions, SharedString, Styled, Task, Window, deferred,
+    div, ease_in_out, prelude::*, px, uniform_list,
 };
 
 /// What the folder picker found.
@@ -325,27 +325,13 @@ impl RoomiaApp {
                 })
                 .child(label)
         };
-        let style = &theme.card;
-        div()
+        menu_surface(theme)
             .id("rooms-menu")
             .absolute()
             .top(gpui::relative(1.))
             .right_0()
             .mt(px(s.tiny))
-            .flex()
-            .flex_col()
-            .py(px(s.tiny))
-            .rounded(px(theme.radii.card))
-            .border(px(s.card_border_width))
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
             .text_color(hsla(c.text))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(style.shadow_blur)),
-                ])
-            })
             .occlude()
             .child(row("rooms-menu-new", text::new_room(), Pick::New))
             .child(row("rooms-menu-open", text::open_room(), Pick::Open))

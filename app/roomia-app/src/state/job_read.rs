@@ -28,7 +28,6 @@ use super::{
 };
 
 mod chat_tail;
-#[allow(unused_imports)]
 pub use chat_tail::{ChatTail, ReadOutcome, retain_items};
 
 fn open(path: &Path) -> Result<Room, String> {

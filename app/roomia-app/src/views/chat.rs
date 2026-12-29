@@ -825,7 +825,7 @@ impl RoomiaApp {
                 let text = text::cancel_in_jobs_tab(&chat.state.job_id);
                 self.chat_toast(text, cx);
             }
-            ChatEvent::ToggleHideContent | ChatEvent::OpenDiff(_) => {}
+            ChatEvent::ToggleHideContent => {}
         }
     }
 

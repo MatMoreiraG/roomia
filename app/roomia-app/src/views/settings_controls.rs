@@ -18,7 +18,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
-use super::widgets::{hsla, menu_card, toggle};
+use super::widgets::{disclosure, hsla, menu_card, toggle};
 use crate::state::settings_controls::{
     CheckboxState, DropdownOtherState, NumberState, OrderedListState, Unit,
 };
@@ -277,12 +277,7 @@ pub fn group_header(
         .font_weight(FontWeight::MEDIUM)
         .text_color(hsla(c.text))
         .hover(|style| style.text_color(hsla(c.accent_2)))
-        .child(
-            div()
-                .flex_none()
-                .text_color(hsla(c.muted))
-                .child(if expanded { "▾" } else { "▸" }),
-        )
+        .child(disclosure(theme, expanded))
         .child(group_title(title, selected));
     activatable(header, GroupEvent::Toggled, &sink(on_event))
 }

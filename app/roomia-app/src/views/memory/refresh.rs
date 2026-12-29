@@ -1,4 +1,5 @@
 use super::*;
+use crate::views::widgets::card_shadow;
 
 impl RoomiaApp {
     /// While the card is open and nothing runs yet: an invisible layer over the window that
@@ -403,12 +404,7 @@ impl RoomiaApp {
             .border(px(s.card_border_width))
             .border_color(hsla(c.line))
             .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
+            .map(|el| card_shadow(el, theme))
             .occlude()
     }
 
