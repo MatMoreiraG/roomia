@@ -1,11 +1,18 @@
 use super::*;
 
-/// The header's "Rebuild day and agent pages" button: `Vault::rebuild` run off the UI thread,
-/// and the one line it leaves behind. Pure, so a test drives it without a window.
+/// The "Update summaries" action: its dialog with the pages to write, `Vault::rebuild` run off
+/// the UI thread, and the one line it leaves behind. Pure, so a test drives it without a window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PageRebuild {
     #[default]
     Idle,
+    /// The dialog is open and the pages are being counted.
+    Planning,
+    /// The dialog shows the day and agent pages the run covers.
+    Planned {
+        days: usize,
+        agents: usize,
+    },
     Running,
     Done {
         days: usize,
@@ -16,6 +23,36 @@ pub enum PageRebuild {
 }
 
 impl PageRebuild {
+    /// Opens the dialog. `false` while it is open or a rebuild runs.
+    pub fn open(&mut self) -> bool {
+        if self.dialog_open() || self.is_running() {
+            return false;
+        }
+        *self = Self::Planning;
+        true
+    }
+
+    /// The counts for the open dialog. Ignored when it was closed meanwhile.
+    pub fn planned(&mut self, result: Result<(usize, usize), String>) {
+        if !matches!(self, Self::Planning) {
+            return;
+        }
+        *self = match result {
+            Ok((days, agents)) => Self::Planned { days, agents },
+            Err(error) => Self::Failed(error),
+        };
+    }
+
+    pub fn close(&mut self) {
+        if self.dialog_open() {
+            *self = Self::Idle;
+        }
+    }
+
+    pub fn dialog_open(&self) -> bool {
+        matches!(self, Self::Planning | Self::Planned { .. })
+    }
+
     /// Marks a click. `false` while a rebuild runs: the second click is ignored.
     pub fn start(&mut self) -> bool {
         if self.is_running() {
@@ -58,7 +95,7 @@ impl PageRebuild {
     /// The result text and whether it is an error.
     pub fn message(&self) -> Option<(String, bool)> {
         match self {
-            Self::Idle | Self::Running => None,
+            Self::Idle | Self::Planning | Self::Planned { .. } | Self::Running => None,
             Self::Done {
                 committed: false, ..
             } => Some((words::nothing_changed().to_owned(), false)),
@@ -88,7 +125,7 @@ mod page_rebuild_tests {
         let state = PageRebuild::default();
         assert_eq!(state, PageRebuild::Idle);
         assert!(!state.is_running());
-        assert_eq!(state.label(), "Rebuild day and agent pages");
+        assert_eq!(state.label(), "Update summaries");
         assert_eq!(state.message(), None);
     }
 
@@ -107,7 +144,7 @@ mod page_rebuild_tests {
         state.start();
         state.finish(Ok(report(3, 2, true)));
         assert!(!state.is_running());
-        assert_eq!(state.label(), "Rebuild day and agent pages");
+        assert_eq!(state.label(), "Update summaries");
         assert_eq!(
             state.message(),
             Some(("Rebuilt 3 day pages and 2 agent pages".to_owned(), false))
@@ -132,6 +169,20 @@ mod page_rebuild_tests {
             state.message(),
             Some(("could not run git in the vault".to_owned(), true))
         );
+    }
+
+    #[test]
+    fn the_dialog_counts_first_and_cancel_runs_nothing() {
+        let mut state = PageRebuild::default();
+        assert!(state.open());
+        assert!(!state.open());
+        state.planned(Ok((3, 2)));
+        assert_eq!(state, PageRebuild::Planned { days: 3, agents: 2 });
+        assert_eq!(state.message(), None);
+        state.close();
+        assert_eq!(state, PageRebuild::Idle);
+        state.planned(Ok((3, 2)));
+        assert_eq!(state, PageRebuild::Idle, "a late count is dropped");
     }
 
     #[test]

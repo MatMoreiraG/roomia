@@ -229,6 +229,19 @@ impl Vault {
         Ok(report)
     }
 
+    /// The day pages and agent pages [`Vault::rebuild`] covers, so a person sees them before it
+    /// runs. Writes nothing.
+    pub fn rebuild_counts(&self) -> (usize, usize) {
+        let rows = session::session_rows(&self.root, None);
+        let days: BTreeSet<&str> = rows.iter().map(|row| row.date.as_str()).collect();
+        let agents: BTreeSet<&str> = rows
+            .iter()
+            .filter(|row| !row.leader && !row.account.is_empty())
+            .map(|row| row.account.as_str())
+            .collect();
+        (days.len(), agents.len())
+    }
+
     /// The planned move of one note of the old layout. `None` when the note is the person's or
     /// cannot be read; `Some(None)` when it is already in the new layout.
     fn migrated_note(
