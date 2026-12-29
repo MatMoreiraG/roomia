@@ -192,15 +192,14 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_english_for_an_unknown_language() {
-        let language = Language::for_code("xx-YY");
-        assert_eq!(language.get("sidebar.settings", "Settings"), "Settings");
-    }
-
-    #[test]
-    fn falls_back_to_english_for_a_missing_key() {
-        let language = Language::for_code("pt-BR");
-        assert_eq!(language.get("settings.unknown", "Unknown"), "Unknown");
+    fn falls_back_to_english_for_an_unknown_language_or_key() {
+        for (code, key, english) in [
+            ("xx-YY", "sidebar.settings", "Settings"),
+            ("pt-BR", "settings.unknown", "Unknown"),
+        ] {
+            let language = Language::for_code(code);
+            assert_eq!(language.get(key, english), english, "{code} {key}");
+        }
     }
 
     #[test]

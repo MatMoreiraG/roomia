@@ -207,10 +207,25 @@ mod tests {
     }
 
     #[test]
-    fn a_killed_server_is_seen_once_its_process_is_gone() {
-        let log = "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n";
-        assert!(killed_in(log, None, |_| false));
-        assert!(!killed_in(log, None, |pid| pid == 10));
+    fn only_a_server_that_ended_without_an_exit_line_is_a_kill() {
+        let started = "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n";
+        let exited = concat!(
+            "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
+            "2026-12-19T14:07:55Z pid 10 exit: stdin closed (the client ended the connection)\n",
+        );
+        for (case, log, live, expected) in [
+            ("its process is gone", started, None, true),
+            ("a live server", started, Some(10), false),
+            ("a clean exit", exited, None, false),
+            ("an empty log", "", None, false),
+        ] {
+            assert_eq!(
+                killed_in(log, None, |pid| Some(pid) == live),
+                expected,
+                "{case}"
+            );
+        }
+        assert!(!killed(Path::new("/nonexistent/roomia-room")));
     }
 
     #[test]
@@ -224,15 +239,6 @@ mod tests {
             "2026-12-19T15:07:53Z pid 20 start parent 9 boot bbbb\n",
         );
         assert!(killed_in(two, Some("bbbb"), |pid| pid == 10));
-    }
-
-    #[test]
-    fn a_clean_exit_is_not_a_kill() {
-        let log = concat!(
-            "2026-12-19T14:07:53Z pid 10 start parent 9 oom_score_adj 200\n",
-            "2026-12-19T14:07:55Z pid 10 exit: stdin closed (the client ended the connection)\n",
-        );
-        assert!(!killed_in(log, None, |_| false));
     }
 
     #[test]
@@ -251,18 +257,6 @@ mod tests {
             "2026-12-19T14:09:53Z pid 20 exit: stdin closed (the client ended the connection)\n",
         );
         assert!(!killed_in(exited, None, |_| false), "a newer clean exit");
-    }
-
-    #[test]
-    fn a_live_server_is_not_a_kill() {
-        let log = "2026-12-19T14:07:53Z pid 20 start parent 9 oom_score_adj 200\n";
-        assert!(!killed_in(log, None, |pid| pid == 20));
-    }
-
-    #[test]
-    fn an_empty_log_is_not_a_kill() {
-        assert!(!killed_in("", None, |_| false));
-        assert!(!killed(Path::new("/nonexistent/roomia-room")));
     }
 
     #[test]

@@ -342,55 +342,40 @@ mod tests {
 
     #[test]
     fn readback_withdraws_a_valid_signature_for_unexpected_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path();
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let document = Document {
+        let community = Document {
             channel: Channel::Community,
             generated: 2,
             timestamp: Utc::now(),
             entries: vec![],
         };
-        let bytes = toml::to_string(&document).unwrap();
-        let other = format!("{bytes}\n");
-        let signature = out.join("community.toml.sig");
-        fs::write(out.join("community.toml"), &other).unwrap();
-        fs::write(&signature, key.sign(other.as_bytes()).to_bytes()).unwrap();
-        let check = check_publication(
-            out,
-            SignChannel::Community,
-            2,
-            bytes.as_bytes(),
-            &key.verifying_key(),
-        );
-        assert!(check.is_err());
-        assert!(!signature.exists());
-    }
-
-    #[test]
-    fn readback_withdraws_a_valid_revocation_signature_for_unexpected_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path();
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let document = revocation::Document {
+        let revoked = revocation::Document {
             generated: 2,
             timestamp: Utc::now(),
             revocations: vec![],
         };
-        let bytes = toml::to_string(&document).unwrap();
-        let other = format!("{bytes}\n");
-        let signature = out.join("revoked.toml.sig");
-        fs::write(out.join("revoked.toml"), &other).unwrap();
-        fs::write(&signature, key.sign(other.as_bytes()).to_bytes()).unwrap();
-        let check = check_publication(
-            out,
-            SignChannel::Revoked,
-            2,
-            bytes.as_bytes(),
-            &key.verifying_key(),
-        );
-        assert!(check.is_err());
-        assert!(!signature.exists());
+        for (channel, feed, bytes) in [
+            (
+                SignChannel::Community,
+                "community",
+                toml::to_string(&community).unwrap(),
+            ),
+            (
+                SignChannel::Revoked,
+                "revoked",
+                toml::to_string(&revoked).unwrap(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path();
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let other = format!("{bytes}\n");
+            let signature = out.join(format!("{feed}.toml.sig"));
+            fs::write(out.join(format!("{feed}.toml")), &other).unwrap();
+            fs::write(&signature, key.sign(other.as_bytes()).to_bytes()).unwrap();
+            let check = check_publication(out, channel, 2, bytes.as_bytes(), &key.verifying_key());
+            assert!(check.is_err(), "{feed}");
+            assert!(!signature.exists(), "{feed}");
+        }
     }
 
     const ID_RECORD: &str = "[[revocations]]\nid = \"bad-plugin\"\nreason = \"steals tokens\"\n";

@@ -1216,85 +1216,72 @@ fn peak_overlap(spans: &[(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono
 
 #[test]
 #[cfg(target_os = "linux")]
-fn vault_garden_runs_two_batches_at_once_when_two_chairs_are_free() -> Result<()> {
-    let project = Project::without_git(roomia_core::test_fixture_dir(
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
-    )?)?;
-    let room = project.path().join(".roomia");
-    garden_fixture(
-        &project,
-        &format!(
-            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
-            project.path().display().to_string()
-        ),
-        Some(r#"{"garden": {"max_parallel": 2}}"#),
-        GARDEN_FAKE_SLOW,
-    )?;
-    let output = project.roomia_env(
-        ".",
-        &[(
-            "PATH",
-            project
-                .dir
-                .path()
-                .join("home")
-                .to_str()
-                .context("fixture path is not UTF-8")?,
-        )],
-        &["vault", "garden", "--apply"],
-    )?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(garden::runs(&room).len() > 1);
-    let spans = garden_spans(&room)?;
-    assert!(spans.len() > 1);
-    assert_eq!(peak_overlap(&spans), 2);
-    Ok(())
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn vault_garden_runs_one_batch_at_a_time_when_one_chair_is_free() -> Result<()> {
-    let project = Project::without_git(roomia_core::test_fixture_dir(
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
-    )?)?;
-    let room = project.path().join(".roomia");
-    garden_fixture(
-        &project,
-        &format!(
-            "workspace = {:?}\n[room]\nchairs = 1\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
-            project.path().display().to_string()
-        ),
-        None,
-        GARDEN_FAKE_SLOW,
-    )?;
-    let output = project.roomia_env(
-        ".",
-        &[(
-            "PATH",
-            project
-                .dir
-                .path()
-                .join("home")
-                .to_str()
-                .context("fixture path is not UTF-8")?,
-        )],
-        &["vault", "garden", "--apply"],
-    )?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(garden::runs(&room).len() > 1);
-    let spans = garden_spans(&room)?;
-    assert!(spans.len() > 1);
-    assert_eq!(peak_overlap(&spans), 1);
+fn vault_garden_runs_as_many_batches_at_once_as_allowed() -> Result<()> {
+    // The extra room.toml lines, the settings, the most batches side by side, and whether the
+    // batches must run in the order of the plan.
+    for (room_lines, settings, peak, in_plan_order) in [
+        // Two chairs are free.
+        ("", Some(r#"{"garden": {"max_parallel": 2}}"#), 2, false),
+        // One chair is free.
+        ("[room]\nchairs = 1\n", None, 1, false),
+        // `max_parallel` 1 restores the sequential order.
+        ("", Some(r#"{"garden": {"max_parallel": 1}}"#), 1, true),
+    ] {
+        let case = format!("{room_lines:?} {settings:?}");
+        let project = Project::without_git(roomia_core::test_fixture_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )?)?;
+        let room = project.path().join(".roomia");
+        garden_fixture(
+            &project,
+            &format!(
+                "workspace = {:?}\n{room_lines}[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
+                project.path().display().to_string()
+            ),
+            settings,
+            GARDEN_FAKE_SLOW,
+        )?;
+        let mut ids: Vec<String> = Vec::new();
+        if in_plan_order {
+            let plan = project.stdout(".", &["vault", "garden"])?;
+            ids = plan
+                .lines()
+                .filter_map(|line| line.strip_prefix("- "))
+                .filter_map(|line| line.split_once(": ").map(|(id, _)| id.to_owned()))
+                .collect();
+            assert!(ids.len() > 1, "{plan}");
+        }
+        let output = project.roomia_env(
+            ".",
+            &[(
+                "PATH",
+                project
+                    .dir
+                    .path()
+                    .join("home")
+                    .to_str()
+                    .context("fixture path is not UTF-8")?,
+            )],
+            &["vault", "garden", "--apply"],
+        )?;
+        assert!(
+            output.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ran: Vec<String> = garden::runs(&room)
+            .iter()
+            .map(|run| run.batch.clone())
+            .collect();
+        assert!(ran.len() > 1, "{case}");
+        if in_plan_order {
+            assert_eq!(ran, ids, "{case}");
+        }
+        let spans = garden_spans(&room)?;
+        assert!(spans.len() > 1, "{case}");
+        assert_eq!(peak_overlap(&spans), peak, "{case}");
+    }
     Ok(())
 }
 
@@ -1333,59 +1320,6 @@ fn vault_garden_takes_a_model_only_with_a_gardener() -> Result<()> {
         assert!(errors.contains(refusal), "{errors}");
     }
     assert!(garden::runs(&room).is_empty());
-    Ok(())
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn vault_garden_max_parallel_1_restores_the_sequential_order() -> Result<()> {
-    let project = Project::without_git(roomia_core::test_fixture_dir(
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        Some(Path::new(env!("CARGO_TARGET_TMPDIR"))),
-    )?)?;
-    let room = project.path().join(".roomia");
-    garden_fixture(
-        &project,
-        &format!(
-            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n[vault]\ngarden_daily_tokens = 300000\n",
-            project.path().display().to_string()
-        ),
-        Some(r#"{"garden": {"max_parallel": 1}}"#),
-        GARDEN_FAKE_SLOW,
-    )?;
-    let plan = project.stdout(".", &["vault", "garden"])?;
-    let ids: Vec<String> = plan
-        .lines()
-        .filter_map(|line| line.strip_prefix("- "))
-        .filter_map(|line| line.split_once(": ").map(|(id, _)| id.to_owned()))
-        .collect();
-    assert!(ids.len() > 1, "{plan}");
-    let output = project.roomia_env(
-        ".",
-        &[(
-            "PATH",
-            project
-                .dir
-                .path()
-                .join("home")
-                .to_str()
-                .context("fixture path is not UTF-8")?,
-        )],
-        &["vault", "garden", "--apply"],
-    )?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let ran: Vec<String> = garden::runs(&room)
-        .iter()
-        .map(|run| run.batch.clone())
-        .collect();
-    assert_eq!(ran, ids);
-    let spans = garden_spans(&room)?;
-    assert!(spans.len() > 1);
-    assert_eq!(peak_overlap(&spans), 1);
     Ok(())
 }
 

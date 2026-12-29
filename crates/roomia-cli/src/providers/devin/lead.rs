@@ -705,97 +705,62 @@ mod tests {
     }
 
     #[test]
-    fn write_back_keeps_a_server_the_user_removed_during_the_session() {
-        let (_home, source) = source_with_two_servers();
-        let dir = tempfile::tempdir().unwrap();
-        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
+    fn write_back_merges_server_changes_of_the_user_and_the_session() {
+        const USER_REMOVED: &str = r#"{"mcpServers":{"mine":{"command":"echo","args":["x"]}}}"#;
+        const USER_CHANGED: &str = r#"{"mcpServers":{"mine":{"command":"echo","args":["x"]},"other":{"command":"user-new","args":[]}}}"#;
+        type Edit = fn(&mut serde_json::Map<String, Value>);
+        let add: Edit = |servers| {
+            servers.insert("added".into(), json!({"command": "x"}));
+        };
+        // As `devin mcp remove other` would.
+        let remove: Edit = |servers| {
+            servers.remove("other");
+        };
 
-        // The user removed "other" in another terminal; the session never touched the file.
-        fs::write(
-            source.join("devin/mcp_config.json"),
-            r#"{"mcpServers":{"mine":{"command":"echo","args":["x"]}}}"#,
-        )
-        .unwrap();
+        // What the user wrote meanwhile, what the session did, then the "other" and "added"
+        // commands expected in the user file.
+        for (case, user, session, other, added) in [
+            ("user removed", Some(USER_REMOVED), None, None, None),
+            (
+                "user changed",
+                Some(USER_CHANGED),
+                Some(add),
+                Some("user-new"),
+                Some("x"),
+            ),
+            ("session removed", None, Some(remove), None, None),
+            (
+                "user changed, session removed",
+                Some(USER_CHANGED),
+                Some(remove),
+                Some("user-new"),
+                None,
+            ),
+        ] {
+            let (_home, source) = source_with_two_servers();
+            let dir = tempfile::tempdir().unwrap();
+            configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
 
-        write_back(dir.path()).unwrap();
+            if let Some(user) = user {
+                fs::write(source.join("devin/mcp_config.json"), user).unwrap();
+            }
+            if let Some(edit) = session {
+                let mcp = dir.path().join("devin/mcp_config.json");
+                let mut merged: Value =
+                    serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
+                edit(merged["mcpServers"].as_object_mut().unwrap());
+                fs::write(&mcp, serde_json::to_vec_pretty(&merged).unwrap()).unwrap();
+            }
 
-        let servers = read_servers(&source.join("devin/mcp_config.json"));
-        assert!(servers.contains_key("mine"), "{servers:?}");
-        assert!(!servers.contains_key("other"), "{servers:?}");
-        assert!(!servers.contains_key("roomia"), "{servers:?}");
-    }
+            write_back(dir.path()).unwrap();
 
-    #[test]
-    fn write_back_keeps_a_server_the_user_changed_during_the_session() {
-        let (_home, source) = source_with_two_servers();
-        let dir = tempfile::tempdir().unwrap();
-        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
-
-        // The user changed "other" meanwhile; the session only added a server of its own.
-        fs::write(
-            source.join("devin/mcp_config.json"),
-            r#"{"mcpServers":{"mine":{"command":"echo","args":["x"]},"other":{"command":"user-new","args":[]}}}"#,
-        )
-        .unwrap();
-        let mcp = dir.path().join("devin/mcp_config.json");
-        let mut merged: Value = serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
-        merged["mcpServers"]["added"] = json!({"command": "x"});
-        fs::write(&mcp, serde_json::to_vec_pretty(&merged).unwrap()).unwrap();
-
-        write_back(dir.path()).unwrap();
-
-        let servers = read_servers(&source.join("devin/mcp_config.json"));
-        assert_eq!(servers["other"]["command"], "user-new", "{servers:?}");
-        assert_eq!(servers["added"]["command"], "x", "{servers:?}");
-        assert!(!servers.contains_key("roomia"), "{servers:?}");
-    }
-
-    #[test]
-    fn write_back_removes_a_server_the_session_removed() {
-        let (_home, source) = source_with_two_servers();
-        let dir = tempfile::tempdir().unwrap();
-        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
-
-        // The session ran `devin mcp remove other`; the user file is untouched.
-        let mcp = dir.path().join("devin/mcp_config.json");
-        let mut merged: Value = serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
-        merged["mcpServers"]
-            .as_object_mut()
-            .unwrap()
-            .remove("other");
-        fs::write(&mcp, serde_json::to_vec_pretty(&merged).unwrap()).unwrap();
-
-        write_back(dir.path()).unwrap();
-
-        let servers = read_servers(&source.join("devin/mcp_config.json"));
-        assert!(servers.contains_key("mine"), "{servers:?}");
-        assert!(!servers.contains_key("other"), "{servers:?}");
-        assert!(!servers.contains_key("roomia"), "{servers:?}");
-    }
-
-    #[test]
-    fn write_back_keeps_a_server_the_user_changed_while_the_session_removed_it() {
-        let (_home, source) = source_with_two_servers();
-        let dir = tempfile::tempdir().unwrap();
-        configure(&mut Command::new(CLI), &server(), dir.path(), &source).unwrap();
-
-        fs::write(
-            source.join("devin/mcp_config.json"),
-            r#"{"mcpServers":{"mine":{"command":"echo","args":["x"]},"other":{"command":"user-new","args":[]}}}"#,
-        )
-        .unwrap();
-        let mcp = dir.path().join("devin/mcp_config.json");
-        let mut merged: Value = serde_json::from_str(&fs::read_to_string(&mcp).unwrap()).unwrap();
-        merged["mcpServers"]
-            .as_object_mut()
-            .unwrap()
-            .remove("other");
-        fs::write(&mcp, serde_json::to_vec_pretty(&merged).unwrap()).unwrap();
-
-        write_back(dir.path()).unwrap();
-
-        let servers = read_servers(&source.join("devin/mcp_config.json"));
-        assert_eq!(servers["other"]["command"], "user-new", "{servers:?}");
+            let servers = read_servers(&source.join("devin/mcp_config.json"));
+            let command = |name: &str| servers.get(name).and_then(|s| s["command"].as_str());
+            assert!(servers.contains_key("mine"), "{case}: {servers:?}");
+            assert_eq!(command("other"), other, "{case}: {servers:?}");
+            assert_eq!(command("added"), added, "{case}: {servers:?}");
+            assert!(!servers.contains_key("roomia"), "{case}: {servers:?}");
+        }
     }
 
     #[test]
