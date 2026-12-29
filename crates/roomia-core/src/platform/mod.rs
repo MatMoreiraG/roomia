@@ -489,8 +489,9 @@ fn is_refusal(error: &anyhow::Error) -> bool {
 
 /// Reserve a name even when the user has no configuration there yet. A missing name
 /// would let the agent plant a file for the next CLI run. Never open an existing file. A new
-/// JSON file holds `{}`, except Claude's older `.config.json`, which stays empty: Claude reads
-/// it in place of `.claude.json` whenever it is not empty.
+/// JSON file holds `{}`, except Claude's older `.config.json`, which stays empty: Claude Code
+/// (checked with 2.1.358; check again on upgrades) reads it in place of `.claude.json` whenever it
+/// is not empty, or when `.claude.json` is missing (see `adapters::claude::reserve_global_file`).
 /// A link is returned for the sandbox to protect, or refused (see [`links`]).
 fn reserve_cli_file(path: &Path) -> Result<Option<links::Linked>> {
     use std::io::Write;
@@ -1333,7 +1334,7 @@ pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn codex_inputs_are_reserved_without_changing_existing_config() -> Result<()> {
+    fn cli_inputs_are_reserved_without_changing_existing_config() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let account = roomia_platform::fs::canonicalize(fixture.path())?;
         let config = account.join("config.toml");
@@ -1360,6 +1361,18 @@ mod tests {
             assert!(!mounts.read_only.contains(&account.join("sessions")));
             assert_eq!(std::fs::read_to_string(&config)?, "model = 'fixture'");
         }
+        // A user's own `.config.json` stays as it is, read-only.
+        let claude = account.join("claude");
+        std::fs::create_dir(&claude)?;
+        let older = claude.join(".config.json");
+        std::fs::write(&older, "{\"theme\":\"dark\"}")?;
+        let mounts = program_mounts(
+            Some("claude"),
+            &Command::new("claude"),
+            std::slice::from_ref(&claude),
+        )?;
+        assert!(mounts.read_only.contains(&older));
+        assert_eq!(std::fs::read_to_string(&older)?, "{\"theme\":\"dark\"}");
         Ok(())
     }
 

@@ -192,9 +192,22 @@ pub(crate) fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn state_dirs_with(home: &Path, xdg_cache: Option<PathBuf>) -> Result<Vec<PathBuf>> {
+    reserve_global_file(home)?;
     let mut dirs = crate::platform::native_state("claude", home)?;
     dirs.push(cache_tmp_dir_with(home, xdg_cache)?);
     Ok(dirs)
+}
+
+/// Makes a missing `~/.claude.json` as `{}`. Without it, Claude takes the older `.config.json`
+/// in its folder as its global file, even the empty one the sandbox reserves there.
+fn reserve_global_file(home: &Path) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    match roomia_platform::fs::create_private(&mut options).open(home.join(".claude.json")) {
+        Ok(mut file) => Ok(std::io::Write::write_all(&mut file, b"{}\n")?),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn cache_tmp_dir(home: &Path) -> Result<PathBuf> {
@@ -904,9 +917,18 @@ mod tests {
             )
         };
 
+        let global = home.join(".claude.json");
+        let _ = fs::remove_file(&global);
         let claude = state_dirs_with(&home, None)?;
         let tmp = cache_tmp_dir_with(&home, None)?;
         assert!(claude.contains(&tmp));
+        // A missing global file is made, so Claude never takes `.claude/.config.json` for it; an
+        // existing one is left as it is.
+        assert_eq!(fs::read_to_string(&global)?, "{}\n");
+        assert!(claude.contains(&roomia_platform::fs::canonicalize(&global)?));
+        fs::write(&global, "{\"theme\":\"dark\"}")?;
+        state_dirs_with(&home, None)?;
+        assert_eq!(fs::read_to_string(&global)?, "{\"theme\":\"dark\"}");
         let wrapper = mounts(&claude)?;
         let args: Vec<_> = wrapper.get_args().collect();
         assert!(
