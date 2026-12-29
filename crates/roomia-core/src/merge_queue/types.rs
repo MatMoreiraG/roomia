@@ -118,6 +118,10 @@ pub struct MergeOutcome {
     /// for the prompt of the fix round. `reason` says it too.
     #[serde(skip)]
     pub(crate) batch_note: Option<String>,
+    /// For a job that only wrote under `deliverables/` (#390): why it did not land, for the one
+    /// time its session is resumed with it.
+    #[serde(skip)]
+    pub(crate) send_back: Option<String>,
     /// The room branch before and after landing (equal when nothing had to move).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,

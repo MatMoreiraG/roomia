@@ -424,9 +424,11 @@ fn job_text(job: &serde_json::Value, room: &Room) -> String {
                     .unwrap_or_default()
                     .trim_matches('\'');
                 lines.push(format!("error: {before}{cause}"));
-                lines.push(format!(
-                    "checkout kept at {path}; Git steps: roomia job {id} --recover"
-                ));
+                lines.push(if kept.contains(" (nothing to save). Git steps: ") {
+                    format!("checkout kept at {path} (nothing to save)")
+                } else {
+                    format!("checkout kept at {path}; Git steps: roomia job {id} --recover")
+                });
             }
             None => lines.push(format!("error: {error}")),
         }
@@ -464,4 +466,31 @@ fn job_text(job: &serde_json::Value, room: &Room) -> String {
     }
     lines.push(format!("Full record: roomia job {id} --json"));
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #394: a kept checkout with nothing to save offers no recovery steps.
+    #[test]
+    fn job_text_offers_git_steps_only_when_there_is_work_to_recover() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let text = |kept: &str| {
+            let error = format!("Job worktree retained at {kept}.: agent failed");
+            job_text(&serde_json::json!({"id": "a", "error": error}), &room)
+        };
+
+        let nothing = text("/w (nothing to save). Git steps: `roomia job a --recover`");
+        assert!(
+            nothing.contains("checkout kept at /w (nothing to save)"),
+            "{nothing}"
+        );
+        assert!(!nothing.contains("--recover"), "{nothing}");
+
+        let saved = text("/w on roomia/a.\nInspect it with `git -C /w status`");
+        assert!(saved.contains("roomia job a --recover"), "{saved}");
+        Ok(())
+    }
 }

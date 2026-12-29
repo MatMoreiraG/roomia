@@ -452,7 +452,9 @@ pub(super) fn only_wrote_deliverables(
     if let Some(note) = keep_deliverables(room, worktree, id, log, written)? {
         reason = format!("{reason}; {note}");
     }
-    Ok(Some(MergeOutcome::new(MergeState::Blocked, reason)))
+    let mut outcome = MergeOutcome::new(MergeState::Blocked, reason);
+    outcome.send_back = outcome.reason.clone();
+    Ok(Some(outcome))
 }
 
 /// The warning for a checkout that must stay after its job landed as the commit `head`, because it
