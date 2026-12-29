@@ -187,9 +187,12 @@ pub(crate) fn job_command(
         }
         "dismiss" => {
             human_command()?;
-            let id = target.as_deref().context("missing job id to dismiss")?;
+            let selector = target.as_deref().context("missing job id to dismiss")?;
+            // Resolved as `job ID` does, so a finished chair gets the same hint.
+            let status = jobs.status(Some(selector))?;
+            let id = status["id"].as_str().context("missing job id")?;
             calls::close_unchanged(&room, &jobs, id)?;
-            println!("{}", jobs.dismiss_as(id, Dismissal::Chair)?);
+            println!("{}", jobs.dismiss_as(&format!("id {id}"), Dismissal::Chair)?);
         }
         "wait" => {
             let first = target.as_deref().context("missing job id to wait for")?;
@@ -281,6 +284,24 @@ pub(crate) fn check_command(
     Ok(())
 }
 
+/// An event line as the CLI shows it. The stored line is written for the leader, whose tool
+/// `job_result` the CLI does not have.
+fn cli_line(line: &str, job: Option<&str>) -> String {
+    match (line.strip_suffix("(read it with job_result)"), job) {
+        (Some(rest), Some(id)) => format!("{rest}(read it with `roomia job {id}`)"),
+        _ => line.to_owned(),
+    }
+}
+
+#[test]
+fn inbox_names_the_cli_command_instead_of_the_mcp_tool() {
+    assert_eq!(
+        cli_line("j1 provisional: docs (read it with job_result)", Some("j1")),
+        "j1 provisional: docs (read it with `roomia job j1`)"
+    );
+    assert_eq!(cli_line("j1 done: docs", Some("j1")), "j1 done: docs");
+}
+
 pub(crate) fn inbox_command(clear: bool, room_path: &Path) -> Result<()> {
     let room = Room::open(room_path)?;
     if clear {
@@ -294,7 +315,7 @@ pub(crate) fn inbox_command(clear: bool, room_path: &Path) -> Result<()> {
                 "{}  {}  {}",
                 event.seq,
                 event.kind.name(),
-                roomia_core::events::first_line(&event.line, 160)
+                roomia_core::events::first_line(&cli_line(&event.line, event.job.as_deref()), 160)
             );
         }
         if unread.len() > 20 {
