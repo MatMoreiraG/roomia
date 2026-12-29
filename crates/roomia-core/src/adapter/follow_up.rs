@@ -1,0 +1,424 @@
+use super::{Config, Effort, Turn};
+use crate::call_policy::Continue;
+use crate::call_policy::MergePolicy;
+use crate::call_policy::Notes;
+use crate::call_policy::OnConflict;
+use crate::call_policy::PromptOptions;
+use crate::call_policy::RoomPolicy;
+use crate::instances::Instance;
+use crate::jobs::Jobs;
+use crate::roles;
+use crate::roles::Resolved;
+use crate::room::Room;
+use crate::route::Settings;
+use crate::workspace::Worktree;
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
+use serde_json::Value;
+use std::cell::RefCell;
+use std::path::Path;
+
+thread_local! {
+    pub(super) static CONFLICT_CHECKOUT: RefCell<Option<String>> = const { RefCell::new(None) };
+    pub(super) static REVIEW_REVISION: RefCell<Option<String>> = const { RefCell::new(None) };
+    // The job whose fix round the next `call` runs; that call takes it.
+    pub(super) static MERGE_FIX: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The agent of `job` and the call that resumes its session for a fix round, or why that is not
+/// possible.
+fn fix_author(room: &Room, jobs: &Jobs, job: &str) -> Result<(Instance, Config)> {
+    let (agent, config) = jobs.conflict_author(job)?;
+    let (instance, mut config) =
+        checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+    jobs.keep_limits(job, &mut config)?;
+    // The job already runs with this role: if it is above the agent's highest one, the user
+    // approved that before the job started.
+    config.role_approved = true;
+    let adapter = instance.adapter().name();
+    let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
+    anyhow::ensure!(
+        config.matches_account(adapter, &previous),
+        "the original account for job {job} changed"
+    );
+    let role = call_role(room, adapter, &config)?;
+    if let Some(reason) = crate::check::cannot_resume(
+        adapter,
+        &previous.session,
+        role.capabilities.session_continue,
+    ) {
+        bail!("{reason}");
+    }
+    Ok((instance, config))
+}
+
+/// Why a fix round cannot resume the session of `job`, or `None` when it can.
+pub(crate) fn cannot_fix(room: &Room, job: &str) -> Option<String> {
+    fix_author(room, &Jobs::new(room), job)
+        .err()
+        .map(|error| format!("{error:#}"))
+}
+
+/// Resumes the author of `job`, whose tests failed in the merge queue, in its checkout and
+/// session with `prompt`, and seals what it leaves (#350). The job holds a chair.
+pub(crate) fn fix_failed_merge(room: &Room, job: &str, prompt: &str) -> Result<Turn> {
+    let jobs = Jobs::new(room);
+    let (instance, config) = fix_author(room, &jobs, job)?;
+    jobs.as_job(job, || {
+        let previous = MERGE_FIX.replace(Some(job.into()));
+        let result = instance.adapter().adapter(config).call(room, prompt);
+        MERGE_FIX.set(previous);
+        result
+    })
+    .map_err(|error| match Worktree::load(room, job) {
+        Ok(worktree) if !jobs.stopped_at_limit(job) => error.context(worktree.recovery()),
+        _ => error,
+    })
+}
+
+pub(super) fn call_role(room: &Room, adapter: &str, config: &Config) -> Result<Resolved> {
+    let role = Settings::load(room.path())?.resolve_adapter_role(
+        room,
+        &roles::Policy::load(room)?,
+        config.agent(adapter),
+        adapter,
+        config.role.as_deref(),
+        config.role_approved,
+    )?;
+    if let Some(reason) = crate::contract::role_refusal(adapter, role.role) {
+        bail!("{reason}");
+    }
+    Ok(role)
+}
+
+pub fn send_back_for_review(room: &Room, selector: &str, note: &str) -> Result<Value> {
+    check_send_back_note(room, note)?;
+    let jobs = Jobs::new(room);
+    jobs.run_review_revision(selector, note, |job| revise(room, &jobs, job, note))
+}
+
+/// Like [`send_back_for_review`], but a detached runner calls the agent (#326) and this returns
+/// the job's state at once.
+pub fn hand_off_send_back(room: &Room, selector: &str, note: &str) -> Result<Value> {
+    check_send_back_note(room, note)?;
+    Jobs::new(room).hand_off_revision(room, selector, note, None)
+}
+
+/// [`hand_off_send_back`] for a caller that is not roomia itself (the app): `program` is the
+/// `roomia` to run.
+pub fn hand_off_send_back_by(
+    room: &Room,
+    selector: &str,
+    note: &str,
+    program: &Path,
+) -> Result<Value> {
+    check_send_back_note(room, note)?;
+    Jobs::new(room).hand_off_revision(room, selector, note, Some(program))
+}
+
+/// The runner's part of [`hand_off_send_back`].
+pub fn run_handed_off_send_back(room: &Room, id: &str, note: &str) -> Result<()> {
+    let jobs = Jobs::new(room);
+    jobs.run_handed_off_revision(id, |job| revise(room, &jobs, job, note))
+}
+
+fn check_send_back_note(room: &Room, note: &str) -> Result<()> {
+    if RoomPolicy::load(room.path())?.check.enabled
+        && let Some(request) = crate::prompt_checks::asks_to_run_tests(note)
+    {
+        bail!(
+            "The send-back note asks the agent to run tests ({request}). The merge queue runs them."
+        );
+    }
+    Ok(())
+}
+
+/// Resumes the author of `job` in its checkout and session with the leader's note.
+fn revise(room: &Room, jobs: &Jobs, job: &str, note: &str) -> Result<Value> {
+    let (agent, config) = jobs.conflict_author(job)?;
+    let (instance, config) = checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+    let adapter = instance.adapter().name();
+    let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
+    anyhow::ensure!(
+        config.matches_account(adapter, &previous),
+        "the original account for job {job} changed"
+    );
+    let prompt = format!(
+        "The leader sent your work back for revision. Continue in this checkout and address their \
+         note.\n\n{}",
+        note.trim()
+    );
+    let previous = REVIEW_REVISION.replace(Some(job.into()));
+    let result = instance
+        .adapter()
+        .adapter(config.clone())
+        .call(room, &prompt);
+    REVIEW_REVISION.replace(previous);
+    result.map(|turn| {
+        let mut result = turn.result(adapter, &config);
+        result["id"] = job.into();
+        result
+    })
+}
+
+/// `call_agent`/`roomia call` `conversation` turn (#249): a follow-up on a job holding an open
+/// conversation re-runs the agent on the same job record with the job's session, the way a
+/// review revision does. The record keeps its chair and the turn's reply becomes its new
+/// result. `task` is the leader's next message; the session carries the earlier turns.
+pub fn conversation_turn(room: &Room, selector: &str, task: &str) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    jobs.run_conversation_turn(selector, |job| {
+        let (agent, mut config) = jobs.conflict_author(job)?;
+        config.read_only = true;
+        let (instance, config) =
+            checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
+        let adapter = instance.adapter().name();
+        let previous = jobs.session_job_with_costs(job, Some(&agent), &room.costs()?)?;
+        anyhow::ensure!(
+            config.matches_account(adapter, &previous),
+            "the original account for job {job} changed"
+        );
+        instance
+            .adapter()
+            .adapter(config.clone())
+            .call(room, task)
+            .map(|turn| {
+                let mut result = turn.result(adapter, &config);
+                result["id"] = job.into();
+                result
+            })
+    })
+}
+
+pub(crate) fn resolve_merge_conflict(
+    room: &Room,
+    job: &str,
+    policy: &MergePolicy,
+    prompt: &str,
+) -> Result<()> {
+    resolve_merge_conflict_with(room, job, policy, prompt, |instance, config, prompt| {
+        instance.adapter().adapter(config).call(room, prompt)
+    })
+}
+
+pub(crate) fn resolve_merge_conflict_with(
+    room: &Room,
+    job: &str,
+    policy: &MergePolicy,
+    prompt: &str,
+    run: impl FnOnce(&Instance, Config, &str) -> Result<Turn>,
+) -> Result<()> {
+    let jobs = Jobs::new(room);
+    let (agent, config) = match policy.on_conflict {
+        OnConflict::SameAgent => jobs.conflict_author(job)?,
+        OnConflict::Resolver => (policy.resolver_agent.trim().to_owned(), Config::default()),
+        OnConflict::AskLeader => bail!("no conflict resolution agent requested"),
+    };
+    let continuation = match policy.on_conflict {
+        OnConflict::SameAgent => Continue::Job(job.to_owned()),
+        _ => Continue::Latest(false),
+    };
+    let (instance, config) = checkout_call_config(room, &agent, config, continuation)?;
+    let adapter = instance.adapter().name();
+    CONFLICT_CHECKOUT.with(|checkout| {
+        let previous = checkout.replace(Some(job.to_owned()));
+        // The resolver works for this job, in the chair the merge queue took for it.
+        let result = jobs.run_in_chair_of(
+            job,
+            adapter,
+            &config,
+            prompt,
+            |_| run(&instance, config.clone(), prompt),
+            |turn| turn.result(adapter, &config),
+        );
+        checkout.replace(previous);
+        result.with_context(|| format!("conflict resolution call to {agent} failed"))?;
+        Ok(())
+    })
+}
+
+/// The call of the automatic reviewer for `job` (#226), through the same path as any call: its
+/// role, quota and limit checks apply. It only reads and has no shell (the intern role), starts
+/// a fresh session and runs in a chair the job takes for it. Returns the reply.
+pub(crate) fn call_reviewer_with(
+    room: &Room,
+    job: &str,
+    agent: &str,
+    model: Option<String>,
+    prompt: &str,
+    run: &dyn Fn(&Instance, Config, &str) -> Result<Turn>,
+) -> Result<String> {
+    let config = Config {
+        role: Some("intern".into()),
+        read_only: true,
+        model,
+        effort: Some(Effort::Low),
+        ..Config::default()
+    };
+    let (instance, mut config) =
+        checkout_call_config(room, agent, config, Continue::Latest(false))?;
+    config.prompt = PromptOptions {
+        notes: Notes::None,
+        reply_lines: 0,
+        report: false,
+    };
+    let adapter = instance.adapter().name();
+    let jobs = Jobs::new(room);
+    jobs.seat_helper(job, "automatic review")?;
+    let result = jobs.run_in_chair_of(
+        job,
+        adapter,
+        &config,
+        prompt,
+        |_| run(&instance, config.clone(), prompt),
+        |turn| turn.result(adapter, &config),
+    );
+    jobs.unseat_resolver(job)?;
+    Ok(result?.text)
+}
+
+fn checkout_call_config(
+    room: &Room,
+    agent: &str,
+    mut config: Config,
+    continuation: Continue,
+) -> Result<(Instance, Config)> {
+    let settings = Settings::load(room.path())?;
+    let instance = Instance::resolve(room, &settings, agent)?;
+    let room_policy = RoomPolicy::load(room.path())?;
+    (config.timeout, config.hard_timeout, _) = settings.call_limits(instance.name(), &room_policy);
+    config.args = settings.args(instance.name()).to_vec();
+    let general = crate::settings::SettingsFile::load_default()
+        .map(|file| file.settings().clone())
+        .unwrap_or_default();
+    config.model = config.model.or_else(|| {
+        settings
+            .default_model(instance.name(), &general)
+            .map(str::to_owned)
+    });
+    config.effort = config.effort.or_else(|| settings.effort(instance.name()));
+    config.sessions.continuation = continuation;
+    // This round must use the exact requested session even when it is over the context limit
+    // that would normally make an adapter start fresh with a summary.
+    config.sessions.max_context = 0;
+    instance.configure(&mut config);
+    if instance.dir().is_some()
+        && let Some(login) = instance.login()
+    {
+        let account = crate::accounts::find(login)?
+            .with_context(|| format!("account {login} no longer exists"))?;
+        // An account set up earlier with a saved token or key still signs in with it (#340); one
+        // that uses its CLI's own login gives nothing here.
+        let env = crate::accounts::saved_login_env(&account)?;
+        config.env.0.extend(env);
+    }
+    config.hidden_account_dirs = crate::accounts::all()
+        .iter()
+        .flat_map(crate::accounts::Account::session_dirs)
+        .collect();
+    Ok((instance, config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::{Usage, call, max_context_refusal, turn};
+    use crate::quota;
+    use serde_json::json;
+    use std::env;
+    use std::fs;
+    use std::process::Command;
+
+    /// #340: a follow-up on a job hands the CLI the key saved for its account, and a login account
+    /// gets none, whether from a file left in its folder or from the caller's environment.
+    #[test]
+    fn a_follow_up_call_signs_in_with_the_saved_key_of_its_account() -> Result<()> {
+        const CHILD: &str = "ROOMIA_SAVED_LOGIN_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let home = crate::canonical_tempdir()?;
+            let output = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "adapter::follow_up::tests::a_follow_up_call_signs_in_with_the_saved_key_of_its_account",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join(".config"))
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .env("XDG_STATE_HOME", home.path().join("state"))
+                .env("XDG_CACHE_HOME", home.path().join("cache"))
+                .env("ANTHROPIC_API_KEY", "inherited")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {stderr}"
+            );
+            return Ok(());
+        }
+
+        let root = quota::config_root().context("no config folder")?;
+        let dir = root.join("accounts/claude2");
+        roomia_platform::fs::create_private_dir(&dir)?;
+        let file = dir.join(".roomia-secret");
+        roomia_platform::fs::write_private(&file, b"sk-fake-saved\n")?;
+        let temp = crate::canonical_tempdir()?;
+        let room = Room::init(temp.path())?;
+        for (auth, key) in [("key", Some("sk-fake-saved")), ("login", None)] {
+            let accounts = json!({"claude2": {"service": "claude", "dir": dir, "auth": auth}});
+            fs::write(root.join("accounts.json"), accounts.to_string())?;
+            let config = Config::default();
+            let (_, config) =
+                checkout_call_config(&room, "claude2", config, Continue::Latest(false))?;
+            assert!(!format!("{config:?}").contains("sk-fake-saved"));
+            assert!(config.hidden_account_dirs.contains(&dir));
+            let mut cmd = Command::new("true");
+            config.env_args(&mut cmd, "claude");
+            let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(
+                envs[std::ffi::OsStr::new("ANTHROPIC_API_KEY")],
+                key.map(std::ffi::OsStr::new),
+                "{auth}"
+            );
+        }
+        assert_eq!(fs::read_to_string(file)?, "sk-fake-saved\n");
+        Ok(())
+    }
+
+    /// #375: a fix round resumes its job's session however large it is, so nothing refuses it.
+    #[test]
+    fn a_fix_round_over_max_context_is_not_refused() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let first_config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            ..Config::default()
+        };
+        call(
+            "codex",
+            &room,
+            &first_config,
+            "First task",
+            |_, _, _, _, _| {
+                let mut reply = turn(Some("sess-1"), Some("First reply"), Usage::default())?;
+                reply.metrics.context_end = Some(500_000);
+                Ok(reply)
+            },
+        )?;
+        let first_id = room
+            .costs()?
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.job)
+            .context("first job id")?;
+        let (_, config) =
+            checkout_call_config(&room, "codex", first_config, Continue::Job(first_id))?;
+        assert_eq!(config.sessions.max_context, 0);
+        assert_eq!(max_context_refusal(&room, &jobs, "codex", &config), None);
+        Ok(())
+    }
+}

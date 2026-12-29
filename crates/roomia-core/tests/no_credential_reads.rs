@@ -55,7 +55,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "env.extend(roomia_core::accounts::saved_login_env(account)?);",
     ),
     (
-        "roomia-core/src/adapter.rs",
+        "roomia-core/src/adapter/follow_up.rs",
         "saved_login_env",
         "let env = crate::accounts::saved_login_env(&account)?;",
     ),
