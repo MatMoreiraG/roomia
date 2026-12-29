@@ -192,7 +192,10 @@ pub(crate) fn job_command(
             let status = jobs.status(Some(selector))?;
             let id = status["id"].as_str().context("missing job id")?;
             calls::close_unchanged(&room, &jobs, id)?;
-            println!("{}", jobs.dismiss_as(&format!("id {id}"), Dismissal::Chair)?);
+            println!(
+                "{}",
+                jobs.dismiss_as(&format!("id {id}"), Dismissal::Chair)?
+            );
         }
         "wait" => {
             let first = target.as_deref().context("missing job id to wait for")?;

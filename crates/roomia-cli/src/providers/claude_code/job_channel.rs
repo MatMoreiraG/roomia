@@ -948,6 +948,11 @@ mod tests {
         fs::write(&room_toml, b"")?;
         assert_ne!(ReviewStamp::read(&jobs_dir, &room_toml), before);
         let before = ReviewStamp::read(&jobs_dir, &room_toml);
+        // Windows may give a new file the same folder time as the read before it.
+        roomia_core::platform::os::fs::set_dir_modified(&jobs_dir, SystemTime::UNIX_EPOCH)?;
+        let before_time = ReviewStamp::read(&jobs_dir, &room_toml);
+        assert_ne!(before_time, before);
+        let before = before_time;
         fs::write(jobs_dir.join("j1.json"), b"{}")?;
         assert_ne!(ReviewStamp::read(&jobs_dir, &room_toml), before);
         Ok(())
