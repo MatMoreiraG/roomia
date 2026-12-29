@@ -1,11 +1,19 @@
-//! The parts of a Claude Code status report shown in the leader pane, and the idle-leader alarm.
+//! The parts of a Claude Code status report shown in the leader pane, the idle-leader alarm, and
+//! whether a chat message may be submitted in the leader's terminal ([`Readiness`]).
 
 use std::{
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+use roomia_core::chat::{
+    ChatKind, ChatParseState,
+    transcript::{line_start, read_transcript},
+};
 use serde_json::Value;
+
+use super::leader_chat::LEADER_JOB;
 
 /// Watches for a leader that ended its turn and left mail unread. A CLI keeps drawing while a
 /// turn or a tool call is open, so a terminal that prints nothing is taken as an ended turn.
@@ -35,6 +43,233 @@ impl IdleMail {
     }
 }
 
+/// How long the conversation and the input must stay unchanged before a message is submitted. A
+/// running turn redraws its spinner or its clock at least once a second.
+pub const SETTLE: Duration = Duration::from_millis(1500);
+/// A screen that did not settle in this long is taken as a running turn.
+pub const SETTLE_LIMIT: Duration = Duration::from_secs(5);
+
+/// One row of the terminal, without trailing blanks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenRow {
+    pub text: String,
+    /// The row with its dim cells blank. Claude Code draws the hint of an empty input dim.
+    pub solid: String,
+}
+
+/// What the terminal of a Claude Code leader shows.
+#[derive(Clone, Debug, Default)]
+pub struct ClaudeScreen {
+    pub rows: Vec<ScreenRow>,
+    pub title: String,
+    /// The program asked for bracketed paste. Without it a line break would submit.
+    pub bracketed_paste: bool,
+}
+
+/// The state of Claude Code's input box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputBox {
+    /// Not on screen, or not in a form known here: a dialog, a menu or another view covers it.
+    Hidden,
+    Empty,
+    /// The text in it, without whitespace.
+    Typed(String),
+}
+
+impl ClaudeScreen {
+    /// The rows of the input box: its first row and the rule that closes it. The box is a `❯`
+    /// and a no-break space between two rules; a menu's `❯` has a plain space.
+    fn input_rows(&self) -> Option<(usize, usize)> {
+        let rule = |row: &ScreenRow| row.text.starts_with("───");
+        let first = self.rows.iter().rposition(|row| {
+            row.solid
+                .strip_prefix('❯')
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\u{a0}'))
+        })?;
+        if !rule(self.rows.get(first.checked_sub(1)?)?) {
+            return None;
+        }
+        let end = first + self.rows[first..].iter().position(rule)?;
+        Some((first, end))
+    }
+
+    pub fn input(&self) -> InputBox {
+        let Some((first, end)) = self.input_rows().filter(|_| self.bracketed_paste) else {
+            return InputBox::Hidden;
+        };
+        let text: String = self.rows[first..end]
+            .iter()
+            .map(|row| squash(&row.solid))
+            .collect();
+        match text.strip_prefix('❯').unwrap_or(&text) {
+            "" => InputBox::Empty,
+            text => InputBox::Typed(text.to_owned()),
+        }
+    }
+
+    /// Whether Claude Code says that a turn runs: a braille spinner in the title, or its hint.
+    pub fn turn_running(&self) -> bool {
+        self.title
+            .starts_with(|c| matches!(c, '\u{2800}'..='\u{28ff}'))
+            || self
+                .rows
+                .iter()
+                .any(|row| row.text.to_lowercase().contains("esc to interrupt"))
+    }
+
+    /// The conversation and the input. The status line below them may keep a clock of its own.
+    fn settling_rows(&self) -> &[ScreenRow] {
+        let end = self.input_rows().map_or(self.rows.len(), |(_, end)| end);
+        &self.rows[..end]
+    }
+}
+
+/// `text` without whitespace, so wrapping and indentation do not matter.
+fn squash(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether the input box holds `message` and nothing else. Claude Code folds a long paste.
+pub fn holds_message(typed: &str, message: &str) -> bool {
+    typed == squash(message)
+        || (typed.starts_with("[Pastedtext#")
+            && typed.ends_with(']')
+            && typed.matches('[').count() == 1)
+}
+
+/// Why a message is left for the person to submit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Uncertain {
+    /// A dialog, a menu or another view covers the input.
+    Covered,
+    /// The input already has text.
+    Typed,
+    /// A turn is running.
+    Running,
+    /// The message would run as a `/`, `!` or `#` command.
+    Command,
+    /// The message was placed, but the input does not show just that message.
+    NotShown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Look again shortly.
+    Wait,
+    Submit,
+    ByHand(Uncertain),
+}
+
+/// Decides from successive screens whether a message may be submitted. Only an empty input under
+/// a conversation that stands still allows it.
+#[derive(Debug, Default)]
+pub struct Readiness {
+    started: Option<Instant>,
+    /// The last rows seen and since when they stand still.
+    still: Option<(Vec<ScreenRow>, Instant)>,
+}
+
+impl Readiness {
+    pub fn observe(&mut self, screen: &ClaudeScreen, message: &str, now: Instant) -> Decision {
+        if screen.input() == InputBox::Hidden {
+            return Decision::ByHand(Uncertain::Covered);
+        }
+        if screen.turn_running() {
+            return Decision::ByHand(Uncertain::Running);
+        }
+        if screen.input() != InputBox::Empty {
+            return Decision::ByHand(Uncertain::Typed);
+        }
+        if message.trim_start().starts_with(['/', '!', '#']) {
+            return Decision::ByHand(Uncertain::Command);
+        }
+        let started = *self.started.get_or_insert(now);
+        let rows = screen.settling_rows();
+        match &self.still {
+            Some((seen, since)) if seen == rows => {
+                if now.saturating_duration_since(*since) >= SETTLE {
+                    return Decision::Submit;
+                }
+            }
+            _ => self.still = Some((rows.to_vec(), now)),
+        }
+        if now.saturating_duration_since(started) >= SETTLE_LIMIT {
+            return Decision::ByHand(Uncertain::Running);
+        }
+        Decision::Wait
+    }
+}
+
+/// How far a chat message to the leader got.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageStage {
+    /// Looking at the terminal, or submitting.
+    Sending,
+    /// Not placed yet: it goes into the input once nothing covers it.
+    Held,
+    /// In the terminal's input, for the person to submit.
+    Placed(Uncertain),
+    /// The session's transcript has the message.
+    Acknowledged,
+    /// It may have been submitted, but the transcript does not show it.
+    Unconfirmed,
+    /// Nothing reached the terminal's input.
+    NotSent(String),
+}
+
+impl MessageStage {
+    /// Whether no other message may start yet.
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Sending | Self::Held)
+    }
+}
+
+/// Looks for a message in what a session's transcript gains from now on. Blocking.
+pub struct TranscriptWatch {
+    path: PathBuf,
+    /// The file's length at the start; reading begins at the first whole record after it.
+    from: u64,
+    offset: Option<u64>,
+    parse: ChatParseState,
+}
+
+impl TranscriptWatch {
+    pub fn new(path: PathBuf) -> Self {
+        // Claude Code creates the file with its first record.
+        let from = fs::symlink_metadata(&path).map_or(0, |metadata| metadata.len());
+        Self {
+            path,
+            from,
+            offset: None,
+            parse: ChatParseState::new(LEADER_JOB),
+        }
+    }
+
+    /// Whether a prompt recorded since the last call is `message`, or ends with it when it was
+    /// placed after other text (`appended`).
+    pub fn gained(&mut self, message: &str, appended: bool) -> bool {
+        let offset = match self.offset {
+            Some(offset) => offset,
+            None => match line_start(&self.path, self.from) {
+                Ok(Some(start)) => start,
+                _ => return false,
+            },
+        };
+        let Ok(chunk) = read_transcript(&self.path, &mut self.parse, offset) else {
+            return false;
+        };
+        self.offset = Some(chunk.next_offset);
+        let message = squash(message);
+        chunk.items.iter().any(|item| match &item.kind {
+            ChatKind::LeaderMessage { text } => {
+                let text = squash(text);
+                text == message || (appended && text.ends_with(&message))
+            }
+            _ => false,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct LeaderStatus {
     /// The conversation file of the reporting session (see [`session_transcript`]).
@@ -61,6 +296,11 @@ impl LeaderStatus {
             || status.context.is_some()
             || status.five_hour.is_some())
         .then_some(status)
+    }
+
+    /// The provider session id of the reporting session: its transcript's name.
+    pub fn session_id(&self) -> Option<&str> {
+        self.transcript.as_ref()?.file_stem()?.to_str()
     }
 
     /// The meter's figure: the share of the model's context window in use.
@@ -236,6 +476,152 @@ mod tests {
         assert!(!idle.observe(6, true, at(723), delay));
         // Zero turns the notice off.
         assert!(!idle.observe(6, true, at(9000), Duration::ZERO));
+    }
+
+    const RULE: &str = "────────────────────";
+
+    /// A screen in the layout of Claude Code 2.1.358. A row starting with `~` is dim after `❯`.
+    fn screen(rows: &[&str]) -> ClaudeScreen {
+        ClaudeScreen {
+            rows: rows
+                .iter()
+                .map(|row| match row.split_once('~') {
+                    Some((solid, dim)) => ScreenRow {
+                        text: format!("{solid}{dim}"),
+                        solid: solid.trim_end().to_owned(),
+                    },
+                    None => ScreenRow {
+                        text: (*row).to_owned(),
+                        solid: (*row).to_owned(),
+                    },
+                })
+                .collect(),
+            title: "✳ Claude Code".to_owned(),
+            bracketed_paste: true,
+        }
+    }
+
+    fn idle(status_line: &str) -> ClaudeScreen {
+        screen(&[
+            "● Done.",
+            RULE,
+            "❯\u{a0}~Try \"refactor mod.rs\"",
+            RULE,
+            status_line,
+        ])
+    }
+
+    /// The first decision on `screen`.
+    fn first(screen: &ClaudeScreen, message: &str) -> Decision {
+        Readiness::default().observe(screen, message, Instant::now())
+    }
+
+    #[test]
+    fn a_message_is_submitted_only_after_an_empty_input_stood_still() {
+        let start = Instant::now();
+        let mut ready = Readiness::default();
+        assert_eq!(idle("").input(), InputBox::Empty);
+        assert_eq!(ready.observe(&idle("1s"), "hi", start), Decision::Wait);
+        // The status line's own clock does not count as a turn.
+        let almost = start + SETTLE - Duration::from_millis(1);
+        assert_eq!(ready.observe(&idle("2s"), "hi", almost), Decision::Wait);
+        assert_eq!(
+            ready.observe(&idle("3s"), "hi", start + SETTLE),
+            Decision::Submit
+        );
+    }
+
+    #[test]
+    fn a_conversation_that_keeps_changing_is_a_running_turn() {
+        let start = Instant::now();
+        let mut ready = Readiness::default();
+        let mut at = Duration::ZERO;
+        while at < SETTLE_LIMIT {
+            let mut moving = idle("");
+            moving.rows[0].text = format!("✻ Thinking… ({at:?})");
+            assert_eq!(ready.observe(&moving, "hi", start + at), Decision::Wait);
+            at += Duration::from_secs(1);
+        }
+        let mut moving = idle("");
+        moving.rows[0].text = "✻ Thinking…".to_owned();
+        assert_eq!(
+            ready.observe(&moving, "hi", start + SETTLE_LIMIT),
+            Decision::ByHand(Uncertain::Running)
+        );
+    }
+
+    #[test]
+    fn a_dialog_a_menu_or_an_unknown_screen_is_never_submitted_to() {
+        let covered = Decision::ByHand(Uncertain::Covered);
+        let trust = [
+            RULE,
+            " Trust every worktree listed in this folder, now or later?",
+            " ❯ No, exit",
+            "   Yes, trust every listed worktree",
+            " enter to confirm · esc to cancel",
+        ];
+        assert_eq!(first(&screen(&trust), "1"), covered);
+        // A choice that sits between rules, and a box without its closing rule.
+        assert_eq!(first(&screen(&[RULE, "❯ 1. Yes", RULE]), "1"), covered);
+        assert_eq!(first(&screen(&[RULE, "❯\u{a0}"]), "hi"), covered);
+        assert_eq!(first(&screen(&[]), "hi"), covered);
+        let mut raw = idle("");
+        raw.bracketed_paste = false;
+        assert_eq!(first(&raw, "one\ntwo"), covered);
+    }
+
+    #[test]
+    fn typed_text_a_running_turn_and_a_command_are_left_to_the_person() {
+        let typed = screen(&[RULE, "❯\u{a0}hello", "  second", RULE]);
+        assert_eq!(typed.input(), InputBox::Typed("hellosecond".to_owned()));
+        assert_eq!(first(&typed, "hi"), Decision::ByHand(Uncertain::Typed));
+
+        let running = Decision::ByHand(Uncertain::Running);
+        assert_eq!(first(&idle("  esc to interrupt"), "hi"), running);
+        let mut titled = idle("");
+        titled.title = "⠐ Fix the tests".to_owned();
+        assert_eq!(first(&titled, "hi"), running);
+
+        for message in ["/clear", " !ls", "# note"] {
+            let command = Decision::ByHand(Uncertain::Command);
+            assert_eq!(first(&idle(""), message), command, "{message}");
+        }
+    }
+
+    #[test]
+    fn enter_needs_just_the_message_in_the_input() {
+        assert!(holds_message("hellosecond", "hello\n  second"));
+        assert!(holds_message("[Pastedtext#1+9lines]", "a long message"));
+        assert!(!holds_message("xhellosecond", "hello\nsecond"));
+        assert!(!holds_message("[Pastedtext#1][Pastedtext#2]", "a"));
+        assert!(!holds_message("", "a"));
+    }
+
+    #[test]
+    fn only_a_prompt_recorded_after_the_start_confirms_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let prompt = |id: &str, text: &str| {
+            let message = serde_json::json!({"role": "user", "content": text});
+            let record = serde_json::json!({"type": "user", "uuid": id, "message": message});
+            format!("{record}\n")
+        };
+        let mut log = prompt("1", "go on");
+        fs::write(&path, &log).unwrap();
+        let mut watch = TranscriptWatch::new(path.clone());
+        assert!(!watch.gained("go on", false));
+
+        log += &prompt("2", "wait, go on");
+        fs::write(&path, &log).unwrap();
+        assert!(!watch.gained("go on", false));
+
+        log += &prompt("3", "go on");
+        fs::write(&path, &log).unwrap();
+        assert!(watch.gained("go on", false));
+
+        log += &prompt("4", "first\ngo on");
+        fs::write(&path, &log).unwrap();
+        assert!(watch.gained("go on", true));
     }
 
     #[test]
