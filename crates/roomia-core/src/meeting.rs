@@ -15,6 +15,7 @@
 //! [`Actor::Leader`] for them, never [`Actor::Person`].
 
 pub mod events;
+pub mod priority;
 pub mod slots;
 mod store;
 #[cfg(test)]
