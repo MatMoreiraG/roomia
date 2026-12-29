@@ -27,6 +27,93 @@ thread_local! {
     pub(super) static MERGE_FIX: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+/// Why a follow-up cannot use the recorded session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeRefusal {
+    SessionGone,
+    OtherAccount,
+    OtherWorkerLogin,
+    OtherRole,
+    UnsupportedAdapter,
+    ContextOverLimit(super::MaxContextFresh),
+}
+
+impl ResumeRefusal {
+    pub fn session_gone(self) -> bool {
+        self == Self::SessionGone
+    }
+
+    pub fn other_account(self) -> bool {
+        self == Self::OtherAccount
+    }
+
+    pub fn other_worker_login(self) -> bool {
+        self == Self::OtherWorkerLogin
+    }
+
+    pub fn other_role(self) -> bool {
+        self == Self::OtherRole
+    }
+
+    pub fn unsupported_adapter(self) -> bool {
+        self == Self::UnsupportedAdapter
+    }
+
+    pub fn context_limit(self) -> Option<super::MaxContextFresh> {
+        match self {
+            Self::ContextOverLimit(limit) => Some(limit),
+            _ => None,
+        }
+    }
+}
+
+impl Config {
+    /// Read-only preflight for an exact recorded session. Pass None for a missing
+    /// session or an unrecorded legacy role. Storage and policy errors propagate
+    /// separately from a refusal. This cannot probe the provider's session store.
+    pub fn resume_eligibility(
+        &self,
+        room: &Room,
+        adapter: &str,
+        saved: Option<&SessionJob>,
+        recorded_role: Option<&str>,
+    ) -> Result<Result<(), ResumeRefusal>> {
+        use ResumeRefusal::*;
+        let Some(saved) = saved.filter(|job| !job.session.trim().is_empty()) else {
+            return Ok(Err(SessionGone));
+        };
+        if saved.agent != self.agent(adapter) || !self.matches_account(adapter, saved) {
+            return Ok(Err(OtherAccount));
+        }
+        let jobs = Jobs::new(room);
+        if super::session::login_changed(&jobs, adapter, self, &saved.session)? {
+            return Ok(Err(OtherWorkerLogin));
+        }
+        let role = call_role(room, adapter, self)?;
+        if recorded_role.is_some_and(|name| name != role.role.name())
+            || !role.capabilities.session_continue
+        {
+            return Ok(Err(OtherRole));
+        }
+        if crate::check::cannot_resume(adapter, &saved.session, true).is_some() {
+            return Ok(Err(UnsupportedAdapter));
+        }
+        if self.sessions.max_context != 0
+            && let Some(limit) = super::session::context_limit(
+                room,
+                &jobs,
+                adapter,
+                self,
+                &room.costs()?,
+                &saved.session,
+            )
+        {
+            return Ok(Err(ContextOverLimit(limit)));
+        }
+        Ok(Ok(()))
+    }
+}
+
 /// The session `job` continues, refused when `config` is on another account than the job's.
 fn previous_session(
     room: &Room,
@@ -336,6 +423,56 @@ mod tests {
     use std::env;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn resume_checks_the_recorded_identity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let mut config = Config::default();
+        let mut saved = SessionJob {
+            id: "job".into(),
+            label: "job".into(),
+            agent: "codex".into(),
+            account: None,
+            config_dir: None,
+            session: " ".into(),
+        };
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", None, None)?,
+            Err(ResumeRefusal::SessionGone)
+        );
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", Some(&saved), None)?,
+            Err(ResumeRefusal::SessionGone)
+        );
+        saved.session = "session".into();
+        saved.account = Some("another".into());
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", Some(&saved), None)?,
+            Err(ResumeRefusal::OtherAccount)
+        );
+        saved.account = None;
+        config.worker = Some(crate::worker_folders::WorkerCall {
+            login: Some(temp.path().join("other")),
+            ..Default::default()
+        });
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", Some(&saved), None)?,
+            Err(ResumeRefusal::OtherWorkerLogin)
+        );
+        config.worker = None;
+        let role = call_role(&room, "codex", &config)?.role;
+        let other = if role.name() == "senior" {
+            "junior"
+        } else {
+            "senior"
+        };
+        assert_eq!(
+            config.resume_eligibility(&room, "codex", Some(&saved), Some(other))?,
+            Err(ResumeRefusal::OtherRole)
+        );
+        Ok(())
+    }
 
     /// #340: a follow-up on a job hands the CLI the key saved for its account, and a login account
     /// gets none, whether from a file left in its folder or from the caller's environment.
