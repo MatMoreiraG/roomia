@@ -366,6 +366,10 @@ pub fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<Pat
 }
 
 impl Jobs {
+    pub(crate) fn recorded_prompt_parts(&self, id: &str) -> Result<Option<Vec<PromptPart>>> {
+        Ok(self.read(id)?.prompt_parts)
+    }
+
     pub(crate) fn prompt_parts(&self, id: &str, final_prompt: &str) -> Result<Vec<PromptPart>> {
         let job = self.read(id)?;
         Ok(job.brief.prompt_parts(final_prompt))
