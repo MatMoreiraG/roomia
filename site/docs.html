@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#1f2335">
-  <meta name="description" content="Guides for customizing and troubleshooting roomia: themes, languages, local models, free providers and crash reports.">
+  <meta name="description" content="Technical documentation of roomia: command line setup, delegation, merge queue, quota, roles, accounts and configuration.">
   <title>Documentation | roomia</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="canonical" href="https://roomia.dev/docs.html">
@@ -24,7 +24,231 @@
   </header>
   <main class="page-stub wrap">
     <h1>Documentation</h1>
-    <p>Guides for setting up, customizing and troubleshooting roomia. Each one lives in the repository.</p>
+    <p>How roomia works and how to use it. Further guides live in the repository.</p>
+    <div>
+      <ul class="doc-list">
+        <li><a href="#overview">Overview</a></li>
+        <li><a href="#cli">Using roomia from the command line only</a></li>
+        <li><a href="#delegation">How delegation works</a></li>
+        <li><a href="#chairs">Chairs, worktrees and merging</a></li>
+        <li><a href="#quota">Quota and budgets</a></li>
+        <li><a href="#agents">Agents</a></li>
+        <li><a href="#accounts">Logins and accounts</a></li>
+        <li><a href="#safety">Roles and safety</a></li>
+        <li><a href="#leaders">Changing leaders</a></li>
+        <li><a href="#vault">Shared notes (vault)</a></li>
+        <li><a href="#files">Room and configuration files</a></li>
+        <li><a href="#connect">Connecting a CLI by hand</a></li>
+        <li><a href="#guides-heading">Guides</a></li>
+      </ul>
+    </div>
+    <section aria-labelledby="overview">
+      <h2 id="overview">Overview</h2>
+      <p>roomia runs several AI coding CLIs on one project: Claude Code, Codex, Copilot, OpenCode, Antigravity (<code>agy</code>), Cursor, Devin and a model on your own machine. One session is the leader. The others receive delegated calls. The leader is your normal CLI session with roomia attached as an MCP server (<code>roomia mcp</code>).</p>
+      <p>roomia drives each tool through its official CLI with your own login. It does not call model APIs and does not read the credential files of those CLIs.</p>
+      <p>Linux is the main platform. Windows support is new and checked only in CI. macOS is not supported yet. See <a href="https://github.com/MatMoreiraG/roomia/blob/main/INSTALL.md">INSTALL.md</a> for installation.</p>
+    </section>
+    <section aria-labelledby="cli">
+      <h2 id="cli">Using roomia from the command line only</h2>
+      <p>The desktop app is not needed. Run the commands from your project folder, in your own terminal. <code>roomia</code> must be on your <code>PATH</code>, together with at least one agent CLI.</p>
+      <h3>1. Create a room</h3>
+      <p>The folder must already be a git repository, because roomia gives each chair its own git worktree. roomia never runs <code>git init</code>. If the folder has no repository, run <code>git init &amp;&amp; git add -A &amp;&amp; git commit --allow-empty -m "first commit"</code> first.</p>
+<div class="install-snippet"><pre><code>roomia init</code></pre></div>
+      <p>This creates the room in <code>./.roomia</code>, or re-initializes an existing <code>./room</code>. <code>--room DIR</code> selects another location on any command. Without it roomia uses <code>./room</code> or the nearest <code>.roomia</code> above the current folder. On the first room of a machine, in a terminal, <code>init</code> first asks the setup questions; <code>roomia setup</code> asks them at any time.</p>
+      <h3>2. Trust the folder</h3>
+      <p><code>init</code> asks whether to trust a new workspace. An untrusted folder runs with safe defaults. To trust it later, or to check the list:</p>
+<div class="install-snippet"><pre><code>roomia trust
+roomia trust --list</code></pre></div>
+      <p><code>roomia trust PATH</code> trusts another folder and <code>roomia untrust PATH</code> removes it.</p>
+      <h3>3. Sign in</h3>
+      <p>roomia never asks for a password or an API key. Install each agent CLI and sign in the way its own documentation describes. roomia finds the CLI on <code>PATH</code>. To add a second Claude or Codex account, which runs the login of that CLI:</p>
+<div class="install-snippet"><pre><code>roomia account add claude
+roomia account list
+roomia account login claude2</code></pre></div>
+      <p>Then check what would refuse a call, and what quota roomia can read:</p>
+<div class="install-snippet"><pre><code>roomia doctor
+roomia quota</code></pre></div>
+      <h3>4. Start a leader</h3>
+<div class="install-snippet"><pre><code>roomia lead claude</code></pre></div>
+      <p><code>claude</code>, <code>codex</code>, <code>opencode</code>, <code>copilot</code>, <code>agy</code> and <code>devin</code> can lead, as can an extra account of one of them. Cursor only takes delegated calls. <code>roomia lead claude --resume</code> continues a session, and arguments after <code>--</code> go to the CLI. In the session, ask the leader to use the roomia tools.</p>
+      <h3>5. Make a first call</h3>
+      <p>You can also delegate from the shell, without a leader. A call that names no model starts nothing: it prints a menu of models with the command that starts each one.</p>
+<div class="install-snippet"><pre><code>roomia call auto "Summarize the README in one paragraph" --read README.md</code></pre></div>
+      <p>Run one of the printed commands. It has this form, with the agent, model and effort taken from the menu:</p>
+<div class="install-snippet"><pre><code>roomia call AGENT "Summarize the README in one paragraph" --model MODEL --read README.md</code></pre></div>
+      <p>A row marked "needs a reason" also takes <code>--model-reason "WHY"</code>. A junior or senior call must declare the files it may edit, move or only read, with <code>--edit</code>, <code>--move</code> or <code>--read</code>. All three are repeatable. An intern call needs none. The local model takes no model name and gets no menu. <code>--dry-run</code> checks a call and prints what would happen without starting it.</p>
+      <h3>6. Read the result</h3>
+      <p>A call waits for the job and prints the reply. With <code>--background</code> it returns at once:</p>
+<div class="install-snippet"><pre><code>roomia call AGENT "Add unit tests for parse_header" --model MODEL --edit src/header.rs --background
+roomia jobs
+roomia job wait ID
+roomia job ID
+roomia job log ID</code></pre></div>
+      <p><code>roomia jobs</code> lists chairs and queued jobs. <code>roomia job wait ID</code> waits for a job, <code>roomia job ID</code> shows it with its result once done, and <code>roomia job log ID</code> prints its log. <code>roomia job cancel ID</code> cancels it. <code>roomia cost</code> shows recorded usage.</p>
+      <h3>7. Change settings without editing files</h3>
+      <p>The <code>set</code> and <code>unset</code> commands run only from your own terminal, not from an agent job or a leader session.</p>
+      <table class="plugin-table">
+        <thead><tr><th scope="col">What</th><th scope="col">Commands</th></tr></thead>
+        <tbody>
+          <tr><td>Room and routing settings</td><td><code>roomia room get</code>, <code>roomia room set room.chairs 3</code>, <code>roomia room unset room.chairs</code></td></tr>
+          <tr><td>User settings (<code>settings.json</code>)</td><td><code>roomia settings list --all</code>, <code>roomia settings get KEY</code>, <code>roomia settings set KEY VALUE</code>, <code>roomia settings unset KEY</code></td></tr>
+          <tr><td>Quota caps</td><td><code>roomia limits</code>, <code>roomia limits set claude --five-hour 60 --weekly 80</code></td></tr>
+          <tr><td>Profiles</td><td><code>roomia profile list</code>, <code>roomia profile apply NAME</code>, <code>roomia profile save-as NAME</code></td></tr>
+          <tr><td>App theme and hardware</td><td><code>roomia theme list</code>, <code>roomia theme set NAME</code>, <code>roomia hardware show</code>, <code>roomia hardware set KEY VALUE</code></td></tr>
+          <tr><td>Test commands for the merge queue</td><td><code>roomia tests detect</code>, <code>roomia tests detect --write</code></td></tr>
+        </tbody>
+      </table>
+    </section>
+    <section aria-labelledby="delegation">
+      <h2 id="delegation">How delegation works</h2>
+      <ol>
+        <li>The leader reads the room: <code>room_status</code>, the board, the minutes and a handoff file if the previous leader left one.</li>
+        <li>For a goal with several parts it can propose a plan: tasks with separate file paths that can run at the same time. From the shell this is <code>roomia plan propose "GOAL" PATH...</code> and <code>roomia plan dispatch ID</code>.</li>
+        <li>For each task it calls an agent with a model, an effort and the files the job may touch.</li>
+        <li><code>roomia call auto</code> routes to an installed agent and <code>roomia route "TASK"</code> shows the choice. The <code>light</code>, <code>medium</code> and <code>heavy</code> tiers in <code>routing.toml</code> describe task difficulty. Weights set the order, quota headroom breaks ties, and an agent at or near a known limit is skipped.</li>
+        <li>The job runs in a free chair. If the room is full or the agent is busy, it waits in the queue. When it ends, the leader reads the result and checks it.</li>
+      </ol>
+    </section>
+    <section aria-labelledby="chairs">
+      <h2 id="chairs">Chairs, worktrees and merging</h2>
+      <p>A room has chairs (<code>chairs</code> under <code>[room]</code> in <code>room.toml</code>; unset, one or two, depending on memory and CPU threads). A headless job takes the lowest free chair. In a git workspace each writing job gets its own worktree; <code>--worktree=false</code>, or <code>worktrees = false</code> under <code>[workspace]</code>, makes calls share your checkout and take locks on it.</p>
+      <p>When a job ends, roomia commits its diff as <code>Roomia chair job &lt;id&gt;</code> and lands it with a merge commit. The job record keeps the agent, model and task, so <code>roomia blame FILE</code> shows who wrote each line.</p>
+      <h3>Merge queue</h3>
+      <p>There is one queue per workspace, first in, first out. roomia builds the merge commit in an integration checkout, runs the <code>[tests]</code> commands for the folders the job touched, and fast-forwards your branch only if they pass and the branch has not moved. A moved branch is retested up to <code>max_retests</code> times (default 2). Compatible jobs at the head of the queue can share one test run. A job that conflicts or fails keeps its worktree; <code>[merge] on_conflict</code> says who handles a conflict.</p>
+      <p>A job waits for leader review when it changed files outside its declared paths, declared none, or ran shell commands outside what was expected. Under <code>[merge]</code>, <code>review = "always"</code> holds every job with changes and <code>approver = "user"</code> lets only you approve. With <code>enabled = true</code> under <code>[check]</code>, a failing job is resumed with a digest of the failures, up to <code>max_resumes</code> rounds (default 2). <code>roomia check</code> runs the same test commands by hand.</p>
+<div class="install-snippet"><pre><code>roomia merge review ID
+roomia merge approve ID --receipt RECEIPT --reason "WHY"
+roomia merge send-back ID --note "WHAT TO CHANGE"
+roomia merge reject ID --reason "WHY"
+roomia merge retry ID
+roomia merge revert ID</code></pre></div>
+      <p><code>review</code> prints the diff and a receipt. <code>revert</code> adds a commit that takes back one landed job, through the same queue, and is refused if later changes overlap it.</p>
+    </section>
+    <section aria-labelledby="quota">
+      <h2 id="quota">Quota and budgets</h2>
+      <p>Accounts have a 5 hour and a weekly window where the provider has them. <code>roomia limits set</code> sets a cap in percent for each. At or past the cap, roomia refuses the call. An optional ask level below the cap makes a leader call wait for your approval:</p>
+<div class="install-snippet"><pre><code>roomia limits set claude --five-hour 60 --weekly 80 --five-hour-ask 40 --weekly-ask 60</code></pre></div>
+      <p><code>--room</code> writes the caps for one room only, with an optional <code>--until DATETIME</code>; it does not take ask levels. The 5 hour check decides whether a task starts, so a running job can end a little above it.</p>
+      <p>A request waits 60 seconds. No answer refuses the call. Answer it in the leader terminal when its CLI can show the question, in the app, or in another terminal:</p>
+<div class="install-snippet"><pre><code>roomia approvals list
+roomia approvals answer ID approve
+roomia approvals policy ACCOUNT quota-ask ask</code></pre></div>
+      <p><code>approvals policy</code> sets a standing <code>allow</code>, <code>deny</code> or <code>ask</code> for one account and one kind: <code>quota-ask</code>, <code>role</code>, <code>effort</code>, <code>caps</code>, <code>call-default</code> or <code>conversation-limit</code>.</p>
+      <p>Each role has a budget per call. Tokens are new input plus output, with cache reads counted at a tenth.</p>
+      <table class="plugin-table">
+        <thead><tr><th scope="col">Role</th><th scope="col">Tokens: warning, hard stop</th><th scope="col">Time limit, highest effort</th></tr></thead>
+        <tbody>
+          <tr><td><code>intern</code></td><td>120,000 and 360,000</td><td>15 min, <code>medium</code></td></tr>
+          <tr><td><code>junior</code></td><td>300,000 and 3,000,000</td><td>60 min, <code>max</code></td></tr>
+          <tr><td><code>senior</code></td><td>300,000 and 3,000,000</td><td>60 min, <code>max</code></td></tr>
+        </tbody>
+      </table>
+      <p>The hard stop is enforced during a job only for CLIs that report tokens live (Claude, Codex, OpenCode). For the others the time limit bounds the job. Work of a stopped job is saved.</p>
+    </section>
+    <section aria-labelledby="agents">
+      <h2 id="agents">Agents</h2>
+      <table class="plugin-table">
+        <thead><tr><th scope="col">Agent</th><th scope="col">How roomia drives it</th><th scope="col">Quota reading</th></tr></thead>
+        <tbody>
+          <tr><td>Claude Code</td><td><code>claude -p</code></td><td>Logs and rate-limit events</td></tr>
+          <tr><td>Codex</td><td><code>codex exec</code></td><td>Logs and rate-limit events</td></tr>
+          <tr><td>Antigravity (<code>agy</code>)</td><td>Headless <code>agy -p</code>; one account</td><td>Its <code>/usage</code>, estimated between readings</td></tr>
+          <tr><td>Copilot</td><td><code>copilot -p</code></td><td><code>gh api</code>, or a local ledger</td></tr>
+          <tr><td>OpenCode</td><td><code>opencode run</code>, including free models</td><td>Learned free allowance and local stats</td></tr>
+          <tr><td>Cursor</td><td><code>agent -p</code></td><td><code>agent usage</code></td></tr>
+          <tr><td>Devin</td><td><code>devin -p</code></td><td>Its <code>/usage</code> screen</td></tr>
+          <tr><td>Local model</td><td>A local server through OpenCode</td><td>None</td></tr>
+        </tbody>
+      </table>
+      <p>A usage-limit reply from OpenCode, agy, Devin or Cursor counts as a limit, not a failure. <code>roomia agents --manual AGENT</code> prints the card the leader reads about an agent. Your own notes go in <code>~/.config/roomia/agents/&lt;name&gt;.md</code>. See also <a href="https://github.com/MatMoreiraG/roomia/blob/main/docs/agent-compat.md">agent compatibility</a>.</p>
+      <h3>Local model and backlog</h3>
+      <p>The local model takes work from the backlog. A background worker (<code>roomia worker</code>, Linux only) runs approved tasks. <code>--verify</code> sets a command that checks the result. A task edited by hand must be approved again.</p>
+<div class="install-snippet"><pre><code>roomia backlog add "Summarize today's minutes" --agent local --repeat
+roomia backlog list
+roomia worker</code></pre></div>
+    </section>
+    <section aria-labelledby="accounts">
+      <h2 id="accounts">Logins and accounts</h2>
+      <p>Logins stay where each CLI keeps them. For an extra account roomia creates a private config directory, runs the login of the CLI and stores the path of that folder. There is no place to enter a token or API key. An account set up earlier with a saved token or key keeps working: roomia reads that saved file at each call until <code>roomia account login NAME</code> switches the account to the CLI login.</p>
+      <p>Extra accounts work for Claude and Codex. roomia does not retry on another account of the same service when one hits its limit, unless <code>failover = true</code> under <code>[accounts]</code> in <code>room.toml</code>. Read your provider's terms before using more than one account.</p>
+      <p>On Linux the sandbox hides <code>/run</code> and the session bus. Copilot and agy keep their login in the desktop keyring and reach it through <code>xdg-dbus-proxy</code>. Through that bus, the agent and the programs it runs can read, add and overwrite any item in your keyring. Without the proxy, calls to agy are refused and Copilot runs without the keyring.</p>
+    </section>
+    <section aria-labelledby="safety">
+      <h2 id="safety">Roles and safety</h2>
+      <p>The leader keeps the permissions of the CLI you run it in. The rules below apply to called agents. No role commits, pushes or lands.</p>
+      <table class="plugin-table">
+        <thead><tr><th scope="col">Role</th><th scope="col">What it can do</th><th scope="col">Default highest role for</th></tr></thead>
+        <tbody>
+          <tr><td><code>intern</code></td><td>Read the workspace and write its report under <code>deliverables/</code>. No shell.</td><td>Local model, agy</td></tr>
+          <tr><td><code>junior</code></td><td>Edit its own copy of the workspace. No shell.</td><td>Claude, Codex, Copilot, OpenCode, Cursor, Devin</td></tr>
+          <tr><td><code>senior</code></td><td>A junior with a shell, to build and test.</td><td>None; set <code>role</code> in <code>routing.toml</code></td></tr>
+        </tbody>
+      </table>
+      <p>A call above an agent's highest role waits for your approval. Cursor and Devin cannot turn the shell off in a headless call, so their calls ask for approval until you raise their role. <code>[roles] senior = false</code> in <code>room.toml</code> turns the senior role off. It is on by default on Linux and off elsewhere.</p>
+      <ul>
+        <li>Sandbox: headless calls run in bubblewrap by default. It mounts protected paths, room configs, approval state and git metadata read-only. Network stays on. On Windows and macOS the sandbox is <a href="https://github.com/MatMoreiraG/roomwrap">roomwrap</a>.</li>
+        <li>Git hooks: calls set <code>core.hooksPath</code> so <code>pre-commit</code>, <code>pre-rebase</code> and <code>pre-push</code> check the role. <code>--no-verify</code> bypasses them, and they replace the project hooks for the call.</li>
+        <li>Detection: roomia compares HEAD, refs and protected file hashes before and after a call. A violation fails the job and nothing is reverted for you.</li>
+        <li><code>[protect].paths</code> in <code>room.toml</code> lists globs no called agent may change; <code>.env*</code> is protected by default. <code>[sandbox] home</code> is <code>hide-secrets</code> (default), <code>private</code> or <code>real</code>.</li>
+        <li>An untrusted folder ignores extra CLI arguments, a higher <code>role</code> in <code>routing.toml</code>, wider sandbox settings and removed protections.</li>
+      </ul>
+      <p>These measures guard against mistakes and prompt injection. They are not a security boundary against a hostile program running as you. <code>roomia sandbox status</code> lists agents whose senior role can run without a required sandbox.</p>
+    </section>
+    <section aria-labelledby="leaders">
+      <h2 id="leaders">Changing leaders</h2>
+      <p>The project state lives in the room, not in the leader session. Before a switch the outgoing leader writes <code>.roomia/deliverables/handoff-leader.md</code>; the next one reads it with the board, the minutes and <code>room_status</code>.</p>
+<div class="install-snippet"><pre><code>roomia leader switch codex
+roomia leader stop
+roomia lead claude --resume
+roomia lead claude --take-over</code></pre></div>
+      <p><code>switch</code> asks the running leader to hand off and prints the steps left. <code>--resume SESSION</code> names a session and <code>--fork</code> resumes a copy. <code>--take-over</code> ends the running leader and resumes its session here.</p>
+      <p>A finished job sends mail to the leader. <code>roomia mail await</code> waits for it and <code>roomia mail read</code> prints it. A Devin leader waits with <code>awaitmail</code> or <code>roomia mail await</code> in the foreground. The automatic wake of an OpenCode leader needs the desktop app. See <a href="https://github.com/MatMoreiraG/roomia/blob/main/docs/leader-wake.md">leader wake</a>.</p>
+    </section>
+    <section aria-labelledby="vault">
+      <h2 id="vault">Shared notes (vault)</h2>
+      <p>Each room has a vault: a git repository of Markdown notes with wikilinks. <code>roomia init</code> creates it, <code>roomia vault init</code> adds it to an existing room. A called agent does not get the vault pasted into its prompt. It gets a pointer and looks up what it needs.</p>
+<div class="install-snippet"><pre><code>roomia vault notes src/header.rs
+roomia vault find TERM
+roomia vault path
+roomia note new problem "SUMMARY" --paths src/header.rs
+roomia note edit NAME --file new.md</code></pre></div>
+      <p>Every job leaves a session note. Agents file other notes when they learn something the code does not show. A note anchored to a file shows as <code>maybe outdated</code> when the code changes enough. Your own notes live under <code>user/</code>; <code>note edit</code> and <code>note delete</code> work only on those and are refused inside an agent job or a leader session. <code>roomia vault open</code> opens the vault in Obsidian.</p>
+      <p>Calls start a fresh session by default. The settings are under <code>[calls]</code> in <code>room.toml</code>: <code>session</code>, <code>notes</code>, <code>reply_lines</code>, <code>max_context</code> and <code>on_max_context</code>.</p>
+    </section>
+    <section aria-labelledby="files">
+      <h2 id="files">Room and configuration files</h2>
+      <table class="plugin-table">
+        <thead><tr><th scope="col">In the room</th><th scope="col">Content</th></tr></thead>
+        <tbody>
+          <tr><td><code>minutes.md</code>, <code>board.md</code></td><td>Decisions in order; the current goal and who does what</td></tr>
+          <tr><td><code>deliverables/</code>, <code>backlog/</code>, <code>vault/</code></td><td>Agent output, queued tasks, shared notes</td></tr>
+          <tr><td><code>room.toml</code>, <code>routing.toml</code></td><td>Workspace, roles, protected paths, calls and sandbox; tiers, weights and agents</td></tr>
+          <tr><td><code>costs.log</code>, <code>sessions.json</code></td><td>Tokens and time per call; session ids</td></tr>
+        </tbody>
+      </table>
+      <p>User files live in <code>$XDG_CONFIG_HOME/roomia</code>, or <code>~/.config/roomia</code> on a default setup.</p>
+      <table class="plugin-table">
+        <thead><tr><th scope="col">File</th><th scope="col">Content</th></tr></thead>
+        <tbody>
+          <tr><td><code>profiles/NAME.toml</code></td><td>A room profile: every room setting except quota. Used by <code>roomia init NAME</code>.</td></tr>
+          <tr><td><code>settings.json</code></td><td>User settings, such as the default profile, status line and selected theme</td></tr>
+          <tr><td><code>theme.toml</code>, <code>themes/NAME.toml</code></td><td>App themes</td></tr>
+          <tr><td><code>layout.toml</code></td><td>App pane layout; names rooms by full path</td></tr>
+        </tbody>
+      </table>
+      <p><code>roomia profile check NAME</code> checks a profile and <code>roomia-app --check FILE</code> checks a theme file. See <a href="https://github.com/MatMoreiraG/roomia/blob/main/docs/portable-settings.md">portable settings</a> before copying files to another machine.</p>
+    </section>
+    <section aria-labelledby="connect">
+      <h2 id="connect">Connecting a CLI by hand</h2>
+      <p><code>roomia lead</code> configures the MCP server itself. To register it in a session you start yourself, for Claude Code:</p>
+<div class="install-snippet"><pre><code>claude mcp add roomia -- /path/to/roomia --room /path/to/.roomia mcp</code></pre></div>
+      <p>Restart the session after adding it, and set <code>MCP_TOOL_TIMEOUT=660000</code> for slow calls. For Codex, in <code>~/.codex/config.toml</code>:</p>
+<div class="install-snippet"><pre><code>[mcp_servers.roomia]
+command = "/path/to/roomia"
+args = ["--room", "/path/to/.roomia", "mcp"]
+tool_timeout_sec = 660</code></pre></div>
+      <p>See <a href="https://github.com/MatMoreiraG/roomia/blob/main/crates/NOTES.md">crates/NOTES.md</a> for the other CLIs, <a href="https://github.com/MatMoreiraG/roomia/blob/main/docs/claude-code-permissions.md">Claude Code permissions</a> and <a href="https://github.com/MatMoreiraG/roomia/blob/main/docs/desktop-apps.md">desktop apps</a>.</p>
+    </section>
     <section aria-labelledby="guides-heading">
       <h2 id="guides-heading">Guides</h2>
       <ul class="doc-list">
