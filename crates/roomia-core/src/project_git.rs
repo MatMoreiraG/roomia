@@ -1,4 +1,4 @@
-//! Read-only local Git repository inspection for the Project view.
+//! Local Git repository inspection and guarded writes for the Project view.
 //!
 //! All functions are blocking and meant to run off the UI thread. Git is invoked through
 //! [`crate::workspace::git_command`] with optional locks disabled, literal pathspecs, no external
@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace;
 
+pub mod branches;
 pub mod write_guard;
 
 /// Default maximum number of bytes read from a single diff command before truncating.
