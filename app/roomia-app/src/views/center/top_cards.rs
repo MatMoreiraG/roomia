@@ -21,6 +21,12 @@ impl RoomiaApp {
             | TopCard::JobsFilter(_)
             | TopCard::Setting(_) => (words::switch_leader(), "switch-leader-card"),
         };
+        let merge = details
+            .filter(|_| which == TopCard::MergeQueue)
+            .map(|details| &details.merge)
+            .filter(|merge| merge.error.is_none());
+        let count = merge.map(|merge| merge.queued());
+        let branch = merge.and_then(|merge| merge.branch.clone());
         let (line, line_color, has_items) = match (which, details) {
             (_, None) => (String::new(), c.muted, false),
             (TopCard::MergeQueue, Some(details)) => {
@@ -57,6 +63,18 @@ impl RoomiaApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(name),
             )
+            .when_some(count, |el, count| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .px(px(s.small))
+                        .rounded(px(theme.radii.button))
+                        .bg(hsla(c.hover))
+                        .text_size(px(s.text_small))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(count.to_string()),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -67,6 +85,26 @@ impl RoomiaApp {
                     .text_color(hsla(line_color))
                     .child(line),
             )
+            .when_some(branch, |el, branch| {
+                el.child(
+                    div()
+                        .id("merge-destination")
+                        .flex_none()
+                        .px(px(s.tiny))
+                        .rounded(px(theme.radii.button))
+                        .font(self.fonts.mono.clone())
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(hsla(c.hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            // The bar under it toggles the list; this click only shows the files.
+                            cx.stop_propagation();
+                            this.show_tab(super::Tab::Project, cx);
+                        }))
+                        .child(format!("→ {branch}")),
+                )
+            })
             .when(has_items, |el| {
                 el.child(
                     div()
@@ -224,6 +262,10 @@ impl RoomiaApp {
                 .child(text)
         };
         menu_card(&theme, "top-menu")
+            // Each queue entry is several lines, so its list may grow taller than a menu.
+            .when(which == TopCard::MergeQueue, |el| {
+                el.max_h(px(s.top_menu_max_height * 1.2))
+            })
             .child(caption(head))
             .children(
                 rows.iter()
@@ -237,10 +279,23 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// A queue entry: dot, id, title, agent and model, state, then a note line (why it is
-    /// parked), its changes and one line per changed file. The dot of the entry under test
-    /// pulses.
-    fn menu_row(&self, index: usize, row: &MenuRow, cx: &mut Context<Self>) -> Div {
+    /// Closes the queue list and shows the job in the Jobs tab's panel.
+    fn open_queued_job(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.show_tab(super::Tab::Jobs, cx);
+        if self.jobs.open() != Some(id) {
+            self.toggle_job(id, cx);
+        }
+    }
+
+    /// A queue entry: dot, id, title, agent mark and model, state, then why it is there and for
+    /// how long, its changes and one line per changed file. A click opens the job; a click on a
+    /// file opens the file. The dot of the entry under test pulses.
+    fn menu_row(
+        &self,
+        index: usize,
+        row: &MenuRow,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -300,11 +355,25 @@ impl RoomiaApp {
             });
             detail(String::new()).flex().children(spans)
         };
+        let mark = (!row.agent.is_empty()).then(|| {
+            let mark = icon_style::icon(theme, &row.agent, &row.program);
+            draw_agent_icon(mark, s.icon_small, theme.tint(&row.program))
+        });
+        let mut why = row.note.clone().unwrap_or_default();
+        if let Some(since) = row.since {
+            let seconds = (chrono::Utc::now() - since).num_seconds().max(0);
+            why.push_str(&format!(" · {} in the queue", duration(seconds)));
+        }
+        let id = row.lead.clone();
         div()
+            .id(SharedString::from(format!("merge-row-{index}")))
             .flex()
             .flex_col()
             .px(px(s.pad))
             .pb(px(s.tiny))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(c.hover)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_queued_job(&id, cx)))
             .when(index > 0, |el| {
                 el.border_t_1().border_color(hsla(c.line_soft))
             })
@@ -326,12 +395,16 @@ impl RoomiaApp {
                     )
                     .child(ellipsis().flex_1().min_w_0().child(row.title.clone()))
                     .child(
-                        ellipsis()
+                        div()
                             .flex_none()
                             .w(px(s.top_menu_who_width))
+                            .flex()
+                            .items_center()
+                            .gap(px(s.small))
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.muted))
-                            .child(row.who.clone()),
+                            .children(mark)
+                            .child(ellipsis().min_w_0().child(row.who.clone())),
                     )
                     .child(
                         div()
@@ -342,7 +415,14 @@ impl RoomiaApp {
                             .child(row.label),
                     ),
             )
-            .when_some(row.note.clone(), |el, note| el.child(detail(note)))
+            // Wraps rather than being cut: it is the reason the entry has not landed.
+            .child(
+                div()
+                    .pl(px(s.status_dot + s.pad_small))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(why),
+            )
             .when_some(row.changes.as_deref(), |el, changes| {
                 el.child(detail_diff(changes))
             })
@@ -359,9 +439,10 @@ impl RoomiaApp {
                             .id(SharedString::from(format!("merge-file-{index}-{n}")))
                             .cursor_pointer()
                             .hover(|style| style.bg(hsla(c.hover)))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.open_in_editor(&path, cx)),
-                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_in_editor(&path, cx);
+                            }))
                     }),
             )
     }
