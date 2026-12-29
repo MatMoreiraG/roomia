@@ -106,14 +106,18 @@ impl RegionMap {
 
     /// Builds a deterministic, order-independent region map from `folders`.
     ///
-    /// Duplicate keys are merged (keeping the first non-empty label). Up to [`MAX_REGIONS`]
-    /// folders receive dedicated 1-to-1 regions in canonical order; any overflow folders map
-    /// deterministically into `0..MAX_REGIONS` by hashing their key.
+    /// Duplicate keys are merged (preferring the first custom non-empty label over a default key
+    /// label). Up to [`MAX_REGIONS`] folders receive dedicated 1-to-1 regions in canonical order;
+    /// any overflow folders map deterministically into `0..MAX_REGIONS` by hashing their key.
     pub fn build(folders: impl IntoIterator<Item = FolderSpec>) -> Self {
         let mut unique: BTreeMap<String, String> = BTreeMap::new();
         for folder in folders {
+            let default = default_label(&folder.key);
+            let is_custom = !folder.label.is_empty() && folder.label != default;
             let entry = unique.entry(folder.key).or_default();
-            if entry.is_empty() && !folder.label.is_empty() {
+            if is_custom && (entry.is_empty() || *entry == default) {
+                *entry = folder.label;
+            } else if entry.is_empty() && !folder.label.is_empty() {
                 *entry = folder.label;
             }
         }
