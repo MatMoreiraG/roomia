@@ -687,7 +687,11 @@ pub fn inventory(room: &Room, root: &clap::Command) -> Result<String> {
     if own {
         walk_clap(root, "roomia", &mut commands);
     }
-    let tools = own.then(|| crate::mcp::tools(room)).unwrap_or_default();
+    let tools = if own {
+        crate::mcp::tools(room)
+    } else {
+        Vec::new()
+    };
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or_default().to_owned();
         let options = tool["inputSchema"]["properties"]
