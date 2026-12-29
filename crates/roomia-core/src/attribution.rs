@@ -1,28 +1,18 @@
 //! Which AI, if any, wrote a commit: the origin chain of the Project tab.
 //!
-//! A commit goes through an ordered chain of [`OriginResolver`]s, and the first one that
-//! answers wins:
-//! 1. the trailer `Roomia-Job: <id>`, with `Roomia-Agent` and `Roomia-Model` when present;
-//! 2. the subject `Roomia chair job <id>`, with or without ` (staged changes)`;
-//! 3. the subject `Merge roomia chair job <id>`;
-//! 4. ancestry: the commit is reachable from a Roomia merge's second parent and not from its
-//!    first (`git rev-list M^2 ^M^1`), which covers commits an agent made itself, under any
-//!    author name; the walk stops at a commit with another job's own mark (rules 1–3), so
-//!    a job started from another job's saved work does not take that job's commits;
-//! 5. the trailer `Roomia-Leader: <account>`;
-//! 6. a `Co-Authored-By:` trailer that is a known AI tool's own identity (its email, not a
-//!    word of the name): "AI outside Roomia";
-//! 7. nothing: "No Roomia mark", with the git author name. Never "you": leader commits carry
-//!    the user's identity too.
+//! The first [`OriginResolver`] answer wins: 1. trailer `Roomia-Job: <id>`, with `Roomia-Agent` and `Roomia-Model`
+//! when present; 2. subject `Roomia chair job <id>` (with or without ` (staged changes)`); 3. subject
+//! `Merge roomia chair job <id>`; 4. ancestry: reachable from a Roomia merge's second parent and not its first
+//! (`git rev-list M^2 ^M^1`), covering agent-made commits under any author name, stopping at a commit with another
+//! job's own mark (rules 1-3) so a job from another's saved work does not take its commits; 5. trailer
+//! `Roomia-Leader: <account>`; 6. `Co-Authored-By:` naming a known AI tool's identity (its email, not a word of the
+//! name): "AI outside Roomia"; 7. nothing: "No Roomia mark" with the git author name. Never "you": leader commits
+//! carry the user's identity too.
 //!
-//! Attribution keys only on what the current history says: subjects, trailers and ancestry.
-//! It never reads the commit ids stored in job records or session notes (a history rewrite
-//! leaves them pointing at nothing), and it never matches by time window: a wrong name on a
-//! line is worse than no name.
-//!
-//! The facts of a job (agent, model, the task's first line) come from the room's job record
-//! `jobs/<id>.json`, then from its session note `vault/sessions/<month>/Job <id> (<date>).md`
-//! ([`job_facts`]).
+//! Attribution keys only on current history: subjects, trailers, ancestry. It never reads commit ids in job records or
+//! session notes (a rewrite leaves them pointing at nothing), and never matches by time window: a wrong name is worse
+//! than none. Job facts (agent, model, task's first line) come from `jobs/<id>.json`, then the session note
+//! `vault/sessions/<month>/Job <id> (<date>).md` ([`job_facts`]).
 
 use std::{
     collections::HashMap,

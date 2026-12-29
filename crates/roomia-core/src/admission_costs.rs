@@ -1,14 +1,10 @@
 //! Learns what the test commands of a room cost in memory, for the admission check.
-//!
-//! `admission-costs.toml` in the room state folder (outside git, personal to the user and the
-//! room) keeps, for each `<folder>|<command>|cold` or `|warm` key, how many times the command
-//! was measured, the last [`KEEP`] peaks of resident memory in MB and their 90th percentile.
-//! Cold means the build folder (cargo's `target`, node's `node_modules`) did not exist when the
-//! command started: a first build needs far more than a rebuild.
-//!
-//! While a gate command runs, a [`Sampler`] reads the resident memory of its process tree and
-//! keeps the maximum; [`record`] stores it when the command ends. [`cost_for`] turns the history
-//! into the [`Cost`] that `admission::acquire` reserves.
+//! `admission-costs.toml` in the room state folder (outside git, personal) keeps, per `<folder>|<command>|cold` or
+//! `|warm` key, measurement count, the last [`KEEP`] resident memory peaks in MB and their 90th percentile. Cold means
+//! the build folder (cargo's `target`, node's `node_modules`) was absent at start: a first build needs far more than a
+//! rebuild.
+//! While a gate command runs, a [`Sampler`] reads the resident memory of its process tree, keeping the maximum;
+//! [`record`] stores it at command end. [`cost_for`] turns history into the [`Cost`] `admission::acquire` reserves.
 
 use roomia_platform::fs::FileLock as _;
 use std::{

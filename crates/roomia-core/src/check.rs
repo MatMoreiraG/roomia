@@ -1,12 +1,9 @@
 //! The check (issue 88) and what follows when it fails (issue 350).
-//!
-//! The check is the `[tests]` plan for the paths a job changed (fmt, clippy and the tests of the
-//! touched crates, as the room configures them). A finished job is checked once, by the merge
-//! queue, on the exact commit that would land; `roomia check` runs the same plan by hand. A
-//! failing command runs once more before it counts, because some tests are flaky under load
-//! (#39). After two failures in a row the merge attempt is discarded and roomia resumes the
-//! agent's session with a short digest of the failures, within the `[check]` limits
-//! ([`Rounds`]); any limit hit leaves the job blocked with the digest.
+//! The check is the `[tests]` plan for paths a job changed (fmt, clippy and tests of touched crates, as configured).
+//! A finished job is checked once by the merge queue on the exact commit that would land; `roomia check` runs the same
+//! plan by hand. A failing command runs once more before it counts, because some tests are flaky under load (#39).
+//! After two failures in a row the merge attempt is discarded and roomia resumes the agent's session with a short
+//! digest of failures, within `[check]` limits ([`Rounds`]); any limit hit leaves the job blocked with the digest.
 
 use std::{
     collections::BTreeMap,

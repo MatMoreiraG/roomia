@@ -1,72 +1,50 @@
-//! Session notes from job metadata: report parser, job session note, *Attempts* region, and
-//! day (`bulletin/`) and agent (`agents/`) pages.
+//! Session notes from job metadata: report parser, job session note, *Attempts* region, day (`bulletin/`) and agent
+//! (`agents/`) pages.
 //!
 //! # The report
 //!
-//! A job's final reply is its report: `Done:`, `Went wrong:`, `Learned:`, `Decisions:` and `Left:`
-//! lines. [`parse_report`] applies these rules (each the simplest matching every fixture in
-//! `fixtures/reports/`):
-//!
-//! - **Labels.** A label line starts, after an optional bullet (`- `, `* `, `+ `, `1. `, `1) `)
-//!   and optional emphasis (`*`, `**`, `_`, `__`), with a label name in any case, optional
-//!   closing emphasis, then `:`. Thus `**Done:**`, `**Done**:`, `- Done:`, `done:` and
-//!   `__Left__:` are labels; `Decision:` means `Decisions:`; `Leftover:` and `Done -` are not.
-//! - **Code fences.** Lines inside a ```` ``` ```` or `~~~` fence are text, never labels.
-//! - **Continuation.** A text line directly below a label (no blank line) joins it; a blank
-//!   line may separate two labels.
-//! - **Where the report ends.** The report is the last run of label lines, ended by a trailing
-//!   fact section, a markdown heading, or the first text line after a blank line. Chatter after
-//!   a blank line is outside; chatter glued to the last label line is inside.
-//! - **`## Report`.** A heading `Report` (any level or case, optional `:`) just before the run
-//!   is dropped from the answer. Any heading ends a run.
-//! - **Answer.** Text before the run (minus that heading) is kept for *Reply*; without a
-//!   report, the whole reply is the answer.
-//! - **Empty labels.** A label with no text or continuation is absent.
-//! - **Absent values.** `done`, `went_wrong`, `decisions` and `left` are `None` (JSON `null`),
-//!   never `""`.
-//! - **Learned.** Raw strings, one per non-empty line (label and continuations), bullets
-//!   stripped. `route.rs` parses `name: fact`; this parser keeps strings.
-//! - **Other labels.** Text joined by line breaks, bullets stripped; a repeated label appends
-//!   to the first.
-//! - **State.** `full` when Done and Left are present, `partial` when any label is present,
-//!   `missing` when none is; `off` only when the call asked for no report ([`Report::off`]).
+//! A job's final reply is its report: `Done:`, `Went wrong:`, `Learned:`, `Decisions:` and `Left:` lines.
+//! [`parse_report`] applies:
+//! - **Labels.** After an optional bullet and emphasis, any-case label name, optional closing emphasis, then `:`;
+//!   `Decision:` means `Decisions:`, `Leftover:` and `Done -` are not.
+//! - **Code fences.** Lines in ```` ``` ```` or `~~~` fences are text, never labels.
+//! - **Continuation.** A text line directly below a label (no blank line) joins it.
+//! - **Where it ends.** The report is the last run of label lines, ended by a trailing fact section, heading, or first
+//!   text line after a blank line; chatter after a blank line is outside, glued to the last label line inside.
+//! - **`## Report`.** A `Report` heading (any level/case, optional `:`) just before the run is dropped; any heading
+//!   ends a run. Text before the run (minus it) is *Reply*; without a report, the whole reply is the answer.
+//! - **Empty labels.** A label with no text or continuation is absent; `done`, `went_wrong`, `decisions` and `left`
+//!   are `None` (JSON `null`), never `""`.
+//! - **Learned.** Raw strings per non-empty line (label and continuations), bullets stripped; `route.rs` parses
+//!   `name: fact`. Other labels join text by line break, bullets stripped; repeats append to the first.
+//! - **State.** `full` with Done and Left, `partial` with any label, `missing` with none; `off` only for
+//!   [`Report::off`].
 //!
 //! # The session note
 //!
-//! `sessions/YYYY-MM/Job <id> (<date>).md`, dated when the job was first recorded, so retries
-//! update the same note. Properties follow [`Kind::Session`] in `schema.rs`. The note is
-//! code-written (`writer: roomia`) and rebuilt on every record from the job and its full reply
-//! (`jobs/<id>.md`):
-//!
-//! - summary: first sentence of Done (also one outside the parsed report), else `Asked: ` and
-//!   the task's first sentence; a failed job's summary starts with `Error: ` and the cause;
-//! - *Header* (region `header`): full task as a quote block, agent, model, effort, role, chair,
-//!   leader run, plan, outcome, duration, tokens, merge, error, violation, workspace warning,
-//!   changed files, and a raw link to `jobs/<id>.md`;
-//! - *Attempts* (region `attempts`): one table row per attempt. Earlier rows are read back from
-//!   the existing note and kept; only the current attempt's row is written. A merge retry
-//!   raises the attempt number (`Jobs::begin_merge_retry`), keeping a blocked first attempt
-//!   next to the merged second;
-//! - the agent's sections (Done, Went wrong, Learned, Decisions, Left), only those present;
-//! - *Reply* (region `reply`, first 60 lines): the answer before the report, when there is one
-//!   (typically a read-only job's answer);
-//! - *Raw reply* (region `raw-reply`, first 40 lines): only when the report is missing.
-//!
-//! Day pages (`bulletin/<date>.md`, region `sessions`) and agent pages (`agents/<account>.md`,
-//! region `jobs`, newest [`AGENT_JOBS`] rows) are regenerated from session notes on disk. A
-//! page with another writer is left alone.
+//! `sessions/YYYY-MM/Job <id> (<date>).md`, dated at first record so retries update it. Properties follow
+//! [`Kind::Session`]; code-written (`writer: roomia`), rebuilt on every record from the job and full reply:
+//! - summary: first sentence of Done (also outside the report), else `Asked: ` and the task's first sentence; failed
+//!   jobs start with `Error: ` and the cause;
+//! - *Header* (`header`): full task quote, agent, model, effort, role, chair, leader run, plan, outcome, duration,
+//!   tokens, merge, error, violation, workspace warning, changed files, link to `jobs/<id>.md`;
+//! - *Attempts* (`attempts`): one row per attempt; earlier rows read back and kept, only current written; a merge
+//!   retry raises the number (`Jobs::begin_merge_retry`), keeping blocked first next to merged second;
+//! - agent sections (Done, Went wrong, Learned, Decisions, Left), only those present;
+//! - *Reply* (`reply`, first 60 lines): answer before the report; *Raw reply* (`raw-reply`, first 40 lines): only
+//!   when the report is missing.
+//! Day pages (`bulletin/<date>.md`, region `sessions`) and agent pages (`agents/<account>.md`, region `jobs`, newest
+//! [`AGENT_JOBS`] rows) regenerate from session notes; a page with another writer is left alone.
 //!
 //! # Leader session notes
 //!
-//! `roomia session note` ([`Vault::leader_note`]) writes `Session N (date)`: the leader's six
-//! sections (only those given), and *Jobs in this session* (region `jobs`, ids also in `jobs`).
-//! N is one more than the highest on disk or in `vault-index.json`'s `leader_sessions`. A run
-//! lists its own jobs (`parent_session`) not listed by an earlier note, so overlapping leaders
-//! never take each other's jobs. A leader without a run id gets jobs with no `parent_session`,
-//! not listed yet, started after the latest leader note (else the run's start, else the last 24
-//! hours). On `roomia lead` exit, [`Vault::leader_exit`] writes a skeleton (`writer: roomia`,
-//! summarized by job counts, or [`NO_SUMMARY`] without jobs) if the run wrote no note or
-//! dispatched jobs after its last one. Day pages list leader sessions too.
+//! `roomia session note` ([`Vault::leader_note`]) writes `Session N (date)`: its sections and *Jobs in this session*
+//! (region `jobs`, ids also in `jobs`). N is one more than the highest on disk or in `vault-index.json`'s
+//! `leader_sessions`. A run lists its own jobs (`parent_session`) not listed earlier, so overlapping leaders never
+//! take each other's jobs. Without a run id it gets jobs with no `parent_session`, not listed, started after the
+//! latest leader note (else run start, else last 24 hours). On `roomia lead` exit, [`Vault::leader_exit`] writes a
+//! skeleton (`writer: roomia`, summarized by job counts, or [`NO_SUMMARY`] without jobs) if no note was written or
+//! jobs were dispatched after the last one. Day pages list leader sessions too.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

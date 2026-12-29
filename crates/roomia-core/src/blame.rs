@@ -1,21 +1,16 @@
 //! Who wrote each line of a file: `git blame --incremental`, parsed as it streams.
 //!
-//! - [`BlameRequest`] builds the command: `git -c core.quotePath=false -c blame.showRoot=false
-//!   blame --incremental -M -C [-L a,b] --ignore-revs-file= [--ignore-revs-file
-//!   .git-blame-ignore-revs] [REV] -- PATH`. The options are the same on every machine (a moved
-//!   or copied line keeps its original writer): the empty `--ignore-revs-file=` drops any file
-//!   the user's `blame.ignoreRevsFile` named, and the repository's file is passed only when it
-//!   exists. With no `REV` git blames the working file, so uncommitted lines come back with the
-//!   all-zero sha ([`BlameCommit::is_uncommitted`]).
-//! - [`BlameParser`] reads the output in chunks cut at any byte. Each hunk arrives as a header
-//!   `sha orig final count`, then key/value lines, and ends with `filename`. Git writes the
-//!   commit's details (`author`, `summary`, `boundary`, …) only the first time it names the
-//!   commit, so the parser emits a [`BlameEvent::Commit`] before that commit's first
-//!   [`BlameEvent::Hunk`]. `previous` and `filename` come on every hunk and stay on the hunk.
-//!   File names C-quoted by git (a `"`, a tab, a backslash) are unquoted, and kept as raw bytes.
-//! - [`BlameSource`] runs a request and streams events. [`GitBlame`] shells out to git; a
-//!   library such as gitoxide could replace it later. [`BlameCancel`] kills the child.
-//! - [`BlameMap`] collects events into something a view can look lines up in.
+//! - [`BlameRequest`] builds `git -c core.quotePath=false -c blame.showRoot=false blame --incremental -M -C [-L a,b]
+//!   --ignore-revs-file= [--ignore-revs-file .git-blame-ignore-revs] [REV] -- PATH`. Options are fixed for every machine
+//!   (moved/copied lines keep their writer): empty `--ignore-revs-file=` drops the user's `blame.ignoreRevsFile`, and
+//!   the repo's file is passed only if present. No `REV` blames the working file: uncommitted lines get the all-zero
+//!   sha ([`BlameCommit::is_uncommitted`]).
+//! - [`BlameParser`] reads chunks cut at any byte. A hunk is header `sha orig final count`, key/value lines, then
+//!   `filename`. Commit details (`author`, `summary`, `boundary`, ...) come only on first naming, so
+//!   [`BlameEvent::Commit`] precedes that commit's first [`BlameEvent::Hunk`]; `previous` and `filename` stay on each
+//!   hunk. C-quoted names (`"`, tab, backslash) are unquoted, kept as raw bytes.
+//! - [`BlameSource`] streams events: [`GitBlame`] shells out to git, [`BlameCancel`] kills the child. [`BlameMap`]
+//!   collects events for views.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},

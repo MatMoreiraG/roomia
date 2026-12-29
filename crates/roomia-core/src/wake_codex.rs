@@ -1,11 +1,9 @@
 //! Codex client adapter for the session-bound wake watcher core.
-//!
-//! [`CodexTransport`] implements [`crate::wake::Transport`] by running
-//! `codex queue --resume --thread <uuid> --message <text>` for the registration's exact
-//! provider session id. `--resume` is mandatory: without it codex only records the message
-//! and no turn runs. The message text is passed as a single argv element and is never logged
-//! or printed; error reasons carry only the child's first stderr line. The command runs with the
-//! `CODEX_HOME` the leader was started with ([`codex_home`]), since a thread exists only there.
+//! [`CodexTransport`] implements [`crate::wake::Transport`] by running `codex queue --resume --thread <uuid>
+//! --message <text>` for the registration's exact provider session id. `--resume` is mandatory: without it codex only
+//! records the message and no turn runs. The message text is one argv element and never logged or printed; error
+//! reasons carry only the child's first stderr line. The command runs with the leader's `CODEX_HOME` ([`codex_home`]),
+//! since a thread exists only there.
 
 use std::{
     collections::BTreeSet,
@@ -211,16 +209,13 @@ pub fn sessions_dir(home: Option<&Path>) -> Option<PathBuf> {
         .map(|dir| dir.join("sessions"))
 }
 
-/// The Codex thread id of the session this launch started, read from the `session_meta` line
-/// of its rollout under `sessions` (the leader's sessions folder, see [`sessions_dir`]).
-///
-/// A rollout binds only when its `payload.cwd` is `cwd` (the leader's working directory) and
-/// its start time is not before `since` (the leader record's `started`); the start comes from
-/// `payload.timestamp`, the line's own `timestamp`, or the `rollout-<stamp>-*.jsonl` name, in
-/// that order. A job's thread never binds: rollouts not marked as interactive
-/// ([`is_interactive`]) are skipped, and so are the ids in `job_threads` (asked for only when
-/// some rollout qualifies). `None` while no rollout proves the binding, and when several do:
-/// nothing here tells the leader's thread from another session in the same folder.
+/// The Codex thread id of the session this launch started, read from the `session_meta` line of its rollout under
+/// `sessions` (the leader's sessions folder, see [`sessions_dir`]).
+/// A rollout binds only when `payload.cwd` is `cwd` (leader working directory) and its start time is not before
+/// `since` (leader record `started`), from `payload.timestamp`, the line's `timestamp`, or `rollout-<stamp>-*.jsonl`,
+/// in that order. A job's thread never binds: non-interactive rollouts ([`is_interactive`]) and ids in `job_threads`
+/// (asked only when some rollout qualifies) are skipped. `None` unless exactly one rollout proves the binding: nothing
+/// tells the leader's thread from another session in the same folder.
 pub fn find_thread(
     sessions: &Path,
     cwd: &Path,

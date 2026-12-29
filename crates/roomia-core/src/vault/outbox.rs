@@ -1,20 +1,16 @@
 //! The outbox harvested from jobs and ingested through the validator (§3).
 //!
-//! A job in its own checkout may leave notes as `<checkout>/.roomia-outbox/<Title>.md`.
-//! `Worktree::create` makes the folder and lists it in the file named by `git rev-parse
-//! --git-path info/exclude`, so Git never sees it. Before `Worktree::seal`, the adapter calls
-//! [`Vault::harvest_outbox`], moving notes to `<room>/vault/.drafts/<id>/outbox/` and leaving
-//! the checkout outbox empty, so nothing reaches the job commit even if the exclude line was
-//! removed. On landing, [`Vault::ingest_outbox`] sends each note whose title names a gardened
-//! vault note through the gardener validator and [`Vault::garden_ingest`] like a gardener reply.
-//! A title naming no vault note (file name or alias) files a new one as a job draft
-//! ([`Vault::file`]): it needs `type` and `summary`, its folder comes from the type and its
-//! name from the title (old types keep their summary slug), stamped with the job's account, id
-//! and date. The job cannot set `status`, `scope` or `verified_by`. Titles with no letter or
-//! digit, titles that look like paths, likely secrets, and titles naming notes the gardener
-//! does not write are rejected. The outcome is kept in `.drafts/<id>/outbox.json` and the drafts
-//! outbox removed, so a note is filed once. A replayed ingest skips a draft already held by a
-//! commit of this job's outbox made since it was harvested.
+//! A job in its own checkout may leave notes as `<checkout>/.roomia-outbox/<Title>.md`. `Worktree::create` makes the
+//! folder and lists it in `git rev-parse --git-path info/exclude`, so Git never sees it. Before `Worktree::seal`, the
+//! adapter calls [`Vault::harvest_outbox`], moving notes to `<room>/vault/.drafts/<id>/outbox/` and emptying the
+//! checkout outbox, so nothing reaches the job commit even if the exclude line was removed. On landing,
+//! [`Vault::ingest_outbox`] sends each note whose title names a gardened vault note through the gardener validator and
+//! [`Vault::garden_ingest`] like a gardener reply. A title naming no vault note (file name or alias) files a new one
+//! as a job draft ([`Vault::file`]): needs `type` and `summary`, folder from type, name from title (old types keep
+//! their summary slug), stamped with job account, id and date; the job cannot set `status`, `scope` or `verified_by`.
+//! Titles with no letter/digit, path-like titles, likely secrets, and titles naming notes the gardener does not write
+//! are rejected. The outcome is kept in `.drafts/<id>/outbox.json` and the drafts outbox removed, so a note is filed
+//! once; a replayed ingest skips a draft already held by a commit of this job's outbox made since harvest.
 
 use std::{
     collections::BTreeSet,

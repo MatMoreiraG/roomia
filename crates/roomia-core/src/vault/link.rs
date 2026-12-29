@@ -1,10 +1,8 @@
 //! The automatic linker: term table, matching, plan and apply.
-//!
-//! [`term_table`] turns every note into the forms naming it (title, aliases and kind-generated
-//! forms). [`plan`] finds those forms in one note's unprotected text and lists edits; [`apply`]
-//! writes them. Front matter, fenced code, headings, existing links, URLs, comments, generated
-//! regions and inline code (unless exactly a file, command or setting form) are never changed;
-//! user notes are never edited. Links written by a run are protected on the next run, so
+//! [`term_table`] turns every note into forms naming it (title, aliases and kind-generated forms). [`plan`] finds
+//! those forms in one note's unprotected text and lists edits; [`apply`] writes them. Front matter, fenced code,
+//! headings, existing links, URLs, comments, generated regions and inline code (unless exactly a file, command or
+//! setting form) are never changed; user notes are never edited. Links written by a run are protected next run, so
 //! `link(link(x)) == link(x)`.
 
 use std::{

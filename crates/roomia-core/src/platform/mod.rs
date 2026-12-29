@@ -401,16 +401,13 @@ fn build_vars_in(
         .collect()
 }
 
-/// Program code each CLI keeps in its own state, which the user and roomia also run outside the
-/// sandbox, so these are bound read-only: Cursor's (Grok Build) `agent` runs
-/// `~/.grok/downloads/agent-host-…`; agy keeps its shims in `bin`, `builtin` and
-/// `plugin_cli_shims`; Copilot imports a newer `pkg/*/index.js` and its plugins; Claude its
-/// `local` install and `plugins`; OpenCode installs packages and ripgrep and loads every
-/// `plugin`/`tool` script of its config. Rows are (CLI, state folder, names): the state folder is
-/// the CLI's own (the first writable one, a second account's included) when empty, every
-/// writable folder when `*`, else the one of that name. A missing name is not bound, so the CLI's
-/// adapter makes empty the ones it loads once present (Copilot's `pkg`, Devin's `plugins_cache`,
-/// OpenCode's loaders).
+/// Program code each CLI keeps in its own state, which user and roomia also run outside the sandbox, so it is bound
+/// read-only: Cursor's (Grok Build) `agent` runs `~/.grok/downloads/agent-host-…`; agy keeps shims in `bin`, `builtin`
+/// and `plugin_cli_shims`; Copilot imports a newer `pkg/*/index.js` and plugins; Claude its `local` install and
+/// `plugins`; OpenCode installs packages and ripgrep and loads every `plugin`/`tool` script. Rows are (CLI, state
+/// folder, names): empty state folder means the CLI's own (first writable one, second account included), `*` every
+/// writable folder, else the named one. A missing name is not bound; adapters make empty the ones loaded once present
+/// (Copilot `pkg`, Devin `plugins_cache`, OpenCode loaders).
 const STATE_CODE: &[(&str, &str, &[&str])] = &[
     ("agy", "", &["bin", "builtin", "plugin_cli_shims"]),
     ("claude", "", &["local", "plugins"]),

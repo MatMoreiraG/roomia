@@ -1,12 +1,9 @@
 //! The wiki's pages, written by code from the notes in the run log. No model is called here.
-//!
-//! `vault/wiki/` holds `Home.md`, `All files.md` and one page per explained file under `files/`,
-//! named after the file, so writing again replaces the page instead of adding one. The pages are
-//! for the person: they are not vault notes, so nothing that gives agents their memory reads them.
-//!
-//! A page carries the digest of its own body. Code replaces only a page whose digest still
-//! matches, or an empty file (what following a link to a missing page leaves behind). Anything
-//! else at a page's path is a person's text and is kept.
+//! `vault/wiki/` holds `Home.md`, `All files.md` and one page per explained file under `files/`, named after the file,
+//! so writing again replaces the page. The pages are for the person: they are not vault notes, so nothing that gives
+//! agents their memory reads them.
+//! A page carries the digest of its own body. Code replaces only a page whose digest still matches, or an empty file
+//! (what following a link to a missing page leaves behind). Anything else at a page's path is person's text and kept.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

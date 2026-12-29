@@ -1,24 +1,20 @@
-//! The room vault: markdown notes about the project in `<room>/vault/`, its own git repository,
-//! plus `<room>/vault-index.json` with what roomia computes about them.
-//!
+//! The room vault: markdown notes about the project in `<room>/vault/`, its own git repository, plus `<room>/vault-index.json`.
 //! ```text
 //! vault/
 //!   index.md      written by code
 //!   knowledge/    how, trap
 //!   decisions/    decision, rule
 //!   open/         issue
-//!   log/          legacy only: old vaults keep day files, now.md, handoff.md and
-//!                 jobs/YYYY-MM/<id>.md here; nothing writes them any more (the job record is
-//!                 `sessions/`, `bulletin/` and `agents/`)
+//!   log/          legacy only: old vaults keep day files, now.md, handoff.md and jobs/YYYY-MM/<id>.md here;
+//!                 nothing writes them now (`sessions/`, `bulletin/`, `agents/` are current)
 //!   user/         the user's notes, no schema
 //!   claims/       one TOML record per claim about the code, made on first use (`claims.rs`)
 //!   wiki/         pages for the person, written by code; not notes (`pages.rs`)
 //!   .drafts/<job>/  per-job outbox (not tracked)
 //!   .trash/       deletes made in the app
 //! ```
-//!
-//! A note without `writer` belongs to the user: code reads it and never writes into it. Notes
-//! code files are named by a slug of their summary and never renamed afterwards.
+//! A note without `writer` belongs to the user: code reads it and never writes into it. Notes code files are named by
+//! a slug of their summary and never renamed afterwards.
 
 pub mod affects;
 mod audit;
@@ -607,18 +603,13 @@ impl Vault {
         listed
     }
 
-    /// Keeps the vault current after a job's changes landed in the project (§2.9). Called
-    /// next to `record_job`, once per landing.
-    ///
-    /// 1. When the vault was scaffolded and `<room>/vault-inventory.json` exists, the inventory
-    ///    is collected again (its commands kept: only the CLI can list them) and the scaffold
-    ///    runs: generated regions refreshed, new files stubbed, removed ones marked, renamed
-    ///    notes moved with the old name as an alias. New stubs are queued.
-    /// 2. Notes anchored at a landed path, renames followed, that `stale.rs` finds `maybe
-    ///    outdated` or `anchor lost` are queued as stale.
-    /// 3. Notes the person or the leader marked wrong or outdated since the last landing are
-    ///    queued first.
-    /// 4. Claims that need a look are listed ([`Vault::stale_claims`]); none is rewritten.
+    /// Keeps the vault current after a job's changes landed in the project (§2.9), next to `record_job`, once per
+    /// landing: 1. when scaffolded and `<room>/vault-inventory.json` exists, collect the inventory again (keeping
+    /// commands: only the CLI can list them) and run scaffold (regions refreshed, new files stubbed, removed marked,
+    /// renamed notes moved with old name as alias; new stubs queue); 2. queue notes anchored at a landed path, renames
+    /// followed, that `stale.rs` finds `maybe outdated` or `anchor lost`; 3. queue first notes the person or leader
+    /// marked wrong or outdated since the last landing; 4. list claims needing a look ([`Vault::stale_claims`]), never
+    /// rewriting them.
     pub(crate) fn after_landing(&self, landing: &Landing<'_>) -> Result<Landed> {
         let mut landed = Landed::default();
         if !self.exists() {
@@ -1148,18 +1139,14 @@ fn is_active_note(rel: &str, note: &Note, superseded: &BTreeSet<String>) -> bool
     is_active(note) && !stem.is_some_and(|stem| superseded.contains(stem))
 }
 
-/// How long a file's modification time must be in the past, at the moment it is read, before
-/// the scan trusts it to tell later edits apart (`modified` and `len` unchanged means the
-/// content is unchanged).
-///
-/// Timestamps are coarse: 2 s on FAT, 1 s on some network mounts, and even on ext4 a write
-/// that follows a read within one kernel clock tick gets the same stamp. An edit that keeps the
-/// size (`a.md` "alpha" to "bravo") made in the same tick as the read we cached would then look
-/// untouched forever. This is git's "racily clean" problem; like git we do not cache a file
-/// whose stamp is too close to the read (or in the future, from clock skew): it is read again by
-/// the next scan, and is cached once it has settled. So an edit is always seen at once, and a
-/// note edited a moment ago costs one extra read. What this cannot see is a writer that restores
-/// the old modification time on purpose (`touch -r`, `rsync -t`) and keeps the size.
+/// How long a file's modification time must be in the past when read before the scan trusts it to tell later edits
+/// apart (`modified` and `len` unchanged means content unchanged).
+/// Timestamps are coarse: 2 s on FAT, 1 s on some network mounts, and even on ext4 a write within one kernel tick of a
+/// read gets the same stamp. An edit keeping the size (`a.md` "alpha" to "bravo") in the read's tick would look
+/// untouched forever (git's "racily clean" problem); like git we do not cache a stamp too close to the read (or in the
+/// future, from clock skew), re-reading next scan and caching once settled. So edits are always seen at once and a note
+/// edited a moment ago costs one extra read. A writer restoring the old mtime on purpose (`touch -r`, `rsync -t`) with
+/// the same size is invisible.
 const MTIME_MARGIN: Duration = Duration::from_secs(2);
 /// The most note text kept between scans, per vault. Past it, notes are read every scan.
 const NOTE_CACHE_BYTES: usize = 64 << 20;

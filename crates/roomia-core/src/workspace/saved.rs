@@ -1,19 +1,13 @@
 use super::*;
 
 impl Worktree {
-    /// Saves the work of a job roomia stopped at a limit (C13), without pushing, merging or
-    /// testing it, and keeps the checkout:
-    /// 1. lists the changed paths, leaving out `target/`, paths under a nested folder with its
-    ///    own `.git` (each such folder goes into `nested_git` and is never added) and ignored
-    ///    paths;
-    /// 2. stages them and scans the staged diff against the starting commit for secrets and
-    ///    personal data; on a match nothing is committed and `blocked_by_scan` names each hit;
-    /// 3. commits on the job branch (`--no-verify`, author roomia), imports the commit into the
-    ///    project as branch `roomia/job/<id>`;
-    /// 4. writes `git format-patch base..commit` to `<room>/saved/<id>.patch`, a folder Git
-    ///    ignores.
-    ///
-    /// A job that changed nothing gets no commit and no patch.
+    /// Saves the work of a job roomia stopped at a limit (C13), without pushing, merging or testing it, and keeps the
+    /// checkout: 1. lists changed paths, leaving out `target/`, paths under a nested folder with its own `.git` (each
+    /// goes into `nested_git` and is never added) and ignored paths; 2. stages them and scans the staged diff against
+    /// the starting commit for secrets and personal data; on a match nothing is committed and `blocked_by_scan` names
+    /// each hit; 3. commits on the job branch (`--no-verify`, author roomia), imports the commit into the project as
+    /// branch `roomia/job/<id>`; 4. writes `git format-patch base..commit` to `<room>/saved/<id>.patch`, a folder Git
+    /// ignores. A job that changed nothing gets no commit and no patch.
     pub(crate) fn save_stop(&self, room: &Room, id: &str) -> Result<SavedWork> {
         self.save_stop_with(room, id, BUILD_WAIT)
     }

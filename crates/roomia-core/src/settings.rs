@@ -1,23 +1,18 @@
-//! The user's general settings: `settings.json` in the roomia config folder
-//! (`$XDG_CONFIG_HOME/roomia` or `~/.config/roomia`).
+//! The user's general settings: `settings.json` in the roomia config folder (`$XDG_CONFIG_HOME/roomia` or
+//! `~/.config/roomia`). The file is strict JSON, with no comments, because a save writes it back with
+//! `serde_json::to_string_pretty`. Help text lives in [`FIELDS`], shown next to each setting.
 //!
-//! The file is strict JSON, with no comments, because a save writes it back with
-//! `serde_json::to_string_pretty`. Help text lives in [`FIELDS`], which the app shows next to each
-//! setting.
+//! - Reading: parse into a JSON object, check each known key against its [`Field`] (type, range, choices), then
+//!   read into [`Settings`], where a missing key keeps its default. A missing file means all defaults. Keys this
+//!   version does not know are listed by [`SettingsFile::unknown`] and kept on every write.
+//! - Writing: [`SettingsFile::set`] and [`SettingsFile::unset`] change one key in the object read from disk,
+//!   check the whole result as a read would, and replace the file atomically. If the file changed on disk since
+//!   it was read, they refuse with [`SaveError::ChangedOnDisk`] and write nothing; the caller reloads, then sets
+//!   the key again if the user wants to keep theirs.
 //!
-//! - Reading: the text is parsed into a JSON object, each known key is checked against its
-//!   [`Field`] (type, range, choices), and the object is then read into [`Settings`], where a
-//!   missing key keeps its default. A missing file means every default. Keys this version does not
-//!   know are listed by [`SettingsFile::unknown`] and kept on every write.
-//! - Writing: [`SettingsFile::set`] and [`SettingsFile::unset`] change one key in the object read
-//!   from disk, check the whole result as a read would, and replace the file atomically. When the
-//!   file changed on disk since it was read, they refuse with [`SaveError::ChangedOnDisk`] and
-//!   write nothing; the caller reloads, then sets the key again if the user wants to keep theirs.
-//!
-//! On load, any missing `profile`, `posture`, `chairs`, `statusline` and `on_finish` tables
-//! are copied from legacy `config.toml` before it is archived as `config.toml.migrated`.
-//! Readers use the JSON settings. [`SettingsFile::section_toml`] lets readers share their
-//! field handling with room-level TOML overrides.
+//! On load, any missing `profile`, `posture`, `chairs`, `statusline` and `on_finish` tables are copied from legacy
+//! `config.toml` before it is archived as `config.toml.migrated`. Readers use the JSON settings.
+//! [`SettingsFile::section_toml`] lets readers share field handling with room-level TOML overrides.
 
 use roomia_platform::fs::FileLock as _;
 use std::{

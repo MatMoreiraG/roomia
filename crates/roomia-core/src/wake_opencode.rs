@@ -1,15 +1,12 @@
 //! OpenCode wake adapter for the session-bound wake watcher core.
 //!
 //! [`OpenCodeTransport`] implements [`crate::wake::Transport`] by POSTing the wake line to
-//! `{endpoint}/api/session/{session_id}/synthetic` through `curl`. The endpoint must be a
-//! loopback `http://127.0.0.1` or `http://localhost` base URL and the session id is the exact
-//! `ses_...` id from the registration, never the newest session. The message id is derived
-//! from the wake `delivery_id`, so a retried delivery replays the same id and OpenCode returns
-//! the original item without starting a second turn.
-//!
-//! The server password is supplied directly by an in-process host, or comes from
-//! `OPENCODE_SERVER_PASSWORD` for a standalone watcher. It is passed to curl on stdin through
-//! `--config -`; it never appears in argv, logs or error reasons.
+//! `{endpoint}/api/session/{session_id}/synthetic` through `curl`. The endpoint must be a loopback
+//! `http://127.0.0.1` or `http://localhost` base URL and the session id is the exact `ses_...` from registration, never
+//! the newest session. The message id derives from the wake `delivery_id`, so a retried delivery replays the same id
+//! and OpenCode returns the original item without a second turn.
+//! The server password comes from an in-process host or `OPENCODE_SERVER_PASSWORD` for a standalone watcher; passed to
+//! curl on stdin via `--config -`, it never appears in argv, logs or error reasons.
 
 use std::{path::PathBuf, process::Command, time::Duration};
 

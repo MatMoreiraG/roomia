@@ -1,19 +1,16 @@
-//! Goal planner (#74): split a goal over the files and folders the leader names into tasks that
-//! do not touch the same paths, estimate each one and pick an agent for it, with no model call.
+//! Goal planner (#74): split a goal over files and folders the leader names into tasks that do not touch the same
+//! paths, estimate each and pick an agent, with no model call.
 //!
-//! The plan is advisory. It is saved under `<room>/plans/` so the leader can dispatch it later,
-//! ask for another one, or ignore it and call agents by hand. A call that does not name a plan
-//! task never reads it, so a missing, failed or poor plan never blocks such a call. A call that
-//! names one (`plan_task`) is checked against it: it is refused when that task already has a job
-//! or an earlier task it depends on has not landed. The vault also reads a job's plan paths.
+//! The plan is advisory, saved under `<room>/plans/` for later dispatch, replacement or ignoring. A call not naming a
+//! plan task never reads it, so a missing, failed or poor plan never blocks it. A call naming one (`plan_task`) is
+//! refused when that task already has a job or an earlier task it depends on has not landed. The vault also reads a
+//! job's plan paths.
 //!
-//! Splitting: each listed path is a piece; identical pieces are one. While there are more pieces
-//! than `max_tasks`, the two groups whose folders share the deepest common folder are merged.
-//! Two tasks overlap when a path of one equals or contains a path of the other; a task then runs
-//! after every earlier task it overlaps (its stage is one past theirs), never at the same time.
-//! Agents come from the route ranking: within a stage, each task goes to the ranked agent with the
-//! fewest tasks of that stage so far (agents at their `chairs` cap last, then rank), so disjoint
-//! tasks spread over the available accounts.
+//! Splitting: each listed path is a piece; identical pieces are one. While pieces exceed `max_tasks`, the two groups
+//! sharing the deepest common folder merge. Tasks overlap when a path of one equals or contains a path of the other;
+//! a task runs after every earlier overlapping task (one stage past theirs), never together. Within a stage, tasks go
+//! to the ranked agent with fewest tasks in that stage so far (agents at their `chairs` cap last, then rank), spreading
+//! disjoint tasks over accounts.
 
 use roomia_platform::fs::FileLock as _;
 use std::{

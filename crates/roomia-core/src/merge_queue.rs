@@ -1,25 +1,16 @@
 //! The per-workspace merge queue (issue 72, job J4).
 //!
-//! A writing job that ran in its own worktree ends with a sealed job head. [`process`] appends it
-//! to a FIFO under `$STATE/roomia/workspaces/<workspace key>.queue/`, waits until it is the head
-//! entry, tests the candidate merge commit in the integration checkout, and fast-forwards the room
-//! branch only when the tests passed and the branch has not moved since the candidate was built.
-//! With `[merge] batch` on, up to four jobs, the head entry and those behind it that can join it,
-//! are tested once and landed as one merge commit ([`run_batch`], #350). A batch that fails is
-//! reduced until the job that broke it is tested by itself.
+//! A writing job in its own worktree ends with a sealed job head. [`process`] appends it to a FIFO under
+//! `$STATE/roomia/workspaces/<workspace key>.queue/`, waits until head, tests the candidate merge commit in the
+//! integration checkout, and fast-forwards the room branch only when tests passed and the branch has not moved since
+//! the candidate was built. With `[merge] batch`, up to four jobs (head and joinable followers) are tested once and
+//! landed as one merge commit ([`run_batch`], #350); a failed batch is reduced until the breaking job tests alone.
 //!
-//! Queue layout:
-//! - `seq`: the last sequence number handed out, changed only under `queue.lock`.
-//! - `queue.lock`: held briefly to append or remove an entry.
-//! - `turn.lock`: held by the one process that works on the head entry (its own, or a dead
-//!   holder's during recovery). It records the turn holder's PID. Waiting processes poll it,
-//!   so the wait can be cancelled. The Git command that moves the branch holds it too, so it stays
-//!   locked until Git exits when the holder is killed meanwhile.
-//! - `<seq>-<room key>-<id>.json`: one [`Entry`] per job, ordered by the zero-padded sequence.
-//!   Its state is rewritten atomically before each step, so a later process can tell how far a
-//!   dead holder got.
-//! - `batch.json`: the one batch of entries the turn holder lands together, while there is one
-//!   (see [`batch`]).
+//! Layout: `seq` (last number, under `queue.lock`); `queue.lock` (brief append/remove); `turn.lock` (held by the one
+//! process on the head entry or recovering a dead holder; records its PID, polled so waits cancel; the Git branch move
+//! holds it too, staying locked until Git exits if the holder is killed); `<seq>-<room key>-<id>.json` (one
+//! [`Entry`] per job by zero-padded sequence, state rewritten atomically before each step); `batch.json` (the batch
+//! the holder lands together, while one exists, see [`batch`]).
 
 use roomia_platform::fs::FileLock as _;
 use std::{

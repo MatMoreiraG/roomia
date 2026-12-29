@@ -1,21 +1,15 @@
-//! Call approval requests (#94). A leader's call that needs the user's yes, such as one that
-//! takes an account past its quota ask level, files a request under `call-approvals/` in the
-//! room and waits up to [`WAIT`] for the answer. The app lists the pending requests of every room
-//! and writes the user's answer into the same file; `roomia approvals` does the same from the
-//! user's own terminal (#348) and refuses a called job or a leader session ([`ensure_user`]).
-//! A leader's MCP connection can also ask inline. A standing policy decides before filing.
-//! An unanswered request expires and refuses the call. The quota cap stays a hard stop.
-//!
-//! One JSON file per request. Its state moves once, from pending to approved, denied or expired,
-//! under the folder lock, so an answer and the expiry cannot both win. A pending request past its
-//! deadline reads as expired even when nobody wrote that, so a request left by a call that crashed
-//! is harmless: no one waits on it, the app no longer shows it and a late answer does not land.
-//!
-//! `kind` says what is asked: a call past the quota ask level, a call that asks for a role above
-//! the agent's highest one (#98), a call that asks for a timeout above the role's default time
-//! limit (#218), or a follow-up turn past a conversation's round-trip limit (#249). All use the
-//! same files, dialog and wait. A kind this build does not know reads as [`Kind::Other`], so it is
-//! still shown and answered.
+//! Call approval requests (#94). A leader's call needing the user's yes, such as one past its account's quota ask
+//! level, files a request under `call-approvals/` in the room and waits up to [`WAIT`] for the answer. The app lists
+//! pending requests of every room and writes the answer into the same file; `roomia approvals` does the same from
+//! the user's terminal (#348) and refuses a called job or leader session ([`ensure_user`]). A leader's MCP connection
+//! can also ask inline. A standing policy decides before filing. An unanswered request expires and refuses the call;
+//! the quota cap stays a hard stop.
+//! One JSON file per request. State moves once, pending to approved, denied or expired, under the folder lock, so
+//! answer and expiry cannot both win. A pending request past its deadline reads as expired even unwritten, so one
+//! left by a crashed call is harmless: no one waits, the app hides it and a late answer does not land.
+//! `kind` says what is asked: quota ask level, a role above the agent's highest (#98), a timeout above the role's
+//! default time limit (#218), or a follow-up turn past a conversation's round-trip limit (#249). All share files,
+//! dialog and wait. An unknown kind reads as [`Kind::Other`], so it is still shown and answered.
 
 use roomia_platform::fs::FileLock as _;
 use std::{

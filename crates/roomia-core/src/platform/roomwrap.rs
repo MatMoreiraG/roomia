@@ -1,12 +1,9 @@
 //! The role and test sandboxes on Windows and macOS: roomwrap, which takes bubblewrap's options.
-//!
-//! roomwrap runs the command in a sandbox that starts with access to none of the user's files,
-//! apart from the system's own folders: a fresh app container on Windows, a Seatbelt profile on
-//! macOS. Where bubblewrap mounts `/` read-only and hides secrets with empty mounts, this binds the
-//! user's home read-only (or read-write where the Linux root is read-write) and hides the same
-//! secrets inside it. Programs outside the home and the system's own folders (`C:\Windows` and
-//! `Program Files` on Windows; `/usr`, `/opt`, `/Applications` and the like on macOS) are not
-//! visible.
+//! roomwrap runs the command in a sandbox starting with access to none of the user's files apart from system folders:
+//! a fresh app container on Windows, a Seatbelt profile on macOS. Where bubblewrap mounts `/` read-only and hides
+//! secrets with empty mounts, this binds the user's home read-only (or read-write where the Linux root is read-write)
+//! and hides the same secrets inside it. Programs outside home and system folders (`C:\Windows`, `Program Files` on
+//! Windows; `/usr`, `/opt`, `/Applications` and the like on macOS) are not visible.
 
 use std::{
     collections::BTreeSet,

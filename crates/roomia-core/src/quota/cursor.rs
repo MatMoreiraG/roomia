@@ -1,14 +1,11 @@
 //! Cursor quota: `agent usage` prints three plain-text lines and makes no model call:
-//!
 //! ```text
 //! Plan: Free
 //! Usage: 0%
 //! Next reset: December 13, 20:47
 //! ```
-//!
-//! The reset has no year or time zone, so it is read as local time and the next such moment.
-//! Reading is cache-only; [`refresh_cursor`] runs the CLI at most every [`READ_INTERVAL`] and
-//! [`refresh_cursor_forced`] always.
+//! The reset has no year or time zone, so it is read as local time and the next such moment. Reading is cache-only;
+//! [`refresh_cursor`] runs the CLI at most every [`READ_INTERVAL`] ([`refresh_cursor_forced`] always).
 
 use std::{path::Path, time::Duration};
 

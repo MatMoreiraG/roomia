@@ -1,16 +1,11 @@
-//! Deterministic repository inventory: files, modules, `syn`-parsed Rust items and import edges,
-//! large-file outlines, settings, screens, programs and room agents.
-//!
-//! No model is involved. [`collect`] walks the workspace (`git ls-files -z` when the root is a
-//! git repository, else a directory walk), builds each crate's module tree from `lib.rs` /
-//! `main.rs` through `mod` and `#[path]`, expands `use` and `pub use` trees into file edges, and
-//! extracts settings, screens and programs.
-//!
-//! Other languages use their language spec (`crate::languages`): extensions give the file its
-//! `lang`, `doc_comments` the file doc, regexes the imports and outline, `entry_points` the
-//! package roots in [`Inventory::packages`] and `ignore_dirs` extra folders to skip. A file
-//! with no spec is listed with its line count and, for code, the generic imports found and
-//! resolved.
+//! Deterministic repository inventory: files, modules, `syn`-parsed Rust items and import edges, large-file outlines,
+//! settings, screens, programs and room agents. No model is involved.
+//! [`collect`] walks the workspace (`git ls-files -z` for a git root, else a directory walk), builds each crate's
+//! module tree from `lib.rs` / `main.rs` through `mod` and `#[path]`, expands `use` and `pub use` trees into file
+//! edges, and extracts settings, screens and programs. Other languages use their spec (`crate::languages`):
+//! extensions give `lang`, `doc_comments` the file doc, regexes the imports and outline, `entry_points` package roots
+//! in [`Inventory::packages`] and `ignore_dirs` extra folders to skip. A file with no spec is listed with its line
+//! count and, for code, generic imports found and resolved.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},

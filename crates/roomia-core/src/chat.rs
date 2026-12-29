@@ -1,14 +1,9 @@
 //! Turns a job's saved stream log into an ordered list of chat items.
-//!
-//! The parser works one complete line at a time and keeps its own state in
-//! [`ChatParseState`], so a caller can feed the bytes that were appended to the
-//! log later. Only recognized fields are read. Reasoning text is never kept:
-//! a thinking block becomes a bare marker. Lines that are not JSON, or that
-//! carry nothing recognized, are skipped.
-//!
-//! Items that describe the same event share an `event_id`. A caller replaces
-//! the earlier item with the later one, which is how a pending command becomes
-//! a finished one and how a repeated final answer is not shown twice.
+//! The parser works one complete line at a time and keeps state in [`ChatParseState`], so a caller can feed bytes
+//! appended later. Only recognized fields are read. Reasoning text is never kept (a thinking block becomes a bare
+//! marker). Non-JSON lines or those carrying nothing recognized are skipped.
+//! Items describing the same event share an `event_id`; a caller replaces the earlier item with the later one, so a
+//! pending command becomes finished and a repeated final answer is not shown twice.
 
 use std::collections::HashMap;
 

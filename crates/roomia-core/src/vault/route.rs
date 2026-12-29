@@ -1,16 +1,11 @@
 //! Routed facts and candidates (vault plan §2.6).
 //!
-//! Each `Learned:` line of a job report written `name: fact` (or `[[name]] fact`) is resolved
-//! through the linker's term table:
-//!
-//! - a **known name** gets the fact in its *From sessions* region as
-//!   `- DATE [[Job ID (DATE)]]: fact` and joins the refresh queue (`vault-queue.json`);
-//! - `name: wrong: …` marks the note `outdated` with that reason, as `roomia note mark` does,
-//!   and queues it just below the person's own marks;
-//! - an **unknown name that looks like a term** (≤40 characters, no sentence punctuation) goes to
-//!   `vault-candidates.json`; a second session naming it makes a concept stub with both facts,
-//!   so one stray phrase makes no junk stub;
-//! - anything else stays in the session note only.
+//! Each `Learned:` line written `name: fact` (or `[[name]] fact`) resolves through the linker's term table: a **known
+//! name** gets the fact in its *From sessions* region as `- DATE [[Job ID (DATE)]]: fact` and joins `vault-queue.json`;
+//! `name: wrong: ...` marks the note `outdated` with that reason, as `roomia note mark` does, queueing just below the
+//! person's own marks; an **unknown name that looks like a term** (≤40 characters, no sentence punctuation) goes to
+//! `vault-candidates.json`, and a second session naming it makes a concept stub with both facts, so one stray phrase
+//! makes no junk stub; anything else stays in the session note only.
 //!
 //! Routing runs inside ingest, under the vault lock, and commits as the job's account.
 

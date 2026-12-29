@@ -1,17 +1,13 @@
 //! Devin CLI (`devin`): headless calls and `LEAD_SESSIONS` for `roomia lead devin`.
 //!
-//! A call runs `devin -p PROMPT --respect-workspace-trust false --permission-mode MODE
-//! --process-model in-process --export FILE` in the call's workdir and reads the reply from
-//! stdout. Every call uses `dangerous`, so `check_sandbox` refuses to run outside the enforced
-//! sandbox (the read-only mounts stop a read-only call writing). Repeated confirmation refusals
-//! on stderr fail the call fast.
-//! `--process-model in-process` keeps the agent loop
-//! inside roomia's role sandbox instead of the shared background daemon. The reply's session id
-//! and token totals come from the `--export` file the CLI writes next to its own state. Devin
-//! quota comes from `quota::read_devin` (its `/usage` screen, read on a pseudo-terminal); a
-//! "quota exhausted"/"usage limit" refusal, on a failed call or on the CLI's own `Error:` line
-//! even when a reply parsed, is a [`QuotaRefused`] so routing can skip the agent. The login
-//! stays in the user's Devin account: roomia only runs the CLI, never reads its credentials.
+//! A call runs `devin -p PROMPT --respect-workspace-trust false --permission-mode MODE --process-model in-process
+//! --export FILE` in the call's workdir and reads the reply from stdout. Every call uses `dangerous`, so `check_sandbox`
+//! refuses outside the enforced sandbox (read-only mounts stop a read-only call writing); repeated confirmation
+//! refusals on stderr fail fast. `--process-model in-process` keeps the agent loop inside roomia's role sandbox, not
+//! the shared background daemon. Session id and token totals come from the `--export` file the CLI writes next to its
+//! state. Quota comes from `quota::read_devin` (`/usage` on a pseudo-terminal); a "quota exhausted"/"usage limit"
+//! refusal, on a failed call or the CLI's `Error:` line even when a reply parsed, is [`QuotaRefused`] so routing skips
+//! the agent. Login stays in the user's Devin account: roomia only runs the CLI, never reads credentials.
 
 use std::{
     fs,

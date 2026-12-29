@@ -729,17 +729,14 @@ fn try_slot(gate: &Gate, arrived: u64) -> io::Result<Result<Reservation, String>
     Ok(Ok(Reservation { path }))
 }
 
-/// Waits until a command that costs `cost` may start under the room's ledger, and reserves its
-/// memory. The caller picks the cost: [`default_cost`] of [`command_language`], or what the room
-/// learned (`admission_costs::cost_for`).
+/// Waits until a command that costs `cost` may start under the room's ledger, and reserves its memory. The caller
+/// picks the cost: [`default_cost`] of [`command_language`], or what the room learned (`admission_costs::cost_for`).
 ///
-/// Gates that yield are admitted in the order of `arrived` ([`arrival_now`], taken once per run
-/// so its later commands keep the run's place): a younger one starts first only when it and
-/// every older waiter fit together.
-///
-/// Each refusal is passed to `waiting` (the job phase); the wait between asks doubles from
-/// `backoff.0` up to `backoff.1`. `cancelled` is checked while waiting. A host without a
-/// snapshot, or a ledger that cannot be used, admits at once.
+/// Gates that yield are admitted in the order of `arrived` ([`arrival_now`], taken once per run so its later
+/// commands keep the run's place): a younger one starts first only when it and every older waiter fit together.
+/// Each refusal is passed to `waiting` (the job phase); the wait between asks doubles from `backoff.0` up to
+/// `backoff.1`. `cancelled` is checked while waiting. A host without a snapshot, or a ledger that cannot be used,
+/// admits at once.
 pub fn acquire(
     gate: &Gate,
     cost: &Cost,

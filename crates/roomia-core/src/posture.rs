@@ -1,12 +1,10 @@
-//! The leader's posture: what the room's setup says about how the leader should work right now,
-//! and the short briefing that tells it. The setup is every installed account, whether it is free,
-//! its windows (5 h, weekly, monthly) with usage, thresholds and reset, and above all the leader's own
-//! account. Every rule lives in [`assess`]; `posture` in `~/.config/roomia/settings.json`
-//! and `room.toml` tune the thresholds, force a mode or replace an advice text. The room wins
-//! per field.
+//! The leader's posture: what the room's setup says about how the leader should work now, and the short briefing
+//! that tells it. The setup is every installed account, whether it is free, its windows (5 h, weekly, monthly)
+//! with usage, thresholds and reset, and above all the leader's own account. Rules live in [`assess`]; `posture`
+//! in `~/.config/roomia/settings.json` and `room.toml` tune thresholds, force a mode or replace an advice text
+//! (the room wins per field).
 //!
-//! The per-action cost estimate (`action_cost`) takes the same [`Setup`]. [`assess`] and
-//! [`briefing`] are pure, so they can run at any time.
+//! The per-action cost estimate (`action_cost`) takes the same [`Setup`]. [`assess`] and [`briefing`] are pure.
 
 use std::{
     fmt::Write,

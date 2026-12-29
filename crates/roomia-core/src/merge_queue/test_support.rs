@@ -218,19 +218,15 @@ pub(super) fn wait_while_alive(
 /// message instead of holding the whole test binary until the gate kills it.
 pub(super) const CHILD_LIMIT: Duration = Duration::from_secs(240);
 
-/// The first thing a forked merge child does, using only plain system calls (the other
-/// test threads' locks may be held for good in the child).
-///
-/// - `alarm` ends a child that hangs, for example on a lock another thread held at the fork,
-///   or in `wait_turn`, which has no limit of its own.
-/// - `PR_SET_PDEATHSIG` ends it when the test thread that forked it ends, however the test
-///   ends, so a failed test leaves no orphan behind. Linux tracks the forking thread.
-/// - Descriptors above stderr are closed. A fork copies every descriptor, including the write
-///   end of stdout/stderr pipes another test thread has just created for `git`, `bwrap` or a
-///   test command (`spawn_watched` and `Command::output` read them until end of file) and
-///   file/directory locks (`flock`) held by concurrent tests. The child never execs, so it
-///   would hold those descriptors open until it exits. `Fixture` and `PendingMerge` hold no
-///   open descriptors, and the child has opened none yet.
+/// The first thing a forked merge child does, using only plain system calls (other test threads' locks may be held for
+/// good in the child).
+/// - `alarm` ends a child hung on a lock another thread held at the fork, or in `wait_turn`, which has no limit.
+/// - `PR_SET_PDEATHSIG` ends it when the forking thread ends, however the test ends, so a failed test leaves no orphan.
+///   Linux tracks the forking thread.
+/// - Descriptors above stderr are closed: a fork copies every descriptor, including write ends of stdout/stderr pipes
+///   another thread just created for `git`, `bwrap` or a test command (`spawn_watched`, `Command::output` read until
+///   EOF) and `flock` locks held by concurrent tests. The child never execs, so would hold them until exit. `Fixture`
+///   and `PendingMerge` hold no open descriptors, and the child opened none yet.
 #[cfg(unix)]
 pub(super) fn bound_forked_child() {
     // SAFETY: `alarm`, `prctl` and `close` are plain async-signal-safe system calls.

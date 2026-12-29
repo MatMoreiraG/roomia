@@ -1,6 +1,6 @@
-//! Devin quota. `devin -p -- "/usage"` does not work (`/usage` exists only in the interactive
-//! screen), so the reader starts `devin` on a pseudo-terminal, types `/usage`, reads until the
-//! Daily and Weekly lines are on screen and kills the process group:
+//! Devin quota. `devin -p -- "/usage"` does not work (`/usage` exists only in interactive screen), so the reader
+//! starts `devin` on a pseudo-terminal, types `/usage`, reads until the Daily and Weekly lines are on screen and
+//! kills the process group:
 //!
 //! ```text
 //! Usage
@@ -8,19 +8,15 @@
 //! Weekly  [bar]  7% used · resets in 3h 48m
 //! ```
 //!
-//! `/usage` costs nothing but starting devin takes seconds, so [`refresh_devin`] runs it at most
-//! every [`READ_INTERVAL`]; [`refresh_devin_forced`] always. Reading is cache-only.
+//! `/usage` costs nothing but starting devin takes seconds: [`refresh_devin`] runs it at most every [`READ_INTERVAL`]
+//! ([`refresh_devin_forced`] always); reading is cache-only.
 //!
-//! Devin loads project configuration from the folder it starts in (for example MCP server
-//! commands in `.devin/mcp_config.json`), so it never starts in a workspace: it starts in
-//! `devin-quota-cwd` in roomia's cache folder, private to the user and empty at each start.
-//! If the screen mentions trust, nothing is typed and the read fails: roomia never answers a
-//! folder trust question.
+//! Devin loads project config from its start folder (for example `.devin/mcp_config.json`), so it never starts in a
+//! workspace: it starts in `devin-quota-cwd` in roomia's cache folder, private and empty at each start. If the screen
+//! mentions trust, nothing is typed and the read fails: roomia never answers a folder trust question.
 //!
-//! The pty comes from `roomia_platform::pty` (`nix` `openpty` on Linux; Windows reports it
-//! unsupported, as it would need ConPTY): a
-//! `portable-pty` dependency would be new weight in core for one `openpty`, and `script -qc`
-//! cannot set the terminal size a full-screen UI draws for.
+//! The pty comes from `roomia_platform::pty` (`nix` `openpty` on Linux; Windows reports unsupported, needing ConPTY):
+//! `portable-pty` would add weight in core for one `openpty`, and `script -qc` cannot set the terminal size.
 
 use std::{
     fs::File,

@@ -1,18 +1,13 @@
 //! The room's event log and the leader's cursor on it.
 //!
-//! `events.jsonl` in the room state dir is append-only: one JSON line per event, each with a
-//! `seq` one above the last. A job adds one event when it ends unread (finished, blocked,
-//! failed, stopped at a limit with the leader's ask in `text`, a finished or expired handoff)
-//! or when the leader cancels it, one when a background job's agent stops with a provisional
-//! result, and the briefing adds
-//! events for up to its three newest spend-without-job rises. An event's `key` (a job's id and finish time,
-//! or a spend rise) is never logged twice, so a retried merge that ends again adds a new event.
-//!
-//! Every append also delivers the new events into the leader's mailbox (`leader_mail`).
-//!
-//! `leader-inbox.json` keeps the last `seq` delivered to the leader. It moves only forward, and
-//! only after a reply that carried the events was written (MCP `inbox`), so a restart of the
-//! MCP server between a finish and the leader's read loses nothing.
+//! `events.jsonl` in the room state dir is append-only: one JSON line per event, each with a `seq` one above the
+//! last. A job adds one event when it ends unread (finished, blocked, failed, stopped at a limit with the leader's
+//! ask in `text`, a finished or expired handoff) or when the leader cancels it, one when a background job's agent
+//! stops with a provisional result, and the briefing adds events for up to its three newest spend-without-job rises.
+//! An event's `key` (a job's id and finish time, or a spend rise) is never logged twice, so a retried merge that
+//! ends again adds a new event. Every append also delivers new events into the leader's mailbox (`leader_mail`).
+//! `leader-inbox.json` keeps the last `seq` delivered to the leader; it moves only forward, and only after a reply
+//! carrying the events was written (MCP `inbox`), so an MCP server restart between finish and read loses nothing.
 
 use roomia_platform::fs::FileLock as _;
 use std::{

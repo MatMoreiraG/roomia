@@ -753,15 +753,11 @@ fn account_options(
 }
 
 /// The options that leave the user's own CLAUDE.md out of a call in the account's own folder.
-///
-/// It belongs to the `user` source, and so do the account's settings, which may hold its sign-in
-/// and permissions, so they are passed again as a path. roomia does not read them.
-///
-/// Claude Code also finds `~/.claude/CLAUDE.md` while it walks up from a checkout below the home
-/// folder, when `~/.claude` is the config folder, and then dropping the `user` source does not
-/// leave it out. Only `claudeMdExcludes` does. The CLI keeps the last `--settings` it gets, so in
-/// that case the account's settings stay in the `user` source and `--settings` holds the
-/// exclusion.
+/// It belongs to the `user` source, and so do the account's settings, which may hold sign-in and permissions, so they
+/// are passed again as a path; roomia does not read them.
+/// Claude Code also finds `~/.claude/CLAUDE.md` while walking up from a checkout below home when `~/.claude` is the
+/// config folder, and dropping the `user` source does not leave it out; only `claudeMdExcludes` does. The CLI keeps
+/// the last `--settings` it gets, so then the account's settings stay in the `user` source and `--settings` holds it.
 fn claude_source_options(home: &Path, settings_dir: &Path) -> Result<Vec<String>> {
     let user = home.join(".claude");
     let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());

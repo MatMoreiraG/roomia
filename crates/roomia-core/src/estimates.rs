@@ -1,18 +1,15 @@
 //! Learns how far jobs overrun their estimate, per agent and role, without spending tokens.
 //!
-//! A job is overdue (orange) once it runs past its margin: a base duration times a factor learned
-//! from earlier estimating mistakes. `estimates.json` in the room keeps the last [`WINDOW`]
-//! ratios per case. The base ([`History::limit`], chosen by `roomia estimates backtest`):
-//! - with a leader estimate: the estimate times the agent's leader factor, the median of
-//!   actual / estimate over its last [`WINDOW`] clean jobs with an estimate (the leader guesses
-//!   about 3.5x the real time, so it is usually below 1), kept within
-//!   [`LEADER_FACTOR_FLOOR`]..=[`LEADER_FACTOR_CEIL`]; the bare estimate below [`MIN_JOBS`] jobs;
-//! - without one: the hierarchical blend ([`blend`], k = [`BLEND_K`]) of the room's, the agent's
-//!   and the agent+model+effort medians; the agent's median in the role while the room has fewer
-//!   than [`MIN_JOBS`] clean jobs.
+//! A job is overdue (orange) past its margin: a base duration times a factor learned from earlier mistakes.
+//! `estimates.json` in the room keeps the last [`WINDOW`] ratios per case. The base ([`History::limit`]): with a leader
+//! estimate, the estimate times the agent's leader factor, the median of actual / estimate over its last [`WINDOW`]
+//! clean jobs with an estimate (the leader guesses about 3.5x real time, usually below 1), kept within
+//! [`LEADER_FACTOR_FLOOR`]..=[`LEADER_FACTOR_CEIL`], bare estimate below [`MIN_JOBS`]; without one, the hierarchical
+//! blend ([`blend`], k = [`BLEND_K`]) of room, agent and agent+model+effort medians, the agent's median in role while
+//! the room has fewer than [`MIN_JOBS`] clean jobs.
 //!
-//! Only clean jobs teach anything ([`clean_seconds`]): finished successfully, with a real
-//! duration, not cancelled at merge and not SIGKILLed at the gate.
+//! Only clean jobs teach anything ([`clean_seconds`]): finished successfully, real duration, not cancelled at merge and
+//! not SIGKILLed at the gate.
 
 use std::{collections::BTreeMap, fs, path::Path};
 

@@ -1,13 +1,10 @@
-//! The user-wide agent pin (#178): a room reserves one agent account for itself, so no other
-//! room calls it. The pin is written on the agent's `routing.toml` entry in the owner room and,
-//! because `routing.toml` is per room, recorded in this user-wide registry every room reads. The
-//! registry is `pins.json` beside the room registry the chair caps read, and is rewritten under a
-//! lock like the chair lock in `registry::lock_chairs`.
-//!
-//! A pin holds until the person removes it, whether or not the owner room is open. A pin whose
-//! owner room is no longer in the room registry does not hold, and the status line says so. The
-//! agent is never hidden: another room sees `reserved for room X` (and where to change it), and a
-//! call to it is refused with the same words. The owner room sees a mark that the agent is pinned.
+//! The user-wide agent pin (#178): a room reserves one agent account for itself, so no other room calls it. The pin is
+//! written on the agent's `routing.toml` entry in the owner room and, because `routing.toml` is per room, recorded in
+//! this user-wide registry every room reads: `pins.json` beside the room registry the chair caps read, rewritten under
+//! a lock like `registry::lock_chairs`.
+//! A pin holds until the person removes it, whether or not the owner room is open. A pin whose owner room is no longer
+//! registered does not hold, and the status line says so. The agent is never hidden: another room sees
+//! `reserved for room X` (and where to change it) and a call is refused with the same words; the owner sees a pin mark.
 
 use roomia_platform::fs::FileLock as _;
 use std::{

@@ -297,16 +297,15 @@ pub(super) const PROVISIONAL_NOTE: &str = "PROVISIONAL: the agent stopped, but t
     the room branch, and it does not count as reviewed or done. It can still change. A separate \
     notice follows when the job lands or stops.";
 
-// C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
-// - `Status::StoppedAtLimit` (`stopped_at_limit`): the job record has `stop` (`Stop`) and, when
-//   it ran in a job checkout, `work` (`workspace::SavedWork`). Job views and results add
-//   `stop`, `work`, the leader's ask in `message`, and `from_saved`, `chain`, `depth`; the
-//   result of a stopped job is an error whose text is that ask.
-// - `events::Kind::StoppedAtLimit`: `line` is `{id}: stopped at limit (saved: {branch})` or
-//   `(nothing saved)`, and `Event::text` holds the ask.
-// - `adapter::Config::from_saved`: the call's checkout starts from that job's saved commit;
-//   `Jobs::saved_start` refuses, before any spend, with "job {id} has no saved work".
-// - `Jobs::resolve_job_id` and `workspace::recovery_for`: the Git steps for `--recover`.
+// C13, stop at a limit and hand back. Core API the CLI half builds on; keep it stable:
+// - `Status::StoppedAtLimit` (`stopped_at_limit`): job record has `stop` (`Stop`) and, in a job checkout, `work`
+//   (`workspace::SavedWork`). Views/results add `stop`, `work`, leader's ask in `message`, `from_saved`, `chain`,
+//   `depth`; a stopped job's result is an error whose text is that ask.
+// - `events::Kind::StoppedAtLimit`: `line` is `{id}: stopped at limit (saved: {branch})` or `(nothing saved)`;
+//   `Event::text` holds the ask.
+// - `adapter::Config::from_saved`: the checkout starts from that job's saved commit; `Jobs::saved_start` refuses,
+//   before any spend, with "job {id} has no saved work". `Jobs::resolve_job_id` and `workspace::recovery_for` do the
+//   Git steps for `--recover`.
 
 /// Which limit stopped a running job (C13).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]

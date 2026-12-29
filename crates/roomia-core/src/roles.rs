@@ -1,34 +1,25 @@
 //! Called-agent roles (#98). Three roles, fixed in code, lowest first:
 //!
-//! - `intern` reads the workspace and writes its own report under `deliverables/`; no edits
-//!   elsewhere, no shell.
-//! - `junior` also edits files in its own disposable copy; no shell, so it
-//!   runs no tests (the merge queue does).
+//! - `intern` reads the workspace and writes its own report under `deliverables/`; no edits elsewhere, no shell.
+//! - `junior` also edits files in its own disposable copy; no shell, so it runs no tests (the merge queue does).
 //! - `senior` is a junior with a shell: it builds and tests inside its copy.
 //!
-//! No called role commits, pushes or lands: roomia commits the job's diff, the merge queue tests
-//! and lands it, and the leader reviews a job that left what it declared (`[merge] review`). The
-//! leader is not one of these roles and keeps the user's own CLI permissions.
+//! No called role commits, pushes or lands: roomia commits the job's diff, the merge queue tests and lands it, and
+//! the leader reviews a job that left what it declared (`[merge] review`). The leader keeps the user's CLI permissions.
 //!
-//! Each agent has one setting, its highest role (`role` in routing.toml, the ceiling). A call may
-//! ask for a role above it: the leader's call waits while the user approves or denies it in the
-//! app or with `roomia approvals` in their own terminal ([`crate::call_approval`]), and nothing
-//! else answers. A denial refuses the
-//! call, as does no answer, unless a standing `approvals.accounts` policy decides; roomia never
-//! picks another role or agent in its place. In a folder that is not trusted,
-//! routing.toml cannot raise an agent's ceiling above its built-in one, but the user can still
-//! approve one call above it.
+//! Each agent has one setting, its highest role (`role` in routing.toml, the ceiling). A call may ask above it: the
+//! leader's call waits while the user approves or denies in the app or `roomia approvals` in their own terminal
+//! ([`crate::call_approval`]). A denial refuses the call, as does no answer, unless a standing `approvals.accounts`
+//! policy decides; roomia never picks another role or agent. In an untrusted folder routing.toml cannot raise the
+//! ceiling above the built-in one, but the user can still approve one call above it.
 //!
-//! `[roles] senior` in room.toml switches the senior role on or off for every agent. It is on
-//! by default where roomia has a real sandbox tested end to end in CI (bubblewrap on Linux) and
-//! off elsewhere; on Windows, roomwrap runs it once room.toml turns it on. Only the user changes
-//! it (the leader never can, see `profile::leader`). Off, a call that asks for senior is refused
-//! outright, with no approval asked.
+//! `[roles] senior` switches senior on or off per room. It is on by default where roomia has a real sandbox tested end
+//! to end in CI (bubblewrap on Linux) and off elsewhere; on Windows roomwrap runs it once turned on. Only the user
+//! changes it (never the leader, see `profile::leader`); off, a senior call is refused outright with no approval.
 //!
-//! Issue #98 called the roles `viewer`, `contributor` and `operator`. Those spellings still
-//! read as `intern`, `junior` and `senior`, including in setting keys. The old `default_role`,
-//! `max_role` and `roles` routing keys still give the ceiling. Old `[roles.NAME]` budgets and
-//! permissions remain obsolete. Before #98, juniors had a shell and seniors could commit.
+//! Old #98 spellings `viewer`, `contributor` and `operator` still read as these roles, including setting keys; old
+//! `default_role`, `max_role` and `roles` routing keys still give the ceiling; old `[roles.NAME]` budgets and
+//! permissions are obsolete.
 
 use std::{borrow::Cow, collections::BTreeSet, fmt, fs, io, str::FromStr, time::Duration};
 

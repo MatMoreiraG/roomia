@@ -1,14 +1,10 @@
 //! One participant's mailbox: a folder of numbered messages.
 //!
-//! The folder holds `inbox/` (unread messages, one `<number>.json` each, the number zero padded
-//! to 12 digits so names sort), `log/` (read messages, pruned by age), `counter` (the highest
-//! number ever assigned, which only grows and survives reading and pruning) and `mark` (the
-//! number of the last message read). Mail is pending when the counter is above the mark.
-//!
-//! Writers and readers share the folder's file lock. A writer renames a complete message into
-//! `inbox/` before publishing its number in the counter. A reader moves its messages to the log
-//! and records the highest number it took before releasing the lock.
-//!
+//! The folder holds `inbox/` (unread, one `<number>.json` each, zero padded to 12 digits so names sort), `log/` (read,
+//! pruned by age), `counter` (highest number ever assigned, grows and survives reading/pruning) and `mark` (last
+//! message read). Mail is pending when the counter is above the mark.
+//! Writers and readers share the file lock. A writer renames a complete message into `inbox/` before publishing its
+//! number in the counter. A reader moves its messages to the log and records the highest number taken before unlocking.
 //! The counter can also be watched without taking the folder lock.
 
 use roomia_platform::fs::FileLock as _;

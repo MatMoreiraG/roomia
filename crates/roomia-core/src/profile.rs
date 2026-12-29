@@ -1,44 +1,29 @@
 //! Room profiles (#67): a named set of room settings that a new room is made from.
 //!
-//! A profile is one TOML file, `profiles/NAME.toml` under the user's roomia config directory
-//! ([`crate::quota::config_root`], so `$XDG_CONFIG_HOME/roomia` or `~/.config/roomia`), plus the
-//! built-in [`STANDARD`] profile shipped in `profiles/standard.toml`. It holds every room setting:
+//! A profile is one TOML file, `profiles/NAME.toml` under the roomia config directory
+//! ([`crate::quota::config_root`]), plus the built-in [`STANDARD`] in `profiles/standard.toml`.
+//! It holds every room setting: `description` (one line for `roomia profile list`); `agents` (each
+//! must be installed or the room refuses to start; built-in agents left out are written to
+//! routing.toml as disabled; without the list every built-in agent is in and routing skips missing
+//! ones); the room.toml tables ([`ROOM_TABLES`]) with their keys, including `[workspace] path`,
+//! `[tests]`, `[check]`, `[posture] leader`, `[limits.AGENT]` and `[vault]`; `[routing.AGENT]` keys
+//! (a registered account needs no `adapter`; its adapter and directory come from the user's account
+//! list at `roomia init`); and `leader_may_change`, naming settings that must have a value. Quota,
+//! folder trust, sandbox, commit or push permission, `[tests]`, the workspace path and
+//! `[posture] leader` are never offered to the leader though a profile may set them.
 //!
-//! - `description`: one line for `roomia profile list`.
-//! - `agents = ["claude", "codex"]`: the agents in the room. Each must be installed, or the room
-//!   refuses to start; built-in agents left out are written to routing.toml as disabled. Without
-//!   the list every built-in agent is in and routing skips the missing ones, as before profiles.
-//! - the room.toml tables ([`ROOM_TABLES`]) with the room.toml keys, including `[workspace] path`,
-//!   `[tests]`, `[check]`, `[posture] leader`, `[limits.AGENT]` and `[vault]`.
-//! - `[routing.AGENT]`: the routing.toml keys of an agent. A registered account (`claude2`) needs
-//!   no `adapter`; its adapter and directory come from the user's account list at `roomia init`.
-//! - `leader_may_change = ["room.chairs"]`: the 'leader may change' checkbox of each setting
-//!   ([`leader`]). Each named setting must have a value in the profile. Quota, folder trust and
-//!   the sandbox, commit or push permission, `[tests]`, the workspace path and `[posture] leader`
-//!   are never offered to the leader even though a profile may set them.
+//! The room keeps its own `profile` link and `[languages]` approvals and proposals. Profiles refuse
+//! an account's `config_dir` and legacy `routing.AGENT.limits` (use `[limits.AGENT]`).
 //!
-//! The room keeps its own `profile` link and `[languages]` approvals and proposals. Profiles
-//! also refuse an account's `config_dir` (derived from `roomia account`) and legacy
-//! `routing.AGENT.limits` (use `[limits.AGENT]`).
+//! `roomia init [NAME]` renders the profile into room.toml and routing.toml ([`Profile::render`])
+//! and records `[profile] name = "NAME"` (top-level `profile = "NAME"` also accepted). The room
+//! files stay what every reader uses; the profile file is never rewritten. [`check`] runs every
+//! reader and loads the room's profile, and the CLI adds [`Profile::missing_agents`].
 //!
-//! `roomia init [NAME]` renders the profile into the new room's room.toml and routing.toml
-//! ([`Profile::render`]) and records the profile in room.toml as `[profile] name = "NAME"`
-//! (top-level `profile = "NAME"` is also accepted). The room files stay the place every reader
-//! looks, so nothing else changes; the profile file is never rewritten. Before a room comes up,
-//! [`check`] runs every room configuration reader and loads the room's profile, and the CLI adds
-//! [`Profile::missing_agents`].
-//!
-//! Part 2:
-//! - [`setup`]: the install questionnaire's files: `profiles/NAME.toml` and
-//!   `profile.default` in `settings.json`, which [`default_name`] reads.
-//! - [`leader`]: a leader change to a marked setting, written to the room file and logged (what,
-//!   when, why, by whom) in the room's `profile-changes.jsonl`; a fixed setting is refused.
-//! - [`custom`]: compares the room files with [`Profile::render`]. Differences in fixed settings
-//!   make the room 'profile X (custom)'; they are kept in the room's `profile-custom.toml`, which
-//!   links to the profile, and `reset` goes back. The app's Room tab writes one setting at a time
-//!   through it (`set_one`, `reset_one`, `link`, `apply`), and [`save_as`] keeps a room's settings
-//!   as a new profile.
-//! - [`fields`]: the Room tab's field list and values compared against the room's profile.
+//! Part 2: [`setup`] (install questionnaire and `profile.default`), [`leader`] (leader changes to
+//! marked settings, logged to `profile-changes.jsonl`; fixed settings refused), [`custom`] (fixed
+//! differences in `profile-custom.toml`, reset, one-setting edits, `save_as`), [`fields`] (Room tab
+//! field list).
 
 pub mod custom;
 pub mod fields;
