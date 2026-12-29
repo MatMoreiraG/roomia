@@ -29,6 +29,15 @@ pub enum HandAction {
     Withdraw,
 }
 
+/// A guest asks to keep the floor after speaking; the leader answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishAction {
+    Request,
+    Allow,
+    Decline,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
@@ -43,6 +52,10 @@ pub enum EventKind {
         seat: u8,
         action: HandAction,
         reason: String,
+    },
+    Finish {
+        seat: u8,
+        action: FinishAction,
     },
     CheckRequest {
         speaker: Speaker,
