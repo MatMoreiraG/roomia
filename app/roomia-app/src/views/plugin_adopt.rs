@@ -6,7 +6,7 @@ use gpui::{Context, Div, FocusHandle, FontWeight, KeyDownEvent, Stateful, div, p
 
 use super::{
     plugins::PluginsWindow,
-    widgets::{button, hsla, toggle},
+    widgets::{button, hsla, modal_backdrop, toggle},
 };
 use crate::{
     state::plugins::{AdoptionPermission, AdoptionReview},
@@ -151,15 +151,8 @@ pub(super) fn dialog(
                 .map(|error| div().text_color(hsla(c.bad)).child(error.clone())),
         )
         .child(footer);
-    div()
-        .id("plugin-adopt-dialog")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
+    modal_backdrop(theme, "plugin-adopt-dialog")
         .p(px(s.pad))
-        .bg(hsla(c.shadow))
         .occlude()
         .track_focus(focus)
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

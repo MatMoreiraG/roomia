@@ -439,10 +439,7 @@ impl Jobs {
         job.phase = None;
         job.plan = None;
         job.seen_at = Some(Utc::now());
-        job.end_conversation();
-        if let Some(chair) = job.chair.take() {
-            job.vacated_chairs.insert(chair, job.started);
-        }
+        job.vacate_chair();
         job.yielded_chair = None;
         job.work = Some(work);
         self.save(&job)?;

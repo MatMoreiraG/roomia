@@ -33,8 +33,8 @@ pub enum IconStyle {
 }
 
 // Read by the Appearance settings tab, which is not built yet.
-#[allow(dead_code)]
 impl IconStyle {
+    #[cfg(test)]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "cli" => Some(Self::Cli),

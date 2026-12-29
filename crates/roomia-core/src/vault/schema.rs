@@ -334,21 +334,6 @@ impl Kind {
         }
     }
 
-    /// Whether `roomia note new` may file this kind. Files, modules, agents, sessions, days
-    /// and maps are named and written by code from what it finds.
-    pub fn filed_by_hand(self) -> bool {
-        matches!(
-            self,
-            Self::Command
-                | Self::Setting
-                | Self::Screen
-                | Self::Program
-                | Self::Concept
-                | Self::Decision
-                | Self::Problem
-        )
-    }
-
     /// Whether the note's name is a sentence taken from its summary (decisions, problems)
     /// rather than the name of a thing, which must be given.
     pub fn titled_by_summary(self) -> bool {

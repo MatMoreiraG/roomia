@@ -3,12 +3,7 @@ use super::*;
 /// Walks `workspace` and produces a deterministic [`Inventory`].
 pub fn collect(workspace: &Path, options: &Options) -> Result<Inventory> {
     let outline_min_lines = options.outline_min_lines.unwrap_or(OUTLINE_MIN_LINES);
-    let langs = options.languages.clone().unwrap_or_else(|| {
-        Arc::new(match options.room.as_deref() {
-            Some(room) => LanguageSet::load(Some(room)),
-            None => LanguageSet::built_in(),
-        })
-    });
+    let langs = options.language_set();
     let extra_ignores = compile_ignore_patterns(&options.ignore);
     let raw_files = list_workspace_files(workspace, &langs)?;
     let tracked: Vec<String> = raw_files

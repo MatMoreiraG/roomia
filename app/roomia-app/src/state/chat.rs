@@ -2,7 +2,6 @@
 //! expanded rows, grouping for display, the one-line activity of a chair tile and the balloon
 //! messages. Plain data with no GPUI types.
 // The balloon messages and `scrolled_up` are used by the chair tiles, which land in a later job.
-#![allow(dead_code)]
 
 use std::{
     collections::HashSet,
@@ -259,6 +258,7 @@ impl ChatState {
     }
 
     /// The user scrolled up: stop following.
+    #[cfg(test)]
     pub fn scrolled_up(&mut self) {
         self.follow_tail = false;
     }
@@ -279,6 +279,7 @@ impl ChatState {
         self.expanded.contains(id)
     }
 
+    #[cfg(test)]
     pub fn toggle_hide_content(&mut self) {
         self.hide_content = !self.hide_content;
     }

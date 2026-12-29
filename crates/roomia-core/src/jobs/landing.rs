@@ -356,10 +356,7 @@ impl Jobs {
         let ended = *job.finished.get_or_insert_with(Utc::now);
         job.stages.record_ended(ended);
         job.seen_at = None;
-        job.end_conversation();
-        if let Some(chair) = job.chair.take() {
-            job.vacated_chairs.insert(chair, job.started);
-        }
+        job.vacate_chair();
         Ok(())
     }
 
@@ -1160,10 +1157,7 @@ impl Jobs {
         let ended = *job.finished.get_or_insert_with(Utc::now);
         job.stages.record_ended(ended);
         job.seen_at = None;
-        job.end_conversation();
-        if let Some(chair) = job.chair.take() {
-            job.vacated_chairs.insert(chair, job.started);
-        }
+        job.vacate_chair();
         self.save(&job)?;
         self.note_completion_facts(&job, None);
         self.note_vault_completion(&mut job);

@@ -6,7 +6,7 @@
 
 use std::{
     collections::BTreeSet,
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -216,11 +216,7 @@ impl GraphFilter {
     /// The file the filter is read from and written to:
     /// `$XDG_CONFIG_HOME/roomia/graph-filters.toml` (default `~/.config/roomia`).
     pub fn default_path() -> Option<PathBuf> {
-        let config = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-        Some(config.join("roomia").join("graph-filters.toml"))
+        crate::theme::config_file("graph-filters.toml")
     }
 
     /// Reads a filter file. A bad or missing value keeps its default; `temp_revealed` is

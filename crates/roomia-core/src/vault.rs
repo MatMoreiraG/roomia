@@ -346,16 +346,22 @@ impl Vault {
         Ok(vault)
     }
 
-    /// Stages everything in the vault and commits it authored as `author`. Does nothing when
-    /// there is nothing to commit.
-    fn commit(&self, author: &str, message: &str) -> Result<()> {
+    /// Stages everything in the vault; whether there is something to commit.
+    fn stage_all(&self) -> Result<bool> {
         self.git(&["add", "--all", "--", "."])?;
         let staged = self
             .vault_git()
             .args(["diff", "--cached", "--quiet"])
             .status()
             .context("could not run git in the vault")?;
-        if staged.success() && self.head().is_some() {
+        Ok(!staged.success())
+    }
+
+    /// Stages everything in the vault and commits it authored as `author`. Does nothing when
+    /// there is nothing to commit.
+    fn commit(&self, author: &str, message: &str) -> Result<()> {
+        let staged = self.stage_all()?;
+        if !staged && self.head().is_some() {
             return Ok(());
         }
         run(self
@@ -469,11 +475,7 @@ impl Vault {
         }
         let folder = self.root.join(kind.folder());
         fs::create_dir_all(&folder)?;
-        ensure!(
-            fs::symlink_metadata(&folder)?.is_dir(),
-            "invalid vault folder {}",
-            folder.display()
-        );
+        ensure_folder(&folder)?;
         let bytes = filed.render();
         let name = match title {
             Some(title) => write_titled(&folder, &title, bytes.as_bytes())?,
@@ -1440,6 +1442,16 @@ pub(crate) fn output(command: &mut Command) -> Option<Vec<u8>> {
 }
 
 /// Runs a command, failing with its error output.
+/// Refuses a vault folder that is not a real directory.
+fn ensure_folder(folder: &Path) -> Result<()> {
+    ensure!(
+        fs::symlink_metadata(folder)?.is_dir(),
+        "invalid vault folder {}",
+        folder.display()
+    );
+    Ok(())
+}
+
 fn run(command: &mut Command) -> Result<()> {
     let out = command
         .stdout(Stdio::null())

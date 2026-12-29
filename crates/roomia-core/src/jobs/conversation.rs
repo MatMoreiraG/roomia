@@ -111,6 +111,16 @@ impl Jobs {
         })
     }
 
+    /// The refreshed job `selector` names. The caller holds the jobs lock.
+    fn read_selected(&self, selector: &str) -> Result<Job> {
+        let id = self
+            .resolve_id(selector)
+            .or_else(|_| self.resolve(selector))?;
+        let mut job = self.read(&id)?;
+        self.refresh(&mut job)?;
+        Ok(job)
+    }
+
     /// The conversation a follow-up turn on `selector` would hold back at its round-trip limit
     /// (#249), or `None` when the turn may run. Any other refusal is an error here, before an
     /// approval is asked for the turn.
@@ -119,11 +129,7 @@ impl Jobs {
         selector: &str,
     ) -> Result<Option<LimitedConversation>> {
         let _lock = self.lock()?;
-        let id = self
-            .resolve_id(selector)
-            .or_else(|_| self.resolve(selector))?;
-        let mut job = self.read(&id)?;
-        self.refresh(&mut job)?;
+        let job = self.read_selected(selector)?;
         let conversation = Self::check_open_conversation(&job)?;
         if conversation.round_trips < conversation.limit {
             return Ok(None);
@@ -140,11 +146,7 @@ impl Jobs {
     /// the new limit.
     pub fn raise_conversation_limit(&self, selector: &str, by: u32) -> Result<u32> {
         let _lock = self.lock()?;
-        let id = self
-            .resolve_id(selector)
-            .or_else(|_| self.resolve(selector))?;
-        let mut job = self.read(&id)?;
-        self.refresh(&mut job)?;
+        let mut job = self.read_selected(selector)?;
         let conversation = Self::check_open_conversation(&job)?;
         ensure!(
             conversation.round_trips >= conversation.limit,
@@ -164,11 +166,7 @@ impl Jobs {
     /// conversation state, or the refusal. For `dry_run` callers.
     pub fn conversation_turn_check(&self, selector: &str) -> Result<Value> {
         let _lock = self.lock()?;
-        let id = self
-            .resolve_id(selector)
-            .or_else(|_| self.resolve(selector))?;
-        let mut job = self.read(&id)?;
-        self.refresh(&mut job)?;
+        let job = self.read_selected(selector)?;
         let conversation = Self::check_conversation_turn(&job)?;
         Ok(json!({
             "id": job.id,
@@ -191,11 +189,7 @@ impl Jobs {
     ) -> Result<Value> {
         let (id, log) = {
             let _lock = self.lock()?;
-            let id = self
-                .resolve_id(selector)
-                .or_else(|_| self.resolve(selector))?;
-            let mut job = self.read(&id)?;
-            self.refresh(&mut job)?;
+            let mut job = self.read_selected(selector)?;
             let conversation = match Self::check_conversation_turn(&job) {
                 Ok(conversation) => conversation,
                 Err(error) if Self::stops_at_limit(&job) => {

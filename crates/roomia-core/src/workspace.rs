@@ -191,7 +191,6 @@ pub(crate) enum Candidate {
 
 impl Candidate {
     /// The commit the room branch would point at after landing, if it moves.
-    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
     pub(crate) fn commit(&self) -> Option<&str> {
         match self {
             Self::FastForward(sha) | Self::Merge(sha) => Some(sha),
@@ -208,7 +207,6 @@ pub(crate) struct Landed {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // The merge queue (issue 72) reads the fields; not wired yet.
 pub(crate) enum LandError {
     /// The room branch is not where the candidate was built; it holds this commit now.
     HeadMoved(String),

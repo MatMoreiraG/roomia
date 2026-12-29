@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, Entity, Focusable, FontWeight, KeyDownEvent, MouseButton, ParentElement,
-    SharedString, Styled, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, Focusable, KeyDownEvent, MouseButton, ParentElement, SharedString,
+    Styled, Subscription, Task, Window, div, prelude::*, px,
 };
 use roomia_core::instances::{Agent, LoginCheck, LoginState};
 use roomia_term::{
@@ -19,7 +19,7 @@ use roomia_term::{
 use super::{
     RoomiaApp,
     terminal::{exit_text, terminal_config},
-    widgets::{button, hsla},
+    widgets::{button, hsla, modal_backdrop, modal_card, modal_title},
 };
 use crate::state::{
     login::{self, Flow, LoginLaunch, Phase, Provider, Scope, Target, WorkerLogin},
@@ -495,27 +495,10 @@ impl RoomiaApp {
             Some(waiting) => self.login_waiting(waiting, cx),
             None => self.login_list(screen, cx),
         };
-        let card = div()
-            .w(px(s.sidebar_width * 2.6))
+        let card = modal_card(theme, s.sidebar_width * 2.6)
             .max_w_full()
             .max_h_full()
             .overflow_hidden()
-            .p(px(s.pad + s.small))
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(body)
             .when_some(screen.error.clone(), |el, error| {
@@ -527,15 +510,8 @@ impl RoomiaApp {
                 )
             });
         Some(
-            div()
-                .id("login-screen")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
+            modal_backdrop(theme, "login-screen")
                 .p(px(s.pad))
-                .bg(hsla(c.shadow))
                 .track_focus(&screen.focus)
                 .on_key_down(
                     cx.listener(|this, event: &KeyDownEvent, _, cx| this.login_key(event, cx)),
@@ -548,12 +524,7 @@ impl RoomiaApp {
     }
 
     fn login_title(&self, text: impl Into<SharedString>) -> gpui::Div {
-        let theme = &self.theme;
-        div()
-            .text_size(px(theme.sizes.text_title))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(hsla(theme.colors.text))
-            .child(text.into())
+        modal_title(&self.theme, text.into())
     }
 
     fn login_list(&self, screen: &LoginScreen, cx: &mut Context<Self>) -> AnyElement {

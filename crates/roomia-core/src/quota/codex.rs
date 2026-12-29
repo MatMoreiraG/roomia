@@ -117,10 +117,6 @@ pub(crate) fn codex_sessions(home: &Path) -> PathBuf {
         .join("sessions")
 }
 
-pub fn read_codex(home: &Path, now: DateTime<Utc>) -> Quota {
-    read_codex_account(home, None, now)
-}
-
 const ROLLOUT_TAIL_BYTES: u64 = 64 * 1024;
 
 fn last_rollout_rates(path: &Path) -> Option<(Value, Option<DateTime<Utc>>)> {

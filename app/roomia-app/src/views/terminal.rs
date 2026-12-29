@@ -29,7 +29,7 @@ use roomia_term::{
 
 use super::{
     RoomiaApp, Tab,
-    widgets::{button, hsla, menu_card, tint_dot},
+    widgets::{button, hsla, menu_card, modal_backdrop, modal_card, modal_title, tint_dot},
 };
 use crate::{
     state::{
@@ -1499,31 +1499,8 @@ impl RoomiaApp {
         } else {
             words::closing_many(count)
         };
-        let card = div()
-            .w(px(s.sidebar_width * 1.8))
-            .p(px(s.pad + s.small))
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
-            .child(
-                div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(title),
-            )
+        let card = modal_card(theme, s.sidebar_width * 1.8)
+            .child(modal_title(theme, title))
             .child(words::closing_prompt())
             .children(rooms.into_iter().map(|(room, account)| {
                 div()
@@ -1556,14 +1533,7 @@ impl RoomiaApp {
                 )
             });
         Some(
-            div()
-                .id("closing")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(hsla(c.shadow))
+            modal_backdrop(theme, "closing")
                 // Keep clicks and scrolls from reaching the window under the dialog.
                 .occlude()
                 .child(card)

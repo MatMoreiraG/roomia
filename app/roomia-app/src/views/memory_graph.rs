@@ -1,8 +1,9 @@
 //! The Memory tab's graph view: the element, its pointer handlers and the sidebar preview.
 
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -16,9 +17,7 @@ use gpui::{
 
 use super::{
     RoomiaApp, globe,
-    graph_scene::{
-        POINT_EDGES, POINT_LIMIT, frame_timing, paint_scene, present_timing, set_label_limit,
-    },
+    graph_scene::{POINT_LIMIT, frame_timing, paint_scene, present_timing, set_label_limit},
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
@@ -31,6 +30,7 @@ use crate::state::{
     graph_sim::Vec2,
     memory::{Drag, GraphState, MemoryView, Snapshot, Viewport},
 };
+use crate::theme::{Color, Theme};
 
 /// Space kept free around the card's map, in pixels.
 const CARD_MARGIN: f32 = 5.0;
@@ -130,7 +130,6 @@ thread_local! {
 /// What the sidebar card draws before it falls back to clusters.
 pub(super) const CARD_LIMITS: CardLimits = CardLimits {
     point_limit: POINT_LIMIT,
-    point_edges: POINT_EDGES,
 };
 
 impl RoomiaApp {
@@ -363,13 +362,7 @@ impl RoomiaApp {
                             .id(ElementId::Name(
                                 format!("memory-graph-sessions-{}", age.as_str()).into(),
                             ))
-                            .px(px(s.small))
-                            .py(px(2.0))
-                            .rounded(px(theme.radii.button))
-                            .cursor_pointer()
-                            .bg(hsla(bg))
-                            .text_color(hsla(fg))
-                            .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                            .map(|el| chip(el, &theme, active, (bg, fg)))
                             .child(age.as_str())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.memory.set_session_age(age);
@@ -383,13 +376,7 @@ impl RoomiaApp {
                 let (bg, fg) = chip_style(active);
                 div()
                     .id("memory-graph-bulletin")
-                    .px(px(s.small))
-                    .py(px(2.0))
-                    .rounded(px(theme.radii.button))
-                    .cursor_pointer()
-                    .bg(hsla(bg))
-                    .text_color(hsla(fg))
-                    .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .map(|el| chip(el, &theme, active, (bg, fg)))
                     .child(words::bulletin())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.memory.toggle_bulletin();
@@ -402,13 +389,7 @@ impl RoomiaApp {
                 let (bg, fg) = chip_style(active);
                 div()
                     .id("memory-graph-inactive")
-                    .px(px(s.small))
-                    .py(px(2.0))
-                    .rounded(px(theme.radii.button))
-                    .cursor_pointer()
-                    .bg(hsla(bg))
-                    .text_color(hsla(fg))
-                    .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .map(|el| chip(el, &theme, active, (bg, fg)))
                     .child(words::hide_inactive())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.memory.toggle_inactive_status();
@@ -429,13 +410,7 @@ impl RoomiaApp {
                         .child(
                             div()
                                 .id("memory-graph-writer-all")
-                                .px(px(s.small))
-                                .py(px(2.0))
-                                .rounded(px(theme.radii.button))
-                                .cursor_pointer()
-                                .bg(hsla(all_bg))
-                                .text_color(hsla(all_fg))
-                                .when(!all_active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                                .map(|el| chip(el, &theme, all_active, (all_bg, all_fg)))
                                 .child(words::writer_all())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.memory.clear_writers();
@@ -450,13 +425,7 @@ impl RoomiaApp {
                                 .id(ElementId::Name(
                                     format!("memory-graph-writer-{writer}").into(),
                                 ))
-                                .px(px(s.small))
-                                .py(px(2.0))
-                                .rounded(px(theme.radii.button))
-                                .cursor_pointer()
-                                .bg(hsla(bg))
-                                .text_color(hsla(fg))
-                                .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                                .map(|el| chip(el, &theme, active, (bg, fg)))
                                 .child(writer)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.memory.toggle_writer(&name);
@@ -907,6 +876,7 @@ pub(crate) struct CardNote {
 }
 
 /// A note's dot, in map (world) units.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CardDot {
     note: usize,
@@ -914,6 +884,7 @@ struct CardDot {
 }
 
 /// The card's picture before it is fitted: coasts per folder, the dots and their extent.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 struct CardLayout {
     coasts: Vec<(String, Vec<Vec<Vec2>>)>,
@@ -966,6 +937,23 @@ fn card_map_input(seed: u64, notes: &[CardNote]) -> MapInput {
     map_input(seed, &notes)
 }
 
+/// The look of a toolbar chip in the graph's filter bar.
+fn chip<E>(element: E, theme: &Theme, active: bool, (bg, fg): (Color, Color)) -> E
+where
+    E: Styled + StatefulInteractiveElement + FluentBuilder,
+{
+    element
+        .px(px(theme.sizes.small))
+        .py(px(2.0))
+        .rounded(px(theme.radii.button))
+        .cursor_pointer()
+        .bg(hsla(bg))
+        .text_color(hsla(fg))
+        .when(!active, |el| {
+            el.hover(|style| style.bg(hsla(theme.colors.hover)))
+        })
+}
+
 /// FNV-1a over a note's key.
 fn key_hash(key: &str) -> u64 {
     key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -976,7 +964,7 @@ fn key_hash(key: &str) -> u64 {
 /// Coasts and dots for the notes on the map. Pure: the same map and notes give the same
 /// picture. A note whose folder has no land is left out. Within a folder the most important
 /// notes land near the region's core, the least near its coast.
-#[allow(dead_code)] // The card paints a globe now; the tests still check the placement.
+#[cfg(test)]
 fn card_layout(map: &BiomeMap, notes: &[CardNote]) -> CardLayout {
     let mut by_region: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
     for (index, note) in notes.iter().enumerate() {
@@ -1024,7 +1012,7 @@ fn card_layout(map: &BiomeMap, notes: &[CardNote]) -> CardLayout {
 }
 
 /// Uniform scale and offset that centre a box of map units in a card, keeping a margin.
-#[allow(dead_code)] // Only the tests place the card's dots now.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Fit {
     scale: f32,
@@ -1032,7 +1020,7 @@ struct Fit {
     offset: Vec2,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl Fit {
     fn new(bounds: (Vec2, Vec2), card: Vec2, margin: f32) -> Self {
         let (lo, hi) = bounds;

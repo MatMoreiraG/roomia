@@ -19,7 +19,6 @@
 //! memory LRU, under `(key, content hash)`.
 
 // No caller until the Project view (P9c) lands.
-#![allow(dead_code)]
 
 use std::{
     collections::HashMap,
@@ -39,8 +38,6 @@ pub const MAGIC: &[u8; 4] = b"RBLM";
 /// The on-disk format version. Bump it when the header or body changes; the store is wiped.
 /// 2: `previous` moved from the commit to each hunk, and file names became paths.
 pub const FORMAT_VERSION: u32 = 2;
-/// The folder under the roomia cache root.
-pub const DIR_NAME: &str = "blame";
 /// Marker file at the store root holding the format version.
 const VERSION_FILE: &str = "VERSION";
 /// magic + version + payload length + payload checksum.
@@ -66,11 +63,6 @@ impl BlameKey {
         bytes.extend_from_slice(&self.options_version.to_le_bytes());
         format!("{:016x}", hash64(&bytes))
     }
-}
-
-/// `$XDG_CACHE_HOME/roomia/blame`, else `$HOME/.cache/roomia/blame`.
-pub fn default_root() -> Option<PathBuf> {
-    super::vault_index::cache_root().map(|root| root.join("roomia").join(DIR_NAME))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -335,10 +327,6 @@ impl MemoryLru {
 
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     fn get(&mut self, key: &MemKey) -> Option<Arc<BlameMap>> {

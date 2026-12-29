@@ -218,13 +218,11 @@ impl Worktree {
         self.path.with_file_name(RECORD)
     }
 
-    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
 
     /// The commit the job started from, with the work of its [`Worktree::parents`].
-    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
     pub(crate) fn base(&self) -> &str {
         &self.base
     }
@@ -251,7 +249,6 @@ impl Worktree {
     /// Every path must still be the one derived from the room and the job id, the object
     /// alternates must still point at the project's objects only, and the project must still
     /// pin the starting commit.
-    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
     pub(crate) fn load(room: &Room, id: &str) -> Result<Self> {
         let layout = Layout::new(room, id)?;
         let mut worktree = Self::load_at(&layout, id)?;

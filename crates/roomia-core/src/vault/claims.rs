@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use super::{
     CODE_WRITER, NoteActor, Vault, atomic_write,
     coverage::scan_secrets,
-    hex,
+    ensure_folder, hex,
     index::{self, CachedVerdict},
     inventory::{self, OutlineEntry},
     slug,
@@ -477,11 +477,7 @@ impl Vault {
         }
         let folder = self.root.join(CLAIMS_FOLDER);
         fs::create_dir_all(&folder)?;
-        ensure!(
-            fs::symlink_metadata(&folder)?.is_dir(),
-            "invalid vault folder {}",
-            folder.display()
-        );
+        ensure_folder(&folder)?;
         let name = write_numbered_as(&folder, &slug(&claim.text), "toml", bytes.as_bytes())?;
         let path = format!("{CLAIMS_FOLDER}/{name}");
         if let Err(error) = self.commit_paths(actor.writer(), "File a claim", &[&path]) {

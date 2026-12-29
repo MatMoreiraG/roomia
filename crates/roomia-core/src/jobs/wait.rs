@@ -154,44 +154,6 @@ impl Jobs {
         Ok(json!({"finished": finished, "pending": pending}))
     }
 
-    /// Follow stable IDs until an unread finish is ready, none are pending, or time runs out.
-    /// Each entry carries whether the leader already saw that job's result.
-    pub fn wait_any(
-        &self,
-        selectors: &[String],
-        timeout: Duration,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Vec<(String, Status, bool)>> {
-        let wait = self.begin_wait(selectors.iter().map(String::as_str))?;
-        self.wait_for_any(&wait, timeout, cancelled)
-    }
-
-    /// Wait with a registration the caller can keep through delivery of the results.
-    pub fn wait_for_any(
-        &self,
-        wait: &JobWait,
-        timeout: Duration,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Vec<(String, Status, bool)>> {
-        Ok(self
-            .wait_jobs(
-                wait,
-                Some(timeout),
-                Duration::from_millis(250),
-                cancelled,
-                |jobs| {
-                    jobs.iter().all(|job| job.status.result_ready())
-                        || jobs.iter().any(|job| {
-                            job.status == Status::Review
-                                || (job.status.result_ready() && job.seen_at.is_none())
-                        })
-                },
-            )?
-            .into_iter()
-            .map(|job| (job.id, job.status, job.seen_at.is_some()))
-            .collect())
-    }
-
     fn wait_jobs(
         &self,
         wait: &JobWait,
@@ -228,18 +190,6 @@ impl Jobs {
         self.read_result(id, None, false, true)
     }
 
-    /// Recheck delivery under the jobs lock in case a concurrent request read the result.
-    /// Does not mark the job seen: the caller confirms with `mark_selected_seen` once the reply
-    /// is written.
-    pub fn wait_result(&self, id: &str) -> Result<Option<Value>> {
-        let _lock = self.lock()?;
-        let mut job = self.read(id)?;
-        if job.seen_at.is_some() {
-            return Ok(None);
-        }
-        self.read_job_result(&mut job, None, false, false).map(Some)
-    }
-
     /// Mark the job a selector names as seen, after the reply that carried its result was
     /// written to the leader.
     pub fn mark_selected_seen(&self, selector: &str) -> Result<()> {
@@ -256,11 +206,7 @@ impl Jobs {
         Ok(())
     }
 
-    /// Mark finished jobs read once a reply has delivered them to the leader.
-    pub fn mark_seen(&self, ids: &[String]) -> Result<()> {
-        self.mark_seen_for(ids, std::env::var_os("ROOMIA_ROLE").is_none())
-    }
-
+    #[cfg(test)]
     pub(super) fn mark_seen_for(&self, ids: &[String], leader: bool) -> Result<()> {
         if !leader {
             return Ok(());

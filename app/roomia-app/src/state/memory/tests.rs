@@ -484,7 +484,4 @@ pub(super) fn stub_vault(dir: &Path, n: usize) -> (Vec<MemoryNote>, Snapshot) {
     (full, stubbed)
 }
 
-pub(super) const CARD: CardLimits = CardLimits {
-    point_limit: 4_000,
-    point_edges: 12_000,
-};
+pub(super) const CARD: CardLimits = CardLimits { point_limit: 4_000 };

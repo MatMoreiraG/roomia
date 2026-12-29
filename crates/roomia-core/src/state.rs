@@ -113,10 +113,7 @@ pub(crate) fn edit_json<T: serde::Serialize + serde::de::DeserializeOwned + Defa
     path: &Path,
     edit: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_or_dot(path);
     fs::create_dir_all(parent)?;
     let lock = roomia_platform::fs::open_dir_lock(parent)?;
     lock.lock_file()?;
@@ -125,6 +122,22 @@ pub(crate) fn edit_json<T: serde::Serialize + serde::de::DeserializeOwned + Defa
     let result = edit(&mut value)?;
     crate::room::atomic_write(path, &serde_json::to_vec_pretty(&value)?)?;
     Ok(result)
+}
+
+/// The entries of a JSON lines file; a missing file and unreadable lines give none.
+pub(crate) fn read_json_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// The folder holding `path`; `.` for a bare file name.
+pub(crate) fn parent_or_dot(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {

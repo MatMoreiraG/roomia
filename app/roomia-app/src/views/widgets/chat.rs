@@ -84,9 +84,6 @@ pub enum ChatEvent {
     ScrollToBottom,
     /// Read the log content before the first item.
     LoadEarlier,
-    /// Open the diff of a file change (the path). Not drawn yet; reserved.
-    #[allow(dead_code)]
-    OpenDiff(String),
     Back,
     StopJob,
     ToggleHideContent,

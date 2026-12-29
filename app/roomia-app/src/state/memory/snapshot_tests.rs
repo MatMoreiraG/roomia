@@ -156,10 +156,7 @@ fn set_snapshot_sync_graph_cost() {
         let toggle = ms(start);
         let preview = tab.graph.preview_job().expect("a card layout is wanted");
         let start = Instant::now();
-        let layout = preview.run(CardLimits {
-            point_limit: 4_000,
-            point_edges: 12_000,
-        });
+        let layout = preview.run(CardLimits { point_limit: 4_000 });
         let card = ms(start);
         assert!(tab.graph.apply_preview(layout));
         rows.push(vec![

@@ -14,7 +14,6 @@
 
 // Nothing outside the tests calls the inventory until `roomia vault inventory` (T12) and
 // `scaffold.rs` (T16) wire it in.
-#![allow(dead_code)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -84,6 +83,18 @@ pub struct Options {
     /// Language specs to use. `None` loads them: built-in, user and room specs when `room` is
     /// set, built-in only otherwise.
     pub languages: Option<Arc<LanguageSet>>,
+}
+
+impl Options {
+    /// [`Options::languages`], loaded as described there when `None`.
+    pub(super) fn language_set(&self) -> Arc<LanguageSet> {
+        self.languages.clone().unwrap_or_else(|| {
+            Arc::new(match self.room.as_deref() {
+                Some(room) => LanguageSet::load(Some(room)),
+                None => LanguageSet::built_in(),
+            })
+        })
+    }
 }
 
 /// Complete deterministic inventory of a workspace.

@@ -11,7 +11,6 @@
 //! - [`scan_secrets`] finds likely secrets and reports only their kind and line.
 
 // Ingest redaction and the CLI `coverage` command use this module; `fact_check` waits for lint.
-#![allow(dead_code)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -555,6 +554,7 @@ impl<'a> Known<'a> {
     }
 }
 
+#[cfg(test)]
 /// Checks the prose of a note against `inventory`. Front matter, generated regions and fenced
 /// code are skipped. See [`fact_check_with`] for a fallback probe.
 pub fn fact_check(text: &str, inventory: &Inventory) -> Vec<FactIssue> {

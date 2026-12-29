@@ -594,10 +594,7 @@ fn report_migration_error(legacy: &Path, error: &anyhow::Error) {
 /// Creates the folder holding `path` and locks it, so the changed-on-disk check and the write
 /// of a settings file happen as one step for every roomia writer. Released when dropped.
 pub(crate) fn lock_parent(path: &Path) -> Result<fs::File, SaveError> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = crate::state::parent_or_dot(path);
     let io = |error: io::Error| SaveError::Io(format!("locking {}: {error}", parent.display()));
     fs::create_dir_all(parent).map_err(io)?;
     let lock = roomia_platform::fs::open_dir_lock(parent).map_err(io)?;

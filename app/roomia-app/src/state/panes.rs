@@ -226,7 +226,7 @@ impl Layout {
 
     /// Moves the pane at `from` to `to`, keeping the ratios paired with their panes. The focus
     /// stays on the same room, so it follows the pane when the focused one moves.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn move_pane(&mut self, from: usize, to: usize) {
         if self.panes.len() < 2 || from >= self.panes.len() {
             return;
