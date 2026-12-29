@@ -1,4 +1,5 @@
 use super::*;
+use crate::thread::{Thread, ThreadId};
 
 pub struct SessionJob {
     pub id: String,
@@ -167,13 +168,45 @@ impl Jobs {
         })
     }
 
-    /// Every job of the selected job's exact session up to and including it, oldest first:
-    /// same agent, account (resolved as [`session_owner`] does), configuration directory and
-    /// a non-empty session id. Read-only: takes no lock and touches no unread state.
+    /// Every job of the selected job's exact session up to and including it, oldest first
+    /// ([`Jobs::session_jobs`]).
     pub(crate) fn session_history(
         &self,
         room: &Room,
         selector: &str,
+    ) -> Result<Vec<crate::view::HistoryEntry>> {
+        self.session_jobs(room, selector, false)
+    }
+
+    /// The whole exact session of the selected job, later jobs included, with the saved
+    /// threads named by its jobs. A thread is found only by the id of a job of the session,
+    /// never by matching turns or text. Read-only, like [`Jobs::session_jobs`].
+    pub(crate) fn session_thread(
+        &self,
+        room: &Room,
+        selector: &str,
+    ) -> Result<crate::view::SessionThread> {
+        let jobs = self.session_jobs(room, selector, true)?;
+        let mut threads = Vec::new();
+        for job in &jobs {
+            // A job id that is no valid thread id cannot have a thread.
+            let Ok(id) = ThreadId::new(job.job_id.as_str()) else {
+                continue;
+            };
+            threads.extend(Thread::load(room.path(), &id)?);
+        }
+        Ok(crate::view::SessionThread { jobs, threads })
+    }
+
+    /// The jobs of the selected job's exact session, oldest first: same agent, account
+    /// (resolved as [`session_owner`] does), configuration directory and a non-empty session
+    /// id. Jobs after the selected one are kept only with `later`. A job with no session
+    /// returns only itself. Read-only: takes no lock and touches no unread state.
+    fn session_jobs(
+        &self,
+        room: &Room,
+        selector: &str,
+        later: bool,
     ) -> Result<Vec<crate::view::HistoryEntry>> {
         let costs = room.costs().unwrap_or_default();
         let mut accounts: HashMap<&str, &str> = HashMap::new();
@@ -207,7 +240,7 @@ impl Jobs {
                 .map(owned)
                 .filter(|job| {
                     key(job).as_ref() == Some(&wanted)
-                        && (job.started, &job.id) <= (selected.started, &selected.id)
+                        && (later || (job.started, &job.id) <= (selected.started, &selected.id))
                 })
                 .collect(),
             None => vec![selected],
@@ -888,6 +921,53 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread::{Author, DeliveryState, NewTurn, OperationId};
+
+    #[test]
+    fn session_thread_includes_later_jobs_and_only_their_threads() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        history_job(&jobs, "h0001", Some("work"), Some("s1"), 1)?;
+        history_job(&jobs, "h0002", Some("other"), Some("s1"), 2)?;
+        history_job(&jobs, "h0003", Some("work"), Some("s1"), 3)?;
+        history_job(&jobs, "h0004", Some("work"), None, 4)?;
+        for id in ["h0001", "h0002", "h0004"] {
+            Thread::append(
+                room.path(),
+                &ThreadId::new(id)?,
+                NewTurn {
+                    operation: OperationId::new("first")?,
+                    author: Author::Person,
+                    text: id.into(),
+                    state: DeliveryState::Queued,
+                    job: None,
+                },
+                Utc::now(),
+            )?;
+        }
+        let resolve = |selector: &str| -> Result<(Vec<String>, Vec<String>)> {
+            let found = crate::view::session_thread(&room, selector)?;
+            Ok((
+                found.jobs.into_iter().map(|job| job.job_id).collect(),
+                found
+                    .threads
+                    .into_iter()
+                    .map(|thread| thread.id.to_string())
+                    .collect(),
+            ))
+        };
+        let owned = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        for selector in ["h0001", "h0003"] {
+            assert_eq!(
+                resolve(selector)?,
+                (owned(&["h0001", "h0003"]), owned(&["h0001"]))
+            );
+        }
+        assert_eq!(resolve("h0004")?, (owned(&["h0004"]), owned(&["h0004"])));
+        Ok(())
+    }
 
     #[test]
     fn session_history_groups_only_the_exact_session() -> Result<()> {
