@@ -202,7 +202,11 @@ fn a_documentation_change_skips_tests_only_when_the_room_says_so() -> Result<()>
     for (included, merge, skipped) in [
         (false, "skip_docs_tests = true", true),
         // Markdown that the code includes is tested all the same.
-        (true, "retry_failed_test = false\nskip_docs_tests = true", false),
+        (
+            true,
+            "retry_failed_test = false\nskip_docs_tests = true",
+            false,
+        ),
         (false, "retry_failed_test = false", false),
     ] {
         let fx = Fixture::new()?;

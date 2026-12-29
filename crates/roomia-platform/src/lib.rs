@@ -1964,7 +1964,8 @@ mod tests {
             Some("/home/u/.local/state/roomia"),
             Some("/home/u/.cache/roomia"),
         ];
-        let cases: [(&[(&str, &str)], [Option<&str>; 4]); 3] = [
+        type Case<'a> = (&'a [(&'a str, &'a str)], [Option<&'a str>; 4]);
+        let cases: [Case; 3] = [
             (&[("HOME", "/home/u")], under_home),
             // An empty config home and relative state and cache homes are ignored.
             (

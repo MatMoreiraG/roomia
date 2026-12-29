@@ -97,7 +97,8 @@ fn warm_cache() -> (GraphState, SceneCache, Arc<crate::theme::Theme>, Budget) {
 #[test]
 fn a_camera_change_reuses_the_base_and_builds_a_scene_equal_to_a_direct_one() {
     let (mut graph, mut cache, theme, high) = warm_cache();
-    let changes: [(&str, fn(&mut GraphState)); 7] = [
+    type Change = (&'static str, fn(&mut GraphState));
+    let changes: [Change; 7] = [
         ("a zoom", |graph| {
             graph.camera.zoom_at([600.0, 400.0], 1.5);
             settle_camera(graph);

@@ -1441,7 +1441,6 @@ pub(crate) fn output(command: &mut Command) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-/// Runs a command, failing with its error output.
 /// Refuses a vault folder that is not a real directory.
 fn ensure_folder(folder: &Path) -> Result<()> {
     ensure!(
@@ -1452,6 +1451,7 @@ fn ensure_folder(folder: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Runs a command, failing with its error output.
 fn run(command: &mut Command) -> Result<()> {
     let out = command
         .stdout(Stdio::null())

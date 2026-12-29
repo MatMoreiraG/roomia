@@ -1609,7 +1609,7 @@ mod tests {
         let empty: &[u8] = b"Gemini Models\tWeekly Limit Remaining\t89%\t2026-12-20T03:04:08Z\n\
 Claude and GPT models\tWeekly Limit Remaining\t100%\t\n\
 Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n";
-        for (text, count) in [(&USAGE[..], 4), (empty, 3)] {
+        for (text, count) in [(USAGE, 4), (empty, 3)] {
             let readings = parse_usage(text).unwrap();
             assert_eq!(readings.len(), count);
             let claude: Vec<_> = readings

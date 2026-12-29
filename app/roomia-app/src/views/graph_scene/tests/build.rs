@@ -22,10 +22,8 @@ fn a_light_scene_has_no_shadows_and_at_most_label_limit_labels() {
     assert!(!knobs.shadows);
     let density = budget(Density::Light);
     let density_labels = density.label_limit;
-    for (source, light, label_limit) in [
-        ("density", density, density_labels),
-        ("knobs", knobs, 60),
-    ] {
+    for (source, light, label_limit) in [("density", density, density_labels), ("knobs", knobs, 60)]
+    {
         let scene = build_scene(&graph, None, &theme, &light);
         assert!(!scene.nodes.is_empty(), "{source}");
         assert!(
