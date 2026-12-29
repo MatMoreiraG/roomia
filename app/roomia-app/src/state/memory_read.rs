@@ -50,13 +50,6 @@ mod words {
             "No vault yet: run `roomia vault init`.",
         )
     }
-    pub fn no_inventory(error: &str) -> String {
-        t(
-            "memory_read.no_inventory",
-            "{error}: run `roomia vault inventory` and `roomia vault scaffold --apply` first",
-        )
-        .replace("{error}", error)
-    }
     pub fn no_binary(error: &str) -> String {
         t("memory_read.no_binary", "No roomia binary: {error}").replace("{error}", error)
     }
@@ -621,6 +614,66 @@ pub fn rebuild_pages(room_path: &Path) -> Result<RebuildReport, String> {
     vault.rebuild().map_err(|error| format!("{error:#}"))
 }
 
+/// Builds what the garden plan reads when the room has no readable inventory: `roomia vault
+/// inventory`, then `roomia vault scaffold --apply`. The scaffold regenerates parts of the notes
+/// roomia owns, written ones included, so with any of those `false` is returned and nothing runs
+/// unless `confirmed`. Calls no agent. Blocking: call it off the UI thread.
+pub fn prepare_garden(
+    binary: Result<PathBuf, String>,
+    room_path: &Path,
+    confirmed: bool,
+) -> Result<bool, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    let file = room.path().join(roomia_core::vault::INVENTORY_FILE);
+    // Without a vault, `garden_plan` says so.
+    if !vault.exists() || inventory::load(&file).is_ok() {
+        return Ok(true);
+    }
+    let notes = vault
+        .all_notes(false)
+        .map_err(|error| format!("{error:#}"))?;
+    if !confirmed
+        && notes
+            .iter()
+            .any(|listed| is_written_code_note(&listed.note))
+    {
+        return Ok(false);
+    }
+    let binary = binary.map_err(|error| words::no_binary(&error))?;
+    let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
+    run_cli(
+        vault_command(&binary, room_path, &["inventory"]),
+        "roomia vault inventory",
+    )?;
+    if let Err(error) = run_cli(
+        vault_command(&binary, room_path, &["scaffold", "--apply"]),
+        "roomia vault scaffold",
+    ) {
+        // The next click must run both steps again.
+        let _ = fs::remove_file(&file);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// A note the scaffold may rewrite parts of that is past its first stub.
+fn is_written_code_note(note: &Note) -> bool {
+    roomia_core::vault::is_code_writer(note.writer())
+        && !matches!(note.status(), None | Some("stub" | "brief"))
+}
+
+fn vault_command(binary: &Path, room: &Path, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("--room")
+        .arg(room)
+        .arg("vault")
+        .args(args)
+        .stdin(std::process::Stdio::null());
+    command
+}
+
 /// The garden plan for the Memory tab's "Refresh notes with AI" card: the batches `roomia vault
 /// garden --plan` lists, each packet measured once, today's spending and limit, and the agents
 /// routing `vault`. Calls no agent. Blocking: call it off the UI thread.
@@ -632,7 +685,7 @@ pub fn garden_plan(room_path: &Path) -> Result<GardenPlan, String> {
     }
     let error = |error: anyhow::Error| format!("{error:#}");
     let found = inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE))
-        .map_err(|error| words::no_inventory(&format!("{error:#}")))?;
+        .map_err(error)?;
     let batches = vault.garden_plan(&found, None).map_err(error)?;
     let costs = vault.garden_costs(&batches, &found).map_err(error)?;
     let ages = vault.plan_ages(&batches);
@@ -1160,6 +1213,21 @@ fn open_room(path: &Path) -> Result<Room, String> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+
+    #[test]
+    fn only_written_notes_of_roomia_hold_the_scaffold_back() {
+        for (writer, status, expected) in [
+            ("roomia", "written", true),
+            ("roomia", "removed", true),
+            ("roomia", "stub", false),
+            ("roomia", "brief", false),
+            ("claude", "written", false),
+        ] {
+            let text = format!("---\nwriter: {writer}\nstatus: {status}\n---\n");
+            let note = super::Note::parse(&text);
+            assert_eq!(super::is_written_code_note(&note), expected, "{text}");
+        }
+    }
 
     #[test]
     fn garden_command_runs_the_cli_apply_path_for_count_notes() {
