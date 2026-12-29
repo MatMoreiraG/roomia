@@ -67,6 +67,11 @@ mod os {
     /// container's own TEMP.
     pub const CLAUDE_TEMP: bool = false;
 
+    /// What OpenCode has to load first to work in an app container. Bun, which OpenCode is built
+    /// with, takes the file from BUN_INSPECT_PRELOAD. Bun doesn't document it, but a built program
+    /// ignores its other ways to do this (tried with 2.5.0 and 2.6.7).
+    pub const OPENCODE_PRELOAD: Option<&str> = Some(include_str!("opencode-windows.js"));
+
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
         let mut cmd = Command::new("cmd.exe");
@@ -117,6 +122,8 @@ mod os {
     /// `/tmp` whatever TMPDIR says, outside the sandbox, unless CLAUDE_CODE_TMPDIR names another.
     /// roomwrap's own per-run TMPDIR is not known before the run.
     pub const CLAUDE_TEMP: bool = true;
+
+    pub const OPENCODE_PRELOAD: Option<&str> = None;
 
     /// A command that does nothing, for the probe.
     pub fn noop() -> Command {
@@ -343,14 +350,15 @@ fn wrap(roomwrap: &Path, mounts: &Mounts, cmd: Command) -> Command {
     // roomwrap hands its whole environment to the command, and the wrapper would inherit all of
     // roomia's (provider keys, tokens): as with bubblewrap on Linux, only the base allow list,
     // the sandbox's own variables and what the command sets explicitly go through.
-    for (key, value) in &mounts.env {
-        wrapper.env(key, value);
-    }
+    // The sandbox's own come after the command's, which can remove one the user has set.
     for (key, value) in cmd.get_envs() {
         match value {
             Some(value) => wrapper.env(key, value),
             None => wrapper.env_remove(key),
         };
+    }
+    for (key, value) in &mounts.env {
+        wrapper.env(key, value);
     }
     // Last, so what was set on the command loses a proxy login too.
     crate::adapter::restrict_env(&mut wrapper, &[], &[]);
@@ -739,6 +747,15 @@ pub(crate) fn sandbox_args(
         mounts.bind("--bind", &temp);
         mounts.env.push(("CLAUDE_CODE_TMPDIR".into(), temp.into()));
     }
+    // A file of the run's own: roomwrap keeps it open, so another run couldn't replace it.
+    if let Some(preload) = os::OPENCODE_PRELOAD
+        && super::runs_opencode(policy.cli)
+    {
+        let path = fresh_dir(&state_folder("opencode-preload")?)?.join("preload.js");
+        fs::write(&path, preload)?;
+        mounts.bind("--ro-bind", &path);
+        mounts.env.push(("BUN_INSPECT_PRELOAD".into(), path.into()));
+    }
     for path in budgets {
         if !covered(&path) {
             mounts.bind("--ro-bind", &path);
@@ -951,7 +968,8 @@ mod tests {
             env: vec![("HOME".into(), "h".into())],
         };
         let mut cmd = Command::new("agent");
-        cmd.arg("--flag").env("KEY", "value").env_remove("GONE");
+        cmd.arg("--flag").env("KEY", "value");
+        cmd.env_remove("GONE").env_remove("HOME");
         let wrapped = wrap(Path::new(os::BINARY), &mounts, cmd);
         assert_eq!(wrapped.get_program(), os::BINARY);
         let args: Vec<_> = wrapped.get_args().collect();
@@ -1404,6 +1422,102 @@ mod roomwrap_tests {
         );
         assert_eq!(board_state(&board)?, before, "{detail}");
         assert!(!room.path().join("moved.md").exists(), "{detail}");
+        Ok(())
+    }
+
+    /// `node` stands in for OpenCode: it has the same functions, and the container refuses them
+    /// the same way.
+    #[cfg(windows)]
+    #[test]
+    fn opencodes_preload_does_what_the_container_refuses() -> Result<()> {
+        const SCRIPT: &str = r#"
+            const fs = require("fs"), path = require("path"), { exec, execFile, spawn } = require("child_process");
+            const assert = require("assert"), { promisify } = require("util");
+            (async () => {
+                assert.throws(() => fs.statSync("C:\\Users"), { code: "EPERM" });
+                const real = process.argv[1];
+                for (const name of [real, path.join("link", "sub")]) {
+                    assert.equal(fs.realpathSync.native(name), real);
+                    assert.equal(await fs.promises.realpath(name), real);
+                    assert.equal(await promisify(fs.realpath)(name), real);
+                }
+                await assert.rejects(fs.promises.realpath("none"), { code: "ENOENT" });
+                await promisify(fs.access)("C:\\Users");
+                await assert.rejects(fs.promises.access("C:\\Users", fs.constants.R_OK));
+                await assert.rejects(fs.promises.access("none"), { code: "ENOENT" });
+                for (const stop of [
+                    (pid, done) => exec(`taskkill /pid ${pid} /T /F`, { windowsHide: true }, done),
+                    (pid, done) => execFile("taskkill", ["/pid", String(pid), "/T", "/F"], {}, done),
+                ]) {
+                    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+                    const ended = new Promise((done) => child.once("exit", done));
+                    await promisify(stop)(child.pid);
+                    await ended;
+                }
+                assert.match((await promisify(exec)("echo hi")).stdout, /hi/);
+                console.log("all good");
+            })();
+        "#;
+        if find_roomwrap().is_none() {
+            assert!(std::env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none());
+            eprintln!("skipping: roomwrap not found");
+            return Ok(());
+        }
+        let Some(node) = roomia_platform::programs::find(
+            "node",
+            &std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .collect::<Vec<_>>(),
+        ) else {
+            assert!(std::env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none());
+            eprintln!("skipping: node not found");
+            return Ok(());
+        };
+        let fixture = crate::canonical_tempdir()?;
+        let state = fixture.path().join("state");
+        fs::create_dir(&state)?;
+        let _state = crate::state::test_state::StateHome::set(state);
+        let home = fixture.path().join("made up");
+        let work = home.join("work");
+        fs::create_dir_all(work.join("real/sub"))?;
+        let routing = work.join("routing.toml");
+        fs::write(&routing, "")?;
+        let linked = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/j", "link", "real"])
+            .current_dir(&work)
+            .output()?;
+        assert!(linked.status.success(), "{linked:?}");
+        let mounts = sandbox_args(
+            &work,
+            &work,
+            SandboxPolicy {
+                routing: &routing,
+                role: None,
+                hooks: None,
+                native: false,
+                keyring: false,
+                cli: Some("opencode"),
+            },
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: &[],
+            },
+            &[],
+        )?;
+        let (_, preload) = mounts
+            .env
+            .iter()
+            .find(|(key, _)| key.as_os_str() == OsStr::new("BUN_INSPECT_PRELOAD"))
+            .context("no preload")?;
+        let mut cmd = Command::new(node);
+        cmd.arg("-r").arg(preload).args(["-e", SCRIPT]);
+        cmd.arg(work.join("real").join("sub"));
+        let output = wrap(&roomwrap()?, &mounts, cmd).output()?;
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("all good"),
+            "{output:?}"
+        );
+        assert_eq!(rule_at(&mounts.args, Path::new(preload)), Some("ro"));
         Ok(())
     }
 }

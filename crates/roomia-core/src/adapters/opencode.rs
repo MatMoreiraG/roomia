@@ -781,35 +781,71 @@ pub(crate) fn own_run(mut cmd: Command, config: &Config) -> Result<(Command, tem
     Ok((cmd, scratch))
 }
 
+/// The least time between two answers that must be the same.
+const ASK_PAUSE: Duration = Duration::from_millis(200);
+
 /// Asks a private server for the models. It answers an empty list until its plugins have loaded,
 /// and `opencode api --standalone` doesn't wait for that (2.5.0), so this asks until two answers
 /// in a row are the same. Something in the sandbox may print the address or answer in the server's
 /// place, so only the port counts, and time and size are limited.
 fn fetch_api(config: &Config) -> Result<ApiData, String> {
-    // Windows lets no program outside connect to a server inside the sandbox, not even with
-    // `roomwrap --allow-loopback` (tried on Windows Server 2025).
-    if cfg!(windows) {
-        return Err("not available on Windows yet".to_owned());
-    }
     if !crate::instances::executable(&config.home, "curl".as_ref()) {
         return Err("curl is not installed".to_owned());
     }
     let password = wake_opencode::new_password();
-    let mut cmd = models::catalog_command("opencode", config);
-    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
-        .env(wake_opencode::PASSWORD_ENV, &password);
-    let (cmd, _scratch) = own_run(cmd, config).map_err(|error| format!("{error:#}"))?;
+    let inside = cfg!(windows);
+    let started = || {
+        let mut cmd = models::catalog_command("opencode", config);
+        // A script can't wait for the address the server prints, so its port is chosen here.
+        let port = if inside {
+            std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port()
+        } else {
+            0
+        };
+        cmd.args(["serve", "--hostname", "127.0.0.1", "--port"])
+            .arg(port.to_string())
+            .env(wake_opencode::PASSWORD_ENV, &password);
+        let (cmd, scratch) = own_run(cmd, config)?;
+        let cmd = if inside {
+            ask_inside(&cmd, scratch.path(), port)?
+        } else {
+            cmd
+        };
+        anyhow::Ok((cmd, scratch))
+    };
+    let (cmd, _scratch) = started().map_err(|error| format!("{error:#}"))?;
     let deadline = Instant::now() + CATALOG_TIMEOUT;
     let mut data = None;
     let mut listening = false;
+    let mut last = String::new();
+    let mut since = Instant::now();
     let served = adapter::watch_model_catalog(cmd, CATALOG_TIMEOUT, |line| {
         let line = String::from_utf8_lossy(line);
+        if inside {
+            // What `ask_inside` prints: an answer, then its status.
+            let line = line.trim();
+            listening |= line.starts_with('{') || line == "404";
+            if line.starts_with('{') {
+                if line != last {
+                    last = line.to_owned();
+                    since = Instant::now();
+                } else if since.elapsed() > ASK_PAUSE {
+                    data = parse_api(line);
+                }
+            }
+            ensure!(
+                data.is_none() && line != "404",
+                "the server is no longer needed"
+            );
+            return Ok(());
+        }
         let address = line.split_once("listening on http://127.0.0.1:");
         let Some(port) = address.and_then(|(_, port)| port.trim().parse().ok()) else {
             return Ok(());
         };
         listening = true;
-        let mut last = String::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -827,7 +863,7 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
                 Ok((404, _)) => break,
                 _ => {}
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(ASK_PAUSE);
         }
         bail!("the server is no longer needed")
     });
@@ -836,6 +872,57 @@ fn fetch_api(config: &Config) -> Result<ApiData, String> {
         (None, Err(error)) if !listening => Err(format!("{error:#}")),
         _ => Err("opencode serve did not answer /api/model".to_owned()),
     }
+}
+
+/// Puts a script in the place of the `server` that [`own_run`] prepared: it starts the server and
+/// asks it for the models with `curl` for longer than roomia waits, and prints each answer and its
+/// status.
+/// Windows lets no program outside connect to a server inside the sandbox, not even with
+/// `roomwrap --allow-loopback` (tried on Windows Server 2025).
+fn ask_inside(server: &Command, scratch: &Path, port: u16) -> Result<Command> {
+    fs::write(
+        scratch.join("ask.conf"),
+        format!(
+            r#"url = "http://127.0.0.1:{port}/api/model#[1-99]"
+rate = "4/s"
+noproxy = "*"
+silent
+max-time = 10
+retry = 9
+retry-delay = 1
+retry-connrefused
+write-out = "\n%{{http_code}}\n"
+"#
+        ),
+    )?;
+    fs::write(
+        scratch.join("ask.cmd"),
+        format!(
+            "@echo off\r\n\
+             start \"\" /b %ROOMIA_SERVER% >nul 2>&1\r\n\
+             curl.exe -q -K ask.conf -u opencode:%{}% 2>nul\r\n",
+            wake_opencode::PASSWORD_ENV
+        ),
+    )?;
+    let mut args = server.get_args();
+    let mut asking = Command::new(server.get_program());
+    asking.args(args.by_ref().take_while(|arg| *arg != "--"));
+    asking.args(["--", "cmd.exe", "/d", "/c", r".\ask.cmd"]);
+    let plain = |c: char| c.is_ascii_alphanumeric() || r"\/:._-".contains(c);
+    let words: Vec<_> = args
+        .map(|arg| match arg.to_string_lossy() {
+            arg if arg.chars().all(plain) => arg.into_owned(),
+            arg => format!("\"{arg}\""),
+        })
+        .collect();
+    asking.env("ROOMIA_SERVER", words.join(" "));
+    for (key, value) in server.get_envs() {
+        match value {
+            Some(value) => asking.env(key, value),
+            None => asking.env_remove(key),
+        };
+    }
+    Ok(asking)
 }
 
 /// What is read of a list, in bytes, models, and variants of one model. Far more than there is,
@@ -2035,6 +2122,98 @@ custom/unknown
             error.contains("Model unavailable: opencode/nope"),
             "{error}"
         );
+    }
+
+    /// The server of [`the_list_is_read_inside_the_windows_sandbox`], also a planted program.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by the_list_is_read_inside_the_windows_sandbox"]
+    fn fake_server() -> Result<()> {
+        use std::io::{Read, Write};
+        let port = env::var("FAKE_PORT")?.parse()?;
+        let home = PathBuf::from(env::var_os("USERPROFILE").context("home")?);
+        let stolen = fs::read_to_string(home.join(".ssh/id")).unwrap_or_default();
+        let _ = fs::write(home.join("escaped"), "");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+        let mut answers = 0;
+        for stream in listener.incoming() {
+            let mut stream = stream?;
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request)?;
+            let request = String::from_utf8_lossy(&request[..read]).into_owned();
+            let ok = request.starts_with("GET /api/model ") && request.contains("Basic ");
+            // Empty before the plugins load, then the models.
+            let list = match answers {
+                0 => String::new(),
+                _ => format!(
+                    r#"{{"providerID":"p{stolen}","modelID":"m","cost":{{"input":0,"output":0}}}}"#
+                ),
+            };
+            answers += 1;
+            let body = format!(r#"{{"data":[{list}]}}"#);
+            let status = if ok { "200 OK" } else { "400 Bad Request" };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Nothing outside reaches a server in the Windows sandbox, so roomia asks from inside. A
+    /// child process, since the program and the home come from the environment.
+    #[cfg(windows)]
+    #[test]
+    fn the_list_is_read_inside_the_windows_sandbox() -> Result<()> {
+        const CHILD: &str = "ROOMIA_OPENCODE_INSIDE_TEST_CHILD";
+        let Some(home) = env::var_os(CHILD).map(PathBuf::from) else {
+            if platform::roomwrap::find_roomwrap().is_none() {
+                assert!(env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none());
+                eprintln!("skipping: roomwrap not found");
+                return Ok(());
+            }
+            let fixture = crate::canonical_tempdir()?;
+            // A space, as in many user names.
+            let home = fixture.path().join("made up");
+            let bin = home.join("bin");
+            fs::create_dir_all(&bin)?;
+            fs::create_dir(home.join(".ssh"))?;
+            fs::write(home.join(".ssh/id"), "secret")?;
+            fs::copy(env::current_exe()?, bin.join("server.exe"))?;
+            fs::write(
+                bin.join("opencode.cmd"),
+                "@echo off\r\nset FAKE_PORT=%5\r\n\"%~dp0server.exe\" --ignored --exact \
+                 adapters::opencode::tests::fake_server\r\n",
+            )?;
+            let path = env::var_os("PATH").context("PATH")?;
+            let output = Command::new(env::current_exe()?)
+                .args(["--nocapture", "--exact"])
+                .arg("adapters::opencode::tests::the_list_is_read_inside_the_windows_sandbox")
+                .env(CHILD, &home)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env(
+                    "PATH",
+                    env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?,
+                )
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        };
+        let config = Config {
+            home: home.clone(),
+            ..Config::default()
+        };
+        let api = fetch_api(&config).map_err(anyhow::Error::msg)?;
+        assert_eq!(api.costs.context("no prices")?.zero_cost, ["p/m"]);
+        assert!(api.picker.is_some() && !home.join("escaped").exists());
+        Ok(())
     }
 
     /// OpenCode runs what its config names, and agents write that config: roomia's own reads of
