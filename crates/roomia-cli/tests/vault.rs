@@ -935,6 +935,13 @@ fn a_job_can_comment_and_confirm_at_landing() -> Result<()> {
 fn vault_inventory_dumps_commands_and_tools() -> Result<()> {
     let project = Project::new()?;
     project.stdout(".", &["vault", "init"])?;
+    project.stdout(".", &["vault", "inventory"])?;
+    let other: Value = serde_json::from_slice(&fs::read(
+        project.path().join(".roomia/vault-inventory.json"),
+    )?)?;
+    assert_eq!(other["commands"].as_array().map(Vec::len), Some(0));
+    fs::create_dir_all(project.path().join("crates/roomia-cli"))?;
+    fs::write(project.path().join("crates/roomia-cli/Cargo.toml"), "")?;
     let said = project.stdout(".", &["vault", "inventory"])?;
     assert!(said.contains("vault-inventory.json"), "{said}");
     let dump: Value = serde_json::from_slice(&fs::read(

@@ -681,8 +681,14 @@ pub fn inventory(room: &Room, root: &clap::Command) -> Result<String> {
         },
     )?;
     let mut commands = Vec::new();
-    walk_clap(root, "roomia", &mut commands);
-    for tool in crate::mcp::tools(room) {
+    // roomia's own commands and tools describe only its own source tree; in another project
+    // they would be hundreds of notes about a different program.
+    let own = workspace.join("crates/roomia-cli/Cargo.toml").is_file();
+    if own {
+        walk_clap(root, "roomia", &mut commands);
+    }
+    let tools = own.then(|| crate::mcp::tools(room)).unwrap_or_default();
+    for tool in tools {
         let name = tool["name"].as_str().unwrap_or_default().to_owned();
         let options = tool["inputSchema"]["properties"]
             .as_object()
