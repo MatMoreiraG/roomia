@@ -37,6 +37,7 @@ pub trait SysSampler {
 }
 
 /// The 1-minute load average: the first field of `/proc/loadavg` text.
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_loadavg(text: &str) -> Option<f32> {
     let load: f32 = text.split_whitespace().next()?.parse().ok()?;
     (load.is_finite() && load >= 0.0).then_some(load)
@@ -44,11 +45,13 @@ pub fn parse_loadavg(text: &str) -> Option<f32> {
 
 /// `MemAvailable` from `/proc/meminfo` text, in MiB. Reuses the KiB parser in
 /// `crash.rs`, which already reads this line for crash reports.
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_mem_available_mb(text: &str) -> Option<u64> {
     crate::crash::parse_mem_available_kib(text).map(|kib| kib / 1024)
 }
 
 /// `VmRSS` from `/proc/self/status` text, in MiB.
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_rss_mb(text: &str) -> Option<u64> {
     let line = text.lines().find(|line| line.starts_with("VmRSS:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -58,6 +61,7 @@ pub fn parse_rss_mb(text: &str) -> Option<u64> {
 /// utime + stime, in clock ticks, from one `/proc/self/stat` line. The command
 /// name may hold spaces and parentheses, so the fields are read after the
 /// last `)` (fields 14 and 15 of the line).
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_proc_cpu_ticks(text: &str) -> Option<u64> {
     let mut fields = text.rsplit_once(')')?.1.split_whitespace();
     fields.next()?; // state
@@ -73,6 +77,7 @@ pub fn parse_proc_cpu_ticks(text: &str) -> Option<u64> {
 /// CPU percent of one core between two tick readings: the tick delta over the
 /// wall-clock interval. `None` for a zero interval, a zero tick rate, or a
 /// counter that went backwards.
+#[cfg(any(test, target_os = "linux"))]
 pub fn cpu_pct(
     prev_ticks: u64,
     curr_ticks: u64,
@@ -99,6 +104,7 @@ fn load_ratio(loadavg: f32, cores: usize) -> Option<f32> {
     Some(loadavg / cores as f32)
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn sample_from_texts(
     cpu_pct: Option<f32>,
     loadavg: Option<&str>,

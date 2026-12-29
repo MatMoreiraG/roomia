@@ -82,13 +82,13 @@ jobs:
         if: matrix.name == 'debian-stable'
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git bubblewrap curl ca-certificates build-essential procps
+          apt-get install -y --no-install-recommends git bubblewrap curl ca-certificates build-essential procps python3
       - name: Install system packages (Fedora)
         if: matrix.name == 'fedora-latest'
-        run: dnf install -y git bubblewrap curl gcc make tar gzip procps-ng /usr/bin/script
+        run: dnf install -y git bubblewrap curl gcc make tar gzip procps-ng /usr/bin/script python3
       - name: Install system packages (Arch)
         if: matrix.name == 'arch'
-        run: pacman -Syu --noconfirm git bubblewrap curl gcc make
+        run: pacman -Syu --noconfirm git bubblewrap curl gcc make python
       # A real keyring on a private bus proves the sandbox hands an agent only the keyring.
       - name: Install bubblewrap and a keyring (Ubuntu)
         if: matrix.name == 'ubuntu'

@@ -715,9 +715,11 @@ mod linux {
                 let cmd = sandbox.command(None, None)?;
                 let args: Vec<_> = cmd.get_args().collect();
                 let contents = |path: &str| -> Result<String> {
+                    // As in `block_login_refresh`: the mount sits at the target of a symlink.
+                    let real = fs::canonicalize(path).unwrap_or_else(|_| path.into());
                     let mounts: Vec<_> = args
                         .windows(3)
-                        .filter(|args| args[0] == "--ro-bind-data" && args[2] == path)
+                        .filter(|args| args[0] == "--ro-bind-data" && args[2] == real)
                         .collect();
                     assert_eq!(mounts.len(), 1, "{path}");
                     let fd: i32 = mounts[0][1].to_str().unwrap().parse()?;
