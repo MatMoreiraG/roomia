@@ -43,6 +43,9 @@ mod file_view;
 mod header;
 mod keys;
 mod listing;
+// Not mounted yet: the PRs sub-tab has no pull request list to open it from.
+#[allow(dead_code)]
+mod pull_threads;
 mod pulls;
 mod watch;
 use blame::{BlameAttribution, BlameWork, blame_label, hunk_starts_at, relative_age};
