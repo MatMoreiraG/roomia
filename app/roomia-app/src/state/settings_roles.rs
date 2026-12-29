@@ -372,8 +372,8 @@ impl RoleMenu {
 }
 
 /// Mirror of the crate-private `platform::SandboxMode`.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum SandboxMode {
     Required,
     BestEffort,
@@ -381,7 +381,7 @@ pub enum SandboxMode {
 }
 
 /// True only when senior is being turned on for an agent whose sandbox is not required.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn senior_needs_confirmation(sandbox: SandboxMode, senior_on: bool) -> bool {
     senior_on && sandbox != SandboxMode::Required
 }

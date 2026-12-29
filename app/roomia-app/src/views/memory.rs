@@ -21,7 +21,6 @@ use roomia_core::vault::{
 use super::{
     MemoryInput, RoomiaApp, Tab,
     graph_scene::note_stem,
-    motion,
     widgets::{button, hsla, note as note_message, pill, tip},
 };
 use crate::state::line_input::{LineInput, Outcome, edit_chars, typed};

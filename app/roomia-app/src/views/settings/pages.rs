@@ -60,7 +60,6 @@ impl SettingsWindow {
         let page = sub.page();
         let theme = self.theme.clone();
         let s = &theme.sizes;
-        let c = &theme.colors;
         // The index stays the row's place in the whole page, so a split keeps every row's id.
         let rows: Vec<(usize, Row)> = match page {
             Page::General => settings_view::general_rows(),
@@ -93,6 +92,20 @@ impl SettingsWindow {
         if sub == SubTab::AppAndRooms {
             list = list.child(self.hidden_rooms_section(cx));
         }
+        self.file_frame(page, sub.label(), list, cx)
+    }
+
+    /// A page backed by a file: its title, the file's header and the scrolling list.
+    pub(in super::super) fn file_frame(
+        &self,
+        page: Page,
+        title: impl IntoElement,
+        list: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
         div()
             .flex_1()
             .min_h_0()
@@ -107,7 +120,7 @@ impl SettingsWindow {
                     .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(c.text))
-                    .child(sub.label()),
+                    .child(title),
             )
             .child(self.file_header(page, cx))
             .child(list)
@@ -153,24 +166,6 @@ impl SettingsWindow {
                     .child(status),
             );
         }
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(hsla(theme.backdrop(c.base)))
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(FILE_PAGE_INSET))
-                    .pt(px(s.pad_small))
-                    .text_size(px(20.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(sub.label()),
-            )
-            .child(self.file_header(Page::Performance, cx))
-            .child(list)
-            .into_any_element()
+        self.file_frame(Page::Performance, sub.label(), list, cx)
     }
 }

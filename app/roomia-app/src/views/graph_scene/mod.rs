@@ -36,9 +36,8 @@ use crate::{
 // More nodes than `max_nodes.min(point_limit)` on screen: each screen cell of nodes draws one
 // plain point (no ring, shadow or label), and links are drawn once per pair of cells. The
 // hovered node, its neighbours and the selected one still draw in full on top.
-/// The High-density point limits, kept for the sidebar card, which has its own fixed budget.
+/// The High-density point limit, kept for the sidebar card, which has its own fixed budget.
 pub(super) const POINT_LIMIT: usize = 4_000;
-pub(super) const POINT_EDGES: usize = 12_000;
 /// From this zoom labels that fit show in full, up to `Budget::label_limit` of them.
 const LABEL_ZOOM: f32 = 1.15;
 // The label cap per frame is `Budget::label_limit`. Past it the hovered node, its neighbours,
@@ -154,7 +153,6 @@ struct Halo {
 #[derive(Debug)]
 pub(super) struct LandDraw {
     /// The region id in the map (read by the tests; the region click of T51 will need it).
-    #[cfg_attr(not(test), allow(dead_code))]
     region: u8,
     /// Closed rings in pixels; holes run the other way, so a non-zero fill leaves them open.
     contours: Vec<Vec<Vec2>>,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::views::widgets::menu_surface;
 
 impl RoomiaApp {
     pub(super) fn switching_control(
@@ -92,8 +93,7 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
-        let style = &theme.card;
-        let mut menu = div()
+        let mut menu = menu_surface(&theme)
             .id("switch-leader-menu")
             .absolute()
             .top(gpui::relative(1.))
@@ -102,19 +102,6 @@ impl RoomiaApp {
             .min_w(px(s.top_menu_who_width * 2.0))
             .max_h(px(s.top_menu_max_height))
             .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .py(px(s.tiny))
-            .rounded(px(theme.radii.card))
-            .border(px(s.card_border_width))
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(style.shadow_blur)),
-                ])
-            })
             .occlude()
             .child(
                 div()

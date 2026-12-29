@@ -1,4 +1,5 @@
 use super::*;
+use crate::views::widgets::disclosure;
 
 impl SettingsWindow {
     /// Column headings for the Agent routing summary table.
@@ -145,12 +146,7 @@ impl SettingsWindow {
                         .items_center()
                         .gap(px(s.icon_gap))
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(hsla(c.muted))
-                                .child(if expanded { "▾" } else { "▸" }),
-                        )
+                        .child(disclosure(&theme, expanded))
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
@@ -242,12 +238,7 @@ impl SettingsWindow {
                         .items_center()
                         .gap(px(s.icon_gap))
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(hsla(c.muted))
-                                .child(if expanded { "▾" } else { "▸" }),
-                        )
+                        .child(disclosure(&theme, expanded))
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)

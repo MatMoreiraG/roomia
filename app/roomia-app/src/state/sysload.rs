@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! System load snapshots for hardware sizing (H4a; wired into the app in H4b).
 //!
 //! On Linux the sampler reads the small `/proc` files of its own process and of the
@@ -14,7 +13,10 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
-use roomia_platform::load::{self, Load};
+#[cfg(not(target_os = "linux"))]
+use roomia_platform::load;
+#[cfg(any(test, not(target_os = "linux")))]
+use roomia_platform::load::Load;
 
 /// One snapshot of process and system load. A field is `None` when it could not
 /// be read; `cpu_pct` is also `None` on the first sample (see its field doc).
@@ -213,6 +215,7 @@ fn clock_ticks_per_second() -> u64 {
 
 /// CPU percent of one core between two readings of the process's CPU time. `None` for a
 /// zero interval or a time that went backwards.
+#[cfg(any(test, not(target_os = "linux")))]
 fn cpu_time_pct(prev: Duration, curr: Duration, elapsed: Duration) -> Option<f32> {
     if elapsed.is_zero() {
         return None;
@@ -221,6 +224,7 @@ fn cpu_time_pct(prev: Duration, curr: Duration, elapsed: Duration) -> Option<f32
     Some(used.as_secs_f32() / elapsed.as_secs_f32() * 100.0)
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn sample_from_load(cpu_pct: Option<f32>, load: Load, cores: Option<usize>) -> SysSample {
     const MIB: u64 = 1024 * 1024;
     SysSample {
@@ -235,17 +239,20 @@ fn sample_from_load(cpu_pct: Option<f32>, load: Load, cores: Option<usize>) -> S
 
 /// The sampler outside Linux: reads through `roomia_platform::load`, which knows macOS and
 /// Windows. On other systems every field stays `None`.
+#[cfg(not(target_os = "linux"))]
 #[derive(Debug, Default)]
 pub struct OsSampler {
     prev: Option<(Duration, Instant)>,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl OsSampler {
     pub fn new() -> Self {
         Self::default()
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl SysSampler for OsSampler {
     fn sample(&mut self) -> SysSample {
         let now = Instant::now();

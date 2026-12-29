@@ -36,7 +36,7 @@ use super::{
     settings_controls::{
         self, CheckboxEvent, DropdownEvent, GroupEvent, NumberEvent, OrderedListEvent, SwitchEvent,
     },
-    widgets::{Fonts, Icon, button, hsla, icon, menu_card, toggle, wrapped_tip},
+    widgets::{Fonts, Icon, apply_appearance, button, hsla, icon, menu_card, toggle, wrapped_tip},
 };
 use crate::{
     state::{
@@ -305,15 +305,8 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let appearance = if self.theme.transparency.enabled {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
-        if self.applied_appearance != Some(appearance) {
-            window.set_background_appearance(appearance);
-            self.applied_appearance = Some(appearance);
-        }
+        let transparent = self.theme.transparency.enabled;
+        apply_appearance(window, &mut self.applied_appearance, transparent);
         if self.focus_senior {
             self.focus_senior = false;
             self.senior_focus.focus(window, cx);

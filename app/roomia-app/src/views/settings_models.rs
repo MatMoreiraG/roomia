@@ -322,25 +322,7 @@ impl SettingsWindow {
             }
         }
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(hsla(theme.backdrop(c.base)))
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(FILE_PAGE_INSET))
-                    .pt(px(s.pad_small))
-                    .text_size(px(20.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(text::page_title()),
-            )
-            .child(self.file_header(Page::Models, cx))
-            .child(list)
-            .into_any_element()
+        self.file_frame(Page::Models, text::page_title(), list, cx)
     }
 
     /// One collapsible account block using `settings_controls::group_header`.

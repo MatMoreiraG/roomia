@@ -11,7 +11,6 @@ pub(in crate::views) struct SceneCache {
     base: Option<BaseEntry>,
     kept: Option<(u64, memory::SceneViewStamp, Rc<Scene>)>,
     /// How many bases were made, read by the tests.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) base_builds: u64,
 }
 

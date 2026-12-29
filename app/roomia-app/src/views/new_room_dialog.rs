@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, ParentElement, SharedString,
-    Styled, Window, div, prelude::*, px,
+    AnyElement, Context, KeyDownEvent, MouseButton, ParentElement, SharedString, Styled, Window,
+    div, prelude::*, px,
 };
 use roomia_core::{
     profile::{self, Profile, Source, setup},
@@ -20,7 +20,7 @@ use roomia_core::{
 
 use super::{
     RoomiaApp,
-    widgets::{button, hsla, tint_dot},
+    widgets::{button, hsla, modal_backdrop, modal_card, modal_title, tint_dot},
 };
 use crate::state::{
     line_input::{self, LineInput, Outcome},
@@ -375,14 +375,19 @@ impl RoomiaApp {
         }
     }
 
+    /// The open new room dialog, unless it is busy.
+    fn idle_new_room(&mut self) -> Option<&mut Dialog> {
+        self.sidebar_state
+            .new_room
+            .as_mut()
+            .filter(|dialog| dialog.busy == Busy::No)
+    }
+
     /// The Create profile button: shows the name field, or saves the name typed in it.
     fn create_profile(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = &mut self.sidebar_state.new_room else {
+        let Some(dialog) = self.idle_new_room() else {
             return;
         };
-        if dialog.busy != Busy::No {
-            return;
-        }
         dialog.tests_focused = false;
         let Some((Naming::Profile, input)) = &dialog.naming else {
             dialog.naming = Some((Naming::Profile, LineInput::default()));
@@ -434,12 +439,9 @@ impl RoomiaApp {
     /// The New folder and Create folder buttons: shows the name field, or makes the folder typed
     /// in it and goes on with that one.
     fn new_folder(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = &mut self.sidebar_state.new_room else {
+        let Some(dialog) = self.idle_new_room() else {
             return;
         };
-        if dialog.busy != Busy::No {
-            return;
-        }
         dialog.error = None;
         dialog.tests_focused = false;
         if let Some((Naming::Folder, input)) = &dialog.naming {
@@ -482,12 +484,9 @@ impl RoomiaApp {
 
     /// The trust step's Escape: back to the profile step. Nothing is created.
     fn back_to_profile(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = &mut self.sidebar_state.new_room else {
+        let Some(dialog) = self.idle_new_room() else {
             return;
         };
-        if dialog.busy != Busy::No {
-            return;
-        }
         dialog.step = Step::Profile;
         dialog.error = None;
         cx.notify();
@@ -564,12 +563,9 @@ impl RoomiaApp {
     fn new_room_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         cx.stop_propagation();
-        let Some(dialog) = &mut self.sidebar_state.new_room else {
+        let Some(dialog) = self.idle_new_room() else {
             return;
         };
-        if dialog.busy != Busy::No {
-            return;
-        }
         if dialog.step != Step::Trust
             && let Some((naming, input)) = &mut dialog.naming
         {
@@ -932,34 +928,11 @@ impl RoomiaApp {
             Step::Trust => trust_step.into_any_element(),
         };
 
-        let card = div()
-            .w(px(s.sidebar_width * 1.8))
+        let card = modal_card(theme, s.sidebar_width * 1.8)
             .max_h_full()
-            .p(px(s.pad + s.small))
-            .flex()
-            .flex_col()
-            .gap(px(s.pad_small))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .bg(hsla(c.card_base))
-            .when(super::motion::shadow(), |el| {
-                el.shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                        .blur_radius(px(theme.card.shadow_blur)),
-                ])
-            })
-            .text_size(px(s.text_label))
-            .text_color(hsla(c.muted))
             // A click on the card is not a click outside it.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child(text::title()),
-            )
+            .child(modal_title(theme, text::title()))
             .child(
                 div()
                     .overflow_hidden()
@@ -972,15 +945,8 @@ impl RoomiaApp {
             )
             .child(step);
         Some(
-            div()
-                .id("new-room-dialog")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
+            modal_backdrop(theme, "new-room-dialog")
                 .p(px(s.pad))
-                .bg(hsla(c.shadow))
                 .track_focus(&self.new_room_focus)
                 .on_key_down(
                     cx.listener(|this, event: &KeyDownEvent, _, cx| this.new_room_key(event, cx)),

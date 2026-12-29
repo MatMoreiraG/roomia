@@ -17,7 +17,7 @@ use roomia_core::{
 
 use super::{
     RoomiaApp,
-    widgets::{Fonts, button, hsla, note, toggle},
+    widgets::{Fonts, apply_appearance, button, hsla, note, toggle},
 };
 use crate::{
     state::{
@@ -1936,15 +1936,8 @@ impl ScoresWindow {
 impl Render for ScoresWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
-        let appearance = if theme.transparency.enabled {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
-        if self.applied_appearance != Some(appearance) {
-            window.set_background_appearance(appearance);
-            self.applied_appearance = Some(appearance);
-        }
+        let transparent = theme.transparency.enabled;
+        apply_appearance(window, &mut self.applied_appearance, transparent);
         let s = &theme.sizes;
         let question = self.ask_close.map(|ask| self.close_question(ask, cx));
         // A tiling desktop shows no title bar, so the window carries its own close.

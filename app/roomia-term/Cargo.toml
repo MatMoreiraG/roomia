@@ -11,7 +11,7 @@ publish = false
 default = ["gui"]
 # The GPUI view, key encoding and the demo. Without it the crate is the PTY half only, which a
 # headless host (a later daemon) can reuse without compiling GPUI.
-gui = ["dep:gpui", "dep:gpui_platform"]
+gui = ["dep:gpui"]
 
 [dependencies]
 alacritty_terminal.workspace = true
@@ -19,7 +19,9 @@ portable-pty.workspace = true
 futures.workspace = true
 roomia-platform.workspace = true
 gpui = { workspace = true, optional = true }
-gpui_platform = { workspace = true, optional = true }
+
+[dev-dependencies]
+gpui_platform.workspace = true
 
 [[example]]
 name = "demo"
