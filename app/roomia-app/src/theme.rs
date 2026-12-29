@@ -449,7 +449,7 @@ mod icon_contrast {
         }
     }
 
-    fn readable_foreground(color: Color, bg: Color, minimum: f32) -> Color {
+    pub(super) fn readable_foreground(color: Color, bg: Color, minimum: f32) -> Color {
         if contrast(color, bg) >= minimum {
             return color;
         }
@@ -461,6 +461,11 @@ mod icon_contrast {
         adjust_lightness(color, bg, 1.0, minimum, 1.0)
             .or_else(|| adjust_lightness(color, bg, 0.0, minimum, 1.0))
             .expect("either white or black reaches the icon contrast target")
+    }
+
+    /// Whether black text reads better than white on `background`.
+    pub(super) fn is_light(background: Color) -> bool {
+        contrast(Color::rgb(0x000000), background) > contrast(Color::rgb(0xffffff), background)
     }
 
     pub(super) fn contrast(foreground: Color, background: Color) -> f32 {
@@ -913,7 +918,8 @@ pub enum CursorShape {
     Underline,
 }
 
-/// The leader terminal's look. Colours are opaque: their alpha is ignored, except for
+/// The leader terminal's look. A colour the file leaves out follows the theme's `[colors]` (see
+/// [`TerminalTheme::follow`]). Colours are opaque: their alpha is ignored, except for
 /// `selection`, which is laid over `background`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -936,34 +942,11 @@ pub struct TerminalTheme {
 }
 
 impl Default for TerminalTheme {
-    /// The terminal's pane colours, with some ANSI colours drawn from the theme palette.
+    /// The terminal of the default colours.
     fn default() -> Self {
         let c = Colors::default();
         Self {
-            background: Color::rgb(0x161719),
-            foreground: c.text,
-            cursor: c.accent_2,
             cursor_shape: CursorShape::Beam,
-            // 115/255 survives the two hex digits of the file form exactly.
-            selection: c.accent.alpha(115.0 / 255.0),
-            ansi: [
-                Color::rgb(0x2a2b30),
-                c.bad,
-                c.good,
-                c.warn,
-                c.accent_2,
-                Color::rgb(0xb88cc4),
-                Color::rgb(0x5cb2a6),
-                Color::rgb(0xd6d6d3),
-                Color::rgb(0x6b6e75),
-                Color::rgb(0xf29a78),
-                Color::rgb(0x66d98c),
-                Color::rgb(0xedc073),
-                c.accent_3,
-                Color::rgb(0xcfa8dc),
-                Color::rgb(0x85cfc4),
-                Color::rgb(0xffffff),
-            ],
             font: [
                 "JetBrainsMonoNL Nerd Font Mono",
                 "JetBrainsMono Nerd Font Mono",
@@ -977,6 +960,74 @@ impl Default for TerminalTheme {
             .collect(),
             font_size: 14.0,
             line_height: 1.3,
+            ..Self::colours(&c, c.sidebar)
+        }
+    }
+}
+
+impl TerminalTheme {
+    /// The colours `c` gives a terminal drawn on `background`, with no font settings. Every ANSI
+    /// colour but black is made lighter or darker until it reads on `background`.
+    fn colours(c: &Colors, background: Color) -> Self {
+        let light = icon_contrast::is_light(background);
+        let read = |color: Color, minimum: f32| {
+            icon_contrast::readable_foreground(color.alpha(1.0), background, minimum)
+        };
+        let mut ansi = [
+            if light { c.text } else { c.raised },
+            c.bad,
+            c.good,
+            c.warn,
+            c.accent_2,
+            Color::rgb(0xb88cc4),
+            Color::rgb(0x5cb2a6),
+            Color::rgb(0xd6d6d3),
+            Color::rgb(0x6b6e75),
+            Color::rgb(0xf29a78),
+            Color::rgb(0x66d98c),
+            Color::rgb(0xedc073),
+            c.accent_3,
+            Color::rgb(0xcfa8dc),
+            Color::rgb(0x85cfc4),
+            Color::rgb(0xffffff),
+        ];
+        for (index, color) in ansi.iter_mut().enumerate().skip(1) {
+            // Bright black is the quiet text of most programs: it stays quieter than the rest.
+            *color = read(*color, if index == 8 { 3.0 } else { 4.5 });
+        }
+        Self {
+            background,
+            foreground: read(c.text, 4.5),
+            cursor: read(c.accent_2, 3.0),
+            cursor_shape: CursorShape::default(),
+            // Faint enough to keep the text on it readable; 77/255 survives the file form.
+            selection: c.accent_2.alpha(77.0 / 255.0),
+            ansi,
+            font: Vec::new(),
+            font_size: 0.0,
+            line_height: 0.0,
+        }
+    }
+
+    /// Takes from `c` every colour that `set`, the file's `[terminal]` table, leaves out. The
+    /// default surface is `colors.sidebar`.
+    fn follow(&mut self, c: &Colors, set: Option<&toml::Table>) {
+        let has = |key: &str| set.is_some_and(|table| table.contains_key(key));
+        if !has("background") {
+            self.background = Color::rgb(c.sidebar.over(c.base.alpha(1.0)));
+        }
+        let from = Self::colours(c, self.background.alpha(1.0));
+        if !has("foreground") {
+            self.foreground = from.foreground;
+        }
+        if !has("cursor") {
+            self.cursor = from.cursor;
+        }
+        if !has("selection") {
+            self.selection = from.selection;
+        }
+        if !has("ansi") {
+            self.ansi = from.ansi;
         }
     }
 }
@@ -1329,6 +1380,12 @@ impl Theme {
         theme
             .check()
             .map_err(|message| Box::new(Problem::from_check(text, message)))?;
+        let file: toml::Table =
+            toml::from_str(text).map_err(|error| Box::new(Problem::from_toml(text, &error)))?;
+        theme.terminal.follow(
+            &theme.colors,
+            file.get("terminal").and_then(toml::Value::as_table),
+        );
         // A [tints] table adds to or changes the default hues; it does not drop the others.
         for (program, color) in Self::default().tints {
             theme.tints.entry(program).or_insert(color);
@@ -2248,6 +2305,26 @@ mod tests {
         assert!(Theme::parse("[terminal]\ncursor_shape = \"star\"\n").is_err());
         assert!(Theme::parse("[terminal]\nline_height = 9\n").is_err());
         assert!(Theme::parse("[terminal]\nansi = [\"#000000\"]\n").is_err());
+    }
+
+    #[test]
+    fn terminal_colours_follow_the_theme_and_read_on_light_surfaces() {
+        let theme = Theme::parse(
+            "[colors]\nbase = \"#ffffff\"\nsidebar = \"#f2f2f4\"\ntext = \"#202028\"\n\
+             [terminal]\ncursor = \"#ff0000\"\n",
+        )
+        .unwrap();
+        let term = &theme.terminal;
+        assert_eq!(term.background, theme.colors.sidebar);
+        assert_eq!(term.foreground, theme.colors.text);
+        assert_eq!(term.cursor, Color::rgb(0xff0000));
+        for (index, color) in term.ansi.into_iter().enumerate().skip(1) {
+            let minimum = if index == 8 { 3.0 } else { 4.5 };
+            assert!(
+                icon_contrast::contrast(color, term.background) >= minimum,
+                "ansi {index}: {color}"
+            );
+        }
     }
 
     #[test]

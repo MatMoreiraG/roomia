@@ -1053,12 +1053,20 @@ impl RoomiaApp {
                 .flex()
                 .flex_col()
                 .child(self.leader_chat_body(room, cx).unwrap_or_else(|| {
+                    // The padding is outside the view, so the grid is sized to what is left and
+                    // nothing covers a cell. A click in the padding focuses the terminal too.
+                    let focus = pane.view.read(cx).focus_handle(cx);
                     div()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .m(px(s.pad_small))
-                        .rounded(px(theme.radii.row))
+                        .p(px(s.pad))
+                        .rounded(px(theme.radii.card))
+                        .border_1()
+                        .border_color(hsla(c.line))
+                        .track_focus(&focus)
+                        .in_focus(|style| style.border_color(hsla(c.accent_2)))
                         .overflow_hidden()
                         .bg(hsla(theme.terminal.background))
                         .child(pane.view.clone())
