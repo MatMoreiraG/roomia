@@ -49,6 +49,7 @@ pub mod line_claims;
 pub mod line_input;
 pub mod login;
 pub mod map_level;
+pub mod meeting;
 pub mod memory;
 pub mod memory_index;
 #[cfg(test)]
