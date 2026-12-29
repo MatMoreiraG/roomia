@@ -346,15 +346,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_root_isolates_ipc_and_session() {
-        for (native, native_workspace) in [(false, false), (true, false), (true, true)] {
-            let wrapper = sandbox_root(native, native_workspace, BuildScratch::Disk);
-            assert!(wrapper.get_args().any(|arg| arg == "--unshare-ipc"));
-            assert!(wrapper.get_args().any(|arg| arg == "--new-session"));
-        }
-    }
-
-    #[test]
     fn a_private_run_covers_the_root_and_comes_before_binds_beneath_it() -> Result<()> {
         let position = |wrapper: &Command, mount: &[&OsStr]| {
             let args: Vec<_> = wrapper.get_args().collect();
@@ -367,6 +358,9 @@ mod tests {
             let wrapper = sandbox_root(native, native_workspace, BuildScratch::Disk);
             let root = [OsStr::new("/"), OsStr::new("/")];
             assert!(position(&wrapper, &root) < position(&wrapper, &tmpfs));
+            // The root also isolates IPC and the session.
+            assert!(wrapper.get_args().any(|arg| arg == "--unshare-ipc"));
+            assert!(wrapper.get_args().any(|arg| arg == "--new-session"));
         }
 
         // A project on an external disk: desktops mount those under /run/media.

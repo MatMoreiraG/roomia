@@ -286,60 +286,62 @@ fn assert_recovery_drops_the_job(fx: &Fixture, jobs: &Jobs, runs: &Path) -> Resu
 }
 
 #[test]
-fn recovery_drops_the_entry_of_a_closed_job() -> Result<()> {
-    for state in [
-        EntryState::Queued,
-        EntryState::Testing,
-        EntryState::Resolving,
+fn recovery_drops_the_entry_of_a_settled_job() -> Result<()> {
+    enum Settled {
+        /// Closed with the entry in this state.
+        Closed(EntryState),
+        FixedByHand,
+        Dismissed,
+    }
+    for settled in [
+        Settled::Closed(EntryState::Queued),
+        Settled::Closed(EntryState::Testing),
+        Settled::Closed(EntryState::Resolving),
         // The runner died before it moved the branch, so the close still counts.
-        EntryState::Landing,
+        Settled::Closed(EntryState::Landing),
+        Settled::FixedByHand,
+        Settled::Dismissed,
     ] {
         let fx = Fixture::new()?;
+        let landing = match settled {
+            Settled::FixedByHand => Some(hand_merged_job(&fx)?),
+            _ => None,
+        };
         let runs = count_runs(&fx)?;
         interrupted_merge(&fx)?;
-        let path = fx.queue()?.entries()?.remove(0);
-        let mut entry = read_entry(&path)?.expect("the dead entry");
-        entry.state = state;
-        write_entry(&path, &entry)?;
         let jobs = Jobs::new(&fx.room);
-        assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
 
-        jobs.close_merge(&fx.room, INTERRUPTED, "not wanted", false)?;
+        match settled {
+            Settled::Closed(state) => {
+                let path = fx.queue()?.entries()?.remove(0);
+                let mut entry = read_entry(&path)?.expect("the dead entry");
+                entry.state = state;
+                write_entry(&path, &entry)?;
+                assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+                jobs.close_merge(&fx.room, INTERRUPTED, "not wanted", false)?;
+            }
+            Settled::FixedByHand => {
+                assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
+                let landing = landing.context("the hand merge")?;
+                jobs.acknowledge_hand_fix(&landing, "fixed by hand", Some(INTERRUPTED))?;
+            }
+            Settled::Dismissed => {
+                jobs.dismiss(&format!("id {INTERRUPTED}"))?;
+            }
+        }
 
         assert_recovery_drops_the_job(&fx, &jobs, &runs)?;
         let job = interrupted_job(&jobs)?;
-        assert_eq!(job["status"], "done", "{job}");
-        assert_eq!(job["merge"]["reason"], "not wanted", "{job}");
+        match settled {
+            Settled::Closed(_) => {
+                assert_eq!(job["status"], "done", "{job}");
+                assert_eq!(job["merge"]["reason"], "not wanted", "{job}");
+            }
+            Settled::FixedByHand => assert_eq!(job["status"], "done"),
+            Settled::Dismissed => {}
+        }
     }
     Ok(())
-}
-
-#[test]
-fn recovery_drops_the_entry_of_a_job_acknowledged_as_fixed_by_hand() -> Result<()> {
-    let fx = Fixture::new()?;
-    let landing = hand_merged_job(&fx)?;
-    let runs = count_runs(&fx)?;
-    interrupted_merge(&fx)?;
-    let jobs = Jobs::new(&fx.room);
-    assert_eq!(interrupted_job(&jobs)?["status"], "blocked");
-
-    jobs.acknowledge_hand_fix(&landing, "fixed by hand", Some(INTERRUPTED))?;
-
-    assert_recovery_drops_the_job(&fx, &jobs, &runs)?;
-    assert_eq!(interrupted_job(&jobs)?["status"], "done");
-    Ok(())
-}
-
-#[test]
-fn recovery_drops_the_entry_of_a_dismissed_job() -> Result<()> {
-    let fx = Fixture::new()?;
-    let runs = count_runs(&fx)?;
-    interrupted_merge(&fx)?;
-    let jobs = Jobs::new(&fx.room);
-
-    jobs.dismiss(&format!("id {INTERRUPTED}"))?;
-
-    assert_recovery_drops_the_job(&fx, &jobs, &runs)
 }
 
 /// Freeing the chair tile leaves the result for the leader, so the job is still recovered.

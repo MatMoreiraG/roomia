@@ -836,12 +836,29 @@ mod weighted_tests {
 
     #[test]
     fn cache_reads_count_a_tenth_and_fresh_input_counts_in_full() {
-        let usage = Usage {
-            input_tokens: 1_000_000,
-            cached_tokens: 960_000,
-            output_tokens: 4_000,
+        // (input, cached, output, weighted)
+        for (input_tokens, cached_tokens, output_tokens, weighted) in [
+            (1_000_000, 960_000, 4_000, 40_000 + 96_000 + 4_000),
+            // Partial tenths round up.
+            (25, 21, 5, 4 + 3 + 5),
+            // Output tokens count in full.
+            (400_000, 380_000, 400_000, 20_000 + 38_000 + 400_000),
+            // Cached above input does not underflow.
+            (10, 50, 1, 6),
+        ] {
+            let usage = Usage {
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+            };
+            assert_eq!(weighted_tokens(usage), weighted, "{usage:?}");
+        }
+        let output_heavy = Usage {
+            input_tokens: 400_000,
+            cached_tokens: 380_000,
+            output_tokens: 400_000,
         };
-        assert_eq!(weighted_tokens(usage), 40_000 + 96_000 + 4_000);
+        assert!(weighted_tokens(output_heavy) > intern_cap());
     }
 
     fn intern_cap() -> u64 {
@@ -892,37 +909,6 @@ mod weighted_tests {
         assert_eq!(error.tokens, 130_000);
         assert_eq!(error.cap, 120_000);
         Ok(())
-    }
-
-    #[test]
-    fn partial_tenths_round_up() {
-        let usage = Usage {
-            input_tokens: 25,
-            cached_tokens: 21,
-            output_tokens: 5,
-        };
-        assert_eq!(weighted_tokens(usage), 4 + 3 + 5);
-    }
-
-    #[test]
-    fn output_tokens_count_in_full() {
-        let usage = Usage {
-            input_tokens: 400_000,
-            cached_tokens: 380_000,
-            output_tokens: 400_000,
-        };
-        assert_eq!(weighted_tokens(usage), 20_000 + 38_000 + 400_000);
-        assert!(weighted_tokens(usage) > intern_cap());
-    }
-
-    #[test]
-    fn cached_above_input_does_not_underflow() {
-        let usage = Usage {
-            input_tokens: 10,
-            cached_tokens: 50,
-            output_tokens: 1,
-        };
-        assert_eq!(weighted_tokens(usage), 6);
     }
 }
 

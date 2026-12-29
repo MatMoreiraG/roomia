@@ -321,84 +321,79 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_turn_refuses_a_job_without_one() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let room = Room::init(temp.path())?;
-        let jobs = Jobs::new(&room);
-        fs::create_dir_all(&jobs.0)?;
-        conversation_job(&jobs, "cv0002")?;
+    fn a_conversation_turn_is_refused_when_it_may_not_run() -> Result<()> {
+        type Arrange = fn(&Room, &Jobs, &str) -> Result<()>;
+        type Check = fn(&Job);
+        let cases: [(&str, Arrange, &str, Check); 3] = [
+            (
+                "cv0002",
+                |_, _, _| Ok(()),
+                "holds no conversation",
+                |job| assert_eq!(job.status, Status::Done),
+            ),
+            (
+                "cv0003",
+                |room, jobs, id| {
+                    // Declared writes make the record a write job, which cannot hold a
+                    // conversation.
+                    let access = JobAccess::declare(
+                        room.workspace().as_path(),
+                        vec!["src/main.rs".into()],
+                        vec![],
+                        vec![],
+                    )?
+                    .unwrap();
+                    let mut job = jobs.read(id)?;
+                    job.access = Some(access);
+                    job.conversation = Some(Conversation {
+                        round_trips: 1,
+                        limit: 3,
+                        on_limit: ConversationOnLimit::Cancel,
+                    });
+                    jobs.save(&job)?;
 
-        let error = jobs
-            .run_conversation_turn("cv0002", |_| Ok(conversation_reply()))
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("holds no conversation"),
-            "{error:#}"
-        );
-        assert_eq!(jobs.read("cv0002")?.status, Status::Done);
-        Ok(())
-    }
+                    // `hold_conversation` refuses the write job outright; a turn on a record
+                    // that somehow holds both is refused the same way.
+                    let held = jobs
+                        .hold_conversation(id, 3, ConversationOnLimit::Cancel)
+                        .unwrap_err();
+                    assert!(held.to_string().contains("not a read-only job"), "{held:#}");
+                    Ok(())
+                },
+                "not a read-only job",
+                |_| {},
+            ),
+            (
+                "cv0004",
+                // With `ask` the limit refuses the turn until the approval raises it (#249).
+                |_, jobs, id| {
+                    jobs.hold_conversation(id, 1, ConversationOnLimit::Ask)?;
+                    Ok(())
+                },
+                "limit of 1 round trips",
+                // The refused turn changed nothing: the conversation stays open at its limit.
+                |job| {
+                    assert_eq!(job.status, Status::Done);
+                    assert_eq!(job.conversation.as_ref().map(|c| c.round_trips), Some(1));
+                    assert!(job.holds_conversation_chair());
+                },
+            ),
+        ];
+        for (id, arrange, expected, check) in cases {
+            let temp = tempfile::tempdir()?;
+            let room = Room::init(temp.path())?;
+            let jobs = Jobs::new(&room);
+            fs::create_dir_all(&jobs.0)?;
+            conversation_job(&jobs, id)?;
+            arrange(&room, &jobs, id)?;
 
-    #[test]
-    fn a_conversation_turn_refuses_a_write_job() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let room = Room::init(temp.path())?;
-        let jobs = Jobs::new(&room);
-        fs::create_dir_all(&jobs.0)?;
-        conversation_job(&jobs, "cv0003")?;
-        // Declared writes make the record a write job, which cannot hold a conversation.
-        let access = JobAccess::declare(
-            room.workspace().as_path(),
-            vec!["src/main.rs".into()],
-            vec![],
-            vec![],
-        )?
-        .unwrap();
-        let mut job = jobs.read("cv0003")?;
-        job.access = Some(access);
-        job.conversation = Some(Conversation {
-            round_trips: 1,
-            limit: 3,
-            on_limit: ConversationOnLimit::Cancel,
-        });
-        jobs.save(&job)?;
-
-        // `hold_conversation` refuses the write job outright; a turn on a record that somehow
-        // holds both is refused the same way.
-        let held = jobs
-            .hold_conversation("cv0003", 3, ConversationOnLimit::Cancel)
-            .unwrap_err();
-        assert!(held.to_string().contains("not a read-only job"), "{held:#}");
-        let error = jobs
-            .run_conversation_turn("cv0003", |_| Ok(conversation_reply()))
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("not a read-only job"),
-            "{error:#}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_conversation_turn_refuses_at_the_limit() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let room = Room::init(temp.path())?;
-        let jobs = Jobs::new(&room);
-        fs::create_dir_all(&jobs.0)?;
-        conversation_job(&jobs, "cv0004")?;
-
-        // With `ask` the limit refuses the turn until the approval raises it (#249).
-        jobs.hold_conversation("cv0004", 1, ConversationOnLimit::Ask)?;
-        let error = jobs
-            .run_conversation_turn("cv0004", |_| Ok(conversation_reply()))
-            .unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("limit of 1 round trips"), "{message}");
-        // The refused turn changed nothing: the conversation stays open at its limit.
-        let job = jobs.read("cv0004")?;
-        assert_eq!(job.status, Status::Done);
-        assert_eq!(job.conversation.map(|c| c.round_trips), Some(1));
-        assert!(job.holds_conversation_chair());
+            let error = jobs
+                .run_conversation_turn(id, |_| Ok(conversation_reply()))
+                .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(expected), "{id}: {message}");
+            check(&jobs.read(id)?);
+        }
         Ok(())
     }
 

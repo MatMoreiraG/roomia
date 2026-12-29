@@ -209,92 +209,64 @@ mod tests {
     }
 
     #[test]
-    fn edit_conflicts_with_edit_and_names_the_path() {
-        let queued = access(&["a.rs", "b.rs"], &[], &[], &[]);
-        let working = access(&["b.rs"], &[], &[], &[]);
-        assert_eq!(queued.conflicts(&working).as_deref(), Some("b.rs"));
-        assert_eq!(queued.conflicts_in_queue(&working).as_deref(), Some("b.rs"));
-        assert!(
-            queued
-                .conflicts(&access(&["c.rs"], &[], &[], &[]))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn read_is_never_held_by_an_edit() {
+    fn conflicts_follow_the_access_kinds_and_paths() {
+        enum Want {
+            /// A conflict that names this path.
+            Names(&'static str),
+            Conflict,
+            Clear,
+        }
+        use Want::{Clear, Conflict, Names};
+        let edits = |path| access(&[path], &[], &[], &[]);
         let reader = access(&[], &[], &["a.rs"], &[]);
-        let editor = access(&["a.rs"], &[], &[], &[]);
-        assert!(reader.conflicts(&editor).is_none());
-        assert!(editor.conflicts(&reader).is_none());
-        assert!(reader.conflicts_in_queue(&editor).is_none());
-        assert!(editor.conflicts_in_queue(&reader).is_none());
-    }
-
-    #[test]
-    fn move_holds_readers_back() {
-        let reader = access(&[], &[], &["a.rs"], &[]);
+        let editor = edits("a.rs");
         let mover = access(&[], &["a.rs"], &[], &[]);
-        assert_eq!(reader.conflicts(&mover).as_deref(), Some("a.rs"));
-    }
-
-    #[test]
-    fn mover_waits_for_a_reader() {
-        let reader = access(&[], &[], &["a.rs"], &[]);
-        let mover = access(&[], &["a.rs"], &[], &[]);
-        assert_eq!(mover.conflicts(&reader).as_deref(), Some("a.rs"));
-        // Reads take no place in the queue line.
-        assert!(mover.conflicts_in_queue(&reader).is_none());
-    }
-
-    #[test]
-    fn move_conflicts_with_edit_and_move() {
-        let mover = access(&[], &["a.rs"], &[], &[]);
-        assert!(mover.conflicts(&access(&["a.rs"], &[], &[], &[])).is_some());
-        assert!(mover.conflicts(&access(&[], &["a.rs"], &[], &[])).is_some());
-        assert!(
-            mover
-                .conflicts_in_queue(&access(&["a.rs"], &[], &[], &[]))
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn folder_and_file_conflict_by_containment() {
-        let folder = access(&["src/"], &[], &[], &[]);
-        let inside = access(&["src/a.rs"], &[], &[], &[]);
-        let sibling = access(&["srcs/a.rs"], &[], &[], &[]);
-        assert_eq!(folder.conflicts(&inside).as_deref(), Some("src/"));
-        assert_eq!(inside.conflicts(&folder).as_deref(), Some("src/a.rs"));
-        assert!(folder.conflicts(&sibling).is_none());
-        assert!(
-            folder
-                .conflicts(&access(&["src/"], &[], &[], &[]))
-                .is_some()
-        );
-        let deeper = access(&["src/deep/"], &[], &[], &[]);
-        assert!(folder.conflicts(&deeper).is_some());
-        // The same path without the slash is still the folder itself.
-        assert!(folder.conflicts(&access(&["src"], &[], &[], &[])).is_some());
-    }
-
-    #[test]
-    fn shared_never_conflicts() {
-        let left = access(&[], &[], &[], &["Cargo.lock"]);
+        let pair = access(&["a.rs", "b.rs"], &[], &[], &[]);
+        let folder = edits("src/");
+        let inside = edits("src/a.rs");
+        let shared = access(&[], &[], &[], &["Cargo.lock"]);
         let all = ["Cargo.lock"];
-        let right = access(&all, &all, &all, &all);
-        assert!(left.conflicts(&right).is_none());
-        assert!(right.conflicts(&left).is_none());
-        assert!(left.conflicts_in_queue(&right).is_none());
-    }
-
-    #[test]
-    fn empty_access_never_conflicts() {
+        let everything = access(&all, &all, &all, &all);
         let busy = access(&["a.rs"], &["b.rs"], &["c.rs"], &[]);
         let none = JobAccess::default();
-        assert!(none.conflicts(&busy).is_none());
-        assert!(busy.conflicts(&none).is_none());
-        assert!(none.conflicts_in_queue(&busy).is_none());
+        // (left, right, conflicts, conflicts_in_queue when the case checks it)
+        let cases = [
+            (&pair, &edits("b.rs"), Names("b.rs"), Some(Names("b.rs"))),
+            (&pair, &edits("c.rs"), Clear, None),
+            // A read is never held by an edit.
+            (&reader, &editor, Clear, Some(Clear)),
+            (&editor, &reader, Clear, Some(Clear)),
+            // A move holds readers back and waits for them; reads take no place in the
+            // queue line.
+            (&reader, &mover, Names("a.rs"), None),
+            (&mover, &reader, Names("a.rs"), Some(Clear)),
+            (&mover, &editor, Conflict, Some(Conflict)),
+            (&mover, &mover, Conflict, None),
+            // Folders and files conflict by containment.
+            (&folder, &inside, Names("src/"), None),
+            (&inside, &folder, Names("src/a.rs"), None),
+            (&folder, &edits("srcs/a.rs"), Clear, None),
+            (&folder, &folder, Conflict, None),
+            (&folder, &edits("src/deep/"), Conflict, None),
+            // The same path without the slash is still the folder itself.
+            (&folder, &edits("src"), Conflict, None),
+            // Shared paths and an empty access never conflict.
+            (&shared, &everything, Clear, Some(Clear)),
+            (&everything, &shared, Clear, None),
+            (&none, &busy, Clear, Some(Clear)),
+            (&busy, &none, Clear, None),
+        ];
+        let check = |found: Option<String>, want: &Want, case: usize| match want {
+            Names(path) => assert_eq!(found.as_deref(), Some(*path), "case {case}"),
+            Conflict => assert!(found.is_some(), "case {case}"),
+            Clear => assert_eq!(found, None, "case {case}"),
+        };
+        for (case, (left, right, now, queued)) in cases.iter().enumerate() {
+            check(left.conflicts(right), now, case);
+            if let Some(queued) = queued {
+                check(left.conflicts_in_queue(right), queued, case);
+            }
+        }
     }
 
     #[test]

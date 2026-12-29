@@ -605,19 +605,47 @@ mod tests {
     }
 
     #[test]
-    fn old_job_json_without_merge_fields_still_loads() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let room = Room::init(temp.path())?;
-        let jobs = Jobs::new(&room);
-        fs::create_dir_all(&jobs.0)?;
-        let job = Job::running("old".into(), "codex", &Config::default(), "", process::id());
-        let mut value = serde_json::to_value(&job)?;
-        assert!(value.get("merge").is_none());
-        value.as_object_mut().unwrap().remove("merge_started");
-        fs::write(jobs.path("old", "json")?, serde_json::to_vec(&value)?)?;
-        let loaded = jobs.read("old")?;
-        assert!(loaded.merge.is_none());
-        assert_eq!(statusline_jobs(room.path()).len(), 1);
+    fn old_job_json_without_newer_fields_still_loads() -> Result<()> {
+        type Strip = fn(&mut Value);
+        type Check = fn(&Jobs, &Job) -> Result<()>;
+        let cases: [(&str, Strip, Check); 2] = [
+            (
+                "old",
+                |value| {
+                    assert!(value.get("merge").is_none());
+                    value.as_object_mut().unwrap().remove("merge_started");
+                },
+                |_, loaded| {
+                    assert!(loaded.merge.is_none());
+                    Ok(())
+                },
+            ),
+            (
+                "oldst",
+                |value| {
+                    assert!(value.get("stages").is_some());
+                    value.as_object_mut().unwrap().remove("stages");
+                },
+                |jobs, loaded| {
+                    assert!(loaded.stages.is_empty());
+                    assert_eq!(jobs.view(loaded, 100)?["stages"], json!({}));
+                    Ok(())
+                },
+            ),
+        ];
+        for (id, strip, check) in cases {
+            let temp = tempfile::tempdir()?;
+            let room = Room::init(temp.path())?;
+            let jobs = Jobs::new(&room);
+            fs::create_dir_all(&jobs.0)?;
+            let job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+            let mut value = serde_json::to_value(&job)?;
+            strip(&mut value);
+            fs::write(jobs.path(id, "json")?, serde_json::to_vec(&value)?)?;
+            let loaded = jobs.read(id)?;
+            assert_eq!(statusline_jobs(room.path()).len(), 1, "{id}");
+            check(&jobs, &loaded)?;
+        }
         Ok(())
     }
 
@@ -724,31 +752,6 @@ mod tests {
         assert!(stages.commit_sealed.is_none());
         assert!(stages.gate_memory_granted.is_none());
         assert!(stages.test_commands.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn old_job_json_without_stages_still_loads() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let room = Room::init(temp.path())?;
-        let jobs = Jobs::new(&room);
-        fs::create_dir_all(&jobs.0)?;
-        let job = Job::running(
-            "oldst".into(),
-            "codex",
-            &Config::default(),
-            "",
-            process::id(),
-        );
-        let mut value = serde_json::to_value(&job)?;
-        assert!(value.get("stages").is_some());
-        value.as_object_mut().unwrap().remove("stages");
-        fs::write(jobs.path("oldst", "json")?, serde_json::to_vec(&value)?)?;
-        let loaded = jobs.read("oldst")?;
-        assert!(loaded.stages.is_empty());
-        assert_eq!(statusline_jobs(room.path()).len(), 1);
-        let view = jobs.view(&loaded, 100)?;
-        assert_eq!(view["stages"], json!({}));
         Ok(())
     }
 }

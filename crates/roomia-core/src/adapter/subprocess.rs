@@ -793,52 +793,40 @@ mod tests {
 
     #[test]
     fn a_missing_program_gets_a_clear_install_message() {
-        let error = spawn_checked(
-            Command::new("/nonexistent/roomia-test-cli"),
-            Duration::from_secs(5),
-            |_| Ok(()),
-            || Ok(()),
-        )
-        .err()
-        .expect("a missing program cannot start");
-        assert!(
-            error
-                .to_string()
-                .contains("roomia-test-cli is not installed. Install it and ensure it is on PATH.")
-        );
-    }
-
-    #[test]
-    fn missing_bubblewrap_names_supported_install_commands() {
-        let error = spawn_checked(
-            Command::new("/nonexistent/bwrap"),
-            Duration::from_secs(5),
-            |_| Ok(()),
-            || Ok(()),
-        )
-        .err()
-        .expect("a missing program cannot start");
-        let message = error.to_string();
-        assert!(
-            message.contains("bubblewrap (bwrap) is not installed"),
-            "{message}"
-        );
-        assert!(message.contains("pacman -S bubblewrap"), "{message}");
-        assert!(message.contains("apt install bubblewrap"), "{message}");
-    }
-
-    #[test]
-    fn missing_git_names_the_package_to_install() {
-        let error = spawn_checked(
-            Command::new("/nonexistent/git"),
-            Duration::from_secs(5),
-            |_| Ok(()),
-            || Ok(()),
-        )
-        .err()
-        .expect("a missing program cannot start");
+        let message = |program: &str| {
+            spawn_checked(
+                Command::new(program),
+                Duration::from_secs(5),
+                |_| Ok(()),
+                || Ok(()),
+            )
+            .err()
+            .expect("a missing program cannot start")
+            .to_string()
+        };
+        let cases: [(&str, &[&str]); 2] = [
+            (
+                "/nonexistent/roomia-test-cli",
+                &["roomia-test-cli is not installed. Install it and ensure it is on PATH."],
+            ),
+            (
+                "/nonexistent/bwrap",
+                &[
+                    "bubblewrap (bwrap) is not installed",
+                    "pacman -S bubblewrap",
+                    "apt install bubblewrap",
+                ],
+            ),
+        ];
+        for (program, parts) in cases {
+            let message = message(program);
+            for part in parts {
+                assert!(message.contains(part), "{program}: {message}");
+            }
+        }
+        // Git's message is pinned whole.
         assert_eq!(
-            error.to_string(),
+            message("/nonexistent/git"),
             "git was not found in the system's program folders (roomia never takes it from PATH). Install the git package, or set ROOMIA_GIT to the full path of git."
         );
     }

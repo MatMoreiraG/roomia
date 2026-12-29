@@ -1763,6 +1763,14 @@ hide = [
             let policy = RoomPolicy::parse(&format!("[merge]\non_conflict = \"{value}\"{extra}"))?;
             assert_eq!(policy.merge.on_conflict, expected);
         }
+        // The resolver needs a resolver agent.
+        let message = error("[merge]\non_conflict = \"resolver\"");
+        assert!(message.contains("resolver_agent"), "{message}");
+        let message = error("[merge]\non_conflict = \"resolver\"\nresolver_agent = \"  \"");
+        assert!(message.contains("resolver_agent"), "{message}");
+        let policy =
+            RoomPolicy::parse("[merge]\non_conflict = \"resolver\"\nresolver_agent = \"fixer\"")?;
+        assert_eq!(policy.merge.resolver_agent, "fixer");
         let message = error("[merge]\non_conflict = \"later\"");
         assert!(message.contains("on_conflict"), "{message}");
         let message = error("[merge]\nland_when_dirty = \"sometimes\"");
@@ -1773,18 +1781,6 @@ hide = [
                 .land_when_dirty,
             LandWhenDirty::Never
         );
-        Ok(())
-    }
-
-    #[test]
-    fn resolver_on_conflict_requires_resolver_agent() -> Result<()> {
-        let message = error("[merge]\non_conflict = \"resolver\"");
-        assert!(message.contains("resolver_agent"), "{message}");
-        let message = error("[merge]\non_conflict = \"resolver\"\nresolver_agent = \"  \"");
-        assert!(message.contains("resolver_agent"), "{message}");
-        let policy =
-            RoomPolicy::parse("[merge]\non_conflict = \"resolver\"\nresolver_agent = \"fixer\"")?;
-        assert_eq!(policy.merge.resolver_agent, "fixer");
         Ok(())
     }
 

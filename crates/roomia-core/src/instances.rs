@@ -1232,13 +1232,14 @@ mod tests {
     }
 
     #[test]
-    fn claude_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
-        check_status_commands(Agent::Claude, "CLAUDE_CONFIG_DIR", "auth status")
-    }
-
-    #[test]
-    fn codex_status_is_quiet_and_checks_the_selected_account() -> Result<()> {
-        check_status_commands(Agent::Codex, "CODEX_HOME", "login status")
+    fn status_is_quiet_and_checks_the_selected_account() -> Result<()> {
+        for (agent, variable, args) in [
+            (Agent::Claude, "CLAUDE_CONFIG_DIR", "auth status"),
+            (Agent::Codex, "CODEX_HOME", "login status"),
+        ] {
+            check_status_commands(agent, variable, args)?;
+        }
+        Ok(())
     }
 
     /// #340: no status command runs for an account with a saved token or key; a login account in

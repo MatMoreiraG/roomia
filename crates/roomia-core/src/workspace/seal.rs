@@ -747,32 +747,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn refuses_modified_job_alternates_and_object_symlinks() -> Result<()> {
-        let (_dir, project) = worktree_project()?;
-        let room = Room::init(&project)?;
-        let job = Worktree::create(&room, "alternates")?;
-        let objects = job.common_git_dir.join("objects");
-        let alternates = objects.join("info/alternates");
-        fs::write(&alternates, b"/elsewhere\n")?;
-        assert!(
-            job.verify_objects()
-                .unwrap_err()
-                .to_string()
-                .contains("alternates")
-        );
-        fs::write(&alternates, &job.alternates)?;
-        std::os::unix::fs::symlink(&job.shared_objects, objects.join("00"))?;
-        assert!(
-            job.verify_objects()
-                .unwrap_err()
-                .to_string()
-                .contains("invalid job object")
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn seal_refuses_each_tamper_case() -> Result<()> {
         type Tamper = fn(&Worktree) -> Result<()>;
         let cases: [(&str, Tamper, &str); 9] = [

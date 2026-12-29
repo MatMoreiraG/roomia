@@ -1392,18 +1392,15 @@ mod tests {
             return_time("resets at 09:00", now),
             Some(at("2026-12-13T09:00:00Z"))
         );
-    }
-
-    #[test]
-    fn return_time_is_none_without_a_time() {
-        let now = at("2026-12-12T10:00:00Z");
-        assert_eq!(return_time("", now), None);
-        assert_eq!(
-            return_time("rate limit reached, try again later", now),
-            None
-        );
-        assert_eq!(return_time("resets at noon in a while", now), None);
-        assert_eq!(return_time("ended 2026-12-11T09:00:00Z", now), None);
+        // Without a time to come there is none.
+        for text in [
+            "",
+            "rate limit reached, try again later",
+            "resets at noon in a while",
+            "ended 2026-12-11T09:00:00Z",
+        ] {
+            assert_eq!(return_time(text, now), None, "{text:?}");
+        }
     }
 
     #[test]
@@ -1497,17 +1494,20 @@ mod tests {
             filter_usable_providers(model_prefixes(&models)),
             ["cloudflare-workers-ai", "groq"]
         );
+        // The local provider is not a quota provider.
+        let models = ["local/local", "groq/llama", "github-copilot/gpt"].map(str::to_owned);
+        assert_eq!(filter_usable_providers(model_prefixes(&models)), ["groq"]);
     }
 
     #[test]
-    fn plain_catalog_classifies_providers_by_their_free_models() -> Result<()> {
+    fn catalogs_classify_providers_by_their_free_or_zero_cost_models() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let config = Config {
             home: dir.path().to_owned(),
             ..Config::default()
         };
-        let mut catalog = opencode::Models::default();
-        catalog.models = [
+        let mut plain = opencode::Models::default();
+        plain.models = [
             "openrouter/vendor/model",
             "openrouter/vendor/model:free",
             "kenari/paid",
@@ -1522,18 +1522,45 @@ mod tests {
         ]
         .map(str::to_owned)
         .to_vec();
+        // A catalog with costs goes by the zero-cost models.
+        let mut priced = opencode::Models::default();
+        priced.has_catalog_costs = true;
+        priced.models = [
+            "cheapllm/a",
+            "cheapllm/b",
+            "inferall/nvidia/nemotron",
+            "mixed/free",
+            "mixed/priced",
+            "priced/a",
+            "unpriced/a",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        priced.zero_cost = [
+            "cheapllm/a",
+            "cheapllm/b",
+            "inferall/nvidia/nemotron",
+            "mixed/free",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let overrides = ProviderOverrides::default();
         let now = at("2026-12-12T10:00:00Z");
-        for (name, class) in [
-            ("openrouter", ProviderClass::FreeTier),
-            ("kenari", ProviderClass::FreeTier),
-            ("tokenharbor", ProviderClass::FreeTier),
-            ("all-free", ProviderClass::Free),
-            ("cloudflare-workers-ai", ProviderClass::FreeTier),
-            ("groq", ProviderClass::FreeTier),
-            ("paid", ProviderClass::Paid),
+        for (catalog, name, class) in [
+            (&plain, "openrouter", ProviderClass::FreeTier),
+            (&plain, "kenari", ProviderClass::FreeTier),
+            (&plain, "tokenharbor", ProviderClass::FreeTier),
+            (&plain, "all-free", ProviderClass::Free),
+            (&plain, "cloudflare-workers-ai", ProviderClass::FreeTier),
+            (&plain, "groq", ProviderClass::FreeTier),
+            (&plain, "paid", ProviderClass::Paid),
+            (&priced, "cheapllm", ProviderClass::Free),
+            (&priced, "inferall", ProviderClass::Free),
+            (&priced, "mixed", ProviderClass::FreeTier),
+            (&priced, "priced", ProviderClass::Paid),
+            (&priced, "unpriced", ProviderClass::Paid),
         ] {
-            let status = provider_status(&config, &catalog, &overrides, name.to_owned(), now);
+            let status = provider_status(&config, catalog, &overrides, name.to_owned(), now);
             assert_eq!(status.class, class, "{name}");
         }
         Ok(())
@@ -1606,55 +1633,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("provider 'nvidia'"), "{error}");
-        Ok(())
-    }
-
-    #[test]
-    fn local_provider_is_not_a_quota_provider() {
-        let models = ["local/local", "groq/llama", "github-copilot/gpt"].map(str::to_owned);
-        assert_eq!(filter_usable_providers(model_prefixes(&models)), ["groq"]);
-    }
-
-    #[test]
-    fn catalog_costs_classify_providers_by_their_zero_cost_models() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let config = Config {
-            home: dir.path().to_owned(),
-            ..Config::default()
-        };
-        let mut catalog = opencode::Models::default();
-        catalog.has_catalog_costs = true;
-        catalog.models = [
-            "cheapllm/a",
-            "cheapllm/b",
-            "inferall/nvidia/nemotron",
-            "mixed/free",
-            "mixed/priced",
-            "priced/a",
-            "unpriced/a",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        catalog.zero_cost = [
-            "cheapllm/a",
-            "cheapllm/b",
-            "inferall/nvidia/nemotron",
-            "mixed/free",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        let overrides = ProviderOverrides::default();
-        let now = at("2026-12-12T10:00:00Z");
-        for (name, class) in [
-            ("cheapllm", ProviderClass::Free),
-            ("inferall", ProviderClass::Free),
-            ("mixed", ProviderClass::FreeTier),
-            ("priced", ProviderClass::Paid),
-            ("unpriced", ProviderClass::Paid),
-        ] {
-            let status = provider_status(&config, &catalog, &overrides, name.to_owned(), now);
-            assert_eq!(status.class, class, "{name}");
-        }
         Ok(())
     }
 

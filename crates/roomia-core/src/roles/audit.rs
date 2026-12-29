@@ -1337,18 +1337,13 @@ mod tests {
         Ok(before.violation(&after, &called, &report))
     }
 
+    /// The sandbox clears a read-only call of a room file, never of a workspace file.
     #[test]
-    fn a_sandboxed_read_only_call_is_not_blamed_for_a_room_file() -> Result<()> {
+    fn a_read_only_call_is_blamed_for_what_the_sandbox_did_not_protect() -> Result<()> {
         for rank in [0, 1] {
             let blamed = read_only_blame(rank, true, &[".roomia/board.md"])?;
             assert!(blamed.is_none(), "{}", blamed.unwrap());
-        }
-        Ok(())
-    }
 
-    #[test]
-    fn an_unsandboxed_read_only_call_is_blamed_for_a_room_file() -> Result<()> {
-        for rank in [0, 1] {
             let blamed = read_only_blame(rank, false, &[".roomia/board.md"])?
                 .context("expected a violation")?;
             assert_eq!(
@@ -1361,13 +1356,7 @@ mod tests {
                 "{blamed}"
             );
             assert!(blamed.contains("board.md"), "{blamed}");
-        }
-        Ok(())
-    }
 
-    #[test]
-    fn a_sandboxed_read_only_call_is_still_blamed_for_workspace_files() -> Result<()> {
-        for rank in [0, 1] {
             let changed = [".roomia/board.md", "lib.rs", "deploy/settings"];
             let blamed = read_only_blame(rank, true, &changed)?.context("expected a violation")?;
             assert!(blamed.contains("protected path changed"), "{blamed}");
