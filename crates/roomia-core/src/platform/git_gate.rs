@@ -1516,11 +1516,11 @@ mod tests {
     fn a_url_with_a_password_is_never_rewritten_or_stored() {
         let remote = |url: &str| format!("[remote \"o\"]\nurl = {url}\n");
         // It needs the header as well, so the file stays as it was.
-        let repo = remote("https://ada:PASS@git.example.invalid/team/a");
+        let repo = remote("https://eve:PASS@git.example.invalid/team/a");
         let (gate, plans) = plan_in(&repo, true, &[TEAM]);
         assert!(plans[0].is_empty() && gate.is_empty());
         // Without a header git reaches it as before.
-        let repo = remote("https://ada:PASS@git.example.invalid/other/a");
+        let repo = remote("https://eve:PASS@git.example.invalid/other/a");
         let (gate, plans) = plan_in(&repo, true, &[TEAM]);
         assert_eq!(rewritten(&plans[0]), ["https://git.example.invalid/team/"]);
         let mut texts = vec![
@@ -1532,8 +1532,9 @@ mod tests {
             texts.push(String::from_utf8_lossy(sub).into_owned());
             texts.push(value_of(entry));
         }
+        // Not a name that the gate's random hex token can hold.
         for text in texts {
-            assert!(!text.contains("PASS") && !text.contains("ada"), "{text}");
+            assert!(!text.contains("PASS") && !text.contains("eve"), "{text}");
         }
     }
 
