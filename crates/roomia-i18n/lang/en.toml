@@ -469,7 +469,7 @@
 "memory.refresh_estimate" = "Estimated: {tokens} tokens in {calls} calls"
 "memory.refresh_estimate_over_budget" = "Estimated: {tokens} tokens in {calls} calls, over today's budget"
 "memory.refresh_needs_setup" = "This room has no file inventory. Building it also updates the generated parts of your notes. No agent is called."
-"memory.refreshing_progress" ="Refreshing: {done} of {count} notes done"
+"memory.refreshing_progress" = "Refreshing: {done} of {count} notes done"
 "memory.review_counts" = "Reviewed and current: {current} · never reviewed: {never} · changed since the last review: {changed}"
 "memory.review_estimate" = "Estimated: {notes} notes in {calls} calls, {tokens} tokens"
 "memory.review_estimate_over_budget" = "Estimated: {notes} notes in {calls} calls, {tokens} tokens, over today's budget"
