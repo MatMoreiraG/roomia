@@ -27,12 +27,17 @@ impl ProjectView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sub == ProjectSub::Issues {
-            if self.issues.key(&event.keystroke) {
-                cx.notify();
-                cx.stop_propagation();
+        // Only the Files sub-tab has the listing's keys; the others take none yet.
+        match self.sub {
+            ProjectSub::Files => {}
+            ProjectSub::Issues => {
+                if self.issues.key(&event.keystroke) {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                return;
             }
-            return;
+            ProjectSub::Changes | ProjectSub::Prs | ProjectSub::Ci | ProjectSub::Commits => return,
         }
         let stroke = &event.keystroke;
         if let Some(goto) = &mut self.goto {
