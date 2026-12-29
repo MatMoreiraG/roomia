@@ -15,12 +15,27 @@ pub const LIMIT: usize = 300;
 /// Data older than this is read again when the sub-tab is opened.
 pub const MAX_AGE: Duration = Duration::from_secs(2 * 60);
 
-/// The Project tab's two sub-tabs.
+/// The Project tab's six sub-tabs, in the order of the approved mockup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProjectSub {
     #[default]
     Files,
+    Changes,
     Issues,
+    Prs,
+    Ci,
+    Commits,
+}
+
+impl ProjectSub {
+    pub const ALL: [ProjectSub; 6] = [
+        ProjectSub::Files,
+        ProjectSub::Changes,
+        ProjectSub::Issues,
+        ProjectSub::Prs,
+        ProjectSub::Ci,
+        ProjectSub::Commits,
+    ];
 }
 
 /// Whether opening the sub-tab reads again. `age` is `None` when nothing was read yet.
