@@ -429,6 +429,17 @@ impl RoomiaApp {
             .into_any_element()
     }
 
+    /// Shows the terminal of the pane of `room`, where the person has to act.
+    pub(super) fn show_leader_terminal(&mut self, room: &Path, cx: &mut Context<Self>) {
+        self.leader_chats
+            .chosen
+            .insert(room.to_owned(), LeaderViewMode::Terminal);
+        if self.shell.selected() == Some(room) {
+            self.focus_pending = true;
+        }
+        cx.notify();
+    }
+
     fn toggle_leader_view(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let next = if self.shows_leader_chat(room) {
             LeaderViewMode::Terminal
