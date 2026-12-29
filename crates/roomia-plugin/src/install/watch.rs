@@ -1,7 +1,7 @@
 use super::*;
 
-/// What changes whenever a file or the entries of a folder do: device and inode, and the change
-/// time in seconds and nanoseconds, which no program can set.
+/// Changes whenever a file or folder entries change: device, inode, and ctime in seconds and
+/// nanoseconds, which no program can set.
 type Stamp = ((u64, u64), (i64, i64));
 
 /// `None` when there is nothing to stamp, and always on systems without such a change time.
@@ -19,8 +19,8 @@ fn stamp(path: &Path) -> Option<Stamp> {
     }
 }
 
-/// A file changed less than this before it was read can change again within the same tick of the
-/// file system's clock and keep its stamp. Two seconds is the coarsest tick in use (FAT).
+/// A file changed less than this before being read can change again within the same filesystem
+/// clock tick and keep its stamp. Two seconds is the coarsest tick (FAT).
 const STAMP_SETTLE_SECS: i64 = 2;
 
 /// The last complete scan of the installed versions of one plugin.
@@ -31,9 +31,9 @@ struct OriginScan {
     replaced: bool,
 }
 
-/// Tells a broker whether the origin of its plugin is replaced. It asks on every import and every
-/// 100 ms of a fetch, so the manifests are parsed again only after one of them, a pin or the
-/// plugin's folder changed.
+/// Tells a broker whether its plugin's origin is replaced. Asked on every import and every
+/// 100 ms of a fetch, so manifests are reparsed only after a manifest, pin or plugin folder
+/// changes.
 #[derive(Debug, Default)]
 pub(crate) struct OriginWatch {
     last: RefCell<Option<OriginScan>>,
@@ -42,10 +42,10 @@ pub(crate) struct OriginWatch {
 }
 
 impl OriginWatch {
-    /// Whether an installed version of the plugin has another origin than `manifest`, as after an
-    /// adoption, or an unfinished adoption moves its state away. Always ask with the same plugin.
-    /// Takes no lock: the broker asks while it holds the grants file, which an adoption waits for
-    /// while it holds the install lock.
+    /// Whether an installed version has another origin than `manifest` (as after adoption) or
+    /// an unfinished adoption moves its state. Always ask with the same plugin. Takes no lock:
+    /// the broker asks while holding the grants file, which adoption waits for under the
+    /// install lock.
     pub(crate) fn replaced(&self, plugins: &Path, manifest: &Manifest) -> bool {
         self.replaced_at(plugins, manifest, Utc::now().timestamp())
     }
@@ -69,8 +69,8 @@ impl OriginWatch {
     }
 }
 
-/// Compare the origin of every version in `dir` with that of `manifest`. The scan is returned only
-/// if it can stand for a later one: everything was readable and nothing changed just before.
+/// Compare every version's origin in `dir` with `manifest`. Returns the scan only if it can
+/// stand for a later one: everything was readable and nothing changed just before.
 fn scan_origins(dir: &Path, manifest: &Manifest, now: i64) -> (bool, Option<OriginScan>) {
     // Each stamp is taken before its file is read, so a change in between shows next time.
     let folder = stamp(dir);

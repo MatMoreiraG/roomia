@@ -1,7 +1,6 @@
 use super::*;
 
-/// What a tool call shares: the room, its arguments and the connection it came in on, plus the
-/// readers for typed arguments.
+/// Shared tool call data: room, arguments, connection, and typed-argument readers.
 pub(super) struct ToolContext<'a, W: Fn(Option<Value>)> {
     pub(super) room: &'a Room,
     pub(super) args: &'a Value,
@@ -78,12 +77,11 @@ impl<W: Fn(Option<Value>)> ToolContext<'_, W> {
     }
 }
 
-/// Runs a tool call under the leader's mail rule. While the leader's mailbox holds unread mail,
-/// every tool but readmail and job_cancel returns the mail instead of running; returning it
-/// counts as reading it. Mail that only says provisional results are ready is informational: the
-/// call runs, and the mail comes back beside its reply, for the caller to mark read once that
-/// reply is written. Called agents (ROOMIA_ROLE set, as human_command checks) are not the leader
-/// and are not blocked.
+/// Runs a tool call under the leader's mail rule. With unread mail, every tool except readmail
+/// and job_cancel returns the mail instead of running, which counts as reading it. Mail only
+/// saying provisional results are ready is informational: the call runs and the mail comes
+/// back beside its reply for the caller to mark read after writing it. Called agents
+/// (ROOMIA_ROLE set, as human_command checks) are not the leader and are not blocked.
 pub(super) fn gated_call(
     room: &Room,
     params: &Value,

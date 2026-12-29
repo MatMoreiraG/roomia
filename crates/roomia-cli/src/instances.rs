@@ -171,11 +171,10 @@ fn stale_accounts(
         .collect()
 }
 
-/// With `force`, every account counts as stale, so a deliberate manual refresh is not skipped by the
-/// 30 minute rule.
-/// Refresh each stale Claude account (a minimal paid call) and Codex account (its app-server, no
-/// model call). Returns one line per Claude or Codex account (and per other adapter when `named`); one failure never
-/// stops the rest.
+/// With `force`, every account counts as stale, so a manual refresh is not skipped by the
+/// 30-minute rule. Refresh each stale Claude account (a minimal paid call) and Codex account
+/// (its app-server, no model call). Returns one line per Claude or Codex account (and per
+/// other adapter when `named`); one failure never stops the rest.
 pub fn refresh_accounts(
     path: &Path,
     workspace: &Path,

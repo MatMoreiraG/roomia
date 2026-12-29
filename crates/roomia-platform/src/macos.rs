@@ -53,7 +53,7 @@ pub(crate) fn alive(pid: u32) -> bool {
     {
         return false;
     }
-    // libproc may refuse to describe a zombie that kill still finds; ps shows its state.
+    // libproc may omit a zombie that kill still finds; ps reports its state.
     crate::programs::command("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .stderr(std::process::Stdio::null())
@@ -132,8 +132,8 @@ fn process_arguments(pid: u32) -> io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
-/// `kern.bootsessionuuid`: a UUID made at each boot. Unlike `kern.boottime` it does not move
-/// when the clock is set.
+/// `kern.bootsessionuuid`: a UUID made each boot, unlike `kern.boottime`, which shifts when
+/// the clock is set.
 pub(crate) fn boot_id() -> Option<String> {
     let mut buffer = [0u8; 64];
     let mut size = buffer.len();
@@ -287,7 +287,7 @@ fn resident_bytes() -> Option<u64> {
 // libc points at the `mach2` crate for `mach_host_self`; it is not a dependency here.
 #[allow(deprecated)]
 fn available_bytes() -> Option<u64> {
-    // Each `mach_host_self` call adds a reference to the port, so ask once.
+    // Each `mach_host_self` call adds a port reference, so ask once.
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
     // SAFETY: mach_host_self has no preconditions.
     let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });

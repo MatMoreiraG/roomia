@@ -22,7 +22,7 @@ pub const MAX_BYTES: usize = 64 * 1024;
 
 /// The only target a plugin is built for.
 const TARGET: &str = "wasm32-unknown-unknown";
-/// Accepted by earlier versions of Roomia, although the runtime never offered WASI.
+/// Accepted by earlier Roomia versions although the runtime never offered WASI.
 const WASI_TARGET: &str = "wasm32-wasip2";
 const PLATFORMS: &[&str] = &["linux", "windows", "macos"];
 pub(crate) const COMMON: &[&str] = &[
@@ -198,10 +198,9 @@ impl Manifest {
         Self::parse_bytes(path, &read_bytes(path)?)
     }
 
-    /// Read the manifest of a package that an earlier Roomia installed or staged, only to
-    /// remove it, replace it or finish its adoption. A request for plugin secrets is dropped
-    /// here instead of refused, and the old `wasm32-wasip2` build target is accepted. Never
-    /// use this to install, run or export a plugin.
+    /// Read a manifest from an earlier Roomia install or staged package, only to remove,
+    /// replace or finish adopting it. Drops, rather than refuses, plugin secrets and accepts
+    /// the old `wasm32-wasip2` target. Never use this to install, run or export a plugin.
     pub(crate) fn read_previous(path: &Path) -> Result<Self, Vec<Problem>> {
         let bytes = read_bytes(path)?;
         let text = utf8(path, &bytes)?;

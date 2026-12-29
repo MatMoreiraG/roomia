@@ -1,6 +1,6 @@
-//! The Windows implementation: stubs that use only `std`. What `std` cannot do reports
-//! `ErrorKind::Unsupported` (or `None`/`false`/empty, as the neutral API documents); the real
-//! implementation (`windows-sys`) comes in a later step.
+//! Windows implementation: stubs using only `std`. What `std` cannot do reports
+//! `ErrorKind::Unsupported` (or `None`/`false`/empty, per the neutral API); the real
+//! `windows-sys` implementation comes later.
 
 use std::{
     borrow::Cow,
@@ -141,8 +141,8 @@ pub(crate) fn list() -> Vec<ProcInfo> {
     found
 }
 
-/// `pid` and the processes started under it. A parent id can outlive its process and be
-/// reused, so a child counts only when it started after the parent it names.
+/// `pid` and its descendants. A parent id can outlive its process and be reused, so a child
+/// counts only when it started after the parent it names.
 fn tree(pid: u32) -> Vec<u32> {
     let processes = list();
     let mut tree = vec![pid];
@@ -173,8 +173,8 @@ fn terminate(pid: u32) -> bool {
     unsafe { win32::TerminateProcess(process.0, 1) != 0 }
 }
 
-/// Open `pid` with `access`; `Ok(None)` when no process has that id, an error when the
-/// system refuses to open it.
+/// Open `pid` with `access`; `Ok(None)` when no such id exists, an error when the system
+/// refuses to open it.
 fn open_existing(pid: u32, access: u32) -> io::Result<Option<ProcessHandle>> {
     if pid == 0 {
         return Ok(None);
