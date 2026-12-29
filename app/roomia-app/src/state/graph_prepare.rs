@@ -12,6 +12,7 @@
 
 use std::{
     collections::HashMap,
+    ops::Range,
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -22,6 +23,8 @@ use super::graph_entry::{entry_flags, without_entry_edges};
 use super::graph_filter::GraphFilter;
 use super::graph_importance::{Importance, ImportanceParams, importance};
 use super::graph_map::{BiomeMap, MapCache};
+use super::graph_placement::{FolderSpec, NoteSpec, PlacedRegion, RegionMap, ShapePlacement};
+use super::graph_shape::{GraphShape, Vec3};
 use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
 use super::lands::Lands;
 use super::map_level::{MapNote, map_input_with_links, region_slots};
@@ -71,6 +74,306 @@ fn graph_map(
     Some(cache.get(&input))
 }
 
+/// One decorative 3D point in a shape's point cloud, paired with its region index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
+pub struct ShapeDot {
+    pub position: Vec3,
+    pub region: u8,
+}
+
+/// One placed vault note in the immutable 3D note buffer.
+///
+/// Indexed 1-to-1 with [`PreparedGraph`] / `GraphState` nodes (`0..len`), so real adjacency
+/// (`edges`, `neighbours`, `incident`, `degree`), `info`, `importance` and `visible_mask` all
+/// address the same node index without indirection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
+pub struct NotePoint {
+    /// Node index in the vault graph (`0..notes.len()`).
+    pub node: usize,
+    /// Region index in `0..ShapeBuffer::regions().len()`.
+    pub region: u8,
+    /// Fixed 3D coordinate in shape space.
+    pub position: Vec3,
+    /// Deterministic 64-bit identity hash of the note's vault path.
+    pub identity_hash: u64,
+    /// Vault-wide importance score.
+    pub importance_score: f32,
+    /// Vault-wide importance rank (`0` = most important).
+    pub importance_rank: u32,
+    /// Total undirected link degree (excluding self-links).
+    pub degree: u32,
+    /// Whether the note is faded.
+    pub faded: bool,
+    /// Whether the note was created or checked in the last day.
+    pub recent: bool,
+    /// Whether the note is an entry page (no links in the graph).
+    pub entry: bool,
+}
+
+/// Immutable 3D shape and note buffers prepared off the UI thread for one [`GraphShape`].
+///
+/// Built alongside [`PreparedGraph`] in [`PreparedGraph::build_with_shape`] and re-projected
+/// off-thread via [`ShapeBuffer::with_shape`] or [`ShapeSwitchJob`]. Swapped into `GraphState`
+/// in O(1) via `Arc` without touching real adjacency or filtering: every vault note is present
+/// at its graph node index, and toggling [`GraphFilter`] updates only `visible_mask`.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub struct ShapeBuffer {
+    /// The 3D shape these coordinates belong to (`Brain`, `World`, or `Galaxy`).
+    pub shape: GraphShape,
+    /// Complete immutable placement (`RegionMap`, `ShapeCloud`, `PlacedRegion`s, `PlacedNote`s).
+    pub placement: Arc<ShapePlacement>,
+    /// Decorative region dots flattened by region (`0..regions().len()`).
+    pub decorative: Vec<ShapeDot>,
+    /// Slice range in [`Self::decorative`] for each region `0..regions().len()`.
+    pub region_dot_ranges: Vec<Range<usize>>,
+    /// Placed notes indexed 1-to-1 with `GraphState` nodes (`0..n`).
+    pub notes: Vec<NotePoint>,
+    /// Node indices ordered by descending importance (`(importance_rank, node)`), so bounded note
+    /// renderers can project the most important visible notes first in O(budget) without sorting.
+    pub notes_by_importance: Vec<usize>,
+    /// Node indices grouped by region (`region_notes[r]` is ordered by descending importance).
+    pub region_notes: Vec<Vec<usize>>,
+}
+
+fn build_decorative(placement: &ShapePlacement) -> (Vec<ShapeDot>, Vec<Range<usize>>) {
+    let total: usize = placement.cloud.regions.iter().map(Vec::len).sum();
+    let mut decorative = Vec::with_capacity(total);
+    let mut region_dot_ranges = Vec::with_capacity(placement.cloud.regions.len());
+    for (region, dots) in placement.cloud.regions.iter().enumerate() {
+        let start = decorative.len();
+        let region = region as u8;
+        decorative.extend(
+            dots.iter()
+                .copied()
+                .map(|position| ShapeDot { position, region }),
+        );
+        region_dot_ranges.push(start..decorative.len());
+    }
+    (decorative, region_dot_ranges)
+}
+
+#[allow(dead_code)]
+impl ShapeBuffer {
+    /// Complete immutable shape buffer for an empty vault (zero notes, `BASE_REGIONS` sections).
+    pub fn empty(shape: GraphShape) -> Self {
+        let placement = Arc::new(ShapePlacement::empty(shape));
+        let (decorative, region_dot_ranges) = build_decorative(&placement);
+        let region_notes = vec![Vec::new(); placement.regions.len()];
+        Self {
+            shape,
+            placement,
+            decorative,
+            region_dot_ranges,
+            notes: Vec::new(),
+            notes_by_importance: Vec::new(),
+            region_notes,
+        }
+    }
+
+    /// Builds immutable shape and note buffers from vault graph facts (off the UI thread).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_graph(
+        shape: GraphShape,
+        lands: &Lands,
+        paths: &[&str],
+        info: &[NodeInfo],
+        importance: &Importance,
+        degree: &[u32],
+        recent: &[bool],
+        entry: &[bool],
+    ) -> Self {
+        if paths.is_empty() {
+            return Self::empty(shape);
+        }
+        let folder_specs: Vec<FolderSpec> = lands
+            .list
+            .iter()
+            .map(|land| FolderSpec::new(land.key.as_ref(), land.name.as_ref()))
+            .collect();
+        let note_specs: Vec<NoteSpec> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, &path)| {
+                let folder = info.get(index).map_or("other", |item| item.folder.as_ref());
+                NoteSpec::new(path, folder)
+            })
+            .collect();
+        let placement = Arc::new(RegionMap::build(folder_specs).place(shape, &note_specs));
+        let (decorative, region_dot_ranges) = build_decorative(&placement);
+        let notes: Vec<NotePoint> = placement
+            .notes
+            .iter()
+            .enumerate()
+            .map(|(node, placed)| NotePoint {
+                node,
+                region: placed.region as u8,
+                position: placed.position,
+                identity_hash: placed.identity_hash,
+                importance_score: importance.score_of(node),
+                importance_rank: importance.rank_of(node),
+                degree: degree.get(node).copied().unwrap_or(0),
+                faded: info.get(node).is_some_and(|item| item.faded),
+                recent: recent.get(node).copied().unwrap_or(false),
+                entry: entry.get(node).copied().unwrap_or(false),
+            })
+            .collect();
+        let mut notes_by_importance: Vec<usize> = (0..notes.len()).collect();
+        notes_by_importance.sort_unstable_by_key(|&node| (notes[node].importance_rank, node));
+        let mut region_notes = vec![Vec::new(); placement.regions.len()];
+        for &node in &notes_by_importance {
+            let region = notes[node].region as usize;
+            if let Some(bucket) = region_notes.get_mut(region) {
+                bucket.push(node);
+            }
+        }
+        Self {
+            shape,
+            placement,
+            decorative,
+            region_dot_ranges,
+            notes,
+            notes_by_importance,
+            region_notes,
+        }
+    }
+
+    /// Re-projects the same regions and placed notes onto `shape`, keeping every folder's and
+    /// note's region index, importance order, and node indices unchanged.
+    pub fn with_shape(&self, shape: GraphShape) -> Self {
+        if shape == self.shape {
+            return self.clone();
+        }
+        let placement = Arc::new(self.placement.with_shape(shape));
+        let (decorative, region_dot_ranges) = build_decorative(&placement);
+        let notes: Vec<NotePoint> = self
+            .notes
+            .iter()
+            .zip(&placement.notes)
+            .map(|(&note, placed)| NotePoint {
+                position: placed.position,
+                region: placed.region as u8,
+                ..note
+            })
+            .collect();
+        Self {
+            shape,
+            placement,
+            decorative,
+            region_dot_ranges,
+            notes,
+            notes_by_importance: self.notes_by_importance.clone(),
+            region_notes: self.region_notes.clone(),
+        }
+    }
+
+    /// Region metadata and 3D centroids (`BASE_REGIONS` = 8 when empty, `1..=MAX_REGIONS` otherwise).
+    pub fn regions(&self) -> &[PlacedRegion] {
+        &self.placement.regions
+    }
+
+    /// Shape-independent folder-to-region assignment.
+    pub fn region_map(&self) -> &RegionMap {
+        &self.placement.region_map
+    }
+
+    /// Non-region context dots (the dotted ocean sphere for [`GraphShape::World`], empty otherwise).
+    pub fn background(&self) -> &[Vec3] {
+        &self.placement.cloud.background
+    }
+
+    /// Decorative dots belonging to region `region`.
+    pub fn region_dots(&self, region: usize) -> &[ShapeDot] {
+        self.region_dot_ranges
+            .get(region)
+            .and_then(|range| self.decorative.get(range.clone()))
+            .unwrap_or(&[])
+    }
+
+    /// Importance-ordered node indices belonging to region `region`.
+    pub fn region_notes(&self, region: usize) -> &[usize] {
+        self.region_notes.get(region).map_or(&[], Vec::as_slice)
+    }
+
+    /// Placed note metadata for graph node `node`.
+    pub fn note(&self, node: usize) -> Option<&NotePoint> {
+        self.notes.get(node)
+    }
+
+    /// Visible placed notes in descending importance order under `visible_mask`
+    /// (an empty mask means all notes are visible, matching `GraphState::is_visible`).
+    pub fn visible_notes<'a>(
+        &'a self,
+        visible_mask: &'a [bool],
+    ) -> impl Iterator<Item = &'a NotePoint> + 'a {
+        self.notes_by_importance.iter().filter_map(move |&node| {
+            visible_mask
+                .get(node)
+                .copied()
+                .unwrap_or(true)
+                .then(|| &self.notes[node])
+        })
+    }
+
+    /// Number of visible notes under `visible_mask`.
+    pub fn visible_note_count(&self, visible_mask: &[bool]) -> usize {
+        if visible_mask.is_empty() {
+            return self.notes.len();
+        }
+        (0..self.notes.len())
+            .filter(|&node| visible_mask.get(node).copied().unwrap_or(true))
+            .count()
+    }
+
+    /// Per-region counts of visible notes under `visible_mask`.
+    pub fn visible_region_counts(&self, visible_mask: &[bool]) -> Vec<usize> {
+        let mut counts = vec![0usize; self.placement.regions.len()];
+        for (node, note) in self.notes.iter().enumerate() {
+            if visible_mask.get(node).copied().unwrap_or(true)
+                && let Some(slot) = counts.get_mut(note.region as usize)
+            {
+                *slot += 1;
+            }
+        }
+        counts
+    }
+}
+
+/// Off-thread job that re-projects the current [`ShapeBuffer`] onto another [`GraphShape`]
+/// without rebuilding adjacency, importance, lands, or filters.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct ShapeSwitchJob {
+    pub(super) build: u64,
+    pub(super) target: GraphShape,
+    pub(super) source: Option<Arc<ShapeBuffer>>,
+}
+
+/// Finished off-thread shape re-projection, ready to be swapped into `GraphState` in O(1).
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct BuiltShape {
+    pub(super) build: u64,
+    pub(super) buffer: Arc<ShapeBuffer>,
+}
+
+#[allow(dead_code)]
+impl ShapeSwitchJob {
+    /// Re-projects the buffer onto the target shape. Pure function; run off the UI thread.
+    pub fn run(self) -> BuiltShape {
+        let buffer = match self.source {
+            Some(source) => Arc::new(source.with_shape(self.target)),
+            None => Arc::new(ShapeBuffer::empty(self.target)),
+        };
+        BuiltShape {
+            build: self.build,
+            buffer,
+        }
+    }
+}
+
 /// Everything a graph derives from its note list. Built by [`PreparedGraph::build`] on any
 /// thread, then swapped into a `GraphState` by `GraphState::apply`.
 #[derive(Debug, Default)]
@@ -91,6 +394,8 @@ pub struct PreparedGraph {
     pub(super) incident: Vec<Vec<u32>>,
     pub(super) by_path: HashMap<String, usize>,
     pub(super) input: Arc<GraphInput>,
+    /// Immutable 3D shape and note buffers prepared off the UI thread.
+    pub(super) shape_buffer: Option<Arc<ShapeBuffer>>,
 }
 
 impl PreparedGraph {
@@ -101,6 +406,17 @@ impl PreparedGraph {
         critical: &[String],
         indices: Vec<usize>,
         map_seed: u64,
+    ) -> Self {
+        Self::build_with_shape(notes, critical, indices, map_seed, GraphShape::default())
+    }
+
+    /// Like [`Self::build`], preparing the immutable 3D [`ShapeBuffer`] for `shape`.
+    pub fn build_with_shape(
+        notes: &[impl GraphFacts],
+        critical: &[String],
+        indices: Vec<usize>,
+        map_seed: u64,
+        shape: GraphShape,
     ) -> Self {
         let entry = entry_flags(notes);
         let edges = without_entry_edges(graph_edges(notes), &entry);
@@ -117,7 +433,7 @@ impl PreparedGraph {
         let paths: Vec<&str> = notes.iter().map(|note| note.path()).collect();
         let lands = Lands::decide(&paths, &edges);
         let land_of = |index: usize| lands.land_of(index).unwrap_or(0);
-        let info = notes
+        let info: Vec<NodeInfo> = notes
             .iter()
             .enumerate()
             .map(|(index, note)| NodeInfo {
@@ -144,7 +460,7 @@ impl PreparedGraph {
         let land_groups: Vec<usize> = (0..lands.list.len()).map(|i| lands.group(i)).collect();
         let groups = (0..notes.len()).map(|i| land_groups[land_of(i)]).collect();
         let today = chrono::Utc::now().date_naive();
-        let recent = notes
+        let recent: Vec<bool> = notes
             .iter()
             .map(|note| {
                 [note.created(), note.checked()]
@@ -174,6 +490,16 @@ impl PreparedGraph {
             fixed: Vec::new(),
             part: false,
         });
+        let shape_buffer = Some(Arc::new(ShapeBuffer::from_graph(
+            shape,
+            &lands,
+            &paths,
+            &info,
+            &importance,
+            &degree,
+            &recent,
+            &entry,
+        )));
         Self {
             indices,
             entry,
@@ -189,6 +515,7 @@ impl PreparedGraph {
             incident,
             by_path,
             input,
+            shape_buffer,
         }
     }
 }
@@ -232,6 +559,7 @@ pub struct GraphJob {
     snapshot: Shared,
     selected: Option<String>,
     filter: GraphFilter,
+    shape: GraphShape,
     /// Snapshots the UI thread replaced; freeing them here keeps that work off it.
     discard: Vec<Shared>,
 }
@@ -263,8 +591,16 @@ impl GraphJob {
             snapshot,
             selected,
             filter,
+            shape: GraphShape::default(),
             discard,
         }
+    }
+
+    /// Selects the 3D [`GraphShape`] to prepare for this rebuild.
+    #[allow(dead_code)]
+    pub fn with_shape(mut self, shape: GraphShape) -> Self {
+        self.shape = shape;
+        self
     }
 
     /// The whole preparation, run on a background thread. Edges and importance cover the whole
@@ -276,6 +612,7 @@ impl GraphJob {
             snapshot,
             selected,
             filter,
+            shape,
             discard,
         } = self;
         drop(discard);
@@ -294,10 +631,12 @@ impl GraphJob {
             Err(_) => None,
         };
         let graph = match indexed {
-            Some(facts) => PreparedGraph::build(facts, critical, indices, map_seed),
+            Some(facts) => {
+                PreparedGraph::build_with_shape(facts, critical, indices, map_seed, shape)
+            }
             None => {
                 let lite = GraphNote::from_notes(notes);
-                PreparedGraph::build(&lite, critical, indices, map_seed)
+                PreparedGraph::build_with_shape(&lite, critical, indices, map_seed, shape)
             }
         };
         let keep_selected = selected
@@ -588,5 +927,150 @@ mod tests {
         assert_eq!(gate.poll(at(40, start)), Gate::Idle, "the timer is armed");
         gate.timer_fired();
         assert_eq!(gate.poll(at(100, start)), Gate::Start);
+    }
+
+    #[test]
+    fn empty_vault_prepares_complete_shape_buffer_across_all_shapes() {
+        use super::super::graph_shape::BASE_REGIONS;
+
+        for shape in [GraphShape::Brain, GraphShape::World, GraphShape::Galaxy] {
+            let empty: &[GraphNote] = &[];
+            let prepared = PreparedGraph::build_with_shape(empty, &[], Vec::new(), 0, shape);
+            let buffer = prepared
+                .shape_buffer
+                .as_ref()
+                .expect("empty vault still prepares a complete shape buffer");
+            assert_eq!(buffer.shape, shape);
+            assert_eq!(buffer.regions().len(), BASE_REGIONS);
+            assert!(buffer.decorative.len() > 1000);
+            if shape == GraphShape::World {
+                assert!(buffer.background().len() > 5000);
+            } else {
+                assert!(buffer.background().is_empty());
+            }
+            assert!(buffer.notes.is_empty());
+            assert!(buffer.notes_by_importance.is_empty());
+            assert_eq!(buffer.region_notes.len(), BASE_REGIONS);
+            assert!(buffer.region_notes.iter().all(Vec::is_empty));
+            let mut covered = 0usize;
+            for region in 0..BASE_REGIONS {
+                let dots = buffer.region_dots(region);
+                assert!(dots.iter().all(|dot| dot.region as usize == region));
+                covered += dots.len();
+            }
+            assert_eq!(covered, buffer.decorative.len());
+        }
+    }
+
+    fn test_note(path: &str, body: &str, front: &str) -> MemoryNote {
+        use roomia_core::vault::{note::Note, stale::Staleness};
+
+        MemoryNote {
+            path: path.into(),
+            note: Note::parse(&format!("---\n{front}\n---\n{body}")),
+            state: Staleness::Fresh,
+        }
+    }
+
+    #[test]
+    fn graph_job_prepares_immutable_shape_and_note_buffers_with_adjacency_and_filtering() {
+        use std::path::PathBuf;
+
+        let notes = vec![
+            test_note("decisions/a.md", "[[modules/b]]", ""),
+            test_note("modules/b.md", "[[decisions/a]] [[sessions/s1]]", ""),
+            test_note("sessions/s1.md", "[[decisions/a]]", ""),
+            test_note("Start.md", "[[decisions/a]] [[modules/b]]", ""),
+        ];
+        let snapshot = Arc::new(Ok(Snapshot::new(
+            PathBuf::new(),
+            notes,
+            false,
+            Vec::new(),
+            42,
+        )));
+        let built = GraphJob::new(1, snapshot, None, GraphFilter::default(), Vec::new())
+            .with_shape(GraphShape::World)
+            .run();
+        let buffer = built
+            .graph
+            .shape_buffer
+            .as_ref()
+            .expect("GraphJob builds shape buffer off-thread");
+        assert_eq!(buffer.shape, GraphShape::World);
+        assert_eq!(buffer.notes.len(), 4);
+        assert!(buffer.background().len() > 5000);
+
+        // Real adjacency is preserved and every edge endpoint addresses the note buffer directly.
+        assert!(!built.graph.edges.is_empty());
+        for &(from, to) in &built.graph.edges {
+            assert_eq!(buffer.note(from).expect("from note").node, from);
+            assert_eq!(buffer.note(to).expect("to note").node, to);
+        }
+        for (i, item) in buffer.notes.iter().enumerate() {
+            assert_eq!(item.node, i);
+            assert_eq!(item.degree, built.graph.degree[i]);
+            assert_eq!(item.importance_rank, built.graph.importance.rank_of(i));
+            assert_eq!(item.entry, built.graph.entry[i]);
+            assert!(item.position.iter().all(|c| c.is_finite()));
+        }
+
+        // Importance order is precomputed for bounded note projection.
+        assert_eq!(buffer.notes_by_importance.len(), 4);
+        for pair in buffer.notes_by_importance.windows(2) {
+            let a = buffer.notes[pair[0]];
+            let b = buffer.notes[pair[1]];
+            assert!((a.importance_rank, a.node) <= (b.importance_rank, b.node));
+        }
+
+        // Default GraphFilter hides sessions/s1.md while keeping it in the immutable buffer.
+        assert_eq!(built.visible_mask, vec![true, true, false, true]);
+        assert_eq!(buffer.visible_note_count(&built.visible_mask), 3);
+        let visible_nodes: Vec<usize> = buffer
+            .visible_notes(&built.visible_mask)
+            .map(|n| n.node)
+            .collect();
+        assert_eq!(visible_nodes.len(), 3);
+        assert!(!visible_nodes.contains(&2));
+        let region_counts = buffer.visible_region_counts(&built.visible_mask);
+        assert_eq!(region_counts.iter().sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn shape_buffer_with_shape_preserves_regions_order_and_round_trips() {
+        let notes = vec![
+            test_note("decisions/one.md", "[[modules/two]]", ""),
+            test_note("modules/two.md", "[[concepts/three]]", ""),
+            test_note("concepts/three.md", "", ""),
+        ];
+        let prepared = PreparedGraph::build_with_shape(
+            &notes,
+            &[],
+            (0..notes.len()).collect(),
+            7,
+            GraphShape::Brain,
+        );
+        let brain = prepared.shape_buffer.expect("brain buffer");
+        let world = brain.with_shape(GraphShape::World);
+        let galaxy = world.with_shape(GraphShape::Galaxy);
+        let back = galaxy.with_shape(GraphShape::Brain);
+
+        assert_eq!(brain.region_map(), world.region_map());
+        assert_eq!(brain.region_map(), galaxy.region_map());
+        assert_eq!(brain.notes_by_importance, world.notes_by_importance);
+        assert_eq!(brain.region_notes, galaxy.region_notes);
+        assert_eq!(*brain, back);
+
+        for i in 0..notes.len() {
+            assert_eq!(brain.notes[i].region, world.notes[i].region);
+            assert_eq!(brain.notes[i].region, galaxy.notes[i].region);
+            assert_eq!(brain.notes[i].degree, world.notes[i].degree);
+            assert_eq!(
+                brain.notes[i].importance_rank,
+                galaxy.notes[i].importance_rank
+            );
+            assert_ne!(brain.notes[i].position, world.notes[i].position);
+            assert_ne!(world.notes[i].position, galaxy.notes[i].position);
+        }
     }
 }

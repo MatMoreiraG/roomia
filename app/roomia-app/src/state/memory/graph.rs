@@ -54,6 +54,7 @@ pub struct SceneViewStamp {
 pub struct SceneBaseStamp {
     input: Arc<GraphInput>,
     importance: Arc<Importance>,
+    shape_buffer: Option<Arc<ShapeBuffer>>,
     map_level: Option<Rc<MapLevel>>,
     sub_level: Option<Rc<MapLevel>>,
     /// The physics frame the positions come from: its graph and its publish count.
@@ -76,8 +77,16 @@ impl PartialEq for SceneBaseStamp {
                 _ => false,
             }
         }
+        fn same_arc<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
         Arc::ptr_eq(&self.input, &other.input)
             && Arc::ptr_eq(&self.importance, &other.importance)
+            && same_arc(&self.shape_buffer, &other.shape_buffer)
             && same(&self.map_level, &other.map_level)
             && same(&self.sub_level, &other.sub_level)
             && self.frame == other.frame
@@ -175,6 +184,10 @@ pub struct GraphState {
     pub visible_mask: Vec<bool>,
     /// Bumped whenever `visible_mask` changes, so `MapLevel` rebuilds without resetting physics.
     pub(super) filter_rev: u64,
+    /// Active 3D memory graph shape (`Brain`, `World`, or `Galaxy`).
+    pub(super) shape: GraphShape,
+    /// Immutable 3D shape and note buffers prepared off the UI thread, swapped in O(1).
+    pub(super) shape_buffer: Option<Arc<ShapeBuffer>>,
 }
 
 /// The per-note facts the graph draws with, so a frame never touches the notes themselves.
@@ -288,6 +301,10 @@ impl GraphState {
         // `folders` is a few names; the rest of `PreparedGraph` stays with the tab.
         swap(&mut self.folders, &mut prepared.folders);
         swap(&mut self.lands, &mut prepared.lands);
+        swap(&mut self.shape_buffer, &mut prepared.shape_buffer);
+        if let Some(buffer) = &self.shape_buffer {
+            self.shape = buffer.shape;
+        }
         self.max_world_radius = WORLD_RADIUS.1;
         self.space_stamp = None;
         self.space_at = None;
@@ -458,6 +475,51 @@ impl GraphState {
         self.build
     }
 
+    /// Active 3D memory graph shape (`Brain`, `World`, or `Galaxy`).
+    #[allow(dead_code)]
+    pub fn shape(&self) -> GraphShape {
+        self.shape
+    }
+
+    /// Immutable 3D shape and note buffers prepared off the UI thread for the whole vault.
+    #[allow(dead_code)]
+    pub fn shape_buffer(&self) -> Option<&Arc<ShapeBuffer>> {
+        self.region
+            .as_ref()
+            .and_then(|open| open.whole.shape_buffer.as_ref())
+            .or(self.shape_buffer.as_ref())
+    }
+
+    /// Creates an off-thread job to re-project the current shape buffer onto `target` without
+    /// rebuilding adjacency, importance, lands, or filters. Returns `None` when the active
+    /// buffer is already prepared for `target`.
+    #[allow(dead_code)]
+    pub fn shape_switch_job(&self, target: GraphShape) -> Option<ShapeSwitchJob> {
+        let current = self.shape_buffer();
+        if current.is_some_and(|buf| buf.shape == target) {
+            return None;
+        }
+        Some(ShapeSwitchJob {
+            build: self.build,
+            target,
+            source: current.cloned(),
+        })
+    }
+
+    /// Swaps in a finished off-thread shape re-projection in O(1), returning the retired buffer
+    /// so the caller can drop it off the UI thread. Ignores stale jobs from an older graph build.
+    #[allow(dead_code)]
+    pub fn apply_shape_switch(&mut self, built: BuiltShape) -> Option<Arc<ShapeBuffer>> {
+        if built.build != self.build {
+            return None;
+        }
+        self.shape = built.buffer.shape;
+        if let Some(open) = &mut self.region {
+            open.whole.shape_buffer = Some(built.buffer.clone());
+        }
+        self.shape_buffer.replace(built.buffer)
+    }
+
     /// Everything a scene is built from that can change between two frames, apart from what
     /// the caller passes (the selection, the theme and the budget). Two equal stamps mean the
     /// same scene, so the view builds it once and keeps it until the stamp changes.
@@ -466,6 +528,7 @@ impl GraphState {
             base: SceneBaseStamp {
                 input: self.input.clone(),
                 importance: self.importance.clone(),
+                shape_buffer: self.shape_buffer().cloned(),
                 map_level: self.map_level.clone(),
                 sub_level: self.sub_level().cloned(),
                 frame: (self.frame.generation, self.frame.version),

@@ -548,3 +548,64 @@ fn the_position_index_of_a_big_moving_graph_is_rebuilt_ten_times_a_second_at_mos
         SPACE_INTERVAL
     ));
 }
+
+#[test]
+fn graph_state_swaps_shape_buffers_and_keeps_adjacency_and_filtering_on_switch() {
+    let notes = vec![
+        note("decisions/a.md", "[[modules/b]]", ""),
+        note("modules/b.md", "[[decisions/a]] [[sessions/s1]]", ""),
+        note("sessions/s1.md", "[[decisions/a]]", ""),
+    ];
+    let mut graph = GraphState::default();
+    assert_eq!(graph.shape(), GraphShape::Brain);
+    assert!(graph.shape_buffer().is_none());
+
+    graph.set_notes(&notes, &[]);
+    assert_eq!(graph.shape(), GraphShape::Brain);
+    let brain_buf = Arc::clone(graph.shape_buffer().expect("shape buffer applied"));
+    assert_eq!(brain_buf.shape, GraphShape::Brain);
+    assert_eq!(brain_buf.notes.len(), 3);
+    assert!(graph.shape_switch_job(GraphShape::Brain).is_none());
+
+    // Toggling visibility updates visible_mask and scene_stamp without rebuilding shape_buffer.
+    let stamp_before_filter = graph.scene_stamp();
+    graph.set_visible_mask(vec![true, true, false]);
+    assert_ne!(graph.scene_stamp(), stamp_before_filter);
+    assert!(Arc::ptr_eq(
+        &brain_buf,
+        graph.shape_buffer().expect("buffer kept across filter")
+    ));
+
+    let edges_before = graph.edges.clone();
+    let neighbours_before = graph.neighbours.clone();
+    let mask_before = graph.visible_mask.clone();
+    let stamp_before_switch = graph.scene_stamp();
+
+    // Re-projecting onto Galaxy off-thread swaps the buffer in O(1) and retires the old Arc.
+    let job = graph
+        .shape_switch_job(GraphShape::Galaxy)
+        .expect("switch job created");
+    let built = job.run();
+    let retired = graph
+        .apply_shape_switch(built)
+        .expect("old buffer returned for off-thread drop");
+    assert!(Arc::ptr_eq(&retired, &brain_buf));
+    assert_eq!(graph.shape(), GraphShape::Galaxy);
+    assert_ne!(graph.scene_stamp(), stamp_before_switch);
+    assert_eq!(graph.edges, edges_before);
+    assert_eq!(graph.neighbours, neighbours_before);
+    assert_eq!(graph.visible_mask, mask_before);
+    assert!(graph.shape_switch_job(GraphShape::Galaxy).is_none());
+
+    // A stale switch job from an older graph build is ignored after a new vault apply.
+    let stale_job = graph
+        .shape_switch_job(GraphShape::World)
+        .expect("world switch job");
+    graph.set_notes(&notes[..2], &[]);
+    let applied_after_rebuild = Arc::clone(graph.shape_buffer().expect("rebuilt buffer"));
+    assert!(graph.apply_shape_switch(stale_job.run()).is_none());
+    assert!(Arc::ptr_eq(
+        &applied_after_rebuild,
+        graph.shape_buffer().expect("stale switch ignored")
+    ));
+}
