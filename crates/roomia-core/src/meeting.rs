@@ -15,7 +15,9 @@
 //! [`Actor::Leader`] for them, never [`Actor::Person`].
 
 pub mod events;
+pub mod permissions;
 pub mod priority;
+pub mod rounds;
 pub mod slots;
 mod store;
 #[cfg(test)]
@@ -365,7 +367,8 @@ impl Meeting {
         Ok(())
     }
 
-    pub fn next_round(&mut self, now: DateTime<Utc>) -> Result<()> {
+    /// Checks the limits only; [`Meeting::open_round`] also checks that the round is over.
+    fn next_round(&mut self, now: DateTime<Utc>) -> Result<()> {
         self.expect(&[Status::Running], "open a round")?;
         ensure!(!self.time_is_up(now), "the time limit is spent");
         if let Some(limit) = self.setup.limits.rounds {
@@ -376,6 +379,7 @@ impl Meeting {
     }
 
     /// Append a turn and return its number. A message from the person seats them.
+    /// This does not check the speaker order; the leader and guests use [`Meeting::speak`].
     pub fn add_turn(&mut self, turn: NewTurn, now: DateTime<Utc>) -> Result<u32> {
         self.expect(&[Status::Running], "add a turn")?;
         ensure!(!turn.text.trim().is_empty(), "the turn has no text");

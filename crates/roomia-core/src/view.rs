@@ -206,6 +206,16 @@ pub struct HistoryEntry {
     pub revisions: Vec<Revision>,
 }
 
+impl HistoryEntry {
+    /// Reads this turn's recorded metadata on demand. Older jobs and jobs still
+    /// waiting for a prompt return `None`. The original task stays in `self.task`.
+    pub fn prompt_provenance(&self, room: &Room) -> Result<Option<crate::chat::PromptProvenance>> {
+        Ok(Jobs::new(room)
+            .recorded_prompt_parts(&self.job_id)?
+            .map(crate::chat::PromptProvenance::from_parts))
+    }
+}
+
 /// A review send-back, which resumes the session and appends to the same log.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Revision {
@@ -856,6 +866,64 @@ mod tests {
         assert_eq!(
             json::status_fields(&refreshed, false, now)["jobs"],
             full["jobs"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chat_provenance_belongs_to_each_turn_and_keeps_the_task_separate() -> Result<()> {
+        let root = crate::canonical_tempdir()?;
+        let workspace = root.path().join("project");
+        let path = workspace.join(".roomia");
+        let jobs = path.join("jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::write(path.join("sessions.json"), "{}")?;
+        fs::write(
+            path.join("room.toml"),
+            format!("workspace = {workspace:?}\n[room]\nchairs = 2\n"),
+        )?;
+        let room = Room::open(&path)?;
+        let now = Utc::now();
+        for (id, started) in [("old", now - TimeDelta::minutes(1)), ("new", now)] {
+            let mut record = json!({
+                "id": id, "agent": "codex", "session": "same", "status": "done",
+                "task": "café", "started": started, "pid": 0
+            });
+            if id == "new" {
+                record["prompt_parts"] = json!([
+                    {"name":"previous_session","author":"job","start":0,"end":4},
+                    {"name":"task","author":"caller","start":4,"end":9},
+                    {"name":"brief_goal","author":"caller","start":9,"end":20},
+                    {"name":"call_options","author":"room","start":20,"end":32},
+                    {"name":"worktree","author":"roomia","start":32,"end":50,"text":"private context"}
+                ]);
+            }
+            fs::write(
+                jobs.join(format!("{id}.json")),
+                serde_json::to_vec(&record)?,
+            )?;
+        }
+        let turns = session_history(&room, "new")?;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].prompt_provenance(&room)?, None);
+        assert_eq!(turns[1].task, "café");
+        let parts = turns[1].prompt_provenance(&room)?.unwrap();
+        let part = |name: &str, author: &str, bytes| PromptPartView {
+            name: name.into(),
+            author: author.into(),
+            bytes,
+        };
+        assert_eq!(
+            parts.caller,
+            [part("task", "caller", 5), part("brief_goal", "caller", 11)]
+        );
+        assert_eq!(
+            parts.additions,
+            [
+                part("previous_session", "job", 4),
+                part("call_options", "room", 12),
+                part("worktree", "roomia", 18),
+            ]
         );
         Ok(())
     }
