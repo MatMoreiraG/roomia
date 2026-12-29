@@ -1,7 +1,7 @@
 //! The chat view of a leader pane: a read-only mirror of the leader's Claude Code conversation,
 //! read from the transcript the session's status line reported. The CLI keeps running in its
-//! terminal, which is not drawn while the chat is. Reads run on the background executor, and only
-//! while a chat view is on screen.
+//! terminal, hidden while chat is shown. Reads run on the background executor, only while a
+//! chat view is on screen.
 
 use std::{
     collections::HashMap,
@@ -167,8 +167,8 @@ impl RoomiaApp {
         !self.leader_chats.panes.is_empty()
     }
 
-    /// Starts the reading task when a chat view is on screen and none runs. Called on render;
-    /// with no chat view nothing is read.
+    /// Starts the reading task when a chat view is on screen and none runs; called on render.
+    /// No chat view means nothing is read.
     pub(super) fn drive_leader_chats(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.leader_chats.window_width = f32::from(window.viewport_size().width);
         if !self.sync_leader_chats() || self.leader_chats.running {

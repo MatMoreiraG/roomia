@@ -3,8 +3,8 @@
 
 use alacritty_terminal::term::TermMode;
 
-/// Bytes for pasted text: bracketed when the program asked for it, with ESC removed so the text
-/// cannot end the bracket early; otherwise newlines become carriage returns.
+/// Bytes for pasted text: bracketed if requested, ESC removed so text cannot end the bracket
+/// early; otherwise newlines become carriage returns.
 pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
         let body: String = text.chars().filter(|&c| c != '\x1b').collect();
@@ -103,9 +103,9 @@ pub enum Wheel {
     Scroll(i32),
 }
 
-/// A wheel movement of `lines` (positive is up) over viewport cell (`column`, `line`), both from
-/// 0. With mouse reporting on it becomes button 64/65 reports (SGR or X10); on the alternate
-/// screen with alternate scroll it becomes arrows; otherwise it scrolls the history.
+/// Wheel movement of `lines` (positive up) over zero-based viewport cell (`column`, `line`).
+/// With mouse reporting it becomes button 64/65 reports (SGR or X10); on the alternate screen
+/// with alternate scroll, arrows; otherwise it scrolls history.
 pub fn wheel(lines: i32, mode: TermMode, column: usize, line: usize) -> Wheel {
     wheel_with_modifiers(lines, mode, MouseModifiers::default(), column, line)
 }

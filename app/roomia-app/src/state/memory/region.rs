@@ -1,6 +1,6 @@
 use super::*;
 
-/// An open region: the graph shows only its notes, and their links to other regions end at
+/// An open region: the graph shows only its notes, with links to other regions ending at
 /// ghosts held still just off its coast. Large regions (`own > SUBREGION_MIN`) also carry a
 /// nested [`BiomeMap`] of sub-regions and can drill in one level (`sub: Some(sub_id)`).
 #[derive(Debug)]
@@ -25,18 +25,17 @@ pub struct RegionView {
     pub own: usize,
     /// The whole graph, set aside while the region (or any of its sub-regions) is open.
     pub(super) whole: PreparedGraph,
-    /// The whole graph's positions when the region opened (empty if it had none yet): where
-    /// everything outside the region is drawn again on the way out.
+    /// Whole graph positions at open (empty if none yet): where outside notes reappear on exit.
     whole_positions: Vec<Vec2>,
-    /// The whole graph's visibility mask while the region is open.
+    /// Whole graph visibility mask while the region is open.
     whole_visible_mask: Vec<bool>,
-    /// The camera's centre and zoom before the region opened, glided back to when it closes.
+    /// Camera centre and zoom before opening, glided back to on close.
     pub(super) back: (Vec2, f32),
-    /// Parent region state set aside while a sub-region (`sub: Some(_)`) is open.
+    /// Parent state set aside while a sub-region (`sub: Some(_)`) is open.
     pub(super) parent_state: Option<ParentRegionState>,
 }
 
-/// The parent region's graph and camera state, kept while drilled into one of its sub-regions.
+/// Parent region graph and camera state kept while drilled into a sub-region.
 #[derive(Debug)]
 pub(super) struct ParentRegionState {
     pub(super) graph: PreparedGraph,
@@ -106,9 +105,8 @@ fn build_sub_level(
 }
 
 impl GraphState {
-    /// Bridges a new whole graph (just swapped in while `open` was open) with where its notes
-    /// were: the old whole graph's positions by key, the region's own notes from `before`. A
-    /// note new to the vault starts at its region's core until the physics places it.
+    /// Bridges a new whole graph (swapped in while `open` was open) with old positions by key and
+    /// the region's own notes from `before`; new notes start at their core until physics moves them.
     pub(super) fn bridge_whole(&mut self, open: &RegionView, before: &HashMap<String, Vec2>) {
         let old_keys = &open.whole.input.keys;
         if open.whole_positions.len() != old_keys.len() {
@@ -150,8 +148,7 @@ impl GraphState {
         self.region.as_ref()
     }
 
-    /// Whether the view is currently showing a large region's nested sub-region map
-    /// (`Region { id, sub: None }` with `sub_map: Some(_)`).
+    /// Whether the view shows a large region's nested sub-region map (`sub: None`, `sub_map: Some`).
     pub fn is_subregion_map(&self) -> bool {
         self.region
             .as_ref()
@@ -169,9 +166,8 @@ impl GraphState {
         self.sub_level()?.region_at(world)
     }
 
-    /// A click at `at` (pixels from the graph's top left): at the Map level, on a land with
-    /// notes, it opens that region; inside a large region's sub-region map, clicking a sub-region
-    /// drills into it. Returns whether it did.
+    /// A click at `at` (pixels from graph top left): on the Map level opens a land with notes; in
+    /// a sub-region map drills into the clicked sub-region. Returns whether it did.
     pub fn click_map(&mut self, at: Vec2) -> bool {
         if self.is_subregion_map() {
             return self

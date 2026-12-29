@@ -12,14 +12,12 @@ pub(super) fn note(path: &str, body: &str, front: &str) -> MemoryNote {
     }
 }
 
-/// `n` notes spread over the folders, each linking to a few earlier ones. Built in memory
-/// for tests and timings; nothing is written to a vault.
+/// `n` notes spread over the folders, each linking to a few earlier ones; in memory only.
 pub(crate) fn synthetic_notes(n: usize, seed: u64) -> Vec<MemoryNote> {
     synthetic_notes_named(n, seed, |index| format!("n-{index}"))
 }
 
-/// Like [`synthetic_notes`], with names as long and varied as real ones ("Graph labels
-/// fade 412"), for timing text.
+/// Like [`synthetic_notes`], with long varied names ("Graph labels fade 412") for timing text.
 pub(crate) fn synthetic_notes_worded(n: usize, seed: u64) -> Vec<MemoryNote> {
     const WORDS: [&str; 24] = [
         "Graph",
@@ -91,8 +89,7 @@ pub(super) fn synthetic_notes_named(
         .collect()
 }
 
-/// The folders of a realistic vault and each one's share of the notes, in percent.
-/// `other` is the vault root's loose notes.
+/// Realistic vault folders and their note shares in percent; `other` is the root's loose notes.
 pub(crate) const REALISTIC_MIX: [(&str, u32); 9] = [
     ("files", 45),
     ("concepts", 15),
@@ -105,9 +102,8 @@ pub(crate) const REALISTIC_MIX: [(&str, u32); 9] = [
     ("other", 2),
 ];
 
-/// The folder (an index into [`REALISTIC_MIX`]) of each of `n` notes of a realistic
-/// vault: the [`REALISTIC_MIX`] shares by largest remainder, then a seeded shuffle.
-/// Deterministic in `seed`.
+/// The folder (index into [`REALISTIC_MIX`]) of each of `n` realistic-vault notes: the shares by
+/// largest remainder, then a seeded shuffle. Deterministic in `seed`.
 pub(crate) fn realistic_folders(n: usize, seed: u64) -> Vec<usize> {
     let mut state = seed;
     let mut next = move |below: usize| {
@@ -143,10 +139,9 @@ pub(crate) fn realistic_folders(n: usize, seed: u64) -> Vec<usize> {
     folders
 }
 
-/// `n` notes of a vault shaped like a real one: the [`REALISTIC_MIX`] folder skew, a few
-/// hub notes most links point at, mostly one to four links per note (mostly inside the
-/// note's own folder, more outward for sessions), and an `index.md` entry page up front.
-/// Deterministic in `seed`; built in memory for tests and timings.
+/// `n` notes of a vault shaped like a real one: [`REALISTIC_MIX`] folder skew, a few hub notes
+/// most links point at, one to four links per note (mostly in its own folder, more outward for
+/// sessions), and an `index.md` entry page first. Deterministic in `seed`; in memory only.
 pub(crate) fn realistic_vault(n: usize, seed: u64) -> Vec<MemoryNote> {
     if n == 0 {
         return Vec::new();
@@ -254,9 +249,8 @@ pub(crate) fn realistic_vault(n: usize, seed: u64) -> Vec<MemoryNote> {
         .collect()
 }
 
-/// Writes `realistic_vault(n, 11)` as markdown files under
-/// `/var/tmp/roomia-bench-vaults/<n>/` (replacing what an earlier run left there) and prints
-/// the path, so the vault can be opened in the app by hand.
+/// Writes `realistic_vault(n, 11)` as markdown under `/var/tmp/roomia-bench-vaults/<n>/`
+/// (replacing earlier files) and prints the path to open in the app by hand.
 pub(super) fn write_bench_vault(n: usize) {
     let root = std::path::Path::new("/var/tmp/roomia-bench-vaults").join(n.to_string());
     if root.exists() {
@@ -401,9 +395,8 @@ pub(super) fn lite_vault(n: usize) -> Vec<MemoryNote> {
         .collect()
 }
 
-/// Prints `rows` as a table under `title`: the first `left` columns left-aligned, the rest
-/// right-aligned, each as wide as its widest cell. The benches use it so a run reads as one
-/// table (profile by size) instead of a wall of lines.
+/// Prints `rows` as a table under `title`: `left` columns left-aligned, the rest right-aligned,
+/// each as wide as its widest cell, so bench runs read as one table instead of a wall of lines.
 pub(crate) fn print_table(title: &str, left: usize, header: &[&str], rows: &[Vec<String>]) {
     let mut widths: Vec<usize> = header.iter().map(|cell| cell.chars().count()).collect();
     for row in rows {

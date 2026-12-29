@@ -1,9 +1,9 @@
 //! The Settings window, opened from the gear at the foot of the sidebar. It is its own GPUI
-//! window with its own entity; the main window keeps showing the room. One page per file. Every
-//! save goes through roomia-core, which checks the new content and refuses to overwrite an edit
-//! made on disk since the read (`roomia_core::settings`, and `roomia_core::profile::custom` for
-//! the Room page). The main window shares its theme reloads with this window, which also watches
-//! settings.json and the Room page's files.
+//! window and entity; the main window keeps showing the room. One page per file. Saves go
+//! through roomia-core, which checks the content and refuses to overwrite edits made on disk
+//! since the read (`roomia_core::settings`; `roomia_core::profile::custom` for Room). The main
+//! window shares theme reloads with this window, which also watches settings.json and the Room
+//! page's files.
 
 use std::{
     collections::BTreeSet,
@@ -123,8 +123,7 @@ pub struct SettingsWindowStart {
     pub settings_problem: Option<String>,
     /// The hardware file's config in use, for the Performance page's values and warnings.
     pub hardware: HardwareConfig,
-    /// The hardware file the Performance page reads, watches and saves (`--hardware` or the
-    /// config folder's).
+    /// The hardware file Performance reads, watches and saves (`--hardware` or the config folder's).
     pub hardware_path: Option<PathBuf>,
     /// The main window's Auto controller status line, for the Performance page's live text.
     pub auto_status: Arc<Mutex<String>>,
