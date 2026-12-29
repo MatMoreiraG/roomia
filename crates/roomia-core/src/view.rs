@@ -824,6 +824,7 @@ mod tests {
                 room: room.path().to_owned(),
                 state: QueuedState::Testing,
                 head: "candidate".into(),
+                batch: false,
             }]
         );
         // The fixture workspace is not a Git checkout.
