@@ -1,21 +1,20 @@
 //! Claims: one stored record per statement about the code, with the lines that prove it.
 //!
-//! A claim is a TOML file, `vault/claims/<id>.toml`, meant to be read by hand: the statement, who
-//! wrote it, and for each piece of evidence the file, commit, enclosing symbol, quoted lines and
-//! their SHA-256. The file name is the id. It is not markdown, so nothing that reads notes sees
-//! it, and filing one changes no note.
+//! A claim is a hand-readable TOML file, `vault/claims/<id>.toml`: statement, author, and per
+//! evidence item the file, commit, enclosing symbol, quoted lines and SHA-256. The file name is
+//! the id. It is not markdown, so note readers never see it, and filing one changes no note.
 //!
-//! [`Vault::check_claims`] compares the evidence with the working tree, uncommitted changes
-//! included. No record changes: a claim is current when every quoted excerpt is still there word
-//! for word, in the same file (renames followed) and the same symbol, wherever its lines went.
-//! Anything else needs a look, with the reason and the original excerpt. A place is never
-//! guessed: lines that now sit in another file, in another symbol or in several places need a
-//! look even though the text is the same.
+//! [`Vault::check_claims`] compares evidence with the working tree, uncommitted changes
+//! included, without changing records. A claim is current when every quoted excerpt is still
+//! there word for word, in the same file (renames followed) and same symbol, wherever its lines
+//! went. Anything else needs a look, with reason and original excerpt. A place is never
+//! guessed: lines now in another file, symbol or several places need a look even if the text is
+//! the same.
 //!
-//! In a git project the verdicts are remembered in `vault-index.json` while HEAD and the
-//! uncommitted changes stay the same, so checking again reads no source file.
+//! In a git project, verdicts are remembered in `vault-index.json` while HEAD and uncommitted
+//! changes stay the same, so checking again reads no source file.
 //!
-//! [`Vault::claims_at`] goes the other way, from a line of a file to the claims that quote it.
+//! [`Vault::claims_at`] goes from a file line to the claims that quote it.
 
 use std::{
     cell::OnceCell,

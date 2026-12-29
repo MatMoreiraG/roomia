@@ -1,40 +1,39 @@
 //! The gardener: batches, packets, reply parser and validation (§6.2 steps 3-7, §6.4).
 //!
 //! **Queue.** `<room>/vault-queue.json` holds one entry per note waiting for prose, most urgent
-//! first. Priorities, from first to last: marked wrong by the person ([`PRIORITY_MARKED`]),
-//! contradicted by a job, stale, routed facts, stub. A note is queued once and keeps its most
-//! urgent entry. Routing (`route.rs`) adds facts, corrections and candidate stubs;
-//! `Vault::after_landing` adds the person's marks, stale notes and the stubs a landing made.
+//! first: marked wrong by the person ([`PRIORITY_MARKED`]), contradicted by a job, stale, routed
+//! facts, stub. A note is queued once with its most urgent entry. `route.rs` adds facts,
+//! corrections and candidate stubs; `Vault::after_landing` adds the person's marks, stale notes
+//! and stubs a landing made.
 //!
 //! **Batches** ([`Vault::garden_plan`]). Every collective note (file, module, command, setting,
-//! screen, program, concept) that is a `stub` or queued gets a place in one batch. Files batch by
-//! source folder, at most [`BATCH_LINES`] source lines and [`BATCH_NOTES`] notes, the folder's
-//! module note last. A file over [`OUTLINE_MIN_LINES`] lines is its own batch and is sent as an
-//! outline. Commands batch by top-level subcommand (MCP tools together), settings by file,
-//! screens and programs by kind, concepts [`CONCEPT_BATCH_NOTES`] at a time. Queued batches come
-//! first. `only` keeps the notes whose source is under a workspace path.
+//! screen, program, concept) that is a `stub` or queued gets one batch place. Files batch by
+//! source folder, at most [`BATCH_LINES`] lines and [`BATCH_NOTES`] notes, module note last; a
+//! file over [`OUTLINE_MIN_LINES`] is its own batch sent as an outline. Commands batch by
+//! top-level subcommand (MCP tools together), settings by file, screens and programs by kind,
+//! concepts [`CONCEPT_BATCH_NOTES`] at a time. Queued batches come first. `only` keeps notes
+//! whose source is under a workspace path.
 //!
-//! **Packet** ([`Vault::garden_packet`]). The prompt of a read-only job: the rules and a Guide
-//! excerpt, the reply format, then per note its sections and length bounds, the current note,
-//! `git log -5 --format='%h %s'` of its source and the source itself (an outline for large
-//! files; `git diff checked..HEAD` instead for a refresh, sent in chunks of at most
-//! [`DIFF_LINES`] lines, one call each and applied in order).
+//! **Packet** ([`Vault::garden_packet`]). Prompt of a read-only job: rules and a Guide excerpt,
+//! reply format, then per note its sections and length bounds, current note, `git log -5
+//! --format='%h %s'` of its source and the source itself (outline for large files; `git diff
+//! checked..HEAD` for a refresh, in chunks of at most [`DIFF_LINES`] lines, applied in order).
 //!
 //! **Reply** ([`parse_reply`]): `=== note: TITLE ===` blocks with a `summary:` line and `## `
-//! sections, and for concepts `=== verdict: TITLE | not a concept ===` or
+//! sections; concepts also accept `=== verdict: TITLE | not a concept ===` or
 //! `=== verdict: TITLE | alias-of: OTHER ===`.
 //!
-//! **Validation** ([`validate`]): the title is in the batch; the required sections are present and
-//! not empty; the summary is one line of at most 120 characters and not just the name; the prose
-//! is within [`word_bounds`] and no section is over [`SECTION_WORDS`] words; every inline-code
-//! identifier exists (`coverage::fact_check_with`, with `git grep -F -q` as fallback); no secret.
-//! A passing note replaces the stub prose (regions kept) and becomes `written`, `checked: HEAD`,
-//! `verified_by: []`, `authors += account`, then goes to the linker. A failing note stays as it
-//! was, with the reasons in a `<!-- garden: ... -->` comment; the caller retries the failed notes
-//! once on another agent.
+//! **Validation** ([`validate`]): title is in the batch; required sections are present and not
+//! empty; summary is one line of at most 120 characters, not just the name; prose is within
+//! [`word_bounds`] and no section exceeds [`SECTION_WORDS`] words; every inline-code identifier
+//! exists (`coverage::fact_check_with`, fallback `git grep -F -q`); no secret. A passing note
+//! replaces the stub prose (regions kept) and becomes `written`, `checked: HEAD`,
+//! `verified_by: []`, `authors += account`, then goes to the linker. A failing note stays, with
+//! reasons in a `<!-- garden: ... -->` comment; the caller retries failed notes once on another
+//! agent.
 //!
-//! **Budget.** Each run is a line in `<room>/vault-garden.jsonl` with its tokens; the day's sum is
-//! held against `[vault] garden_daily_tokens` ([`spent_on`], [`estimate_tokens`]).
+//! **Budget.** Each run is a line in `<room>/vault-garden.jsonl` with its tokens; the day's sum
+//! is held against `[vault] garden_daily_tokens` ([`spent_on`], [`estimate_tokens`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},

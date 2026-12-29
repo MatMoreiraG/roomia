@@ -1,16 +1,12 @@
-//! Coverage and fact-check numbers for the vault.
+//! Coverage and fact-check numbers for the vault. Three independent pure pieces:
 //!
-//! Three independent pieces, all pure over their inputs:
-//!
-//! - [`coverage`] compares an [`Inventory`] with the notes: per kind, how many expected notes are
+//! - [`coverage`] compares an [`Inventory`] with the notes: per kind, expected notes that are
 //!   `written`, `brief`, `stub` or missing. Covered means `written` + `brief`, never `stub`.
-//! - [`fact_check`] reads the prose of one note (never its front matter, generated regions or
-//!   fenced code) and reports inline-code identifiers, paths and sections that the inventory does
-//!   not know. A caller may pass a probe (for example `git grep -F -q`) for names the inventory
-//!   does not hold, such as external crates.
+//! - [`fact_check`] reads a note's prose (never front matter, generated regions or fenced code)
+//!   and reports inline-code identifiers, paths and sections the inventory does not know. A
+//!   caller may pass a probe (for example `git grep -F -q`) for names not in the inventory, such
+//!   as external crates.
 //! - [`scan_secrets`] finds likely secrets and reports only their kind and line.
-
-// Ingest redaction and the CLI `coverage` command use this module; `fact_check` waits for lint.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

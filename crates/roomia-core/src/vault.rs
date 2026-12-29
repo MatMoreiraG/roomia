@@ -1,5 +1,5 @@
-//! The room vault: markdown notes about the project in `<room>/vault/`, a git repository of its
-//! own, plus `<room>/vault-index.json` with what roomia computes about them.
+//! The room vault: markdown notes about the project in `<room>/vault/`, its own git repository,
+//! plus `<room>/vault-index.json` with what roomia computes about them.
 //!
 //! ```text
 //! vault/
@@ -88,9 +88,9 @@ use note::{MAX_KEYS, Note, NoteType, SUMMARY_CHARS, Value};
 use stale::{Project, Renames, Staleness};
 
 /// The folders of a new vault, below its root: one per note kind ([`schema::Kind::folder`]),
-/// then templates, the person's own notes, drafts and the trash. The old `knowledge/` and
-/// `open/` are made when something is first filed there; `log/` is no longer made (nothing
-/// writes there since T22, see `roomia vault migrate` for old vaults).
+/// then templates, the person's own notes, drafts and trash. Old `knowledge/` and `open/` are
+/// made when something is first filed there; `log/` is no longer made (see `roomia vault
+/// migrate` for old vaults).
 pub const FOLDERS: [&str; 18] = [
     "modules",
     "files",
@@ -104,7 +104,7 @@ pub const FOLDERS: [&str; 18] = [
     "problems",
     "sessions",
     "bulletin",
-    // Legacy folders: old note types still file here until the vault migration (T22).
+    // Legacy folders: old note types still file here; `roomia vault migrate` moves them.
     "knowledge",
     "open",
     schema::TEMPLATES_FOLDER,
@@ -1483,7 +1483,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests;
 
-/// The scan's fast path (H10): a vault that did not change is not read again.
+/// A vault that did not change is not read again.
 #[cfg(test)]
 mod scan_cache_tests {
     use super::*;

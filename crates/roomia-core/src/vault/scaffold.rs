@@ -2,18 +2,17 @@
 //!
 //! [`Vault::migrate`] moves a vault with today's layout to the new one: `knowledge/` (`how`,
 //! `trap`) to `concepts/` and `problems/`, `open/` (`issue`) to `problems/`, `rule` notes to
-//! `decisions/` with `scope: room`, `log/jobs/YYYY-MM/<id>.md` to `sessions/YYYY-MM/` and the
-//! day files `log/DATE.md` to `bulletin/`. Only notes code wrote (`writer` set) are moved; a
-//! note without `writer` belongs to the person and stays where it is. A moved note is named by
-//! a slug of its title (lowercase ASCII words joined by `-`, cut on a word boundary at about 50
-//! characters, `-2`, `-3`... on a collision) and keeps the full title in its `title` field. The
-//! old file stem is kept as an alias so `[[old-name]]` links still resolve, and `[[old/path]]`
-//! links (with or without `|alias`, `#heading` or both) are rewritten to the new path in every
-//! note. `log/now.md` and `log/handoff.md` stay.
+//! `decisions/` with `scope: room`, `log/jobs/YYYY-MM/<id>.md` to `sessions/YYYY-MM/`, and
+//! `log/DATE.md` to `bulletin/`. Only code-written notes (`writer` set) move; a note without
+//! `writer` belongs to the person and stays. A moved note is named by a slug of its title
+//! (lowercase ASCII words joined by `-`, cut on a word boundary near 50 characters, `-2`,
+//! `-3`... on collision) and keeps the full title in `title`. The old file stem stays as an
+//! alias so `[[old-name]]` resolves, and `[[old/path]]` links (with or without `|alias`,
+//! `#heading` or both) are rewritten in every note. `log/now.md` and `log/handoff.md` stay.
 //!
-//! [`Vault::rebuild`] writes the day pages (`bulletin/`) and agent pages (`agents/`) again from
-//! the session notes. Both make one `roomia` commit with a `Roomia-Kind` trailer, and running
-//! either twice changes nothing the second time.
+//! [`Vault::rebuild`] rewrites day pages (`bulletin/`) and agent pages (`agents/`) from session
+//! notes. Both make one `roomia` commit with a `Roomia-Kind` trailer, and either run twice
+//! changes nothing the second time.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

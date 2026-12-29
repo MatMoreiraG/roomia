@@ -1,13 +1,11 @@
 //! The automatic linker: term table, matching, plan and apply.
 //!
-//! [`term_table`] turns every note into the forms that name it (title, aliases and forms generated
-//! by kind). [`plan`] finds those forms in the unprotected text of one note and lists the edits;
-//! [`apply`] writes them. Front matter, fenced code, headings, existing links, URLs, comments,
-//! generated regions and inline code (unless it is exactly a file, command or setting form) are
-//! never changed, and user notes are never edited at all. Links written by a run are protected on
-//! the next run, so `link(link(x)) == link(x)`.
-
-// Ingest and `roomia vault link` drive the linker; the lint dry run and scaffold arrive later.
+//! [`term_table`] turns every note into the forms naming it (title, aliases and kind-generated
+//! forms). [`plan`] finds those forms in one note's unprotected text and lists edits; [`apply`]
+//! writes them. Front matter, fenced code, headings, existing links, URLs, comments, generated
+//! regions and inline code (unless exactly a file, command or setting form) are never changed;
+//! user notes are never edited. Links written by a run are protected on the next run, so
+//! `link(link(x)) == link(x)`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},

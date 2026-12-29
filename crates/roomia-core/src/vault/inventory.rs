@@ -1,19 +1,16 @@
 //! Deterministic repository inventory: files, modules, `syn`-parsed Rust items and import edges,
 //! large-file outlines, settings, screens, programs and room agents.
 //!
-//! No model is involved. [`collect`] walks the workspace (via `git ls-files -z` when the
-//! workspace root is a git repository, falling back to a directory walk otherwise), builds each
-//! crate's module tree from `lib.rs` / `main.rs` through `mod` and `#[path]`, expands `use` and
-//! `pub use` trees into file-to-file edges, and extracts settings, screens and programs.
+//! No model is involved. [`collect`] walks the workspace (`git ls-files -z` when the root is a
+//! git repository, else a directory walk), builds each crate's module tree from `lib.rs` /
+//! `main.rs` through `mod` and `#[path]`, expands `use` and `pub use` trees into file edges, and
+//! extracts settings, screens and programs.
 //!
-//! Other languages are read through their language spec (`crate::languages`, issue 112): the
-//! spec's extensions give a file its `lang`, its `doc_comments` the file doc, its regexes the
-//! imports and outline, its `entry_points` the package roots in [`Inventory::packages`] and its
-//! `ignore_dirs` extra folders to skip. A file with no spec is listed with its line count and,
-//! for code, the imports the generic patterns find and resolve.
-
-// Nothing outside the tests calls the inventory until `roomia vault inventory` (T12) and
-// `scaffold.rs` (T16) wire it in.
+//! Other languages use their language spec (`crate::languages`): extensions give the file its
+//! `lang`, `doc_comments` the file doc, regexes the imports and outline, `entry_points` the
+//! package roots in [`Inventory::packages`] and `ignore_dirs` extra folders to skip. A file
+//! with no spec is listed with its line count and, for code, the generic imports found and
+//! resolved.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},

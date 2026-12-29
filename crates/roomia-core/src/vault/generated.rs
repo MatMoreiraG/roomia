@@ -1,7 +1,7 @@
 //! Generated regions: idempotent `set_region`, lookup, removal, and tolerant parsing of
 //! code-owned blocks inside markdown notes.
 //!
-//! A generated region is delimited by full-line HTML comments:
+//! A region is delimited by full-line HTML comments:
 //!
 //! ```markdown
 //! <!-- roomia:gen NAME -->
@@ -11,8 +11,6 @@
 //!
 //! Code writes facts only through these regions, leaving surrounding prose untouched. Markers
 //! inside front matter or fenced code blocks are ignored.
-
-// Some helpers wait for callers in later vault tasks (session, scaffold, route, lint).
 
 use std::{collections::HashSet, ops::Range};
 
