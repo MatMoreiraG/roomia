@@ -298,7 +298,11 @@ fn a_job_that_only_wrote_deliverables_is_sent_back_once() -> Result<()> {
     let prompts = std::cell::RefCell::new(Vec::new());
     let idle = |room: &Room, id: &str, prompt: &str| {
         prompts.borrow_mut().push(prompt.to_owned());
-        fs::remove_file(Worktree::load(room, id)?.path.join("deliverables/README.md"))?;
+        fs::remove_file(
+            Worktree::load(room, id)?
+                .path
+                .join("deliverables/README.md"),
+        )?;
         fix_turn()
     };
     let (id, outcome) = jobs.run_sync(
