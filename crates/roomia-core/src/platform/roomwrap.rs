@@ -415,7 +415,9 @@ fn mount_home(mounts: &mut Mounts, home: &HomeMounts<'_>) -> Result<(PathBuf, Op
             // The same home split in drive and path, over the real one in `os::SYSTEM_VARS`.
             #[cfg(windows)]
             if let Some((drive, path)) = private.to_str().and_then(|home| home.split_once(':')) {
-                mounts.env.push(("HOMEDRIVE".into(), format!("{drive}:").into()));
+                mounts
+                    .env
+                    .push(("HOMEDRIVE".into(), format!("{drive}:").into()));
                 mounts.env.push(("HOMEPATH".into(), path.into()));
             }
             Ok((base, Some(private)))
