@@ -24,6 +24,7 @@ pub mod estimates;
 pub mod estimates_backtest;
 pub mod events;
 pub mod expected_shell;
+pub mod github;
 pub mod instances;
 pub mod jobs;
 pub mod landed_outside;
