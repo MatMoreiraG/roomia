@@ -52,7 +52,7 @@
       <h2 id="cli">Using roomia from the command line only</h2>
       <p>The desktop app is not needed. Run the commands from your project folder, in your own terminal. <code>roomia</code> must be on your <code>PATH</code>, together with at least one agent CLI.</p>
       <h3>1. Create a room</h3>
-      <p>The folder must already be a git repository, because roomia gives each chair its own git worktree. roomia never runs <code>git init</code>. If the folder has no repository, run <code>git init &amp;&amp; git add -A &amp;&amp; git commit --allow-empty -m "first commit"</code> first.</p>
+      <p>The folder must already be a git repository, because roomia gives each chair its own git worktree. <code>roomia init</code> does not run <code>git init</code> (the desktop app does, when you create a room there). If the folder has no repository, run <code>git init &amp;&amp; git add -A &amp;&amp; git commit --allow-empty -m "first commit"</code> first.</p>
 <div class="install-snippet"><pre><code>roomia init</code></pre></div>
       <p>This creates the room in <code>./.roomia</code>, or re-initializes an existing <code>./room</code>. <code>--room DIR</code> selects another location on any command. Without it roomia uses <code>./room</code> or the nearest <code>.roomia</code> above the current folder. On the first room of a machine, in a terminal, <code>init</code> first asks the setup questions; <code>roomia setup</code> asks them at any time.</p>
       <h3>2. Trust the folder</h3>

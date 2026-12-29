@@ -389,7 +389,7 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
 
    For Antigravity and Copilot, `roomia lead agy` and `roomia lead copilot` register the MCP server and load the room’s startup cards through session-local rules. agy stops a tool call after three minutes, so `roomia lead agy` registers the server with a 180 s call limit: `call_agent` and `job_continue` then start jobs in the background even when asked to wait. For Devin, register the roomia MCP server with `devin mcp add` and start the leader with `roomia lead devin`; a Devin leader waits for mail with the blocking `awaitmail` (or `roomia mail await` in the foreground), because a background shell finishing does not start a new turn in Devin. The [MCP notes](crates/NOTES.md#mcp) cover Claude Code’s instruction length setting and the Codex startup and compaction hook.
 
-4. Make a first call. From your shell:
+4. Make a first call. From your shell, run this once to get the model menu (without `--model` nothing starts):
 
    ```sh
    roomia call auto "summarize the README in one paragraph" --read README.md --plan none --reason "standalone: first smoke test"
@@ -399,7 +399,7 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
 
    or from inside the leader session, ask it to use the roomia tools. `call_agent` takes an optional `plan`; a standalone job leaves it out.
 
-   `roomia call auto` routes to the best installed agent; name one explicitly (`roomia call claude ...`) to pick. Writing jobs get their own git worktree by default; results go through a merge queue that runs your `[tests]` commands.
+   Pick a row and run the command the menu prints for it, which names the agent and the `--model` and keeps your task. Add `--plan none` and `--reason` as above. Writing jobs get their own git worktree by default; results go through a merge queue that runs your `[tests]` commands.
 
 Other commands worth knowing early: `roomia jobs` (chairs and queue), `roomia job 3` (one job), `roomia status`, `roomia route "task"`, `roomia agents` (roles), `roomia agents --manual claude` (what the leader is told about each agent), `roomia quota`, `roomia cost`, `roomia lead --help` for resume/fork.
 
