@@ -1,0 +1,206 @@
+use super::*;
+
+impl ProjectView {
+    /// The file view's scroll position and page, taken from the list before a key moves the cursor.
+    pub(super) fn remember_file_scroll(&mut self) {
+        let line = self.code.cell.height;
+        let scroll = self.file_scroll.0.borrow();
+        let top = -scroll.base_handle.offset().y / px(line);
+        let page = scroll.base_handle.bounds().size.height / px(line);
+        drop(scroll);
+        self.listing.set_file_scroll(top.max(0.) as u32);
+        self.listing.set_page((page.floor() as usize).max(1));
+    }
+
+    fn scroll_file_x(&mut self, cells: f32) {
+        let scroll = self.file_scroll.0.borrow();
+        let handle = &scroll.base_handle;
+        let offset = handle.offset();
+        let max = handle.max_offset().x;
+        let x = (offset.x - px(cells * self.code.cell.width)).clamp(-max, px(0.));
+        handle.set_offset(point(x, offset.y));
+    }
+
+    pub(super) fn on_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sub == ProjectSub::Issues {
+            if self.issues.key(&event.keystroke) {
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let stroke = &event.keystroke;
+        if let Some(goto) = &mut self.goto {
+            match goto.key(&stroke.key, stroke.key_char.as_deref()) {
+                GoToKey::Go(line) => {
+                    let lines = self.listing.file().map_or(0, OpenFile::line_count);
+                    let line = project_file::clamp_line(line, lines);
+                    self.remember_file_scroll();
+                    self.listing.set_cursor(line);
+                    self.file_scroll
+                        .scroll_to_item_strict(line as usize - 1, ScrollStrategy::Center);
+                    self.goto = None;
+                }
+                GoToKey::Cancel => self.goto = None,
+                GoToKey::Typing | GoToKey::Ignored => {}
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        let mods = stroke.modifiers;
+        if stroke.key == "escape" && !mods.modified() {
+            if self.listing.file().is_some() && self.claims.is_open() {
+                self.clear_claims(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.listing.file().is_none() && self.preview.claims.is_open() {
+                self.clear_preview_claims(cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        let alt_only = mods
+            == gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+        let plain = !mods.control && !mods.alt && !mods.platform && !mods.function;
+        let in_file = self.listing.file().is_some();
+        if in_file && !mods.modified() {
+            let step = match stroke.key.as_str() {
+                "left" => Some(-4.),
+                "right" => Some(4.),
+                _ => None,
+            };
+            if let Some(cells) = step {
+                self.scroll_file_x(cells);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        let typed = stroke
+            .key_char
+            .as_deref()
+            .filter(|_| plain)
+            .and_then(|text| text.chars().next().filter(|_| text.chars().count() == 1));
+        let key = match (stroke.key.as_str(), alt_only, mods.modified()) {
+            ("up", true, true) => Key::AltUp,
+            ("left", true, true) => Key::AltLeft,
+            ("right", true, true) => Key::AltRight,
+            ("up", false, false) => Key::Up,
+            ("down", false, false) => Key::Down,
+            ("pageup", false, false) => Key::PageUp,
+            ("pagedown", false, false) => Key::PageDown,
+            ("home", false, false) => Key::Home,
+            ("end", false, false) => Key::End,
+            ("enter", false, false) => Key::Enter,
+            ("backspace", false, false) => Key::Backspace,
+            ("escape", false, false) => Key::Esc,
+            // Shift alone is allowed: `C` is Copy path:line.
+            _ => match typed {
+                Some(ch @ ('o' | 'c' | 'C' | 'l' | 'b')) => Key::Char(ch),
+                _ => return,
+            },
+        };
+        self.notice = None;
+        // The listing stays on screen beside a file; the file's page is the one its keys use.
+        self.remember_scroll();
+        if in_file {
+            self.remember_file_scroll();
+        }
+        let Some(Ok(read)) = &self.read else { return };
+        let before = self.listing.cursor();
+        let action = self.listing.key(key, &read.index);
+        match action {
+            Action::None => return,
+            Action::Redraw => {
+                let history = matches!(
+                    key,
+                    Key::AltLeft
+                        | Key::AltRight
+                        | Key::AltUp
+                        | Key::Backspace
+                        | Key::Enter
+                        | Key::Esc
+                );
+                if self.listing.file().is_some() {
+                    if self.listing.cursor() != before {
+                        self.file_scroll.scroll_to_item(
+                            self.listing.cursor() as usize - 1,
+                            ScrollStrategy::Nearest,
+                        );
+                    }
+                } else if history && !in_file {
+                    self.scroll
+                        .scroll_to_item_strict(self.listing.scroll(), ScrollStrategy::Top);
+                } else {
+                    // A moved selection, or a closed file whose listing stayed on screen.
+                    self.scroll
+                        .scroll_to_item(self.listing.selected(), ScrollStrategy::Nearest);
+                }
+                if self.listing.file().is_none() {
+                    self.loading = None;
+                    self.drop_file();
+                    self.select_preview(cx);
+                }
+            }
+            Action::LoadFile(path) => self.open_file(path, cx),
+            Action::OpenInEditor { path, line } => self.open_in_editor(&path, line, cx),
+            Action::GoToLine => self.goto = Some(GoTo::default()),
+            Action::CopyLine(line) => {
+                let text = self
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.line(line as usize - 1))
+                    .map(str::to_owned);
+                if let Some(text) = text {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.notice = Some(words::copied_line(line));
+                }
+            }
+            Action::CopyPathLine { path, line } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(format!("{path}:{line}")));
+                self.notice = Some(words::copied_path_line(&path, line));
+            }
+            Action::SetBlame(on) => self.apply_blame(on, cx),
+            Action::GoToFile => {}
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    /// `project_editor`, else `editor.command`, else a found GUI editor, at `line`. Started without
+    /// a shell and not waited on. No editor, or a failure, shows one line in the file bar.
+    pub(super) fn open_in_editor(&mut self, path: &str, line: u32, cx: &mut Context<Self>) {
+        let ProjectSource::Workspace(base) = &self.source else {
+            return;
+        };
+        let Some(template) = editor::chosen(&self.project_editor, &self.editor, || {
+            editor::default_editor()
+        }) else {
+            self.notice = Some(editor::HINT.to_owned());
+            return;
+        };
+        let result = open_external::resolve_in(base, path).and_then(|file| {
+            let argv = editor::command(&template, &file, line as usize);
+            let Some((program, args)) = argv.split_first() else {
+                return Err(open_external::Template::parse(&template)
+                    .err()
+                    .unwrap_or_else(|| editor::HINT.to_owned()));
+            };
+            ProcessSpawner {
+                system: |path: &Path| cx.open_with_system(path),
+            }
+            .spawn(program, args)
+        });
+        self.notice = result.err();
+    }
+}
