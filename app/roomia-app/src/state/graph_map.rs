@@ -8,8 +8,8 @@
 //! Ownership is a weighted Voronoi on warped points cut at distance 1; fragments split off by
 //! the warp become ocean or join the surrounding neighbour. Weights are quantized in 5% steps,
 //! so a new note moves a coast by a cell or two and the same input gives the same map bit for
-//! bit. A known folder without notes, and the wiki without pages, still show as the smallest
-//! land ([`BiomeMap::blank`]), drawn only: no region, and move no coast or note.
+//! bit. A known folder without notes (legacy ones apart), and the wiki without pages, still show
+//! as the smallest land ([`BiomeMap::blank`]), drawn only: no region, and move no coast or note.
 
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
@@ -17,6 +17,7 @@ use roomia_core::vault::pages::WIKI_FOLDER;
 
 use super::graph_sim::Vec2;
 use super::lands::is_wiki;
+use super::memory::LEGACY_FOLDERS;
 
 /// Spacing scale between neighbouring anchors, in world units.
 pub const D: f32 = 640.0;
@@ -613,8 +614,9 @@ fn smallest_radius(sites: &[Site]) -> f32 {
     }
 }
 
-/// The known folders with no note, and the wiki's land when it has no page. Each is the smallest
-/// land, cut wherever `land` (the categories with notes) already is. `sites` is [`resolve`]'s.
+/// The known folders with no note, save the [`LEGACY_FOLDERS`], and the wiki's land when it has no
+/// page. Each is the smallest land, cut wherever `land` (the categories with notes) already is.
+/// `sites` is [`resolve`]'s.
 fn blank_regions(
     grid: &Grid,
     warped: &[Vec2],
@@ -633,6 +635,7 @@ fn blank_regions(
     let mut places: Vec<(&str, &str, Vec2)> = sites[..ANCHORS.len()]
         .iter()
         .filter(|site| site.bucket.is_none() && !taken(site.anchor))
+        .filter(|site| !LEGACY_FOLDERS.contains(&site.name.as_str()))
         .map(|site| (site.name.as_str(), site.name.as_str(), site.anchor))
         .collect();
     if !sites.iter().any(|site| is_wiki(&site.name)) {
@@ -2159,10 +2162,14 @@ mod tests {
             .collect();
         names.sort_unstable();
         let mut want = FOLDERS.to_vec();
+        want.retain(|folder| !LEGACY_FOLDERS.contains(folder));
         want.extend(["other", "wiki/"]);
         want.sort_unstable();
         assert_eq!(names, want);
         for (name, at) in ANCHORS {
+            if LEGACY_FOLDERS.contains(name) {
+                continue;
+            }
             let region = map.blank.iter().find(|region| region.name == *name);
             assert_eq!(region.unwrap().anchor, scale(*at, D), "{name}");
         }

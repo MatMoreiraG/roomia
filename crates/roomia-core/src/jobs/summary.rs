@@ -456,6 +456,9 @@ mod tests {
         done.background = Some(true);
         jobs.save(&done)?;
         assert_eq!(jobs.resolve("6F")?, "old06");
+        // `job log` and `merge review` keep the chair's hint, not "no job matches".
+        let hint = jobs.resolve_job_id("6").unwrap_err().to_string();
+        assert!(hint.contains("use 6F"), "{hint}");
 
         for chair in 1..=5 {
             let name = format!("codex{chair}");

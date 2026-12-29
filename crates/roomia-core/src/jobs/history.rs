@@ -670,10 +670,11 @@ impl Jobs {
         Ok(path)
     }
 
-    /// The full job ID for a chair (`3X`), `id ID`, a bare ID or an ID prefix.
+    /// The full job ID for a chair (`3X`), `id ID`, a bare ID or an ID prefix. When nothing
+    /// matches, the error is the chair's, which says what to use instead (`use 1F`).
     pub fn resolve_job_id(&self, selector: &str) -> Result<String> {
         self.resolve(selector)
-            .or_else(|_| self.resolve_id(selector))
+            .or_else(|error| self.resolve_id(selector).map_err(|_| error))
     }
 
     /// Whether roomia recorded a stop at a limit for the job.
