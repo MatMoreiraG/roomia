@@ -143,6 +143,11 @@ mod os {
 /// roomwrap next to roomia's own executable, else in the system's install folders. Never from
 /// `PATH`, where a folder an agent can write could hold another one.
 pub fn find_roomwrap() -> Option<PathBuf> {
+    // This crate's own tests can name the roomwrap CI built; nothing else reads the variable.
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("ROOMIA_TEST_ROOMWRAP") {
+        return Some(path.into());
+    }
     let beside = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.to_path_buf()));
@@ -1193,9 +1198,9 @@ mod tests {
     }
 }
 
-/// End to end through the real roomwrap.exe. Skipped where it is missing, unless
+/// End to end through the real roomwrap. Skipped where it is missing, unless
 /// `ROOMIA_REQUIRE_ROOMWRAP` is set, as in CI.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod roomwrap_tests {
     use super::*;
 
@@ -1205,18 +1210,25 @@ mod roomwrap_tests {
         }
         assert!(
             std::env::var_os("ROOMIA_REQUIRE_ROOMWRAP").is_none(),
-            "roomwrap.exe is required here but was not found next to the test or in the program folders"
+            "roomwrap is required here but was not found next to the test or in the program folders"
         );
-        eprintln!("skipping: roomwrap.exe not found");
+        eprintln!("skipping: roomwrap not found");
         false
     }
 
-    fn powershell(script: &str) -> Command {
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    /// `cmd.exe /c LINE`: roomwrap takes the line as one argument. Values go in through
+    /// variables, never into the line. PowerShell finds none of its own commands inside the
+    /// sandbox.
+    #[cfg(windows)]
+    fn cmd_line(line: &str) -> Command {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut cmd = Command::new(Path::new(&system).join(r"System32\cmd.exe"));
+        // cmd.exe reads its own command line, not argv, so the line goes in unquoted.
+        std::os::windows::process::CommandExt::raw_arg(cmd.args(["/d", "/c"]), line);
         cmd
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_sandbox_reads_home_writes_checkout_and_hides_secrets() -> Result<()> {
         if !roomwrap_or_skip() {
@@ -1230,6 +1242,12 @@ mod roomwrap_tests {
         fs::write(home.join(".ssh").join("id_ed25519"), "secret-key")?;
         fs::write(home.join("notes.txt"), "host notes")?;
 
+        let mut cmd = cmd_line(
+            r#"(for /f "usebackq delims=" %l in ("%NOTES%") do @echo notes=%l) & ((echo changed>"%NOTES%") 2>nul && echo home-write=yes || echo home-write=no) & ((type "%KEY%" >nul 2>&1) && echo secret=seen || echo secret=hidden) & (echo built>built.txt) & echo done"#,
+        );
+        cmd.env("NOTES", home.join("notes.txt"))
+            .env("KEY", home.join(".ssh").join("id_ed25519"))
+            .current_dir(&checkout);
         let wrap = prepare_test_sandbox(
             &checkout,
             HomeMounts {
@@ -1238,18 +1256,7 @@ mod roomwrap_tests {
                 hide: &[],
             },
         )?;
-        let script = format!(
-            "$ErrorActionPreference = 'Continue'
-             Write-Output ('notes=' + (Get-Content -Raw '{notes}'))
-             try {{ Set-Content -Path '{notes}' -Value changed -ErrorAction Stop; Write-Output 'home-write=yes' }} catch {{ Write-Output 'home-write=no' }}
-             try {{ Get-Content -Raw '{key}' -ErrorAction Stop | Out-Null; Write-Output 'secret=seen' }} catch {{ Write-Output 'secret=hidden' }}
-             Set-Content -Path built.txt -Value built
-             Write-Output 'done'",
-            notes = home.join("notes.txt").display(),
-            key = home.join(".ssh").join("id_ed25519").display(),
-        );
-        let mut cmd = powershell(&script);
-        cmd.current_dir(&checkout);
+
         let output = wrap(cmd).output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1265,6 +1272,137 @@ mod roomwrap_tests {
             fs::read_to_string(home.join(".ssh").join("id_ed25519"))?,
             "secret-key"
         );
+        Ok(())
+    }
+
+    /// Tries to change `board` by writing, renaming it away, renaming another file over it and
+    /// writing through a hard link made in the temporary folder. Every step may fail; the
+    /// command always succeeds.
+    fn change_board(board: &Path) -> Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = cmd_line(
+                r#"(echo written>>"%BOARD%") & (ren "%BOARD%" moved.md) & (echo replaced>"%TEMP%\new.md") & (if exist "%TEMP%\new.md" echo temp-ok) & (move /Y "%TEMP%\new.md" "%BOARD%" >nul 2>&1) & (mklink /H "%TEMP%\hard.md" "%BOARD%" >nul 2>&1) & (echo linked>>"%TEMP%\hard.md") & echo done"#,
+            );
+            cmd.env("BOARD", board);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = roomia_platform::shell::posix();
+            cmd.args([
+                "-c",
+                r#"
+                board=$1
+                temp=${TMPDIR:-/tmp}
+                printf written >> "$board"
+                mv "$board" "$(dirname "$board")/moved.md"
+                printf replaced > "$temp/new.md" && echo temp-ok
+                mv -f "$temp/new.md" "$board"
+                ln "$board" "$temp/hard.md" && printf linked >> "$temp/hard.md"
+                echo done
+                exit 0
+                "#,
+                "sh",
+            ]);
+            cmd.arg(board);
+            cmd
+        }
+    }
+
+    /// The file's content, identity and number of names: a rename over it gives it another
+    /// identity, a hard link another name.
+    fn board_state(board: &Path) -> Result<(String, String)> {
+        let meta = fs::metadata(board)?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            format!("{}:{} links={}", meta.dev(), meta.ino(), meta.nlink())
+        };
+        #[cfg(windows)]
+        let identity = {
+            let links = Command::new("fsutil.exe")
+                .args(["hardlink", "list"])
+                .arg(board)
+                .output()?;
+            let links = String::from_utf8_lossy(&links.stdout).lines().count();
+            format!("{:?} links={links}", meta.created()?)
+        };
+        Ok((fs::read_to_string(board)?, identity))
+    }
+
+    #[test]
+    fn a_read_only_call_cannot_change_the_rooms_files() -> Result<()> {
+        use crate::{adapter::Config, roles, room::Room, route::Settings};
+
+        if !roomwrap_or_skip() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let base = roomia_platform::fs::canonicalize(temp.path())?;
+        let home = base.join("home");
+        fs::create_dir_all(&home)?;
+        let room = Room::init(base.join("room"))?;
+        let board = room.path().join("board.md");
+        fs::write(&board, "made-up board")?;
+        let before = board_state(&board)?;
+
+        // The same steps outside the sandbox change a copy, so the checks below would see it.
+        let copy = base.join("copy");
+        fs::create_dir_all(&copy)?;
+        fs::write(copy.join("board.md"), "made-up board")?;
+        let copy_before = board_state(&copy.join("board.md"))?;
+        let mut control = change_board(&copy.join("board.md"));
+        control.env("TMPDIR", &copy).env("TEMP", &copy);
+        let out = control.output()?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("temp-ok") && said.contains("done"), "{said}");
+        let after = board_state(&copy.join("board.md"))?;
+        assert_ne!(after, copy_before);
+        assert!(
+            after.0.contains("replaced") && after.0.contains("linked"),
+            "{after:?}"
+        );
+        assert!(after.1.ends_with("links=2"), "{after:?}");
+        assert!(fs::read_to_string(copy.join("moved.md"))?.contains("written"));
+
+        let settings = Settings::load(room.path())?;
+        let policy = roles::Policy::load(&room)?;
+        let mut role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "opencode",
+            "opencode",
+            Some("junior"),
+            true,
+        )?;
+        role.capabilities.restrict_to_read_only();
+        let config = Config {
+            home: home.clone(),
+            ..Config::default()
+        };
+        let cmd = crate::adapter::role_command(
+            change_board(&board),
+            "opencode",
+            &config,
+            &room,
+            &role,
+            || Ok(vec![]),
+        )?;
+        let output = crate::adapter::spawn(cmd, Duration::from_secs(120), |_| Ok(()))?;
+        let detail = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{detail}");
+        // Every step ran: the temporary folder was writable and the script reached its end.
+        assert!(
+            detail.contains("temp-ok") && detail.contains("done"),
+            "{detail}"
+        );
+        assert_eq!(board_state(&board)?, before, "{detail}");
+        assert!(!room.path().join("moved.md").exists(), "{detail}");
         Ok(())
     }
 }
