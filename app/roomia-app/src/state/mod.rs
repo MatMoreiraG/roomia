@@ -10,6 +10,7 @@ pub mod chair_dock;
 pub mod chair_x;
 pub mod chat;
 pub mod chat_activity;
+pub mod chat_drafts;
 pub mod chat_format;
 pub mod closing;
 pub mod composer;
