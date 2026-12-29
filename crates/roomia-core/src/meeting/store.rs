@@ -18,7 +18,7 @@ use crate::{
     state::{UnlockOnDrop, digest},
 };
 
-const DIR: &str = "meetings";
+pub(super) const DIR: &str = "meetings";
 
 /// The meetings of a room, oldest first.
 #[derive(Debug, Default)]
@@ -36,7 +36,7 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-fn lock(room: &Path) -> Result<UnlockOnDrop> {
+pub(super) fn lock(room: &Path) -> Result<UnlockOnDrop> {
     let dir = room.join(DIR);
     fs::create_dir_all(&dir)?;
     let lock = roomia_platform::fs::open_dir_lock(&dir)?;
@@ -83,7 +83,11 @@ impl Meeting {
     ) -> Result<(Self, R)> {
         let _lock = lock(room)?;
         let (mut meeting, original) = read(room, id)?;
+        let previous = meeting.status;
         let result = change(&mut meeting)?;
+        if previous != Status::Running && meeting.status == Status::Running {
+            meeting.assign_slot(room, previous)?;
+        }
         meeting.updated = now;
         let path = Self::path(room, id)?;
         if !meeting.damage.is_empty() {
@@ -153,6 +157,10 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
     meeting.incomplete = field(&mut object, "incomplete", &mut damage).unwrap_or_default();
     meeting.running_since = field(&mut object, "running_since", &mut damage).unwrap_or_default();
     meeting.ran_seconds = field(&mut object, "ran_seconds", &mut damage).unwrap_or_default();
+    meeting.slot = field(&mut object, "slot", &mut damage).unwrap_or_default();
+    meeting.events = items(&mut object, "events", &mut damage);
+    meeting.event_sequence = field(&mut object, "event_sequence", &mut damage).unwrap_or_default();
+    meeting.recover_events(&mut damage);
     meeting.turns = items(&mut object, "turns", &mut damage);
     meeting.minutes = field(&mut object, "minutes", &mut damage).unwrap_or_default();
     meeting.plan = field(&mut object, "plan", &mut damage).unwrap_or_default();
@@ -182,7 +190,7 @@ fn parse(id: &str, bytes: &[u8]) -> Result<Meeting> {
 }
 
 /// `None` for a missing field, and for an unreadable one, which is noted.
-fn field<T: DeserializeOwned>(
+pub(super) fn field<T: DeserializeOwned>(
     object: &mut Map<String, Value>,
     name: &str,
     damage: &mut Vec<String>,
