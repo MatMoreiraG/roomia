@@ -388,7 +388,10 @@ pub(crate) fn refresh_model_list(room: &Room, agent: &str) {
         return;
     };
     if instance.adapter() == Agent::Opencode {
-        let mut config = roomia_core::adapter::Config::default();
+        let mut config = roomia_core::adapter::Config {
+            hidden_account_dirs: settings.config_dirs().collect(),
+            ..Default::default()
+        };
         instance.configure(&mut config);
         roomia_core::adapters::opencode::listed_models(&config);
     }

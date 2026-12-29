@@ -67,6 +67,7 @@ pub(crate) fn worker_command(once: bool, max_hours: Option<f64>, room_path: &Pat
                     calls::config(&name, &Default::default(), &settings, &policy, &general);
                 instance.configure(&mut config);
                 instance.bind_login(&mut config)?;
+                config.hidden_account_dirs.extend(settings.config_dirs());
                 // A junior or senior task declares its file access in its headers (#227).
                 let role = settings
                     .authorize_role(

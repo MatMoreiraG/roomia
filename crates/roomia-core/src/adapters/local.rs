@@ -39,8 +39,7 @@ const ON_BATTERY: &str = "on battery";
 
 const NO_PROVIDER: &str = "OpenCode has no `local` provider; see docs/local-models.md";
 
-const NO_OPENCODE: &str =
-    "OpenCode is not installed or `opencode models` failed; see docs/local-models.md";
+const NO_OPENCODE: &str = "OpenCode or its sandbox is not installed, or `opencode models` failed; see docs/local-models.md";
 
 /// What answered a probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

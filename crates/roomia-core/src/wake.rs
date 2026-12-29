@@ -967,6 +967,9 @@ fn kill_group(group: &mut GroupChild) {
     }
 }
 
+/// How much of a child's output a [`PipeReader`] keeps.
+const MAX_CHILD_OUTPUT: usize = 16 << 20;
+
 /// Reads a child's pipe on a helper thread, so a chatty child cannot fill it, and keeps what was
 /// read so far available when the pipe never reaches EOF.
 struct PipeReader {
@@ -986,12 +989,14 @@ impl PipeReader {
             loop {
                 match pipe.read(&mut chunk) {
                     Ok(0) => break,
-                    // Once nobody waits for the output, keep emptying the pipe without storing it.
+                    // Once nobody waits for the output, or there is too much of it, keep emptying
+                    // the pipe without storing it.
                     Ok(read) => {
                         if let Some(data) = shared.upgrade() {
-                            data.lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .extend_from_slice(&chunk[..read]);
+                            let mut data = data.lock().unwrap_or_else(PoisonError::into_inner);
+                            if data.len() < MAX_CHILD_OUTPUT {
+                                data.extend_from_slice(&chunk[..read]);
+                            }
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -1493,6 +1498,17 @@ mod tests {
             generation,
             format!("endpoint://{program}/{generation}"),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_cannot_fill_the_memory() -> Result<()> {
+        let mut cmd = Command::new("head");
+        cmd.args(["-c", "20000000", "/dev/zero"]);
+        let output = run_bounded(&mut cmd, None, Duration::from_secs(30))?;
+        assert!(matches!(output.end, ChildEnd::Exited(status) if status.success()));
+        assert!(output.stdout.len() < MAX_CHILD_OUTPUT + 4096);
+        Ok(())
     }
 
     #[test]

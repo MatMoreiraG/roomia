@@ -1181,11 +1181,7 @@ pub(crate) fn call_hidden(
     config: &crate::adapter::Config,
 ) -> Result<(SandboxHome, Vec<PathBuf>)> {
     let (mode, mut hide) = crate::call_policy::sandbox_home(room)?;
-    hide.extend(
-        settings
-            .agents()
-            .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
-    );
+    hide.extend(settings.config_dirs());
     hide.extend(config.hidden_account_dirs.iter().cloned());
     if config.worker_login().is_some() && agent == "codex" {
         // Codex reads the user's own skills from here, whatever its home folder is.

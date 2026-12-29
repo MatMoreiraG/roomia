@@ -1,6 +1,5 @@
 use roomia_platform::fs::FileLock as _;
 use std::{
-    env,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -8,11 +7,10 @@ use std::{
 use anyhow::Result;
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::{Quota, Reading, Window, cache_dir, quota};
 use crate::{
-    adapter::{Config, capture},
+    adapter::{Config, capture_model_catalog},
     adapters::opencode::{self, CAPACITY_SAMPLES, ProviderClass, ProviderOverrides},
     jobs::tokens_short,
     room::CostEntry,
@@ -332,9 +330,8 @@ fn day(now: DateTime<Utc>) -> NaiveDate {
 fn stats(config: &Config, since: NaiveDate, now: DateTime<Utc>) -> Option<u64> {
     // Keep the start day fixed so differences cancel usage preceding each hit.
     let days = (day(now) - since).num_days().saturating_add(1).max(1);
-    let cwd = env::temp_dir();
     let mut cmd = roomia_platform::cli::command("opencode");
-    cmd.current_dir(&cwd).env("PWD", &cwd).args([
+    cmd.args([
         "stats",
         "--json",
         "--days",
@@ -342,22 +339,37 @@ fn stats(config: &Config, since: NaiveDate, now: DateTime<Utc>) -> Option<u64> {
         "--standalone",
     ]);
     config.env_args(&mut cmd, "opencode");
-    let output = capture(cmd, Duration::from_secs(5)).ok()?;
-    let data: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let (cmd, _scratch) = crate::adapters::opencode::own_run(cmd, config).ok()?;
+    let output = capture_model_catalog(cmd, Duration::from_secs(5)).ok()?;
     output
         .status
         .success()
-        .then(|| stats_tokens(&data))
+        .then(|| stats_tokens(&output.stdout))
         .flatten()
 }
 
-fn stats_tokens(data: &Value) -> Option<u64> {
-    let tokens = data.get("tokens").or_else(|| data.get("totalTokens"))?;
+fn stats_tokens(stats: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stats {
+        tokens: Option<Tokens>,
+        total_tokens: Option<Tokens>,
+    }
+
+    #[derive(Deserialize)]
+    struct Tokens {
+        input: u64,
+        output: u64,
+        reasoning: Option<u64>,
+    }
+
+    let stats: Stats = serde_json::from_slice(stats).ok()?;
+    let tokens = stats.tokens.or(stats.total_tokens)?;
     Some(
-        tokens["input"]
-            .as_u64()?
-            .saturating_add(tokens["output"].as_u64()?)
-            .saturating_add(tokens["reasoning"].as_u64().unwrap_or_default()),
+        tokens
+            .input
+            .saturating_add(tokens.output)
+            .saturating_add(tokens.reasoning.unwrap_or_default()),
     )
 }
 
