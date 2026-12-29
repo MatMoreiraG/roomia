@@ -46,6 +46,7 @@ pub mod platform;
 pub mod posture;
 pub mod power;
 pub mod profile;
+pub mod project_git;
 pub mod prompt_checks;
 pub mod quota;
 pub mod registry;
