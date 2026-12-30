@@ -159,7 +159,7 @@ impl ProjectView {
     }
 
     /// Reads the repository header again at once, instead of on the next poll.
-    fn reread_repo(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reread_repo(&mut self, cx: &mut Context<Self>) {
         if self.repo_watch.is_some() {
             self.repo.cancel_refresh();
             self.repo_watch = Some(Self::watch_repo(cx));

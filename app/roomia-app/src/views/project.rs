@@ -42,13 +42,13 @@ mod ci_actions;
 mod ci_log;
 mod claims;
 mod commit_detail;
+mod commit_form;
 mod commits;
 mod file_view;
 mod header;
+pub(super) mod issue_form;
 mod keys;
 mod listing;
-// Not mounted yet: the PRs sub-tab has no pull request list to open it from.
-#[allow(dead_code)]
 mod pull_threads;
 mod pulls;
 mod remotes;
@@ -230,7 +230,7 @@ impl ProjectView {
             code: Code::new(&theme, cx),
             preview: ProjectPreview::default(),
             sub: ProjectSub::default(),
-            changes: Default::default(),
+            changes: changes::ProjectChanges::new(cx),
             prs: Default::default(),
             ci: ci::ProjectCi::new(cx),
             commits: Default::default(),
@@ -344,6 +344,8 @@ impl ProjectView {
             shown && self.sub == ProjectSub::Issues,
             cx,
         );
+        self.prs
+            .sync(root, &self.repo, shown && self.sub == ProjectSub::Prs, cx);
         self.ci
             .sync(&self.repo, shown && self.sub == ProjectSub::Ci, cx);
         self.commits
@@ -564,7 +566,7 @@ impl Render for ProjectView {
             ProjectSub::Files => None,
             ProjectSub::Changes => Some(
                 self.changes
-                    .render(&theme, &self.code, &self.source, cx)
+                    .render(&theme, &self.code, &self.source, window, cx)
                     .into_any_element(),
             ),
             ProjectSub::Issues => Some(
@@ -572,7 +574,7 @@ impl Render for ProjectView {
                     .render(&theme, &self.source, cx)
                     .into_any_element(),
             ),
-            ProjectSub::Prs => Some(self.prs.render(self).into_any_element()),
+            ProjectSub::Prs => Some(self.prs.render(self, cx).into_any_element()),
             ProjectSub::Ci => Some(self.ci.render(self, window, cx).into_any_element()),
             ProjectSub::Commits => Some(
                 self.commits

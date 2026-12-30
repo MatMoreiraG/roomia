@@ -1,7 +1,7 @@
-//! The Project tab's Issues sub-tab: the filter row, the list and the selected issue.
-//! GitHub reads go through [`crate::state::project_remote`] and [`roomia_core::github`] on
-//! background threads; git runs on background threads for work-state detection, and nothing is
-//! written to GitHub.
+//! The Project tab's Issues sub-tab: the filter row, the list, the new-issue form, and the
+//! selected issue with comment and close actions. GitHub reads and explicit user-triggered writes
+//! go through [`crate::state::project_remote`] and [`roomia_core::github`] on background threads;
+//! git runs on background threads for work-state detection.
 
 use std::{
     collections::HashSet,
@@ -19,7 +19,10 @@ use gpui::{
 use roomia_core::github;
 
 use super::{
-    project::{ProjectSource, ProjectView, git},
+    project::{
+        ProjectSource, ProjectView, git,
+        issue_form::{IssueActions, NewIssueForm, words as form_words},
+    },
     widgets::{button, hsla, menu_card},
 };
 use crate::{
@@ -267,14 +270,28 @@ pub(super) struct ProjectIssues {
     detail: Option<Result<Detail, String>>,
     detail_task: Option<Task<()>>,
     detail_scroll: ScrollHandle,
+    pub(super) form: NewIssueForm,
+    pub(super) actions: IssueActions,
 }
 
 impl ProjectIssues {
     pub(super) fn new(cx: &mut Context<ProjectView>) -> Self {
-        Self::empty(None, cx.focus_handle(), cx.focus_handle())
+        Self::empty(
+            None,
+            cx.focus_handle(),
+            cx.focus_handle(),
+            NewIssueForm::new(cx),
+            IssueActions::new(cx),
+        )
     }
 
-    fn empty(root: Option<PathBuf>, input_focus: FocusHandle, menu_focus: FocusHandle) -> Self {
+    fn empty(
+        root: Option<PathBuf>,
+        input_focus: FocusHandle,
+        menu_focus: FocusHandle,
+        form: NewIssueForm,
+        actions: IssueActions,
+    ) -> Self {
         Self {
             root,
             binding: None,
@@ -296,6 +313,8 @@ impl ProjectIssues {
             detail: None,
             detail_task: None,
             detail_scroll: ScrollHandle::new(),
+            form,
+            actions,
         }
     }
 
@@ -311,10 +330,14 @@ impl ProjectIssues {
     ) {
         let other = root.is_some() && self.root.as_deref() != root;
         if other {
+            self.form.reset();
+            self.actions.reset();
             *self = Self::empty(
                 root.map(Path::to_owned),
                 self.input_focus.clone(),
                 self.menu_focus.clone(),
+                NewIssueForm::new(cx),
+                IssueActions::new(cx),
             );
         }
         let next_binding = repo.binding();
@@ -324,6 +347,8 @@ impl ProjectIssues {
             self.repository = None;
             self.loading = None;
             self.detail_task = None;
+            self.form.reset();
+            self.actions.reset();
             if self.binding.is_none() && !repo.is_loading() {
                 self.data = None;
                 self.read_at = None;
@@ -471,6 +496,8 @@ impl ProjectIssues {
                 self.data = Some(data);
                 self.read_at = Some(Instant::now());
                 self.error = None;
+                self.form.refreshed();
+                self.actions.refreshed_all();
                 self.apply();
                 if self.selected.is_some() {
                     self.load_detail(repo, cx);
@@ -498,6 +525,7 @@ impl ProjectIssues {
         self.selected = Some(number);
         self.detail = None;
         self.detail_scroll = ScrollHandle::new();
+        self.actions.blur_comment();
         self.load_detail(repo, cx);
         cx.notify();
     }
@@ -506,6 +534,7 @@ impl ProjectIssues {
         self.selected = None;
         self.detail = None;
         self.detail_task = None;
+        self.actions.blur_comment();
     }
 
     fn load_detail(&mut self, repo: &ProjectRepoState, cx: &mut Context<ProjectView>) {
@@ -537,6 +566,9 @@ impl ProjectIssues {
                 if view.issues.selected != Some(number) {
                     return;
                 }
+                if result.is_ok() {
+                    view.issues.actions.refreshed(number);
+                }
                 view.issues.detail = Some(result.map(from_github_detail));
                 view.issues.detail_task = None;
                 cx.notify();
@@ -545,12 +577,153 @@ impl ProjectIssues {
         }));
     }
 
-    /// Escape closes the open list, else the open issue.
+    pub(super) fn submit_new_issue(
+        &mut self,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            self.form
+                .set_error(project_issues::NOT_ON_GITHUB.to_owned());
+            cx.notify();
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.form.set_error(error.to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        let Some((title, body)) = self.form.begin_create() else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move {
+                    request.run(|gh| gh.create_issue(&title, &body).map(|created| created.number))
+                })
+                .await;
+            this.update(cx, |view, cx| {
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                if let Some(number) = view.issues.form.finish_create(result) {
+                    view.issues.selected = Some(number);
+                    view.issues.detail = None;
+                    view.issues.detail_task = None;
+                    view.issues.detail_scroll = ScrollHandle::new();
+                }
+                view.issues.loading = None;
+                view.issues.refresh(&view.repo, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.form.set_task(task);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_comment(
+        &mut self,
+        number: u64,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            self.actions
+                .set_comment_error(number, project_issues::NOT_ON_GITHUB.to_owned());
+            cx.notify();
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.actions.set_comment_error(number, error.to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(body) = self.actions.begin_comment(number) else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move { request.run(|gh| gh.comment_issue(number, &body)) })
+                .await;
+            this.update(cx, |view, cx| {
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                view.issues.actions.finish_comment(number, result);
+                if view.issues.selected == Some(number) {
+                    view.issues.load_detail(&view.repo, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.actions.set_task(number, task);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_close(
+        &mut self,
+        number: u64,
+        repo: &ProjectRepoState,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            self.actions
+                .set_close_error(number, project_issues::NOT_ON_GITHUB.to_owned());
+            cx.notify();
+            return;
+        };
+        let request = match RemoteRequest::new(repo, &repository) {
+            Ok(request) => request,
+            Err(error) => {
+                self.actions.set_close_error(number, error.to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        if !self.actions.begin_close(number) {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move { request.run(|gh| gh.close_issue(number)) })
+                .await;
+            this.update(cx, |view, cx| {
+                let Some(result) = remote.into_current(&view.repo, &repository) else {
+                    return;
+                };
+                view.issues.actions.finish_close(number, result);
+                view.issues.loading = None;
+                view.issues.refresh(&view.repo, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.actions.set_task(number, task);
+        cx.notify();
+    }
+
+    /// Escape closes the open list, new-issue modal, confirmation, or open issue.
     pub(super) fn key(&mut self, stroke: &Keystroke) -> bool {
         if stroke.key != "escape" || stroke.modifiers.modified() {
             return false;
         }
         if self.dropdown.close() {
+            return true;
+        }
+        if self.form.is_open() {
+            return self.form.close();
+        }
+        if let Some(number) = self.selected
+            && self.actions.cancel_confirm(number)
+        {
             return true;
         }
         let open = self.selected.is_some();
@@ -672,6 +845,7 @@ impl ProjectIssues {
                 .children(self.detail_pane(theme, cx)),
         )
         .children(self.backdrop(cx))
+        .children(self.form.render(theme, self.repository.is_some(), cx))
     }
 
     fn filter_row(&self, theme: &Theme, cx: &mut Context<ProjectView>) -> Div {
@@ -764,6 +938,19 @@ impl ProjectIssues {
                     view.focus(window, cx);
                     view.issues.refresh(&view.repo, cx);
                 })),
+            )
+            .child(
+                button(theme, "issues-new", form_words::new_issue(), false)
+                    .when(self.repository.is_none(), |el| {
+                        el.cursor_default().opacity(theme.opacity.stopped)
+                    })
+                    .when(self.repository.is_some(), |el| {
+                        el.on_click(cx.listener(|view, _, window, cx| {
+                            view.issues.dropdown.close();
+                            view.issues.actions.blur_comment();
+                            view.issues.form.open(window, cx);
+                        }))
+                    }),
             )
     }
 
@@ -1060,7 +1247,14 @@ impl ProjectIssues {
                             day(&comment.created_at)
                         )))
                         .child(block().child(comment.body.clone()))
-                })),
+                }))
+                .child(self.actions.render(
+                    theme,
+                    number,
+                    issue.state == IssueState::Open,
+                    self.repository.is_some(),
+                    cx,
+                )),
         };
         Some(
             div()
