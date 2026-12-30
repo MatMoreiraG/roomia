@@ -238,7 +238,7 @@ impl RoomiaApp {
     }
 
     /// The mockup's `--ink`: the colour of names and of hovered text.
-    fn ink(&self) -> Color {
+    pub(super) fn ink(&self) -> Color {
         let c = &self.theme.colors;
         super::motion::mix(c.text, c.accent_3, 0.27)
     }
