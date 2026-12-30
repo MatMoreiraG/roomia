@@ -18,7 +18,6 @@ use super::{
     ProjectView,
     changes::{display_path, section_meta, status_badge},
     commit_detail::{ParsedDiff, parse_diff, render_diff_rows, render_truncated_banner},
-    commits::no_ligatures,
     file_view::Code,
     words,
 };
@@ -28,7 +27,7 @@ use crate::{
         project_file,
     },
     theme::{Color, Theme},
-    views::widgets::{button, hsla, pill},
+    views::widgets::{button, hsla, no_ligatures, pill},
 };
 
 mod labels {

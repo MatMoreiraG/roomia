@@ -20,7 +20,7 @@ use roomia_core::{
 
 use super::{
     RoomiaApp, Tab, motion, widgets,
-    widgets::{Effect, Icon, button, disabled, hsla, menu_card, note, pressable},
+    widgets::{Effect, Icon, button, disabled, hsla, menu_card, no_ligatures, note, pressable},
 };
 use crate::state::{
     Details,
@@ -948,6 +948,7 @@ impl RoomiaApp {
                             .flex_none()
                             .text_size(px(11.))
                             .text_color(hsla(c.faint))
+                            .font_features(no_ligatures())
                             .child(id.clone()),
                     )
                     .child(state_display)
@@ -1104,6 +1105,7 @@ impl RoomiaApp {
                     .font(self.fonts.mono.clone())
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.faint))
+                    .font_features(no_ligatures())
                     .child(id.clone()),
             )
             .child(div().flex_1())

@@ -14,11 +14,11 @@ pub mod composer;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context,
-    DispatchPhase, Div, Font, FontFallbacks, FontWeight, HitboxBehavior, Hsla, IntoElement,
-    LineCap, LineJoin, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PathBuilder,
-    PathStyle, Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled, Window,
-    WindowBackgroundAppearance, canvas, div, fill, font, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder, px, relative, size,
+    DispatchPhase, Div, Font, FontFallbacks, FontFeatures, FontWeight, HitboxBehavior, Hsla,
+    IntoElement, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
+    PathBuilder, PathStyle, Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled,
+    Window, WindowBackgroundAppearance, canvas, div, fill, font, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder, px, relative, size,
 };
 
 use crate::state::agent_icon::{AgentIcon, ChairGlyph};
@@ -32,6 +32,15 @@ pub fn hsla(color: Color) -> Hsla {
         a: color.a,
     }
     .into()
+}
+
+/// Disables contextual alternates and ligatures so ids such as `3x141` keep a literal `x`.
+pub fn no_ligatures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![
+        ("calt".into(), 0),
+        ("liga".into(), 0),
+        ("clig".into(), 0),
+    ]))
 }
 
 /// The interface and monospace fonts, resolved against the installed families.
