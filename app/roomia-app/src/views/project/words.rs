@@ -215,3 +215,110 @@ pub fn repo_unavailable() -> &'static str {
 pub fn repo_upstream_gone() -> &'static str {
     t("project.repo_upstream_gone", "upstream gone")
 }
+pub fn remotes_branches() -> &'static str {
+    t("project.remotes_branches", "Branches")
+}
+pub fn remotes_fetch() -> &'static str {
+    t("project.remotes_fetch", "Fetch")
+}
+pub fn remotes_push() -> &'static str {
+    t("project.remotes_push", "Push")
+}
+pub fn remotes_close() -> &'static str {
+    t("project.remotes_close", "Close")
+}
+pub fn remotes_working() -> &'static str {
+    t("project.remotes_working", "Working…")
+}
+pub fn remotes_current() -> &'static str {
+    t("project.remotes_current", "current")
+}
+pub fn remotes_switch() -> &'static str {
+    t("project.remotes_switch", "Switch")
+}
+pub fn remotes_create() -> &'static str {
+    t("project.remotes_create", "Create branch")
+}
+pub fn remotes_new_branch() -> &'static str {
+    t("project.remotes_new_branch", "New branch name")
+}
+pub fn remotes_fast_forward() -> &'static str {
+    t("project.remotes_fast_forward", "Fast-forward")
+}
+pub fn remotes_up_to_date() -> &'static str {
+    t(
+        "project.remotes_up_to_date",
+        "Nothing to bring in from the upstream.",
+    )
+}
+pub fn remotes_synced() -> &'static str {
+    t("project.remotes_synced", "Branch fast-forwarded.")
+}
+pub fn remotes_confirm_push() -> &'static str {
+    t("project.remotes_confirm_push", "Confirm push")
+}
+pub fn remotes_pushed() -> &'static str {
+    t("project.remotes_pushed", "Push finished.")
+}
+pub fn remotes_nothing_to_push() -> &'static str {
+    t("project.remotes_nothing_to_push", "Nothing to push.")
+}
+pub fn remotes_new_remote_branch() -> &'static str {
+    t(
+        "project.remotes_new_remote_branch",
+        "This creates the branch on the remote.",
+    )
+}
+pub fn remotes_sets_upstream() -> &'static str {
+    t(
+        "project.remotes_sets_upstream",
+        "It also becomes the branch's upstream.",
+    )
+}
+pub fn remotes_detached() -> &'static str {
+    t(
+        "project.remotes_detached",
+        "HEAD is detached. Switch to a branch with Git first.",
+    )
+}
+pub fn remotes_dirty() -> &'static str {
+    t(
+        "project.remotes_dirty",
+        "The worktree has changes. Commit or stash them first.",
+    )
+}
+pub fn remotes_diverged() -> &'static str {
+    t(
+        "project.remotes_diverged",
+        "The branch and its upstream diverged. Integrate them yourself with Git.",
+    )
+}
+pub fn remotes_more_one() -> &'static str {
+    t("project.remotes_more_one", "and 1 more commit")
+}
+pub fn remotes_more_many(count: usize) -> String {
+    t("project.remotes_more_many", "and {count} more commits")
+        .replace("{count}", &count.to_string())
+}
+pub fn remotes_refused(error: &str) -> String {
+    t("project.remotes_refused", "Refused: {error}").replace("{error}", error)
+}
+pub fn remotes_compare(branch: &str, upstream: &str, ahead: u64, behind: u64) -> String {
+    t(
+        "project.remotes_compare",
+        "{branch} and {upstream}: {ahead} ahead, {behind} behind",
+    )
+    .replace("{branch}", branch)
+    .replace("{upstream}", upstream)
+    .replace("{ahead}", &ahead.to_string())
+    .replace("{behind}", &behind.to_string())
+}
+pub fn remotes_push_to(branch: &str, remote: &str, destination: &str) -> String {
+    t(
+        "project.remotes_push_to",
+        "Push {branch} to {remote}/{destination}",
+    )
+    .replace("{branch}", branch)
+    .replace("{remote}", remote)
+    .replace("{destination}", destination)
+}
