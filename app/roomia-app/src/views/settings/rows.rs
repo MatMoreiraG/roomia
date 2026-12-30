@@ -111,7 +111,7 @@ impl SettingsWindow {
             });
             self.reset_link(id).on_click(on_click)
         });
-        self.row_frame(index > 0, text, reset, control)
+        self.row_frame(text, reset, control)
     }
 
     /// A row's left side: the label with a marker after it, if any, then the help. The setting's
@@ -138,8 +138,7 @@ impl SettingsWindow {
                     .gap(px(s.icon_gap))
                     .child(
                         div()
-                            .text_size(px(s.text_label))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
                             .text_color(hsla(c.text))
                             .child(label),
                     )
@@ -180,7 +179,6 @@ impl SettingsWindow {
     /// A setting row: its text, the Reset link when there is one, and its control.
     pub(super) fn row_frame(
         &self,
-        divider: bool,
         text: impl IntoElement,
         reset: Option<impl IntoElement>,
         control: AnyElement,
@@ -190,10 +188,9 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(16.0))
-            .py(px(12.0))
-            .when(divider, |el| {
-                el.border_t_1().border_color(hsla(c.line_soft))
-            })
+            .py(px(11.0))
+            .border_b_1()
+            .border_color(hsla(c.line))
             .child(text)
             .children(reset)
             .child(div().flex_none().w(px(240.0)).child(control))
