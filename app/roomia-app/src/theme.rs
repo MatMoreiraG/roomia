@@ -1314,8 +1314,8 @@ impl Default for Sizes {
             sidebar_width: 244.0,
             bar_height: 40.0,
             top_bar_height: 48.0,
-            sidebar_logo: 20.0,
-            sidebar_title: 16.0,
+            sidebar_logo: 25.0,
+            sidebar_title: 19.0,
             row_height: 28.0,
             project_row_height: 36.0,
             project_list_width: 440.0,
@@ -1390,6 +1390,12 @@ impl Default for Sizes {
 }
 
 impl Sizes {
+    /// The mockup's `clamp(244px, 18.6vw, 335px)`: `sidebar_width` is the floor, and a
+    /// configured width above the cap keeps the sidebar fixed at it.
+    pub fn sidebar_width_at(&self, window_width: f32) -> f32 {
+        (window_width * 0.186).clamp(self.sidebar_width, self.sidebar_width.max(335.0))
+    }
+
     pub fn card_strip_height(&self) -> f32 {
         self.card_head_height + 2.0 * self.card_border_width
     }
