@@ -1245,18 +1245,23 @@ impl GraphState {
         }
         .projection(buffer.shape, [w, h]);
         let mut trails = Vec::new();
+        // A trail joins two consecutive frames: a note that was not sampled on screen in the
+        // last one (filtered, over budget, out of view) must not reach back to an older place.
+        let previous = std::mem::take(&mut m.traces);
         for note in buffer
             .visible_notes(&self.visible_mask)
             .take(limit)
             .step_by(5)
         {
             let point = camera.project(note.position);
+            if !camera.is_visible(point) {
+                continue;
+            }
             let p = point.screen();
-            if let Some(prev) = m.traces.insert(note.node, p)
-                && camera.is_visible(point)
-            {
+            if let Some(&prev) = previous.get(&note.node) {
                 trails.push((note.node, p, prev, shape_random(note.node + 9600) + 0.32));
             }
+            m.traces.insert(note.node, p);
         }
         let center = j
             .focus
