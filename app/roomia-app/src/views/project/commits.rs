@@ -1,23 +1,28 @@
 //! The Project tab's Commits sub-tab: the paginated local history as one virtualized row per
-//! commit (SHA, subject, attribution, unpublished marker, author and age), with selection by mouse
-//! and keys. Git runs on background threads; the rows come from [`ProjectCommitsState`], which
-//! drops replies for requests it has since replaced.
+//! commit (agent mark, subject, unpublished marker, short SHA and age), with selection by mouse
+//! and keys and full attribution/author in the row tooltip. Git runs on background threads; the
+//! rows come from [`ProjectCommitsState`], which drops replies for requests it has since replaced.
 
 use std::{collections::HashMap, ops::Range, path::Path, path::PathBuf};
 
 use chrono::Utc;
-use gpui::Keystroke;
+use gpui::{FontFeatures, Keystroke};
 use roomia_core::{
-    attribution::{Attributor, Origin},
+    attribution::{Attributor, JobFactsCache, Origin},
     project_git::{self, CommitPage, RepoState},
 };
 
 use super::*;
 use crate::{
-    state::project_commits::{
-        CommitAttribution, DEFAULT_PAGE_SIZE, ListStatus, ProjectCommitsState, PublishStatus,
+    state::{
+        icon_style,
+        project_commits::{
+            CommitAttribution, CommitRow, DEFAULT_PAGE_SIZE, ListStatus, ProjectCommitsState,
+            PublishStatus,
+        },
     },
     theme::Theme,
+    views::widgets::{agent_icon, wrapped_tip},
 };
 
 /// Rows moved by Page Up and Page Down.
@@ -32,7 +37,7 @@ mod labels {
     use roomia_i18n::t;
 
     pub fn badge_unpushed() -> &'static str {
-        t("commits.badge_unpushed", "unpushed")
+        t("commits.badge_unpushed", "not pushed")
     }
     pub fn badge_local() -> &'static str {
         t("commits.badge_local", "local")
@@ -120,11 +125,15 @@ impl ProjectCommits {
         let limit = self.state.page_size();
         self.list_task = Some(cx.spawn(async move |this, cx| {
             let loaded = cx
-                .background_spawn(async move { read_head(&root, limit) })
+                .background_spawn({
+                    let root = root.clone();
+                    async move { read_head(&root, limit) }
+                })
                 .await;
             this.update(cx, |view, cx| {
                 view.commits.list_task = None;
-                view.commits.first_page_loaded(loaded, cx);
+                let room = view.room_dir(&root);
+                view.commits.first_page_loaded(loaded, room, cx);
                 cx.notify();
             })
             .ok();
@@ -134,7 +143,12 @@ impl ProjectCommits {
 
     /// Applies the repository state and the first page. The history is read whole, so the page
     /// is applied as a refresh; the selection stays when its commit is still listed.
-    fn first_page_loaded(&mut self, loaded: HeadRead, cx: &mut Context<ProjectView>) {
+    fn first_page_loaded(
+        &mut self,
+        loaded: HeadRead,
+        room: PathBuf,
+        cx: &mut Context<ProjectView>,
+    ) {
         let (repo, page) = loaded;
         match repo {
             Err(error) => {
@@ -146,7 +160,7 @@ impl ProjectCommits {
                 self.state.sync_repo_state(Some(repo));
                 let request = self.state.begin_refresh();
                 self.state.apply_page(request.generation, page);
-                self.attribute(cx);
+                self.attribute(room, cx);
             }
         }
     }
@@ -164,11 +178,15 @@ impl ProjectCommits {
         };
         self.list_task = Some(cx.spawn(async move |this, cx| {
             let page = cx
-                .background_spawn(async move { list_page(&root, request.skip, request.limit) })
+                .background_spawn({
+                    let root = root.clone();
+                    async move { list_page(&root, request.skip, request.limit) }
+                })
                 .await;
             this.update(cx, |view, cx| {
                 view.commits.list_task = None;
-                view.commits.page_loaded(request.generation, page, cx);
+                let room = view.room_dir(&root);
+                view.commits.page_loaded(request.generation, page, room, cx);
                 cx.notify();
             })
             .ok();
@@ -180,16 +198,17 @@ impl ProjectCommits {
         &mut self,
         generation: u64,
         page: Result<CommitPage, String>,
+        room: PathBuf,
         cx: &mut Context<ProjectView>,
     ) {
         if self.state.apply_page(generation, page) {
-            self.attribute(cx);
+            self.attribute(room, cx);
         }
     }
 
-    /// Resolves merge ancestry and outside-AI marks for every loaded commit off-thread, then
-    /// applies them to the rows that are still current.
-    fn attribute(&mut self, cx: &mut Context<ProjectView>) {
+    /// Resolves merge ancestry, room job facts, and outside-AI marks for every loaded commit
+    /// off-thread, then applies them to the rows that are still current.
+    fn attribute(&mut self, room: PathBuf, cx: &mut Context<ProjectView>) {
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -204,18 +223,12 @@ impl ProjectCommits {
         }
         let generation = self.state.list_gen();
         self.attribution_task = Some(cx.spawn(async move |this, cx| {
-            let origins = cx
-                .background_spawn(async move { origins_of(&root, &shas) })
+            let attributions = cx
+                .background_spawn(async move { origins_of(&root, &room, &shas) })
                 .await;
             this.update(cx, |view, cx| {
                 view.commits.attribution_task = None;
-                if let Some(origins) = origins {
-                    let attributions = origins
-                        .into_iter()
-                        .map(|(sha, origin)| {
-                            (sha, CommitAttribution::from_origin(origin, None, None))
-                        })
-                        .collect();
+                if let Some(attributions) = attributions {
                     view.commits
                         .state
                         .apply_attributions(generation, attributions);
@@ -303,7 +316,8 @@ impl ProjectCommits {
             .min_w_0()
             .min_h_0()
             .flex()
-            .flex_col();
+            .flex_col()
+            .font_features(no_ligatures());
         match source {
             ProjectSource::NoRoom => return pane.child(message(words::select_room().into())),
             ProjectSource::Loading => return pane.child(message(words::reading_room().into())),
@@ -326,7 +340,9 @@ impl ProjectCommits {
             uniform_list(
                 "project-commits",
                 commits.len(),
-                cx.processor(move |view, range, _, cx| view.commits.rows(&theme, range, cx)),
+                cx.processor(move |view, range, _, cx| {
+                    view.commits.rows(&theme, &view.code.font, range, cx)
+                }),
             )
             .track_scroll(&self.scroll)
             .flex_1()
@@ -360,7 +376,8 @@ impl ProjectCommits {
     /// The rows in `range`, one per commit, for the uniform list.
     fn rows(
         &self,
-        theme: &Theme,
+        theme: &Arc<Theme>,
+        font: &Font,
         range: Range<usize>,
         cx: &mut Context<ProjectView>,
     ) -> Vec<AnyElement> {
@@ -369,15 +386,28 @@ impl ProjectCommits {
         let now = Utc::now().timestamp();
         let selected = self.state.selected_index();
         let commits = self.state.commits();
+        let features = no_ligatures();
+        let mut tooltip_font = font.clone();
+        tooltip_font.features = features.clone();
         range
             .filter_map(|ix| commits.get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let is_selected = selected == Some(ix);
                 let age = relative_age((now - row.author_time()).max(0));
-                let attribution_color = if row.attribution.is_roomia() {
-                    c.accent
+                let mark = if let Some(agent) = row_agent(&row.attribution) {
+                    let program = blame::program(agent);
+                    agent_icon(
+                        icon_style::icon(theme, agent, &program),
+                        s.icon,
+                        theme.tint(&program),
+                    )
+                    .into_any_element()
                 } else {
-                    c.muted
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(hsla(c.muted))
+                        .child(owner_initial(row.author_name()))
+                        .into_any_element()
                 };
                 div()
                     .id(("project-commit", ix))
@@ -390,15 +420,18 @@ impl ProjectCommits {
                     .whitespace_nowrap()
                     .rounded(px(theme.radii.row))
                     .text_size(px(s.project_list_text))
+                    .font_features(features.clone())
                     .when(is_selected, |el| el.bg(hsla(c.raised)))
                     .cursor_pointer()
                     .hover(|style| style.bg(hsla(c.hover)))
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(row.short_sha().to_owned()),
+                            .w(px(s.icon))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(mark),
                     )
                     .child(
                         div()
@@ -411,37 +444,30 @@ impl ProjectCommits {
                     .children(publish_label(row.publish).map(|label| {
                         div()
                             .flex_none()
-                            .px(px(s.tiny))
-                            .rounded(px(theme.radii.row))
-                            .border_1()
-                            .border_color(hsla(c.warn))
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.warn))
-                            .child(label)
-                    }))
-                    .children(attribution_label(&row.attribution).map(|label| {
-                        div()
-                            .flex_none()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(attribution_color))
                             .child(label)
                     }))
                     .child(
                         div()
                             .flex_none()
-                            .min_w_0()
-                            .truncate()
                             .text_size(px(s.text_small))
-                            .text_color(hsla(c.muted))
-                            .child(row.author_name().to_owned()),
+                            .text_color(hsla(c.faint))
+                            .child(row.short_sha().to_owned()),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.faint))
-                            .child(age),
+                            .child(age.clone()),
                     )
+                    .tooltip(wrapped_tip(
+                        commit_tooltip(row, &age).into(),
+                        theme.clone(),
+                        tooltip_font.clone(),
+                        s.project_list_width,
+                    ))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus(window, cx);
                         view.commits.select_row(ix, cx);
@@ -450,6 +476,52 @@ impl ProjectCommits {
             })
             .collect()
     }
+}
+
+/// Disables contextual alternates and ligatures so ids such as `3x141` keep a literal `x`.
+fn no_ligatures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![
+        ("calt".into(), 0),
+        ("liga".into(), 0),
+        ("clig".into(), 0),
+    ]))
+}
+
+/// The agent or tool behind a commit, when it was not written directly by the owner.
+fn row_agent(attribution: &CommitAttribution) -> Option<&str> {
+    attribution
+        .agent
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| match &attribution.origin {
+            Origin::Leader { account } if !account.is_empty() => Some(account.as_str()),
+            Origin::OutsideAi { tool } if !tool.is_empty() => Some(tool.as_str()),
+            _ => None,
+        })
+}
+
+fn owner_initial(author: &str) -> String {
+    author
+        .trim()
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string()
+}
+
+fn commit_tooltip(row: &CommitRow, age: &str) -> String {
+    let mut meta = Vec::new();
+    if let Some(attribution) = attribution_label(&row.attribution) {
+        meta.push(attribution);
+    }
+    let author = row.author_name().trim();
+    if !author.is_empty() {
+        meta.push(author.to_owned());
+    }
+    meta.push(row.short_sha().to_owned());
+    meta.push(age.to_owned());
+    format!("{}\n{}", row.subject(), meta.join(" · "))
 }
 
 /// Reads the repository state, then the first page. An empty repository has no page to read.
@@ -473,10 +545,28 @@ fn list_page(root: &Path, skip: usize, limit: usize) -> Result<CommitPage, Strin
 }
 
 /// Attribution of each commit in `shas`, or `None` when the repository cannot be read.
-fn origins_of(root: &Path, shas: &[String]) -> Option<HashMap<String, Origin>> {
+fn origins_of(
+    root: &Path,
+    room: &Path,
+    shas: &[String],
+) -> Option<HashMap<String, CommitAttribution>> {
     let mut attributor = Attributor::new(root).ok()?;
     let refs: Vec<&str> = shas.iter().map(String::as_str).collect();
-    attributor.origins(&refs).ok()
+    let origins = attributor.origins(&refs).ok()?;
+    let mut jobs = JobFactsCache::new(room);
+    Some(
+        origins
+            .into_iter()
+            .map(|(sha, origin)| {
+                let agent = blame::origin_agent(&origin, &mut jobs);
+                let model = match &origin {
+                    Origin::Job { id, .. } => jobs.get(id).model,
+                    _ => None,
+                };
+                (sha, CommitAttribution::from_origin(origin, agent, model))
+            })
+            .collect(),
+    )
 }
 
 /// The unpublished marker of a row, translated when the row is drawn.
