@@ -2,8 +2,8 @@
 //! `apply` runs once per frame in the main render; the draw helpers read the stored result.
 
 use std::f32::consts::{SQRT_2, TAU};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gpui::{
@@ -312,6 +312,25 @@ fn reveal_shape(style: Effect, q: f32, w: f32, h: f32) -> Vec<[f32; 2]> {
     }
 }
 
+/// How long each style's theme reveal lasts.
+fn reveal_ms(style: Effect) -> f32 {
+    match style {
+        Effect::Off => 0.0,
+        Effect::Calm => 140.0,
+        _ => 830.0,
+    }
+}
+
+/// The reveal that leaves `old` for the theme chosen `at`. It takes the place of one still
+/// running; `None` with motion off, so that one ends too.
+pub(super) fn start_reveal(
+    old: &Arc<Theme>,
+    style: Effect,
+    at: Instant,
+) -> Option<(Instant, Arc<Theme>)> {
+    (style != Effect::Off).then(|| (at, old.clone()))
+}
+
 /// The window-wide reveal of a new theme (`motion.css` colour reveals), `None` once it is over.
 /// GPUI keeps no picture of the last frame, so outside the growing shape the old theme's window,
 /// bar and sidebar are painted flat.
@@ -321,13 +340,9 @@ pub(super) fn theme_reveal(
     now: &Theme,
     sidebar_open: bool,
 ) -> Option<AnyElement> {
-    let style = cue("theme");
+    let style = theme_style();
     let ms = since(at);
-    let total = match style {
-        Effect::Off => return None,
-        Effect::Calm => 140.0,
-        _ => 830.0,
-    };
+    let total = reveal_ms(style);
     if ms >= total {
         return None;
     }
@@ -416,6 +431,7 @@ pub fn frames() -> impl IntoElement {
 static MOTION: AtomicBool = AtomicBool::new(true);
 static PULSE: AtomicBool = AtomicBool::new(true);
 static SHADOWS: AtomicU8 = AtomicU8::new(2);
+static THEME_STYLE: AtomicU8 = AtomicU8::new(Effect::Off as u8);
 
 /// CSS `cubic-bezier(x1, y1, x2, y2)` at the time fraction `t`.
 pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
@@ -447,6 +463,12 @@ pub fn pulse_allowed(knobs: &Knobs, reduce_motion: bool) -> bool {
     motion_allowed(knobs, reduce_motion) && knobs.shadows == ShadowStyle::Full
 }
 
+/// The theme reveal may play. It is one short answer to a choice, not an ambient animation,
+/// so window focus has no say.
+fn reveal_allowed(knobs: &Knobs, reduce_motion: bool, speed: f32) -> bool {
+    motion_allowed(knobs, reduce_motion) && speed > 0.0
+}
+
 /// Whether the frame-requesting animations other than the graph (marquee, merge pulse, globe
 /// ticker) may run while the window is unfocused, for this level (plan row 2: Light and Medium
 /// have no animation, High only the graph, Max all).
@@ -466,6 +488,12 @@ pub fn transparency_allowed(knobs: &Knobs, theme_enabled: bool) -> bool {
 }
 
 pub fn apply(knobs: &Knobs, reduce_motion: bool, level: HardwareLevel, window_active: bool) {
+    // `cue` reads `MOTION`, so the reveal's style is taken before focus narrows it.
+    MOTION.store(
+        reveal_allowed(knobs, reduce_motion, speed()),
+        Ordering::Relaxed,
+    );
+    THEME_STYLE.store(cue("theme") as u8, Ordering::Relaxed);
     // While the window is unfocused only the Max level's animations run (plan row 2); at High
     // only the graph keeps animating (see `graph_unfocused`).
     let focus = (window_active || animate_unfocused(level)) && speed() > 0.0;
@@ -478,6 +506,15 @@ pub fn apply(knobs: &Knobs, reduce_motion: bool, level: HardwareLevel, window_ac
         Ordering::Relaxed,
     );
     SHADOWS.store(knobs.shadows as u8, Ordering::Relaxed);
+}
+
+/// The theme reveal's style, from the last `apply`; focus does not turn it off.
+pub(super) fn theme_style() -> Effect {
+    let stored = THEME_STYLE.load(Ordering::Relaxed);
+    [Effect::Calm, Effect::Kinetic, Effect::Orbit, Effect::Prism]
+        .into_iter()
+        .find(|style| *style as u8 == stored)
+        .unwrap_or(Effect::Off)
 }
 
 pub fn moving() -> bool {
@@ -570,6 +607,43 @@ mod tests {
         assert_eq!(parse_speed(Some("fast")), 1.0);
         assert!(cue_override("page=Orbit, theme=Calm", "theme") == Some(Effect::Calm));
         assert!(cue_override("page=Orbit", "lift").is_none());
+    }
+
+    #[test]
+    fn a_theme_change_starts_the_reveal_whatever_has_focus() {
+        // Neither window nor element focus is an input, so an open dialog changes nothing.
+        assert!(reveal_allowed(&knobs(Preset::Medium), false, 1.0));
+        let old = Arc::new(Theme::default());
+        let at = Instant::now();
+        let (started, from) = start_reveal(&old, Effect::Kinetic, at).unwrap();
+        assert_eq!(started, at);
+        assert!(Arc::ptr_eq(&from, &old));
+    }
+
+    #[test]
+    fn off_and_speed_zero_start_no_reveal() {
+        assert!(!reveal_allowed(&knobs(Preset::Medium), false, 0.0));
+        assert!(!reveal_allowed(&knobs(Preset::Medium), true, 1.0));
+        assert!(!reveal_allowed(&knobs(Preset::Light), false, 1.0));
+        let old = Arc::new(Theme::default());
+        assert!(start_reveal(&old, Effect::Off, Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_second_change_replaces_the_reveal_and_it_ends() {
+        let (first, second) = (Arc::new(Theme::default()), Arc::new(Theme::default()));
+        let at = Instant::now();
+        let mut reveal = start_reveal(&first, Effect::Kinetic, at);
+        assert!(reveal.is_some());
+        let later = at + std::time::Duration::from_millis(10);
+        reveal = start_reveal(&second, Effect::Kinetic, later);
+        let (started, from) = reveal.unwrap();
+        assert_eq!(started, later);
+        assert!(Arc::ptr_eq(&from, &second));
+        for style in [Effect::Calm, Effect::Kinetic, Effect::Orbit, Effect::Prism] {
+            // Past this time `theme_reveal` draws nothing and the app drops the reveal.
+            assert!(reveal_ms(style) > 0.0 && reveal_ms(style) <= 830.0);
+        }
     }
 
     #[test]
