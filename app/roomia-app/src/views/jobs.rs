@@ -19,8 +19,8 @@ use roomia_core::{
 };
 
 use super::{
-    RoomiaApp, Tab,
-    widgets::{Icon, button, disabled, hsla, menu_card, note, pressable},
+    RoomiaApp, Tab, motion, widgets,
+    widgets::{Effect, Icon, button, disabled, hsla, menu_card, note, pressable},
 };
 use crate::state::{
     Details,
@@ -38,6 +38,203 @@ use crate::state::{
     settings::secs,
 };
 use crate::theme::{Color, Side, Theme};
+
+// GPUI has no subtree transform. Resize around the centre inside a stable layout slot.
+fn scale_box(el: Div, x: f32, y: f32) -> Div {
+    el.relative()
+        .w(gpui::relative(x))
+        .h(gpui::relative(y))
+        .left(gpui::relative((1. - x) * 0.5))
+        .top(gpui::relative((1. - y) * 0.5))
+}
+
+fn job_feedback(el: Div, changed: Option<&Instant>, theme: &Theme) -> Div {
+    let Some(at) = changed else { return el };
+    let ms = at.elapsed().as_secs_f32() * 1000.;
+    let style = widgets::effect();
+    let duration = match style {
+        Effect::Off => return el,
+        Effect::Calm => 135.,
+        Effect::Kinetic => 480.,
+        Effect::Orbit => 550.,
+        Effect::Prism => 670.,
+    };
+    if ms >= duration {
+        return el;
+    }
+    let t = ms / duration;
+    let el = el.relative().overflow_hidden().child(motion::frames());
+    match style {
+        Effect::Calm => el.opacity(0.66 + 0.34 * motion::bezier(motion::EASE_OUT, t)),
+        Effect::Kinetic => {
+            let scale = if t < 0.4 {
+                1.08 - 0.11 * motion::bezier(motion::EASE_OUT, t / 0.4)
+            } else {
+                0.97 + 0.03 * motion::bezier(motion::EASE_OUT, (t - 0.4) / 0.6)
+            };
+            scale_box(el, scale, scale)
+        }
+        Effect::Orbit => {
+            let t = motion::bezier(motion::SPRING, t);
+            scale_box(el, 1., (-84_f32.to_radians() * (1. - t)).cos()).opacity(t.min(1.))
+        }
+        Effect::Prism => el.child(sweep(theme, t)),
+        Effect::Off => el,
+    }
+}
+
+/// Five adjacent diagonal paths reproduce the six CSS stops on a 390% wide plane.
+fn sweep(theme: &Theme, t: f32) -> Div {
+    use gpui::{PathBuilder, canvas, linear_color_stop, linear_gradient, point};
+    let wash = theme.colors.wash;
+    let clear = wash.alpha(0.);
+    let cyan = motion::cyan(&theme.colors).alpha(0.26);
+    let opacity = if t < 0.4 {
+        motion::bezier(motion::EASE_IN_OUT, t / 0.4)
+    } else {
+        1. - motion::bezier(motion::EASE_IN_OUT, (t - 0.4) / 0.6)
+    };
+    let progress = motion::bezier(motion::EASE_IN_OUT, t);
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .opacity(opacity)
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let w = bounds.size.width;
+                    let skew = bounds.size.height * 21_f32.to_radians().tan();
+                    let span = w * 3.9 + skew;
+                    let x = bounds.left() - w * (2.9 * (1. - progress));
+                    let stops = [
+                        (0.29, clear),
+                        (0.40, wash),
+                        (0.47, cyan),
+                        (0.48, clear),
+                        (0.52, wash),
+                        (0.68, clear),
+                    ];
+                    for pair in stops.windows(2) {
+                        let [(a, from), (b, to)] = [pair[0], pair[1]];
+                        let l = x + span * a;
+                        let r = x + span * b;
+                        let mut path = PathBuilder::fill();
+                        path.move_to(point(l, bounds.top()));
+                        path.line_to(point(r, bounds.top()));
+                        path.line_to(point(r - skew, bounds.bottom()));
+                        path.line_to(point(l - skew, bounds.bottom()));
+                        path.close();
+                        if let Ok(path) = path.build() {
+                            let inset = f32::from(skew) / f32::from(r - l + skew * 2.);
+                            window.paint_path(
+                                path,
+                                linear_gradient(
+                                    111.,
+                                    linear_color_stop(hsla(from), inset),
+                                    linear_color_stop(hsla(to), 1. - inset),
+                                ),
+                            );
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Cover the outside of the iris with the tab background. GPUI clips subtrees
+/// only to rectangles, so this is a painted cover, not a hit-test mask.
+fn iris(color: Color, progress: f32) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            let radius = 1.47 * progress * w.hypot(h) / std::f32::consts::SQRT_2;
+            if radius >= (w * 0.85).hypot(h * 0.90) {
+                return;
+            }
+            // Wind the circular hole opposite to a rectangle enclosing the entire circle.
+            let center = bounds.origin + gpui::point(px(w * 0.15), px(h * 0.10));
+            let extent = px(w.max(h) + radius);
+            let mut path = gpui::PathBuilder::fill();
+            path.move_to(center + gpui::point(-extent, -extent));
+            path.line_to(center + gpui::point(extent, -extent));
+            path.line_to(center + gpui::point(extent, extent));
+            path.line_to(center + gpui::point(-extent, extent));
+            path.close();
+            if radius > 0. {
+                path.move_to(center + gpui::point(px(radius), px(0.)));
+                for i in 1..128 {
+                    let (sin, cos) = (std::f32::consts::TAU * i as f32 / 128.).sin_cos();
+                    path.line_to(center + gpui::point(px(radius * cos), px(-radius * sin)));
+                }
+                path.close();
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, hsla(color));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn inspector(panel: Div, id: String, theme: &std::sync::Arc<Theme>) -> AnyElement {
+    use gpui::{Animation, AnimationExt};
+    let style = widgets::effect();
+    let duration = match style {
+        Effect::Off => return panel.into_any_element(),
+        Effect::Calm => 135,
+        Effect::Kinetic => 470,
+        Effect::Orbit => 630,
+        Effect::Prism => 730,
+    };
+    let theme = theme.clone();
+    panel
+        .with_animation(
+            SharedString::from(format!("inspector-{id}")),
+            Animation::new(std::time::Duration::from_millis(duration)),
+            move |el, t| {
+                let ease = motion::bezier(motion::EASE_OUT, t);
+                match style {
+                    Effect::Calm => el.opacity(0.66 + 0.34 * ease),
+                    Effect::Kinetic => {
+                        let t = motion::bezier(motion::SPRING, t);
+                        let scale = 0.96 + 0.04 * t;
+                        scale_box(el, scale, scale)
+                            .left(gpui::relative(0.09 * (1. - t)))
+                            .opacity(t.min(1.))
+                    }
+                    Effect::Orbit => {
+                        let arriving = t < 0.78;
+                        let t = if arriving {
+                            motion::bezier(motion::EASE_OUT, t / 0.78)
+                        } else {
+                            1. - motion::bezier(motion::EASE_OUT, (t - 0.78) / 0.22)
+                        };
+                        let (z, angle) = if arriving {
+                            (-360. + 372. * t, -28. + 29. * t)
+                        } else {
+                            (12. * t, t)
+                        };
+                        let factor = 1100. / (1100. - z);
+                        scale_box(el, factor * f32::cos(angle.to_radians()), factor)
+                            .opacity(if arriving { 0.1 + 0.9 * t } else { 1. })
+                    }
+                    Effect::Prism => {
+                        let progress = t * 730. / 670.;
+                        el.when(progress < 1., |el| el.child(sweep(&theme, progress)))
+                            .when(t < 1., |el| el.child(iris(theme.colors.base, ease)))
+                    }
+                    Effect::Off => el,
+                }
+            },
+        )
+        .into_any_element()
+}
 
 /// Most lines shown for a job's task or reply in the detail panel before linking to the chat.
 const PREVIEW_LINES: usize = 3;
@@ -139,8 +336,6 @@ impl RoomiaApp {
             .track_scroll(&self.jobs_scroll)
             .flex_1()
             .min_h_0()
-            .px(px(s.pad))
-            .py(px(s.pad_small))
             .into_any_element(),
         };
         let head = div()
@@ -289,7 +484,6 @@ impl RoomiaApp {
                 let choices = self.jobs.choices(facet);
                 let list = menu_card(theme, "jobs-filter-menu")
                     .right_auto()
-                    .min_w_full()
                     .whitespace_nowrap()
                     .children(choices.into_iter().enumerate().map(|(index, choice)| {
                         let picked = choice == chosen;
@@ -447,10 +641,10 @@ impl RoomiaApp {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .py(px(s.tiny))
+                    .py(px(18.))
                     .font(self.fonts.mono.clone())
                     .text_size(px(s.text_small))
-                    .line_height(px(s.text_small * 1.5))
+                    .line_height(px(22.))
                     .child(body),
             )
             .children(self.job_line_note(window, cx))
@@ -514,13 +708,19 @@ impl RoomiaApp {
                 let noted = marks.is_some_and(|marks| marks.has_note(ix));
                 div()
                     .id(ElementId::NamedInteger("job-diff-line".into(), ix as u64))
-                    .h(px(s.text_small * 1.5))
-                    .px(px(s.pad))
+                    .min_h(px(24.))
+                    .h(px(24.))
+                    .px(px(5.))
+                    .py(px(1.))
+                    .when(
+                        !dropped && matches!(kind, LineKind::Added | LineKind::Removed),
+                        |el| el.bg(hsla(color.alpha(0.10))),
+                    )
                     .flex()
                     .items_center()
-                    .gap(px(s.pad_small))
                     .whitespace_nowrap()
                     .text_color(hsla(color))
+                    .child(widgets::diff_number(theme, ix))
                     .when(kind == LineKind::File, |el| {
                         el.font_weight(FontWeight::SEMIBOLD)
                     })
@@ -706,14 +906,8 @@ impl RoomiaApp {
                     .flex()
                     .items_center()
                     .gap(px(s.pad_small))
-                    .text_size(px(s.project_list_text))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(s.status_dot))
-                            .rounded_full()
-                            .bg(hsla(Dot::of(row.status).color(&theme))),
-                    )
+                    .text_size(px(14.))
+                    .line_height(px(14. * 1.42))
                     .child(
                         div()
                             .flex_1()
@@ -721,13 +915,14 @@ impl RoomiaApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(c.ink))
                             .child(row.title.clone()),
                     )
                     .children(
                         row.gardener
                             .then(|| chip(&theme, gardener_label(), c.faint)),
                     )
-                    .children(TagKind::list(row.tags()).map(|tag| tag_chip(&theme, tag)))
                     .when(
                         row.landed_outside || self.outside_entry(&id).is_some(),
                         |el| {
@@ -744,16 +939,24 @@ impl RoomiaApp {
                 let second = div()
                     .flex()
                     .items_center()
-                    .gap(px(s.pad))
+                    .gap(px(14.))
                     .overflow_hidden()
-                    .text_size(px(s.text_label))
+                    .text_size(px(12.))
+                    .line_height(px(12. * 1.42))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(hsla(c.faint))
+                            .child(id.clone()),
+                    )
+                    .child(state_display)
                     .child(
                         div()
                             .flex_none()
                             .text_color(hsla(c.muted))
                             .child(short_time(row.started)),
                     )
-                    .child(state_display)
                     .child(meta(duration(row.seconds(now)), s.jobs_duration_width))
                     .child(meta(row.agent.clone(), s.jobs_agent_width))
                     .child(meta(
@@ -773,27 +976,63 @@ impl RoomiaApp {
                             .text_color(hsla(c.bad))
                             .child(cause)
                     }));
-                // The outer padding is the space between rows: all rows have one height.
-                div()
-                    .h(px(s.row_height * 2.0 + s.pad))
-                    .py(px(s.tiny))
+                let changed = self.job_changes.get(&id);
+                let row = div()
+                    .id(ElementId::NamedInteger("job".into(), ix as u64))
+                    .relative()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(15.))
+                    .px(px(21.))
+                    .py(px(14.))
+                    .border_b_1()
+                    .border_color(hsla(c.line))
+                    .cursor_pointer()
+                    .when(selected, |el| {
+                        el.bg(hsla(c.wash)).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(3.))
+                                .bg(hsla(c.accent_2)),
+                        )
+                    })
+                    .when(!selected, |el| pressable(el, &theme, 0.))
                     .child(
                         div()
-                            .id(ElementId::NamedInteger("job".into(), ix as u64))
-                            .h_full()
+                            .flex_none()
+                            .size(px(s.status_dot))
+                            .rounded_full()
+                            .bg(hsla(Dot::of(row.status).color(&theme))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .justify_center()
-                            .gap(px(s.small))
-                            .px(px(s.pad))
-                            .rounded(px(theme.radii.row))
-                            .cursor_pointer()
-                            .when(selected, |el| el.bg(hsla(c.raised)))
-                            .when(!selected, |el| pressable(el, &theme, theme.radii.row))
+                            .gap(px(7.))
                             .child(first)
-                            .child(second)
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_job(&id, cx))),
+                            .child(second),
                     )
+                    .children(TagKind::list(row.tags()).map(|tag| tag_chip(&theme, tag)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(c.muted))
+                            .text_size(px(14.))
+                            .child("›"),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_job(&id, cx)));
+                // Keep uniform_list's measured row height stable during the stamp.
+                div()
+                    .relative()
+                    .h(px(2. * 14. + 1. + 7. + (14. + 12.) * 1.42))
+                    .overflow_hidden()
+                    .child(job_feedback(div().size_full().child(row), changed, &theme))
                     .into_any_element()
             })
             .collect()
@@ -836,8 +1075,6 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .gap(px(s.pad_small))
-            .pl(px(s.pad))
-            .pr(px(s.pad_small))
             .border_b_1()
             .border_color(hsla(c.line))
             .when_some(status, |el, status| {
@@ -883,7 +1120,6 @@ impl RoomiaApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(s.pad))
             .flex()
             .flex_col()
             .gap(px(s.pad_small + s.small));
@@ -903,21 +1139,31 @@ impl RoomiaApp {
                 cx,
             ),
         };
+        let panel = div()
+            .relative()
+            .size_full()
+            .p(px(21.))
+            .text_size(px(13.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(hsla(c.sidebar))
+            .map(|el| match side {
+                Side::Right => el.border_l_1(),
+                Side::Left => el.border_r_1(),
+            })
+            .border_color(hsla(c.line))
+            .child(head)
+            .child(body);
         Some(
             div()
-                .w(px(s.jobs_panel_width))
-                .flex_none()
+                .w(gpui::relative(0.30))
+                .min_w(px(300.))
+                .max_w(px(510.))
                 .h_full()
-                .flex()
-                .flex_col()
-                .bg(hsla(theme.backdrop(c.sidebar)))
-                .map(|el| match side {
-                    Side::Right => el.border_l_1(),
-                    Side::Left => el.border_r_1(),
-                })
-                .border_color(hsla(c.line))
-                .child(head)
-                .child(body)
+                .flex_none()
+                .overflow_hidden()
+                .child(inspector(panel, id, &theme))
                 .into_any_element(),
         )
     }
@@ -985,7 +1231,10 @@ impl RoomiaApp {
             .child({
                 let id = id.clone();
                 button(&theme, "job-copy-id", text::copy_id(), false).on_click(cx.listener(
-                    move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id.clone())),
+                    move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                        this.show_toast(text::copied_id().into(), cx);
+                    },
                 ))
             });
         if cancellable(status) {
@@ -1345,7 +1594,11 @@ impl RoomiaApp {
                     row().children(TagKind::list(review.tags).map(|tag| tag_chip(&theme, tag))),
                 )
             })
-            .child(row().child(open).child(mark))
+            .child(row().child(open).child(div().relative().child(job_feedback(
+                div().child(mark),
+                self.job_changes.get(id),
+                &theme,
+            ))))
             .when_some(why, |el, why| el.child(hint(why)));
         if let Some(by) = review.rejected_by.filter(|_| status == Status::Blocked) {
             let chosen = review.next_step;
@@ -1874,6 +2127,10 @@ mod text {
 
     pub fn open_chat() -> &'static str {
         t("jobs.open_chat", "Open chat")
+    }
+
+    pub fn copied_id() -> &'static str {
+        t("jobs.copied_id", "Copied")
     }
 
     pub fn copy_id() -> &'static str {
