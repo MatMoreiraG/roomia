@@ -22,6 +22,7 @@ pub struct ReviewRun {
 /// `vault-reviews.jsonl`, and the one line it leaves behind. Pure, so a test drives it without a
 /// window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum NoteReview {
     #[default]
     Idle,

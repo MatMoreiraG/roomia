@@ -1354,7 +1354,8 @@ mod tests {
         )?;
         assert!(wdiff.text.contains("+beta"));
 
-        #[cfg(unix)]
+        // macOS refuses file names that are not UTF-8.
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;

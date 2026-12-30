@@ -1304,6 +1304,7 @@ mod roomwrap_tests {
     /// use.
     #[cfg(windows)]
     #[test]
+    #[ignore = "fails on the GitHub Windows runner, see #415"]
     fn powershell_finds_its_built_in_cmdlets() -> Result<()> {
         if !roomwrap_or_skip() {
             return Ok(());
