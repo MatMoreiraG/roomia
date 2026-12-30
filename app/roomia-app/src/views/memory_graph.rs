@@ -151,6 +151,7 @@ pub(super) struct GraphNav {
     pub(super) hide_links: bool,
     shape: Option<GraphShape>,
     paused: bool,
+    fit_preview: bool,
     rock: f32,
     tick: Option<Instant>,
     preview: Option<(String, Instant)>,
@@ -163,13 +164,17 @@ pub(super) struct GraphNav {
 }
 
 impl GraphNav {
-    fn advance(&mut self, shape: GraphShape, hovering: bool) -> bool {
+    fn select_shape(&mut self, shape: GraphShape) {
         if self.shape != Some(shape) {
             self.shape = Some(shape);
             self.pose = GraphCamera::overview(shape);
             self.section = None;
             self.rock = 0.;
         }
+    }
+
+    fn advance(&mut self, shape: GraphShape, hovering: bool) -> bool {
+        self.select_shape(shape);
         if self.paused || hovering || !super::motion::moving() {
             self.tick = None;
             return false;
@@ -258,7 +263,14 @@ impl RoomiaApp {
                 nav.agent_colors = None;
                 nav.colors_for = None;
             }
-            self.memory.graph.advance_shape(Instant::now()) || spinning
+            let moving = self.memory.graph.advance_shape(Instant::now());
+            if nav.fit_preview && self.memory.graph.camera.viewport.iter().all(|&n| n > 1.) {
+                nav.fit_preview = false;
+                self.graph_fit(None);
+                true
+            } else {
+                moving || spinning
+            }
         };
         let graph_state = &self.memory.graph;
         let nodes_moving = graph_state.awake();
@@ -968,23 +980,49 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The sidebar's globe: the biome map's folders (`graph_map`) as stippled lands, each in
-    /// its colour. There is no physics; the globe turns only while animations are allowed (see
-    /// `motion`) and stands still otherwise, or while a land is `hot`. The painted dots are
-    /// left in `hits` for the pointer.
+    pub(super) fn open_preview_graph(&mut self, section: Option<usize>) {
+        self.memory.set_view(MemoryView::Graph);
+        if flat_graph() {
+            if let Some(id) = section.and_then(|i| u8::try_from(i).ok()) {
+                self.memory.graph.open_region(id);
+            }
+            return;
+        }
+        self.memory.graph.click += 1;
+        let nav = &mut self.graph_scene.nav;
+        nav.select_shape(self.memory.graph_shape());
+        nav.preview = None;
+        nav.section = section;
+        // The first visit has no graph viewport until the canvas has laid out.
+        nav.fit_preview = section.is_some();
+        if section.is_none() {
+            nav.pose = GraphCamera::overview(self.memory.graph_shape());
+            let camera = &mut self.memory.graph.camera;
+            if !super::motion::moving() {
+                camera.center = [0., 0.];
+                camera.zoom = 1.;
+            }
+            camera.fit();
+        }
+    }
+
     pub(super) fn vault_preview_graph(
         &self,
         hot: Option<usize>,
-        hits: Rc<RefCell<Vec<globe::Hit>>>,
+        preview: Rc<RefCell<globe::Preview>>,
     ) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let graph = &self.memory.graph;
+        let buffer = graph.shape_buffer().filter(|_| !flat_graph()).cloned();
         let snapshot = match self.memory.snapshot() {
-            Some(Ok(snapshot)) if graph.len() > 0 => Some(snapshot),
+            Some(Ok(snapshot)) if buffer.is_some() || (flat_graph() && graph.len() > 0) => {
+                Some(snapshot)
+            }
             _ => None,
         };
         let Some(snapshot) = snapshot else {
+            preview.borrow_mut().hits.clear();
             let text = match self.memory.snapshot() {
                 Some(Ok(_)) if graph.len() == 0 => words::preview_empty(),
                 Some(Err(_)) => words::preview_unreadable(),
@@ -1000,11 +1038,35 @@ impl RoomiaApp {
                 .child(text)
                 .into_any_element();
         };
-        let map = card_map(graph.map(), || {
-            card_map_input(snapshot.map_seed, &card_notes(snapshot, graph))
-        });
-        let land_colors = c.land_colors(map.regions.iter().map(|region| region.name.as_str()));
-        let lands = globe::lands_of(&map, |land| land_colors.get(land));
+        let lands = if let Some(buffer) = &buffer {
+            preview.borrow_mut().lands(buffer, &theme, || {
+                let keys = buffer
+                    .regions()
+                    .iter()
+                    .map(|region| region.folder_key.as_deref().unwrap_or(&region.label));
+                let colors = if graph.lands.keys().next().is_some() {
+                    c.land_colors(graph.lands.keys())
+                } else {
+                    c.land_colors(keys.clone())
+                };
+                buffer
+                    .regions()
+                    .iter()
+                    .zip(keys)
+                    .map(|(region, key)| globe::Land {
+                        name: key.to_owned(),
+                        label: region.label.clone(),
+                        color: colors.get(key),
+                    })
+                    .collect()
+            })
+        } else {
+            let map = card_map(graph.map(), || {
+                card_map_input(snapshot.map_seed, &card_notes(snapshot, graph))
+            });
+            let land_colors = c.land_colors(map.regions.iter().map(|region| region.name.as_str()));
+            globe::lands_of(&map, |land| land_colors.get(land))
+        };
         let muted = c.muted;
         let label = hot.and_then(|hot| lands.get(hot)).map(|land| {
             div()
@@ -1029,7 +1091,14 @@ impl RoomiaApp {
             |_, _, _| (),
             move |bounds, _, window, _| {
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    *hits.borrow_mut() = globe::paint(window, bounds, muted, &lands, hot);
+                    preview.borrow_mut().paint(
+                        window,
+                        bounds,
+                        muted,
+                        &lands,
+                        hot,
+                        buffer.as_ref().map(|b| &b.placement.cloud),
+                    );
                 });
             },
         )
@@ -1557,9 +1626,12 @@ impl RoomiaApp {
             GraphCamera::overview(buffer.shape)
         };
         nav.pose = pose;
-        graph
-            .camera
-            .glide_to([-pose.x / pose.zoom, -pose.y / pose.zoom], pose.zoom);
+        let center = [-pose.x / pose.zoom, -pose.y / pose.zoom];
+        if !super::motion::moving() {
+            graph.camera.center = center;
+            graph.camera.zoom = pose.zoom;
+        }
+        graph.camera.glide_to(center, pose.zoom);
     }
 
     fn graph_dock(&self, cx: &mut Context<Self>) -> AnyElement {
