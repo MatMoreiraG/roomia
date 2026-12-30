@@ -224,9 +224,6 @@ pub fn agent_no_quota(agent: &str) -> String {
 pub fn agent_leader_suffix() -> &'static str {
     t("memory.agent_leader_suffix", " (leader)")
 }
-pub fn model_default() -> &'static str {
-    t("memory.model_default", "Default")
-}
 pub fn model_cli_default() -> &'static str {
     t("memory.model_cli_default", "CLI default")
 }
