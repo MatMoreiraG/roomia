@@ -10,6 +10,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     path::Path,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -20,8 +21,9 @@ use chrono::{Local, Utc};
 use gpui::{
     AnyElement, AvailableSpace, Context, Div, ElementId, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, ParentElement,
-    PathBuilder, PathStyle, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
-    StrokeOptions, Styled, canvas, div, point, prelude::FluentBuilder, px, relative, size,
+    PathBuilder, PathStyle, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    StatefulInteractiveElement, StrokeOptions, Styled, UniformListScrollHandle, canvas, div, point,
+    prelude::FluentBuilder, px, relative, size, uniform_list,
 };
 use roomia_core::{
     adapter::Effort,
@@ -69,6 +71,9 @@ const ROLE_WIDTH: f32 = 132.0;
 const COLUMN_GAP: f32 = 10.0;
 const SEAT_COLUMNS_WIDTH: f32 = GUEST_WIDTH + MODEL_WIDTH + EFFORT_WIDTH + 2.0 * COLUMN_GAP;
 const SPINNER_PERIOD_S: f32 = 1.25;
+const SEAT_MENU_MAX_WIDTH: f32 = 420.0;
+const MODEL_MENU_VISIBLE_ROWS: usize = 8;
+const MODEL_MENU_ROW_HEIGHT: f32 = 30.0;
 
 /// Which selector dropdown on a guest row is currently open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +92,8 @@ pub(super) struct SetupUiState {
     pub open_menu: Option<(u8, SelectorKind)>,
     menu_cursor: Option<usize>,
     menu_scroll: ScrollHandle,
+    model_query: String,
+    model_scroll: UniformListScrollHandle,
     pub instructions: Option<InstructionsEditor>,
 }
 
@@ -100,6 +107,8 @@ impl SetupUiState {
             open_menu: None,
             menu_cursor: None,
             menu_scroll: ScrollHandle::new(),
+            model_query: String::new(),
+            model_scroll: UniformListScrollHandle::new(),
             instructions: None,
         }
     }
@@ -906,7 +915,7 @@ impl RoomiaApp {
                     menu.row(disabled_menu_row(theme, row_id, account, &reason));
                 }
             }
-            menu
+            menu.finish(theme)
         });
 
         self.setup_seat_picker(room, slot, (seat, SelectorKind::Account), trigger, menu, cx)
@@ -926,22 +935,13 @@ impl RoomiaApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = &self.theme;
-        let c = &theme.colors;
-        let s = &theme.sizes;
         let seat = guest.seat;
-        let mut entries: Vec<&ParticipantOption> =
-            catalog.for_account(&guest.runs_on.account).collect();
-        // OpenCode lists its models under their providers, in the order they first appear.
-        let providers: Vec<Option<&str>> = entries.iter().map(|entry| provider_of(entry)).collect();
-        entries.sort_by_key(|entry| {
-            providers
-                .iter()
-                .position(|provider| *provider == provider_of(entry))
-        });
+        let only_default = !catalog
+            .for_account(&guest.runs_on.account)
+            .any(|entry| entry.model.is_some());
 
         let shown_label: String = match current_entry {
-            Some(entry) if entry.model.is_some() => entry.label.clone(),
-            Some(_) => words::default_model().to_owned(),
+            Some(entry) => model_menu_label(entry).to_owned(),
             None => guest
                 .runs_on
                 .model
@@ -949,8 +949,6 @@ impl RoomiaApp {
                 .unwrap_or_else(|| words::default_model().to_owned()),
         };
 
-        let only_default =
-            entries.len() <= 1 && entries.first().is_none_or(|entry| entry.model.is_none());
         let has_error = matches!(
             catalog.validate_seat(&guest.runs_on),
             Err(SeatRejection::UnknownModel
@@ -972,77 +970,122 @@ impl RoomiaApp {
         }
 
         let menu = open.then(|| {
-            let mut menu = SeatMenu::new(
-                self.meetings
-                    .setup_ui(room)
-                    .expect("open setup menu has UI state"),
-                SharedString::from(format!("setup-model-menu-{seat}-{}", room.display())),
+            let ui = self
+                .meetings
+                .setup_ui(room)
+                .expect("open setup menu has UI state");
+            let query = ui.model_query.as_str();
+            let rows = Rc::new(model_menu_rows(guest, catalog, query));
+            let choices = Rc::new(
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(index, row)| row.is_selectable().then_some(index))
+                    .collect::<Vec<_>>(),
             );
-            let mut group: Option<&str> = None;
-
-            for (index, entry) in entries.iter().enumerate() {
-                if let Some(provider) = provider_of(entry)
-                    && group != Some(provider)
-                {
-                    let separated = group.is_some();
-                    group = Some(provider);
-                    menu.row(
-                        small_text(theme, provider_group_title(provider, &entries))
-                            .flex_none()
-                            .px(px(9.0))
-                            .pt(px(6.0))
-                            .pb(px(2.0))
-                            .when(separated, |el| {
-                                el.mt(px(4.0)).border_t_1().border_color(hsla(c.line))
-                            }),
-                    );
-                }
-                let label = if entry.model.is_some() {
-                    entry.label.as_str()
-                } else {
-                    words::default_model()
-                };
-                let selected = entry.model == guest.runs_on.model;
-                let row_id = ElementId::NamedInteger(
-                    SharedString::from(format!("setup-mdl-{seat}-{}", room.display())),
-                    index as u64,
-                );
-                if entry.is_selectable() {
-                    let room_pick = room.to_owned();
-                    let slot_pick = slot.to_owned();
-                    let picked_model = entry.model.clone();
-                    let degraded = match &entry.availability {
-                        Availability::Degraded { provider } => {
-                            Some(words::reason_degraded(provider))
-                        }
-                        _ => None,
-                    };
-                    let row = menu_row(theme, row_id, label, selected).when_some(
-                        degraded,
-                        |el, note_text| {
-                            el.child(
-                                div()
-                                    .text_size(px(s.text_small))
-                                    .text_color(hsla(c.warn))
-                                    .child(note_text),
-                            )
-                        },
-                    );
-                    menu.choice(row, selected, theme, cx, move |this, cx| {
-                        this.setup_pick_model(
-                            &room_pick,
-                            &slot_pick,
-                            seat,
-                            picked_model.as_deref(),
-                            cx,
-                        );
-                    });
-                } else {
-                    let reason = participant_unavailability_reason(entry);
-                    menu.row(disabled_menu_row(theme, row_id, label, &reason));
-                }
+            let selected = choices.iter().position(|&index| rows[index].is_selected());
+            let initial = if query.is_empty() {
+                selected
+            } else {
+                (!choices.is_empty()).then_some(0)
+            };
+            let scroll = ui.model_scroll.clone();
+            if scroll.0.borrow().last_item_size.is_none()
+                && let Some(index) = initial
+            {
+                scroll.scroll_to_item(choices[index], ScrollStrategy::Nearest);
             }
-            menu
+            let active = ui.menu_cursor.or_else(|| (!query.is_empty()).then_some(0));
+            let active_row = active.and_then(|index| choices.get(index).copied());
+            let has_matches = rows
+                .iter()
+                .any(|row| matches!(row, ModelMenuRow::Model { .. }));
+
+            let room_pick = room.to_owned();
+            let slot_pick = slot.to_owned();
+            let pick = Rc::new(
+                move |model: Option<&str>, this: &mut RoomiaApp, cx: &mut Context<Self>| {
+                    this.setup_pick_model(&room_pick, &slot_pick, seat, model, cx);
+                },
+            );
+            let list = uniform_list(
+                SharedString::from(format!("setup-model-list-{seat}-{}", room.display())),
+                rows.len(),
+                {
+                    let theme = theme.clone();
+                    let rows = rows.clone();
+                    let entity = cx.entity().downgrade();
+                    let pick = pick.clone();
+                    move |range, _, _| {
+                        range
+                            .map(|index| {
+                                let row = &rows[index];
+                                let id =
+                                    ElementId::NamedInteger("setup-model-row".into(), index as u64);
+                                let el = row.render(&theme, id, active_row == Some(index));
+                                let el = el.when(row.is_selectable(), |el| {
+                                    let entity = entity.clone();
+                                    let pick = pick.clone();
+                                    let rows = rows.clone();
+                                    el.on_click(move |_, _, cx| {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            pick(rows[index].model_id(), this, cx);
+                                        });
+                                    })
+                                });
+                                el.h(px(MODEL_MENU_ROW_HEIGHT))
+                            })
+                            .collect::<Vec<_>>()
+                    }
+                },
+            )
+            .track_scroll(&scroll)
+            .h(px(
+                MODEL_MENU_ROW_HEIGHT * rows.len().min(MODEL_MENU_VISIBLE_ROWS) as f32
+            ))
+            .min_h_0();
+
+            let c = &theme.colors;
+            let filter = div()
+                .flex_none()
+                .px(px(9.0))
+                .py(px(4.0))
+                .truncate()
+                .border_b_1()
+                .border_color(hsla(c.line))
+                .text_color(hsla(if query.is_empty() { c.faint } else { c.text }))
+                .child(if query.is_empty() {
+                    words::model_filter().to_owned()
+                } else {
+                    query.to_owned()
+                });
+            let card = seat_menu_card(
+                theme,
+                SharedString::from(format!("setup-model-menu-{seat}-{}", room.display())),
+            )
+            .w(px(SEAT_MENU_MAX_WIDTH))
+            .overflow_hidden()
+            .child(filter)
+            .when(!has_matches, |el| {
+                el.child(
+                    small_text(theme, words::model_no_match())
+                        .px(px(9.0))
+                        .py(px(4.0)),
+                )
+            })
+            .when(!rows.is_empty(), |el| el.child(list));
+
+            let navigation = SeatNavigation {
+                len: choices.len(),
+                initial,
+                pick: Box::new({
+                    let choices = choices.clone();
+                    move |index, this, cx| pick(rows[choices[index]].model_id(), this, cx)
+                }),
+                scroll: Box::new(move |index| {
+                    scroll.scroll_to_item(choices[index], ScrollStrategy::Nearest);
+                }),
+            };
+            (card, navigation)
         });
 
         self.setup_seat_picker(room, slot, (seat, SelectorKind::Model), trigger, menu, cx)
@@ -1142,7 +1185,7 @@ impl RoomiaApp {
                     menu.row(disabled_menu_row(theme, row_id, &label, &reason));
                 }
             }
-            menu
+            menu.finish(theme)
         });
 
         self.setup_seat_picker(room, slot, (seat, SelectorKind::Effort), trigger, menu, cx)
@@ -1155,7 +1198,7 @@ impl RoomiaApp {
         slot: &str,
         (seat, kind): (u8, SelectorKind),
         trigger: Stateful<Div>,
-        menu: Option<SeatMenu>,
+        menu: Option<(Stateful<Div>, SeatNavigation)>,
         cx: &mut Context<Self>,
     ) -> Div {
         if self.proposal_pending(room, slot) {
@@ -1163,14 +1206,10 @@ impl RoomiaApp {
         }
         let room_click = room.to_owned();
         let room_key = room.to_owned();
-        let open = menu.is_some();
-        let (choices, popup) = menu.map_or_else(
-            || (Vec::new(), None),
-            |mut menu| {
-                let popup = menu.popup(&self.theme);
-                (menu.choices, Some(popup))
-            },
-        );
+        let (navigation, popup) = match menu {
+            Some((popup, navigation)) => (Some(navigation), Some(RefCell::new(Some(popup)))),
+            None => (None, None),
+        };
         let trigger = trigger
             .focusable()
             .tab_stop(true)
@@ -1187,7 +1226,7 @@ impl RoomiaApp {
                     return;
                 }
                 let key = event.keystroke.key.as_str();
-                if !open {
+                let Some(navigation) = &navigation else {
                     if matches!(key, "enter" | "space" | "up" | "down") {
                         cx.stop_propagation();
                         if !event.is_held {
@@ -1195,16 +1234,16 @@ impl RoomiaApp {
                         }
                     }
                     return;
-                }
+                };
 
                 let Some(ui) = this.meetings.setup_ui_mut(&room_key) else {
                     return;
                 };
-                let len = choices.len();
+                let len = navigation.len;
                 let current = ui
                     .menu_cursor
                     .filter(|index| *index < len)
-                    .or_else(|| choices.iter().position(|choice| choice.selected));
+                    .or(navigation.initial);
                 let next = match key {
                     "escape" => {
                         ui.open_menu = None;
@@ -1212,10 +1251,8 @@ impl RoomiaApp {
                         None
                     }
                     "enter" | "space" => {
-                        if !event.is_held
-                            && let Some(choice) = choices.get(current.unwrap_or(0))
-                        {
-                            (choice.pick)(this, cx);
+                        if !event.is_held && len > 0 {
+                            (navigation.pick)(current.unwrap_or(0), this, cx);
                         }
                         None
                     }
@@ -1224,6 +1261,25 @@ impl RoomiaApp {
                     "home" if len > 0 => Some(0),
                     "end" if len > 0 => Some(len - 1),
                     "up" | "down" | "home" | "end" => None,
+                    _ if kind == SelectorKind::Model => {
+                        let before = ui.model_query.len();
+                        if key == "backspace" {
+                            ui.model_query.pop();
+                        } else if let Some(text) =
+                            line_input::typed(event.keystroke.key_char.as_deref(), false, false)
+                        {
+                            ui.model_query
+                                .extend(text.chars().filter(|ch| !ch.is_control()));
+                        } else {
+                            return;
+                        }
+                        if ui.model_query.len() != before {
+                            ui.menu_cursor = None;
+                            ui.model_scroll = UniformListScrollHandle::new();
+                            cx.notify();
+                        }
+                        None
+                    }
                     _ => return,
                 };
                 cx.stop_propagation();
@@ -1231,7 +1287,7 @@ impl RoomiaApp {
                     && let Some(ui) = this.meetings.setup_ui_mut(&room_key)
                 {
                     ui.menu_cursor = Some(next);
-                    ui.menu_scroll.scroll_to_item(choices[next].row);
+                    (navigation.scroll)(next);
                     cx.notify();
                 }
             }));
@@ -1244,7 +1300,7 @@ impl RoomiaApp {
                 let viewport = window.viewport_size();
                 let margin = px(8.0);
                 let cap = (viewport.height * 0.5 - px(24.0)).clamp(px(1.0), px(340.0));
-                let width = (viewport.width - margin * 2.0).clamp(px(1.0), px(420.0));
+                let width = (viewport.width - margin * 2.0).clamp(px(1.0), px(SEAT_MENU_MAX_WIDTH));
                 let mut popup = popup
                     .min_w(width.min(px(180.0)))
                     .max_w(width)
@@ -1394,6 +1450,10 @@ impl RoomiaApp {
         } else {
             ui.menu_cursor = None;
             ui.menu_scroll = ScrollHandle::new();
+            if kind == SelectorKind::Model {
+                ui.model_query.clear();
+                ui.model_scroll = UniformListScrollHandle::new();
+            }
             Some((seat, kind))
         };
         cx.notify();
@@ -1957,33 +2017,57 @@ impl SeatMenu {
         );
     }
 
-    fn popup(&mut self, theme: &Theme) -> RefCell<Option<Stateful<Div>>> {
+    fn finish(self, theme: &Theme) -> (Stateful<Div>, SeatNavigation) {
+        let initial = self.choices.iter().position(|choice| choice.selected);
         if self.scroll.bounds().size.height == px(0.0)
-            && let Some(choice) = self.choices.iter().find(|choice| choice.selected)
+            && let Some(index) = initial
         {
-            self.scroll.scroll_to_item(choice.row);
+            self.scroll.scroll_to_item(self.choices[index].row);
         }
-        let c = &theme.colors;
-        let card = div()
-            .id(self.id.clone())
-            .flex()
-            .flex_col()
-            .p(px(5.0))
-            .text_size(px(13.0))
-            .text_color(hsla(c.text))
-            .rounded(px(CARD_RADIUS))
-            .border_1()
-            .border_color(hsla(c.strong))
-            .bg(hsla(c.raised))
-            .map(|el| card_shadow(el, theme))
-            .whitespace_nowrap()
+        let card = seat_menu_card(theme, self.id)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(std::mem::take(&mut self.rows));
-        RefCell::new(Some(card))
+            .children(self.rows);
+        let choices = Rc::new(self.choices);
+        let navigation = SeatNavigation {
+            len: choices.len(),
+            initial,
+            pick: Box::new({
+                let choices = choices.clone();
+                move |index, this, cx| (choices[index].pick)(this, cx)
+            }),
+            scroll: Box::new(move |index| self.scroll.scroll_to_item(choices[index].row)),
+        };
+        (card, navigation)
     }
+}
+
+type PickSeatChoice = Box<dyn Fn(usize, &mut RoomiaApp, &mut Context<RoomiaApp>)>;
+
+struct SeatNavigation {
+    len: usize,
+    initial: Option<usize>,
+    pick: PickSeatChoice,
+    scroll: Box<dyn Fn(usize)>,
+}
+
+fn seat_menu_card(theme: &Theme, id: SharedString) -> Stateful<Div> {
+    let c = &theme.colors;
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .p(px(5.0))
+        .text_size(px(13.0))
+        .text_color(hsla(c.text))
+        .rounded(px(CARD_RADIUS))
+        .border_1()
+        .border_color(hsla(c.strong))
+        .bg(hsla(c.raised))
+        .map(|el| card_shadow(el, theme))
+        .whitespace_nowrap()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 /// A selectable row of a [`seat_menu`].
@@ -2003,7 +2087,7 @@ fn menu_row(theme: &Theme, id: ElementId, label: &str, selected: bool) -> Statef
         .text_color(hsla(if selected { c.highlight } else { c.text }))
         .when(selected, |el| el.bg(hsla(c.wash)))
         .hover(|style| style.bg(hsla(c.hover)))
-        .child(div().flex_1().child(label.to_owned()))
+        .child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
         .when(selected, |el| {
             el.child(glyph(Glyph::Check, 15.0, c.highlight))
         })
@@ -2019,16 +2103,133 @@ fn provider_of(entry: &ParticipantOption) -> Option<&str> {
     )
 }
 
-fn provider_group_title(provider: &str, entries: &[&ParticipantOption]) -> String {
-    entries
-        .iter()
-        .filter(|entry| provider_of(entry) == Some(provider))
-        .find_map(|entry| match entry.availability {
-            Availability::CooldownUntil { .. } => Some(words::provider_resting(provider)),
-            Availability::ProviderUnavailable { .. } => Some(words::provider_unavailable(provider)),
-            _ => None,
-        })
-        .unwrap_or_else(|| provider.to_owned())
+enum ModelMenuRow {
+    Provider(String),
+    Model {
+        id: Option<String>,
+        label: String,
+        selected: bool,
+        permission: ModelPermission,
+        availability: Availability,
+    },
+}
+
+impl ModelMenuRow {
+    fn is_selectable(&self) -> bool {
+        matches!(self, Self::Model { permission, availability, .. }
+            if *permission != ModelPermission::Blocked && availability.is_available())
+    }
+
+    fn is_selected(&self) -> bool {
+        matches!(self, Self::Model { selected: true, .. })
+    }
+
+    fn model_id(&self) -> Option<&str> {
+        match self {
+            Self::Model { id, .. } => id.as_deref(),
+            Self::Provider(_) => None,
+        }
+    }
+
+    fn render(&self, theme: &Theme, id: ElementId, active: bool) -> Stateful<Div> {
+        let c = &theme.colors;
+        match self {
+            Self::Provider(title) => small_text(theme, title.clone())
+                .id(id)
+                .flex()
+                .items_center()
+                .px(px(9.0))
+                .border_t_1()
+                .border_color(hsla(c.line)),
+            Self::Model {
+                label,
+                selected,
+                permission,
+                availability,
+                ..
+            } => {
+                if !self.is_selectable() {
+                    let reason = model_unavailability_reason(*permission, availability);
+                    return disabled_menu_row(theme, id, label, &reason);
+                }
+                menu_row(theme, id, label, *selected)
+                    .when(active, |el| el.bg(hsla(c.hover)))
+                    .when(
+                        matches!(availability, Availability::Degraded { .. }),
+                        |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(theme.sizes.text_small))
+                                    .text_color(hsla(c.warn))
+                                    .child(availability_reason(availability)),
+                            )
+                        },
+                    )
+            }
+        }
+    }
+}
+
+fn model_menu_label(entry: &ParticipantOption) -> &str {
+    if entry.model.is_some() {
+        &entry.label
+    } else {
+        words::default_model()
+    }
+}
+
+/// Keep the catalog's provider order and status labels while filtering by provider, label or id.
+fn model_menu_rows(guest: &Guest, catalog: &ParticipantCatalog, query: &str) -> Vec<ModelMenuRow> {
+    let mut group_indices = HashMap::new();
+    let mut groups: Vec<(Option<&str>, Vec<&ParticipantOption>)> = Vec::new();
+    for entry in catalog.for_account(&guest.runs_on.account) {
+        let provider = provider_of(entry);
+        let index = *group_indices.entry(provider).or_insert_with(|| {
+            groups.push((provider, Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(entry);
+    }
+
+    let query = query.trim().to_lowercase();
+    let mut rows = Vec::new();
+    for (provider, entries) in groups {
+        let status = provider.and_then(|provider| {
+            entries.iter().find_map(|entry| match entry.availability {
+                Availability::CooldownUntil { .. } => Some(words::provider_resting(provider)),
+                Availability::ProviderUnavailable { .. } => {
+                    Some(words::provider_unavailable(provider))
+                }
+                _ => None,
+            })
+        });
+        let matches_provider = provider.is_some_and(|name| name.to_lowercase().contains(&query));
+        let matches = |entry: &&ParticipantOption| {
+            query.is_empty()
+                || matches_provider
+                || model_menu_label(entry).to_lowercase().contains(&query)
+                || entry
+                    .model
+                    .as_deref()
+                    .is_some_and(|id| id.to_lowercase().contains(&query))
+        };
+        let mut matching = entries.into_iter().filter(matches).peekable();
+        if let Some(provider) = provider
+            && (status.is_some() || matching.peek().is_some())
+        {
+            rows.push(ModelMenuRow::Provider(
+                status.unwrap_or_else(|| provider.to_owned()),
+            ));
+        }
+        rows.extend(matching.map(|entry| ModelMenuRow::Model {
+            id: entry.model.clone(),
+            label: model_menu_label(entry).to_owned(),
+            selected: entry.model == guest.runs_on.model,
+            permission: entry.permission,
+            availability: entry.availability.clone(),
+        }));
+    }
+    rows
 }
 
 /// The CLI behind `account`, or the account name when the catalog does not know it.
@@ -2060,9 +2261,11 @@ fn disabled_menu_row(
         .text_color(hsla(c.text))
         .opacity(0.5)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(label.to_owned())
+        .child(div().min_w_0().truncate().child(label.to_owned()))
         .child(
             div()
+                .max_w(relative(0.6))
+                .truncate()
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.faint))
                 .child(reason.to_owned()),
@@ -2153,10 +2356,14 @@ fn availability_reason(availability: &Availability) -> String {
 }
 
 fn participant_unavailability_reason(entry: &ParticipantOption) -> String {
-    if entry.permission == ModelPermission::Blocked {
+    model_unavailability_reason(entry.permission, &entry.availability)
+}
+
+fn model_unavailability_reason(permission: ModelPermission, availability: &Availability) -> String {
+    if permission == ModelPermission::Blocked {
         return words::reason_blocked().to_owned();
     }
-    let reason = availability_reason(&entry.availability);
+    let reason = availability_reason(availability);
     if reason.is_empty() {
         words::reason_unavailable().to_owned()
     } else {
@@ -2338,6 +2545,12 @@ mod words {
     }
     pub fn meeting_chair() -> &'static str {
         t("meeting.chat_chair", "Meeting chair")
+    }
+    pub fn model_filter() -> &'static str {
+        t("meeting.setup_model_filter", "Type to filter models")
+    }
+    pub fn model_no_match() -> &'static str {
+        t("meeting.setup_model_no_match", "No matching model")
     }
     pub fn new_meeting() -> &'static str {
         t("meeting.new_meeting", "New meeting")
@@ -2574,6 +2787,61 @@ mod tests {
         assert_eq!(first.account, "claude");
         let second = pick_default_participant(&catalog, &["claude".to_owned()]).unwrap();
         assert_eq!(second.account, "codex");
+    }
+
+    #[test]
+    fn model_filter_keeps_unavailable_provider_visible_and_unselectable() {
+        use meeting_catalog::OpenCodeProviderInfo;
+
+        let mut catalog = sample_catalog();
+        for entry in catalog
+            .participants
+            .iter_mut()
+            .filter(|entry| entry.account == "claude")
+        {
+            let provider = if entry.label.contains("Sonnet") {
+                "ready"
+            } else {
+                "resting"
+            };
+            entry.opencode_provider = Some(OpenCodeProviderInfo {
+                name: Some(provider.into()),
+                class: None,
+                last_try_failed: false,
+                zero_cost: false,
+            });
+            if provider == "resting" {
+                entry.permission = ModelPermission::Direct;
+                entry.availability = Availability::ProviderUnavailable {
+                    provider: provider.into(),
+                };
+            }
+        }
+        let mut draft = SetupDraft::new("Atlas", None);
+        draft.add_guest(
+            Seat {
+                account: "claude".into(),
+                model: Some("claude-sonnet-5-6".into()),
+                effort: None,
+            },
+            "Guest",
+            "",
+        );
+        let guest = draft.guest(1).unwrap();
+
+        let rows = model_menu_rows(guest, &catalog, "  SoNnEt ");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|row| {
+            matches!(row, ModelMenuRow::Provider(title) if title == &words::provider_unavailable("resting"))
+                && !row.is_selectable()
+        }));
+        let matches: Vec<_> = rows.iter().filter_map(ModelMenuRow::model_id).collect();
+        assert_eq!(matches, ["claude-sonnet-5-6"]);
+
+        let rows = model_menu_rows(guest, &catalog, "RESTING");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].model_id(), Some("claude-opus-5-6"));
+        assert!(rows.iter().all(|row| !row.is_selectable()));
     }
 
     #[test]
