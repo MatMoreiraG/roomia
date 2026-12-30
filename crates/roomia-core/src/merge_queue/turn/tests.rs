@@ -75,6 +75,33 @@ fn a_dead_holder_already_recovered_once_is_blocked_not_rerun() -> Result<()> {
 }
 
 #[test]
+fn a_reboot_does_not_count_against_the_recovery_of_an_entry() -> Result<()> {
+    let fx = Fixture::new()?;
+    let a = fx.pending("a", "a", "a\n")?;
+    let b = fx.pending("b", "b", "b\n")?;
+    let queue = fx.queue()?;
+    let mut entry = fx.dead_entry("a", EntryState::Testing, &a.head, MAX_RECOVERIES);
+    entry.boot = jobs::current_boot().map(|boot| boot ^ 1);
+    queue.append(&fx.room, &entry)?;
+    let seen = fx.dir.join("seen");
+    fx.config(&format!(
+        "[merge]\nsandbox_tests = false\n[tests]\ncommand = 'cat {} >> {} 2>/dev/null; true'\n",
+        queue.entries()?.remove(0).display(),
+        seen.display()
+    ))?;
+
+    let second = fx.process("b", b);
+    assert_eq!(second.state, MergeState::Accepted, "{second:?}");
+    assert!(fx.landed(&a.head)?);
+    let log = fx.log("a")?;
+    assert!(log.contains("was stopped by a reboot"), "{log}");
+    // The entry as the rerun held it.
+    let rerun: Entry = serde_json::from_str(&fs::read_to_string(&seen)?)?;
+    assert_eq!(rerun.recovered, MAX_RECOVERIES);
+    Ok(())
+}
+
+#[test]
 fn a_live_handed_off_holder_in_another_pid_namespace_is_not_dead() -> Result<()> {
     let fx = Fixture::new()?;
     let queue = fx.queue()?;
