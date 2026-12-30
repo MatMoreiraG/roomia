@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Instant};
 
 use gpui::{
     Context, Div, FontFeatures, FontWeight, IntoElement, canvas, div, fill, point, prelude::*, px,
-    size,
+    relative, size,
 };
 
 use super::{
@@ -24,21 +24,95 @@ use crate::{
     theme::{Color, Theme},
 };
 
+/// Vertical spacing and layout for the quota list, following the mockup's height breakpoints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct QuotaDensity {
+    row_py: f32,
+    row_line_height: f32,
+    usage_mt: f32,
+    usage_font: f32,
+    usage_line_height: f32,
+    two_column: bool,
+    opencode_py: f32,
+    flags_gap: f32,
+    flags_mt: f32,
+    flag_py: f32,
+}
+
+impl QuotaDensity {
+    fn for_height(viewport_height: f32) -> Self {
+        if viewport_height <= 719.0 {
+            Self {
+                row_py: 1.0,
+                row_line_height: 1.25,
+                usage_mt: 1.0,
+                usage_font: 11.0,
+                usage_line_height: 1.18,
+                two_column: true,
+                opencode_py: 1.0,
+                flags_gap: 3.0,
+                flags_mt: 3.0,
+                flag_py: 2.0,
+            }
+        } else if viewport_height <= 800.0 {
+            Self {
+                row_py: 1.0,
+                row_line_height: 1.25,
+                usage_mt: 1.0,
+                usage_font: 11.5,
+                usage_line_height: 1.18,
+                two_column: false,
+                opencode_py: 3.0,
+                flags_gap: 3.0,
+                flags_mt: 3.0,
+                flag_py: 3.0,
+            }
+        } else if viewport_height <= 1039.0 {
+            Self {
+                row_py: 3.0,
+                row_line_height: 1.25,
+                usage_mt: 2.0,
+                usage_font: 11.5,
+                usage_line_height: 1.26,
+                two_column: false,
+                opencode_py: 5.0,
+                flags_gap: 4.0,
+                flags_mt: 5.0,
+                flag_py: 3.0,
+            }
+        } else {
+            Self {
+                row_py: 7.0,
+                row_line_height: 1.4,
+                usage_mt: 4.0,
+                usage_font: 11.5,
+                usage_line_height: 1.4,
+                two_column: false,
+                opencode_py: 5.0,
+                flags_gap: 4.0,
+                flags_mt: 5.0,
+                flag_py: 3.0,
+            }
+        }
+    }
+}
+
 impl RoomiaApp {
     /// The flat Quota section of the sidebar: its head and one row per account.
-    pub(super) fn quota_section(&self, tall: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn quota_section(&self, viewport_height: f32, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
+        let density = QuotaDensity::for_height(viewport_height);
         let quotas = self.shell.quotas();
         let mut rows = Vec::new();
         for program in group_quotas(quotas) {
             if program.name == "opencode" {
-                rows.push(self.opencode_row(&program).into_any_element());
+                rows.push(self.opencode_row(&program, density).into_any_element());
                 continue;
             }
             for block in &program.blocks {
                 rows.push(
-                    self.quota_block(rows.len(), &program.name, block, tall)
+                    self.quota_block(rows.len(), &program.name, block, density)
                         .into_any_element(),
                 );
             }
@@ -51,7 +125,7 @@ impl RoomiaApp {
             // The rows reach 5px into the section's padding.
             .px(px(9.))
             .text_size(px(13.))
-            .line_height(px(18.2))
+            .line_height(relative(1.4))
             .when(quotas.is_empty(), |el| {
                 el.child(
                     div()
@@ -214,51 +288,76 @@ impl RoomiaApp {
         index: usize,
         program: &str,
         block: &QuotaBlock,
-        tall: bool,
+        density: QuotaDensity,
     ) -> impl IntoElement {
         let theme = &self.theme;
         let c = &theme.colors;
-        let (body, credits, reset) = match &block.status {
-            QuotaStatus::Error(error) => (
-                div()
-                    .id("quota-error")
-                    .text_color(hsla(c.warn))
-                    .child(error.clone())
-                    .into_any_element(),
-                None,
-                None,
-            ),
-            QuotaStatus::Availability(status) => (
-                div()
-                    .id("quota-availability")
-                    .text_color(hsla(if status.available { c.good } else { c.warn }))
-                    .child(status.text.clone())
-                    .into_any_element(),
-                None,
-                None,
-            ),
-            QuotaStatus::Windows(windows) => (
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(
-                        windows
-                            .iter()
-                            .enumerate()
-                            .map(|(i, window)| self.quota_window(i, program, window)),
+        let (body, credits, reset) =
+            match &block.status {
+                QuotaStatus::Error(error) => (
+                    div()
+                        .id("quota-error")
+                        .text_color(hsla(c.warn))
+                        .child(error.clone())
+                        .into_any_element(),
+                    None,
+                    None,
+                ),
+                QuotaStatus::Availability(status) => (
+                    div()
+                        .id("quota-availability")
+                        .text_color(hsla(if status.available { c.good } else { c.warn }))
+                        .child(status.text.clone())
+                        .into_any_element(),
+                    None,
+                    None,
+                ),
+                QuotaStatus::Windows(windows) => {
+                    let body =
+                        if density.two_column {
+                            let mut pairs = Vec::new();
+                            let mut items = windows
+                                .iter()
+                                .enumerate()
+                                .map(|(i, window)| self.quota_window(i, program, window, density));
+                            while let Some(first) = items.next() {
+                                let pair = div().flex().gap(px(9.)).child(first);
+                                pairs.push(match items.next() {
+                                    Some(second) => pair.child(second),
+                                    None => pair.child(div().flex_1()),
+                                });
+                            }
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .children(pairs)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .children(windows.iter().enumerate().map(|(i, window)| {
+                                    self.quota_window(i, program, window, density)
+                                }))
+                                .into_any_element()
+                        };
+                    (
+                        body,
+                        windows.iter().find_map(|window| window.credits.as_ref()),
+                        windows.iter().find_map(|window| window.reset.as_deref()),
                     )
-                    .into_any_element(),
-                windows.iter().find_map(|window| window.credits.as_ref()),
-                windows.iter().find_map(|window| window.reset.as_deref()),
-            ),
-        };
+                }
+            };
         let title = capitalize(&block.title);
         div()
             .id(("quota-account", index))
             .flex()
             .flex_col()
+            .when(density.two_column, |el| el.gap(px(1.)))
             .px(px(7.))
-            .py(px(if tall { 7. } else { 5. }))
+            .py(px(density.row_py))
+            .line_height(relative(density.row_line_height))
             .child(
                 div()
                     .flex()
@@ -315,7 +414,13 @@ impl RoomiaApp {
     }
 
     /// One `5h` or `Week` line: name, bar and reading in the mockup's three columns.
-    fn quota_window(&self, index: usize, program: &str, reading: &QuotaWindow) -> impl IntoElement {
+    fn quota_window(
+        &self,
+        index: usize,
+        program: &str,
+        reading: &QuotaWindow,
+        density: QuotaDensity,
+    ) -> impl IntoElement {
         let theme = &self.theme;
         let c = &theme.colors;
         let over = reading.used_percent.is_some_and(|used| used > 65.0);
@@ -351,17 +456,18 @@ impl RoomiaApp {
             .id(("quota-window", index))
             .flex()
             .items_center()
-            .mt(px(4.))
+            .when(density.two_column, |el| el.flex_1().min_w_0().gap(px(4.)))
+            .mt(px(density.usage_mt))
             .whitespace_nowrap()
             .font(self.tabular())
-            .text_size(px(11.5))
-            .line_height(px(16.))
+            .text_size(px(density.usage_font))
+            .line_height(relative(density.usage_line_height))
             .text_color(hsla(c.muted))
             .tooltip(tip(tooltip.into(), theme.clone(), self.fonts.ui.clone()))
             .child(
                 div()
                     .flex_none()
-                    .w(px(38.))
+                    .when(!density.two_column, |el| el.w(px(38.)))
                     .overflow_hidden()
                     .text_ellipsis()
                     .child(name),
@@ -372,7 +478,7 @@ impl RoomiaApp {
                     .flex_none()
                     .flex()
                     .justify_end()
-                    .min_w(px(34.))
+                    .when(!density.two_column, |el| el.min_w(px(34.)))
                     .when(reading.level == QuotaLevel::AtCap, |el| {
                         el.text_color(hsla(c.bad))
                     })
@@ -381,7 +487,7 @@ impl RoomiaApp {
     }
 
     /// OpenCode's one row: how many providers answer, and a tinted flag for each, two a line.
-    fn opencode_row(&self, program: &QuotaProgram) -> impl IntoElement {
+    fn opencode_row(&self, program: &QuotaProgram, density: QuotaDensity) -> impl IntoElement {
         let theme = &self.theme;
         let c = &theme.colors;
         let available = program
@@ -393,12 +499,12 @@ impl RoomiaApp {
             .blocks
             .iter()
             .enumerate()
-            .map(|(i, block)| self.provider_flag(i, block))
+            .map(|(i, block)| self.provider_flag(i, block, density))
             .collect();
         let mut lines = Vec::new();
         let mut flags = flags.into_iter();
         while let Some(first) = flags.next() {
-            let line = div().flex().gap(px(4.)).child(first);
+            let line = div().flex().gap(px(density.flags_gap)).child(first);
             lines.push(match flags.next() {
                 Some(second) => line.child(second),
                 None => line.child(div().flex_1()),
@@ -409,7 +515,7 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .px(px(7.))
-            .py(px(5.))
+            .py(px(density.opencode_py))
             .child(
                 div()
                     .flex()
@@ -439,13 +545,18 @@ impl RoomiaApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
-                    .mt(px(5.))
+                    .gap(px(density.flags_gap))
+                    .mt(px(density.flags_mt))
                     .children(lines),
             )
     }
 
-    fn provider_flag(&self, index: usize, block: &QuotaBlock) -> impl IntoElement {
+    fn provider_flag(
+        &self,
+        index: usize,
+        block: &QuotaBlock,
+        density: QuotaDensity,
+    ) -> impl IntoElement {
         let theme = &self.theme;
         let c = &theme.colors;
         let (mark, detail) = match &block.status {
@@ -474,10 +585,11 @@ impl RoomiaApp {
             .items_center()
             .gap(px(6.))
             .px(px(6.))
-            .py(px(3.))
+            .py(px(density.flag_py))
             .rounded(px(5.))
             .bg(hsla(status.alpha(0.09)))
             .text_size(px(11.5))
+            .line_height(relative(1.42))
             .text_color(hsla(c.text))
             .tooltip(tip(
                 format!("{name} · {detail}").into(),
@@ -649,5 +761,54 @@ mod text {
 
     pub fn cap(cap: u8) -> String {
         t("quota.cap", "cap {cap}%").replace("{cap}", &cap.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_density_matches_the_mockups_height_breakpoints() {
+        let tall = QuotaDensity::for_height(1040.0);
+        assert_eq!(tall.row_py, 7.0);
+        assert_eq!(tall.row_line_height, 1.4);
+        assert_eq!(tall.usage_mt, 4.0);
+        assert_eq!(tall.usage_line_height, 1.4);
+        assert!(!tall.two_column);
+        assert_eq!(tall.opencode_py, 5.0);
+        assert_eq!(tall.flag_py, 3.0);
+
+        let compact = QuotaDensity::for_height(900.0);
+        assert_eq!(compact, QuotaDensity::for_height(1039.0));
+        assert_eq!(compact.row_py, 3.0);
+        assert_eq!(compact.row_line_height, 1.25);
+        assert_eq!(compact.usage_mt, 2.0);
+        assert_eq!(compact.usage_line_height, 1.26);
+        assert!(!compact.two_column);
+        assert_eq!(compact.opencode_py, 5.0);
+        assert_eq!(compact.flags_gap, 4.0);
+        assert_eq!(compact.flags_mt, 5.0);
+        assert_eq!(compact.flag_py, 3.0);
+
+        let tight = QuotaDensity::for_height(800.0);
+        assert_eq!(tight.row_py, 1.0);
+        assert_eq!(tight.usage_mt, 1.0);
+        assert_eq!(tight.usage_font, 11.5);
+        assert_eq!(tight.usage_line_height, 1.18);
+        assert!(!tight.two_column);
+        assert_eq!(tight.opencode_py, 3.0);
+        assert_eq!(tight.flags_gap, 3.0);
+        assert_eq!(tight.flags_mt, 3.0);
+        assert_eq!(tight.flag_py, 3.0);
+
+        let two_col = QuotaDensity::for_height(719.0);
+        assert_eq!(two_col.row_py, 1.0);
+        assert_eq!(two_col.usage_mt, 1.0);
+        assert_eq!(two_col.usage_font, 11.0);
+        assert_eq!(two_col.usage_line_height, 1.18);
+        assert!(two_col.two_column);
+        assert_eq!(two_col.opencode_py, 1.0);
+        assert_eq!(two_col.flag_py, 2.0);
     }
 }
