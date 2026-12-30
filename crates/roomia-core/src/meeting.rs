@@ -24,6 +24,7 @@ pub mod slots;
 mod store;
 #[cfg(test)]
 mod tests;
+pub mod usage;
 pub mod validate;
 
 use anyhow::{Context, Result, bail, ensure};
