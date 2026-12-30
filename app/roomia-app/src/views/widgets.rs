@@ -84,6 +84,7 @@ pub enum Icon {
     Gear,
     Lock,
     Plug,
+    Person,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
@@ -102,6 +103,33 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
         }
     };
     match icon {
+        Icon::Person => {
+            poly(
+                &mut p,
+                &[
+                    (5.7, 2.),
+                    (8.3, 2.),
+                    (9.6, 3.6),
+                    (9.6, 5.4),
+                    (8.3, 7.),
+                    (5.7, 7.),
+                    (4.4, 5.4),
+                    (4.4, 3.6),
+                    (5.7, 2.),
+                ],
+            );
+            poly(
+                &mut p,
+                &[
+                    (2.5, 12.3),
+                    (3.3, 9.9),
+                    (5.4, 9.),
+                    (8.6, 9.),
+                    (10.7, 9.9),
+                    (11.5, 12.3),
+                ],
+            );
+        }
         Icon::Side => {
             poly(
                 &mut p,

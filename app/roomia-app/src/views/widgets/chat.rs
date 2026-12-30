@@ -1,30 +1,50 @@
-//! Drawing of the chair chat: bubbles, command and file rows, thinking dots, scroll container
-//! and header. Stateless over `ChatState` and theme; clicks emit [`ChatEvent`]s via [`ChatCtx`].
+//! Drawing of the chair chat: message rows, activity folds, command and file rows, thinking
+//! dots, scroll container and header. Stateless over `ChatState` and theme, except for the text
+//! selection of each message; clicks emit [`ChatEvent`]s via [`ChatCtx`].
 
 use std::{
+    collections::{HashMap, HashSet},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
-    div, fill, point, prelude::FluentBuilder, px, size,
+    AnyElement, App, Bounds, ClickEvent, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Window, canvas, div, fill, point, prelude::FluentBuilder, px, size,
 };
 
-use super::{Fonts, hsla};
+use super::{
+    Fonts, Icon, agent_icon,
+    chat_activity::{ActivityEmit, ActivityEvent, ActivityExpansion, activity_fold},
+    chat_links::{LinkContext, LinkTarget, resolve_message},
+    chat_prose::ChatProse,
+    hsla, icon,
+};
 use crate::{
-    state::chat::{ChatRow, ChatState},
-    theme::{Color, Theme},
+    state::{
+        chat::{AuthoredItem, ChatAuthor, ChatRow, ChatState, MASK},
+        chat_activity::{FoldedRow, fold_items},
+        icon_style,
+        leader_chat::LEADER_JOB,
+    },
+    theme::Theme,
     views::{MotionFrame, motion},
 };
-use roomia_core::chat::{ChatItem, ChatKind, CommandStatus, FileOp};
+use roomia_core::{
+    chat::{ChatItem, ChatKind, CommandStatus, FileOp},
+    view::PromptPartView,
+};
 
 mod words {
     use roomia_i18n::t;
 
-    pub fn who_leader() -> &'static str {
-        t("widget_chat.who_leader", "Task")
+    pub fn leader() -> &'static str {
+        t("widget_chat.leader", "Leader")
+    }
+    pub fn added_context() -> &'static str {
+        t("widget_chat.added_context", "Added context")
     }
     pub fn thinking() -> &'static str {
         t("widget_chat.thinking", "thinking")
@@ -67,7 +87,7 @@ mod words {
     }
 }
 
-/// Below this usable width bubbles take the full width and carry a small label.
+/// Below this usable width messages take the full width and carry a smaller avatar.
 pub const COMPACT_BELOW: f32 = 480.0;
 /// Number of typing dots.
 pub const DOTS: usize = 3;
@@ -99,9 +119,9 @@ pub struct ChatCtx<'a> {
     pub fonts: &'a Fonts,
     /// Width of the chat area in pixels.
     pub usable_width: f32,
-    /// Name of the agent shown on compact bubbles.
+    /// Name of the agent shown on its messages.
     pub agent_name: &'a str,
-    /// Name shown on compact prompt bubbles; "Task" when `None`.
+    /// Name shown on the person's own prompts; "Leader" when `None`.
     pub prompt_name: Option<&'a str>,
     pub frame: Rc<MotionFrame>,
     pub emit: Emit,
@@ -213,50 +233,311 @@ pub fn format_elapsed(secs: u64) -> String {
 
 // ---- rows ----
 
-fn text_div(_ctx: &ChatCtx, size_px: f32, color: Color) -> Div {
-    div().text_size(px(size_px)).text_color(hsla(color))
+/// What the message rows share, built once per draw.
+struct Rich {
+    theme: Arc<Theme>,
+    /// The session's jobs and the files the transcript itself shows as changed.
+    links: LinkContext,
+    /// The sections added to each job's prompt; `None` parts while content is hidden.
+    additions: HashMap<String, Option<Vec<PromptPartView>>>,
 }
 
-/// A message bubble; leader on the right, agent on the left.
-pub fn bubble(ctx: &ChatCtx, leader: bool, text: &str, final_: bool) -> AnyElement {
+impl Rich {
+    fn new(theme: &Theme, state: &ChatState) -> Self {
+        let mut tasks = HashSet::new();
+        let mut files = HashSet::new();
+        let mut additions = HashMap::new();
+        for row in state.authored_items() {
+            match row {
+                AuthoredItem::Item(item) => {
+                    if let ChatKind::FileChange { path, .. } = item.kind {
+                        files.insert(path);
+                    }
+                    if item.job_id != LEADER_JOB {
+                        tasks.insert(item.job_id);
+                    }
+                }
+                AuthoredItem::Additions { job_id, parts } => {
+                    additions.insert(job_id, parts);
+                }
+            }
+        }
+        Self {
+            theme: Arc::new(theme.clone()),
+            links: LinkContext::new(tasks, files),
+            additions,
+        }
+    }
+}
+
+/// The text of one message. Its selection lives as long as the row is drawn.
+#[derive(IntoElement)]
+struct Prose {
+    key: SharedString,
+    text: String,
+    theme: Arc<Theme>,
+    fonts: Fonts,
+}
+
+impl RenderOnce for Prose {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            key,
+            text,
+            theme,
+            fonts,
+        } = self;
+        let prose =
+            window.use_keyed_state(key, cx, |_, cx| ChatProse::new(&text, theme, fonts, cx));
+        prose.update(cx, |prose, cx| prose.set_text(&text, cx));
+        prose
+    }
+}
+
+fn avatar(ctx: &ChatCtx, author: ChatAuthor, size_px: f32) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
-    let width = bubble_width(theme, ctx.usable_width);
-    let fill_color = if leader {
-        theme.leader_bubble()
-    } else {
-        theme.agent_bubble()
-    };
-    let who = if leader {
-        ctx.prompt_name.unwrap_or(words::who_leader())
-    } else {
-        ctx.agent_name
-    };
-    let body = div()
-        .w(px(width))
-        .max_w_full()
+    let glyph = size_px * 0.6;
+    let slot = div()
+        .flex_none()
+        .size(px(size_px))
         .flex()
-        .flex_col()
-        .gap(px(theme.sizes.tiny))
-        .px(px(theme.sizes.pad))
-        .py(px(theme.sizes.pad_small))
-        .rounded(px(theme.radii.button))
-        .bg(hsla(fill_color))
-        .border_1()
-        .border_color(hsla(if final_ { c.accent } else { c.line_soft }))
-        .when(ctx.compact(), |el| {
-            el.child(text_div(ctx, theme.sizes.text_small, c.muted).child(who.to_owned()))
-        })
+        .items_center()
+        .justify_center()
+        .rounded_full();
+    // A job's agent and the leader transcript's replies come from a known program.
+    let program = match author {
+        ChatAuthor::Agent => true,
+        ChatAuthor::Leader => ctx.prompt_name.is_some(),
+        ChatAuthor::You | ChatAuthor::Roomia => false,
+    };
+    if program {
+        let drawn = icon_style::icon(theme, ctx.agent_name, ctx.agent_name);
+        return slot
+            .child(agent_icon(drawn, glyph, c.text))
+            .into_any_element();
+    }
+    match author {
+        ChatAuthor::You => {
+            slot.bg(hsla(theme.leader_bubble()))
+                .child(icon(Icon::Person, glyph, c.accent_2))
+        }
+        ChatAuthor::Roomia => slot.child(icon(Icon::Memory, glyph, c.muted)),
+        ChatAuthor::Leader | ChatAuthor::Agent => slot.child(icon(Icon::Chat, glyph, c.muted)),
+    }
+    .into_any_element()
+}
+
+/// The avatar beside the sender line and, under it, `body`.
+fn message_row(ctx: &ChatCtx, author: ChatAuthor, body: impl IntoElement) -> AnyElement {
+    let theme = ctx.theme;
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let size_px = s.text_label * if ctx.compact() { 1.7 } else { 2.1 };
+    let (name, small) = match author {
+        ChatAuthor::You => (ctx.prompt_name.unwrap_or(words::leader()), None),
+        ChatAuthor::Leader => (
+            words::leader(),
+            ctx.prompt_name.is_some().then_some(ctx.agent_name),
+        ),
+        ChatAuthor::Roomia => ("roomia", Some(words::added_context())),
+        ChatAuthor::Agent => (ctx.agent_name, None),
+    };
+    let sender = div()
+        .h(px(size_px))
+        .flex()
+        .items_center()
+        .gap(px(s.pad_small))
         .child(
-            text_div(ctx, theme.sizes.text_label, theme.bubble_text())
-                .line_height(px(theme.chat.line_height))
-                .child(SharedString::from(text.to_owned())),
-        );
+            div()
+                .text_size(px(s.text_label))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hsla(theme.bubble_text()))
+                .child(SharedString::from(name.to_owned())),
+        )
+        .when_some(small, |el, small| {
+            el.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(SharedString::from(small.to_owned())),
+            )
+        });
     div()
         .w_full()
         .flex()
-        .when(leader, |el| el.justify_end())
-        .child(body)
+        .items_start()
+        .gap(px(s.pad))
+        .child(avatar(ctx, author, size_px))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(s.tiny))
+                .child(sender)
+                .child(body),
+        )
+        .into_any_element()
+}
+
+/// The tag under a message for a task or file it names.
+fn link_tag(ctx: &ChatCtx, target: LinkTarget) -> AnyElement {
+    let theme = ctx.theme;
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let (glyph, label) = match target {
+        LinkTarget::Task { id } => (Icon::Jobs, id),
+        LinkTarget::File { path, line, .. } => (
+            Icon::File,
+            match line {
+                Some(line) => format!("{path}:{line}"),
+                None => path,
+            },
+        ),
+    };
+    div()
+        .max_w_full()
+        .flex()
+        .items_center()
+        .gap(px(s.icon_gap))
+        .px(px(s.pad_small))
+        .py(px(s.tiny))
+        .rounded(px(theme.radii.button))
+        .bg(hsla(c.raised))
+        .font(ctx.fonts.mono.clone())
+        .text_size(px(s.text_small))
+        .text_color(hsla(c.accent))
+        .child(icon(glyph, s.icon_small, c.accent))
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(SharedString::from(label)),
+        )
+        .into_any_element()
+}
+
+/// A prompt or reply: the person's own on a tinted bubble, the others as plain prose.
+fn message(ctx: &ChatCtx, rich: &Rich, key: String, item: &ChatItem, text: &str) -> AnyElement {
+    let theme = ctx.theme;
+    let s = &theme.sizes;
+    let author = AuthoredItem::Item(item.clone()).author();
+    let mut targets = Vec::new();
+    for span in resolve_message(text, &rich.links) {
+        for (_, target) in span.links() {
+            if !targets.contains(target) {
+                targets.push(target.clone());
+            }
+        }
+    }
+    let prose = Prose {
+        key: key.into(),
+        text: text.to_owned(),
+        theme: rich.theme.clone(),
+        fonts: ctx.fonts.clone(),
+    };
+    let body = div()
+        .w(px(bubble_width(theme, ctx.usable_width)))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(px(s.tiny))
+        .child(
+            div()
+                .w_full()
+                .when(author == ChatAuthor::You, |el| {
+                    el.px(px(s.pad))
+                        .py(px(s.pad_small))
+                        .rounded(px(theme.radii.button))
+                        .bg(hsla(theme.leader_bubble()))
+                })
+                .child(prose),
+        )
+        .when(!targets.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(s.tiny))
+                    .children(targets.into_iter().map(|target| link_tag(ctx, target))),
+            )
+        });
+    message_row(ctx, author, body)
+}
+
+/// The sections added around a job's task, by name and author.
+fn additions_row(ctx: &ChatCtx, parts: Option<&[PromptPartView]>) -> AnyElement {
+    let theme = ctx.theme;
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let lines: Vec<String> = match parts {
+        Some(parts) => parts
+            .iter()
+            .map(|part| format!("{} · {}", part.name, part.author))
+            .collect(),
+        None => vec![MASK.to_owned()],
+    };
+    let body = div()
+        .w(px(bubble_width(theme, ctx.usable_width)))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .px(px(s.pad))
+        .py(px(s.pad_small))
+        .rounded(px(theme.radii.button))
+        .bg(hsla(theme.agent_bubble()))
+        .text_size(px(s.text_small))
+        .text_color(hsla(c.muted))
+        .children(lines.into_iter().map(SharedString::from));
+    message_row(ctx, ChatAuthor::Roomia, body)
+}
+
+/// The expansion key of an entry inside a fold, apart from the key of a lone row.
+fn entry_key(id: &str) -> String {
+    format!("entry:{id}")
+}
+
+/// A run of commands and file changes, folded.
+fn fold_rows(ctx: &ChatCtx, state: &ChatState, items: &[ChatItem]) -> AnyElement {
+    let emit = ctx.emit.clone();
+    let toggle: ActivityEmit = Rc::new(move |event, window, cx| {
+        let id = match event {
+            ActivityEvent::ToggleBlock(id) => id,
+            ActivityEvent::ToggleEntry(id) => entry_key(&id),
+        };
+        emit(ChatEvent::ToggleRow(id), window, cx)
+    });
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .children(fold_items(items).into_iter().filter_map(|row| {
+            let FoldedRow::Activity(block) = row else {
+                return None;
+            };
+            let open: HashSet<String> = block
+                .entries
+                .iter()
+                .map(|entry| entry.id())
+                .filter(|id| state.is_expanded(&entry_key(id)))
+                .map(str::to_owned)
+                .collect();
+            Some(activity_fold(
+                ctx.theme,
+                ctx.fonts,
+                &block,
+                ActivityExpansion {
+                    block_open: state.is_expanded(&block.id),
+                    open_entries: &open,
+                },
+                &toggle,
+            ))
+        }))
         .into_any_element()
 }
 
@@ -402,51 +683,6 @@ fn item_line(ctx: &ChatCtx, id: &str, item: &ChatItem, expanded: bool) -> AnyEle
         .into_any_element()
 }
 
-/// A folded group such as "3 commands, 2 files"; its items show when expanded.
-fn summary_row(
-    ctx: &ChatCtx,
-    id: &str,
-    label: &str,
-    expanded: bool,
-    items: &[ChatItem],
-) -> AnyElement {
-    let theme = ctx.theme;
-    let c = &theme.colors;
-    let head = div()
-        .id(SharedString::from(format!("chat-group-{id}")))
-        .flex()
-        .items_center()
-        .gap(px(theme.sizes.icon_gap))
-        .px(px(theme.sizes.pad_small))
-        .py(px(theme.sizes.tiny))
-        .rounded(px(theme.radii.button))
-        .cursor_pointer()
-        .text_size(px(theme.sizes.text_small))
-        .text_color(hsla(c.muted))
-        .hover(|style| style.bg(hsla(c.hover)))
-        .on_click(ctx.click(ChatEvent::ToggleRow(id.to_owned())))
-        .child(if expanded { "▾" } else { "▸" })
-        .child(SharedString::from(label.to_owned()));
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(head)
-        .when(expanded, |el| {
-            el.child(
-                div()
-                    .pl(px(theme.sizes.pad))
-                    .flex()
-                    .flex_col()
-                    .children(items.iter().map(|item| {
-                        let id = crate::state::chat::row_id(item);
-                        item_line(ctx, &id, item, false)
-                    })),
-            )
-        })
-        .into_any_element()
-}
-
 /// `thinking` and three dots. The lit dot moves every `dot_ms`; the next repaint is only
 /// requested while the dots are on screen and motion is on.
 pub fn thinking(ctx: &ChatCtx) -> AnyElement {
@@ -512,20 +748,36 @@ pub fn thinking(ctx: &ChatCtx) -> AnyElement {
 }
 
 /// One row of the chat.
-pub fn chat_row(ctx: &ChatCtx, state: &ChatState, row: &ChatRow) -> AnyElement {
+fn chat_row(ctx: &ChatCtx, rich: &Rich, state: &ChatState, row: &ChatRow) -> AnyElement {
     match row {
-        ChatRow::Summary {
-            id,
-            expanded,
-            items,
-            ..
-        } => {
-            let label = row.label().unwrap_or_default();
-            summary_row(ctx, id, &label, *expanded, items)
-        }
+        ChatRow::Summary { items, .. } => fold_rows(ctx, state, items),
         ChatRow::Item { id, item } => match &item.kind {
-            ChatKind::LeaderMessage { text } => bubble(ctx, true, text, false),
-            ChatKind::AgentMessage { text, final_ } => bubble(ctx, false, text, *final_),
+            ChatKind::LeaderMessage { text } | ChatKind::AgentMessage { text, .. } => {
+                // The theme is part of the key: a new one draws the text anew.
+                let key = format!(
+                    "chat-prose-{}-{}-{id}-{:?}-{}",
+                    state.room.display(),
+                    state.job_id,
+                    ctx.theme.colors.text,
+                    ctx.theme.sizes.text,
+                );
+                let drawn = message(ctx, rich, key, item, text);
+                let added = rich
+                    .additions
+                    .get(&item.job_id)
+                    .filter(|_| *id == format!("task-{}", item.job_id));
+                match added {
+                    Some(parts) => div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(ctx.theme.sizes.pad_small))
+                        .child(drawn)
+                        .child(additions_row(ctx, parts.as_deref()))
+                        .into_any_element(),
+                    None => drawn,
+                }
+            }
             ChatKind::Thinking => thinking(ctx),
             ChatKind::Command { .. } | ChatKind::FileChange { .. } => {
                 // A lone item opens on click to show its full command or path.
@@ -543,6 +795,7 @@ pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> Any
     let theme = ctx.theme;
     let c = &theme.colors;
     let rows = state.rows();
+    let rich = Rich::new(theme, state);
     let thinking_at = if state.is_thinking() {
         rows.iter().rposition(|row| {
             matches!(row, ChatRow::Item { item, .. } if matches!(item.kind, ChatKind::Thinking))
@@ -593,7 +846,7 @@ pub fn chat_body(ctx: &ChatCtx, state: &ChatState, scroll: &ScrollHandle) -> Any
                     {
                         div().into_any_element()
                     } else {
-                        chat_row(ctx, state, row)
+                        chat_row(ctx, &rich, state, row)
                     }
                 })),
         );
