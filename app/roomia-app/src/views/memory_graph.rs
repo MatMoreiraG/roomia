@@ -24,7 +24,9 @@ use super::{
     widgets::{button, hsla, note as note_message, tip},
 };
 use crate::state::frame_stats::Drawn;
-use crate::state::graph_camera::{BUTTON_ZOOM_STEP, GraphCamera, ZOOM_MAX, ZOOM_MIN};
+use crate::state::graph_camera::{
+    BUTTON_ZOOM_STEP, GraphCamera, KEY_ZOOM_IN, KEY_ZOOM_OUT, ZOOM_MAX, ZOOM_MIN,
+};
 use crate::state::graph_filter::{SessionAge, visible_counts};
 use crate::state::graph_lens::Lens;
 use crate::state::graph_map::{BiomeMap, MapCache, MapInput};
@@ -152,6 +154,7 @@ pub(super) struct GraphNav {
     shape: Option<GraphShape>,
     paused: bool,
     fit_preview: bool,
+    preview_build: u64,
     rock: f32,
     tick: Option<Instant>,
     preview: Option<(String, Instant)>,
@@ -236,8 +239,36 @@ impl RoomiaApp {
             if let Some(job) = self.memory.take_shape_switch_job() {
                 self.spawn_shape_switch(job, cx);
             }
-            let graph = &self.memory.graph;
+            let graph = &mut self.memory.graph;
             let nav = &mut self.graph_scene.nav;
+            // The frame has already aimed the camera. Keep that orientation on first entry.
+            if let Some((path, section)) = graph.entered_note.take() {
+                nav.shape = Some(graph.shape());
+                nav.paused = true;
+                nav.fit_preview = false;
+                nav.section = Some(section);
+                if nav.preview.as_ref().is_none_or(|(old, _)| old != &path) {
+                    nav.preview = Some((path, Instant::now()));
+                }
+            } else if nav.preview_build != graph.build_id()
+                && let Some((path, _)) = &nav.preview
+                && graph.focus_on_entry.is_none()
+            {
+                // Node and region indices can both change when the vault is rebuilt.
+                if graph
+                    .index_of(path)
+                    .and_then(|node| graph.shape_buffer()?.note(node))
+                    .is_some()
+                {
+                    graph.focus_on_entry = Some(path.clone());
+                } else {
+                    nav.preview = None;
+                    nav.section = None;
+                }
+            }
+            nav.preview_build = graph.build_id();
+            let pending_focus = graph.focus_on_entry.is_some();
+            let graph = &self.memory.graph;
             let spinning = nav.advance(
                 self.memory.graph_shape(),
                 graph.hover.is_some() || graph.hover_region.is_some(),
@@ -269,7 +300,7 @@ impl RoomiaApp {
                 self.graph_fit(None);
                 true
             } else {
-                moving || spinning
+                moving || spinning || pending_focus
             }
         };
         let graph_state = &self.memory.graph;
@@ -935,16 +966,46 @@ impl RoomiaApp {
                     // A press gives the graph the keys, so Escape leaves an open region.
                     .track_focus(&self.graph_focus)
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" && !flat_graph() {
-                            this.graph_overview();
-                            cx.stop_propagation();
-                            cx.notify();
-                        } else if event.keystroke.key == "escape"
-                            && this.memory.graph.leave_region()
-                        {
-                            cx.stop_propagation();
-                            cx.notify();
+                        let key = &event.keystroke;
+                        if flat_graph() {
+                            if key.key != "escape" || !this.memory.graph.leave_region() {
+                                return;
+                            }
+                        } else {
+                            if key.modifiers.control || key.modifiers.platform || key.modifiers.alt
+                            {
+                                return;
+                            }
+                            let nav = &mut this.graph_scene.nav;
+                            let cam = &mut this.memory.graph.camera;
+                            match key.key.as_str() {
+                                "escape" | "0" => this.graph_overview(),
+                                "f" => this.graph_fit(None),
+                                "+" | "=" | "-" => {
+                                    let factor = if key.key == "-" {
+                                        KEY_ZOOM_OUT
+                                    } else {
+                                        KEY_ZOOM_IN
+                                    };
+                                    cam.zoom_at(cam.viewport.map(|v| v * 0.5), factor);
+                                    cam.limit_zoom(ZOOM_MIN, ZOOM_MAX);
+                                }
+                                arrow => {
+                                    let (yaw, pitch) = match arrow {
+                                        "left" => (-1, 0),
+                                        "right" => (1, 0),
+                                        "up" => (0, 1),
+                                        "down" => (0, -1),
+                                        _ => return,
+                                    };
+                                    cam.pan_by([0., 0.]);
+                                    nav.pose.orbit_key(yaw, pitch);
+                                }
+                            }
+                            this.graph_scene.nav.paused = true;
                         }
+                        cx.stop_propagation();
+                        cx.notify();
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1590,6 +1651,7 @@ fn graph_icon(icon: GraphIcon, side: f32, color: Color) -> AnyElement {
 
 impl RoomiaApp {
     fn graph_overview(&mut self) {
+        self.memory.graph.focus_on_entry = None;
         self.memory.graph.click += 1;
         self.graph_scene.nav.section = None;
         self.graph_scene.nav.preview = None;
