@@ -255,9 +255,12 @@ no `secrets` permission, `[secrets]` table, `secrets` interface or `roomia plugi
   deleted. The user can delete them with the OS keyring tool.
 
 Called agents already get the roomia config folder read-only in the Linux role sandbox
-(crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Like
-`roomia languages approve`, every command that grants refuses to run with `ROOMIA_ROLE` set or
-without a terminal.
+(crates/NOTES.md, limits section), so an agent cannot write `grants.toml` from a job. Every command
+that installs, grants or revokes, and each question in the terminal, needs a person: it is refused in
+a called job, in a leader's session and in a terminal that an agent or a script opened, as
+`roomia approvals` is. `plugin remove --yes` needs no terminal, but is refused in a job and in a
+leader's session. This stops mistakes and prompt injection, not a program that hides where it comes
+from; the sandbox is there for that.
 
 ## 4. Host API
 
@@ -573,11 +576,11 @@ The file may be at most 64 KiB.
 |---|---|---|
 | `schema` | yes | manifest format version, `1` |
 | `id` | yes | lowercase letters, digits, `-`; starts with a letter; at most 40 chars; unique in the index |
-| `name` | yes | display name |
+| `name` | yes | display name, at most 64 characters, no control or text direction characters |
 | `version` | yes | SemVer |
 | `kind` | yes | `plugin` or `connector` |
-| `description` | yes | one line, at most 160 chars |
-| `authors` | no | list of names |
+| `description` | yes | one line, at most 160 chars, no text direction characters |
+| `authors` | no | list of names, with the limits of `name` |
 | `code_license` | yes | SPDX expression of the plugin's code |
 | `homepage` | no | URL |
 | `source` | yes for marketplace | https git URL of the source |

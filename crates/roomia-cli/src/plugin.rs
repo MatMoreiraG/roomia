@@ -123,10 +123,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             }
         }
         Action::Grant { id, permission } => {
-            require_terminal(
-                env::var_os("ROOMIA_ROLE").is_some(),
-                io::stdin().is_terminal(),
-            )?;
+            cli::require_person()?;
             let paths = Paths::user()?;
             let (dir, manifest) = install::current(&paths, &id)?;
             ensure!(
@@ -151,10 +148,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             permission,
             all: _,
         } => {
-            require_terminal(
-                env::var_os("ROOMIA_ROLE").is_some(),
-                io::stdin().is_terminal(),
-            )?;
+            cli::require_person()?;
             let count = Grants::update(&Paths::user()?.grants(), |grants| {
                 Ok(grants.revoke_id(&id, permission.as_deref()))
             })?;
@@ -175,10 +169,7 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
                 }
                 LogAction::Verify { id: None, .. } => exit_with(verify_all_logs(&dir)),
                 LogAction::AcceptTime { id } => {
-                    require_terminal(
-                        env::var_os("ROOMIA_ROLE").is_some(),
-                        io::stdin().is_terminal(),
-                    )?;
+                    cli::require_person()?;
                     if activity_log::accept_times(&dir, &id)? {
                         println!("The warning for {id} is off until the clock jumps again.");
                     } else {
@@ -203,7 +194,13 @@ fn execute(action: Action, room_path: &Path) -> Result<()> {
             let log_dir = broker::default_log_dir()
                 .context("could not locate the plugin activity log directory")?;
             let warned = cli::warn_untrusted_time(&log_dir, &id);
-            let interactive = env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal();
+            let person = cli::require_person();
+            let interactive = person.is_ok();
+            if let Err(error) = person
+                && io::stdin().is_terminal()
+            {
+                eprintln!("Plugin permissions will not be asked for: {error:#}");
+            }
             if interactive {
                 broker::verified_component(&dir, &manifest)?;
                 run_consent(&manifest, &paths.grants())?;
@@ -303,14 +300,6 @@ fn exit_with(code: i32) {
     if code != 0 {
         std::process::exit(code);
     }
-}
-
-fn require_terminal(role_set: bool, terminal: bool) -> Result<()> {
-    ensure!(
-        !role_set && terminal,
-        "this change needs a person at a terminal outside a Roomia call"
-    );
-    Ok(())
 }
 
 fn host_binary() -> Result<PathBuf> {
@@ -434,14 +423,6 @@ mod tests {
     struct Cli {
         #[command(subcommand)]
         action: Action,
-    }
-
-    #[test]
-    fn grant_and_revoke_require_a_person_at_a_terminal() {
-        assert!(require_terminal(false, true).is_ok());
-        assert!(require_terminal(false, false).is_err());
-        assert!(require_terminal(true, true).is_err());
-        assert!(require_terminal(true, false).is_err());
     }
 
     #[test]

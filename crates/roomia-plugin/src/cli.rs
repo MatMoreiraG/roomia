@@ -4,13 +4,14 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::OsString,
-    io::{self, BufRead, IsTerminal, Write},
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use chrono::Utc;
 use clap::Subcommand;
+use roomia_core::{call_approval, platform};
 
 use crate::{
     approval::{Approver, Decision},
@@ -59,7 +60,7 @@ pub fn execute(action: Action) -> Result<()> {
 fn execute_in(action: Action, paths: &Paths) -> Result<()> {
     match action {
         Action::Install { source } => {
-            require_terminal()?;
+            require_person()?;
             let package = Package::open(&source)?;
             if let Some(dir) = install_interactive(
                 package,
@@ -71,7 +72,7 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
             }
         }
         Action::Restore { file } => {
-            require_terminal()?;
+            require_person()?;
             restore_interactive(
                 paths,
                 &file.unwrap_or_else(|| list_file::path(paths)),
@@ -91,10 +92,11 @@ fn execute_in(action: Action, paths: &Paths) -> Result<()> {
         Action::Remove { id, yes } => {
             // `--yes` replaces the terminal and the question, never the rule that a Roomia
             // call cannot delete a plugin's data.
-            require_person(
-                env::var_os("ROOMIA_ROLE").is_some(),
-                yes || io::stdin().is_terminal(),
-            )?;
+            if yes {
+                outside_calls()?;
+            } else {
+                require_person()?;
+            }
             if remove_interactive(
                 paths,
                 &id,
@@ -270,19 +272,16 @@ fn entry_line(channel: Channel, entry: &Entry) -> String {
     )
 }
 
-fn require_terminal() -> Result<()> {
-    require_person(
-        env::var_os("ROOMIA_ROLE").is_some(),
-        io::stdin().is_terminal(),
-    )
+/// Refuse a called agent, a leader and a script: only a person changes what plugins may do.
+pub fn require_person() -> Result<()> {
+    outside_calls()?;
+    platform::user_terminal()
+        .map(drop)
+        .context("this needs a person at their own terminal")
 }
 
-fn require_person(role_set: bool, terminal: bool) -> Result<()> {
-    ensure!(
-        !role_set && terminal,
-        "changing plugin grants needs a person at a terminal outside a Roomia call"
-    );
-    Ok(())
+fn outside_calls() -> Result<()> {
+    call_approval::ensure_user(|key| env::var_os(key).is_some())
 }
 
 /// Terminal prompts run under the broker's approval deadline.
@@ -291,7 +290,7 @@ pub struct TerminalApprover;
 
 impl Approver for TerminalApprover {
     fn approve(&self, plugin_id: &str, permission: &str, summary: &str) -> Result<Decision> {
-        if env::var_os("ROOMIA_ROLE").is_some() || !io::stdin().is_terminal() {
+        if require_person().is_err() {
             return Ok(Decision::Deny);
         }
         terminal_approval(
@@ -774,14 +773,6 @@ mod tests {
         },
         #[command(flatten)]
         Management(Action),
-    }
-
-    #[test]
-    fn grant_changes_are_refused_inside_a_roomia_call() {
-        assert!(require_person(false, true).is_ok());
-        assert!(require_person(true, true).is_err());
-        assert!(require_person(true, false).is_err());
-        assert!(require_person(false, false).is_err());
     }
 
     #[test]

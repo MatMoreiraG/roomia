@@ -157,8 +157,29 @@ fn a_clock_jump_warns_until_a_person_accepts_it() {
     );
     assert!(text(&checked).ends_with("OK: 3 records.\n"));
 
-    let refused = log(root, &["accept-time", "hello"]);
-    assert_eq!(refused.status.code(), Some(1));
+    for args in [
+        &["log", "accept-time", "hello"][..],
+        &["grant", "hello", "timer"],
+        &["revoke", "hello", "--all"],
+        &["install", "hello"],
+    ] {
+        let refused = roomia(root, args);
+        let error = String::from_utf8(refused.stderr).unwrap();
+        assert!(
+            error.contains("a person at their own terminal"),
+            "{args:?}: {error}"
+        );
+        assert_eq!(refused.status.code(), Some(1));
+    }
+    let refused = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("ROOMIA_LEADER", "x")
+        .args(["plugin", "remove", "hello", "--yes"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).starts_with("Only the user can do this."));
     assert!(!list().is_empty());
     assert!(accept_times(&dir, "hello").unwrap());
     assert_eq!(list(), "");

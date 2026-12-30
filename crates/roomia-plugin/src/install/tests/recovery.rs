@@ -368,3 +368,30 @@ fn an_adoption_marker_that_cannot_be_read_refuses_the_installed_plugin() -> Resu
     assert!(read().is_ok());
     Ok(())
 }
+
+#[test]
+fn a_name_that_is_refused_today_does_not_lock_an_installed_plugin_in() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let paths = Paths::from_roots(&temp.path().join("data"), &temp.path().join("config"));
+    let source = folder_with("0.1.0", MODULE, COMMIT, None)?;
+    let installed = Package::open(source.path().as_os_str())?
+        .install(&paths, By::Terminal, &[])?
+        .installed_path()
+        .unwrap();
+    let path = installed.join(manifest::FILE_NAME);
+    set_readonly(&path, false)?;
+    let text = fs::read_to_string(&path)?;
+    fs::write(
+        &path,
+        text.replace(
+            "schema = 1",
+            &format!("schema = 1\nauthors = [{:?}]", "a".repeat(65)),
+        ),
+    )?;
+    assert_eq!(list(&paths)?.broken.len(), 1);
+    let plan = removal_plan(&paths, "hello")?;
+    assert!(plan.unreadable.is_empty(), "{:?}", plan.unreadable);
+    remove_planned(&paths, "hello", &plan)?;
+    assert!(!paths.plugins.join("hello").exists());
+    Ok(())
+}

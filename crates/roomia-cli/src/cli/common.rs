@@ -66,17 +66,7 @@ pub(crate) fn plain_line(text: &str) -> String {
     text.replace(redraws_terminal, " ")
 }
 
-/// Whether `c` is a control, line separator or text direction character.
-pub(crate) fn redraws_terminal(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-    ) || c.is_control()
-}
+pub(crate) use roomia_plugin::manifest::redraws as redraws_terminal;
 
 pub(crate) fn can_delegate() -> Result<()> {
     anyhow::ensure!(

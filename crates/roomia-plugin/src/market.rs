@@ -18,7 +18,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{is_hex, valid_id, valid_source};
+use crate::manifest::{is_hex, redraws, valid_id, valid_source};
 
 pub mod client;
 pub mod keys;
@@ -183,7 +183,7 @@ fn validate_entries(entries: &mut [Entry]) -> Result<(), Error> {
             return Err(Error::DuplicateId);
         }
         if !(1..=64).contains(&entry.name.chars().count())
-            || entry.name.chars().any(char::is_control)
+            || entry.name.chars().any(redraws)
             || entry.name.trim() != entry.name
         {
             return Err(Error::Name);
