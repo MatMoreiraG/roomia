@@ -265,23 +265,44 @@ fn revise(room: &Room, jobs: &Jobs, job: &str, note: &str) -> Result<Value> {
 /// result. `task` is the leader's next message; the session carries the earlier turns.
 pub fn conversation_turn(room: &Room, selector: &str, task: &str) -> Result<Value> {
     let jobs = Jobs::new(room);
-    jobs.run_conversation_turn(selector, |job| {
+    let id = jobs.submit_conversation_turn(room, selector, task)?;
+    jobs.wait(&format!("id {id}"), None)
+}
+
+impl Config {
+    pub(crate) fn execute_conversation_turn(
+        room: &Room,
+        job: &str,
+        target_session: &str,
+        message: &str,
+    ) -> Result<Value> {
+        let jobs = Jobs::new(room);
         let (agent, mut config) = jobs.conflict_author(job)?;
         config.read_only = true;
         let (instance, config) =
             checkout_call_config(room, &agent, config, Continue::Job(job.into()))?;
         let adapter = instance.adapter().name();
-        previous_session(room, &jobs, job, &agent, adapter, &config)?;
+        let saved = previous_session(room, &jobs, job, &agent, adapter, &config)?;
+        anyhow::ensure!(
+            saved.session == target_session,
+            "conversation session changed"
+        );
+        if let Err(reason) =
+            config.resume_eligibility(room, adapter, Some(&saved), config.role.as_deref())?
+        {
+            bail!("cannot resume conversation session: {reason:?}");
+        }
+        crate::jobs::check_cancelled()?;
         instance
             .adapter()
             .adapter(config.clone())
-            .call(room, task)
+            .call(room, message)
             .map(|turn| {
                 let mut result = turn.result(adapter, &config);
                 result["id"] = job.into();
                 result
             })
-    })
+    }
 }
 
 pub(crate) fn resolve_merge_conflict(
