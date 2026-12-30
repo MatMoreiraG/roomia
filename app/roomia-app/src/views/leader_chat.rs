@@ -11,17 +11,17 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement, ScrollHandle, StatefulInteractiveElement,
-    Styled, Task, Window, div, prelude::FluentBuilder, px,
+    AnyElement, Context, InteractiveElement, IntoElement, LineCap, LineJoin, ParentElement,
+    PathBuilder, PathStyle, ScrollHandle, StatefulInteractiveElement, StrokeOptions, Styled, Task,
+    Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use roomia_core::{chat::transcript::Unsupported, settings::LeaderViewMode};
 
 use super::{
     RoomiaApp, Tab, hsla,
     widgets::{
-        Icon,
         chat::{ChatCtx, ChatEvent, Emit, chat_body, hide_content_toggle, report_scroll},
-        icon,
+        wrapped_tip,
     },
 };
 use crate::state::{
@@ -29,6 +29,7 @@ use crate::state::{
     chat::ChatState,
     leader_chat::{CHAT_PROGRAM, LEADER_JOB, TailRead, TranscriptTail, view_mode},
 };
+use crate::theme::Color;
 
 /// Base beat of the transcript read, before the hardware throttling of `poll_every`.
 const POLL_MS: u64 = 500;
@@ -402,36 +403,110 @@ impl RoomiaApp {
         }
     }
 
-    /// The pane header's switch between the terminal and the chat view.
+    /// The pane header's segmented switch between the chat and the terminal view, with the
+    /// divider that sets it apart from Planning. Sizes are those of `.seg` in the mockup.
     pub(super) fn leader_view_button(
         &self,
         room: &Path,
         program: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = &self.theme;
+        let c = &self.theme.colors;
         let supported = program == CHAT_PROGRAM;
-        let (label, glyph) = if !supported {
-            (words::claude_only(), Icon::Chat)
-        } else if self.shows_leader_chat(room) {
-            (words::show_terminal(), Icon::Code)
+        // Neither is selected while Planning is on screen.
+        let shown = (!self.shows_planning(room)).then(|| {
+            if supported && self.shows_leader_chat(room) {
+                LeaderViewMode::Chat
+            } else {
+                LeaderViewMode::Terminal
+            }
+        });
+        let chat_tip = if supported {
+            words::show_chat()
         } else {
-            (words::show_chat(), Icon::Chat)
+            words::claude_only()
         };
-        let button = self.pane_header_button(
-            "leader-view",
-            label,
-            icon(glyph, theme.sizes.icon_small, theme.colors.faint),
+        let chat = self.leader_view_segment(
+            room,
+            LeaderViewMode::Chat,
+            chat_tip,
+            shown == Some(LeaderViewMode::Chat),
             supported,
+            cx,
         );
-        if !supported {
-            return button.into_any_element();
-        }
+        let terminal = self.leader_view_segment(
+            room,
+            LeaderViewMode::Terminal,
+            words::show_terminal(),
+            shown == Some(LeaderViewMode::Terminal),
+            true,
+            cx,
+        );
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .p(px(3.))
+                    .rounded(px(SEG_RADIUS))
+                    .bg(hsla(c.sidebar))
+                    .child(chat)
+                    .child(terminal),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(hsla(c.line)))
+            .into_any_element()
+    }
+
+    fn leader_view_segment(
+        &self,
+        room: &Path,
+        mode: LeaderViewMode,
+        tip: &'static str,
+        selected: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        // `--ink` and `--quiet` of the mockup.
+        let ink = mix(c.text, c.accent_3, 0.73);
+        let quiet = c.text.alpha(0.06);
+        let hover = c.hover;
+        let id = match mode {
+            LeaderViewMode::Chat => "leader-view-chat",
+            LeaderViewMode::Terminal => "leader-view-terminal",
+        };
         let room = room.to_owned();
-        button
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_leader_view(&room, window, cx);
-            }))
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(SEG_RADIUS * 0.72))
+            .text_color(hsla(if selected { ink } else { c.muted }))
+            .when(selected, |el| el.bg(hsla(hover)))
+            .when(!enabled, |el| el.opacity(0.65))
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .when(!selected, |el| {
+                        el.hover(move |style| style.text_color(hsla(ink)).bg(hsla(quiet)))
+                    })
+                    .active(move |style| style.bg(hsla(hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_leader_view(&room, mode, window, cx);
+                    }))
+            })
+            .tooltip(wrapped_tip(
+                tip.into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                theme.sizes.chair_tooltip_width,
+            ))
+            .child(view_glyph(mode))
             .into_any_element()
     }
 
@@ -446,12 +521,13 @@ impl RoomiaApp {
         cx.notify();
     }
 
-    fn toggle_leader_view(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let next = if self.shows_leader_chat(room) {
-            LeaderViewMode::Terminal
-        } else {
-            LeaderViewMode::Chat
-        };
+    fn set_leader_view(
+        &mut self,
+        room: &Path,
+        next: LeaderViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.leave_planning(room);
         self.leader_chats.chosen.insert(room.to_owned(), next);
         // Asking for the chat again reads the transcript anew.
@@ -463,6 +539,78 @@ impl RoomiaApp {
         }
         cx.notify();
     }
+}
+
+/// `--r` of the mockup: the corner of the segmented switch.
+const SEG_RADIUS: f32 = 9.0;
+/// Side of the switch's icons.
+const SEG_ICON: f32 = 15.0;
+
+/// `color-mix(in srgb, a share, b)` for opaque colours.
+fn mix(a: Color, b: Color, share: f32) -> Color {
+    let channel =
+        |a: u8, b: u8| (f32::from(a) * share + f32::from(b) * (1.0 - share)).round() as u8;
+    Color {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: 1.0,
+    }
+}
+
+/// The mockup's `chat` and `terminal` icons (`design.js`, 24 unit box, stroke 1.7), drawn in the
+/// text colour of the button so they follow its hover.
+fn view_glyph(mode: LeaderViewMode) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let unit = SEG_ICON / 24.0;
+            let o = |x: f32, y: f32| bounds.origin + point(px(x * unit), px(y * unit));
+            let width = 1.7 * unit;
+            let mut p =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.,
+                }));
+            match mode {
+                LeaderViewMode::Chat => {
+                    p.move_to(o(6., 4.));
+                    p.line_to(o(18., 4.));
+                    p.curve_to(o(21., 7.), o(21., 4.));
+                    p.line_to(o(21., 16.));
+                    p.curve_to(o(18., 18.), o(21., 18.));
+                    p.line_to(o(9., 18.));
+                    p.line_to(o(4., 21.));
+                    p.line_to(o(4., 7.));
+                    p.curve_to(o(6., 4.), o(4., 4.));
+                    p.move_to(o(8., 9.));
+                    p.line_to(o(17., 9.));
+                    p.move_to(o(8., 13.));
+                    p.line_to(o(13., 13.));
+                }
+                LeaderViewMode::Terminal => {
+                    p.move_to(o(3., 4.));
+                    p.line_to(o(21., 4.));
+                    p.line_to(o(21., 20.));
+                    p.line_to(o(3., 20.));
+                    p.line_to(o(3., 4.));
+                    p.move_to(o(7., 9.));
+                    p.line_to(o(10., 12.));
+                    p.line_to(o(7., 15.));
+                    p.move_to(o(13., 15.));
+                    p.line_to(o(17., 15.));
+                }
+            }
+            if let Ok(path) = p.build() {
+                let color = window.text_style().color;
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(SEG_ICON))
+    .flex_none()
 }
 
 mod words {

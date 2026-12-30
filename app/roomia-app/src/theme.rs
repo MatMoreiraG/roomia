@@ -61,6 +61,37 @@ impl Color {
         }
     }
 
+    /// CSS `color-mix(in srgb, self ratio, other)`: sRGB channels, premultiplied by alpha.
+    pub fn mix(self, other: Color, ratio: f32) -> Self {
+        let ratio = ratio.clamp(0.0, 1.0);
+        let (mine, theirs) = (self.a * ratio, other.a * (1.0 - ratio));
+        let a = mine + theirs;
+        let channel = |x: u8, y: u8| {
+            if a > 0.0 {
+                ((f32::from(x) * mine + f32::from(y) * theirs) / a).round() as u8
+            } else {
+                0
+            }
+        };
+        Self {
+            r: channel(self.r, other.r),
+            g: channel(self.g, other.g),
+            b: channel(self.b, other.b),
+            a,
+        }
+    }
+
+    /// CSS `filter: brightness(factor)`.
+    pub fn brightness(self, factor: f32) -> Self {
+        let channel = |x: u8| (f32::from(x) * factor).round().clamp(0.0, 255.0) as u8;
+        Self {
+            r: channel(self.r),
+            g: channel(self.g),
+            b: channel(self.b),
+            a: self.a,
+        }
+    }
+
     /// Accepts `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)` and `rgba(r, g, b, a)`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
@@ -267,8 +298,30 @@ pub struct Colors {
     pub text: Color,
     pub muted: Color,
     pub faint: Color,
+    /// `line`, `line_soft`, `strong`, `quiet`, `wash`, `ink`, `highlight`, `scrim` and
+    /// `button_text` follow the colours they are mixed from unless the file sets them (see
+    /// [`Colors::derive`]).
     pub line: Color,
     pub line_soft: Color,
+    /// Borders of floating surfaces.
+    pub strong: Color,
+    /// Background of a hovered control.
+    pub quiet: Color,
+    /// Background of a selection.
+    pub wash: Color,
+    /// Titles and the text of a hovered control.
+    pub ink: Color,
+    pub highlight: Color,
+    /// The colour of the shade under floating surfaces.
+    pub scrim: Color,
+    /// Text on an `accent` fill.
+    pub button_text: Color,
+    pub blue: Color,
+    pub cyan: Color,
+    pub purple: Color,
+    pub coral: Color,
+    pub teal: Color,
+    pub pink: Color,
     pub accent: Color,
     pub accent_2: Color,
     pub accent_3: Color,
@@ -320,6 +373,41 @@ pub const FOLDER_COLORS: [(&str, u32); 16] = [
 ];
 
 impl Colors {
+    /// Mixes every derived colour that `set`, the file's `[colors]` table, leaves out. The shade
+    /// uses the shadow's hue only: its strength is its own.
+    fn derive(&mut self, set: Option<&toml::Table>) {
+        let none = Color::rgba(0x000000, 0.0);
+        let text = self.text;
+        let derived = [
+            ("line", text.mix(none, 0.12), &mut self.line),
+            ("line_soft", text.mix(none, 0.06), &mut self.line_soft),
+            ("strong", text.mix(none, 0.21), &mut self.strong),
+            ("quiet", text.mix(none, 0.06), &mut self.quiet),
+            ("wash", self.accent_2.mix(none, 0.13), &mut self.wash),
+            ("ink", text.mix(self.accent_3, 0.73), &mut self.ink),
+            (
+                "highlight",
+                self.accent_2.mix(text, 0.65),
+                &mut self.highlight,
+            ),
+            (
+                "scrim",
+                self.shadow.alpha(1.0).mix(none, 0.34),
+                &mut self.scrim,
+            ),
+            (
+                "button_text",
+                icon_contrast::button_text(self.accent, self.accent_3),
+                &mut self.button_text,
+            ),
+        ];
+        for (key, value, slot) in derived {
+            if !set.is_some_and(|table| table.contains_key(key)) {
+                *slot = value;
+            }
+        }
+    }
+
     /// The colour of a vault folder: the theme's own, else one derived from a stable hash of the
     /// name (the same name always gives the same colour).
     pub fn folder_color(&self, folder: &str) -> Color {
@@ -468,6 +556,17 @@ mod icon_contrast {
         contrast(Color::rgb(0x000000), background) > contrast(Color::rgb(0xffffff), background)
     }
 
+    /// `accent_3` when it reads on `accent` (4.5:1), else black or white.
+    pub(super) fn button_text(accent: Color, accent_3: Color) -> Color {
+        if contrast(accent_3, accent) >= 4.5 {
+            accent_3
+        } else if luminance(accent) > 0.18 {
+            Color::rgb(0x000000)
+        } else {
+            Color::rgb(0xffffff)
+        }
+    }
+
     pub(super) fn contrast(foreground: Color, background: Color) -> f32 {
         let front = luminance(Color::rgb(foreground.over(background)));
         let back = luminance(background);
@@ -551,6 +650,18 @@ pub struct Sizes {
     pub text_small: f32,
     pub text_label: f32,
     pub text_title: f32,
+    /// Weight of normal text, and its line height as a multiple of the text size.
+    pub text_weight: f32,
+    pub line_height: f32,
+    pub h1: f32,
+    pub h2: f32,
+    pub h3: f32,
+    pub time: f32,
+    /// Padding of a text button.
+    pub button_pad_x: f32,
+    pub button_pad_y: f32,
+    /// Side padding of a page's content.
+    pub page_pad: f32,
     pub sidebar_width: f32,
     pub bar_height: f32,
     /// Height of the window's top bar: the sidebar header and the tab bar beside it.
@@ -666,6 +777,10 @@ pub struct Radii {
     pub pill: f32,
     pub chair: f32,
     pub logo: f32,
+    pub input: f32,
+    pub composer: f32,
+    /// Dialogs and floating menus.
+    pub dialog: f32,
 }
 
 /// Alphas of the tinted card look: a three-stop wash, a tinted hairline and a soft glow.
@@ -682,6 +797,9 @@ pub struct CardStyle {
     pub glow_blur: f32,
     pub shadow_blur: f32,
     pub shadow_offset: f32,
+    /// The shade under dialogs and menus: CSS `box-shadow` offset and blur radius.
+    pub shade_offset: f32,
+    pub shade_blur: f32,
     pub pane_wash: [f32; 3],
     pub pane_wash_middle: f32,
     pub pane_border: f32,
@@ -706,6 +824,9 @@ pub struct Opacity {
     pub pill_soft: f32,
     /// Glow around status and tint dots.
     pub dot_glow: f32,
+    /// Disabled buttons, and disabled menu rows.
+    pub disabled: f32,
+    pub disabled_menu: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -732,6 +853,8 @@ pub struct Motion {
     pub chair_marquee_pixels_per_sec: f32,
     /// One pulse of the Merge queue entry under test.
     pub merge_pulse_ms: u64,
+    /// The fade of a control's hover background.
+    pub beat_ms: u64,
 }
 
 /// The Memory tab's graph.
@@ -1094,7 +1217,9 @@ impl Default for Theme {
 
 impl Default for Colors {
     fn default() -> Self {
-        Self {
+        // Replaced by `derive` below.
+        let unset = Color::rgb(0x000000);
+        let mut colors = Self {
             base: Color::rgb(0x24283b),
             sidebar: Color::rgb(0x1f2335),
             bar: Color::rgb(0x1f2335),
@@ -1103,8 +1228,21 @@ impl Default for Colors {
             text: Color::rgb(0xc0caf5),
             muted: Color::rgb(0xa9b1d6),
             faint: Color::rgb(0x7982a9),
-            line: Color::rgba(0xc0caf5, 0.10),
-            line_soft: Color::rgba(0xc0caf5, 0.06),
+            line: unset,
+            line_soft: unset,
+            strong: unset,
+            quiet: unset,
+            wash: unset,
+            ink: unset,
+            highlight: unset,
+            scrim: unset,
+            button_text: unset,
+            blue: Color::rgb(0x7aa2f7),
+            cyan: Color::rgb(0x7dcfff),
+            purple: Color::rgb(0xbb9af7),
+            coral: Color::rgb(0xff9e64),
+            teal: Color::rgb(0x73daca),
+            pink: Color::rgb(0xde8cdb),
             accent: Color::rgb(0x3446f0),
             accent_2: Color::rgb(0x7d89f7),
             accent_3: Color::rgb(0xc3caff),
@@ -1127,7 +1265,9 @@ impl Default for Colors {
                 .iter()
                 .map(|&(name, hex)| (name.to_owned(), Color::rgb(hex)))
                 .collect(),
-        }
+        };
+        colors.derive(None);
+        colors
     }
 }
 
@@ -1155,12 +1295,22 @@ impl Default for Fonts {
 
 impl Default for Sizes {
     fn default() -> Self {
-        let text_small = 13.5;
+        // The quota card keeps its own size until its redesign.
+        let quota_text = 13.5;
         Self {
-            text: 13.0,
-            text_small,
-            text_label: 15.0,
+            text: 14.0,
+            text_small: 12.0,
+            text_label: 14.0,
             text_title: 15.0,
+            text_weight: 450.0,
+            line_height: 1.42,
+            h1: 24.0,
+            h2: 17.0,
+            h3: 15.0,
+            time: 11.0,
+            button_pad_x: 9.0,
+            button_pad_y: 6.0,
+            page_pad: 21.0,
             sidebar_width: 244.0,
             bar_height: 40.0,
             top_bar_height: 48.0,
@@ -1184,7 +1334,7 @@ impl Default for Sizes {
             tint_dot: 7.0,
             canvas_dot: 1.2,
             canvas_step: 18.0,
-            gap: 12.0,
+            gap: 14.0,
             pad: 12.0,
             pad_small: 8.0,
             tiny: 2.0,
@@ -1222,8 +1372,8 @@ impl Default for Sizes {
             quota_max_height_fraction: 0.55,
             memory_card_height: 193.0,
             quota_account_width: 64.0,
-            quota_text: text_small,
-            quota_line_height: text_small + 4.0,
+            quota_text,
+            quota_line_height: quota_text + 4.0,
             quota_account_gap: 16.0,
             quota_name_gap: 6.0,
             quota_window_indent: 8.0,
@@ -1288,14 +1438,18 @@ impl Sizes {
 impl Default for Radii {
     fn default() -> Self {
         Self {
-            card: 11.0,
-            pane: 11.0,
+            // The mockup's `--r` is 9: buttons are 0.72 of it, inputs 0.78.
+            card: 9.0,
+            pane: 9.0,
             region: 14.0,
             row: 7.0,
-            button: 6.0,
+            button: 6.48,
             pill: 9.0,
-            chair: 8.0,
+            chair: 9.0,
             logo: 5.0,
+            input: 7.02,
+            composer: 13.0,
+            dialog: 12.0,
         }
     }
 }
@@ -1312,6 +1466,8 @@ impl Default for CardStyle {
             glow_blur: 22.0,
             shadow_blur: 24.0,
             shadow_offset: 8.0,
+            shade_offset: 12.0,
+            shade_blur: 36.0,
             pane_wash: [0.13, 0.06, 0.03],
             pane_wash_middle: 0.45,
             pane_border: 0.30,
@@ -1333,6 +1489,8 @@ impl Default for Opacity {
             pill: 0.24,
             pill_soft: 0.13,
             dot_glow: 0.55,
+            disabled: 0.65,
+            disabled_menu: 0.5,
         }
     }
 }
@@ -1356,6 +1514,7 @@ impl Default for Motion {
             chair_marquee_pause_ms: 700,
             chair_marquee_pixels_per_sec: 38.0,
             merge_pulse_ms: 1600,
+            beat_ms: 180,
         }
     }
 }
@@ -1382,6 +1541,9 @@ impl Theme {
             .map_err(|message| Box::new(Problem::from_check(text, message)))?;
         let file: toml::Table =
             toml::from_str(text).map_err(|error| Box::new(Problem::from_toml(text, &error)))?;
+        theme
+            .colors
+            .derive(file.get("colors").and_then(toml::Value::as_table));
         theme.terminal.follow(
             &theme.colors,
             file.get("terminal").and_then(toml::Value::as_table),
@@ -1504,6 +1666,12 @@ impl Theme {
             ("text_small", s.text_small),
             ("text_label", s.text_label),
             ("text_title", s.text_title),
+            ("text_weight", s.text_weight),
+            ("line_height", s.line_height),
+            ("h1", s.h1),
+            ("h2", s.h2),
+            ("h3", s.h3),
+            ("time", s.time),
             ("row_height", s.row_height),
             ("project_row_height", s.project_row_height),
             ("project_list_width", s.project_list_width),
@@ -2154,6 +2322,17 @@ mod tests {
         assert_eq!(theme.tint("codex"), Theme::default().tint("codex"));
         assert_eq!(theme.tint("unknown-program"), theme.colors.neutral);
         assert_eq!(theme.sizes, Sizes::default());
+    }
+
+    #[test]
+    fn derived_colours_follow_the_palette_unless_the_file_sets_them() {
+        let colors = Colors::default();
+        assert_eq!(colors.line, Color::rgba(0xc0caf5, 0.12));
+        assert_eq!(colors.button_text, Color::rgb(0xffffff));
+        let theme =
+            Theme::parse("[colors]\ntext = \"#102030\"\nquiet = \"#010203\"\n").unwrap();
+        assert_eq!(theme.colors.line, Color::rgba(0x102030, 0.12));
+        assert_eq!(theme.colors.quiet, Color::rgb(0x010203));
     }
 
     #[test]

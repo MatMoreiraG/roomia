@@ -9,6 +9,26 @@ static MOTION: AtomicBool = AtomicBool::new(true);
 static PULSE: AtomicBool = AtomicBool::new(true);
 static SHADOWS: AtomicU8 = AtomicU8::new(2);
 
+/// CSS `cubic-bezier(x1, y1, x2, y2)` at the time fraction `t`.
+pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    let at = |a: f32, b: f32, u: f32| {
+        let v = 1.0 - u;
+        3.0 * v * v * u * a + 3.0 * v * u * u * b + u * u * u
+    };
+    let t = t.clamp(0.0, 1.0);
+    // `x` grows with the curve's parameter, so bisection finds the one at `t`.
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0;
+        if at(x1, x2, mid) < t {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    at(y1, y2, (low + high) / 2.0)
+}
+
 /// Animations (marquee, sidebar slide, room fade) may run.
 pub fn motion_allowed(knobs: &Knobs, reduce_motion: bool) -> bool {
     knobs.animations && !reduce_motion

@@ -29,7 +29,7 @@ use roomia_core::{
 use super::{
     super::{
         Details, RoomiaApp, hsla,
-        widgets::{Icon, button, icon, menu_card, note, wrapped_tip},
+        widgets::{Icon, button, disabled, icon, menu_card, note, pressable, wrapped_tip},
     },
     instructions::InstructionsEditor,
     proposal::words::start_waits,
@@ -48,7 +48,6 @@ use crate::{
 
 const SETUP_MAX_WIDTH: f32 = 760.0;
 const QUIET_ALPHA: f32 = 0.06;
-const DISABLED_ALPHA: f32 = 0.04;
 const ACCOUNT_COL_MIN: f32 = 112.0;
 const MODEL_COL_MIN: f32 = 168.0;
 const EFFORT_COL_MIN: f32 = 88.0;
@@ -521,10 +520,10 @@ impl RoomiaApp {
             .border_color(hsla(if can_add { c.line } else { c.line_soft }))
             .text_size(px(s.text_small))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(hsla(if can_add { c.text } else { c.faint }))
+            .text_color(hsla(if can_add { c.text } else { c.muted }))
+            .when(!can_add, |el| disabled(el, theme, false))
             .when(can_add, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
+                pressable(el, theme, theme.radii.button)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.setup_add_guest(&room_add, &slot_add, cx);
@@ -541,7 +540,7 @@ impl RoomiaApp {
             .child(icon(
                 Icon::Plus,
                 s.icon_small,
-                if can_add { c.text } else { c.faint },
+                if can_add { c.text } else { c.muted },
             ))
             .child(words::add_guest());
 
@@ -652,8 +651,7 @@ impl RoomiaApp {
             .items_center()
             .justify_center()
             .rounded(px(theme.radii.button))
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(c.hover)))
+            .map(|el| pressable(el, theme, theme.radii.button))
             .tooltip(wrapped_tip(
                 words::remove_guest().into(),
                 theme.clone(),
@@ -1127,26 +1125,13 @@ impl RoomiaApp {
             }))
             .into_any_element()
         } else {
-            let disabled = div()
-                .id(SharedString::from(format!(
-                    "planning-setup-start-disabled-{}",
-                    room.display()
-                )))
-                .flex_none()
-                .flex()
-                .items_center()
-                .h(px(s.button + s.small))
-                .px(px(s.pad))
-                .rounded(px(theme.radii.button))
-                .border_1()
-                .border_color(hsla(c.line_soft))
-                .bg(hsla(c.text.alpha(DISABLED_ALPHA)))
-                .text_size(px(s.text_label))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(hsla(c.faint))
-                .child(start_label);
+            let id = SharedString::from(format!(
+                "planning-setup-start-disabled-{}",
+                room.display()
+            ));
+            let start = disabled(button(theme, id, start_label, true), theme, true);
             match blocker {
-                Some(reason) => disabled
+                Some(reason) => start
                     .tooltip(wrapped_tip(
                         reason.to_owned().into(),
                         theme.clone(),
@@ -1154,7 +1139,7 @@ impl RoomiaApp {
                         s.chair_tooltip_width,
                     ))
                     .into_any_element(),
-                None => disabled.into_any_element(),
+                None => start.into_any_element(),
             }
         };
 
@@ -1608,7 +1593,8 @@ fn disabled_menu_row(
         .px(px(s.pad_small))
         .py(px(s.tiny))
         .text_size(px(s.text_label))
-        .text_color(hsla(c.faint))
+        .text_color(hsla(c.muted))
+        .opacity(theme.opacity.disabled_menu)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(label.to_owned())
         .child(

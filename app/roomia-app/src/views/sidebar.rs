@@ -14,7 +14,10 @@ use super::{
     RoomiaApp,
     center::RoomPaneDrag,
     new_room_dialog::Dialog,
-    widgets::{Icon, button, card, card_head, hsla, icon, menu_surface, tip},
+    widgets::{
+        Icon, button, card, card_head, disabled, focus_ring, hsla, icon, menu_surface, pressable,
+        tip,
+    },
 };
 use crate::{
     state::{
@@ -278,7 +281,7 @@ impl RoomiaApp {
             .justify_center()
             .cursor_pointer()
             .when(active, |el| el.bg(hsla(c.raised)))
-            .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+            .when(!active, |el| pressable(el, theme, theme.radii.button))
             .tooltip(tip(label.into(), theme.clone(), self.fonts.ui.clone()))
             .child(icon(
                 glyph,
@@ -314,10 +317,9 @@ impl RoomiaApp {
                 .px(px(s.pad))
                 .whitespace_nowrap()
                 .text_size(px(s.text_label))
-                .when(picking, |el| el.cursor_default())
+                .when(picking, |el| disabled(el, theme, false))
                 .when(!picking, |el| {
-                    el.cursor_pointer()
-                        .hover(|style| style.bg(hsla(c.hover)))
+                    pressable(el, theme, 0.0)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.close_dropdown(cx);
                             this.pick_room_folder(pick, window, cx);
@@ -440,7 +442,8 @@ impl RoomiaApp {
                 .gap(px(s.tiny))
                 .rounded(px(theme.radii.button))
                 .border_1()
-                .border_color(hsla(if focused { c.accent } else { c.line }))
+                .border_color(hsla(c.line))
+                .when(focused, |el| el.shadow(vec![focus_ring(&theme)]))
                 .cursor_text()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -477,9 +480,9 @@ impl RoomiaApp {
         let missing_action = |label| {
             div()
                 .id("toggle-missing")
-                .cursor_pointer()
+                .rounded(px(theme.radii.button))
                 .text_color(hsla(c.accent_2))
-                .hover(|style| style.text_color(hsla(c.text)))
+                .map(|el| pressable(el, &theme, theme.radii.button))
                 .child(label)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.shell.toggle_missing();
@@ -602,9 +605,8 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
             .text_color(hsla(c.faint))
-            .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+            .map(|el| pressable(el, &theme, theme.radii.button))
             .child("›")
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // The arrow switches the mode; it must not also open the Memory tab.
@@ -837,7 +839,7 @@ impl RoomiaApp {
                     .cursor_pointer()
                     .text_color(hsla(text))
                     .when(!row.exists, |el| el.opacity(theme.opacity.missing))
-                    .when(!is_selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .when(!is_selected, |el| pressable(el, &theme, theme.radii.row))
                     .tooltip(tip(title, theme.clone(), self.fonts.mono.clone()))
                     .child(
                         div()

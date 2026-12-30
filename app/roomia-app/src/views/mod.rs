@@ -84,7 +84,7 @@ use roomia_core::{
     settings::{Settings, SettingsFile, TomlFile},
 };
 use terminal::{Closing, LeaderPane};
-use widgets::{Fonts, Icon, apply_appearance, hsla, icon};
+use widgets::{Fonts, Icon, apply_appearance, hsla, icon, pressable};
 
 // The read beats come from `poll.*` in settings.json (`roomia_core::settings`). Each loop reads
 // its interval again after every pass, so a change applies without a restart. The registry read
@@ -2165,9 +2165,7 @@ impl RoomiaApp {
                     .cursor_pointer()
                     .text_color(hsla(if active { c.text } else { c.faint }))
                     .when(active, |el| el.bg(hsla(c.raised)))
-                    .when(!active, |el| {
-                        el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                    })
+                    .when(!active, |el| pressable(el, &theme, theme.radii.row))
                     .child(icon(
                         tab.icon(),
                         s.icon_small,
@@ -2215,8 +2213,7 @@ impl RoomiaApp {
             .flex_none()
             .items_center()
             .justify_center()
-            .cursor_pointer()
-            .hover(|style| style.bg(hsla(theme.colors.hover)))
+            .map(|el| pressable(el, theme, theme.radii.button))
             .child(icon(glyph, theme.sizes.icon, theme.colors.faint))
     }
 }
@@ -2316,6 +2313,8 @@ impl Render for RoomiaApp {
             .flex()
             .bg(hsla(theme.backdrop(theme.colors.base)))
             .font(self.fonts.ui.clone())
+            .font_weight(gpui::FontWeight(theme.sizes.text_weight))
+            .line_height(gpui::relative(theme.sizes.line_height))
             .text_size(px(theme.sizes.text))
             .text_color(hsla(theme.colors.text))
             .map(|el| {
