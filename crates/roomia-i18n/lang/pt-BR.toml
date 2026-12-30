@@ -107,6 +107,9 @@
 "sidebar.room_vault" = "Cofre da sala"
 
 # Quota card
+"quota.available_of" = "{available} de {total} disponíveis"
+"quota.five_hours" = "5h"
+"quota.week" = "Semana"
 "quota.refresh_tooltip" = "Lê a cota novamente agora. Cada conta Claude custa uma pequena chamada paga; o Codex é gratuito."
 "quota.empty" = "Ainda não há cota."
 "quota.refreshing" = "Atualizando…"
