@@ -29,6 +29,7 @@ impl ProjectView {
         self.changes.sync(root, sub == ProjectSub::Changes, cx);
         self.issues
             .sync(root, &self.repo, sub == ProjectSub::Issues, cx);
+        self.prs.sync(root, &self.repo, sub == ProjectSub::Prs, cx);
         self.ci.sync(&self.repo, sub == ProjectSub::Ci, cx);
         self.commits.sync(root, sub == ProjectSub::Commits, cx);
         match sub {
@@ -70,16 +71,6 @@ impl ProjectView {
                     .child(sub_label(sub))
                     .on_click(cx.listener(move |view, _, window, cx| view.set_sub(sub, window, cx)))
             }))
-    }
-
-    /// The message shown by a sub-tab that has no content yet.
-    pub(super) fn sub_empty(&self, text: &'static str) -> Div {
-        div()
-            .flex_none()
-            .px(px(self.theme.sizes.pad))
-            .py(px(self.theme.sizes.pad_small))
-            .text_color(hsla(self.theme.colors.faint))
-            .child(text)
     }
 
     /// The bar over all sub-tabs.

@@ -47,8 +47,6 @@ mod file_view;
 mod header;
 mod keys;
 mod listing;
-// Not mounted yet: the PRs sub-tab has no pull request list to open it from.
-#[allow(dead_code)]
 mod pull_threads;
 mod pulls;
 mod remotes;
@@ -344,6 +342,8 @@ impl ProjectView {
             shown && self.sub == ProjectSub::Issues,
             cx,
         );
+        self.prs
+            .sync(root, &self.repo, shown && self.sub == ProjectSub::Prs, cx);
         self.ci
             .sync(&self.repo, shown && self.sub == ProjectSub::Ci, cx);
         self.commits
@@ -572,7 +572,7 @@ impl Render for ProjectView {
                     .render(&theme, &self.source, cx)
                     .into_any_element(),
             ),
-            ProjectSub::Prs => Some(self.prs.render(self).into_any_element()),
+            ProjectSub::Prs => Some(self.prs.render(self, cx).into_any_element()),
             ProjectSub::Ci => Some(self.ci.render(self, window, cx).into_any_element()),
             ProjectSub::Commits => Some(
                 self.commits
