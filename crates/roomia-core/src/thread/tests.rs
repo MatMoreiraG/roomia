@@ -19,6 +19,7 @@ fn new(operation: &str, text: &str) -> NewTurn {
         author: Author::Person,
         text: text.to_owned(),
         state: DeliveryState::Queued,
+        strict: false,
         job: None,
     }
 }

@@ -94,7 +94,7 @@ pub(super) fn overrun_line(overrun: &Value) -> String {
 impl Jobs {
     pub fn run(&self, id: &str, execute: impl FnOnce(&str, Value) -> Result<Value>) -> Result<()> {
         install_cancel_handler()?;
-        let _runner = self.hold_runner_lock(id)?;
+        let runner = self.hold_runner_lock(id)?;
         let (task, plan) = {
             let _lock = self.lock()?;
             let mut job = self.read(id)?;
@@ -118,7 +118,11 @@ impl Jobs {
             self.await_chair(id)?;
             execute(&task, plan)
         });
-        self.finish(id, run.as_ref().map(Value::clone))
+        let finished = self.finish(id, run.as_ref().map(Value::clone));
+        // The runner of the next turn takes the same lock.
+        drop(runner);
+        self.continue_conversation(id);
+        finished
     }
 
     pub fn run_sync<T>(
@@ -190,7 +194,7 @@ impl Jobs {
         let capacity = RoomPolicy::load(room)?.chairs;
         let settings = Settings::load(room)?;
         #[cfg(target_os = "linux")]
-        let _runner;
+        let runner;
         let isolated = submission.access.is_some()
             && Room::open(room).is_ok_and(|room| {
                 starts_isolated(&room, agent, config, submission.access.as_ref())
@@ -206,7 +210,7 @@ impl Jobs {
             let (id, log) = self.reserve_id(job_seed())?;
             #[cfg(target_os = "linux")]
             {
-                _runner = self
+                runner = self
                     .create_runner_lock(&id)
                     .and_then(|()| self.hold_runner_lock(&id))
                     .map_err(|error| self.discard_start(&id, error))?;
@@ -235,6 +239,9 @@ impl Jobs {
         // A failed hand-back must not skip `finish`, or the job stays running with a live pid.
         let returned = holder.map(|holder| self.return_lent_chair(holder, &id));
         let finish = self.finish(&id, run.as_ref().map(job_result));
+        #[cfg(target_os = "linux")]
+        drop(runner);
+        self.continue_conversation(&id);
         let result = run?;
         finish?;
         returned.transpose()?;
@@ -341,6 +348,7 @@ impl Jobs {
             job.stop_queue_clock(now);
             job.mark_finished(now);
         }
+        let turn = running_turn(&job);
         job.plan = None;
         let stop = run.as_ref().err().and_then(|error| stop_lesson(error));
         let late_output = run
@@ -433,6 +441,7 @@ impl Jobs {
         job.stages.record_ended(now);
         self.note_overrun(&mut job);
         self.save(&job)?;
+        self.settle_turns(&job, turn);
         self.note_completion_facts(&job, stop);
         self.note_vault_completion(&mut job);
         recorded

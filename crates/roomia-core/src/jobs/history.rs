@@ -942,6 +942,7 @@ mod tests {
                     author: Author::Person,
                     text: id.into(),
                     state: DeliveryState::Queued,
+                    strict: false,
                     job: None,
                 },
                 Utc::now(),
