@@ -73,6 +73,10 @@ impl DockMotion {
             .and_then(WeakEntity::upgrade)
             .is_some();
         let same_room = self.room.as_deref() == room;
+        // Cards that leave the tree never report that the pointer left them.
+        if !mounted || !same_room || self.job.is_some() != job.is_some() {
+            self.hovers.clear();
+        }
         if !mounted || !same_room || !moving {
             self.lift = None;
             self.switch = None;
@@ -191,11 +195,13 @@ fn paint_divider(window: &mut Window, theme: &Theme, lift: Lift, area: Bounds<Pi
         size: size(px(w), px(h)),
     };
     let left = middle - width * stretch * 0.5;
-    window.paint_drop_shadows(
-        rect(left, y, width * stretch, 2.0),
-        gpui::Corners::default(),
-        &[BoxShadow::new(px(0.), px(0.), hsla(c.accent_2.fade(fade))).blur_radius(px(10.0))],
-    );
+    if motion::glow() {
+        window.paint_drop_shadows(
+            rect(left, y, width * stretch, 2.0),
+            gpui::Corners::default(),
+            &[BoxShadow::new(px(0.), px(0.), hsla(c.accent_2.fade(fade))).blur_radius(px(10.0))],
+        );
+    }
     let (purple, cyan) = (motion::purple(c), motion::cyan(c));
     let stops = [
         purple.fade(0.0),
@@ -684,13 +690,15 @@ impl RoomiaApp {
                     size: to.size,
                 };
                 let corners = gpui::Corners::all(px(radius));
-                window.paint_inset_shadows(
-                    bounds,
-                    corners,
-                    &[BoxShadow::new(px(0.), px(0.), hsla(wash))
-                        .blur_radius(px(15.0))
-                        .inset()],
-                );
+                if motion::glow() {
+                    window.paint_inset_shadows(
+                        bounds,
+                        corners,
+                        &[BoxShadow::new(px(0.), px(0.), hsla(wash))
+                            .blur_radius(px(15.0))
+                            .inset()],
+                    );
+                }
                 window.paint_quad(
                     gpui::outline(bounds, hsla(cyan), gpui::BorderStyle::Solid)
                         .corner_radii(px(radius)),

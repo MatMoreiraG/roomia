@@ -627,7 +627,7 @@ impl RoomiaApp {
                     },
                 ),
         );
-        let state = line().gap(px(6.0)).text_size(px(11.5));
+        let state = line().text_size(px(11.5));
         let state = match notice {
             Some(notice) => state
                 .text_color(hsla(if command_error.is_some() {
@@ -639,18 +639,25 @@ impl RoomiaApp {
             None => state
                 .child(
                     div()
-                        .size(px(6.0))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(hsla(status_color)),
-                )
-                .child(
-                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_color(hsla(status_color))
-                        .child(status),
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(hsla(status_color)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_color(hsla(status_color))
+                                .child(status),
+                        ),
                 )
                 .child(
                     div()
