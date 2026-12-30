@@ -268,13 +268,18 @@ fn resolve(input: &MapInput) -> Vec<Site> {
             .filter(|(_, notes)| *notes > 0)
             .map(|(weight, notes)| (bucket(*weight), bucket(*notes as f32)))
     };
+    let label_of = |name: &str| {
+        (input.cats.iter())
+            .find(|cat| cat.name == name)
+            .and_then(|cat| cat.label.clone())
+    };
     let mut sites: Vec<Site> = ANCHORS
         .iter()
         .map(|(name, at)| {
             let b = bucket_of(name);
             Site {
                 name: (*name).to_owned(),
-                label: None,
+                label: label_of(name),
                 anchor: scale(*at, D),
                 bucket: b.map(|(w, _)| w),
                 notes_bucket: b.map(|(_, n)| n),
@@ -296,9 +301,7 @@ fn resolve(input: &MapInput) -> Vec<Site> {
         let b = bucket_of(name);
         sites.push(Site {
             name: (*name).to_owned(),
-            label: (input.cats.iter())
-                .find(|cat| cat.name == *name)
-                .and_then(|cat| cat.label.clone()),
+            label: label_of(name),
             anchor: scale(at, D),
             bucket: b.map(|(w, _)| w),
             notes_bucket: b.map(|(_, n)| n),
@@ -308,7 +311,7 @@ fn resolve(input: &MapInput) -> Vec<Site> {
         let b = bucket_of(name);
         sites.push(Site {
             name: (*name).to_owned(),
-            label: None,
+            label: label_of(name),
             anchor: scale(free_slot(slot), D),
             bucket: b.map(|(w, _)| w),
             notes_bucket: b.map(|(_, n)| n),
