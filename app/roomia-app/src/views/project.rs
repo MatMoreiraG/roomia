@@ -293,6 +293,8 @@ impl ProjectView {
         };
         self.issues
             .sync(root, shown && self.sub == ProjectSub::Issues, cx);
+        self.commits
+            .sync(root, shown && self.sub == ProjectSub::Commits, cx);
         if !shown || self.sub != ProjectSub::Files {
             // Dropping the task stops its timer and prevents an in-flight read from publishing.
             self.watch = None;
@@ -474,7 +476,11 @@ impl Render for ProjectView {
             ),
             ProjectSub::Prs => Some(self.prs.render(self).into_any_element()),
             ProjectSub::Ci => Some(self.ci.render(self).into_any_element()),
-            ProjectSub::Commits => Some(self.commits.render(self).into_any_element()),
+            ProjectSub::Commits => Some(
+                self.commits
+                    .render_list(&theme, &self.source, cx)
+                    .into_any_element(),
+            ),
         };
         if let Some(body) = body {
             let header = self.header_bar().child(self.sub_switch(cx));

@@ -363,12 +363,12 @@ impl RoomiaApp {
             window.blur(cx);
             return;
         }
-        // The chat view draws no terminal, so keys must not reach the one behind it.
+        // The chat or planning view draws no terminal, so keys must not reach the one behind it.
         if self.shown_tab() == Tab::Leader
             && self
                 .shell
                 .selected()
-                .is_some_and(|room| self.shows_leader_chat(room))
+                .is_some_and(|room| self.shows_leader_chat(room) || self.shows_planning(room))
         {
             self.center.focus.focus(window, cx);
             return;
