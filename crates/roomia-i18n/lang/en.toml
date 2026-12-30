@@ -815,7 +815,6 @@
 "memory.missing_notes" = "Missing notes"
 "memory.model" = "Model:"
 "memory.model_cli_default" = "CLI default"
-"memory.model_default" = "Default"
 "memory.model_needs_writer" = "Model: CLI default. Pick a writer to choose one."
 "memory.never_checked" = "Never checked"
 "memory.new_note" = "New note"
