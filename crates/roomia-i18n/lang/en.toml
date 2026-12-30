@@ -120,6 +120,7 @@
 "center.wake_via_shell" = "the leader’s background mail wait"
 "center.wake_via_subagent" = "the leader’s background subagent"
 "center.yes" = "yes"
+"chair_reply.queued" = "Queued"
 "changes.badge_added" = "added"
 "changes.badge_conflicted" = "conflicted"
 "changes.badge_copied" = "copied"
