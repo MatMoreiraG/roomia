@@ -280,7 +280,7 @@ impl RoomiaApp {
     }
 
     /// Closes the queue list and shows the job in the Jobs tab's panel.
-    fn open_queued_job(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(in crate::views) fn open_queued_job(&mut self, id: &str, cx: &mut Context<Self>) {
         self.show_tab(super::Tab::Jobs, cx);
         if self.jobs.open() != Some(id) {
             self.toggle_job(id, cx);

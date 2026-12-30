@@ -1917,7 +1917,7 @@ impl RoomiaApp {
         let before = self.shown_tab();
         self.tab = tab;
         // Choosing a tab or a room ends an open chat (Back does it through `close_chat`).
-        self.chat = None;
+        self.drop_chat();
         self.dropdown.close();
         let shown = self.shown_tab();
         let work = shown.on_show();
@@ -2049,8 +2049,9 @@ impl RoomiaApp {
     /// Shows the workspace file `path` on `line` in the Project tab.
     fn open_code(&mut self, path: String, line: u32, cx: &mut Context<Self>) {
         self.show_tab(Tab::Project, cx);
+        let room = self.shell.selected().map(Path::to_owned);
         self.project
-            .update(cx, |project, cx| project.open_at(path, line, cx));
+            .update(cx, |project, cx| project.open_at(room, path, line, cx));
     }
 
     fn sync_project(&self, cx: &mut Context<Self>) {

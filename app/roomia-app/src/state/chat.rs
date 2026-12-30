@@ -257,8 +257,41 @@ impl ChatState {
             if !self.follow_tail {
                 self.new_messages = true;
             }
+            self.carry_expanded();
         }
         changed
+    }
+
+    /// A row opened on its own stays open once a later command or file folds it into a block.
+    fn carry_expanded(&mut self) {
+        if self.expanded.is_empty() {
+            return;
+        }
+        for row in self.rows() {
+            let ChatRow::Summary { items, .. } = row else {
+                continue;
+            };
+            let block = format!("activity:{}", row_id(&items[0]));
+            for id in items.iter().map(row_id) {
+                if self.expanded.remove(&id) {
+                    self.expanded.insert(entry_key(&id));
+                    self.expanded.insert(block.clone());
+                }
+            }
+        }
+    }
+
+    pub fn expanded(&self) -> &HashSet<String> {
+        &self.expanded
+    }
+
+    pub fn set_expanded(&mut self, expanded: HashSet<String>) {
+        self.expanded = expanded;
+    }
+
+    /// The key of the newest row.
+    pub fn last_row(&self) -> Option<String> {
+        self.items.last().map(row_id)
     }
 
     /// Whether no item was read.
@@ -559,6 +592,11 @@ fn revision_item(entry: &HistoryEntry, n: usize, reason: String, at: Option<u64>
         format!("revision-{}-{n}", entry.job_id),
         reason,
     )
+}
+
+/// The expansion key of an entry inside a fold, apart from the key of a lone row.
+pub fn entry_key(id: &str) -> String {
+    format!("entry:{id}")
 }
 
 /// The key of an item for expanding it.

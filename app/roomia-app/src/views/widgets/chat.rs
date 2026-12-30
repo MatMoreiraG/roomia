@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     state::{
-        chat::{AuthoredItem, ChatAuthor, ChatRow, ChatState, MASK},
+        chat::{AuthoredItem, ChatAuthor, ChatRow, ChatState, MASK, entry_key, row_id},
         chat_activity::{FoldedRow, fold_items},
         icon_style,
         leader_chat::LEADER_JOB,
@@ -108,6 +108,8 @@ pub enum ChatEvent {
     ToggleHideContent,
     /// The user scrolled the list; call [`report_scroll`].
     Scrolled,
+    /// A tag under a message: show the task or file it names.
+    Open(LinkTarget),
 }
 
 pub type Emit = Rc<dyn Fn(ChatEvent, &mut Window, &mut App)>;
@@ -383,10 +385,11 @@ fn message_row(ctx: &ChatCtx, author: ChatAuthor, body: impl IntoElement) -> Any
 }
 
 /// The tag under a message for a task or file it names.
-fn link_tag(ctx: &ChatCtx, target: LinkTarget) -> AnyElement {
+fn link_tag(ctx: &ChatCtx, id: String, target: LinkTarget) -> AnyElement {
     let theme = ctx.theme;
     let c = &theme.colors;
     let s = &theme.sizes;
+    let open = ctx.click(ChatEvent::Open(target.clone()));
     let (glyph, label) = match target {
         LinkTarget::Task { id } => (Icon::Jobs, id),
         LinkTarget::File { path, line, .. } => (
@@ -398,6 +401,10 @@ fn link_tag(ctx: &ChatCtx, target: LinkTarget) -> AnyElement {
         ),
     };
     div()
+        .id(SharedString::from(id))
+        .cursor_pointer()
+        .hover(|style| style.bg(hsla(c.hover)))
+        .on_click(open)
         .max_w_full()
         .flex()
         .items_center()
@@ -434,39 +441,38 @@ fn message(ctx: &ChatCtx, rich: &Rich, key: String, item: &ChatItem, text: &str)
             }
         }
     }
+    let tag_key = format!("{}-{}", item.job_id, row_id(item));
     let prose = Prose {
         key: key.into(),
         text: text.to_owned(),
         theme: rich.theme.clone(),
         fonts: ctx.fonts.clone(),
     };
-    let body = div()
-        .w(px(bubble_width(theme, ctx.usable_width)))
-        .max_w_full()
-        .flex()
-        .flex_col()
-        .gap(px(s.tiny))
-        .child(
-            div()
-                .w_full()
-                .when(author == ChatAuthor::You, |el| {
-                    el.px(px(s.pad))
-                        .py(px(s.pad_small))
-                        .rounded(px(theme.radii.button))
-                        .bg(hsla(theme.leader_bubble()))
-                })
-                .child(prose),
-        )
-        .when(!targets.is_empty(), |el| {
-            el.child(
+    let body =
+        div()
+            .w(px(bubble_width(theme, ctx.usable_width)))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .child(
                 div()
                     .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(s.tiny))
-                    .children(targets.into_iter().map(|target| link_tag(ctx, target))),
+                    .when(author == ChatAuthor::You, |el| {
+                        el.px(px(s.pad))
+                            .py(px(s.pad_small))
+                            .rounded(px(theme.radii.button))
+                            .bg(hsla(theme.leader_bubble()))
+                    })
+                    .child(prose),
             )
-        });
+            .when(!targets.is_empty(), |el| {
+                el.child(div().w_full().flex().flex_wrap().gap(px(s.tiny)).children(
+                    targets.into_iter().enumerate().map(|(n, target)| {
+                        link_tag(ctx, format!("chat-tag-{tag_key}-{n}"), target)
+                    }),
+                ))
+            });
     message_row(ctx, author, body)
 }
 
@@ -495,11 +501,6 @@ fn additions_row(ctx: &ChatCtx, parts: Option<&[PromptPartView]>) -> AnyElement 
         .text_color(hsla(c.muted))
         .children(lines.into_iter().map(SharedString::from));
     message_row(ctx, ChatAuthor::Roomia, body)
-}
-
-/// The expansion key of an entry inside a fold, apart from the key of a lone row.
-fn entry_key(id: &str) -> String {
-    format!("entry:{id}")
 }
 
 /// A run of commands and file changes, folded.
