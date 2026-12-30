@@ -107,6 +107,7 @@ impl ProjectView {
         ]
         .map(|class| hsla(class_color(class, theme)));
         let cursor = self.listing.cursor() as usize - 1;
+        let selection = self.listing.selection();
         range
             .filter_map(|ix| data.line(ix).map(|line| (ix, line)))
             .map(|(ix, line)| {
@@ -143,6 +144,8 @@ impl ProjectView {
                         .and_then(|attribution| attribution.origin.job_id())
                         == Some(job)
                 });
+                let selected =
+                    selection.is_some_and(|(first, last)| (first..=last).contains(&number));
                 div()
                     .id(("project-line", ix))
                     .flex()
@@ -154,6 +157,9 @@ impl ProjectView {
                     .when(here, |el| el.bg(hsla(c.raised)))
                     .when(pinned, |el| {
                         el.bg(hsla(c.accent.fade(if here { 0.22 } else { 0.12 })))
+                    })
+                    .when(selected, |el| {
+                        el.bg(hsla(c.accent.fade(if here { 0.3 } else { 0.22 })))
                     })
                     .when(blame_on, |el| {
                         el.child(self.blame_gutter(number, gutter_w, now))
@@ -169,10 +175,30 @@ impl ProjectView {
                             .child(SharedString::from(number.to_string())),
                     )
                     .child(StyledText::new(row.text).with_highlights(highlights))
-                    .on_click(cx.listener(move |view, _, window, cx| {
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            view.focus(window, cx);
+                            view.listing.set_tree_keys(false);
+                            view.remember_file_scroll();
+                            view.listing.press_line(number, event.modifiers.shift);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                        let held = event.pressed_button == Some(MouseButton::Left);
+                        if view.listing.drag_to(number, held) {
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                         view.focus(window, cx);
                         view.listing.set_tree_keys(false);
                         view.remember_file_scroll();
+                        // Shift only selects: the press already did it.
+                        if event.modifiers().shift {
+                            return cx.notify();
+                        }
                         view.listing.set_cursor(number);
                         if view.listing.blame_on() {
                             view.listing.show_card(number);
@@ -334,6 +360,30 @@ impl ProjectView {
                     .when(file.can_blame() && !self.listing.removed(), |el| {
                         el.child(self.blame_toggle(cx))
                     })
+                    .when(self.listing.selection().is_some(), |el| {
+                        el.child(
+                            button(
+                                theme,
+                                "project-copy-selection",
+                                words::copy_selection(),
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.focus(window, cx);
+                                    view.copy_selection(cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(!self.listing.removed(), |el| {
+                        let path = file.path().to_owned();
+                        el.child(
+                            button(theme, "project-copy-file", words::copy_file(), false).on_click(
+                                cx.listener(move |view, _, _, cx| view.copy_file(path.clone(), cx)),
+                            ),
+                        )
+                    })
                     .child(
                         button(theme, "project-open-editor", words::open_in_editor(), false)
                             .on_click(cx.listener(move |view, _, _, cx| {
@@ -436,6 +486,14 @@ impl ProjectView {
                     .text_size(px(cell.font_size))
                     .line_height(px(cell.height))
                     .text_color(hsla(c.text))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, _| view.listing.release_line()),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, _| view.listing.release_line()),
+                    )
                     .children(match self.listing.blame() {
                         BlameState::Loading(_) => Some(self.message(words::blaming())),
                         BlameState::Failed(reason) => {
