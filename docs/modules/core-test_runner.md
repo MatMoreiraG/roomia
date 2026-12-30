@@ -54,6 +54,35 @@ build a TOML proposal of detected commands, comment unapproved ones, and — whe
 store proposals via `languages::propose` and merge detected commands into `room.toml`
 under a directory lock.
 
+## Running through cargo-nextest
+
+`run_one` asks `nextest::steps` how a `cargo test` command runs. A single step with only the flags
+`cargo_test_step` knows (and a `--manifest-path` for the folder's own `Cargo.toml`) becomes
+`cargo nextest run` with the same selection, followed by `cargo test --doc` with the same flags in
+the same target folder, so only doctests are built after it. `TestCmd` and the outcome keep the
+configured command, so planning, `drop_covered`, learned costs and the culprit reading do not see
+the difference. The command runs as written, and a `roomia: ran this command as written` line at the
+end of its excerpt says why, when nextest is missing or older than 0.9.155, on Windows, when a flag
+is not known, or when a test target sets `harness = false`.
+
+- Settings: the profile is `roomia-gate`, which a workspace can fill in `.config/nextest.toml` (test
+  groups, for example). Retries, the default filter, ignored tests, fail-fast and the number of
+  threads come from the command line and win over that file.
+- Threads: `RUST_TEST_THREADS` in the command's environment, else `gate_test_threads`, else the cores
+  less two, lowered to one test per 256 MiB of free memory above 3 GiB, and to the gate's share of the
+  cores beside other gates.
+- Reading: results come from nextest's JUnit report and must agree with its `Summary` line and exit
+  code. Anything not recognised fails the command. `failures_block` writes failing tests as cargo
+  does, named `BINARY TEST` (`roomia-cli::mcp jobs::waits`). A test program stopped by a signal, and a
+  test stopped at a time limit of the workspace's profile, say so and are never pinned on a job.
+  SIGKILL counts as the machine running out of memory, as for `cargo test`.
+- Retry: `Selection` holds the failing tests by exact binary and name, and failing doctests by name. A
+  pass counts only when exactly those ran.
+- When both steps find no test, the command also runs as written, and the gate fails if that one
+  finds any.
+- Each test has its own process group, so after a time limit or a cancel `Capture::stop_leftovers`
+  kills what still carries the run's `NEXTEST_RUN_ID`.
+
 ## Types and functions that matter most
 
 - `plan`, `plan_with_closure`, `detect_with`, `run_with_progress` — the operations a

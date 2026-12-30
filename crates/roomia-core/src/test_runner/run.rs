@@ -9,7 +9,8 @@ use super::*;
 /// [`TestState::Unverified`].
 ///
 /// A plain `cargo test` command then runs with `--no-fail-fast`, so that every target runs, and
-/// its retry runs only the failed tests when the output names each of them.
+/// its retry runs only the failed tests when the output names each of them. With cargo-nextest
+/// installed it runs through nextest instead (see the `nextest` module).
 pub fn run(checkout: &Path, cmds: &[TestCmd], opts: &RunOpts) -> TestOutcome {
     run_cancellable(checkout, cmds, opts, None, || false)
 }
@@ -103,11 +104,12 @@ pub(crate) fn run_with_progress(
             let cores = std::thread::available_parallelism().ok()?;
             core_share(cores.get(), admission::held_gate_slots(gate))
         });
+        let test_threads = nextest::test_threads(opts, share);
         let opts = RunOpts {
             gate_test_threads: opts.gate_test_threads.or(share),
             ..opts.clone()
         };
-        let outcome = run_one(checkout, cmd, &opts, sandbox, &cancelled);
+        let outcome = run_one(checkout, cmd, &opts, test_threads, sandbox, &cancelled);
         finished(cmd);
         if matches!(outcome.state, TestState::Failed | TestState::TimedOut) && !cancelled() {
             stop_reason = Some(skip_reason_for(&outcome));
@@ -203,6 +205,8 @@ fn run_one(
     checkout: &Path,
     cmd: &TestCmd,
     opts: &RunOpts,
+    // How many tests cargo-nextest runs at a time.
+    test_threads: usize,
     sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: &impl Fn() -> bool,
 ) -> TestCommandOutcome {
@@ -219,6 +223,23 @@ fn run_one(
         });
 
     let learn = learn.map(|learn| (learn, cmd.command.as_str()));
+    let root = checkout.join(cargo_root(checkout, &cmd.folder));
+    let as_written = match nextest::steps(&cmd.command, &folder, &root, opts, sandbox, cancelled) {
+        nextest::Choice::Nextest(steps) => {
+            return nextest::Runner {
+                cmd,
+                dir: &folder,
+                steps,
+                opts,
+                threads: test_threads,
+                sandbox,
+                cancelled,
+                learn,
+            }
+            .run();
+        }
+        nextest::Choice::AsWritten(why) => why,
+    };
     // A retry of only the failed tests needs a first run that ran every test target, so that
     // none goes untested: cargo stops at the first failing one without `--no-fail-fast`.
     let targeted = opts.retry_failed && cargo_test_step(&cmd.command).is_some();
@@ -298,7 +319,13 @@ fn run_one(
     };
 
     let counts = counts.or_else(|| crate::test_output::counts(&cmd.command, &execution.tail));
-    let excerpt = failure_excerpt(cargo, &execution);
+    let mut excerpt = failure_excerpt(cargo, &execution);
+    if let Some(why) = as_written {
+        nextest::push_line(
+            &mut excerpt,
+            &format!("roomia: ran this command as written, without cargo-nextest: {why}"),
+        );
+    }
 
     TestCommandOutcome {
         folder: cmd.folder.clone(),
@@ -593,7 +620,11 @@ mod tests {
         );
         let outcome = run(dir.path(), &[cmd("", "cargo test --workspace")], &options);
         let args = fs::read_to_string(dir.path().join("args"))?;
-        Ok((outcome, args.lines().map(str::to_owned).collect()))
+        // The question whether cargo-nextest is installed, which this cargo answers with a failure.
+        let asked = |line: &&str| *line == "nextest --version";
+        assert_eq!(args.lines().filter(asked).count(), 1);
+        let args = args.lines().filter(|line| !asked(line));
+        Ok((outcome, args.map(str::to_owned).collect()))
     }
 
     #[cfg(unix)]

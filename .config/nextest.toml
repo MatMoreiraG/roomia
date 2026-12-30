@@ -1,0 +1,21 @@
+# How cargo-nextest runs the tests of this workspace. The merge gate uses the profile
+# `roomia-gate`; a plain `cargo nextest run` uses the same groups.
+#
+# Nextest runs each test in a process of its own. A lock in a `static Mutex` therefore holds back
+# no other test, and process-wide state (the environment, the umask, signal handlers) needs none.
+# Tests that share something outside their process belong in a group.
+
+[test-groups]
+# Real child processes under limits of about 2 s of CPU and wall time.
+limited-children = { max-threads = 4 }
+
+[profile.roomia-gate]
+# Roomia runs the failing tests once more itself and records which ones recovered.
+retries = 0
+fail-fast = false
+
+[[profile.default.overrides]]
+filter = 'package(=roomia-modeltest)'
+test-group = 'limited-children'
+# Started first, so that the group does not run on alone at the end.
+priority = 50
