@@ -460,16 +460,18 @@ impl ProjectCi {
         let refreshing = self.remote_task.is_some() || self.runs_task.is_some();
         let toolbar = div()
             .flex_none()
-            .h(px(s.bar_height))
             .flex()
+            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(s.pad_small))
-            .px(px(s.pad))
+            .min_h(px(50.))
+            .gap(px(7.))
+            .px(px(s.page_pad))
+            .py(px(10.))
             .border_b_1()
             .border_color(hsla(c.line))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(px(s.text_small))
@@ -493,32 +495,58 @@ impl ProjectCi {
                 })),
             );
 
-        let pane = pane.child(toolbar);
+        // The toolbar belongs to the list's column, so the detail runs the full height, and it
+        // stays in place while the runs load, are empty or fail.
+        let list_pane = div()
+            .flex_none()
+            .w(relative(0.32))
+            .min_w(px(340.))
+            .max_w(px(520.))
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(toolbar);
+        let no_detail = || {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .border_l_1()
+                .border_color(hsla(c.line))
+        };
+        let split = |list: Div, detail: Div| {
+            pane.child(div().flex_1().min_h_0().flex().child(list).child(detail))
+        };
 
         if self.remote_task.is_some() {
-            return pane.child(message(labels::loading().into()));
+            return split(
+                list_pane.child(message(labels::loading().into())),
+                no_detail(),
+            );
         }
         if let Some(error) = &self.remote_error {
-            return pane.child(warning(error.clone()));
+            return split(list_pane.child(warning(error.clone())), no_detail());
         }
 
-        match self.state.runs_status() {
-            RunsStatus::Idle | RunsStatus::Loading => {
-                return pane.child(message(labels::loading().into()));
-            }
+        let note = match self.state.runs_status() {
+            RunsStatus::Idle | RunsStatus::Loading => Some(message(labels::loading().into())),
             RunsStatus::AuthenticationFailed => {
-                return pane.child(warning(labels::authentication_failed().to_owned()));
+                Some(warning(labels::authentication_failed().to_owned()))
             }
-            RunsStatus::Failed(error) => return pane.child(warning(error.clone())),
-            RunsStatus::Ready => {}
+            RunsStatus::Failed(error) => Some(warning(error.clone())),
+            RunsStatus::Ready => None,
+        };
+        if let Some(note) = note {
+            return split(list_pane.child(note), no_detail());
         }
         let runs = self.state.runs();
         if runs.is_empty() {
-            return pane.child(message(labels::empty().into()));
+            return split(
+                list_pane.child(message(labels::empty().into())),
+                no_detail(),
+            );
         }
-        let pane = pane.when(self.state.stale_selection(), |el| {
-            el.child(warning(labels::stale_selection().to_owned()))
-        });
 
         let theme_for_rows = theme.clone();
         let list = uniform_list(
@@ -534,36 +562,20 @@ impl ProjectCi {
         .min_h_0()
         .w_full();
 
-        let list_pane = div()
-            .flex_none()
-            .w(relative(0.32))
-            .min_w(px(340.))
-            .max_w(px(520.))
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
+        let list_pane = list_pane
+            .children(
+                self.state
+                    .stale_selection()
+                    .then(|| warning(labels::stale_selection().to_owned())),
+            )
             .child(list);
 
         let detail_pane = match self.state.selected_run() {
             Some(run) => self.render_detail_pane(theme, &view.code.font, run, window, cx),
-            None => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .border_l_1()
-                .border_color(hsla(c.line))
-                .child(message(labels::select_run().into())),
+            None => no_detail().child(message(labels::select_run().into())),
         };
 
-        pane.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(list_pane)
-                .child(detail_pane),
-        )
+        split(list_pane, detail_pane)
     }
 
     fn run_rows(

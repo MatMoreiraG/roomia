@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use super::{
-    Fonts, Icon, agent_icon,
+    Effect, Fonts, Icon, agent_icon,
     chat_activity::{ActivityEmit, ActivityEvent, ActivityExpansion, activity_fold},
     chat_links::{LinkContext, LinkTarget, resolve_message},
     chat_prose::Prose,
@@ -108,6 +108,9 @@ const VIEWPORT_OVERDRAW_PX: f32 = 320.0;
 const ESTIMATED_ROW_HEIGHT_PX: f32 = 48.0;
 /// Stable identity for the synthetic "Load earlier" header row inside the virtualized list.
 const LOAD_EARLIER_ID: &str = "__load_earlier__";
+/// How long after a chat first has rows the rows appended to it still count as its preload: the
+/// session's tasks can be shown a moment before the first read of the logs.
+const PRELOAD_SETTLE: Duration = Duration::from_millis(1000);
 
 /// What a click in the chat asks for. The owner of the view handles it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -606,6 +609,64 @@ fn reconcile_viewport(
     };
 
     ReconcilePlan { ops, anchor }
+}
+
+// ---- entrance of incoming messages ----
+
+/// The row that enters as an incoming message: the newest message of someone else appended
+/// after the rows of `old`. `None` while the chat is still loading (`settled` is false), while
+/// the reader is scrolled back, when nothing of `old` survives, and for rows added above.
+fn incoming_row<'a>(
+    old: &ChatTimeline,
+    new: &'a ChatTimeline,
+    settled: bool,
+    follow_tail: bool,
+) -> Option<&'a str> {
+    if !settled || !follow_tail {
+        return None;
+    }
+    let mut incoming = None;
+    for (row, entry) in new.rows().iter().zip(new.entries()).rev() {
+        if old.row_index_for_id(&entry.row_id).is_some() {
+            return incoming;
+        }
+        if let ChatRow::Item { item, .. } = row
+            && matches!(
+                item.kind,
+                ChatKind::LeaderMessage { .. } | ChatKind::AgentMessage { .. }
+            )
+            && new.author_of(item) != ChatAuthor::You
+        {
+            incoming = incoming.or(Some(entry.row_id.as_str()));
+        }
+    }
+    None
+}
+
+/// Length in ms, starting opacity, starting drop in pixels and curve of the entrance in `style`
+/// (the mockup's `messageMotion`).
+fn entrance_motion(style: Effect) -> Option<(f32, f32, f32, [f32; 4])> {
+    match style {
+        Effect::Off => None,
+        Effect::Calm => Some((135.0, 0.66, 0.0, motion::EASE_OUT)),
+        // GPUI has no subtree transforms, so Orbit's tilt and Prism's ink wave rise too.
+        Effect::Kinetic | Effect::Orbit | Effect::Prism => Some((520.0, 0.0, 45.0, motion::SPRING)),
+    }
+}
+
+/// Draws a message row that arrived `at`. Only its paint moves: the list's row height stays.
+fn entrance(row: gpui::Div, at: Instant, style: Effect) -> gpui::Div {
+    let Some((ms, from, fall, curve)) = entrance_motion(style) else {
+        return row;
+    };
+    if motion::since(at) >= ms {
+        return row;
+    }
+    let t = motion::eased(at, 0.0, ms, curve);
+    row.relative()
+        .top(px(fall * (1.0 - t)))
+        .opacity((from + (1.0 - from) * t).clamp(0.0, 1.0))
+        .child(motion::frames())
 }
 
 // ---- rows ----
@@ -1285,6 +1346,10 @@ struct ChatViewport {
     last_state_follow_tail: bool,
     theme_sig: ThemeSignature,
     rich: Rc<Rich>,
+    /// When the timeline first had rows.
+    filled_at: Option<Instant>,
+    /// The newest incoming message and when it arrived.
+    entering: Option<(String, Instant)>,
 }
 
 fn list_scroll_metrics(list: &ListState) -> (f32, bool) {
@@ -1382,9 +1447,12 @@ impl ChatViewport {
         });
 
         let rich = Rc::new(Rich::new(theme, &timeline, hide_content));
+        let filled_at = (!timeline.is_empty()).then(Instant::now);
         Self {
             list,
             bridge,
+            filled_at,
+            entering: None,
             synced_timeline: timeline,
             synced_earlier_history: earlier_history,
             synced_hide_content: hide_content,
@@ -1487,6 +1555,15 @@ impl ChatViewport {
                     self.list.set_follow_mode(FollowMode::Tail);
                 }
             }
+            let settled = self
+                .filled_at
+                .is_some_and(|at| at.elapsed() >= PRELOAD_SETTLE);
+            if let Some(id) = incoming_row(&self.synced_timeline, timeline, settled, follow_tail) {
+                self.entering = Some((id.to_owned(), Instant::now()));
+            }
+            if self.filled_at.is_none() && !timeline.is_empty() {
+                self.filled_at = Some(Instant::now());
+            }
             self.synced_timeline = Arc::clone(timeline);
             self.synced_earlier_history = earlier_history;
         } else if follow_tail && !self.last_state_follow_tail {
@@ -1558,7 +1635,7 @@ impl RenderOnce for ChatBodyList {
                 self.emit.clone(),
             )
         });
-        let (list_state, rich, bridge) = viewport.update(cx, |vp, _| {
+        let (list_state, rich, bridge, entering) = viewport.update(cx, |vp, _| {
             vp.sync(
                 &self.room,
                 &self.job_id,
@@ -1570,7 +1647,12 @@ impl RenderOnce for ChatBodyList {
                 &self.theme,
                 &self.emit,
             );
-            (vp.list.clone(), vp.rich.clone(), vp.bridge.clone())
+            (
+                vp.list.clone(),
+                vp.rich.clone(),
+                vp.bridge.clone(),
+                vp.entering.clone(),
+            )
         });
 
         let pad = self.theme.sizes.pad;
@@ -1588,7 +1670,7 @@ impl RenderOnce for ChatBodyList {
         let emit = self.emit;
         let theme_for_rows = rich.theme.clone();
 
-        let virtual_list = list(list_state.clone(), move |ix, _, _| {
+        let virtual_list = list(list_state.clone(), move |ix, _, cx| {
             let ctx = ChatCtx {
                 theme: &theme_for_rows,
                 fonts: &fonts,
@@ -1644,11 +1726,23 @@ impl RenderOnce for ChatBodyList {
                 hide_content,
                 row.as_ref(),
             );
+            let mut body = div().px(px(3.)).pb(px(pad_small)).child(drawn);
+            if let Some((id, at)) = &entering
+                && timeline
+                    .entries()
+                    .get(row_ix)
+                    .is_some_and(|entry| entry.row_id == *id)
+            {
+                let style = if cx.reduce_motion() || !motion::moving() {
+                    Effect::Off
+                } else {
+                    motion::cue("message")
+                };
+                body = entrance(body, *at, style);
+            }
             div()
                 .w_full()
-                .child(ReadingColumn(
-                    div().px(px(3.)).pb(px(pad_small)).child(drawn),
-                ))
+                .child(ReadingColumn(body))
                 .into_any_element()
         })
         .flex_1()
@@ -1919,6 +2013,58 @@ mod tests {
             earlier_history: state.earlier_history,
             timeline: state.timeline(),
         }
+    }
+
+    #[test]
+    fn only_an_appended_message_of_someone_else_enters() {
+        use crate::state::{
+            job_read::ReadOutcome,
+            leader_chat::{Earlier, LEADER_JOB},
+        };
+
+        let prompt = |id: &str| ChatItem {
+            kind: ChatKind::LeaderMessage { text: "do".into() },
+            ..msg(LEADER_JOB, id, "")
+        };
+        let with = |state: &ChatState, items: Vec<ChatItem>| {
+            let mut next = state.clone();
+            next.apply(ReadOutcome {
+                items,
+                ..Default::default()
+            });
+            next
+        };
+        let entering = |old: &ChatState, new: &ChatState, settled: bool, follow: bool| {
+            incoming_row(old.timeline(), new.timeline(), settled, follow).map(str::to_owned)
+        };
+
+        let empty = ChatState::new("/room", LEADER_JOB, "");
+        let old = with(&empty, vec![msg(LEADER_JOB, "m1", "one")]);
+        let appended = vec![
+            msg(LEADER_JOB, "m2", "two"),
+            msg(LEADER_JOB, "m3", "three"),
+            cmd(LEADER_JOB, "c1", "ls"),
+            prompt("own"),
+        ];
+        let new = with(&old, appended);
+        // The newest of the appended replies, past a command and the person's own prompt.
+        assert_eq!(
+            entering(&old, &new, true, true).as_deref(),
+            Some(new.timeline().entries()[2].row_id.as_str())
+        );
+        let later = with(&new, vec![cmd(LEADER_JOB, "c2", "ls"), prompt("own2")]);
+        assert_eq!(entering(&new, &later, true, true), None);
+        // History preload, scrollback and a streamed update do not.
+        assert_eq!(entering(&empty, &new, true, true), None);
+        assert_eq!(entering(&old, &new, false, true), None);
+        assert_eq!(entering(&old, &new, true, false), None);
+        let streamed = with(&new, vec![msg(LEADER_JOB, "m3", "three and more")]);
+        assert_eq!(entering(&new, &streamed, true, true), None);
+        let earlier = old.prepend(Earlier {
+            items: vec![msg(LEADER_JOB, "m0", "start")],
+            before: 0,
+        });
+        assert_eq!(entering(&old, &earlier, true, true), None);
     }
 
     #[test]

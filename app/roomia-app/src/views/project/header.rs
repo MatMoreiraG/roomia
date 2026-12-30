@@ -11,6 +11,22 @@ fn sub_label(sub: ProjectSub) -> &'static str {
     }
 }
 
+/// The frame of the repository and Changes toolbars. It wraps, so no control is pushed out
+/// of a narrow pane.
+pub(super) fn toolbar(theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .min_h(px(50.))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(7.))
+        .px(px(theme.sizes.page_pad))
+        .py(px(10.))
+        .border_b_1()
+        .border_color(hsla(theme.colors.line))
+}
+
 impl ProjectView {
     fn set_sub(&mut self, sub: ProjectSub, window: &mut Window, cx: &mut Context<Self>) {
         self.focus(window, cx);
@@ -62,8 +78,9 @@ impl ProjectView {
         let c = &theme.colors;
         div()
             .flex()
-            .flex_none()
             .flex_wrap()
+            .min_w_0()
+            .max_w_full()
             .gap(px(3.))
             .text_size(px(13.))
             .children(ProjectSub::ALL.into_iter().enumerate().map(|(ix, sub)| {
@@ -90,25 +107,9 @@ impl ProjectView {
             }))
     }
 
-    /// The bar over all sub-tabs.
-    pub(super) fn header_bar(&self) -> Div {
-        let s = &self.theme.sizes;
-        div()
-            .flex_none()
-            .min_h(px(50.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(7.))
-            .px(px(s.page_pad))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(hsla(self.theme.colors.line))
-    }
-
     /// The Project tab header bar, shared across all sub-tabs.
     pub(super) fn header(&self, cx: &mut Context<Self>) -> Div {
-        self.header_bar()
+        toolbar(&self.theme)
             .child(self.sub_switch(cx))
             .child(
                 div()
@@ -118,9 +119,20 @@ impl ProjectView {
                     .text_color(hsla(self.theme.colors.muted))
                     .child(self.title.clone()),
             )
-            .child(div().flex_1())
-            .children(self.repo_summary())
-            .children(self.remote_actions(cx))
+            // Branch, sync state and Push stay together at the right, also on a second line.
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(7.))
+                    .min_w_0()
+                    .max_w_full()
+                    .ml_auto()
+                    .children(self.repo_summary())
+                    .children(self.remote_actions(cx)),
+            )
     }
 
     /// The branch picker, Fetch and Push, shown for a readable repository.
@@ -184,6 +196,7 @@ impl ProjectView {
                     .items_center()
                     .gap(px(s.icon_gap))
                     .min_w_0()
+                    .max_w_full()
                     .text_size(px(s.text_small));
                 if ready.detached {
                     row = row.child(

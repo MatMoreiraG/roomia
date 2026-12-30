@@ -650,14 +650,27 @@ impl CommitForm {
                 modal_buttons(theme).child(dismiss(labels::cancel(), cx))
             }
             Phase::Ready(prepared) => {
+                // Only the preview scrolls, so a short window never clips the confirm button.
+                // The inner column keeps its natural height inside the scrolling block.
+                let preview = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(s.pad_small))
+                    .child(message_preview(theme, &prepared.message))
+                    .child(paths_preview(theme, prepared.plan.paths()))
+                    .child(diff_preview(theme, code, prepared, cx));
                 card = card
                     .child(modal_title(
                         theme,
                         labels::files_title(prepared.plan.paths().len()),
                     ))
-                    .child(message_preview(theme, &prepared.message))
-                    .child(paths_preview(theme, prepared.plan.paths()))
-                    .child(diff_preview(theme, code, prepared, cx));
+                    .child(
+                        div()
+                            .id("changes-commit-preview")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(preview),
+                    );
                 modal_buttons(theme)
                     .child(dismiss(labels::cancel(), cx))
                     .child(
