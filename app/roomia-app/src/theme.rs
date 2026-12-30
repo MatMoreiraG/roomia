@@ -914,7 +914,7 @@ pub struct ChatTheme {
     pub line_height: f32,
     /// Opacity of `colors.accent_2` over `colors.card_base` in the leader's bubble, 0 to 1.
     pub leader_fill_alpha: f32,
-    /// One step of the typing dots, in milliseconds.
+    /// A third of one bounce of the thinking particles, in milliseconds.
     pub dot_ms: u64,
 }
 
@@ -947,11 +947,6 @@ impl Theme {
             .alpha(self.chat.leader_fill_alpha)
             .over(self.colors.card_base);
         Color::rgb(fill)
-    }
-
-    /// Fill of an agent's bubble.
-    pub fn agent_bubble(&self) -> Color {
-        self.colors.raised
     }
 
     /// Text colour inside both bubbles.

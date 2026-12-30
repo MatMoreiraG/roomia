@@ -1,5 +1,27 @@
 use super::*;
 
+/// One tab of either tab strip; the caller adds the label and the click.
+fn settings_tab(theme: &Theme, id: SharedString, active: bool) -> gpui::Stateful<gpui::Div> {
+    let c = &theme.colors;
+    div()
+        .id(id)
+        .h(px(theme.sizes.row_height))
+        .px(px(9.))
+        .rounded(px(theme.radii.button))
+        .flex()
+        .items_center()
+        .text_size(px(13.))
+        .cursor_pointer()
+        .map(|el| {
+            if active {
+                el.bg(hsla(c.hover)).text_color(hsla(c.ink))
+            } else {
+                el.text_color(hsla(c.muted))
+                    .hover(|style| style.bg(hsla(c.quiet)).text_color(hsla(c.ink)))
+            }
+        })
+}
+
 impl SettingsWindow {
     pub(super) fn toggle_dropdown(
         &mut self,
@@ -82,27 +104,14 @@ impl SettingsWindow {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(s.tiny))
+            .gap(px(3.))
             .px(px(s.pad_small))
             .bg(hsla(theme.backdrop(c.bar)))
             .border_b_1()
             .border_color(hsla(c.line))
             .children(Tab::ALL.into_iter().map(|tab| {
-                let active = tab == self.view.tab;
-                div()
-                    .id(SharedString::from(format!("settings-page-{}", tab.label())))
-                    .h(px(s.row_height))
-                    .px(px(s.pad_small + s.tiny))
-                    .rounded(px(theme.radii.row))
-                    .flex()
-                    .items_center()
-                    .text_size(px(s.text_label))
-                    .cursor_pointer()
-                    .text_color(hsla(if active { c.text } else { c.faint }))
-                    .when(active, |el| el.bg(hsla(c.raised)))
-                    .when(!active, |el| {
-                        el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                    })
+                let id = SharedString::from(format!("settings-page-{}", tab.label()));
+                settings_tab(&theme, id, tab == self.view.tab)
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let sub = this.view.remembered_sub(tab);
@@ -129,28 +138,15 @@ impl SettingsWindow {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(s.tiny))
+                .gap(px(3.))
                 .px(px(s.pad_small))
                 .h(px(s.bar_height))
                 .bg(hsla(theme.backdrop(c.bar)))
                 .border_b_1()
                 .border_color(hsla(c.line_soft))
                 .children(self.view.tab.subs().iter().copied().map(|sub| {
-                    let active = sub == self.view.sub;
-                    div()
-                        .id(SharedString::from(format!("settings-sub-{:?}", sub)))
-                        .h(px(s.row_height))
-                        .px(px(s.pad_small + s.tiny))
-                        .rounded(px(theme.radii.row))
-                        .flex()
-                        .items_center()
-                        .text_size(px(s.text_label))
-                        .cursor_pointer()
-                        .text_color(hsla(if active { c.text } else { c.faint }))
-                        .when(active, |el| el.bg(hsla(c.raised)))
-                        .when(!active, |el| {
-                            el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-                        })
+                    let id = SharedString::from(format!("settings-sub-{:?}", sub));
+                    settings_tab(&theme, id, sub == self.view.sub)
                         .child(sub.label())
                         .on_click(cx.listener(move |this, _, _, cx| this.open_sub(sub, cx)))
                 }))

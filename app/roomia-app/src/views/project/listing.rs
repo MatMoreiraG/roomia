@@ -4,7 +4,7 @@ use crate::{
     views::widgets::{agent_icon, wrapped_tip},
 };
 
-fn search_icon(color: Hsla) -> impl IntoElement {
+pub(in crate::views) fn search_icon(color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -98,7 +98,11 @@ impl ProjectView {
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .h_full()
+                        .h(px(if child.is_dir {
+                            s.project_row_height - s.tiny
+                        } else {
+                            s.project_row_height
+                        }))
                         .px(px(10.))
                         .gap(px(9.))
                         .rounded(px(radius))
@@ -110,7 +114,7 @@ impl ProjectView {
                             ])
                         })
                         .when(child.is_dir, |el| {
-                            el.child(disclosure(row.open, hsla(c.muted)))
+                            el.child(disclosure(row.open, hsla(c.blue)))
                         })
                         .child(if child.is_dir {
                             icon(Icon::Folder, 17., c.blue)
@@ -142,7 +146,8 @@ impl ProjectView {
                                 .into_any_element()
                             } else {
                                 div()
-                                    .text_color(hsla(c.muted))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(c.ink))
                                     .child(
                                         last.author
                                             .trim()
@@ -220,6 +225,8 @@ impl ProjectView {
                             })
                         });
                 // Each ancestor contributes its margin, guide and padding outside the selection.
+                // The slot is taller than a file's row by the gap between rows; a folder's row
+                // is shorter, leaving its top margin in the same slot.
                 div()
                     .flex()
                     .w_full()
@@ -234,7 +241,15 @@ impl ProjectView {
                             .border_color(hsla(c.line))
                             .pl(px(9.))
                     }))
-                    .child(entry)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_end()
+                            .child(entry),
+                    )
                     .into_any_element()
             })
             .collect()
