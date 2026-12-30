@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::workspace;
 
 pub mod branches;
+pub mod commit_plan;
 pub mod sync;
 pub mod write_guard;
 
