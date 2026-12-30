@@ -54,7 +54,7 @@ pub(super) fn report_command(room: &Room, meeting: &str, request: &str) -> Resul
     ))
 }
 
-fn id_prefix(meeting: &Meeting) -> String {
+pub(super) fn id_prefix(meeting: &Meeting) -> String {
     format!("check.{}.{}.", meeting.id(), last_sequence(meeting))
 }
 

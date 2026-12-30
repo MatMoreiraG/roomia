@@ -62,7 +62,20 @@ pub enum Action {
         /// Meeting id.
         meeting: String,
     },
-    /// For the leader: answer a question of `conduct`, as one JSON object on stdin.
+    /// Advance a meeting once. Returns JSON with outcome progress, pending or stopped.
+    /// Forward a pending question to the specified leader session only when text is present.
+    /// Run again after progress or after the leader answers with decide or report-check.
+    ConductStep {
+        /// Meeting id.
+        meeting: String,
+        /// Running leader's program.
+        #[arg(long)]
+        target: String,
+        /// Exact provider session id of that leader.
+        #[arg(long)]
+        session: String,
+    },
+    /// For the leader: answer a question of `conduct` or `conduct-step`, as one JSON object on stdin.
     Decide {
         /// Meeting id, as in the question.
         meeting: String,
@@ -102,6 +115,11 @@ pub fn run(action: Action, room_path: &Path) -> Result<()> {
         Action::GuestTurn { meeting, seat } => guest::turn_command(&room, &meeting, seat)
             .map_err(|error| anyhow!(plain_text(&format!("{error:#}"))))?,
         Action::Conduct { meeting } => conduct::conduct_command(&room, &meeting)?,
+        Action::ConductStep {
+            meeting,
+            target,
+            session,
+        } => conduct::step_command(&room, &meeting, &target, &session)?,
         Action::Decide { meeting, request } => conduct::decide_command(&room, &meeting, &request)?,
         Action::ReportCheck { meeting, request } => {
             checks::report_command(&room, &meeting, &request)?
@@ -220,6 +238,37 @@ mod tests {
     #[test]
     fn printed_text_keeps_lines_and_tabs_but_no_control_characters() {
         assert_eq!(plain_text("a\n\tb\u{1b}[2J\r\u{202e}"), "a\n\tb [2J  ");
+    }
+
+    #[test]
+    fn conduct_step_requires_a_target_and_session() {
+        use clap::FromArgMatches;
+
+        let command = command();
+        for flag in ["--target", "--session"] {
+            assert!(
+                command
+                    .clone()
+                    .try_get_matches_from(["roomia", "conduct-step", "m", flag, "x"])
+                    .is_err()
+            );
+        }
+        let matches = command
+            .try_get_matches_from([
+                "roomia",
+                "conduct-step",
+                "m",
+                "--target",
+                "claude",
+                "--session",
+                "s",
+            ])
+            .expect("valid conduct step");
+        assert!(matches!(
+            Action::from_arg_matches(&matches).expect("conduct step"),
+            Action::ConductStep { meeting, target, session }
+                if meeting == "m" && target == "claude" && session == "s"
+        ));
     }
 
     #[test]
