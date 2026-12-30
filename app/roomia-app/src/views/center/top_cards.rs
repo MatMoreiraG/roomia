@@ -1,8 +1,194 @@
 use super::*;
-use crate::views::widgets::menu_card;
+use crate::{
+    state::merge::QueueState,
+    views::widgets::{Effect, menu_card},
+};
+
+/// The entries under test or landing, by id.
+type Heads = Vec<(String, QueueState)>;
+
+/// The closed queue's last drawn state, to tell when it advances.
+struct QueueSeen {
+    count: usize,
+    heads: Heads,
+    /// When it last advanced.
+    at: Option<Instant>,
+}
+
+/// When the queue keyed `key` last advanced: an entry left it, or another one (or a later step)
+/// is under way. The first draw is not an advance.
+fn advanced_at(
+    key: SharedString,
+    count: usize,
+    heads: &Heads,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> Option<Instant> {
+    let seen = window.use_keyed_state(ElementId::Name(key), cx, |_, _| QueueSeen {
+        count,
+        heads: heads.clone(),
+        at: None,
+    });
+    seen.update(cx, |seen, _| {
+        if count < seen.count || (seen.heads != *heads && !heads.is_empty()) {
+            seen.at = Some(Instant::now());
+        }
+        seen.count = count;
+        seen.heads.clone_from(heads);
+        seen.at
+    })
+}
+
+/// Whether the motion style draws the advance cues; never with reduced motion.
+fn advance_moves() -> bool {
+    matches!(
+        motion::cue("queue"),
+        Effect::Kinetic | Effect::Orbit | Effect::Prism
+    )
+}
+
+/// The count badge, `highlight` on `wash`; it pops when the queue advances.
+fn count_badge(theme: &Theme, key: SharedString, count: usize, heads: Heads) -> Div {
+    let (wash, highlight) = (theme.colors.wash, theme.colors.highlight);
+    let (pad, radius, text) = (
+        theme.sizes.small,
+        theme.radii.button,
+        theme.sizes.text_small,
+    );
+    let badge = move |scale: f32| {
+        div()
+            .px(px(pad * scale))
+            .rounded(px(radius * scale))
+            .bg(hsla(wash))
+            .text_color(hsla(highlight))
+            .text_size(px(text * scale))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(count.to_string())
+    };
+    // The hidden copy keeps the layout still while the painted one is scaled.
+    div()
+        .relative()
+        .flex_none()
+        .child(badge(1.0).invisible())
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    let at = advanced_at(key, count, &heads, window, cx);
+                    let t = at
+                        .filter(|_| advance_moves())
+                        .map_or(1.0, |at| motion::eased(at, 0.0, 460.0, motion::EASE_OUT));
+                    let scale = if t < 1.0 {
+                        window.request_animation_frame();
+                        motion::keyframes(&[(0.0, 0.5), (0.5, 1.55), (1.0, 1.0)], t)
+                    } else {
+                        1.0
+                    };
+                    let mut painted = badge(scale).into_any_element();
+                    let drawn =
+                        painted.layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
+                    let origin = bounds.center() - point(drawn.width * 0.5, drawn.height * 0.5);
+                    painted.prepaint_at(origin, window, cx);
+                    painted
+                },
+                |_, mut painted, window, cx| painted.paint(window, cx),
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+}
+
+/// The point at the fraction `t` of the length of the polyline `points`.
+fn along(points: &[(f32, f32)], t: f32) -> (f32, f32) {
+    let length = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0).hypot(b.1 - a.1);
+    let total: f32 = points.windows(2).map(|pair| length(pair[0], pair[1])).sum();
+    let mut left = total * t.clamp(0.0, 1.0);
+    for pair in points.windows(2) {
+        let step = length(pair[0], pair[1]);
+        if left <= step && step > 0.0 {
+            let part = left / step;
+            return (
+                pair[0].0 + (pair[1].0 - pair[0].0) * part,
+                pair[0].1 + (pair[1].1 - pair[0].1) * part,
+            );
+        }
+        left -= step;
+    }
+    points.last().copied().unwrap_or_default()
+}
+
+/// The mockup's 60x26 merge path: two curves joining into one line. When the queue advances a
+/// dot travels each of them.
+fn merge_path(
+    theme: &Theme,
+    seen: Option<(SharedString, usize, Heads)>,
+) -> impl IntoElement + use<> {
+    let line = theme.colors.strong;
+    let dots = [theme.colors.teal, theme.colors.purple];
+    canvas(
+        move |_, window, cx| {
+            seen.and_then(|(key, count, heads)| advanced_at(key, count, &heads, window, cx))
+        },
+        move |bounds, at, window, _| {
+            let place = |(x, y): (f32, f32)| bounds.origin + point(px(x), px(y));
+            // The start height of each branch: `M2 y C34 y 18 13 44 13 H58`.
+            let branches = [5.0_f32, 21.0];
+            for y in branches {
+                let mut path = gpui::PathBuilder::stroke(px(1.25));
+                path.move_to(place((2.0, y)));
+                path.cubic_bezier_to(place((44.0, 13.0)), place((34.0, y)), place((18.0, 13.0)));
+                path.line_to(place((58.0, 13.0)));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, hsla(line));
+                }
+            }
+            let Some(at) = at.filter(|_| advance_moves()) else {
+                return;
+            };
+            for (i, (y, mut color)) in branches.into_iter().zip(dots).enumerate() {
+                let t = motion::eased(at, 110.0 * i as f32, 860.0, motion::EASE_IN_OUT);
+                if t >= 1.0 {
+                    continue;
+                }
+                window.request_animation_frame();
+                let mut points: Vec<(f32, f32)> = (0..=32)
+                    .map(|step| {
+                        let u = step as f32 / 32.0;
+                        let v = 1.0 - u;
+                        let mix = |a: f32, b: f32, c: f32, d: f32| {
+                            v * v * v * a
+                                + 3.0 * v * v * u * b
+                                + 3.0 * v * u * u * c
+                                + u * u * u * d
+                        };
+                        (mix(2.0, 34.0, 18.0, 44.0), mix(y, y, 13.0, 13.0))
+                    })
+                    .collect();
+                points.push((58.0, 13.0));
+                let (x, y) = along(&points, t);
+                color.a *= motion::keyframes(&[(0.0, 0.0), (0.15, 1.0), (1.0, 1.0)], t);
+                let radius = 2.7;
+                window.paint_quad(
+                    fill(
+                        gpui::Bounds {
+                            origin: place((x - radius, y - radius)),
+                            size: size(px(2.0 * radius), px(2.0 * radius)),
+                        },
+                        hsla(color),
+                    )
+                    .corner_radii(px(radius)),
+                );
+            }
+        },
+    )
+    .w(px(60.0))
+    .h(px(26.0))
+    .flex_none()
+}
 
 impl RoomiaApp {
-    /// A top card: one line, and its dropdown under it while open.
+    /// A top bar: one line over a bottom line, and its dropdown under it while open.
     pub(super) fn top_card(&self, which: TopCard, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
@@ -25,7 +211,17 @@ impl RoomiaApp {
             .filter(|_| which == TopCard::MergeQueue)
             .map(|details| &details.merge)
             .filter(|merge| merge.error.is_none());
-        let count = merge.map(|merge| merge.queued());
+        // What the badge and the path watch for an advance, per room.
+        let seen = merge.zip(details).map(|(merge, details)| {
+            let heads = merge
+                .entries
+                .iter()
+                .filter(|entry| entry.state.is_head())
+                .map(|entry| (entry.id.clone(), entry.state.clone()))
+                .collect::<Vec<_>>();
+            let key = SharedString::from(format!("merge-advance-{}", details.room.display()));
+            (key, merge.queued(), heads)
+        });
         let branch = merge.and_then(|merge| merge.branch.clone());
         let (line, line_color, has_items) = match (which, details) {
             (_, None) => (String::new(), c.muted, false),
@@ -50,12 +246,19 @@ impl RoomiaApp {
             ) => (details.name.clone(), c.muted, false),
         };
         let open = self.dropdown.open() == Some(which);
-        let content = div()
+        // A flat bar over a bottom line, not a boxed card.
+        let bar = div()
+            .id(id)
             .flex_1()
             .min_w_0()
+            .h(px(s.top_strip_height()))
             .flex()
             .items_center()
             .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .border_b(px(s.card_border_width))
+            .border_color(hsla(c.line))
+            .text_size(px(s.text))
             .whitespace_nowrap()
             .child(
                 div()
@@ -63,17 +266,8 @@ impl RoomiaApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(name),
             )
-            .when_some(count, |el, count| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .px(px(s.small))
-                        .rounded(px(theme.radii.button))
-                        .bg(hsla(c.hover))
-                        .text_size(px(s.text_small))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(count.to_string()),
-                )
+            .when_some(seen.clone(), |el, (key, count, heads)| {
+                el.child(count_badge(&theme, key, count, heads))
             })
             .child(
                 div()
@@ -85,6 +279,18 @@ impl RoomiaApp {
                     .text_color(hsla(line_color))
                     .child(line),
             )
+            .when(has_items, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(if open { "▴" } else { "▾" }),
+                )
+            })
+            .when(which == TopCard::MergeQueue, |el| {
+                el.child(merge_path(&theme, seen))
+            })
             .when_some(branch, |el, branch| {
                 el.child(
                     div()
@@ -105,17 +311,6 @@ impl RoomiaApp {
                         .child(format!("→ {branch}")),
                 )
             })
-            .when(has_items, |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(c.faint))
-                        .child(if open { "▴" } else { "▾" }),
-                )
-            });
-        let card = strip_card(&theme, c.neutral, content)
-            .id(id)
             .when(has_items, |el| el.cursor_pointer())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_dropdown(which, has_items, window, cx)
@@ -125,7 +320,7 @@ impl RoomiaApp {
             .flex_1()
             .min_w_0()
             .flex()
-            .child(card)
+            .child(bar)
             .when_some(details.filter(|_| open), |el, details| {
                 el.child(deferred(self.top_menu(which, details, cx)).with_priority(1))
             })

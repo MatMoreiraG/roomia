@@ -37,6 +37,86 @@ fn unfinished_work_is_parked_only_when_there_is_work_to_review() -> Result<()> {
     Ok(())
 }
 
+/// #412: a job with no changes (no sealed paths, no deliverables) but with untracked files
+/// (e.g. build artifacts) that declares unfinished ends as Blocked, not Parked.
+/// The checkout is kept when untracked files exist.
+#[test]
+fn unfinished_with_untracked_files_but_no_changes_ends_blocked() -> Result<()> {
+    let fx = Fixture::new()?;
+    let jobs = Jobs::new(&fx.room);
+    let id = jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit",
+        |id| {
+            let worktree = Worktree::create(&fx.room, id)?;
+            // Create an untracked file (simulating a build artifact)
+            fs::write(worktree.path.join("build_artifact.o"), "binary")?;
+            let head = worktree.seal(id, &[])?;
+            let pending = PendingMerge::new(worktree, head);
+            jobs.save_reply(id, "Left: waiting for input")?;
+            jobs.enter_merge(id)?;
+            let outcome = park_unfinished(&fx.room, &jobs, id, &pending, "waiting for input");
+            assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+            assert!(
+                outcome
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("unfinished: waiting for input")
+            );
+            jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
+            Ok(id.to_owned())
+        },
+        |_| json!({"text": "Left: waiting for input"}),
+    )?;
+    let job = jobs.status(Some(&format!("id {id}")))?;
+    assert_eq!(job["status"], "blocked", "{job}");
+    assert_eq!(job["merge"]["state"], "blocked", "{job}");
+    assert!(
+        job["merge"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unfinished: waiting for input")
+    );
+    // The checkout is kept because it has untracked files (build artifacts)
+    assert!(Worktree::load(&fx.room, &id).is_ok());
+    Ok(())
+}
+
+/// #412: a job with no changes at all must not stay in the merge queue.
+#[test]
+fn job_with_no_changes_does_not_enter_queue() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = 'true'\n")?;
+    let jobs = Jobs::new(&fx.room);
+    jobs.run_sync(
+        "codex",
+        &Config::default(),
+        "edit",
+        |id| {
+            let worktree = Worktree::create(&fx.room, id)?;
+            // No changes at all
+            let head = worktree.seal(id, &[])?;
+            let pending = PendingMerge::new(worktree, head);
+            jobs.save_reply(id, "nothing to do")?;
+            jobs.enter_merge(id)?;
+            let outcome = fx.process(id, pending);
+            // Should be accepted (branch already has the work) or blocked, not queued
+            assert!(
+                outcome.state.landed() || outcome.state == MergeState::Blocked,
+                "{outcome:?}"
+            );
+            assert!(fx.queue()?.entries()?.is_empty());
+            jobs.finish_merge(id, outcome.state.landed(), outcome.reason)?;
+            Ok(id.to_owned())
+        },
+        |_| json!({"text": "nothing to do"}),
+    )?;
+    assert!(fx.queue()?.entries()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn cancel_while_waiting_removes_the_entry() -> Result<()> {
     let fx = Fixture::new()?;

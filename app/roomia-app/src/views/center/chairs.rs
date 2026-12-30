@@ -684,7 +684,7 @@ impl RoomiaApp {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .text_color(hsla(if over { c.warn } else { c.muted }))
                         .child(if finished {
                             duration(job.elapsed_seconds)
