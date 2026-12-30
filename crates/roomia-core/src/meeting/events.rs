@@ -57,6 +57,11 @@ pub enum EventKind {
         seat: u8,
         action: FinishAction,
     },
+    /// Roomia passes over a guest that could not take the floor.
+    Skip {
+        seat: u8,
+        reason: String,
+    },
     CheckRequest {
         speaker: Speaker,
         command: String,

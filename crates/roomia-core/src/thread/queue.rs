@@ -75,7 +75,7 @@ impl Thread {
         Ok(())
     }
 
-    fn turn_mut(&mut self, turn: TurnId) -> Result<&mut Turn> {
+    pub(super) fn turn_mut(&mut self, turn: TurnId) -> Result<&mut Turn> {
         let id = &self.id;
         self.turns
             .iter_mut()

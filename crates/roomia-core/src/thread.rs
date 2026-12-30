@@ -8,6 +8,7 @@
 //! version does not know are written back unchanged, and so are authors and delivery states it
 //! does not know.
 
+mod cancel;
 mod queue;
 mod store;
 #[cfg(test)]

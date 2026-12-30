@@ -189,6 +189,10 @@ impl Meeting {
                 };
                 item(&label, "")
             }
+            EventKind::Skip { seat, reason } => {
+                let guest = self.name(Speaker::Guest(*seat));
+                item(&format!("Roomia skipped {guest}"), reason)
+            }
             EventKind::CheckRequest { speaker, command } => {
                 let mut entry = item(&format!("Check requested by {}", self.name(*speaker)), "");
                 entry.push_str(&block(command));

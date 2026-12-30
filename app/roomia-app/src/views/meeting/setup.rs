@@ -32,6 +32,7 @@ use super::{
         widgets::{Icon, button, icon, menu_card, note, wrapped_tip},
     },
     instructions::InstructionsEditor,
+    proposal::words::start_waits,
 };
 use crate::{
     state::{
@@ -128,7 +129,12 @@ impl RoomiaApp {
             Some(Details::Ready(details)) => Some(&details.leader),
             _ => None,
         };
-        let blocker = start_block_reason(draft, catalog);
+        let pending = self.proposal_pending(room, slot);
+        let blocker = if pending {
+            Some(start_waits().to_owned())
+        } else {
+            start_block_reason(draft, catalog)
+        };
         let starting = ui.is_some_and(|state| state.starting);
         let start_error = ui.and_then(|state| state.start_error.as_deref());
         let open_menu = ui.and_then(|state| state.open_menu);
@@ -188,7 +194,7 @@ impl RoomiaApp {
             .flex_col()
             .gap(px(s.pad))
             .child(header)
-            .child(topic_section)
+            .child(inert(topic_section, pending))
             .child(leader_section)
             .child(guests_section)
             .child(footer);
@@ -333,6 +339,9 @@ impl RoomiaApp {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.proposal_pending(room, slot) {
+            return;
+        }
         let current_topic = self
             .meetings
             .tab(room)
@@ -482,9 +491,10 @@ impl RoomiaApp {
         let c = &theme.colors;
         let s = &theme.sizes;
 
+        let pending = self.proposal_pending(room, slot);
         let at_limit = draft.guests.len() >= MAX_GUESTS;
         let has_selectable = catalog.selectable().next().is_some();
-        let can_add = !at_limit && has_selectable;
+        let can_add = !at_limit && has_selectable && !pending;
         let add_tip = if at_limit {
             Some(words::guests_limit_reached(MAX_GUESTS))
         } else if !has_selectable {
@@ -553,9 +563,16 @@ impl RoomiaApp {
                             .child(words::guests_count(draft.guests.len(), MAX_GUESTS)),
                     ),
             )
-            .child(add_btn);
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .child(add_btn)
+                    .child(self.proposal_button(room, slot, draft, cx)),
+            );
 
-        let mut list = div().flex().flex_col().gap(px(s.small)).child(header);
+        let mut list = div().flex().flex_col().gap(px(s.small));
 
         if draft.guests.is_empty() {
             let empty_text = if has_selectable {
@@ -570,7 +587,13 @@ impl RoomiaApp {
             }
         }
 
-        list
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .child(header)
+            .children(self.proposal_status(room, slot, draft, cx))
+            .child(inert(list, pending))
     }
 
     fn setup_guest_row(
@@ -1473,6 +1496,17 @@ impl RoomiaApp {
 // ---------------------------------------------------------------------------------------------
 // Small drawing helpers.
 // ---------------------------------------------------------------------------------------------
+
+/// Dims `content` and keeps the mouse off it while `inert`.
+fn inert(content: Div, inert: bool) -> Div {
+    if !inert {
+        return content;
+    }
+    div()
+        .relative()
+        .child(content.opacity(0.5))
+        .child(div().absolute().top_0().left_0().size_full().occlude())
+}
 
 fn section_label(theme: &Theme, text: &'static str) -> Div {
     div()

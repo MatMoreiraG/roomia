@@ -1,4 +1,5 @@
 use super::*;
+use crate::thread::TurnId;
 
 impl Jobs {
     /// Resolve a wait's selectors once, before a chair can be reassigned.
@@ -430,14 +431,24 @@ impl Jobs {
     }
 
     pub fn cancel(&self, id: &str) -> Result<Value> {
-        self.cancel_for(id, std::env::var_os("ROOMIA_ROLE").is_none())
+        self.cancel_for(id, std::env::var_os("ROOMIA_ROLE").is_none(), None)
     }
 
-    fn cancel_for(&self, id: &str, leader: bool) -> Result<Value> {
+    /// Cancels the job. With `only` it does so while the job still runs that queued turn, checked
+    /// under the same lock, so a turn that started meanwhile is not stopped in its place.
+    pub(super) fn cancel_for(&self, id: &str, leader: bool, only: Option<TurnId>) -> Result<Value> {
         let lock = self.lock()?;
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
+        if let Some(turn) = only {
+            ensure!(
+                job.status.pending() && running_turn(&job) == Some(turn),
+                "turn {} of {} is no longer running",
+                turn.0,
+                job.label()
+            );
+        }
         if job.merge_landed() {
             bail!("{} already merged", job.label());
         }
@@ -522,7 +533,7 @@ mod tests {
         // A live runner holds the job's lock, or the refresh would call the job stale.
         let runner = fs::File::create(jobs.0.join("canc1.run"))?;
         runner.lock_file()?;
-        jobs.cancel_for("canc1", true)?;
+        jobs.cancel_for("canc1", true, None)?;
         let cancelled = jobs.read("canc1")?;
         assert_eq!(cancelled.status, Status::Failed);
         assert!(cancelled.seen_at.is_some());
@@ -745,7 +756,7 @@ mod tests {
         fs::rename(&old, &moved)?;
         let room = Room::open(&moved)?;
         let jobs = Jobs::new(&room);
-        jobs.cancel_for("canc2", true)?;
+        jobs.cancel_for("canc2", true, None)?;
         let cancelled = jobs.read("canc2")?;
         assert_eq!(cancelled.status, Status::Failed);
         assert_eq!(cancelled.error.as_deref(), Some(CANCELLED_ERROR));

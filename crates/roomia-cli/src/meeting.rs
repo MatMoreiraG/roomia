@@ -1,5 +1,6 @@
 //! `roomia meeting`: the meetings of a room.
 
+mod conduct;
 mod guest;
 mod propose;
 
@@ -37,13 +38,27 @@ pub enum Action {
         /// Seat of the guest that has the floor.
         seat: u8,
     },
+    /// Run a started meeting until the leader concludes it: give each guest its turn, skip one
+    /// that fails, and ask the running leader for every decision. Inside the leader's own session
+    /// it prints the next question and stops. Run it again to go on where the meeting stands.
+    Conduct {
+        /// Meeting id.
+        meeting: String,
+    },
+    /// For the leader: answer a question of `conduct`, as one JSON object on stdin.
+    Decide {
+        /// Meeting id, as in the question.
+        meeting: String,
+        /// Request id, as in the question.
+        request: String,
+    },
 }
 
 /// The `meeting` command with its actions.
 pub fn command() -> clap::Command {
     Action::augment_subcommands(
         clap::Command::new(NAME)
-            .about("Ask the leader for a meeting's guests, return them, or run a guest's turn")
+            .about("Choose a meeting's guests with the leader and conduct its rounds")
             .subcommand_required(true)
             .arg_required_else_help(true),
     )
@@ -58,6 +73,8 @@ pub fn run(action: Action, room_path: &Path) -> Result<()> {
             propose::return_command(&room, &meeting, &request)?
         }
         Action::GuestTurn { meeting, seat } => guest::turn_command(&room, &meeting, seat)?,
+        Action::Conduct { meeting } => conduct::conduct_command(&room, &meeting)?,
+        Action::Decide { meeting, request } => conduct::decide_command(&room, &meeting, &request)?,
     };
     println!("{done}");
     Ok(())
