@@ -24,6 +24,11 @@ use crate::{
     theme::{Color, Theme},
 };
 
+/// The mockup's corner radius for a row.
+const ROW_RADIUS: f32 = 6.5;
+/// The space at each side of a provider flag.
+const FLAG_PX: f32 = 6.0;
+
 /// Vertical spacing and layout for the quota list, following the mockup's height breakpoints.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct QuotaDensity {
@@ -467,7 +472,7 @@ impl RoomiaApp {
                 }
             };
         let title = capitalize(&block.title);
-        let header = div()
+        let identity = div()
             .flex_1()
             .min_w_0()
             .flex()
@@ -506,13 +511,17 @@ impl RoomiaApp {
                         .text_color(hsla(c.muted))
                         .child(credits.clone()),
                 )
-            })
+            });
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(self.quota_mark(&block.account, provider))
+            .child(identity)
             .when_some(reset, |el, reset| {
                 el.child(
                     div()
-                        .ml_auto()
-                        .max_w_full()
-                        .min_w_0()
+                        .flex_none()
                         .font(self.tabular())
                         .text_size(px(11.5))
                         .text_color(hsla(c.faint))
@@ -521,7 +530,7 @@ impl RoomiaApp {
             });
         let detail = Detail::new(self.shell.selected().map(PathBuf::from), block);
         let expanded = self.quota_detail.as_ref() == Some(&detail);
-        pressable(div().id(("quota-account", index)), theme, 5.)
+        pressable(div().id(("quota-account", index)), theme, ROW_RADIUS)
             .on_click(
                 cx.listener(move |this, _, _, cx| this.toggle_quota_detail(detail.clone(), cx)),
             )
@@ -531,14 +540,7 @@ impl RoomiaApp {
             .px(px(7.))
             .py(px(density.row_py))
             .line_height(relative(density.row_line_height))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(self.quota_mark(&block.account, provider))
-                    .child(header),
-            )
+            .child(header)
             .child(body)
             .when(expanded, |el| {
                 el.child(self.quota_details(block))
@@ -652,13 +654,14 @@ impl RoomiaApp {
             let line = div().flex().gap(px(density.flags_gap)).child(first);
             lines.push(match flags.next() {
                 Some(second) => line.child(second),
-                None => line.child(div().flex_1()),
+                // The empty half keeps a flag's padding, so a lone flag stays half as wide.
+                None => line.child(div().flex_1().px(px(FLAG_PX))),
             });
         }
         pressable(
             div().id(format!("quota-opencode-{}", detail.account_id)),
             theme,
-            5.,
+            ROW_RADIUS,
         )
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_quota_detail(detail.clone(), cx)))
         .flex()
@@ -674,6 +677,7 @@ impl RoomiaApp {
                 .child(self.quota_mark(&program.name, &program.name))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hsla(c.ink))
@@ -681,9 +685,7 @@ impl RoomiaApp {
                 )
                 .child(
                     div()
-                        .ml_auto()
-                        .min_w_0()
-                        .text_right()
+                        .flex_none()
                         .text_size(px(11.))
                         .text_color(hsla(c.muted))
                         .child(text::available_of(available, program.blocks.len())),
@@ -758,7 +760,7 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .gap(px(6.))
-            .px(px(6.))
+            .px(px(FLAG_PX))
             .py(px(density.flag_py))
             .rounded(px(5.))
             .bg(hsla(status.alpha(0.09)))
@@ -793,11 +795,12 @@ fn is_available(status: &QuotaStatus) -> bool {
 
 /// The mockup's colour for a provider's role; a program it does not show keeps the theme's tint.
 fn role_color(theme: &Theme, program: &str) -> Color {
+    let c = &theme.colors;
     match program {
-        "claude" => Color::rgb(0xff9e64),
-        "codex" => Color::rgb(0x73daca),
-        "agy" | "gemini" => Color::rgb(0x7aa2f7),
-        "opencode" => Color::rgb(0xbb9af7),
+        "claude" => c.coral,
+        "codex" => c.teal,
+        "agy" | "gemini" => c.blue,
+        "opencode" => c.purple,
         _ => theme.tint(program),
     }
 }
