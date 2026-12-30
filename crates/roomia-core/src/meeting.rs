@@ -19,6 +19,7 @@ pub mod hands;
 pub mod minutes;
 pub mod permissions;
 pub mod priority;
+pub mod proposal;
 pub mod rounds;
 pub mod slots;
 mod store;

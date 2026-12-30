@@ -66,6 +66,7 @@ use crate::{
         project::{Action, BlameState, Key, OpenFile, ProjectTab},
         project_file::{self, FileData, GoTo, GoToKey, ImageSlot, Limits, Loaded},
         project_issues::ProjectSub,
+        project_repo::{ProjectRepoState, RepoStatus},
         project_tree::{self, Change, PathIndex},
     },
     theme::Theme,
@@ -140,6 +141,8 @@ pub(super) struct ProjectView {
     every: Duration,
     file_cap: usize,
     watch: Option<Task<()>>,
+    repo: ProjectRepoState,
+    repo_watch: Option<Task<()>>,
     history: watch::History,
 
     editor: String,
@@ -191,6 +194,8 @@ impl ProjectView {
             every: Duration::ZERO,
             file_cap: 0,
             watch: None,
+            repo: ProjectRepoState::new(),
+            repo_watch: None,
             history: Default::default(),
             editor: String::new(),
             project_editor: String::new(),
@@ -291,10 +296,20 @@ impl ProjectView {
             ProjectSource::Workspace(root) => Some(root.as_path()),
             _ => None,
         };
+        if self.repo.set_workspace(root.map(Path::to_owned)) {
+            self.repo_watch = None;
+            cx.notify();
+        }
         self.issues
             .sync(root, shown && self.sub == ProjectSub::Issues, cx);
         self.commits
             .sync(root, shown && self.sub == ProjectSub::Commits, cx);
+        if !shown {
+            self.repo_watch = None;
+            self.repo.cancel_refresh();
+        } else {
+            self.start_repo_watch(cx);
+        }
         if !shown || self.sub != ProjectSub::Files {
             // Dropping the task stops its timer and prevents an in-flight read from publishing.
             self.watch = None;
@@ -302,6 +317,12 @@ impl ProjectView {
             self.image.release();
         } else {
             self.start_watch(cx);
+        }
+    }
+
+    fn start_repo_watch(&mut self, cx: &mut Context<Self>) {
+        if self.repo_watch.is_none() && matches!(self.source, ProjectSource::Workspace(_)) {
+            self.repo_watch = Some(Self::watch_repo(cx));
         }
     }
 
@@ -483,7 +504,7 @@ impl Render for ProjectView {
             ),
         };
         if let Some(body) = body {
-            let header = self.header_bar().child(self.sub_switch(cx));
+            let header = self.header(cx);
             return div()
                 .id("project")
                 .track_focus(&self.focus)
@@ -512,21 +533,7 @@ impl Render for ProjectView {
             _ => "listing".to_owned(),
         };
         let index = self.read.as_ref().and_then(|read| read.as_ref().ok());
-        let header = match &self.source {
-            ProjectSource::Workspace(_) => {
-                Some(self.header_bar().child(self.sub_switch(cx)).children(
-                    index.and_then(|read| read.git_label.as_ref()).map(|label| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(hsla(c.faint))
-                            .text_size(px(s.text_small))
-                            .child(label.clone())
-                    }),
-                ))
-            }
-            _ => None,
-        };
+        let header = self.header(cx);
 
         let list = match (&self.source, &self.read) {
             (ProjectSource::NoRoom, _) => self.message(words::select_room()).into_any_element(),
@@ -624,7 +631,7 @@ impl Render for ProjectView {
             .flex()
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
-            .children(header)
+            .child(header)
             .when(index.is_some_and(|read| read.index.capped), |el| {
                 el.child(self.message(words::showing_up_to(self.file_cap)))
             })
