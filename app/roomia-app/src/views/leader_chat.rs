@@ -684,15 +684,38 @@ impl RoomiaApp {
         }
     }
 
-    /// The pane header's segmented switch between the chat and the terminal view, with the
-    /// divider that sets it apart from Planning. Sizes are those of `.seg` in the mockup.
+    /// The pane header's segmented switch: the chat and the terminal view when there is a
+    /// `program` to show, a divider, and Planning. Sizes are those of `.seg` in the mockup.
     pub(super) fn leader_view_button(
+        &self,
+        room: &Path,
+        program: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let c = &self.theme.colors;
+        let views = program.map(|program| self.leader_view_segments(room, program, cx));
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(SEG_RADIUS))
+            .bg(hsla(c.sidebar))
+            .when_some(views, |el, views| {
+                el.children(views)
+                    .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(hsla(c.line)))
+            })
+            .child(self.planning_view_button(room, cx))
+            .into_any_element()
+    }
+
+    fn leader_view_segments(
         &self,
         room: &Path,
         program: &str,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let c = &self.theme.colors;
+    ) -> [AnyElement; 2] {
         let supported = program == CHAT_PROGRAM;
         // Neither is selected while Planning is on screen.
         let shown = (!self.shows_planning(room)).then(|| {
@@ -723,23 +746,7 @@ impl RoomiaApp {
             true,
             cx,
         );
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .p(px(3.))
-                    .rounded(px(SEG_RADIUS))
-                    .bg(hsla(c.sidebar))
-                    .child(chat)
-                    .child(terminal),
-            )
-            .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(hsla(c.line)))
-            .into_any_element()
+        [chat, terminal]
     }
 
     fn leader_view_segment(
@@ -752,19 +759,46 @@ impl RoomiaApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
-        let c = &theme.colors;
-        // `--ink` and `--quiet` of the mockup.
-        let ink = mix(c.text, c.accent_3, 0.73);
-        let quiet = c.text.alpha(0.06);
-        let hover = c.hover;
         let id = match mode {
             LeaderViewMode::Chat => "leader-view-chat",
             LeaderViewMode::Terminal => "leader-view-terminal",
         };
         let room = room.to_owned();
+        self.view_segment(id, selected, enabled)
+            .when(enabled, |el| {
+                el.on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_leader_view(&room, mode, window, cx);
+                }))
+            })
+            .tooltip(wrapped_tip(
+                tip.into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                theme.sizes.chair_tooltip_width,
+            ))
+            .child(view_glyph(mode))
+            .into_any_element()
+    }
+
+    /// One segment of the pane header's switch: padding, colours and selected fill. The caller
+    /// adds the content and, when `enabled`, the click.
+    pub(super) fn view_segment(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        selected: bool,
+        enabled: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let c = &self.theme.colors;
+        // `--ink` and `--quiet` of the mockup.
+        let ink = mix(c.text, c.accent_3, 0.73);
+        let quiet = c.text.alpha(0.06);
+        let hover = c.hover;
         div()
             .id(id)
+            .flex()
             .flex_none()
+            .items_center()
+            .h(px(SEG_ICON + 8.))
             .px(px(10.))
             .py(px(4.))
             .rounded(px(SEG_RADIUS * 0.72))
@@ -777,18 +811,7 @@ impl RoomiaApp {
                         el.hover(move |style| style.text_color(hsla(ink)).bg(hsla(quiet)))
                     })
                     .active(move |style| style.bg(hsla(hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_leader_view(&room, mode, window, cx);
-                    }))
             })
-            .tooltip(wrapped_tip(
-                tip.into(),
-                theme.clone(),
-                self.fonts.ui.clone(),
-                theme.sizes.chair_tooltip_width,
-            ))
-            .child(view_glyph(mode))
-            .into_any_element()
     }
 
     /// Shows the terminal of the pane of `room`, where the person has to act.

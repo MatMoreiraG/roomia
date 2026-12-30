@@ -16,12 +16,12 @@ use std::{
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder, px,
+    AnyElement, Context, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Task, Window,
 };
 use roomia_core::meeting::{Seat, slots::Rooms};
 
-use super::{Details, RoomiaApp, hsla, widgets::wrapped_tip};
+use super::{Details, RoomiaApp, widgets::wrapped_tip};
 use crate::state::{
     meeting::{PlanningTab, RefreshOutcome},
     meeting_catalog::{self, ParticipantCatalog},
@@ -131,10 +131,9 @@ impl RoomiaApp {
         self.meetings.leave(room)
     }
 
-    /// Compact "Planning" toggle placed beside the Chat/Terminal toggle in the leader pane header.
+    /// The "Planning" segment of the leader pane header's view switch.
     pub(super) fn planning_view_button(&self, room: &Path, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
-        let c = &theme.colors;
         let s = &theme.sizes;
         let active = self.shows_planning(room);
         let id = SharedString::from(format!("leader-planning-{}", room.display()));
@@ -144,22 +143,7 @@ impl RoomiaApp {
             words::open_planning()
         };
         let room = room.to_owned();
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .h(px(s.chair_line_height()))
-            .px(px(s.pad_small))
-            .items_center()
-            .justify_center()
-            .rounded(px(theme.radii.button))
-            .text_size(px(s.text_small))
-            .cursor_pointer()
-            .text_color(hsla(if active { c.text } else { c.faint }))
-            .when(active, |el| el.bg(hsla(c.raised)))
-            .when(!active, |el| {
-                el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
-            })
+        self.view_segment(id, active, true)
             .tooltip(wrapped_tip(
                 tip.into(),
                 theme.clone(),
